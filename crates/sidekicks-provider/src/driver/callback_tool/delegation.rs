@@ -16,7 +16,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
+use super::SessionCallbacks;
 use crate::driver::ProviderDescriptor;
+use crate::driver::agent_run::is_task_control;
 use crate::driver::agent_tools::AgentToolTarget;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::native_helpers::{PeerToolCheck, PortableTool};
@@ -83,21 +85,25 @@ impl BridgeGrant {
         opening: &CreateSessionParams,
     ) -> Result<(), DomainError> {
         let settings = opening.agent_settings.as_ref().ok_or_else(out_of_scope)?;
-        let callback = |name: &str| {
-            opening
-                .callback_tools
-                .iter()
-                .flatten()
-                .any(|tool| tool.name == name)
-        };
+        let callbacks = opening.callback_tools.as_ref();
         if self.agent != agent.agent_id
             || self.provider != agent.binding.provider_name
             || settings.tool_allowlist.as_ref() != Some(&self.tools)
             || settings.native_access != self.native
             || !self.targets.iter().all(|target| match target {
-                AgentToolTarget::Callback(name) => callback(name),
+                AgentToolTarget::Callback(name) => {
+                    callbacks.is_some_and(|catalog| catalog.permits(name))
+                }
                 AgentToolTarget::Server(binding) => {
-                    (self.native.is_some() || !callback(binding.server_name().as_str()))
+                    (self
+                        .native
+                        .as_ref()
+                        .is_some_and(|access| access.provider_name == self.provider)
+                        || !callbacks.is_some_and(|catalog| {
+                            catalog
+                                .offered_names()
+                                .contains(binding.server_name().as_str())
+                        }))
                         && prepared_server(opening, binding).unwrap_or(true)
                 }
                 AgentToolTarget::Page => false,
@@ -309,9 +315,14 @@ impl BridgeScope {
             .and_then(|configuration| configuration.native_access.as_ref())
             .filter(|access| &access.provider_name == provider)
             .zip(driver.native_callback_selector());
-        let registered = opening
-            .and_then(|params| params.callback_tools.as_deref())
-            .unwrap_or_default();
+        let callbacks = opening.and_then(|params| params.callback_tools.as_ref());
+        let registered = callbacks.map(SessionCallbacks::allowed).unwrap_or_default();
+        let portable = |name: &str| {
+            descriptor.portable_tool(
+                name,
+                callbacks.is_some_and(|catalog| catalog.offered_names().contains(name)),
+            )
+        };
         let mut selected = Selection::default();
         let live = std::cell::OnceCell::new();
         let permits_peer = |target: &AgentToolTarget| {
@@ -355,10 +366,7 @@ impl BridgeScope {
                     if let Some(rule) = driver.native_server_rule(binding, role, None) {
                         selected.add(&rule);
                     }
-                } else if descriptor
-                    .portable_tool(name, registered.iter().any(|tool| tool.name == name))
-                    == PortableTool::Server
-                {
+                } else if portable(name) == PortableTool::Server {
                     selected.add(name);
                 }
             }
@@ -372,7 +380,8 @@ impl BridgeScope {
         // Expand group selectors only against real registered tools. A broad
         // selector could otherwise admit tools added after this call.
         for tool in registered {
-            if self.allows_callback(&tool.name)
+            if !is_task_control(&tool.name)
+                && self.allows_callback(&tool.name)
                 && let Some(name) = callback(&tool.name)
             {
                 selected.add(&name);
@@ -398,7 +407,7 @@ impl BridgeScope {
                 // a callback name it does not itself register.
                 if !narrowing
                     && self.allows_callback(key)
-                    && opening.is_none_or(|_| registered.iter().any(|tool| &tool.name == key))
+                    && opening.is_none_or(|_| callbacks.is_some_and(|catalog| catalog.permits(key)))
                 {
                     let target = AgentToolTarget::Callback(key.clone());
                     if !permits_peer(&target) {
@@ -408,7 +417,7 @@ impl BridgeScope {
                     selected.add(name);
                     continue;
                 }
-            } else if !registered.iter().any(|registered| registered.name == name)
+            } else if (native.is_some() || portable(name) == PortableTool::Server)
                 && let Some(binding) = self.servers.iter().find(|binding| {
                     let server = binding.server_name().as_str();
                     let matches = if native.is_some() {

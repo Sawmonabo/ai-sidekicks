@@ -8,8 +8,8 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
@@ -29,7 +29,7 @@ pub(crate) struct ClaudeSpawnRequest {
     /// The level the session runs at.
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The callback tools the session offers.
-    pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
+    pub(crate) callback_tools: Option<SessionCallbacks>,
     /// The agents this process can call on another provider.
     pub(crate) agent_pack: Vec<sidekicks_provider::driver::native_helpers::PackAgent>,
     /// Saved configuration for the agent leading this process.

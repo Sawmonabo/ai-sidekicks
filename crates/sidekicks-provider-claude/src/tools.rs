@@ -17,6 +17,7 @@ use sidekicks_contracts::provider::driver::tools::{
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::agent_run::AgentSettings;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
@@ -140,9 +141,8 @@ impl ClaudeSpawnBoundLegs {
         crate::DESCRIPTOR.portable_tool(
             name,
             self.callback_tools
-                .iter()
-                .flatten()
-                .any(|tool| tool.name == name),
+                .as_ref()
+                .is_some_and(|callbacks| callbacks.offered_names().contains(name)),
         )
     }
 
@@ -150,7 +150,8 @@ impl ClaudeSpawnBoundLegs {
     pub(crate) fn admitted_callbacks(&self) -> &[SessionCallbackTool] {
         self.on_callback_tool_call
             .as_ref()
-            .and(self.callback_tools.as_deref())
+            .and(self.callback_tools.as_ref())
+            .map(SessionCallbacks::allowed)
             .unwrap_or_default()
     }
 }

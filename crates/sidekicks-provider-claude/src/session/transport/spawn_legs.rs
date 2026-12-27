@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::background_work::BackgroundWorkForms;
-use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
+use sidekicks_provider::driver::callback_tool::{CallbackToolDispatcher, SessionCallbacks};
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
@@ -54,7 +53,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
     pub(crate) git_common_folder: Option<PathBuf>,
     /// Complete callback catalog before admission. Even a withheld name shadows a server.
-    pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
+    pub(crate) callback_tools: Option<SessionCallbacks>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
     /// The person's compaction bound for Claude Code, which a relaunch repeats; `None` leaves

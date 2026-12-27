@@ -24,6 +24,7 @@ use sidekicks_contracts::workflow::definition::item::{
     WorkflowStepUncodedError,
 };
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{McpProbeScope, McpServersReadRequest};
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -347,7 +348,7 @@ pub async fn prepare_agent_tools(
 ) -> Result<(), AgentResolutionError> {
     let allowed = check_agent_tools(pool, providers, agent, opening, working_directory).await?;
     if let Some(tools) = &mut opening.callback_tools {
-        tools.retain(|tool| allowed.allows(&tool.name));
+        tools.restrict(|name| allowed.allows(name));
     }
     Ok(())
 }
@@ -375,7 +376,9 @@ impl AgentToolSelection<'_> {
     /// A wired callback is a separate grant, still subject to the provider's exclusions.
     /// Return its name in the opening's tool list, which may be qualified.
     pub fn workflow_callback(&self, name: &str, granted: bool) -> Option<String> {
-        if !granted && (self.tools.is_none() || !self.allows(name)) {
+        if sidekicks_provider::driver::agent_run::is_task_control(name)
+            || (!granted && (self.tools.is_none() || !self.allows(name)))
+        {
             return None;
         }
         match self.native {
@@ -421,7 +424,11 @@ pub async fn check_agent_tools<'a>(
     let definition = saved.resolved_from_definition_id;
     let provider = &agent.binding.provider_name;
     let descriptor = providers.descriptor(provider).map_err(DriverError::from)?;
-    let callbacks = opening.callback_tools.as_deref().unwrap_or_default();
+    let callbacks = opening
+        .callback_tools
+        .as_ref()
+        .map(SessionCallbacks::allowed)
+        .unwrap_or_default();
     let mut servers = Vec::new();
     if let Some(composed) = &opening.tool_servers {
         servers.extend(

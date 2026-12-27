@@ -430,7 +430,7 @@ impl CodexSessionEstablishment {
                 params.session_id,
                 params.agent_id,
                 CodexCallbackTools::new(
-                    params.callback_tools.as_deref(),
+                    params.callback_tools.as_ref(),
                     &params.agent_pack,
                     settings.subagent_policy.as_ref(),
                     settings.agent_settings.as_ref(),

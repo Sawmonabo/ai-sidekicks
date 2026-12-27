@@ -7,13 +7,13 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::declaration::ProviderOptionSetting;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 
 use crate::driver::agent_run::AgentSettings;
+use crate::driver::callback_tool::SessionCallbacks;
 use crate::driver::context_window::CompactionSetting;
 use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
@@ -65,7 +65,7 @@ pub fn compose_resume_session_params(
     execution_posture: ExecutionPosture,
     options: Vec<ProviderOptionSetting>,
     row_values: ProviderRowValues,
-    callback_tools: Option<Vec<SessionCallbackTool>>,
+    callback_tools: Option<SessionCallbacks>,
     agent_pack: Vec<PackAgent>,
     agent_settings: Option<AgentSettings>,
     subagent_policy: Option<SubagentPolicy>,

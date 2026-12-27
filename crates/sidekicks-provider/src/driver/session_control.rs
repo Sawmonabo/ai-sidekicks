@@ -28,7 +28,6 @@ use sidekicks_contracts::provider::driver::length_limits::{
 };
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -47,6 +46,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::driver::callback_tool::SessionCallbacks;
 use crate::driver::context_window::CompactionSetting;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::idle_sleep::KeptSchedule;
@@ -126,7 +126,7 @@ pub struct CreateSessionParams {
     pub row_values: ProviderRowValues,
     /// The daemon's callback tools (gated on `callbackTools`); a driver may host them as an
     /// ephemeral tool server, under whose name they then surface.
-    pub callback_tools: Option<Vec<SessionCallbackTool>>,
+    pub callback_tools: Option<SessionCallbacks>,
     /// The provider-native subagent policy (gated on `subagents`).
     pub subagent_policy: Option<SubagentPolicy>,
     /// The session's compaction point or the provider setting. With neither, the model decides.
@@ -211,7 +211,7 @@ pub struct ResumeSessionParams {
     /// starts with.
     pub row_values: ProviderRowValues,
     /// The daemon's callback tools.
-    pub callback_tools: Option<Vec<SessionCallbackTool>>,
+    pub callback_tools: Option<SessionCallbacks>,
     /// The provider-native subagent policy.
     pub subagent_policy: Option<SubagentPolicy>,
     /// The compaction setting a resumed process starts with, including the session's own choice.

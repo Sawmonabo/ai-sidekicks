@@ -14,12 +14,12 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
@@ -159,7 +159,7 @@ pub(crate) struct ClaudeSpawnBinding {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClaudeRequestedSpawn {
     /// The callback tools requested.
-    pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
+    pub(crate) callback_tools: Option<SessionCallbacks>,
     /// The agents this process can call on another provider.
     pub(crate) agent_pack: Vec<sidekicks_provider::driver::native_helpers::PackAgent>,
     /// The Settings values the app stored for the provider.

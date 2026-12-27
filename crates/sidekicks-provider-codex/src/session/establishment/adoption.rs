@@ -150,7 +150,7 @@ impl CodexSessionEstablishment {
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
         let callbacks = crate::agent_list::CodexCallbackTools::new(
-            params.callback_tools.as_deref(),
+            params.callback_tools.as_ref(),
             &params.agent_pack,
             composed.thread_settings.subagent_policy.as_ref(),
             params.agent_settings.as_ref(),

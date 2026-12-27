@@ -6,6 +6,7 @@ use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::agent_run::memory::agent_memory_enabled;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, PackAgent};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
@@ -36,16 +37,18 @@ pub(crate) struct CodexCallbackTools {
 impl CodexCallbackTools {
     /// Removes tools the caller cannot use before binding the conversation's dispatcher.
     pub(crate) fn new(
-        tools: Option<&[SessionCallbackTool]>,
+        callbacks: Option<&SessionCallbacks>,
         agents: &[PackAgent],
         policy: Option<&SubagentPolicy>,
         caller: Option<&AgentSettings>,
         status: Option<sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer>,
     ) -> Self {
-        let catalog = tools.unwrap_or_default();
-        let callback_names = catalog.iter().map(|tool| tool.name.clone()).collect();
-        let tools: Vec<_> = catalog
-            .iter()
+        let callback_names = callbacks
+            .map(|catalog| Arc::clone(catalog.offered_names()))
+            .unwrap_or_default();
+        let tools: Vec<_> = callbacks
+            .into_iter()
+            .flat_map(SessionCallbacks::allowed)
             .filter(|tool| SubagentPolicy::allows_callback(policy, &tool.name))
             .filter(|tool| caller.is_none_or(|agent| agent.allows_callback(&tool.name)))
             .cloned()
@@ -59,10 +62,7 @@ impl CodexCallbackTools {
             tools,
             agents,
             agent_hooks: Arc::default(),
-            proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(
-                status,
-                Arc::new(callback_names),
-            )),
+            proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(status, callback_names)),
         }
     }
 }

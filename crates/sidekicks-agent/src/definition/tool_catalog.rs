@@ -17,6 +17,7 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::driver::agent_run::is_task_control;
 use sidekicks_provider::driver::native_helpers::{NativeServerSelector, PortableTool};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::tool_call_action::tool_word;
@@ -27,7 +28,7 @@ use sidekicks_provider::tool_call_action::tool_word;
 pub struct UnlistedTools {
     /// The allowlisted names no source lists, in the allowlist's order; at least one.
     pub tool_names: BoundedVec<ToolName, 1, { usize::MAX }>,
-    /// Every name the catalog lists for the binding: the built-in tools in the descriptor's order,
+    /// Every selectable name for the binding: the built-in tools in the descriptor's order,
     /// then the callback tools, then the configured tool servers.
     pub supported_tool_names: Vec<ToolName>,
 }
@@ -63,7 +64,7 @@ pub fn find_unlisted_tools(
             callback_tools
                 .iter()
                 .map(|tool| tool.name.as_str())
-                .filter(|name| kind(name) == PortableTool::Callback),
+                .filter(|name| !is_task_control(name) && kind(name) == PortableTool::Callback),
         )
         .map(|name| {
             FreeFormText::new(name.to_owned()).expect("a built-in or callback tool's name fits")
@@ -128,6 +129,10 @@ pub fn definition_tool_choices(
         }
         for tool in &registered {
             let name = tool.name.as_str();
+            // Handle controls reserve their names but are never independent grants.
+            if is_task_control(name) {
+                continue;
+            }
             let spelling = match native_format {
                 Some(format) => ToolName::new((format.qualify)(name))
                     .map_err(|error| HandlerError::Internal(error.into()))?,
@@ -255,7 +260,7 @@ pub fn definition_tool_choices(
         // A scoped rule does not check the box for the broader tool. Never derive a tool
         // name from a qualified protocol identifier or recase a rule's arguments.
         let name = saved.as_str();
-        let label = (!name.contains('('))
+        let label = (!name.contains('(') && !is_task_control(name))
             .then(|| tool_word(name))
             .flatten()
             .map_or_else(|| "Tool".to_owned(), |word| word.as_str().to_owned());

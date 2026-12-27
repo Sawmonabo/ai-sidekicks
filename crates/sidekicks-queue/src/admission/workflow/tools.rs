@@ -1,6 +1,7 @@
 //! A workflow agent can invoke only the tools wired to its pinned node and the helpers
 //! selected on that node. A peer goes back through run admission with its caller as parent.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
 
@@ -9,7 +10,6 @@ use sidekicks_agent::definition::run_start_resolution::helper_description;
 use sidekicks_agent::tools::bridge::{ATTACHED_TOOL, WorkflowToolArguments};
 use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -18,7 +18,7 @@ use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::callback_tool::{
-    CallbackToolInvocation, CallbackToolResult, CallbackWrite,
+    CallbackToolInvocation, CallbackToolResult, CallbackWrite, SessionCallbacks,
 };
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -45,11 +45,11 @@ pub(super) async fn prepare(
     pool: &DatabaseReadPool,
     session_id: SessionId,
     allowed: &sidekicks_agent::definition::run_start_resolution::AgentToolSelection<'_>,
-    callbacks: &mut Option<Vec<SessionCallbackTool>>,
+    callbacks: &mut Option<SessionCallbacks>,
     opening: &WorkflowAgentOpening,
     tools: Option<&dyn AgentStepTools>,
 ) -> Result<(), PortError> {
-    let mut grants = Vec::new();
+    let mut grants = HashSet::new();
     let mut targets = Vec::new();
     let mut descriptions = String::new();
     for tool in tools
@@ -59,10 +59,13 @@ pub(super) async fn prepare(
     {
         match tool {
             AttachedTool::Callback(name) => {
-                if !callbacks.iter().flatten().any(|tool| tool.name == name) {
+                if !callbacks
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.permits(&name))
+                {
                     return Err(format!("The attached tool {name} is unavailable.").into());
                 }
-                grants.push(name);
+                grants.insert(name);
             }
             AttachedTool::Node { id, name, kind } => {
                 let key = format!("{NODE}{}", id.as_str());
@@ -70,13 +73,6 @@ pub(super) async fn prepare(
                 targets.push(Value::String(key));
             }
         }
-    }
-    if let Some(callbacks) = callbacks {
-        callbacks.retain(|tool| {
-            allowed
-                .workflow_callback(&tool.name, grants.contains(&tool.name))
-                .is_some()
-        });
     }
     for (index, helper) in opening.helpers.iter().enumerate() {
         let binding = helper
@@ -104,14 +100,19 @@ pub(super) async fn prepare(
     }
     if !targets.is_empty() {
         let mut tool = ATTACHED_TOOL.callback_tool();
-        if allowed.workflow_callback(&tool.name, true).is_none() {
-            return Ok(());
-        }
+        grants.insert(tool.name.clone());
         tool.description.push_str(&descriptions);
         tool.input_schema
             .get_mut("properties")
             .expect("the tool has two fields")["target"]["enum"] = Value::Array(targets);
-        callbacks.get_or_insert_with(Vec::new).push(tool);
+        callbacks.get_or_insert_default().attach(tool);
+    }
+    if let Some(callbacks) = callbacks {
+        callbacks.restrict(|name| {
+            allowed
+                .workflow_callback(name, grants.contains(name))
+                .is_some()
+        });
     }
     Ok(())
 }

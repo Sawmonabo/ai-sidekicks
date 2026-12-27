@@ -2,6 +2,7 @@
 //! host, and the host's answer the route returns to the provider, so no call the provider makes
 //! goes unanswered.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, digest_canoni
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::preview::page::PreviewPageId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -33,6 +35,51 @@ use crate::run::posture::PendingToolAccess;
 
 mod delegation;
 pub use delegation::{BridgeGrant, BridgeScope};
+
+/// A spawn keeps every offered name for classifying portable rules, even when
+/// an agent or workflow limits which descriptors can reach the dispatcher.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionCallbacks {
+    offered: Arc<HashSet<String>>,
+    allowed: Vec<SessionCallbackTool>,
+}
+
+impl SessionCallbacks {
+    /// Capture the provider-specific offer before applying any narrower grants.
+    pub fn new(tools: Vec<SessionCallbackTool>) -> Self {
+        Self {
+            offered: Arc::new(tools.iter().map(|tool| tool.name.clone()).collect()),
+            allowed: tools,
+        }
+    }
+
+    /// An attached workflow tool reserves its name even if a native rule excludes it.
+    pub fn attach(&mut self, tool: SessionCallbackTool) {
+        Arc::make_mut(&mut self.offered).insert(tool.name.clone());
+        self.allowed.push(tool);
+    }
+
+    /// Task controls apply to owned handles, independently of the saved tool list.
+    pub fn restrict(&mut self, permits: impl Fn(&str) -> bool) {
+        self.allowed
+            .retain(|tool| super::agent_run::is_task_control(&tool.name) || permits(&tool.name));
+    }
+
+    /// Names for disambiguation only. A name here does not permit a call.
+    pub fn offered_names(&self) -> &Arc<HashSet<String>> {
+        &self.offered
+    }
+
+    /// Whether this callback can still be registered after admission.
+    pub fn permits(&self, name: &str) -> bool {
+        self.allowed.iter().any(|tool| tool.name == name)
+    }
+
+    /// Only these tools may go to the host for registration.
+    pub fn allowed(&self) -> &[SessionCallbackTool] {
+        &self.allowed
+    }
+}
 
 /// An admitted native retry can read its own receipt, never start the work again.
 #[derive(Clone)]

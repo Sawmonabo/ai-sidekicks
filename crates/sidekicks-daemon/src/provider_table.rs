@@ -159,18 +159,7 @@ mod tests {
             .iter()
             .map(|tool| tool.description.name)
             .filter(|&tool| is_reminder_offered || tool != reminder);
-        let tasks = sidekicks_agent::tools::tasks::TOOLS
-            .into_iter()
-            .filter(|_| {
-                descriptor.agent_tool_long_call
-                    == sidekicks_provider::driver::agent_tools::AgentToolLongCall::DaemonHandle
-            })
-            .map(|tool| tool.description.name);
-        let expected: Vec<&str> = built_ins
-            .chain(offered_callbacks)
-            .chain(tasks)
-            .chain(["docs"])
-            .collect();
+        let expected: Vec<&str> = built_ins.chain(offered_callbacks).chain(["docs"]).collect();
         assert_eq!(supported, expected, "{}", descriptor.id);
     }
 

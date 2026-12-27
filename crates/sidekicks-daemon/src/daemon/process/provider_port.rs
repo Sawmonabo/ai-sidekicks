@@ -309,7 +309,9 @@ fn compose_opening(
                 ..
             }) = &mut opening.create_params.subagent_policy
             {
-                if opening.create_params.callback_tools.iter().flatten().any(|tool| tool.name == sidekicks_provider::driver::native_helpers::AGENT_RUN) {
+                if opening.create_params.callback_tools.as_ref().is_some_and(|callbacks| {
+                    callbacks.permits(sidekicks_provider::driver::native_helpers::AGENT_RUN)
+                }) {
                     opening.create_params.agent_pack = providers
                         .session_packs
                         .require_port()?

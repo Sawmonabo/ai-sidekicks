@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
 use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
@@ -131,7 +132,11 @@ impl QueueAdmission {
             .as_mut()
             .and_then(|settings| settings.tool_allowlist.as_mut())
         {
-            for tool in session.callback_tools.iter().flatten() {
+            for tool in session
+                .callback_tools
+                .iter()
+                .flat_map(SessionCallbacks::allowed)
+            {
                 if let Some(name) = allowed.workflow_callback(&tool.name, true)
                     && !list.iter().any(|listed| listed.as_str() == name)
                 {

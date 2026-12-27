@@ -428,9 +428,8 @@ impl LiveClaudeSession {
                 standing.bridge_scope = Some(Arc::new(BridgeScope::new(
                     &crate::DESCRIPTOR,
                     |name| limits.allows_builtin(name),
-                    legs.callback_tools
+                    legs.admitted_callbacks()
                         .iter()
-                        .flatten()
                         .filter(|tool| limits.allows_callback(&tool.name))
                         .map(|tool| tool.name.clone()),
                     servers,

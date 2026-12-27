@@ -33,6 +33,7 @@ use sidekicks_mcp::binding::session_tool_servers::{
     McpSessionToolServers, McpSessionToolServersError,
 };
 use sidekicks_mcp::status::McpServerStatusTracker;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderTurnAnswer, RequestedEffort, ResumedBinding,
@@ -450,7 +451,9 @@ impl SessionDirectoryProviderPort {
                 knobs.auto_compact_percent,
                 standing.auto_compact,
             ),
-            callback_tools: Some((self.deps.callback_tools)(descriptor)),
+            callback_tools: Some(SessionCallbacks::new((self.deps.callback_tools)(
+                descriptor,
+            ))),
             tool_servers,
             agent_pack: Vec::new(),
             agent_settings: None,

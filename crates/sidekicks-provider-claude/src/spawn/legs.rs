@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
@@ -21,6 +20,7 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::agent_run::memory::AgentMemory;
+use sidekicks_provider::driver::callback_tool::SessionCallbacks;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
@@ -531,14 +531,17 @@ async fn compose_claude_working_folders(working_directory: &Path) -> Vec<PathBuf
 pub(crate) fn bind_claude_callback_tools(
     legs: ClaudeSpawnBoundLegs,
     registry: &ClaudeCallbackToolRegistry<'_>,
-    requested_tools: Option<Vec<SessionCallbackTool>>,
+    requested_tools: Option<SessionCallbacks>,
 ) -> (ClaudeSpawnBoundLegs, CallbackToolSpawnBinding) {
     let callback_tools = bind_callback_tools_for_spawn(
         registry.host,
         CallbackToolSpawnRequest {
             session_id: legs.session_id,
             provider: DESCRIPTOR.provider_id(),
-            requested_tools: requested_tools.clone().unwrap_or_default(),
+            requested_tools: requested_tools
+                .as_ref()
+                .map(|callbacks| callbacks.allowed().to_vec())
+                .unwrap_or_default(),
             provider_registration_unavailable: (!registry.is_in_process_route_registered)
                 .then(|| CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL.to_owned()),
         },
