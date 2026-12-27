@@ -597,7 +597,12 @@ impl SessionMessageService {
             .filter(|_| saved.admitted)
             .ok_or(SessionSendError::Denied)?;
         let source = saved.source;
-        let state = self
+        let bound = sidekicks_store::events::session::read::session_read_bound(
+            &*self.directory.read_damaged_from_sequence,
+            &source,
+            None,
+        );
+        let (state, answer) = self
             .directory
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -609,14 +614,23 @@ impl SessionMessageService {
                     && send.source_session_id == source.text().as_str()
                     && !send.by_person
                 {
-                    return Ok(Some(send.state));
+                    let answer = if !terminal && send.waiting {
+                        receipts::wait_result(reader, &send, bound)?
+                    } else {
+                        None
+                    };
+                    return Ok((Some(send.state), answer));
                 }
-                Ok::<_, SessionSendError>(
+                Ok::<_, SessionSendError>((
                     receipts::terminal(reader, &id.to_string(), source, target, origin)?
                         .map(|(_, state)| state),
-                )
+                    None,
+                ))
             })
             .await?;
+        if let Some(answer) = answer {
+            return Ok(answer);
+        }
         let words = replay_words(state.ok_or_else(|| {
             SessionSendError::Refused("The original delivery could not be confirmed.".into())
         })?)?;

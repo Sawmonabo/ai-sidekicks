@@ -179,7 +179,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
                     access,
                     arguments,
                     &mut links,
-                    row.as_mut(),
+                    &mut row,
                     stop_origins,
                 )
                 .await;
@@ -235,11 +235,18 @@ impl SessionToolExecutor {
         access: Option<sidekicks_provider::run::posture::SharedShellAccess>,
         arguments: Map<String, Value>,
         links: &mut Vec<CallbackToolSessionLink>,
-        row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+        row: &mut Option<sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
         stop_origins: Option<StopOrigins>,
     ) -> Result<String, AgentToolError> {
         let caller = &call.session_id;
         let name = call.tool_name.as_str();
+        if name == session::start::DESCRIPTION.name {
+            return self.start(call, arguments_of(arguments)?, links, row).await;
+        }
+        if name == session::send::DESCRIPTION.name {
+            return self.send(call, arguments_of(arguments)?, links, row).await;
+        }
+        let row = row.as_mut();
         if matches!(name, shell::LIST | shell::READ | shell::RUN | shell::WAIT) {
             return self
                 .shells
@@ -327,14 +334,6 @@ impl SessionToolExecutor {
             }
             name if name == session::ask::DESCRIPTION.name => {
                 self.ask(call, &listing, arguments_of(arguments)?, links, row)
-                    .await
-            }
-            name if name == session::start::DESCRIPTION.name => {
-                self.start(call, &listing, arguments_of(arguments)?, links, row)
-                    .await
-            }
-            name if name == session::send::DESCRIPTION.name => {
-                self.send(call, &listing, arguments_of(arguments)?, links)
                     .await
             }
             name if name == session::wait::DESCRIPTION.name => {

@@ -82,20 +82,13 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: &SessionStartArguments,
         id: QueueItemId,
+        hash: &str,
     ) -> ToolResult<Option<String>> {
         if request.computer.is_none() && request.from_session.is_none() {
             return Ok(None);
         }
         let level = acting_level(call)?;
-        let hash = digest(request).map_err(send_error)?;
         let messages = &self.actions.messages;
-        if let Some(answer) = messages
-            .previous_submission(call.session_id, id, &hash)
-            .await
-            .map_err(send_error)?
-        {
-            return Ok(Some(answer));
-        }
         let Some((owner, from)) = self.start_owner(call, listing, request).await? else {
             return Ok(None);
         };
@@ -209,7 +202,7 @@ impl SessionToolExecutor {
                         target,
                     },
                     name: started.name.clone(),
-                    digest: hash,
+                    digest: hash.into(),
                     body: request.message.clone(),
                     files,
                     wait,
@@ -220,20 +213,10 @@ impl SessionToolExecutor {
         match answer {
             Ok(answer) if wait => Ok(Some(answer)),
             Ok(answer) => Ok(Some(format!("{started}\n{answer}"))),
-            Err(error @ AgentToolError::Denied(_)) => Err(error),
-            Err(AgentToolError::Refused(words)) => {
-                Err(AgentToolError::Refused(format!("{started}\n{words}")))
-            }
-            Err(AgentToolError::Failed(error)) => {
-                tracing::warn!(
-                    error = error.as_ref() as &(dyn std::error::Error + 'static),
-                    session_id = %started.id,
-                    "first message admission could not be confirmed"
-                );
-                Err(AgentToolError::Refused(format!(
-                    "{started}\nCould not confirm the first message. Check session_list."
-                )))
-            }
+            Err(error) => Err(super::super::start::prompt_error(
+                Some(&started.to_string()),
+                error,
+            )),
         }
     }
 

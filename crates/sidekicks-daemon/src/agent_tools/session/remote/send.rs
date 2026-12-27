@@ -17,7 +17,7 @@ use super::super::{
 };
 use super::{Endpoint, RemoteGrant, SessionToolExecutor, ToolResult};
 use crate::orchestration::session_directory::reported::scoped_id;
-use crate::orchestration::session_messages::peers::{Submission, digest};
+use crate::orchestration::session_messages::peers::Submission;
 
 /// One recipient already selected by id on its verified computer.
 pub(super) struct PeerPrompt {
@@ -41,20 +41,13 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: &SessionSendArguments,
         message_id: QueueItemId,
+        hash: &str,
     ) -> ToolResult<Option<String>> {
         let messages = Arc::clone(&self.actions.messages);
         if messages.peers.get().is_none() {
             return Ok(None);
         }
         acting_level(call)?;
-        let hash = digest(request).map_err(send_error)?;
-        if let Some(result) = messages
-            .previous_submission(call.session_id, message_id, &hash)
-            .await
-            .map_err(send_error)?
-        {
-            return Ok(Some(result));
-        }
         let Some(destination) = self
             .reports(call)
             .await?
@@ -79,7 +72,7 @@ impl SessionToolExecutor {
                 grant: destination.grant,
                 route,
                 name: row.line.name,
-                digest: hash,
+                digest: hash.into(),
                 body: request.message.clone(),
                 files,
                 wait: request.wait.unwrap_or_default(),

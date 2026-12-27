@@ -125,6 +125,18 @@ impl Endpoint {
     }
 }
 
+/// Bind both local and peer delivery to the original tool and its caller.
+/// Terminal replay has a persistent provider identity and no hosted run.
+pub(crate) fn submission_digest(
+    tool: &str,
+    session: sidekicks_contracts::session::id::SessionId,
+    run: Option<sidekicks_contracts::run::id::RunId>,
+    provider: Option<&sidekicks_contracts::provider::id::ProviderId>,
+    request: &impl serde::Serialize,
+) -> Result<String, SessionSendError> {
+    digest(&(tool, session, run, provider, request))
+}
+
 /// A retry can only reuse the original request.
 pub(crate) fn digest(value: &impl serde::Serialize) -> Result<String, SessionSendError> {
     let value = serde_json::to_value(value).map_err(encode)?;

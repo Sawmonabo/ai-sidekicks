@@ -41,7 +41,7 @@ use sidekicks_workspace::project::records::{read_roots_on, session_project_sql};
 
 use super::read::READ_PAGE_MAX_BYTES;
 use super::remote::Authority;
-use super::send::{Prompt, message_id, request_digest, send_error};
+use super::send::{Prompt, Submission};
 use super::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
@@ -97,154 +97,164 @@ impl SessionToolExecutor {
     pub(in crate::agent_tools) async fn start(
         &self,
         call: &CallbackToolInvocation,
-        listing: &SessionDirectoryListing,
         mut request: SessionStartArguments,
         links: &mut Vec<CallbackToolSessionLink>,
-        row: Option<&mut SessionToolUpdatedPayload>,
+        row: &mut Option<SessionToolUpdatedPayload>,
     ) -> ToolResult {
-        let messages = &self.actions.messages;
-        let id = message_id(call)?;
-        let hold = messages.submissions.acquire(id).await;
-        let digest = request_digest(call, &request)?;
-        let prior = messages
-            .local_submission(id, call.session_id, &digest)
-            .await
-            .map_err(send_error)?;
-        if let Some(previous) = prior.as_ref().filter(|prior| prior.admitted) {
-            return messages
-                .replay_tool(id, previous, call.terminal.is_some())
-                .await
-                .map_err(send_error);
-        }
-        if prior.is_none()
-            && let Some(answer) = self.start_elsewhere(call, listing, &request, id).await?
-        {
-            return Ok(answer);
-        }
-        let files = self
-            .message_files(call, request.files.take().unwrap_or_default())
-            .await?;
-        let (started, target) = if let Some(previous) = prior {
-            let key = previous.creation_key.ok_or_else(|| {
-                AgentToolError::Refused("This request already belongs to another action.".into())
-            })?;
-            let (Some(session), Some(result)) = (previous.target, previous.created) else {
-                let creation = self
-                    .actions
-                    .forks
-                    .creation
-                    .read_creation(key)
-                    .await
-                    .map_err(tool_error)?;
-                return Err(AgentToolError::Refused(match creation {
-                    Some(session) => format!(
-                        "Session {} created · First message not sent",
-                        session.session_id
-                    ),
-                    None => "The previous start could not be confirmed. Check session_list \
-                             before starting another session."
-                        .into(),
-                }));
-            };
-            let target = listing
-                .entries
-                .iter()
-                .find(|entry| {
-                    entry.has_record
-                        && !entry.origin.is_typed_in_terminal()
-                        && entry.id == session.text().as_str()
-                })
-                .ok_or_else(|| {
-                    AgentToolError::Refused("The original session is unavailable.".into())
-                })?;
-            let checkout = previous
-                .checkout
-                .as_deref()
-                .map(serde_json::from_str::<Checkout>)
-                .transpose()
-                .map_err(AgentToolError::failed)?
-                .map(|checkout| FirstCheckout {
-                    folders: Arc::clone(&self.actions.folders),
-                    request: checkout.request,
-                    branch: checkout.branch,
-                    fork_tree: checkout.fork_tree,
-                });
-            (Opening { result, checkout }, target.clone())
-        } else {
-            let source = request
-                .from_session
-                .as_ref()
-                .map(|reference| {
-                    listing.resolve(&call.session_id, reference, CallerReference::AnySession)
-                })
-                .transpose()?;
-            let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
-            let creation = Creation {
-                key: key.clone(),
-                level: super::acting_level(call)?,
-                source,
-                settings: self.start_settings(call, listing, &request).await?,
-            };
-            messages
-                .writer
-                .write(vec![receipts::claim(
-                    id,
-                    call.session_id,
-                    &digest,
-                    Destination::Start(&key),
-                )])
-                .await
-                .map_err(AgentToolError::failed)?;
-            let (started, target) = self
-                .create_start(&Authority::Tool(call), creation, row)
-                .await?;
-            let result = started.result.to_string();
-            let checkout = started
-                .checkout
-                .as_ref()
-                .map(|checkout| {
-                    serde_json::to_string(&Checkout {
-                        request: checkout.request.clone(),
-                        branch: checkout.branch.clone(),
-                        fork_tree: checkout.fork_tree,
-                    })
-                })
-                .transpose()
-                .map_err(AgentToolError::failed)?;
-            messages
-                .writer
-                .write(vec![receipts::created(
-                    id,
-                    &key,
-                    target.hosted_id()?,
-                    &result,
-                    checkout.as_deref(),
-                )])
-                .await
-                .map_err(AgentToolError::failed)?;
-            (
-                Opening {
-                    result,
-                    checkout: started.checkout,
-                },
-                target,
-            )
-        };
-        self.prompt(
-            call,
-            listing,
-            &target,
-            Prompt {
+        let (hold, digest, prior) = match self.submission(call, &request, row).await? {
+            Submission::Replay(answer) => return Ok(answer),
+            Submission::Submit {
                 hold,
                 digest,
-                body: request.message.into_string(),
-                files,
-                wait: request.wait.unwrap_or(false),
-                started: Some(started),
-            },
-            links,
-        )
-        .await
+                prior,
+            } => (hold, digest, prior),
+        };
+        let mut created = prior.as_ref().and_then(|saved| saved.created.clone());
+        let outcome = async {
+            let id = *hold.key();
+            let listing = &self
+                .directory
+                .read_entries()
+                .await
+                .map_err(AgentToolError::failed)?;
+            let messages = &self.actions.messages;
+            if prior.is_none()
+                && let Some(answer) = self
+                    .start_elsewhere(call, listing, &request, id, &digest)
+                    .await?
+            {
+                return Ok(answer);
+            }
+            let files = self
+                .message_files(call, request.files.take().unwrap_or_default())
+                .await?;
+            let (started, target) = if let Some(previous) = prior {
+                let key = previous.creation_key.ok_or_else(|| {
+                    AgentToolError::Refused(
+                        "This request already belongs to another action.".into(),
+                    )
+                })?;
+                let (Some(session), Some(result)) = (previous.target, previous.created) else {
+                    let creation = self
+                        .actions
+                        .forks
+                        .creation
+                        .read_creation(key)
+                        .await
+                        .map_err(tool_error)?;
+                    return Err(AgentToolError::Refused(match creation {
+                        Some(session) => format!(
+                            "Session {} created · First message not sent",
+                            session.session_id
+                        ),
+                        None => "The previous start could not be confirmed. Check session_list \
+                             before starting another session."
+                            .into(),
+                    }));
+                };
+                let target = listing
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.has_record
+                            && !entry.origin.is_typed_in_terminal()
+                            && entry.id == session.text().as_str()
+                    })
+                    .ok_or_else(|| {
+                        AgentToolError::Refused("The original session is unavailable.".into())
+                    })?;
+                let checkout = previous
+                    .checkout
+                    .as_deref()
+                    .map(serde_json::from_str::<Checkout>)
+                    .transpose()
+                    .map_err(AgentToolError::failed)?
+                    .map(|checkout| FirstCheckout {
+                        folders: Arc::clone(&self.actions.folders),
+                        request: checkout.request,
+                        branch: checkout.branch,
+                        fork_tree: checkout.fork_tree,
+                    });
+                (Opening { result, checkout }, target.clone())
+            } else {
+                let source = request
+                    .from_session
+                    .as_ref()
+                    .map(|reference| {
+                        listing.resolve(&call.session_id, reference, CallerReference::AnySession)
+                    })
+                    .transpose()?;
+                let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
+                let creation = Creation {
+                    key: key.clone(),
+                    level: super::acting_level(call)?,
+                    source,
+                    settings: self.start_settings(call, listing, &request).await?,
+                };
+                messages
+                    .writer
+                    .write(vec![receipts::claim(
+                        id,
+                        call.session_id,
+                        &digest,
+                        Destination::Start(&key),
+                    )])
+                    .await
+                    .map_err(AgentToolError::failed)?;
+                let (started, target) = self
+                    .create_start(&Authority::Tool(call), creation, row.as_mut())
+                    .await?;
+                let result = started.result.to_string();
+                created = Some(result.clone());
+                let checkout = started
+                    .checkout
+                    .as_ref()
+                    .map(|checkout| {
+                        serde_json::to_string(&Checkout {
+                            request: checkout.request.clone(),
+                            branch: checkout.branch.clone(),
+                            fork_tree: checkout.fork_tree,
+                        })
+                    })
+                    .transpose()
+                    .map_err(AgentToolError::failed)?;
+                messages
+                    .writer
+                    .write(vec![receipts::created(
+                        id,
+                        &key,
+                        target.hosted_id()?,
+                        &result,
+                        checkout.as_deref(),
+                    )])
+                    .await
+                    .map_err(AgentToolError::failed)?;
+                (
+                    Opening {
+                        result,
+                        checkout: started.checkout,
+                    },
+                    target,
+                )
+            };
+            self.prompt(
+                call,
+                listing,
+                &target,
+                Prompt {
+                    hold,
+                    digest,
+                    body: request.message.into_string(),
+                    files,
+                    wait: request.wait.unwrap_or(false),
+                    started: Some(started),
+                },
+                links,
+            )
+            .await
+        }
+        .await;
+        outcome.map_err(|error| prompt_error(created.as_deref(), error))
     }
 
     /// Resolve model inheritance at the caller. Never export its account, home or checkout.
@@ -621,6 +631,25 @@ impl SessionToolExecutor {
                 Ok((session_lead(&lead.binding), pending))
             })
             .await
+    }
+}
+
+/// Once creation succeeded, a failure to send the first prompt must
+/// still tell the original caller which session was created.
+pub(super) fn prompt_error(created: Option<&str>, error: AgentToolError) -> AgentToolError {
+    let Some(created) = created else { return error };
+    match error {
+        AgentToolError::Denied(words) => AgentToolError::Denied(format!("{created}\n{words}")),
+        AgentToolError::Refused(words) => AgentToolError::Refused(format!("{created}\n{words}")),
+        AgentToolError::Failed(error) => {
+            tracing::warn!(
+                error = error.as_ref() as &(dyn std::error::Error + 'static),
+                "first message admission could not be confirmed"
+            );
+            AgentToolError::Refused(format!(
+                "{created}\nCould not confirm the first message. Check session_list."
+            ))
+        }
     }
 }
 

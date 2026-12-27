@@ -7,7 +7,8 @@ use sidekicks_contracts::session::peer::send::PeerMessage;
 use sidekicks_provider::driver::import::terminal::TerminalInvocation;
 
 use super::{
-    Delivery, SessionMessageService, SessionSendError, State, digest, terminal_message_id,
+    Delivery, SessionMessageService, SessionSendError, State, submission_digest,
+    terminal_message_id,
 };
 
 impl SessionMessageService {
@@ -47,17 +48,17 @@ impl SessionMessageService {
             return Ok(None);
         };
 
+        let tool = if binding.opening.is_some() {
+            start::DESCRIPTION.name
+        } else {
+            DESCRIPTION.name
+        };
         let Some(input) = reader
             .read_terminal_invocation(TerminalInvocation {
                 reference: row.local,
                 conversation: native.clone(),
                 call: call.clone(),
-                tool: if binding.opening.is_some() {
-                    start::DESCRIPTION.name
-                } else {
-                    DESCRIPTION.name
-                }
-                .to_owned(),
+                tool: tool.to_owned(),
             })
             .await?
         else {
@@ -68,13 +69,19 @@ impl SessionMessageService {
             else {
                 return Ok(None);
             };
-            (digest(&request)?, request.message)
+            (
+                submission_digest(tool, row.local, None, Some(provider), &request)?,
+                request.message,
+            )
         } else {
             let Ok(request) = serde_json::from_str::<SessionSendArguments>(input.arguments.get())
             else {
                 return Ok(None);
             };
-            (digest(&request)?, request.message)
+            (
+                submission_digest(tool, row.local, None, Some(provider), &request)?,
+                request.message,
+            )
         };
         if hash != binding.digest {
             return Ok(None);

@@ -6,6 +6,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::tasks::ChildWaitRegistration;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageKind, SessionWaitEnd, SessionWaitWording,
@@ -252,7 +253,7 @@ impl SessionMessageService {
         let standalone = target.message_id.is_none();
         let result = match end {
             SessionWaitEnd::Finished { answer } => {
-                let first = answer.lines().next().unwrap_or_default();
+                let first = answer.split('\n').next().unwrap_or_default();
                 if first.is_empty() {
                     format!("@{name} finished")
                 } else {
@@ -284,10 +285,12 @@ impl SessionMessageService {
             },
             result: Some(result),
             task_answer_start: None,
-            body: if let SessionWaitEnd::Finished { answer } = end {
-                answer.split_once('\n').map(|(_, rest)| rest.to_owned())
-            } else {
-                None
+            body: match end {
+                SessionWaitEnd::Finished { answer } => {
+                    answer.split_once('\n').map(|(_, rest)| rest.to_owned())
+                }
+                SessionWaitEnd::NeedsPerson { what } if !standalone => Some(what.clone()),
+                _ => None,
             },
             failed: matches!(
                 end,
@@ -305,6 +308,12 @@ impl SessionMessageService {
             .append(
                 draft,
                 SessionEventLinkage {
+                    // One indexed link to the original wait result, including
+                    // when the sender repeats its native call after restart.
+                    correlation_id: target.message_id.map(|id| {
+                        FreeFormText::new(id.to_string())
+                            .expect("a message UUID fits in an event link")
+                    }),
                     transactional_prelude: prelude,
                     ..SessionEventLinkage::default()
                 },

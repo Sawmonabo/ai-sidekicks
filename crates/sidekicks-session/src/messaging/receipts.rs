@@ -3,17 +3,20 @@
 use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageOrigin, SessionMessageState, SessionMessageUpdatedPayload,
 };
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::events::session::read::readable_event_sql;
 
 use super::paused_queue::{is_open_send, open_send_statement};
 
@@ -77,6 +80,47 @@ pub fn submission(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
             })
         })
         .optional()
+}
+
+/// Recover the hosted caller's own settled wait. A reused call id alone
+/// cannot name an answer, and a terminal caller has no transcript here.
+pub fn wait_result(
+    reader: &Connection,
+    send: &SessionMessageUpdatedPayload,
+    bound: i64,
+) -> rusqlite::Result<Option<String>> {
+    let (Some(run), Some(tool)) = (send.run_id, &send.tool_call_id) else {
+        return Ok(None);
+    };
+    let row: Option<SessionToolUpdatedPayload> = reader
+        .prepare_cached(&format!(
+            "SELECT payload FROM session_events AS answer
+         WHERE correlation_id=@id AND session_id=@session AND type=@type AND {}
+           AND json_extract(payload, '$.runId')=@run AND json_extract(payload, '$.toolCallId')=@tool
+           AND json_type(payload, '$.messageId') IS NULL
+         ORDER BY sequence LIMIT 1",
+            readable_event_sql("answer")
+        ))?
+        .query_row(
+            rusqlite::named_params! {
+                "@id": &send.message_id,
+                "@session": &send.source_session_id,
+                "@type": SessionEventType::SessionToolUpdated.as_str(),
+                "@read_bound": bound,
+                "@run": run.text().as_str(),
+                "@tool": tool.as_str(),
+            },
+            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
+        )
+        .optional()?;
+    Ok(row.and_then(|row| {
+        let mut result = row.result?;
+        if let Some(body) = row.body {
+            result.push('\n');
+            result.push_str(&body);
+        }
+        Some(result)
+    }))
 }
 
 /// A start reserves before creation. Other sends claim their key with the queued event.

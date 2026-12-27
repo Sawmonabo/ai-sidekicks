@@ -9,6 +9,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{DistributionPath, PathRules, resolve_path_against};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
@@ -40,14 +41,77 @@ pub(super) struct Prompt<'a> {
     pub(super) started: Option<Opening>,
 }
 
+/// Only a first attempt can open a transcript row and resolve a destination.
+pub(super) enum Submission<'a> {
+    Replay(String),
+    Submit {
+        hold: KeyHold<'a, QueueItemId>,
+        digest: String,
+        prior: Option<Box<receipts::Submission>>,
+    },
+}
+
 impl SessionToolExecutor {
+    pub(super) async fn submission<'a>(
+        &'a self,
+        call: &CallbackToolInvocation,
+        request: &impl serde::Serialize,
+        row: &mut Option<SessionToolUpdatedPayload>,
+    ) -> ToolResult<Submission<'a>> {
+        let opening = row.take();
+        super::acting_level(call)?;
+        let messages = &self.actions.messages;
+        let id = message_id(call)?;
+        let hold = messages.submissions.acquire(id).await;
+        let digest = crate::orchestration::session_messages::peers::submission_digest(
+            call.tool_name.as_str(),
+            call.session_id,
+            call.terminal.is_none().then_some(call.run_id),
+            call.terminal.as_ref().map(|terminal| &terminal.provider),
+            request,
+        )
+        .map_err(send_error)?;
+        let prior = messages
+            .local_submission(id, call.session_id, &digest)
+            .await
+            .map_err(send_error)?;
+        if let Some(saved) = prior.as_ref().filter(|prior| prior.admitted) {
+            return messages
+                .replay_tool(id, saved, call.terminal.is_some())
+                .await
+                .map(Submission::Replay)
+                .map_err(|error| {
+                    super::start::prompt_error(saved.created.as_deref(), send_error(error))
+                });
+        }
+        if prior.is_none()
+            && let Some(result) = messages
+                .previous_submission(call.session_id, id, &digest)
+                .await
+                .map_err(send_error)?
+        {
+            return Ok(Submission::Replay(result));
+        }
+        if let Some(opening) = opening {
+            self.write_row(call, opening.clone())
+                .await
+                .map_err(AgentToolError::Failed)?;
+            *row = Some(opening);
+        }
+        Ok(Submission::Submit {
+            hold,
+            digest,
+            prior: prior.map(Box::new),
+        })
+    }
+
     /// Resolve the other session before reading any file or opening a wait.
     pub(in crate::agent_tools) async fn send(
         &self,
         call: &CallbackToolInvocation,
-        listing: &SessionDirectoryListing,
         request: SessionSendArguments,
         links: &mut Vec<CallbackToolSessionLink>,
+        row: &mut Option<SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let wait = request.wait.unwrap_or(false);
         let policy = CallerReference::Refused(if wait {
@@ -55,21 +119,29 @@ impl SessionToolExecutor {
         } else {
             |name| format!("Not sent: {name} is this session.")
         });
-        let messages = &self.actions.messages;
-        let id = message_id(call)?;
-        let hold = messages.submissions.acquire(id).await;
-        let digest = request_digest(call, &request)?;
-        if let Some(previous) = messages
-            .local_submission(id, call.session_id, &digest)
+        let (hold, digest, prior) = match self.submission(call, &request, row).await? {
+            Submission::Replay(answer) => return Ok(answer),
+            Submission::Submit {
+                hold,
+                digest,
+                prior,
+            } => (hold, digest, prior),
+        };
+        let id = *hold.key();
+        let listing = &self
+            .directory
+            .read_entries()
             .await
-            .map_err(send_error)?
-        {
-            return messages
-                .replay_tool(id, &previous, call.terminal.is_some())
-                .await
-                .map_err(send_error);
+            .map_err(AgentToolError::failed)?;
+        if prior.is_some() {
+            return Err(AgentToolError::Refused(
+                "This request already belongs to another action.".into(),
+            ));
         }
-        if let Some(answer) = self.send_elsewhere(call, listing, &request, id).await? {
+        if let Some(answer) = self
+            .send_elsewhere(call, listing, &request, id, &digest)
+            .await?
+        {
             return Ok(answer);
         }
         let target = listing.resolve(&call.session_id, &request.to, policy)?;
@@ -316,25 +388,9 @@ pub(super) fn send_error(error: SessionSendError) -> AgentToolError {
     }
 }
 
-pub(super) fn request_digest(
-    call: &CallbackToolInvocation,
-    request: &impl serde::Serialize,
-) -> ToolResult {
-    let run = call.terminal.is_none().then_some(call.run_id);
-    let provider = call.terminal.as_ref().map(|terminal| &terminal.provider);
-    crate::orchestration::session_messages::peers::digest(&(
-        call.tool_name.as_str(),
-        call.session_id,
-        run,
-        provider,
-        request,
-    ))
-    .map_err(send_error)
-}
-
 // The terminal bridge mints a run for each connection. Only the registered
 // conversation and the provider's tool id survive a repeat of that call.
-pub(super) fn message_id(call: &CallbackToolInvocation) -> ToolResult<QueueItemId> {
+fn message_id(call: &CallbackToolInvocation) -> ToolResult<QueueItemId> {
     if let Some(terminal) = &call.terminal {
         return Ok(
             crate::orchestration::session_messages::peers::terminal_message_id(

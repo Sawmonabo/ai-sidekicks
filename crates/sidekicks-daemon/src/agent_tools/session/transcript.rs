@@ -42,7 +42,11 @@ impl SessionToolExecutor {
             task_answer_start: None,
             failed: false,
         };
-        self.write_row(call, row.clone()).await?;
+        // The previous call can already have an answer. A send writes
+        // this opening only after checking its immutable delivery receipt.
+        if name != send::DESCRIPTION.name && name != start::DESCRIPTION.name {
+            self.write_row(call, row.clone()).await?;
+        }
         Ok(Some(row))
     }
 
@@ -78,7 +82,7 @@ impl SessionToolExecutor {
         self.write_row(call, row).await
     }
 
-    async fn write_row(
+    pub(super) async fn write_row(
         &self,
         call: &CallbackToolInvocation,
         row: SessionToolUpdatedPayload,

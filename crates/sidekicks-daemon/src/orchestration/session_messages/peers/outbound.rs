@@ -246,9 +246,36 @@ impl SessionMessageService {
         let state = if let Some(state) = row.terminal_state {
             state
         } else {
-            self.original(&row).await?.state
+            let send = self.original(&row).await?;
+            if send.waiting {
+                let bound = sidekicks_store::events::session::read::session_read_bound(
+                    &*self.directory.read_damaged_from_sequence,
+                    &local,
+                    None,
+                );
+                let state = send.state;
+                if let Some(answer) = self
+                    .directory
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        sidekicks_session::messaging::receipts::wait_result(reader, &send, bound)
+                            .map_err(SessionSendError::from)
+                    })
+                    .await?
+                {
+                    return Ok(Some(answer));
+                }
+                state
+            } else {
+                send.state
+            }
         };
-        let words = super::super::send::replay_words(state)?;
+        let words = super::super::send::replay_words(state).map_err(|error| match error {
+            SessionSendError::Refused(reason) if row.binding.opening.is_some() => {
+                SessionSendError::Refused(format!("Started session {}. {reason}", row.binding.peer))
+            }
+            other => other,
+        })?;
         Ok(Some(if row.binding.opening.is_some() {
             format!("Started session {}. {words}", row.binding.peer)
         } else {
