@@ -1,6 +1,7 @@
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionProviderCommandList } from "@ai-sidekicks/contracts/session/controls/methods";
+import type { ComposerControl, ControlChoice } from "#renderer/hooks/useComposerControls.js";
 import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { readSlashCommandName } from "../../slash-command-syntax.js";
@@ -12,6 +13,7 @@ export interface CommandScope {
   readonly providerName: ProviderId | undefined;
   readonly section: ProviderSection | undefined;
   readonly list: SessionProviderCommandList | undefined;
+  readonly speed: ComposerControl | undefined;
   readonly exact: ReadonlyMap<string, CommandRow>;
   readonly aliases: ReadonlyMap<string, CommandRow>;
 }
@@ -19,6 +21,7 @@ export interface CommandScope {
 /** Both the picker and Send resolve the original spelling against the latest inventory. */
 export type CommandResolution =
   | { readonly kind: "control"; readonly word: ConsoleWord }
+  | { readonly kind: "speed"; readonly choice: ControlChoice }
   | { readonly kind: "answer"; readonly word: string }
   | { readonly kind: "blocked"; readonly reason: string }
   | { readonly kind: "typed" };
@@ -34,6 +37,7 @@ export function commandScope(
   providerName: ProviderId | undefined,
   section: ProviderSection | undefined,
   list?: SessionProviderCommandList,
+  speed?: ComposerControl,
 ): CommandScope {
   const exact = new Map<string, CommandRow>();
   const aliases = new Map<string, CommandRow>();
@@ -46,7 +50,7 @@ export function commandScope(
         aliases.set(alias, row);
     }
   }
-  return { providerName, section, list, exact, aliases };
+  return { providerName, section, list, speed, exact, aliases };
 }
 
 /** A command's own name takes precedence over an alias on another command. */
@@ -81,7 +85,18 @@ export function resolveCommand(spelling: string, scope: CommandScope): CommandRe
     return { kind: "blocked", reason: "This command isn’t available here" };
   if (route === "answer") return { kind: "answer", word: name };
   const word = local ?? (route === "review" ? "review" : consoleWord(name, section));
-  return word === undefined ? { kind: "typed" } : { kind: "control", word };
+  if (word !== undefined && word !== "fast") return { kind: "control", word };
+  if (word === "fast" && scope.speed?.press) return { kind: "control", word };
+  if (word === undefined && routes?.["fast"] === "serviceTier" && row?.kind !== "command") {
+    const choices = scope.speed?.shortcuts;
+    const choice =
+      choices?.find((entry) => entry.name === spelling) ??
+      choices?.find((entry) => entry.aliases?.includes(spelling));
+    if (choice) return { kind: "speed", choice };
+  }
+  if (word === "fast" || route === "serviceTier")
+    return { kind: "blocked", reason: "This output speed isn’t available for the current model" };
+  return { kind: "typed" };
 }
 
 /** Refuse in place, without invoking a palette action or sending the line as text. */

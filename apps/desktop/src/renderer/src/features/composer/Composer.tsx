@@ -39,7 +39,7 @@ import {
   commandUnavailable,
   resolveCommand,
 } from "./command-list/console/recognizer.js";
-import { applyComposerControl } from "./command-list/console/lead.js";
+import { applyComposerControl, applySpeedCommand } from "./command-list/console/lead.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
 import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
@@ -213,6 +213,7 @@ function ComposerBody({
     ...props,
     draftStore,
     calls: sendCalls,
+    controls,
     staging: files,
     commandLineHandlers,
     commandEnumeration,
@@ -466,7 +467,10 @@ function FirstMessage(
         ? sections.sections.find((candidate) => candidate.provider === props.providerName)
         : undefined;
     const command = spelling
-      ? resolveCommand(spelling, commandScope(props.providerName, section))
+      ? resolveCommand(
+          spelling,
+          commandScope(props.providerName, section, undefined, controls.read("fast")),
+        )
       : undefined;
     const argument = splitFirstWord(text).rest.trim();
     setFailure(undefined);
@@ -483,9 +487,11 @@ function FirstMessage(
       return;
     }
     const action =
-      command?.kind === "control"
-        ? applyComposerControl(controls, command.word, argument)
-        : undefined;
+      command?.kind === "speed"
+        ? applySpeedCommand(command.choice, argument)
+        : command?.kind === "control"
+          ? applyComposerControl(controls, command.word, argument)
+          : undefined;
     if (action !== undefined) {
       const outcome = await action;
       if (draftStore.read(draftId) !== line) return;

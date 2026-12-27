@@ -4,7 +4,9 @@
 use serde::Deserialize;
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
-use sidekicks_contracts::provider::settings::ProviderCommandRoute::{Answer, Unavailable};
+use sidekicks_contracts::provider::settings::ProviderCommandRoute::{
+    Answer, ServiceTier, Unavailable,
+};
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
@@ -24,6 +26,7 @@ use sidekicks_provider::driver::{
 
 use crate::config_read::permission_profiles::SANDBOX_MODE_KEY;
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
+use crate::output_speed::{FLEX, ULTRAFAST};
 use crate::release_notes::release_notes_address;
 use crate::service::registry::CODEX_SWITCHING_HOME_FOLDER;
 use crate::tools::CODEX_BUILT_IN_TOOLS;
@@ -31,6 +34,8 @@ use crate::written_names::CODEX_WRITTEN_NAME_FORMS;
 
 /// The text every Codex release tag starts with, before the release's version.
 pub(crate) const RELEASE_TAG_PREFIX: &str = "rust-v";
+
+const PRIORITY: &str = "priority";
 
 // Codex's release channel, whose answer names the newest release by its tag.
 const CHANNEL_MARKER: LatestVersionMarker = LatestVersionMarker {
@@ -101,6 +106,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // The terminal handles these words locally. A turn with the same text cannot run them.
     command_routes: &[
         ("daybreak", Answer),
+        ("fast", ServiceTier),
+        (PRIORITY, ServiceTier),
+        (FLEX, ServiceTier),
+        (ULTRAFAST, ServiceTier),
         ("presets", Unavailable),
         ("ide", Unavailable),
         ("keymap", Unavailable),
@@ -214,7 +223,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     },
     // Clear the thread tier with null. A single turn uses this value verbatim.
     standard_output_speed: "default",
-    fast_output_speed: Some("priority"),
+    fast_output_speed: Some(PRIORITY),
     // It lists its service tiers on each model of its catalog.
     output_speed_levels: None,
     // Each turn carries the model, effort, service tier and window it runs on.

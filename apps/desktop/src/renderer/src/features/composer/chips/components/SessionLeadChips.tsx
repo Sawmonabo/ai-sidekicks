@@ -256,12 +256,12 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
           : () => heldDraft.setOutputSpeedForTurn(undefined)
       }
       onMode={(mode) =>
-        void changes.write("change mode", () =>
+        changes.write("change mode", () =>
           callDaemon(bridge, "session.mode.update", { sessionId, mode }),
         )
       }
       onPermission={(level) =>
-        void changes.write("change permission level", () =>
+        changes.write("change permission level", () =>
           callDaemon(bridge, "session.permissionLevel.update", { sessionId, level }),
         )
       }

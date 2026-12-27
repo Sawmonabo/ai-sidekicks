@@ -202,11 +202,10 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
         chosen.outputSpeed === undefined || choice === undefined
           ? undefined
           : () => selection.chooseModel({ ...choice, effort }, undefined, chosen.effortToggle),
-      onSpeed: (outputSpeed) => {
-        if (lead !== undefined && choice !== undefined) {
-          selection.choose({ model: choice, outputSpeed });
-        }
-      },
+      onSpeed:
+        lead === undefined || choice === undefined
+          ? undefined
+          : (outputSpeed) => selection.choose({ model: choice, outputSpeed }),
       onMode: (mode) => selection.choose({ sessionMode: mode }),
       onPermission: (level) => selection.choose({ permissionLevel: level }),
       manageProviders: (target) => frameStore.navigate(providerAccountsRoute(target)),

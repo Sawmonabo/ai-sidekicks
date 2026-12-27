@@ -347,6 +347,8 @@ pub enum ProviderCommandRoute {
     Review,
     /// Accept enable and disable alongside the tool server switch's on and off.
     McpAliases,
+    /// Reserve this speed spelling. The current model decides which tiers can be selected.
+    ServiceTier,
 }
 
 /// One provider's section as `provider.list` reads it, one per registered driver: the fixed facts

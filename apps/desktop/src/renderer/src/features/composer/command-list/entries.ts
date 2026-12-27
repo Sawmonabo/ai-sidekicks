@@ -97,6 +97,35 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
   }
   if (providerName === undefined) return commands;
 
+  const tiers: CommandListEntry[] = [];
+  for (const choice of input.speed?.shortcuts ?? []) {
+    if (choice.unlisted) continue;
+    const spellings = [...new Set([choice.name, ...(choice.aliases ?? [])])].filter((word) => {
+      if (!word || /\s/u.test(word)) return false;
+      const match = resolveCommand(word, input);
+      return match.kind === "speed" && match.choice === choice;
+    });
+    const [name, ...aliases] = spellings;
+    if (!name) continue;
+    const index =
+      choice.name === "fast" ? commands.findIndex((entry) => entry.name === "fast") : -1;
+    const fast = commands[index];
+    if (fast) {
+      commands[index] = { ...fast, aliases: [...(fast.aliases ?? []), ...spellings] };
+      continue;
+    }
+    names.add(name);
+    tiers.push({
+      source: "console",
+      commandId: "fast",
+      key: "console:" + name,
+      name,
+      aliases,
+      description: choice.description,
+    });
+  }
+  commands.splice(commands.findIndex((entry) => entry.name === "model") + 1, 0, ...tiers);
+
   const skills: CommandListEntry[] = [];
   const nativeNames = new Set<string>();
   for (const skill of input.skills) {
@@ -147,7 +176,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
     )
       continue;
     const resolution = resolveCommand(entry.name, input);
-    if (resolution.kind === "control" || resolution.kind === "blocked") continue;
+    if (resolution.kind !== "typed" && resolution.kind !== "answer") continue;
     names.add(entry.name);
     commands.push({
       source: "provider",

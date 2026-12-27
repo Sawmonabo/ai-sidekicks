@@ -8,10 +8,17 @@ export interface ControlChoice {
   readonly choose: () => void | Promise<boolean>;
 }
 
+/** An explicit-only shortcut runs when typed but stays out of suggestions. */
+export interface ControlShortcut extends ControlChoice {
+  readonly unlisted?: boolean;
+}
+
 /** A control exposes only the values and actions its current rendering accepts. */
 export interface ComposerControl {
   readonly description?: string;
   readonly choices?: () => readonly ControlChoice[];
+  /** Standalone words offered by this control, including any explicit-only requests. */
+  readonly shortcuts?: readonly ControlShortcut[];
   readonly empty?: string;
   readonly press?: (argument: string) => boolean | Promise<boolean>;
   /** Providers can accept new effort levels before they appear in their catalog. */

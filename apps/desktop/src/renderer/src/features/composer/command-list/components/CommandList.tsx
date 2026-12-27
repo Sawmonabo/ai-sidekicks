@@ -4,10 +4,14 @@ import type {
   SessionCommandChoice,
   SessionServerPrompt,
 } from "@ai-sidekicks/contracts/session/controls/methods";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useContext, useRef, useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { useBindComposerControls, useControlChoices } from "#renderer/hooks/useComposerControls.js";
+import {
+  ComposerControlsContext,
+  useBindComposerControls,
+  useControlChoices,
+} from "#renderer/hooks/useComposerControls.js";
 import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { commandScope, resolveCommand } from "../console/recognizer.js";
@@ -139,7 +143,9 @@ function CommandPicker(
     reading.phase === "served" && reading.list.sessionId === target?.sessionId
       ? reading.list
       : undefined;
-  const scope = commandScope(props.providerName, props.section, list);
+  const controls = useContext(ComposerControlsContext);
+  const speed = controls?.read("fast");
+  const scope = commandScope(props.providerName, props.section, list, speed);
   const spelling = readSlashCommandName(text);
   const resolved =
     prefix === undefined || spelling === undefined ? undefined : resolveCommand(spelling, scope);
@@ -260,6 +266,9 @@ function CommandPicker(
   const pick = (entry: CommandListEntry, completeOnly: boolean): void => {
     if (
       draftStore.read(draftKey)?.text !== text ||
+      (entry.source === "console" &&
+        entry.commandId === "fast" &&
+        controls?.read("fast") !== speed) ||
       (target && commandEnumeration.snapshot() !== reading)
     )
       return;

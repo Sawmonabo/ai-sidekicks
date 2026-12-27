@@ -6,6 +6,7 @@ import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProv
 import type { ComposerTarget } from "../../target.js";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandExecutor } from "../../types.js";
 import type { ConsoleCommandPredicate } from "../../draft-line/send/resolutions.js";
@@ -29,11 +30,17 @@ export function useCommandHandling(options: {
   readonly route: AppRoute;
   readonly readTarget: () => ComposerTarget | undefined;
   readonly commandEnumeration: ProviderCommandEnumeration;
+  readonly controls?: ComposerControls | undefined;
   readonly commandLineHandlers: ComposerCommandLineHandlers;
 }): CommandHandling {
   const { route, commandLineHandlers, commandEnumeration, readTarget } = options;
   const sections = useContext(ProviderSectionsContext)?.state;
-  const providerRef = useLatestRef({ readTarget, sections, commandEnumeration });
+  const providerRef = useLatestRef({
+    readTarget,
+    sections,
+    commandEnumeration,
+    controls: options.controls,
+  });
   const resolve = useCallback(
     (name: string): CommandResolution => {
       const current = providerRef.current;
@@ -48,7 +55,10 @@ export function useCommandHandling(options: {
         state.phase === "served" && state.list.sessionId === target?.sessionId
           ? state.list
           : undefined;
-      const result = resolveCommand(name, commandScope(providerName, section, list));
+      const result = resolveCommand(
+        name,
+        commandScope(providerName, section, list, current.controls?.read("fast")),
+      );
       // Opening a new session must not swallow an exact custom /new on a pending read.
       if (name === "new" && target && !list)
         return { kind: "blocked", reason: "Wait for this session’s commands to load" };

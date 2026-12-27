@@ -26,6 +26,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { WORKFLOW_COMMAND_ROOT, WORKFLOW_COMMAND_TITLE } from "../workflow/grammar.js";
 import { workflowStartOperationsOver } from "../workflow/start-from-line.js";
 import { sessionActions } from "./session.js";
+import { applySpeedCommand } from "./lead.js";
 import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 
 /**
@@ -50,6 +51,8 @@ export function createConsoleCommandExecutor(options: {
     const result = options.resolve?.(line.commandName);
     if (result?.kind === "blocked") return commandUnavailable(line.commandName, result.reason);
     if (result?.kind === "typed") return { status: "send-as-typed" };
+    if (result?.kind === "speed")
+      return applySpeedCommand(result.choice, splitFirstWord(line.text).rest.trim());
     const commands = options.readCommands();
     const name = result?.word ?? line.commandName;
     const command =

@@ -2,7 +2,9 @@ import { availableLevels, LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
 import { usePersistent, type AlternativeMenu } from "./usePersistent.js";
 import {
   useBindComposerControls,
+  type ComposerControl,
   type ControlChoice,
+  type ControlShortcut,
 } from "#renderer/hooks/useComposerControls.js";
 import { Menu } from "@base-ui/react/menu";
 import type { ReactNode } from "react";
@@ -61,10 +63,10 @@ export interface LeadControlsProps {
     | undefined;
   readonly onModel: (model: ModelTarget, isCurrent: boolean) => SelectionResult;
   readonly onEffort: ((level: string) => SelectionResult) | undefined;
-  readonly onSpeed: (speed: string) => void;
+  readonly onSpeed: ((speed: string) => void) | undefined;
   readonly onClearSpeed?: (() => void) | undefined;
-  readonly onMode: (mode: SessionMode) => void;
-  readonly onPermission: (level: PermissionLevel) => void;
+  readonly onMode: (mode: SessionMode) => SelectionResult;
+  readonly onPermission: (level: PermissionLevel) => SelectionResult;
   readonly outputSpeed: string | undefined;
   readonly outputSpeedName?: string | undefined;
   readonly options?: {
@@ -92,7 +94,7 @@ export interface LeadControlsProps {
 
 /** A draft or session's model, effort, speed, mode and permissions as its reads arrive. */
 export function LeadControls(props: LeadControlsProps): React.JSX.Element {
-  const { onEffort, disabled, permissionLevel, sessionMode, resolved, model } = props;
+  const { onEffort, onSpeed, disabled, permissionLevel, sessionMode, resolved, model } = props;
   const effort = props.effort ?? "auto";
   const isPlan = sessionMode === "plan";
   const options = props.options;
@@ -110,8 +112,8 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   const selectedSpeed = speeds?.find(({ id }) => id === speed);
   const speedWord = selectedSpeed?.name ?? props.outputSpeedName ?? speed ?? "Standard";
   const clearSpeed = selectedSpeed === undefined ? props.onClearSpeed : undefined;
-  const nextSpeed =
-    speed !== undefined && (selectedSpeed === undefined || speed === fast?.id) ? standard : fast;
+  const nextSpeed = selectedSpeed === undefined || speed === fast?.id ? standard : fast;
+  const speedControl = outputSpeedControl(props, standard?.id, fast?.id, speed);
   const persistent = usePersistent(
     props,
     (provider, row) => modelChoice(props, provider, row).target,
@@ -169,22 +171,10 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           plan: {
             press: (argument) => {
               if (argument !== "" || sessionMode === undefined) return false;
-              props.onMode(isPlan ? "build" : "plan");
-              return true;
+              return props.onMode(isPlan ? "build" : "plan") ?? true;
             },
           },
-          fast: {
-            press: (argument) => {
-              if (onEffort === undefined || standard === undefined || fast === undefined)
-                return false;
-              if (argument !== "" && argument !== "on" && argument !== "off") return false;
-              const requested =
-                argument === "on" ? fast : argument === "off" ? standard : nextSpeed;
-              if (requested === undefined) return false;
-              props.onSpeed(requested.id);
-              return true;
-            },
-          },
+          fast: speedControl,
         },
   );
   const nextEffort = props.pending?.pendingAxes.effort;
@@ -242,19 +232,19 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           icon="bolt"
           word={speedWord}
           value={speed}
-          disabled={disabled || onEffort === undefined}
+          disabled={disabled || onSpeed === undefined}
         >
           {speeds.map(({ id, name }) => (
-            <Choice key={id} value={id} word={name} choose={() => props.onSpeed(id)} />
+            <Choice key={id} value={id} word={name} choose={() => onSpeed?.(id)} />
           ))}
         </ChoiceMenu>
       ) : (
         <SpeedChip
           model={model}
           word={speedWord}
-          disabled={disabled || (onEffort === undefined && clearSpeed === undefined)}
+          disabled={disabled || (onSpeed === undefined && clearSpeed === undefined)}
           onToggle={
-            clearSpeed ?? (nextSpeed === undefined ? undefined : () => props.onSpeed(nextSpeed.id))
+            clearSpeed ?? (nextSpeed === undefined ? undefined : () => onSpeed?.(nextSpeed.id))
           }
           reset={clearSpeed !== undefined}
         />
@@ -270,7 +260,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
               type="button"
               className="meridian-composer-chip"
               disabled={disabled}
-              onClick={() => props.onMode(isPlan ? "build" : "plan")}
+              onClick={() => void props.onMode(isPlan ? "build" : "plan")}
             >
               {content}
             </button>
@@ -302,7 +292,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
                   reason ?? (sandbox ? resolved.additionalWritableFolders.join("\n") : undefined)
                 }
                 hasWaitingChange={level === permissionLevel && props.isLevelWaiting}
-                choose={() => props.onPermission(level)}
+                choose={() => void props.onPermission(level)}
               />
             );
           })}
@@ -314,6 +304,47 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
 
 type ModelTarget = Omit<LastLeadModel, "effort">;
 type SelectionResult = void | Promise<boolean>;
+
+function outputSpeedControl(
+  props: LeadControlsProps,
+  standard: string | undefined,
+  fast: string | undefined,
+  current: string | undefined,
+): ComposerControl {
+  const { model, onSpeed, provider } = props;
+  if (!onSpeed || !standard || !model || !provider) return {};
+  const toggle = (id: string) => onSpeed(current === id ? standard : id);
+  const shortcuts: ControlShortcut[] = [];
+  if (props.sectionOf(provider).commandRoutes?.["fast"] === "serviceTier") {
+    for (const level of model.outputSpeedLevels ?? []) {
+      if (level.kind === "standard") continue;
+      const { id, name } = level;
+      shortcuts.push({
+        name:
+          /\s/u.test(name) || (level.kind !== "fast" && name.toLowerCase() === "fast")
+            ? id
+            : name.toLowerCase(),
+        aliases: [id],
+        description: current === id ? "Use standard output speed" : `Use ${name} output speed`,
+        choose: () => toggle(id),
+      });
+    }
+    const unlisted = model.unlistedOutputSpeed;
+    if (unlisted !== undefined)
+      shortcuts.push({ name: unlisted, unlisted: true, choose: () => toggle(unlisted) });
+  }
+  if (!fast) return { shortcuts };
+  return {
+    shortcuts,
+    press: (argument) => {
+      if (argument === "") toggle(fast);
+      else if (argument === "on") onSpeed(fast);
+      else if (argument === "off") onSpeed(standard);
+      else return false;
+      return true;
+    },
+  };
+}
 
 function pendingWords(
   pending: AgentBindingSwitchPending | undefined,

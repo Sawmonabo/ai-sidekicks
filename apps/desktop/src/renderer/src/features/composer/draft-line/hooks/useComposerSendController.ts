@@ -7,6 +7,7 @@
 import { useCallback } from "react";
 
 import type { Clock } from "#renderer/lib/clock.js";
+import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
@@ -28,6 +29,7 @@ export type ComposerSendControllerInput = ComposerProps & {
   readonly calls: ComposerSendCalls;
   /** The commands the line runs, such as `/workflow run <name>` and `/compact`. */
   readonly commandEnumeration: ProviderCommandEnumeration;
+  readonly controls?: ComposerControls;
   readonly commandLineHandlers: ComposerCommandLineHandlers;
   /** What rides with the words, which the send carries. */
   readonly heldDraft: ComposerHeldDraft;
@@ -48,6 +50,7 @@ export function useComposerSendController(
     route: input.route,
     commandLineHandlers: input.commandLineHandlers,
     commandEnumeration: input.commandEnumeration,
+    controls: input.controls,
   });
   const clock = useClock();
   const controller = useSendController({

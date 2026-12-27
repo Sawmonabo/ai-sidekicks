@@ -1,8 +1,17 @@
-import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
+import type { ComposerControls, ControlChoice } from "#renderer/hooks/useComposerControls.js";
 import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
 import type { CommandOutcome } from "../../types.js";
-import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
+import { commandUnavailable, CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import { CONSOLE_WORDS } from "./words.js";
+
+/** A named tier toggles only itself and never accepts extra text. */
+export async function applySpeedCommand(
+  choice: ControlChoice,
+  argument: string,
+): Promise<CommandOutcome> {
+  if (argument !== "") return commandUnavailable(choice.name, "Use this speed without arguments");
+  return (await choice.choose()) === false ? { status: "not-run" } : { status: "applied" };
+}
 
 /** Drafts and live sessions keep refused controls on the line. A cancelled menu or a failed
  * write has its own presentation. Only an accepted action clears the command. */
@@ -17,6 +26,8 @@ export function applyComposerControl(
       accepted ? { status: "applied" } : { status: "not-run" },
     );
   }
+  if (name === "fast" || name === "level" || name === "plan")
+    return Promise.resolve(commandUnavailable(name));
   if (name !== "model" && name !== "effort" && name !== "persistent") return undefined;
   const cause =
     name === "persistent" && argument !== ""
