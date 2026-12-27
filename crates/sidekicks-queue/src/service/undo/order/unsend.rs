@@ -163,7 +163,7 @@ impl UndoService {
             *draft_files = taken.files;
         }
         if let Err(error) = self
-            .finish(identity, taken.target, taken.sequence, &mut outcome)
+            .finish(identity, taken.target, taken.sequence, &mut outcome, None)
             .await
         {
             // The cut already owns its receipt and draft. A retry can finish that receipt.

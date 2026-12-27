@@ -375,6 +375,7 @@ impl UndoSteps for RecordingSteps {
         _target: SessionRestoreTarget,
         _sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
+        _resend_failure: Option<QueueError>,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
             self.take(Step::Unstage);

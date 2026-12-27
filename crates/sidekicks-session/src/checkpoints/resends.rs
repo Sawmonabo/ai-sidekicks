@@ -192,12 +192,12 @@ pub fn unstage_resend_statement(session_id: SessionId, undo_key: &ClientUuid) ->
     }
 }
 
-/// Every resend kept and not yet returned, oldest first. Fails as SQLite does, or when a stored
-/// column does not read.
+/// Only unsent edits go back into the draft at startup. Keep exact evidence
+/// of admission until completion can retire it alongside the restore result.
 pub fn read_staged_resends(connection: &Connection) -> rusqlite::Result<Vec<StagedResend>> {
     connection
         .prepare_cached(&format!(
-            "{} ORDER BY created_at, rowid",
+            "{} AND NOT {SENT} ORDER BY created_at, rowid",
             *STAGED_RESENDS_SQL
         ))?
         .query_map([], staged_row)?

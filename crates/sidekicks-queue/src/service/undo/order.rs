@@ -268,6 +268,7 @@ trait UndoSteps: Sync {
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
+        resend_failure: Option<QueueError>,
     ) -> BoxFuture<'a, Result<(), QueueError>>;
 
     fn may_restart(reach: &Self::Reach) -> bool;
@@ -471,19 +472,23 @@ async fn run_undo<Steps: UndoSteps>(
         steps.unstage_resend(session_id, undo_key).await?;
     }
     let selected = progress.selected;
-    let outcome = held?.outcome;
-    let mut outcome = outcome::after_release(session_id, outcome, is_resent, released);
-    if matches!(
-        outcome,
-        SessionRestoreOutcome::RestoreFinished { .. }
-            | SessionRestoreOutcome::ResendUnapplied { .. }
-    ) {
+    let mut outcome = held?.outcome;
+    let resend_failure = match released {
+        Ok(()) => None,
+        Err(error) if is_resent => Some(error),
+        Err(error) => {
+            tracing::error!(%session_id, %error, "opening the lead's next turn after an undo failed");
+            None
+        }
+    };
+    if matches!(outcome, SessionRestoreOutcome::RestoreFinished { .. }) {
         steps
             .finish(
                 identity,
                 request.target.clone(),
                 selected.expect("a completed restore read its point"),
                 &mut outcome,
+                resend_failure,
             )
             .await?;
     }

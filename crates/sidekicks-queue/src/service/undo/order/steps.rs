@@ -19,8 +19,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::checkpoints::resends::{
-    read_staged_resend, return_staged_resend_statements, stage_resend_statement,
-    unstage_resend_statement,
+    is_resend_returned, read_staged_resend, return_staged_resend_statements,
+    stage_resend_statement, unstage_resend_statement,
 };
 use sidekicks_session::checkpoints::restore_cuts::{
     FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement,
@@ -95,6 +95,7 @@ impl UndoSteps for UndoService {
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
+        resend_failure: Option<QueueError>,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
             let session_id = identity.session_id;
@@ -107,7 +108,7 @@ impl UndoSteps for UndoService {
             }
             let damaged = Arc::clone(&self.queue.read_damaged_from_sequence);
             let key = identity.key.clone();
-            let (target, snapshot_name, staged) = self
+            let (target, snapshot_name, staged, failed) = self
                 .queue
                 .pool
                 .read(ReadLength::Short, move |reader| {
@@ -149,9 +150,26 @@ impl UndoSteps for UndoService {
                         return Err(QueueError::from(unreadable()));
                     };
                     let staged = read_staged_resend(reader, session_id, &key)?;
-                    Ok::<_, QueueError>((target, name, staged))
+                    // An admission can survive a failed post-send read or a
+                    // restart. Only a still-unsent edit can be reported failed.
+                    let failed = match resend_failure {
+                        Some(error) => match &staged {
+                            Some(edit) if !edit.is_sent => Some(error),
+                            Some(_) => None,
+                            None if is_resend_returned(reader, session_id, &key)? => None,
+                            None => return Err(error),
+                        },
+                        None => None,
+                    };
+                    Ok::<_, QueueError>((target, name, staged, failed))
                 })
                 .await?;
+            if let Some(error) = failed {
+                *outcome = SessionRestoreOutcome::ResendUnapplied {
+                    code: super::outcome::queue_refusal(&error),
+                    reason: super::reason_of(&error),
+                };
+            }
             let receipt = SessionRestoreCompletedPayload {
                 session_id,
                 target,
