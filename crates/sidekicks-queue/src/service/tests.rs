@@ -531,6 +531,7 @@ fn queue_over(
     );
     record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
     let provider_sessions = test_provider_sessions(
+        home.path(),
         Arc::clone(&pool),
         Arc::clone(&log.service),
         Arc::clone(&log.writer),

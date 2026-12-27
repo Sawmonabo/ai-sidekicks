@@ -98,7 +98,7 @@ impl SeedManifest {
             .ok_or(PlanError::SeedMismatch)?;
         if let QueueItemBody::PlanMessage {
             plan_message,
-            text: PlanPrompt::Seed { markdown, .. },
+            text: PlanPrompt::Seed { markdown },
             is_retry,
         } = item.body
             && (is_retry || item.client_idempotency_key.as_ref() == Some(&self.key))

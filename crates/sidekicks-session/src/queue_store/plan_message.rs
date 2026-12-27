@@ -1,5 +1,6 @@
 //! The private prompt on a plan message and the predicate that finds its queue item.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, named_params};
@@ -11,13 +12,14 @@ use sidekicks_contracts::run::queue::{
     MessageContent, MessageText, PlanMessage, PlanMessageKind, QueueItemState,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::TextError;
 use sidekicks_ipc::domain_error::DomainError;
 
 use super::{COLUMNS, QUEUE_ORDER, QueueItemReader, QueueItemRecord, record_of};
 use crate::create::hand_off::SessionHandOff;
 
-/// The provider's instruction. The seed keeps its Markdown separate from the pointer
-/// so compaction can restore just the plan without parsing or rewriting it again.
+/// Queue only the prepared instruction. A restored data folder or a guest mount
+/// can move between attempts. Resolve the transcript pointer at delivery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum PlanPrompt {
@@ -27,8 +29,6 @@ pub enum PlanPrompt {
     Seed {
         /// The plan as sent to the destination.
         markdown: SeedMarkdown,
-        /// The sentence naming the planning transcript.
-        pointer: MessageContent,
     },
 }
 
@@ -42,21 +42,22 @@ pub enum SeedMarkdown {
     Crossing(MessageText),
 }
 
-impl PlanPrompt {
-    /// Renders the same provider message on the opening and every retry.
-    pub fn provider_words(&self) -> MessageText {
-        match self {
-            Self::Build(words) => words.clone().into(),
-            Self::Seed {
-                markdown: SeedMarkdown::Original(plan) | SeedMarkdown::Crossing(plan),
-                pointer,
-            } => MessageText::new(format!(
-                "Implement the following plan:\n\n{}\n\n{}",
-                plan.as_str(),
-                pointer.as_str()
-            ))
-            .expect("the fixed opening and both checked fields contain no NUL"),
-        }
+impl SeedMarkdown {
+    /// Add the receiving provider's current path after the prepared text. Reject
+    /// invalid transcript paths instead of altering the queued plan on a retry.
+    pub fn provider_words(&self, transcript_file: &Path) -> Result<MessageText, TextError> {
+        let (Self::Original(plan) | Self::Crossing(plan)) = self;
+        let pointer = MessageContent::new(format!(
+            "If you need specific details from the planning conversation \
+             (like exact code snippets, error messages, or content you generated), read its whole \
+             transcript, one plain file at `{}`, with your file tools.",
+            transcript_file.display(),
+        ))?;
+        MessageText::new(format!(
+            "Implement the following plan:\n\n{}\n\n{}",
+            plan.as_str(),
+            pointer.as_str()
+        ))
     }
 }
 

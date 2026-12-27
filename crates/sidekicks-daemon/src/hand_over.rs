@@ -18,14 +18,13 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_artifact::attachment_resolver::read_manifest_file_name;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    AtomicWriteError, HeldFolder, HeldTemporary, Spawner, create_missing_private_folders,
+    AtomicWriteError, HeldFolder, HeldTemporary, create_missing_private_folders,
 };
-use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 use sidekicks_provider::hand_over::canonical_transcript::{
     CanonicalToolResultOutcome, CanonicalToolResultProvenance, CanonicalTranscriptFoldError,
     CanonicalTranscriptRole, CanonicalTranscriptSegment, shown_tool_result_body,
@@ -33,7 +32,6 @@ use sidekicks_provider::hand_over::canonical_transcript::{
 use sidekicks_provider::hand_over::session_transcript::{
     SessionTranscriptError, SessionTranscriptSink, stream_session_transcript,
 };
-use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::publish_without_replacing::require_published_file;
@@ -47,12 +45,8 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionLogReadError, readable_event_sql, session_read_bound,
 };
-use sidekicks_workspace::wsl::distribution_place;
 
 pub(crate) mod brief;
-
-/// The planning transcript's file name in the fresh session's storage folder.
-pub(crate) const PLANNING_TRANSCRIPT_FILE_NAME: &str = "planning-transcript.txt";
 
 // How many random bytes name one attempt's temporary file.
 const ATTEMPT_NAME_BYTES: usize = 8;
@@ -248,38 +242,6 @@ impl TranscriptFileWriter {
             .await
             .map_err(TranscriptFileError::Check)?;
         Ok(file_path)
-    }
-
-    /// The fresh session's transcript pointer, in its provider's filesystem.
-    /// Fails if that distribution or its shared storage is unavailable.
-    pub(crate) async fn planning_transcript_path(
-        &self,
-        fresh_session_id: SessionId,
-        spawner: &Spawner,
-        provider: &ProviderDescriptor,
-        place: Option<&Place>,
-    ) -> Result<PathBuf, TranscriptPathError> {
-        let path = self.file_path(&fresh_session_id, PLANNING_TRANSCRIPT_FILE_NAME);
-        self.provider_path(&path, spawner, provider, place).await
-    }
-
-    // Only the pointer changes. Recovery must not boot a distribution or
-    // fall back to a Windows address when the selected mount is unavailable.
-    async fn provider_path(
-        &self,
-        path: &Path,
-        spawner: &Spawner,
-        provider: &ProviderDescriptor,
-        place: Option<&Place>,
-    ) -> Result<PathBuf, TranscriptPathError> {
-        let Some(distribution) = distribution_place(place) else {
-            return Ok(path.to_owned());
-        };
-        let home = prepare_home(spawner, GuestTarget::Running(distribution), provider, None)
-            .await
-            .map_err(TranscriptPathError)?;
-        home.mounted_path(&self.data_folder, path)
-            .map_err(TranscriptPathError)
     }
 
     // The file `file_name` in `storage_session_id`'s storage folder.

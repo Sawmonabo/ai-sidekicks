@@ -19,7 +19,6 @@ use sidekicks_contracts::plan::{PlanHandOffStep, PlanState};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::{PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdict, PlanVerdictAnswer,
 };
@@ -28,7 +27,7 @@ use sidekicks_queue::service::RunQueue;
 use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
-use sidekicks_session::queue_store::plan_message::require_seed_destination;
+use sidekicks_session::queue_store::plan_message::{PlanPrompt, require_seed_destination};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::run_statement;
@@ -53,8 +52,6 @@ pub(crate) struct PlanHandOffDeps {
     pub(crate) creation: Arc<SessionCreation>,
     /// The run queue, which sends the seed.
     pub(crate) queue: Arc<RunQueue>,
-    /// Resolves the receiving distribution's existing mount for the transcript.
-    pub(crate) spawner: Spawner,
     /// Writes the planning transcript's file into the fresh session.
     pub(crate) transcripts: TranscriptFileWriter,
     /// Gathers the planning session's names for a seed that crosses to another provider.
@@ -73,7 +70,6 @@ pub(crate) struct PlanHandOff {
     /// Creates sessions and validates new hand-off destinations.
     pub(super) creation: Arc<SessionCreation>,
     queue: Arc<RunQueue>,
-    spawner: Spawner,
     transcripts: TranscriptFileWriter,
     names: WriterVocabularyReader,
     reads: Arc<DatabaseReadPool>,
@@ -110,7 +106,6 @@ impl PlanHandOff {
             verdicts,
             creation,
             queue,
-            spawner,
             transcripts,
             names,
             reads,
@@ -121,7 +116,6 @@ impl PlanHandOff {
             verdicts,
             creation,
             queue,
-            spawner,
             transcripts,
             names,
             reads,
@@ -217,7 +211,7 @@ impl PlanHandOff {
 
     // Sends `hand_off`'s seed into its fresh session under the hand-off's key, unless an item is
     // already queued under it: the plan's text, cleaned of the planning provider's words when the
-    // fresh session runs on another, and the pointer at the planning transcript's file.
+    // fresh session runs on another. The opening adds the pointer from the current data root.
     async fn send_seed(
         &self,
         hand_off: &SessionHandOff,
@@ -245,15 +239,6 @@ impl PlanHandOff {
             .seed_destination(fresh_session_id, bound)
             .await?;
         require_seed_destination(Some(hand_off), &message, &destination.provider)?;
-        let transcript = self
-            .transcripts
-            .planning_transcript_path(
-                fresh_session_id,
-                &self.spawner,
-                self.providers.descriptor(&destination.provider)?,
-                destination.place.as_ref(),
-            )
-            .await?;
         let crossing = if destination.provider == planning.provider {
             None
         } else {
@@ -270,7 +255,9 @@ impl PlanHandOff {
                     .await?,
             )
         };
-        let seed = compose_seed(&text, &transcript, crossing.as_ref())?;
+        let seed = PlanPrompt::Seed {
+            markdown: compose_seed(&text, crossing.as_ref())?,
+        };
         let (completion, mut linkage) = PlanVerdicts::hand_off_completion(hand_off);
         linkage.transactional_prelude.extend(destination.guards);
         self.queue

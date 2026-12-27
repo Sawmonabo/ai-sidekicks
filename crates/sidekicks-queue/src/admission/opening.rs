@@ -35,6 +35,7 @@ use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
+use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
@@ -80,12 +81,20 @@ struct OpeningsTable {
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     id: QueueItemId,
-    seed: Option<PlanMessage>,
-    /// The item the driver receives.
-    pub(super) item: RunOpeningItem,
+    /// Only the lead resolves a queued seed, on its actual receiving filesystem.
+    pub(super) item: OpeningItem,
     /// The same one-turn selection the driver receives and the engine compares.
     pub(super) output_speed_for_turn: Option<ProviderToken>,
     workspace_id: Option<WorkspaceId>,
+}
+
+/// Keep hand-off text private until its recipient and transcript have been verified.
+#[derive(Clone)]
+pub(super) enum OpeningItem {
+    /// An ordinary message, a plan build or a review.
+    Ready(RunOpeningItem),
+    /// The original plan identity and the prepared private prompt.
+    Seed(PlanMessage, PlanPrompt),
 }
 
 // A daemon turn's run that got no place at the memory gate: it waited past the delivery timeout,
@@ -406,7 +415,8 @@ impl QueueAdmission {
                             hand_over.map(|pending| pending.brief.as_ref()),
                         )
                     });
-                    let carries_seed_or_brief = opening.seed.is_some() || hand_over.is_some();
+                    let carries_seed_or_brief =
+                        matches!(opening.item, OpeningItem::Seed(..)) || hand_over.is_some();
                     let started = admission
                         .start_driver(session_id, run_id, driver, opening, target, None)
                         .await;
@@ -467,7 +477,6 @@ impl QueueAdmission {
     ) -> Result<OpeningAnswer, QueueError> {
         let DriverOpening {
             id: opening_id,
-            seed,
             item,
             output_speed_for_turn,
             ..
@@ -488,12 +497,29 @@ impl QueueAdmission {
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(turn_in_flight());
         }
-        let is_seed = seed.is_some();
-        if let Some(seed) = seed {
-            let (target, _) = binding.ok_or_else(turn_in_flight)?;
-            self.check_seed(session_id, seed, &target.lead.binding.provider_name)
-                .await?;
-        }
+        let sessions = &self.deps.provider_sessions;
+        let (item, checked_seed) = match item {
+            OpeningItem::Ready(item) => (item, None),
+            OpeningItem::Seed(seed, prompt) => {
+                let (target, _) = binding.ok_or_else(turn_in_flight)?;
+                let (content, place) = sessions
+                    .seed_words(
+                        session_id,
+                        &target.lead.binding.provider_name,
+                        &seed,
+                        &prompt,
+                    )
+                    .await?;
+                (
+                    RunOpeningItem::Message {
+                        content,
+                        attachments: Vec::new(),
+                        skills: Vec::new(),
+                    },
+                    Some((seed, place)),
+                )
+            }
+        };
         let target = binding.map(|(target, brief)| match brief {
             Some(_) => OpeningTarget::HandOver(target, recovery),
             None => OpeningTarget::Admitted(target),
@@ -522,6 +548,16 @@ impl QueueAdmission {
             None => (self.read_run_agent(session_id, run_id).await?, None),
         };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
+        if let Some((seed, place)) = &checked_seed {
+            let receiver = &selection.ok_or_else(turn_in_flight)?.provider_name;
+            if sessions.seed_place(session_id, seed, receiver).await? != *place {
+                return Err(ProviderSessionError::Compose {
+                    session_id,
+                    cause: "the plan destination moved during opening".into(),
+                }
+                .into());
+            }
+        }
         let params = StartRunParams {
             run_id,
             opening: RunOpening {
@@ -553,7 +589,7 @@ impl QueueAdmission {
             driver,
             Arc::clone(&self.deps.provider_sessions),
             params,
-            is_seed,
+            checked_seed.is_some(),
             recovery,
         )
         .await
@@ -565,12 +601,11 @@ impl DriverOpening {
     pub(super) fn for_brief() -> Self {
         Self {
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
-            seed: None,
-            item: RunOpeningItem::Message {
+            item: OpeningItem::Ready(RunOpeningItem::Message {
                 content: MessageText::new(String::new()).expect("an empty message has no NUL"),
                 attachments: Vec::new(),
                 skills: Vec::new(),
-            },
+            }),
             output_speed_for_turn: None,
             workspace_id: None,
         }
@@ -581,18 +616,24 @@ impl DriverOpening {
     pub(super) fn of(opening: &QueueItemRecord) -> Option<Self> {
         let item = match &opening.body {
             QueueItemBody::Message(message) => return Some(Self::of_message(opening.id, message)),
-            QueueItemBody::Review { target } => RunOpeningItem::Review { target: *target },
+            QueueItemBody::Review { target } => {
+                OpeningItem::Ready(RunOpeningItem::Review { target: *target })
+            }
             QueueItemBody::Compaction {} => return None,
-            // A plan message opens its run as a message of its words alone.
-            QueueItemBody::PlanMessage { text, .. } => RunOpeningItem::Message {
+            QueueItemBody::PlanMessage {
+                text: PlanPrompt::Build(words),
+                ..
+            } if !opening.body.is_hand_off_seed() => OpeningItem::Ready(RunOpeningItem::Message {
                 attachments: Vec::new(),
                 skills: Vec::new(),
-                content: text.provider_words(),
-            },
+                content: words.clone().into(),
+            }),
+            QueueItemBody::PlanMessage {
+                plan_message, text, ..
+            } => OpeningItem::Seed(plan_message.clone(), text.clone()),
         };
         Some(Self {
             id: opening.id,
-            seed: opening.body.hand_off_seed().cloned(),
             item,
             output_speed_for_turn: None,
             workspace_id: None,
@@ -605,12 +646,11 @@ impl DriverOpening {
     pub(super) fn of_message(id: QueueItemId, message: &QueueMessageBody) -> Self {
         Self {
             id,
-            seed: None,
-            item: RunOpeningItem::Message {
+            item: OpeningItem::Ready(RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),
                 content: message.provider_words().clone(),
-            },
+            }),
             output_speed_for_turn: message.output_speed_for_turn.clone(),
             workspace_id: message.workspace_id,
         }

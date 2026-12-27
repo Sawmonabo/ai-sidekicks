@@ -140,6 +140,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     });
     let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
     let provider_sessions = test_provider_sessions(
+        database.path().parent().expect("the database has a folder"),
         Arc::clone(&pool),
         Arc::clone(&log.service),
         Arc::clone(&log.writer),

@@ -6,21 +6,12 @@
 //! whole. The pointer is added after that, so nothing rewrites it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
-use sidekicks_contracts::run::queue::{MessageContent, MessageText};
+use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::wire::text::TextError;
-use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
+use sidekicks_session::queue_store::plan_message::SeedMarkdown;
 
 pub(crate) mod writer_vocabulary;
-
-/// The pointer sentence up to the transcript file's absolute path.
-const POINTER_BEFORE_PATH: &str = "If you need specific details from the planning conversation \
-     (like exact code snippets, error messages, or content you generated), read its whole \
-     transcript, one plain file at `";
-
-/// The pointer sentence after the transcript file's absolute path.
-const POINTER_AFTER_PATH: &str = "`, with your file tools.";
 
 /// The words an attribution line starts with once its leading marks (an emoji, a bullet) are
 /// passed.
@@ -89,13 +80,12 @@ struct IndexedName<'a> {
     replacement: Option<String>,
 }
 
-/// Prepares the plan and its transcript pointer for the queue. Rejects NUL in either.
+/// Prepares the plan for the queue. Rejects NUL in the prepared Markdown.
 /// Only a crossing uses the writer's vocabulary. The pointer never goes through the rewrite.
 pub(crate) fn compose_seed(
     plan_markdown: &str,
-    transcript_file: &Path,
     crossing: Option<&WriterVocabulary>,
-) -> Result<PlanPrompt, TextError> {
+) -> Result<SeedMarkdown, TextError> {
     let markdown = match crossing {
         Some(vocabulary) => {
             let mut text = rewrite_for_crossing(plan_markdown, vocabulary);
@@ -104,11 +94,7 @@ pub(crate) fn compose_seed(
         }
         None => SeedMarkdown::Original(MessageText::new(plan_markdown.trim_end().to_owned())?),
     };
-    let pointer = MessageContent::new(format!(
-        "{POINTER_BEFORE_PATH}{}{POINTER_AFTER_PATH}",
-        transcript_file.to_string_lossy()
-    ))?;
-    Ok(PlanPrompt::Seed { markdown, pointer })
+    Ok(markdown)
 }
 
 /// The plan with every attribution, commit-trailer and permission-identifier line dropped and every
@@ -397,12 +383,9 @@ fn ends_a_name(rest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 
-    use super::{
-        POINTER_BEFORE_PATH, WriterBareName, WriterName, WriterNameKind, WriterVocabulary,
-        compose_seed,
-    };
-    use crate::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
+    use super::{WriterBareName, WriterName, WriterNameKind, WriterVocabulary, compose_seed};
 
     fn known(name: &str, description: Option<&str>) -> WriterName {
         WriterName {
@@ -457,13 +440,15 @@ mod tests {
                     Plan mode is on.\n\
                     🛠 Generated with a planning assistant\n\
                     Signed-off-by: A Writer\n  Reviewed-by: Another\n";
-        let unchanged = compose_seed(plan, &transcript, None)
+        let unchanged = compose_seed(plan, None)
             .expect("a seed")
-            .provider_words()
+            .provider_words(&transcript)
+            .expect("the pointer fits")
             .into_string();
-        let rewritten = compose_seed(plan, &transcript, Some(&vocabulary()))
+        let rewritten = compose_seed(plan, Some(&vocabulary()))
             .expect("a seed")
-            .provider_words()
+            .provider_words(&transcript)
+            .expect("the pointer fits")
             .into_string();
         let (opening, rest) = unchanged.split_once("\n\n").expect("the seed opens");
         let (unchanged_plan, pointer) = rest.rsplit_once("\n\n").expect("the pointer follows");
@@ -507,9 +492,10 @@ mod tests {
     fn a_crossing_line(#[case] line: &str, #[case] expected: &str) {
         let transcript = std::env::temp_dir().join(PLANNING_TRANSCRIPT_FILE_NAME);
         let plan = format!("Keep this.\n{line}\n");
-        let seed = compose_seed(&plan, &transcript, Some(&vocabulary()))
+        let seed = compose_seed(&plan, Some(&vocabulary()))
             .expect("a seed")
-            .provider_words()
+            .provider_words(&transcript)
+            .expect("the pointer fits")
             .into_string();
         let expected_plan = if expected.is_empty() {
             "Keep this.".to_owned()
@@ -518,7 +504,10 @@ mod tests {
         };
         assert!(
             seed.starts_with(&format!(
-                "Implement the following plan:\n\n{expected_plan}\n\n{POINTER_BEFORE_PATH}"
+                "Implement the following plan:\n\n{expected_plan}\n\n\
+                 If you need specific details from the planning conversation \
+                 (like exact code snippets, error messages, or content you generated), read its whole \
+                 transcript, one plain file at `"
             )),
             "{seed}"
         );

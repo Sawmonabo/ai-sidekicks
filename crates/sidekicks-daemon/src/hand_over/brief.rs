@@ -26,6 +26,7 @@ use sidekicks_provider::hand_over::brief::frame::{
 };
 use sidekicks_provider::hand_over::canonical_transcript::CanonicalTranscriptFoldError;
 use sidekicks_provider::hand_over::session_transcript::SessionTranscriptError;
+use sidekicks_provider::hand_over::transcript_path;
 use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::random_hex::random_hex;
@@ -221,9 +222,15 @@ async fn compose_hand_over_brief(
     } else {
         None
     };
-    let transcript_file = writer
-        .provider_path(&export.transcript_file, git.spawner(), target, place)
-        .await?;
+    let transcript_file = transcript_path(
+        &writer.data_folder,
+        &export.transcript_file,
+        git.spawner(),
+        target,
+        place,
+    )
+    .await
+    .map_err(TranscriptPathError)?;
     let git_changes;
     let plain_changes;
     let (branch, status, diff) = match repository.vcs_type {

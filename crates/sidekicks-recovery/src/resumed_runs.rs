@@ -437,6 +437,7 @@ mod tests {
         ));
         // The tests hand each resume's runs to the finalize themselves.
         let provider_sessions = test_provider_sessions(
+            home.path(),
             Arc::clone(&delivery_reads),
             Arc::clone(&log.service),
             Arc::clone(&log.writer),

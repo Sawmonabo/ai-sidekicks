@@ -511,6 +511,7 @@ mod tests {
             let switches = ProviderSwitches {
                 read_damaged_from_sequence: Arc::new(|_| None),
                 sessions: test_provider_sessions(
+                    settings_folder.path(),
                     Arc::clone(&pool),
                     Arc::clone(&event_log),
                     Arc::clone(&writer),

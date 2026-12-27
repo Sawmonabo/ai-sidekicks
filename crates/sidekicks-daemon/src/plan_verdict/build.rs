@@ -334,6 +334,12 @@ mod tests {
         let driver: Arc<dyn ProviderDriver> = Arc::new(mock);
         let providers = Arc::new(registry_of_first_provider(Arc::clone(&driver)));
         let sessions = test_provider_sessions(
+            fixture
+                .store
+                .database
+                .path()
+                .parent()
+                .expect("the database has a folder"),
             Arc::clone(&fixture.store.reads),
             Arc::clone(&fixture.store.event_log),
             Arc::clone(&fixture.store.writer),

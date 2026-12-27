@@ -787,6 +787,11 @@ fn resuming_provider_sessions(
 ) -> (Arc<ProviderSessions>, QueueDelivery) {
     let resumed_runs = Arc::new(PortRegistration::new("resumed runs"));
     let provider_sessions = test_provider_sessions(
+        store
+            .database
+            .path()
+            .parent()
+            .expect("the database has a folder"),
         Arc::clone(&store.reads),
         Arc::clone(&store.event_log),
         Arc::clone(&store.writer),

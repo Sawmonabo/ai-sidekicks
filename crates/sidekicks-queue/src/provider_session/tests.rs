@@ -410,7 +410,13 @@ impl Opening {
             machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
                 .expect("the test names a device"),
             writer,
-            data_folder: std::path::PathBuf::new(),
+            data_folder: database
+                .path()
+                .parent()
+                .expect("the database has a folder")
+                .to_owned(),
+            spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("the test spawner starts"),
             pool: Arc::clone(&pool),
             appender: Arc::new(SessionEventAppender::new(
                 Arc::clone(&event_log),

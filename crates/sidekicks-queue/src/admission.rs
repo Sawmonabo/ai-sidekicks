@@ -16,8 +16,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
-    MessageContent, PlanMessage, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
-    read_message_words,
+    MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason, read_message_words,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -29,9 +28,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_identity::ProviderProcessIds;
-use sidekicks_session::create::hand_off::read_hand_off_by_session;
 use sidekicks_session::driver_resolution::read_session_driver;
-use sidekicks_session::queue_store::plan_message::require_seed_destination;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
     session_takes_messages,
@@ -825,27 +822,6 @@ impl QueueAdmission {
                 Ok::<_, QueueError>(QueueItemReader::new(reader).get(&item_id)?)
             })
             .await
-    }
-
-    // The pending switch can land between the enqueue and an opening, including on retry.
-    async fn check_seed(
-        &self,
-        session: SessionId,
-        seed: PlanMessage,
-        provider: &ProviderId,
-    ) -> Result<(), QueueError> {
-        let record = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                let snapshot = reader.unchecked_transaction()?;
-                if !session_takes_messages(&snapshot, &session)? {
-                    return Ok::<_, QueueError>(None);
-                }
-                Ok(read_hand_off_by_session(&snapshot, session)?)
-            })
-            .await?;
-        Ok(require_seed_destination(record.as_ref(), &seed, provider)?)
     }
 
     // Holders neither await nor panic during an update, so poisoning leaves a whole state.

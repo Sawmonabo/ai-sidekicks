@@ -25,6 +25,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -81,6 +82,7 @@ pub mod held_run_continue;
 pub mod held_tool_calls;
 mod kept_turns;
 mod ownership;
+mod plan;
 mod provider_missing;
 mod provider_move;
 pub mod resume;
@@ -149,8 +151,10 @@ pub struct ProviderSessionsDeps {
     /// Keep an explicit effort once its provider has chosen the model it applies to.
     pub keep_resolved_effort:
         Arc<dyn Fn(SessionId, LastLeadModel) -> BoxFuture<'static, ()> + Send + Sync>,
-    /// Home of the shared agent memory.
+    /// Home of the shared agent memory and each session's retained transcripts.
     pub data_folder: PathBuf,
+    /// Resolve the receiving provider's running guest mount at delivery.
+    pub spawner: Spawner,
     /// The read pool every read of a session's bindings, mode and level goes through.
     pub pool: Arc<DatabaseReadPool>,
     /// The appender a level or mode move is stored through, with the notice that tells every

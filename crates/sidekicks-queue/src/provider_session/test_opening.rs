@@ -344,11 +344,13 @@ pub(crate) fn record_first_provider_capabilities(
         .expect("the first provider is registered");
 }
 
-/// Provider sessions reading through `pool`, appending to `event_log` and recording bindings
+/// Provider sessions sharing `data_folder`, reading through `pool` and appending to `event_log`
+/// while recording bindings
 /// through `writer`, that open on `providers` with the stand-ins above, each resume's runs settled
 /// by the ingress `resumed_runs` holds and the cards' orphaned answers read from
 /// `orphaned_approvals`.
 pub fn test_provider_sessions(
+    data_folder: &Path,
     pool: Arc<DatabaseReadPool>,
     event_log: Arc<EventLogService>,
     writer: Arc<DatabaseWriter>,
@@ -372,7 +374,9 @@ pub fn test_provider_sessions(
         machine_device_id: DeviceId::new("machine-device".to_owned())
             .expect("the test names a device"),
         writer,
-        data_folder: std::path::PathBuf::new(),
+        data_folder: data_folder.to_path_buf(),
+        spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the test spawner starts"),
         pool: Arc::clone(&pool),
         appender: Arc::new(SessionEventAppender::new(
             event_log,

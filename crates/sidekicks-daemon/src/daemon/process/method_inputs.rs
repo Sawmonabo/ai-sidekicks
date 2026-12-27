@@ -565,7 +565,6 @@ pub(crate) async fn register_method_inputs(
         &read_damaged_from_sequence,
         providers,
         data_folder,
-        resource_copy_spawner.clone(),
     );
     crate::ipc::handlers::plan::register(
         builder,

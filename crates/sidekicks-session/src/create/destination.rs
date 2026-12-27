@@ -5,7 +5,6 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -221,8 +220,6 @@ pub(super) fn level_guard(session: SessionId, level: PermissionLevel) -> WriteSt
 pub struct SeedDestination {
     /// The provider the fresh session runs on now.
     pub provider: ProviderId,
-    /// The execution place protected by the same folder guard as the seed.
-    pub place: Option<Place>,
     /// Conditions to commit together with the seed and its completion event.
     pub guards: Vec<WriteStatement>,
 }
@@ -283,7 +280,6 @@ impl SessionCreation {
         target.check(self).await?;
         Ok(SeedDestination {
             provider: target.lead.binding.provider_name,
-            place: target.folder.place,
             guards: target.guards,
         })
     }

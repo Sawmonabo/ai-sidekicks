@@ -739,12 +739,20 @@ impl Fixture {
             PlanMessageKind::Build => (None, PlanPrompt::Build(words)),
             PlanMessageKind::Seed => {
                 let source = self.record_hand_off(plan_id, key.clone()).await;
+                let folder = sidekicks_store::data_folder::session_storage_folder(
+                    self.home.path(),
+                    &self.session_id,
+                );
+                std::fs::create_dir_all(&folder).expect("the session's storage is ready");
+                std::fs::write(
+                    folder.join(sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME),
+                    "The planning conversation.",
+                )
+                .expect("the seed has a retained transcript");
                 (
                     Some(source),
                     PlanPrompt::Seed {
                         markdown: SeedMarkdown::Original(words.into()),
-                        pointer: FreeFormText::new("See the transcript.".to_owned())
-                            .expect("a pointer"),
                     },
                 )
             }

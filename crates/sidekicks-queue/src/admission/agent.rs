@@ -51,7 +51,7 @@ use sidekicks_workspace::run_setup_gates::{ChildPostureSource, ParentRun};
 use sidekicks_workspace::working_folder::read_working_folder;
 use tokio::sync::oneshot;
 
-use super::opening::{DriverOpening, read_step_bound};
+use super::opening::{DriverOpening, OpeningItem, read_step_bound};
 use super::{Placed, QueueAdmission, opening_words};
 use crate::agent_switch::prepare_delivery;
 use crate::delivery::run_end::failed_delivery_reason;
@@ -687,6 +687,12 @@ impl AgentStart {
     async fn open(&self, origin: RecoveryOrigin) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
         let prepared = &self.prepared;
+        let OpeningItem::Ready(item) = DriverOpening::of(&self.message)
+            .ok_or("the agent's opening is not a message")?
+            .item
+        else {
+            return Err("a plan hand-off must open on the lead".into());
+        };
         let binding_id = deps
             .provider_sessions
             .open_agent(
@@ -713,9 +719,6 @@ impl AgentStart {
         if let Some(previous) = previous.filter(|binding| binding.run_id != self.run_id) {
             previous.driver.close_agent_run(previous.run_id).await?;
         }
-        let item = DriverOpening::of(&self.message)
-            .ok_or("the agent's opening is not a message")?
-            .item;
         let session = &prepared.create_params;
         let step_bound = read_step_bound(&deps.pool, self.session_id).await?;
         let mut params = StartRunParams {

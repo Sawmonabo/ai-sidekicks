@@ -9,7 +9,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, MessageText, PlanMessage, PlanMessageKind};
+use sidekicks_contracts::run::queue::{MessageText, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
@@ -196,7 +196,6 @@ fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueue
                 markdown: SeedMarkdown::Original(
                     MessageText::new("Implement the plan.".to_owned()).expect("the plan"),
                 ),
-                pointer: MessageContent::new("See the transcript.".to_owned()).expect("a pointer"),
             },
         },
     );
