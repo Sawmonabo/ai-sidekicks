@@ -64,6 +64,7 @@ export function runFailureWords(
     case "leadProcessEnded":
       return "Turn ended";
     case "retriesExhausted":
+    case "fasterModelRetryFailed":
     case undefined:
       return undefined;
   }

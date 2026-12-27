@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentProviderBindingChangedPayload,
     mint_switch_id,
@@ -13,18 +13,72 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::usage::ModelRerouteScope;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::session_control::ResolvedModel;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_store::events::session::read::session_read_bound;
 
-use crate::run::agent::{RunAgentReader, SessionLead, read_session_lead};
+use crate::run::agent::{RunAgentReader, SessionLead, lead_binding_guard, read_session_lead};
 use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
+use crate::run::state_change::RunWriteCompanions;
+use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 
 impl RunEngine {
+    /// Prepare the silent change before dispatch. A fork can replace the resume handle,
+    /// but only the same lead and payer may commit the new model with the receipt.
+    pub(crate) async fn retry_model_change(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        model_id: ProviderToken,
+    ) -> Result<Option<Box<RunWriteCompanions>>, RunEngineError> {
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let device = self.machine_device_id.clone();
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let Some(current) =
+                    read_lead_binding_on(&snapshot, &session_id, bound, None, false)?
+                else {
+                    return Ok(None);
+                };
+                let Some(leg) = current.binding.filter(|leg| leg.run_id == run_id) else {
+                    return Ok(None);
+                };
+                let account = leg.spawn_config.provider_account_id;
+                let statements = vec![
+                    lead_binding_guard(&session_id, current.sequence, bound),
+                    runtime_payer_guard(
+                        &session_id,
+                        &current.lead,
+                        bound,
+                        false,
+                        Some((&leg.id, &account)),
+                    ),
+                ];
+                let change = current.lead.provider_model_change(
+                    session_id,
+                    account,
+                    device,
+                    ResolvedModel {
+                        model_id,
+                        larger_window: None,
+                    },
+                );
+                Ok(Some(Box::new(RunWriteCompanions {
+                    statements,
+                    preceding_events: vec![SessionEventDraft::of_session(session_id, &change)?],
+                    ..RunWriteCompanions::default()
+                })))
+            })
+            .await
+    }
+
     /// The `agent.providerBinding.changed` that moves the session's lead onto the model of
     /// `event`, a reroute that arrived on the leg `leg_id`, landing on that leg's account; `None`
     /// for any other event, a reroute that holds for less than the session, one of a run or an

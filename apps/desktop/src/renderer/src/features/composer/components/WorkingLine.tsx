@@ -156,6 +156,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       />
     );
   }
+  if (props.confirmation) return props.confirmation;
   if (
     activity === undefined &&
     props.switchingTo === undefined &&
@@ -275,6 +276,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
 type WorkingList = "tasks" | "commands" | "warnings";
 
 interface WorkingLineProps {
+  readonly confirmation?: React.JSX.Element | undefined;
   readonly bridge: PlatformBridge;
   readonly sessionId: string;
   readonly runId: string | undefined;

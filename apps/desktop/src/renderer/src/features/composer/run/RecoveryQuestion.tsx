@@ -1,72 +1,25 @@
-import { useEffect, useReducer, useState } from "react";
+import { useState } from "react";
 import type {
   AgentRunRecoveryRequestedPayload,
   RunRecoveryChoice,
-  RunStateStreamFrame,
 } from "@ai-sidekicks/contracts/run/control";
-import { RUN_STATE_EVENT_STREAM } from "#shared/daemon/streams.js";
+import type { RunNotices } from "./hooks/useRunNotices.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import "./RecoveryQuestion.css";
 
-/** The run stream restates every open question on join, including a child waiting for input. */
+/** The first open recovery question, including one for a waiting child. */
 export function RecoveryQuestion({
   bridge,
-  sessionStore,
-}: RecoveryProps): React.JSX.Element | null {
-  const clock = useClock();
-  const [revision, reopen] = useReducer((value: number) => value + 1, 0);
-  const [first, setFirst] = useState<AgentRunRecoveryRequestedPayload>();
-  const [failure, setFailure] = useState<Refusal>();
-  useEffect(() => {
-    const questions = new Map<string, AgentRunRecoveryRequestedPayload>();
-    return openReopeningSubscription({
-      signal: bridge.transportReconnect,
-      subject: RUN_STATE_EVENT_STREAM,
-      firstOpenFailure: "refuseAndRetry",
-      clock,
-      open: (deliver, onEnded) => {
-        questions.clear();
-        setFirst(undefined);
-        return bridge.daemon.subscribe(
-          RUN_STATE_EVENT_STREAM,
-          { sessionId: heldIdAsWireId(sessionStore.sessionId) },
-          deliver,
-          onEnded,
-        );
-      },
-      onFrame: (payload) => {
-        const frame = payload as RunStateStreamFrame;
-        if (frame.kind === "behind") {
-          // A jump to the head can skip a resolution. A fresh join restates all open questions.
-          questions.clear();
-          reopen();
-        } else {
-          for (const { event } of frame.changes) {
-            if ("question" in event) {
-              questions.set(event.runId, event);
-            } else if (
-              "choice" in event ||
-              ("newState" in event && event.newState !== "waitingForInput")
-            ) {
-              questions.delete(event.runId);
-            }
-          }
-        }
-        setFirst(questions.values().next().value);
-      },
-      onReopenRefusal: setFailure,
-    });
-  }, [bridge, sessionStore, clock, revision]);
+  first,
+  failure,
+}: Pick<ComposerProps, "bridge"> &
+  Pick<RunNotices, "first" | "failure">): React.JSX.Element | null {
   if (failure !== undefined) {
     return (
       <AnnouncedLine
@@ -81,12 +34,10 @@ export function RecoveryQuestion({
   );
 }
 
-type RecoveryProps = Pick<ComposerProps, "bridge" | "sessionStore">;
-
 function RecoveryChoice({
   bridge,
   request,
-}: Pick<RecoveryProps, "bridge"> & {
+}: Pick<ComposerProps, "bridge"> & {
   readonly request: AgentRunRecoveryRequestedPayload;
 }): React.JSX.Element {
   const [busy, setBusy] = useState(false);

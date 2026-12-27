@@ -7,8 +7,8 @@ import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import { isLiveRunState } from "#renderer/services/daemon/wire/identifiers.js";
 import { type RunControl } from "./services/dispatch.js";
 
-/** A control the palette offers for a run: every run control but a child's steer. */
-export type PaletteRunControl = Exclude<RunControl, "steer">;
+/** A steer needs words and a model retry needs a live offer and confirmation. */
+export type PaletteRunControl = Exclude<RunControl, "steer" | "fasterModelRetry">;
 
 /**
  * The controls a run in `state` offers, decided in one place so the palette and the row cannot

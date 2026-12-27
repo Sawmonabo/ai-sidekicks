@@ -141,6 +141,8 @@ pub(super) struct InterventionTarget {
 /// What carrying out an intervention did, with the waiting messages an interrupt took back from
 /// the provider, which none of it runs.
 pub(super) enum Verdict {
+    /// The retry started a turn on the new model.
+    Retried(Box<RunWriteCompanions>),
     /// Carried out as asked.
     Applied {
         /// The messages taken back.
@@ -650,7 +652,18 @@ impl InterventionService {
         verdict: Verdict,
         end: Option<RunEndOfVerdict>,
     ) -> Result<RowMove<ReachedState>, InterventionError> {
+        let mut model_change = None;
         let (transition, state, canceled) = match verdict {
+            Verdict::Retried(change) => {
+                model_change = Some(change);
+                (
+                    InterventionTransition::Apply {
+                        from: UnresolvedInterventionState::Accepted,
+                    },
+                    ReachedState::Applied,
+                    Vec::new(),
+                )
+            }
             Verdict::Degraded {
                 fallback_action,
                 canceled,
@@ -715,6 +728,27 @@ impl InterventionService {
                 ],
             };
             let row_move_index = statements.len() - 1;
+            if let Some(change) = model_change {
+                let mut guarded = statements.clone();
+                guarded.extend(change.statements);
+                let guard_end = guarded.len();
+                match self
+                    .engine
+                    .append(event.clone(), guarded, change.preceding_events, None)
+                    .await
+                {
+                    Ok(_) => return Ok(RowMove::Made(state)),
+                    // A newer model or payer wins. Record only the dispatch outcome.
+                    Err(error)
+                        if error
+                            .refused_statement_index()
+                            .is_some_and(|index| index > row_move_index && index < guard_end) => {}
+                    Err(error) if error.refused_statement_index() == Some(row_move_index) => {
+                        return self.settled_since_or(target, error.into()).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
             if let Err(error) = self
                 .engine
                 .append(event, statements, Vec::new(), None)
@@ -740,7 +774,7 @@ impl InterventionService {
         dispatch: DispatchError,
     ) -> Result<RecordedFailure, InterventionError> {
         let reason = bound_failure_detail(
-            &failure_text_of(&dispatch),
+            &failure_text_of(&dispatch, target.intervention_type),
             FreeFormText::new("The intervention's dispatch failed without a message".to_owned())
                 .expect("the fallback is non-blank and within the cap"),
         );

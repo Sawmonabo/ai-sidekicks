@@ -57,6 +57,7 @@ import type {
 } from "@ai-sidekicks/contracts/run/control";
 import type {
   AgentChildrenStoppedPayload,
+  AgentInterventionFailedPayload,
   AgentRunFailedPayload,
   AgentTurnInterruptedPayload,
 } from "@ai-sidekicks/contracts/run/events";
@@ -77,6 +78,7 @@ import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/ses
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
 import { runningChildrenWords, runFailureWords } from "#renderer/lib/child-run-words.js";
+import { knownRefusalCause } from "#renderer/lib/code-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import {
   formatByteQuantity,
@@ -154,6 +156,7 @@ export type SystemMessageKind =
   | "chromium-fetching"
   | "steps-added"
   | "turn-ended"
+  | "model-retry-failed"
   | "distribution-removed"
   | "distribution-restart-failed"
   | "wsl-not-answering"
@@ -500,6 +503,17 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       const { provider, count } = row.payload as unknown as AgentRunRecoveryStepsAddedPayload;
       return {
         label: `Added ${quantity(count, "step")} from ${providerNameOf(context.providers, provider)}'s record after the restart`,
+      };
+    },
+  },
+  "model-retry-failed": {
+    wireType: "agent.intervention.failed",
+    tone: "caution",
+    read: (row, context) => {
+      const { type, failureReason } = row.payload as unknown as AgentInterventionFailedPayload;
+      if (type !== "fasterModelRetry" || context.childRunId !== undefined) return undefined;
+      return {
+        label: `Failed to retry with a faster model: ${knownRefusalCause(failureReason) ?? failureReason}`,
       };
     },
   },

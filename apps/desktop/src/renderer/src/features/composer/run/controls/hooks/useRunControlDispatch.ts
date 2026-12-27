@@ -1,5 +1,4 @@
-// What is held for the run controls: one dispatcher, and the latch that keeps one pause, resume or
-// interrupt per run in flight.
+// One dispatcher and a latch for each run and control.
 //
 // The latch is claimed before `perform` runs, so a double click in one tick is refused, not sent
 // under two idempotency keys. A steer never takes it: a steer is a queue send keyed by its own
@@ -14,10 +13,10 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import {
   checkControlOutcome,
   RunControlDispatcher,
+  type RunControl,
   type RunControlCalls,
   type RunControlOutcome,
 } from "../services/dispatch.js";
-import { type PaletteRunControl } from "../gating.js";
 import { inFlightKeyFor, type RunControlSubject } from "../keys.js";
 
 /**
@@ -40,10 +39,10 @@ export interface RunControlDispatchState {
   readonly dispatcher: RunControlDispatcher;
   /** Controls with a dispatch in flight, each under its `inFlightKeyFor` key. */
   readonly inFlightKeys: ReadonlySet<string>;
-  /** Dispatches a pause, resume or interrupt, one per run in flight; a steer never comes here. */
+  /** A pause, resume, interrupt or retry, each at most once in flight per run. */
   readonly dispatch: (
     subject: RunControlSubject,
-    control: PaletteRunControl,
+    control: Exclude<RunControl, "steer">,
     perform: (dispatcher: RunControlDispatcher) => Promise<RunControlOutcome | void>,
   ) => RunControlAdmission;
 }
@@ -84,7 +83,7 @@ export function useRunControlDispatch(
   const dispatch = useCallback(
     (
       subject: RunControlSubject,
-      control: PaletteRunControl,
+      control: Exclude<RunControl, "steer">,
       perform: (held: RunControlDispatcher) => Promise<RunControlOutcome | void>,
     ): RunControlAdmission => {
       const key = inFlightKeyFor(subject, control);

@@ -24,6 +24,7 @@ import type {
   AgentRunInterveneResponse,
 } from "@ai-sidekicks/contracts/run/intervention";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
+import type { ProviderTurnId } from "@ai-sidekicks/contracts/turn";
 import type { AgentQueueItemCreateResponse, QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 
 import { codeWords, knownRefusalCause, PAUSE_LOST_WORDS } from "#renderer/lib/code-words.js";
@@ -37,7 +38,7 @@ export interface RunControlCalls {
   readonly pause: (request: AgentRunPauseRequest) => Promise<AgentRunControlResponse>;
   /** `agent.run.resume`. */
   readonly resume: (request: AgentRunResumeRequest) => Promise<AgentRunControlResponse>;
-  /** `agent.run.intervene`, for its interrupt arm. */
+  /** `agent.run.intervene`, for interrupt and a held turn's retry. */
   readonly intervene: (request: AgentRunInterveneRequest) => Promise<AgentRunInterveneResponse>;
   /** `agent.childRun.steer`, which puts a steer on a child's queue and answers as a queue send. */
   readonly childSteer: (
@@ -47,9 +48,9 @@ export interface RunControlCalls {
 
 /**
  * The controls, declared once: pause and resume (`agent.run.pause`, `agent.run.resume`), steer
- * onto a child's queue (`agent.childRun.steer`), and interrupt through `agent.run.intervene`.
+ * onto a child's queue (`agent.childRun.steer`), and both acts through `agent.run.intervene`.
  */
-export const RUN_CONTROLS = ["pause", "resume", "steer", "interrupt"] as const;
+export const RUN_CONTROLS = ["pause", "resume", "steer", "interrupt", "fasterModelRetry"] as const;
 
 /** One control. Derived from the tuple, never restated. */
 export type RunControl = (typeof RUN_CONTROLS)[number];
@@ -156,7 +157,7 @@ export class RunControlDispatcher {
     options: { readonly reason?: string; readonly deliverFirst?: string } = {},
   ): Promise<RunControlOutcome> {
     const { reason, deliverFirst } = options;
-    return await this.#settle("interrupt", target, {
+    return await this.#settle(target, {
       type: "interrupt",
       ...this.#keyedGuards(target),
       pending: "nextTurn",
@@ -167,7 +168,21 @@ export class RunControlDispatcher {
     });
   }
 
-  /** The comparand and a fresh idempotency key for this body, carried by interrupt. */
+  /** Only the turn and model on the current offer can be retried. */
+  public async retryWithFasterModel(
+    target: RunControlTarget,
+    expectedTurnId: ProviderTurnId,
+    model: string,
+  ): Promise<RunControlOutcome> {
+    return await this.#settle(target, {
+      type: "fasterModelRetry",
+      ...this.#keyedGuards(target),
+      expectedTurnId,
+      model,
+    });
+  }
+
+  /** The comparand and a fresh idempotency key for this intervention. */
   #keyedGuards(target: RunControlTarget): {
     readonly targetRunId: RunId;
     readonly expectedRunVersion: number;
@@ -196,13 +211,12 @@ export class RunControlDispatcher {
   }
 
   async #settle(
-    control: RunControl,
     target: RunControlTarget,
     request: AgentRunInterveneRequest,
   ): Promise<RunControlOutcome> {
     const response = await this.#calls.intervene(request);
     this.#answeredRunVersions.record(target.runId, response.runVersion);
-    return { kind: "settled", control, response };
+    return { kind: "settled", control: request.type, response };
   }
 }
 

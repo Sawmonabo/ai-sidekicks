@@ -61,6 +61,7 @@ import { WorktreeSetupLine } from "./components/WorktreeSetupLine.js";
 import { QueuedAnswer } from "./question-card/QueuedQuestions.js";
 import { SessionPrompts } from "./question-card/SessionQuestions.js";
 import { RecoveryQuestion } from "./run/RecoveryQuestion.js";
+import { useRunNotices } from "./run/hooks/useRunNotices.js";
 import { LeadRunControlCommands } from "./run/controls/components/LeadRunControlCommands.js";
 import { ScratchControls } from "./run/controls/components/ScratchControls.js";
 import {
@@ -212,10 +213,12 @@ function ComposerBody({
   });
   const cloud = useCloudMessage(props);
   const sendController = cloud.options === undefined ? ordinary : { ...ordinary, send: cloud.send };
+  const notices = useRunNotices(props);
   const working = (
     <LeadWorkingLine
       {...props}
       dispatchState={leadRunControls.dispatchState}
+      holds={notices.holds}
       sessionContext={sessionContext}
     />
   );
@@ -268,7 +271,7 @@ function ComposerBody({
           sessionStore={props.sessionStore}
           dispatchState={leadRunControls.dispatchState}
         />
-        <RecoveryQuestion bridge={props.bridge} sessionStore={props.sessionStore} />
+        <RecoveryQuestion bridge={props.bridge} first={notices.first} failure={notices.failure} />
         <RewindMenu {...props} region={regionRef} />
         <WorkflowRepositoryQuestion bridge={props.bridge} session={props.sessionStore} />
         <WorkflowStartPrefillQuestion prompt={prefillPrompt} />

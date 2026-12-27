@@ -6,10 +6,13 @@
 
 use std::sync::Weak;
 
+use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use tokio::sync::SetOnceError;
@@ -103,7 +106,19 @@ impl RunEngine {
         hold: Option<&SessionAppendHold>,
     ) -> Result<(RunRead, Vec<(InterventionId, InterruptChoice)>), RunEngineError> {
         let run_id = change.run_id;
-        let moment = UnresolvedSettleMoment::RunEnded(RunState::from(change.entry.state()));
+        let moment = match &change.entry {
+            RunStateEntry::Failed {
+                failure_cause: Some(RunFailureCause::FasterModelRetryFailed { .. }),
+                provider_failure_detail,
+                ..
+            } => UnresolvedSettleMoment::RetryFailed(
+                provider_failure_detail.clone().unwrap_or_else(|| {
+                    FreeFormText::new("The provider could not start the new turn.".to_owned())
+                        .expect("a bounded reason")
+                }),
+            ),
+            _ => UnresolvedSettleMoment::RunEnded(RunState::from(change.entry.state())),
+        };
         let writer_statements = companions.statements.len();
         let mut is_read_again = false;
         loop {
@@ -112,7 +127,7 @@ impl RunEngine {
                 events,
                 released_choices,
             } = self
-                .read_unresolved_settle(run_id, moment, &companions.settled_interventions)
+                .read_unresolved_settle(run_id, moment.clone(), &companions.settled_interventions)
                 .await?;
             let mut with_settle = companions.clone();
             with_settle.statements.extend(statements);

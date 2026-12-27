@@ -10,7 +10,9 @@ use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::failure_cause::{DaemonFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::driver::run_control::{FasterModelRetryOutcome, FasterModelRetryParams};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_std::mutex_lock::lock;
@@ -23,7 +25,7 @@ use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput};
@@ -241,6 +243,9 @@ impl CodexFasterModelRetries {
                     params.run_id,
                     binding.binding_id,
                     RETRY_FAILED,
+                    Some(RunFailureCause::FasterModelRetryFailed {
+                        origin: DaemonFailureOrigin::Value,
+                    }),
                     &error,
                 )
                 .await;
@@ -416,7 +421,10 @@ fn rejected(reason: &str) -> FasterModelRetryOutcome {
 fn retry_failure(error: CodexError) -> CodexError {
     CodexError::Transport {
         detail: format!("{RETRY_FAILED}: {error}"),
-        cause: Some(Box::new(error)),
+        cause: Some(match read_codex_failure_words(&error) {
+            Some(words) => ProviderFailureWords::over(words.as_str(), error),
+            None => Box::new(error),
+        }),
     }
 }
 

@@ -2,11 +2,12 @@
 //! own, which answers the caller.
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::intervention::{InterventionId, InterventionState};
+use sidekicks_contracts::run::intervention::{InterventionId, InterventionState, InterventionType};
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
@@ -226,8 +227,21 @@ impl From<InterventionError> for HandlerError {
     }
 }
 
-/// What a dispatch failure records: a refusal's code, else its description.
-pub(super) fn failure_text_of(error: &DispatchError) -> String {
+/// A retry's receipt is shown in the conversation. Keep process diagnostics in the log.
+pub(super) fn failure_text_of(error: &DispatchError, intervention: InterventionType) -> String {
+    if intervention == InterventionType::FasterModelRetry {
+        if let Some(words) = read_provider_failure_words(error) {
+            return words.as_str().to_owned();
+        }
+        return match error {
+            DispatchError::Refused(refusal) => refusal.code.as_str().to_owned(),
+            DispatchError::Driver(DriverError::Refused(refusal)) => {
+                refusal.code.as_str().to_owned()
+            }
+            DispatchError::NoDriver(_) => "The provider is unavailable.".to_owned(),
+            _ => "The provider could not retry this turn.".to_owned(),
+        };
+    }
     match error {
         DispatchError::Refused(refusal)
         | DispatchError::NoDriver(LiveRunDriverError::ProviderNotFound(refusal)) => {

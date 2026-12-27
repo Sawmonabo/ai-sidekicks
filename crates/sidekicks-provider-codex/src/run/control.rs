@@ -15,6 +15,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
+use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
@@ -585,6 +586,7 @@ pub(crate) async fn fail_codex_run(
     run_id: RunId,
     binding_id: RuntimeBindingId,
     failure: &str,
+    cause: Option<RunFailureCause>,
     error: &CodexError,
 ) {
     tracing::warn!(
@@ -592,7 +594,10 @@ pub(crate) async fn fail_codex_run(
         error = error as &(dyn Error + 'static),
         "{failure}"
     );
-    let change = failed_codex_run(run_id, error);
+    let mut change = failed_codex_run(run_id, error);
+    if let RunStateEntry::Failed { failure_cause, .. } = &mut change.entry {
+        *failure_cause = cause;
+    }
     Box::pin(dispatch_delivery(
         dispatch,
         DeliveryOrigin {

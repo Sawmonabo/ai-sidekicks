@@ -74,6 +74,13 @@ impl InterventionService {
                 model,
                 ..
             } => {
+                let Some(change) = self
+                    .engine
+                    .retry_model_change(target.session_id, *target_run_id, model.clone())
+                    .await?
+                else {
+                    return Ok(DispatchOutcome::Unapplied(Resolution::Expired));
+                };
                 let driver =
                     read_run_driver::<DispatchError>(&self.pool, &self.providers, *target_run_id)
                         .await?;
@@ -88,9 +95,7 @@ impl InterventionService {
                     .map_err(DispatchError::Driver)?;
                 match retried {
                     FasterModelRetryOutcome::Applied {} => {
-                        Ok(DispatchOutcome::Carried(Verdict::Applied {
-                            canceled: Vec::new(),
-                        }))
+                        Ok(DispatchOutcome::Carried(Verdict::Retried(change)))
                     }
                     FasterModelRetryOutcome::Rejected { rejection_reason } => {
                         let reason =

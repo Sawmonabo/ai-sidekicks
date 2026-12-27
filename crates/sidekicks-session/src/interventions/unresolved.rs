@@ -2,7 +2,8 @@
 //! that ends without being interrupted, gives them in that same write. At the run's end a left
 //! stop is fulfilled by an interruption or a final stop. A queue change needs an accepted
 //! message and an interrupted run. Other interrupts expire, and a left
-//! retry expires; a turn that ends any other way than interrupted shows an interrupt left
+//! retry expires unless the retry itself failed after stopping the turn. A turn that ends
+//! any other way than interrupted shows an interrupt left
 //! `accepted` did not take, so it expires. A person's interrupt the settle reaches lets go the run
 //! queue's hold with their choice for the waiting messages when it applied, and with the messages
 //! left waiting when it expired.
@@ -10,6 +11,7 @@
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::events::InterventionDeviceActor;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
@@ -18,6 +20,7 @@ use sidekicks_contracts::run::intervention::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_store::database::session_scope::SessionScopedSql;
 use sidekicks_store::database::statement::WriteStatement;
@@ -85,10 +88,12 @@ pub(crate) struct UnresolvedIntervention {
 
 /// When the settle runs: at the run's end, in the state it ended in, or at the end of one of its
 /// turns that the provider reported as anything but interrupted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnresolvedSettleMoment {
     /// The run ended in this state.
     RunEnded(RunState),
+    /// The dispatch stopped the held turn and failed to replace it.
+    RetryFailed(FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>),
     /// A turn of the live run ended, and not interrupted.
     TurnEndedUninterrupted,
 }
@@ -216,7 +221,7 @@ pub(crate) fn settle_unresolved(
         {
             continue;
         }
-        let is_applied = match (moment, row.target.intervention_type) {
+        let is_applied = match (&moment, row.target.intervention_type) {
             (UnresolvedSettleMoment::RunEnded(end), InterventionType::Interrupt) => {
                 // A concurrent interrupt can end a run before Send now even reached
                 // acceptance. The interrupted state alone cannot confirm that choice.
@@ -231,6 +236,7 @@ pub(crate) fn settle_unresolved(
                 }
             }
             (UnresolvedSettleMoment::RunEnded(_), InterventionType::FasterModelRetry)
+            | (UnresolvedSettleMoment::RetryFailed(_), _)
             | (UnresolvedSettleMoment::TurnEndedUninterrupted, InterventionType::Interrupt) => {
                 false
             }
@@ -244,6 +250,16 @@ pub(crate) fn settle_unresolved(
             (
                 InterventionTransition::Apply { from },
                 ReachedState::Applied,
+            )
+        } else if let UnresolvedSettleMoment::RetryFailed(reason) = &moment
+            && from == UnresolvedInterventionState::Accepted
+            && row.target.intervention_type == InterventionType::FasterModelRetry
+        {
+            (
+                InterventionTransition::Fail {
+                    reason: reason.clone(),
+                },
+                ReachedState::Failed(reason.clone()),
             )
         } else {
             (

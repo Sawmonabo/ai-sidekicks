@@ -4,7 +4,12 @@
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
 /** The words a try-again reads, as the line it ends names it. */
-export type TryAgainWord = "Try again" | "Retry" | "Check again" | "Sign in again";
+export type TryAgainWord =
+  | "Try again"
+  | "Retry"
+  | "Check again"
+  | "Sign in again"
+  | "Retry with a faster model";
 
 /** Props for `TryAgainButton`. */
 export interface TryAgainButtonProps {
@@ -14,6 +19,7 @@ export interface TryAgainButtonProps {
   readonly disabled?: boolean;
   /** Keep the button focusable and show this reason on hover or press while it waits. */
   readonly waitReason?: string | undefined;
+  readonly description?: string;
   readonly onPress: () => void;
 }
 
@@ -31,10 +37,11 @@ export function TryAgainButton(props: TryAgainButtonProps): React.JSX.Element {
       {props.word ?? "Try again"}
     </button>
   );
-  return props.waitReason === undefined ? (
+  const description = props.waitReason ?? props.description;
+  return description === undefined ? (
     button
   ) : (
-    <HoverLabel text={props.waitReason} textRole="description">
+    <HoverLabel text={description} textRole="description">
       {button}
     </HoverLabel>
   );

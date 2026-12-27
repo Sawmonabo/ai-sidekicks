@@ -456,6 +456,7 @@ impl CodexAnswerSteers {
             steer.run_id,
             steer.target.binding.binding_id.clone(),
             ANSWERS_UNDELIVERED_FAILURE,
+            None,
             failed,
         )
         .await;

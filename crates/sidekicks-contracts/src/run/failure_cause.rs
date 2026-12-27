@@ -45,8 +45,8 @@ pub enum UsageWorkspaceRole {
 
 /// Why a run failed, on `agent.run.failed`, discriminated on `cause`: the refusal, the provider's
 /// usage limit, the provider's spent retries, a setup gate's failure, a turn too long for the
-/// context window, no flex capacity for a turn on flex, or a helper's lead's process ending. A
-/// reload redraws the run's last row from this cause alone.
+/// context window, no flex capacity for a turn on flex, a failed model retry, or a helper's
+/// lead's process ending. A failed model retry draws its intervention's receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "cause",
@@ -134,6 +134,12 @@ pub enum RunFailureCause {
         provider: ProviderId,
         /// Always `provider`.
         origin: ProviderFailureOrigin,
+    },
+    /// A confirmed model retry stopped the original turn but could not start its replacement.
+    /// Its intervention records the failure in the same write.
+    FasterModelRetryFailed {
+        /// Always `daemon`.
+        origin: DaemonFailureOrigin,
     },
     /// A setup gate's throw before the provider started the run, which ends it
     /// `starting -> failed`: the error's code when the gate threw a coded error, and its own words.

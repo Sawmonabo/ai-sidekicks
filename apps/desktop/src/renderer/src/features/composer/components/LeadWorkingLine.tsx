@@ -5,6 +5,9 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useRunControlFeedback } from "../run/controls/hooks/useRunControlFeedback.js";
+import { useFasterModelRetry } from "../run/controls/hooks/useFasterModelRetry.js";
+import type { RunNotices } from "../run/hooks/useRunNotices.js";
+import { useProviderRetry } from "../run/hooks/useProviderRetry.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
@@ -57,6 +60,7 @@ import { WorkingLine } from "./WorkingLine.js";
 export function LeadWorkingLine(
   props: ComposerProps & {
     readonly dispatchState: RunControlDispatchState;
+    readonly holds: RunNotices["holds"];
     readonly sessionContext: FollowedSessionContext;
   },
 ): React.JSX.Element | null {
@@ -114,6 +118,18 @@ export function LeadWorkingLine(
     sessionStore,
     run || canInterruptEverything ? turn : undefined,
   );
+  const live = run?.state === "running" && stage === "answered" ? run : undefined;
+  const notice = live && props.holds.get(live.runId);
+  const hold = notice && (turnId === undefined || turnId === notice.turnId) ? notice : undefined;
+  const retry = useFasterModelRetry({
+    bridge,
+    sessionStore,
+    dispatchState,
+    run: live,
+    hold: providerSwitch === undefined ? hold : undefined,
+    beginFeedback,
+  });
+  const retrying = useProviderRetry(sessionStore, live?.runId);
   const everything = useInterruptEverything(
     bridge,
     sessionStore,
@@ -192,17 +208,21 @@ export function LeadWorkingLine(
       !content.body.isComplete
     );
   });
-  const activity = compacting
-    ? "Compacting…"
-    : shown === undefined
-      ? isSending
-        ? "Sending…"
-        : undefined
-      : running !== undefined
-        ? "Running " + running.command.name
-        : words === undefined
-          ? "Thinking"
-          : words.slice(0, 1).toUpperCase() + words.slice(1);
+  const activity = hold
+    ? "Giving this request a little extra thought"
+    : retrying
+      ? "Retrying…"
+      : compacting
+        ? "Compacting…"
+        : shown === undefined
+          ? isSending
+            ? "Sending…"
+            : undefined
+          : running !== undefined
+            ? "Running " + running.command.name
+            : words === undefined
+              ? "Thinking"
+              : words.slice(0, 1).toUpperCase() + words.slice(1);
   if (
     stage === "answered" &&
     question === undefined &&
@@ -238,7 +258,8 @@ export function LeadWorkingLine(
         runId={shown?.runId}
         state={shown?.state}
         activity={activity}
-        isThinking={isThinking}
+        isThinking={!hold && !retrying && isThinking}
+        confirmation={retry.confirmation}
         switchingTo={providerSwitch?.name}
         turnId={turnId}
         startedAt={startedAt}
@@ -256,6 +277,7 @@ export function LeadWorkingLine(
           },
         }))}
       >
+        {retry.action}
         {canInterruptEverything ? (
           <HoverLabel text={everything.title} textRole="description">
             <button
