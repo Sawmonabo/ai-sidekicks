@@ -31,7 +31,7 @@ use crate::app_server_protocol::{ACCOUNT_RATE_LIMITS_READ_METHOD, GetAccountRate
 use crate::auth_status::{
     CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account_state, read_codex_auth_mode,
 };
-use crate::capabilities::{LOWER_CREDIT_MODEL, RESERVE_MODEL, read_lower_credit_model};
+use crate::capabilities::{LOWER_CREDIT_MODEL, RESERVE_MODEL, read_usage_model};
 use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::delivery::frames::CodexTurnMove;
 use crate::service::command::catalog::CatalogLogin;
@@ -150,7 +150,7 @@ async fn current_lower_credit_model(
     if read_codex_auth_mode(&kind) != ProviderAuthMode::OauthSubscription || !current() {
         return Ok(None);
     }
-    read_lower_credit_model(requests).await
+    read_usage_model(requests, &[LOWER_CREDIT_MODEL], false, None).await
 }
 
 // Everything needed to rule out a stale answer, even after another turn on this same service.
@@ -232,7 +232,7 @@ impl LowerCreditLookup {
         }
         Ok(Some(LowerCreditModel {
             credential_generation,
-            model_id: model.id,
+            model_id: model.native_id().clone(),
             display_name: model.name,
             default_effort,
         }))

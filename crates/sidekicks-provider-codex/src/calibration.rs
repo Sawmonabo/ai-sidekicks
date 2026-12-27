@@ -188,7 +188,7 @@ impl CodexCompactionLimits {
             return;
         };
         for model in offered {
-            let id = model.id.as_str();
+            let id = model.native_id().as_str();
             if let Some(window) = reading.windows.get(id) {
                 let _default = self.limit(service, selection, reading, id, None);
                 if let Some(larger) = window.larger_window() {

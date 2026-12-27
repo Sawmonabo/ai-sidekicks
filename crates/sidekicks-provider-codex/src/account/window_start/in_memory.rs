@@ -111,7 +111,7 @@ async fn run_turn(
         .filter(|model| !model.effort_levels_incomplete)
         .filter_map(|model| {
             WindowModel::new(
-                model.id.as_str(),
+                model.native_id().as_str(),
                 model
                     .effort_levels
                     .as_ref()

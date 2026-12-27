@@ -107,7 +107,7 @@ impl CodexDriver {
                         service,
                         request.prompt,
                         purpose,
-                        Some(request.target.model.id.as_str().to_owned()),
+                        Some(request.target.model.native_id().as_str().to_owned()),
                         filing,
                         request.cancel,
                         deadline,
@@ -471,7 +471,7 @@ async fn compose_exec(
         }
         Purpose::Generate(request) => {
             overrides.extend(generation_overrides(request));
-            Some(request.target.model.id.as_str().to_owned())
+            Some(request.target.model.native_id().as_str().to_owned())
         }
     };
     overrides.extend(

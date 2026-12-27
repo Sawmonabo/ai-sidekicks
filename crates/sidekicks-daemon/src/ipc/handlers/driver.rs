@@ -256,16 +256,19 @@ async fn list_models(
                 .filter_map(|catalog| Some((&catalog.pricer, catalog.read.as_ref().ok()?)))
                 .flat_map(|(pricer, models)| models.iter().map(move |model| (pricer, model)))
         };
-        let model_ids: Vec<&str> = listed().map(|(_, model)| model.id.as_str()).collect();
+        let model_ids: Vec<&str> = listed()
+            .map(|(_, model)| model.native_id().as_str())
+            .collect();
         price_list.mark_in_use(&model_ids).await;
         let table = price_list.table();
         for (pricer, model) in listed() {
             // A model the copy lacks was reported as it was marked.
             let lacks_speed = pricer.as_ref().is_some_and(|pricer| {
-                table.row(model.id.as_str()).is_some() && !pricer.prices_listed_model(&table, model)
+                table.row(model.native_id().as_str()).is_some()
+                    && !pricer.prices_listed_model(&table, model)
             });
             if lacks_speed {
-                price_list.report_missing(model.id.as_str());
+                price_list.report_missing(model.native_id().as_str());
             }
         }
     }

@@ -487,7 +487,7 @@ impl CodexThreadSettings {
             }
             read_default_model(&DESCRIPTOR.provider_id(), &catalog)
                 .ok()
-                .map(|row| &row.id)
+                .map(|row| row.native_id())
         });
         let speed = match model {
             Some(model) => choose_speed(&catalog, model.as_str(), speed.map(str::to_owned)),

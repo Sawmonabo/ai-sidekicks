@@ -16,7 +16,7 @@ use crate::app_server_protocol::{
     AskForApproval, SandboxMode, THREAD_START_METHOD, ThreadSource, ThreadStartParams,
 };
 use crate::attachments::compose_codex_text_input;
-use crate::capabilities::read_codex_turn_catalog;
+use crate::capabilities::{find_codex_model_row, read_codex_turn_catalog};
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::service::command::CommandHome;
 use crate::service::command_line::compose_own_thread_unload;
@@ -305,9 +305,8 @@ pub(crate) async fn choose_title_model(
 ) -> TitleModel {
     let is_offered = match connection {
         Some(connection) => match read_codex_turn_catalog(connection, None, None).await {
-            Ok((models, _)) => models
-                .iter()
-                .any(|model| model.id.as_str() == CODEX_SMALL_MODEL),
+            Ok((models, _)) => find_codex_model_row(&models, CODEX_SMALL_MODEL)
+                .is_some_and(|row| row.native_id().as_str() == CODEX_SMALL_MODEL),
             Err(error) => {
                 tracing::info!(
                     error = &error as &(dyn std::error::Error + 'static),

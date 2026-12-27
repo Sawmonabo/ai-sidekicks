@@ -394,7 +394,7 @@ impl RequestPricer for CodexRequestPricer {
 
     // Each tier the model lists is a speed its requests may run at.
     fn prices_listed_model(&self, table: &PriceTable, model: &ProviderModel) -> bool {
-        table.row(model.id.as_str()).is_some_and(|row| {
+        table.row(model.native_id().as_str()).is_some_and(|row| {
             model
                 .output_speed_levels
                 .iter()

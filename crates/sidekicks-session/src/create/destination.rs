@@ -16,6 +16,7 @@ use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::{
     credential_guard, current_account_guard, registered_provider_account, select_current_account,
 };
+use sidekicks_provider::driver::capabilities::model_for_binding;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{LeadReading, ListModelsParams};
@@ -246,17 +247,21 @@ impl SessionCreation {
             .and_then(|read| read.model_offered);
         let offered = match offered {
             Some(listed) => listed,
-            None => driver
-                .list_models(ListModelsParams {
-                    independent_agent: None,
-                    session_id: Some(id),
-                    provider_account_id: Some(payer.account_id.clone()),
-                })
-                .await?
-                .iter()
-                .any(|row| {
-                    row.id == lead.model_id && (lead.larger_window.is_none() || row.larger_window)
-                }),
+            None => {
+                let models = driver
+                    .list_models(ListModelsParams {
+                        independent_agent: None,
+                        session_id: Some(id),
+                        provider_account_id: Some(payer.account_id.clone()),
+                    })
+                    .await?;
+                model_for_binding(
+                    &models,
+                    lead.model_id.as_str(),
+                    lead.larger_window.is_some(),
+                )
+                .is_some()
+            }
         };
         ProviderAxisInvalid::check_model_listed(agent_id, lead.model_id.as_str(), offered)
             .map_err(DriverError::from)?;

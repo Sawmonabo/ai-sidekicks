@@ -82,7 +82,7 @@ pub(super) async fn resolve_binding(
         None => {
             let row = read_default_model(&provider_name, &models)?;
             (
-                row.id.clone(),
+                row.native_id().clone(),
                 if row.larger_window {
                     row.context_window
                 } else {

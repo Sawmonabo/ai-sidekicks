@@ -72,18 +72,20 @@ struct RowPlace {
     row: usize,
 }
 
+// Catalog details stay with the picker row, even when a later row's slug equals its id.
+struct ModelDetails {
+    default_effort: Option<CatalogText>,
+    visible: bool,
+    programs: Option<crate::daybreak::Programs>,
+}
+
 /// The models, ids and cursors read across `model/list` pages, bounded by the read's limits.
 struct CodexModelCatalogReader {
     provider: ProviderId,
     models: Vec<ProviderModel>,
-    // When resolving a pick, read its effort on the same page as the model.
-    selected_model: Option<CatalogText>,
-    // The provider's effort and visibility for each exact picker row.
-    defaults: HashMap<String, (CatalogText, bool)>,
-    programs: Option<crate::daybreak::Programs>,
+    details: HashMap<String, ModelDetails>,
     has_daybreak: bool,
     lacks_program_evidence: bool,
-    seen_ids: HashSet<String>,
     seen_cursors: CodexPageCursors,
     pages_read: usize,
     rows_read: usize,
@@ -119,7 +121,7 @@ pub(crate) async fn read_codex_service_model_catalog<'a>(
     let thread_id = loaded
         .filter(|_| provider.is_some())
         .map(|(_, id)| id.to_owned());
-    let mut models = read_catalog(connection, None, provider.as_deref(), false)
+    let mut models = read_catalog(connection, provider.as_deref(), false)
         .await?
         .models;
     crate::output_speed::filter_enabled_tiers(connection, thread_id, &mut models).await;
@@ -143,7 +145,7 @@ pub(crate) async fn read_codex_model_choices(
         folder,
     )
     .await;
-    let mut models = read_catalog(connection, None, provider.as_deref(), false)
+    let mut models = read_catalog(connection, provider.as_deref(), false)
         .await?
         .models;
     crate::output_speed::allow_unlisted_flex(service, account, provider.as_deref(), &mut models);
@@ -175,18 +177,24 @@ pub(crate) async fn read_codex_lead_model(
             listed: None,
         });
     }
-    let catalog = read_catalog(connection, selected, None, false).await?;
-    let Some(model) = catalog.selected_model else {
-        return Err(catalog.unreadable("the catalog names no default model"));
+    let catalog = read_catalog(connection, None, false).await?;
+    let row = match selected.as_ref() {
+        Some(model) => find_codex_model_row(&catalog.models, model.as_str()),
+        None => catalog.models.iter().find(|row| row.is_default),
     };
+    let model = row
+        .map(|row| row.native_id().clone())
+        .or(selected)
+        .ok_or_else(|| catalog.unreadable("the catalog names no default model"))?;
     let effort = effort.or_else(|| {
         catalog
-            .defaults
-            .get(model.as_str())
-            .map(|(default, _)| default.clone())
+            .details
+            .get(row?.id.as_str())?
+            .default_effort
+            .clone()
     });
     Ok(CodexLeadModel {
-        listed: Some(catalog.seen_ids.contains(model.as_str())),
+        listed: Some(row.is_some()),
         id: model,
         effort,
     })
@@ -198,12 +206,15 @@ pub(crate) async fn read_codex_turn_catalog<'a>(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<(Vec<ProviderModel>, Option<crate::daybreak::Programs>), DriverError> {
-    let selected = model.and_then(|name| CatalogText::new(name.to_owned()).ok());
-    if model.is_some() && selected.is_none() {
+    if model.is_some_and(|name| CatalogText::new(name.to_owned()).is_err()) {
         return Ok((Vec::new(), None));
     }
-    let read = read_catalog(connection.into(), selected, provider, model.is_some()).await?;
-    Ok((read.models, read.programs))
+    let mut read = read_catalog(connection.into(), provider, model.is_some()).await?;
+    let programs = model.and_then(|name| {
+        let row = find_routing_model(&read.models, name)?;
+        read.details.get_mut(row.id.as_str())?.programs.take()
+    });
+    Ok((read.models, programs))
 }
 
 /// Command availability is account-wide. Only a complete catalog with explicit
@@ -212,24 +223,11 @@ pub(crate) async fn read_daybreak_availability(
     connection: CodexRequests<'_>,
     provider: &str,
 ) -> Result<Option<bool>, DriverError> {
-    let read = read_catalog(connection, None, Some(provider), true).await?;
+    let read = read_catalog(connection, Some(provider), true).await?;
     if read.has_daybreak {
         return Ok(Some(true));
     }
     Ok((!read.models.is_empty() && !read.lacks_program_evidence).then_some(false))
-}
-
-/// Resolve Codex's suggested model and its own effort on the same visible row. A missing
-/// or incomplete choice suppresses the offer. Fails if the catalog read fails.
-pub(crate) async fn read_lower_credit_model(
-    connection: CodexRequests<'_>,
-) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
-    let Some((row, effort)) =
-        read_usage_model(connection, &[LOWER_CREDIT_MODEL], false, None).await?
-    else {
-        return Ok(None);
-    };
-    Ok((row.id.as_str() == LOWER_CREDIT_MODEL).then_some((row, effort)))
 }
 
 /// Resolve provider-ordered slugs on one bounded catalog read. A hidden model requires
@@ -240,17 +238,20 @@ pub(crate) async fn read_usage_model(
     reserve: bool,
     effort: Option<&str>,
 ) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
-    let catalog = read_catalog(connection, None, Some(OPENAI_PROVIDER_ID), reserve).await?;
+    let catalog = read_catalog(connection, Some(OPENAI_PROVIDER_ID), reserve).await?;
     for &candidate in candidates {
-        let Some((row, default)) = catalog.models.iter().find_map(|row| {
-            let toggle = row.effort_toggle.as_ref()?;
-            let (default, visible) = catalog.defaults.get(row.id.as_str())?;
-            (toggle.model.as_str() == candidate
-                && (*visible || (reserve && candidate == RESERVE_MODEL)))
-                .then_some((row, default))
-        }) else {
+        let Some(row) = find_routing_model(&catalog.models, candidate) else {
             continue;
         };
+        let Some(details) = catalog.details.get(row.id.as_str()) else {
+            continue;
+        };
+        let Some(default) = &details.default_effort else {
+            continue;
+        };
+        if !(details.visible || (reserve && candidate == RESERVE_MODEL)) {
+            continue;
+        }
         let effort = row
             .effort_levels
             .as_deref()
@@ -270,19 +271,10 @@ pub(crate) fn reserve_choices(
     models: &mut Vec<ProviderModel>,
 ) -> Result<(), DriverError> {
     let reading = service.rate_limit_reading().observation;
-    let find = |slug: &str| {
-        models.iter().find(|row| {
-            !row.larger_window
-                && row
-                    .effort_toggle
-                    .as_ref()
-                    .is_some_and(|toggle| toggle.model.as_str() == slug)
-        })
-    };
     let mut reserve = reading
         .normal_model(RESERVE_MODEL)
-        .and_then(find)
-        .or_else(|| find(LOWER_CREDIT_MODEL))
+        .and_then(|slug| find_routing_model(models, slug))
+        .or_else(|| find_routing_model(models, LOWER_CREDIT_MODEL))
         .cloned()
         .ok_or_else(|| {
             DriverError::from(ModelCatalogUnreadable {
@@ -299,7 +291,7 @@ pub(crate) fn reserve_choices(
         toggle.requires_ordinary_usage = !reading.recovered();
     }
     if reading.recovered() {
-        models.retain(|row| row.id != reserve.id);
+        models.retain(|row| row.id != reserve.id && row.native_id() != &reserve.id);
     } else {
         models.clear();
     }
@@ -309,14 +301,10 @@ pub(crate) fn reserve_choices(
 
 async fn read_catalog(
     connection: CodexRequests<'_>,
-    selected_model: Option<CatalogText>,
     provider: Option<&str>,
     include_hidden: bool,
 ) -> Result<CodexModelCatalogReader, DriverError> {
-    let mut reader = CodexModelCatalogReader {
-        selected_model,
-        ..CodexModelCatalogReader::default()
-    };
+    let mut reader = CodexModelCatalogReader::default();
     let mut diagnostics = OnceReportedDiagnostics::default();
     let mut cursor = None;
     loop {
@@ -345,6 +333,16 @@ pub(crate) fn find_codex_model_row<'catalog>(
     model: &str,
 ) -> Option<&'catalog ProviderModel> {
     find_provider_model_row(catalog, model, false)
+}
+
+// Access programs and usage routes require an explicit provider slug. A picker
+// alias alone cannot establish eligibility for a request to that model.
+fn find_routing_model<'a>(catalog: &'a [ProviderModel], slug: &str) -> Option<&'a ProviderModel> {
+    find_codex_model_row(catalog, slug).filter(|row| {
+        row.effort_toggle
+            .as_ref()
+            .is_some_and(|toggle| toggle.model.as_str() == slug)
+    })
 }
 
 impl CodexModelCatalogReader {
@@ -431,7 +429,7 @@ impl CodexModelCatalogReader {
             read_catalog_text(row, "id").ok_or("skipping a row with an unreadable model id")?;
         let name = read_catalog_text(row, "displayName")
             .ok_or("skipping a row with an unreadable display name")?;
-        if !self.seen_ids.insert(id.as_str().to_owned()) {
+        if self.details.contains_key(id.as_str()) {
             return Err("skipping a duplicate model id");
         }
         let output_speed_levels = self.read_service_tiers(row, &id, place, diagnostics);
@@ -446,25 +444,14 @@ impl CodexModelCatalogReader {
             .as_ref()
             .is_some_and(crate::daybreak::Programs::offers_daybreak);
         self.lacks_program_evidence |= programs.is_none();
-        // A program belongs to the request's model slug. A picker id may be an alias.
-        if self
-            .selected_model
-            .as_ref()
-            .is_some_and(|selected| model.as_ref() == Some(selected))
-        {
-            self.programs = programs;
-        }
-        if self
-            .selected_model
-            .as_ref()
-            .map_or(is_default, |selected| selected == &id)
-        {
-            self.selected_model = Some(id.clone());
-        }
-        if let Some(effort) = &default_effort {
-            self.defaults
-                .insert(id.as_str().to_owned(), (effort.clone(), visible));
-        }
+        self.details.insert(
+            id.as_str().to_owned(),
+            ModelDetails {
+                default_effort: default_effort.clone(),
+                visible,
+                programs,
+            },
+        );
         let effort_toggle = model.map(|model| {
             persistent_toggle(
                 model,
@@ -649,12 +636,9 @@ impl Default for CodexModelCatalogReader {
         Self {
             provider: DESCRIPTOR.provider_id(),
             models: Vec::new(),
-            selected_model: None,
-            defaults: HashMap::new(),
-            programs: None,
+            details: HashMap::new(),
             has_daybreak: false,
             lacks_program_evidence: false,
-            seen_ids: HashSet::new(),
             seen_cursors: CodexPageCursors::default(),
             pages_read: 0,
             rows_read: 0,

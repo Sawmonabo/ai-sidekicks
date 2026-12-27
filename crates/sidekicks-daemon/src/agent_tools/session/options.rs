@@ -98,9 +98,9 @@ pub(super) async fn local_options(
                     .iter()
                     .filter(|model| !model.larger_window)
                     .chain(models.iter().filter(|model| model.larger_window))
-                    .filter(|model| seen.insert(model.id.as_str()))
+                    .filter(|model| seen.insert(model.native_id().as_str()))
                     .map(|model| ModelOptions {
-                        id: model.id.as_str().to_owned(),
+                        id: model.native_id().as_str().to_owned(),
                         efforts: model
                             .effort_levels
                             .as_deref()

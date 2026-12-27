@@ -68,7 +68,7 @@ impl LiveUsage {
         else {
             return Ok(false);
         };
-        if model.id != offer.model_id || model.name != offer.display_name || !current() {
+        if model.native_id() != &offer.model_id || model.name != offer.display_name || !current() {
             return Ok(false);
         }
         let refused = UsageNotice {
@@ -82,7 +82,7 @@ impl LiveUsage {
             ordinary: state.selected.clone(),
             temporary: LastLeadModel {
                 provider_name: DESCRIPTOR.provider_id(),
-                model_id: model.id,
+                model_id: model.native_id().clone(),
                 effort: Some(effort),
                 larger_window: None,
             },

@@ -124,11 +124,14 @@ impl Generate {
         let priced = if choice.is_none()
             && let Some(prices) = self.sources.price_list.port()
         {
-            let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+            let ids: Vec<_> = models
+                .iter()
+                .map(|model| model.native_id().as_str())
+                .collect();
             prices.mark_in_use(&ids).await;
             prices
                 .table()
-                .lowest_price(&models, |model| model.id.as_str())
+                .lowest_price(&models, |model| model.native_id().as_str())
         } else {
             None
         };

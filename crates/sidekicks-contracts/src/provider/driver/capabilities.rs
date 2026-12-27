@@ -74,6 +74,15 @@ pub struct ProviderModel {
     pub context_window: Option<SafeInt<1>>,
 }
 
+impl ProviderModel {
+    /// The name the provider accepts for this row. Its picker id can be a display alias.
+    pub fn native_id(&self) -> &FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN> {
+        self.effort_toggle
+            .as_ref()
+            .map_or(&self.id, |toggle| &toggle.model)
+    }
+}
+
 /// A provider's session-only effort toggle. Both directions use the normal effort operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

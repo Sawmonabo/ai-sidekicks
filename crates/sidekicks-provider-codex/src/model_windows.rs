@@ -283,7 +283,7 @@ fn read_codex_service_model_windows(
     reading.windows
 }
 
-/// The `model/list` rows with their window set where the catalog gives the row's id one: the
+/// The `model/list` rows with their window set where the catalog gives the row's slug one: the
 /// default window, else the largest, as Codex resolves it. A model whose largest window exceeds
 /// its default gets a second row right after it, the same id with `larger_window` set and the
 /// largest window. Other rows are returned unchanged.
@@ -294,7 +294,7 @@ pub(crate) fn join_codex_model_windows(
     models
         .into_iter()
         .flat_map(|model| {
-            let window = windows.get(model.id.as_str());
+            let window = windows.get(model.native_id().as_str());
             let context_window = window
                 .and_then(|window| window.whole_window(None))
                 .and_then(SafeInt::new);
