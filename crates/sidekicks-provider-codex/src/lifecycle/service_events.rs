@@ -115,7 +115,7 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
             service,
             "rate limits observed",
             |parts, service| async move {
-                parts.rate_limits.file(&service).await;
+                parts.rate_limits.file(&service, None).await;
             },
         );
     }

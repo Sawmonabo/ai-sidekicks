@@ -135,6 +135,14 @@ struct AdoptingThread {
     observed: HashSet<String>,
 }
 
+// A request hook settles admission before the turn's last usage frame arrives.
+// Keep the turn identity until completion without delaying login during tools.
+struct RoutedTurn {
+    id: String,
+    unobserved: bool,
+    before_login: bool,
+}
+
 /// The requests that may still use the current sign-in, kept under the routing lock.
 #[derive(Default)]
 pub(super) struct CodexRunningTurns {
@@ -142,8 +150,7 @@ pub(super) struct CodexRunningTurns {
     provider_dials: HashMap<String, (u64, String)>,
     // A loaded conversation may have sent a request before the daemon reconnected.
     adopting: HashMap<String, AdoptingThread>,
-    // A routed turn that has yet to reach a hook can already be running on adoption.
-    unobserved: HashMap<String, String>,
+    turns: HashMap<String, RoutedTurn>,
     // A parked pre-hook can arrive before turn/started. Only admitted attempts delay login.
     attempts: HashMap<CodexRequestAttempt, Admission>,
     leased: usize,
@@ -181,9 +188,7 @@ impl CodexRequestAdoption<'_> {
                 && Arc::ptr_eq(&observation.owner, &self.owner)
                 && !observation.observed.contains(&turn.id)
             {
-                turns
-                    .unobserved
-                    .insert(thread_id.to_owned(), turn.id.clone());
+                turns.started(thread_id.to_owned(), turn.id.clone(), true);
             }
         }
     }
@@ -301,34 +306,52 @@ impl CodexRunningTurns {
         };
         if is_start {
             self.adopting.remove(&thread_id);
-            if !self
+            let unobserved = !self
                 .attempts
                 .keys()
-                .any(|attempt| attempt.thread_id == thread_id && attempt.turn_id == turn_id)
-            {
-                self.unobserved.insert(thread_id, turn_id);
-            }
+                .any(|attempt| attempt.thread_id == thread_id && attempt.turn_id == turn_id);
+            self.started(thread_id, turn_id, unobserved);
         } else {
             self.completed(&thread_id, &turn_id);
         }
         self.publish();
     }
 
+    fn started(&mut self, thread: String, id: String, unobserved: bool) {
+        let before_login = self
+            .turns
+            .get(&thread)
+            .is_some_and(|turn| turn.id == id && turn.before_login);
+        self.turns.insert(
+            thread,
+            RoutedTurn {
+                id,
+                unobserved,
+                before_login,
+            },
+        );
+    }
+
     fn mark_observed(&mut self, thread_id: &str, turn_id: &str) {
         if let Some(observed) = self.adopting.get_mut(thread_id) {
             observed.observed.insert(turn_id.to_owned());
         }
-        if self
-            .unobserved
-            .get(thread_id)
-            .is_some_and(|turn| turn == turn_id)
+        if let Some(turn) = self.turns.get_mut(thread_id)
+            && turn.id == turn_id
         {
-            self.unobserved.remove(thread_id);
+            turn.unobserved = false;
         }
     }
 
     fn completed(&mut self, thread_id: &str, turn_id: &str) {
         self.mark_observed(thread_id, turn_id);
+        if self
+            .turns
+            .get(thread_id)
+            .is_some_and(|turn| turn.id == turn_id)
+        {
+            self.turns.remove(thread_id);
+        }
         // Background compaction belongs to the session and can outlive its turn.
         self.attempts.retain(|attempt, _| {
             attempt.kind == SamplingKind::BackgroundCompaction
@@ -342,22 +365,47 @@ impl CodexRunningTurns {
         if let Some(thread_id) = thread_id {
             self.provider_dials.remove(thread_id);
             self.adopting.remove(thread_id);
-            self.unobserved.remove(thread_id);
+            self.turns.remove(thread_id);
             self.attempts
                 .retain(|attempt, _| attempt.thread_id != thread_id);
         } else {
             self.provider_dials.clear();
             self.adopting.clear();
-            self.unobserved.clear();
+            self.turns.clear();
             self.attempts.clear();
         }
         self.publish();
     }
 
+    /// Mark only the turns already present at browser sign-in. A foreground request
+    /// can reach its hook before its turn start reaches the connection reader.
+    pub(super) fn signing_in(&mut self) -> bool {
+        for (attempt, admission) in &self.attempts {
+            if admission.active && attempt.has_turn_outcome() {
+                self.turns
+                    .entry(attempt.thread_id.clone())
+                    .or_insert_with(|| RoutedTurn {
+                        id: attempt.turn_id.clone(),
+                        unobserved: false,
+                        before_login: true,
+                    });
+            }
+        }
+        for turn in self.turns.values_mut() {
+            turn.before_login = true;
+        }
+        self.earlier_usage_pending()
+    }
+
+    /// Token-count pushes from a prior turn can trail its last request hook.
+    pub(super) fn earlier_usage_pending(&self) -> bool {
+        *self.is_running.borrow() || self.turns.values().any(|turn| turn.before_login)
+    }
+
     fn publish(&self) {
         let is_running = self.leased > 0
             || !self.adopting.is_empty()
-            || !self.unobserved.is_empty()
+            || self.turns.values().any(|turn| turn.unobserved)
             || self.attempts.values().any(|admission| admission.active);
         self.is_running.send_if_modified(|was_running| {
             let is_changed = *was_running != is_running;

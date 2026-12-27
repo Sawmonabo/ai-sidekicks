@@ -2,7 +2,7 @@
 //! provider reported, filed under the account and credential generation of the conversation that
 //! met the limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,6 +185,22 @@ impl CodexRateLimitObservation {
                     Some((limit_id.as_str(), is_secondary, window?))
                 })
             })
+    }
+
+    /// Copy only the slots supplied by pending pushes for a sparse filing.
+    pub(crate) fn selected_windows(&self, supplied: BTreeSet<(String, bool)>) -> Self {
+        let mut selected = Self::default();
+        for (id, secondary) in supplied {
+            if let Some(source) = self.windows_by_limit_id.get(&id) {
+                let target = selected.windows_by_limit_id.entry(id).or_default();
+                if secondary {
+                    target.secondary.clone_from(&source.secondary);
+                } else {
+                    target.primary.clone_from(&source.primary);
+                }
+            }
+        }
+        selected
     }
 
     /// Lays `pushed`, the pushes merged since a complete read was sent, over this read: each

@@ -669,7 +669,11 @@ impl ServiceRunner {
         let connection = service.lock_live().withdraw_connection(is_process_gone);
         if is_process_gone {
             service.retire_personal_files();
-            service.lock_routing().settle_closed(None);
+            {
+                let mut routing = service.lock_routing();
+                routing.settle_closed(None);
+                routing.rate_limits.overlapping_login = None;
+            }
             service.release_record_stop();
             self.process = None;
         } else {

@@ -6,7 +6,7 @@
 //! are laid back over its answer, field by field per limit; and a hard-stop push or a switch drops
 //! every read still out, since each left before it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
@@ -32,6 +32,11 @@ pub(super) struct CodexRateLimitReadings {
     observation: CodexRateLimitObservation,
     // A browser login can replace the credential without changing the account id.
     credential: Option<Arc<CatalogCredential>>,
+    /// A browser login overlapped earlier turns on this process. A fresh read sent
+    /// after they settle, or the process ending, restores trust in untagged pushes.
+    pub(super) overlapping_login: Option<Arc<CatalogCredential>>,
+    // Slots supplied by pushes since the last filing. Values live only in observation.
+    supplied: BTreeSet<(String, bool)>,
     // Raised at each change, on the reader, so its order is the frames' order.
     arrival: u64,
     // Each complete read still out, by the number it was sent under, with the pushes merged since
@@ -63,7 +68,11 @@ pub(crate) struct CodexRateLimitReading {
 impl CodexRateLimitReadings {
     // Only a confirmed hand identifies the payer of an unthreaded frame. A second
     // service can already use another workspace under the same local account.
-    fn select_login(&mut self, service: &CodexService) -> Option<String> {
+    fn select_login(
+        &mut self,
+        service: &CodexService,
+        fixed: Option<Arc<CatalogCredential>>,
+    ) -> Option<String> {
         let account = service.provider_account_id();
         let (selected, workspace) = match account.as_ref() {
             Some(account) if service.uses_handed_login() => {
@@ -72,7 +81,7 @@ impl CodexRateLimitReadings {
                     None => (None, None),
                 }
             }
-            Some(account) => (CatalogCredential::for_account(service, account), None),
+            Some(_) => (fixed, None),
             None => (None, None),
         };
         let selected = selected.filter(|login| {
@@ -86,9 +95,7 @@ impl CodexRateLimitReadings {
             _ => true,
         };
         if changed {
-            self.reads_out.clear();
-            self.applied = None;
-            self.observation = CodexRateLimitObservation::default();
+            self.clear();
             self.credential = selected;
         }
         workspace
@@ -96,15 +103,29 @@ impl CodexRateLimitReadings {
 
     /// Merges a pushed `account/rateLimits/updated` into the readings, and into what each read
     /// still out lays over its answer, or drops every such read where it is a hard stop; answers
-    /// whether the readings changed.
+    /// whether any slots should be compared with the shared account record.
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
-        let workspace = self.select_login(service);
+        let fixed = service.catalog_credential();
+        if !service.uses_handed_login()
+            && service.home().provider_account_id().is_some()
+            && fixed.as_ref().is_none_or(|login| {
+                !login.ready(service)
+                    || self
+                        .overlapping_login
+                        .as_ref()
+                        .is_some_and(|prior| Arc::ptr_eq(prior, login))
+            })
+        {
+            return false;
+        }
+        let workspace = self.select_login(service, fixed);
         if service.uses_handed_login()
             && (self.credential.is_none()
                 || !crate::rate_limits::matches_workspace(update, workspace.as_deref()))
         {
             return false;
         }
+        let frame = observe_codex_rate_limit_update(CodexRateLimitObservation::default(), update);
         if is_codex_hard_stop(update) {
             self.applied = None;
             self.reads_out.clear();
@@ -114,12 +135,18 @@ impl CodexRateLimitReadings {
             }
         }
         let merged = observe_codex_rate_limit_update(self.observation.clone(), update);
-        if merged == self.observation {
+        if merged != self.observation {
+            self.observation = merged;
+            self.live.send_modify(|_| {});
+        }
+        // A different service may have retired a locally unchanged slot.
+        let mut windows = frame.windows().peekable();
+        self.arrival += 1;
+        if windows.peek().is_none() {
             return false;
         }
-        self.observation = merged;
-        self.live.send_modify(|_| {});
-        self.arrival += 1;
+        self.supplied
+            .extend(windows.map(|(id, secondary, _)| (id.to_owned(), secondary)));
         true
     }
 
@@ -145,6 +172,12 @@ impl CodexRateLimitReadings {
         self.reads_out = self.reads_out.split_off(&sent);
         let mut observation = observe_codex_rate_limit_read(reply);
         observation.lay_pushes_over(&pushed);
+        // Pending pushes older than the answer's request have been superseded.
+        self.supplied = pushed
+            .windows()
+            .map(|(id, secondary, _)| (id.to_owned(), secondary))
+            .filter(|slot| self.supplied.contains(slot))
+            .collect();
         self.applied = Some(sent);
         self.replace(observation);
     }
@@ -172,18 +205,54 @@ impl CodexRateLimitReadings {
         })
     }
 
-    // Drop every outstanding read on the old login. Its queued frames hold their own evidence.
-    fn restart(&mut self) {
+    fn clear(&mut self) {
         self.observation = CodexRateLimitObservation::default();
         self.credential = None;
         self.applied = None;
-        self.live.send_modify(|serial| *serial += 1);
+        self.supplied.clear();
         self.reads_out.clear();
         self.arrival += 1;
+    }
+
+    // Drop every outstanding read on the old login. Its queued frames hold their own evidence.
+    fn restart(&mut self) {
+        self.clear();
+        self.live.send_modify(|serial| *serial += 1);
+    }
+
+    fn snapshot(
+        &self,
+        provider_account_id: Option<ProviderAccountId>,
+        supplied: Option<BTreeSet<(String, bool)>>,
+    ) -> CodexRateLimitReading {
+        CodexRateLimitReading {
+            provider_account_id,
+            credential: self.credential.clone(),
+            applied: self.applied,
+            observation: match supplied {
+                Some(slots) => self.observation.selected_windows(slots),
+                None => self.observation.clone(),
+            },
+            arrival: self.arrival,
+        }
     }
 }
 
 impl CodexService {
+    /// The detached sign-in reserves this launch before the provider request. An old
+    /// model request can still send a quota push on the primary connection afterwards.
+    pub(crate) fn signing_in(&self, account: &ProviderAccountId) {
+        let mut routing = self.lock_routing();
+        self.dependencies.switching.admissions.signing_in(account);
+        self.register_login();
+        routing.rate_limits.clear();
+        routing.rate_limits.overlapping_login = if routing.running_turns.signing_in() {
+            self.catalog_credential()
+        } else {
+            None
+        };
+    }
+
     /// Start one cadence for this service, or wake its existing reader.
     pub(crate) fn watch_limits(&self, fresh_login: bool) -> Option<watch::Receiver<u64>> {
         let routing = self.lock_routing();
@@ -259,13 +328,29 @@ impl CodexService {
     /// switch landing between two reads never pairs one account with the other's readings.
     pub(crate) fn rate_limit_reading(&self) -> CodexRateLimitReading {
         let routing = self.lock_routing();
-        CodexRateLimitReading {
-            provider_account_id: self.provider_account_id(),
-            credential: routing.rate_limits.credential.clone(),
-            applied: routing.rate_limits.applied,
-            observation: routing.rate_limits.observation.clone(),
-            arrival: routing.rate_limits.arrival,
+        routing
+            .rate_limits
+            .snapshot(self.provider_account_id(), None)
+    }
+
+    /// Drain only supplied push slots under the account filing lock. A read may use the
+    /// entire observation only if its own answer still owns the snapshot.
+    pub(crate) fn take_rate_limit_filing(
+        &self,
+        account: &ProviderAccountId,
+        ticket: Option<u64>,
+    ) -> Option<CodexRateLimitReading> {
+        let mut routing = self.lock_routing();
+        let readings = &mut routing.rate_limits;
+        let payer = self.provider_account_id();
+        if payer.as_ref() != Some(account)
+            || ticket.is_some() && ticket != readings.applied
+            || ticket.is_none() && readings.supplied.is_empty()
+        {
+            return None;
         }
+        let supplied = mem::take(&mut readings.supplied);
+        Some(readings.snapshot(payer, ticket.is_none().then_some(supplied)))
     }
 
     /// Numbers a complete `account/rateLimits/read` about to be sent and answers the hook it is
@@ -274,10 +359,19 @@ impl CodexService {
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
     pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> (u64, CodexAnswerHook) {
-        let (sent, carried) = {
+        let (sent, carried, after_overlap) = {
             let mut routing = self.lock_routing();
-            let carried = routing.rate_limits.select_login(self);
-            (routing.rate_limits.send_read(), carried)
+            let carried = routing
+                .rate_limits
+                .select_login(self, CatalogCredential::fixed(self));
+            let after_overlap = !routing.running_turns.earlier_usage_pending()
+                && routing
+                    .rate_limits
+                    .overlapping_login
+                    .as_ref()
+                    .zip(routing.rate_limits.credential.as_ref())
+                    .is_some_and(|(prior, current)| Arc::ptr_eq(prior, current));
+            (routing.rate_limits.send_read(), carried, after_overlap)
         };
         let routing = Arc::clone(&self.routing);
         (
@@ -289,7 +383,15 @@ impl CodexService {
                     crate::rate_limits::matches_workspace(value, workspace.as_deref())
                         && crate::rate_limits::matches_workspace(value, carried.as_deref())
                 });
-                lock(&routing).rate_limits.answer_read(sent, reply);
+                let mut routing = lock(&routing);
+                let limits = &mut routing.rate_limits;
+                limits.answer_read(sent, reply);
+                if after_overlap
+                    && limits.applied == Some(sent)
+                    && limits.observation.windows().next().is_some()
+                {
+                    limits.overlapping_login = None;
+                }
             }),
         )
     }

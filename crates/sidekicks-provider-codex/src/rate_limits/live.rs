@@ -130,7 +130,7 @@ impl LiveUsage {
         let Some(ticket) = ticket else {
             return Ok(None);
         };
-        parts.rate_limits.file(service).await;
+        parts.rate_limits.file(service, Some(ticket)).await;
         selected.ticket = Some(ticket);
         Ok(Some(Arc::new(selected)))
     }

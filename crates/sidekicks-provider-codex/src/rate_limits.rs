@@ -496,8 +496,8 @@ impl CodexRateLimitFiling {
         workspace: Option<&str>,
         credit_details: bool,
     ) -> Result<CodexRateLimitRead, CodexError> {
-        let (_, read) = Self::request(service, requests, workspace, credit_details).await?;
-        self.file(service).await;
+        let (ticket, read) = Self::request(service, requests, workspace, credit_details).await?;
+        self.file(service, Some(ticket)).await;
         Ok(read)
     }
 
@@ -602,11 +602,10 @@ impl CodexRateLimitFiling {
         Ok((ticket, read))
     }
 
-    /// File the changed windows of an authenticated service snapshot in arrival order.
-    /// A failed write leaves them eligible for the next filing.
-    pub(crate) async fn file(&self, service: &CodexService) {
-        let reading = service.rate_limit_reading();
-        let Some(provider_account_id) = reading.provider_account_id else {
+    /// File the windows of this authenticated read, or only the slots actually pushed
+    /// when there is no read ticket. A failed write leaves them eligible for another report.
+    pub(crate) async fn file(&self, service: &CodexService, ticket: Option<u64>) {
+        let Some(provider_account_id) = service.provider_account_id() else {
             if !mem::replace(&mut lock(&self.filed).is_unfiled_reading_logged, true) {
                 tracing::debug!(
                     "the codex service's rate limits name no account, so no usage row is filed"
@@ -620,6 +619,9 @@ impl CodexRateLimitFiling {
         // Held through the recording, so a reading one clone is recording is not recorded again
         // by another, and one taken earlier is not recorded after it.
         let _filing = self.filings.acquire(provider_account_id.clone()).await;
+        let Some(reading) = service.take_rate_limit_filing(&provider_account_id, ticket) else {
+            return;
+        };
         let Some(credential) = reading
             .credential
             .filter(|login| login.owns_reading(service, &provider_account_id))
@@ -632,22 +634,22 @@ impl CodexRateLimitFiling {
         let changed = {
             let mut filed = lock(&self.filed);
             let prior = filed.for_login(provider_account_id.clone(), login.clone());
-            if prior
-                .arrival
-                .is_some_and(|filed| is_not_newer(arrival, filed))
+            // A push filed first can share this read's arrival without having
+            // supplied all the other slots the read returned.
+            if ticket.is_none()
+                && prior
+                    .arrival
+                    .is_some_and(|filed| is_not_newer(arrival, filed))
             {
                 return;
             }
             // A push can restore an omitted meter at its old value while the
             // whole read is waiting to be stored. Keep it without writing it twice.
-            let after_whole = prior
-                .whole
-                .is_some_and(|whole| is_not_newer(whole, arrival) && whole != arrival);
             let changed = windows
                 .into_iter()
                 .filter(|window| {
                     if let Some(row) = prior.windows.iter_mut().find(|row| &row.window == window) {
-                        row.pushed |= after_whole;
+                        row.pushed = true;
                         false
                     } else {
                         true

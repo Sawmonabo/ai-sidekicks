@@ -393,12 +393,6 @@ impl CodexService {
         self.lock_live().version.clone()
     }
 
-    /// Only the service handling the new sign-in can use that login without restarting.
-    pub(crate) fn signing_in(&self, account: &ProviderAccountId) {
-        self.dependencies.switching.admissions.signing_in(account);
-        self.register_login();
-    }
-
     /// Pin this fixed service to the sign-in it just accepted.
     pub(super) fn register_login(&self) {
         let credential = CatalogCredential::fixed(self);
