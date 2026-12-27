@@ -355,11 +355,11 @@ fn session_command_list(
                     description,
                     server,
                     title,
-                    call_form,
+                    invocation,
                     arguments,
                     ..
                 } => server_prompts.push(SessionServerPrompt {
-                    call_form,
+                    invocation,
                     arguments,
                     server_name: server,
                     name: name.into(),

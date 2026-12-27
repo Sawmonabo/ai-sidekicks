@@ -1,7 +1,9 @@
 //! The composer’s provider commands, command responses and tool-server prompts.
 
 use crate::mcp::server::McpServerName;
-use crate::provider::driver::commands::{ProviderCommandEntry, ProviderPromptArgument};
+use crate::provider::driver::commands::{
+    ProviderCommandEntry, ProviderPromptArgument, ProviderPromptInvocation, ProviderPromptOrigin,
+};
 use crate::session::id::SessionId;
 use crate::wire::record::Record;
 use crate::wire::text::{ComposedText, FreeFormText};
@@ -15,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub struct SessionMcpPromptReadRequest {
     /// The session the composer is in.
     pub session_id: SessionId,
+    /// The connection and registration the person selected.
+    pub origin: ProviderPromptOrigin,
     /// The server that published the prompt.
     pub server_name: McpServerName,
     /// Its prompt's name.
@@ -36,14 +40,8 @@ pub struct SessionMcpPromptReadResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionServerPrompt {
-    /// What to insert directly, absent when the app reads the server's prompt text.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ComposedText")]
-    pub call_form: Option<ComposedText>,
+    /// How the composer invokes this prompt.
+    pub invocation: ProviderPromptInvocation,
     /// The named inputs to a prompt read.
     pub arguments: Vec<ProviderPromptArgument>,
     /// The server.

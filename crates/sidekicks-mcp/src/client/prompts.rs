@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rmcp::model::{ContentBlock, GetPromptRequestParams, Prompt, ResourceContents};
-use sidekicks_contracts::session::controls::methods::SessionMcpPromptReadRequest;
-
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBinding, ProviderCommandEntry, ProviderPromptArgument,
+    ProviderCommandBinding, ProviderCommandEntry, ProviderPromptArgument, ProviderPromptInvocation,
+    ProviderPromptOrigin,
 };
+use sidekicks_contracts::session::controls::methods::SessionMcpPromptReadRequest;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
 use sidekicks_provider::port::server_prompts::{PromptRegistration, ServerPromptPort};
@@ -80,7 +80,10 @@ impl McpClient {
         let connection = self
             .session_connections(request.session_id)
             .into_iter()
-            .find(|connection| connection.scope.server_name == request.server_name)
+            .find(|connection| {
+                connection.prompt_id == request.origin.connection_id
+                    && connection.scope.server_name == request.server_name
+            })
             .ok_or("The tool server is no longer connected")?;
         let mut params = GetPromptRequestParams::new(request.name.as_str());
         if !request.arguments.as_map().is_empty() {
@@ -93,11 +96,15 @@ impl McpClient {
                     .collect(),
             );
         }
+        let expected = Some(&request.origin.registration_id);
+        connection.check_access(expected, None).await?;
         let result = tokio::time::timeout(
             super::requests::ORDINARY_REQUEST_TIMEOUT,
             connection.requests.peer.get_prompt(params),
         )
-        .await??;
+        .await?;
+        connection.check_access(expected, None).await?;
+        let result = result?;
         let mut blocks = Vec::new();
         for message in result.messages {
             blocks.push(match message.content {
@@ -121,22 +128,20 @@ impl ServerPromptPort for McpClient {
         &self,
         session_id: SessionId,
         binding: ProviderCommandBinding,
-        writer: Option<PromptRegistration>,
+        registration: PromptRegistration,
     ) -> BoxFuture<'_, Vec<ProviderCommandEntry>> {
         async move {
             let mut connections = self.session_connections(session_id);
+            let expected = Some(&registration.id);
             let belongs = |connection: &Arc<McpServerConnection>| {
-                writer.as_ref().is_none_or(|writer| {
-                    connection
-                        .scope
-                        .route
-                        .as_ref()
-                        .is_some_and(|route| route.belongs_to(&writer.producer))
-                        && connection.require_registration(Some(&writer.id)).is_ok()
-                })
+                connection
+                    .scope
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| route.belongs_to(&registration.producer))
+                    && connection.require_registration(expected).is_ok()
             };
             connections.retain(belongs);
-            let expected = writer.as_ref().map(|writer| &writer.id);
             let read = futures::future::join_all(
                 connections
                     .iter()
@@ -149,11 +154,15 @@ impl ServerPromptPort for McpClient {
                     continue;
                 }
                 let server = &connection.scope.server_name;
+                let origin = ProviderPromptOrigin {
+                    connection_id: connection.prompt_id,
+                    registration_id: registration.id.clone(),
+                };
                 match prompts {
                     Ok(prompts) => entries.extend(
                         prompts
                             .into_iter()
-                            .filter_map(|prompt| prompt_entry(prompt, server, &binding)),
+                            .filter_map(|prompt| prompt_entry(prompt, server, &binding, &origin)),
                     ),
                     // The list carries only prompts that exist; the server's failure shows on
                     // its own row, not here.
@@ -187,6 +196,7 @@ fn prompt_entry(
     prompt: Prompt,
     server: &McpServerName,
     binding: &ProviderCommandBinding,
+    origin: &ProviderPromptOrigin,
 ) -> Option<ProviderCommandEntry> {
     let arguments = prompt
         .arguments
@@ -220,7 +230,10 @@ fn prompt_entry(
         enabled: None,
         binding: binding.clone(),
         server: server.clone(),
-        call_form: None,
+        invocation: ProviderPromptInvocation::Read {
+            origin: origin.clone(),
+            text: None,
+        },
         arguments,
         title: prompt.title.and_then(ComposedText::new),
     })

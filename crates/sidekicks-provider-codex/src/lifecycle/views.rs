@@ -66,8 +66,6 @@ pub(super) struct WriterView {
     pub(super) source: CodexCommandSource,
     /// The pack already applied to this conversation.
     pub(super) skill_pack: Arc<SkillPack>,
-    /// The conversation's tool identities, when available.
-    pub(super) proxy: Option<Weak<CodexProxy>>,
     /// Closed when the conversation, its proxy or its payer changes.
     registration: tokio::sync::watch::Receiver<()>,
 }
@@ -125,6 +123,7 @@ impl CodexSessionView {
         CodexCommandSource {
             session_id,
             service: Arc::clone(&self.service),
+            proxy: self.proxy.clone(),
             provider_account_id: self.provider_account_id.clone(),
             working_directory: Some(self.working_directory.to_string_lossy().into_owned()),
             connection: self.connection.clone(),
@@ -310,7 +309,6 @@ impl CodexSessionViews {
         Some(WriterView {
             source: view.command_source(session_id),
             skill_pack: Arc::clone(&view.skill_pack),
-            proxy: view.proxy.clone(),
             registration: view.tools.subscribe(),
         })
     }

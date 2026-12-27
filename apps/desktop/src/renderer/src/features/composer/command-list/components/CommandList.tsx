@@ -261,12 +261,17 @@ function CommandPicker(
     );
   }
   if (prefix === undefined) return null;
-  if (selected?.line === text && list?.serverPrompts.includes(selected.prompt)) {
+  if (
+    selected?.line === text &&
+    selected.prompt.invocation.kind === "read" &&
+    list?.serverPrompts.includes(selected.prompt)
+  ) {
     return (
       <ServerPrompt
         bridge={bridge}
         sessionId={list.sessionId}
         prompt={selected.prompt}
+        origin={selected.prompt.invocation.origin}
         insert={insert}
         cancel={() => {
           setSelected(undefined);
@@ -302,7 +307,7 @@ function CommandPicker(
         insert("/" + entry.name + " ");
         return;
       case "prompt":
-        if (entry.prompt.callForm !== undefined) insert(entry.prompt.callForm + " ");
+        if (entry.prompt.invocation.kind === "insert") insert(entry.prompt.invocation.text + " ");
         else setSelected({ prompt: entry.prompt, line: text });
         return;
       case "console": {

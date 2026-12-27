@@ -1,3 +1,4 @@
+import type { ProviderPromptOrigin } from "@ai-sidekicks/contracts/provider/driver/commands";
 import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -11,10 +12,11 @@ export function ServerPrompt(props: {
   readonly sessionId: SessionId;
   readonly bridge: PlatformBridge;
   readonly prompt: SessionServerPrompt;
+  readonly origin: ProviderPromptOrigin;
   readonly insert: (text: string) => void;
   readonly cancel: () => void;
 }): React.JSX.Element {
-  const { sessionId, bridge, prompt, insert, cancel } = props;
+  const { sessionId, bridge, prompt, origin, insert, cancel } = props;
   const [failure, setFailure] = useState<Refusal>();
   const [busy, setBusy] = useState(false);
   const active = useRef<AbortController | undefined>(undefined);
@@ -30,6 +32,7 @@ export function ServerPrompt(props: {
         "session.mcpPrompt.read",
         {
           sessionId,
+          origin,
           serverName: prompt.serverName,
           name: prompt.name,
           arguments: values,
@@ -41,7 +44,7 @@ export function ServerPrompt(props: {
       if (result.status === "refused") setFailure(result.refusal);
       else insert(result.value.text);
     },
-    [bridge, sessionId, prompt, insert],
+    [bridge, sessionId, prompt, origin, insert],
   );
   useEffect(() => {
     if (prompt.arguments.length === 0) void read({});

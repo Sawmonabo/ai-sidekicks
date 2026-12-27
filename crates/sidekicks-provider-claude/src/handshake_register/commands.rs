@@ -8,7 +8,7 @@ use serde_json::json;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandBindingGroup, ProviderCommandDeclaration,
-    ProviderCommandEntry,
+    ProviderCommandEntry, ProviderPromptInvocation,
 };
 use sidekicks_contracts::provider::driver::length_limits::{
     PROVIDER_COMMAND_DESCRIPTION_MAX_LEN, PROVIDER_COMMAND_NAME_MAX_LEN,
@@ -457,7 +457,10 @@ fn compose_command_entry(
                 return None;
             };
             ProviderCommandEntry::Prompt {
-                call_form: ComposedText::new(format!("/{}:{name}", server.as_str())),
+                invocation: ProviderPromptInvocation::Insert {
+                    text: ComposedText::new(format!("/{}:{name}", server.as_str()))?,
+                    origin: None,
+                },
                 arguments: Vec::new(),
                 name: checked_name,
                 description,

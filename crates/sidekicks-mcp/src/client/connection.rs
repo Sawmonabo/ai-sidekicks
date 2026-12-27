@@ -31,11 +31,13 @@ use rmcp::{ClientHandler, RoleClient};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
+use sidekicks_contracts::provider::driver::commands::PromptConnectionId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::mcp_server::resources::McpServerOpening;
 use sidekicks_provider::driver::mcp_server::status::McpToolAnnotations;
 use sidekicks_provider::mcp::elicitation_form::{
@@ -163,6 +165,8 @@ pub(super) struct McpConnectionStart {
 
 /// One open connection to a tool server.
 pub(crate) struct McpServerConnection {
+    /// A reconnect may reuse both the server name and the runtime binding.
+    pub(super) prompt_id: PromptConnectionId,
     pub(super) scope: McpConnectionScope,
     /// Which server this is, stamped on each task it accepts; `None` for a connection at an
     /// address that makes no task-augmented call.
@@ -384,6 +388,7 @@ impl McpServerConnection {
             None
         };
         let mut connection = Self {
+            prompt_id: PromptConnectionId::try_from(mint_uuid_v7()).expect("a minted UUID"),
             requests: ServerRequests {
                 peer: service.peer().clone(),
                 raw,

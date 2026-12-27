@@ -713,13 +713,17 @@ impl CodexDriver {
         let Ok(_payer) = service.hold_payer(account, &connection) else {
             return Ok(known);
         };
-        let proxy = writer.proxy.as_ref().and_then(|proxy| proxy.upgrade());
+        let proxy = writer
+            .source
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.upgrade());
         let registration = proxy.as_ref().and_then(|proxy| proxy.binding_id());
         let current = || {
             parts.views.still_writing(&writer)
                 && !payment.is_cancelled()
                 && service.serves_account_on(account, &connection)
-                && (writer.proxy.is_none()
+                && (writer.source.proxy.is_none()
                     || proxy.as_ref().is_some_and(|proxy| {
                         proxy.is_live()
                             && proxy.origin().is_some_and(|(payer, _)| payer == account)
@@ -755,7 +759,7 @@ impl CodexDriver {
                 producer: proxy.clone(),
             };
             entries.extend(
-                port.read_prompts(params.session_id, params.binding.clone(), Some(writer))
+                port.read_prompts(params.session_id, params.binding.clone(), writer)
                     .await,
             );
         }

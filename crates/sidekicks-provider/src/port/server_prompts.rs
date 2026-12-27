@@ -26,13 +26,13 @@ pub struct PromptRegistration {
 /// tool-server prompt.
 pub trait ServerPromptPort: Send + Sync {
     /// Each working tool server's prompts for the session, as prompt entries naming a server and
-    /// carrying the title it gives a prompt. The picker reads the whole session.
-    /// A writer names its registration to exclude other conversations.
+    /// carrying the title it gives a prompt. The picker and a writer both name their
+    /// original conversation so a parallel process cannot publish on their behalf.
     fn read_prompts(
         &self,
         session_id: SessionId,
         binding: ProviderCommandBinding,
-        writer: Option<PromptRegistration>,
+        registration: PromptRegistration,
     ) -> BoxFuture<'_, Vec<ProviderCommandEntry>>;
 
     /// Calls `on_change` when a server's prompts for the session change, until the returned

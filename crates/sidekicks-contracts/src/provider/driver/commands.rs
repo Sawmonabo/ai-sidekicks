@@ -4,11 +4,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::internal::branded::branded_uuid_id;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::length_limits::{
     PROVIDER_COMMAND_DESCRIPTION_MAX_LEN, PROVIDER_COMMAND_NAME_MAX_LEN,
     PROVIDER_DECLARED_TOKEN_MAX_LEN, PROVIDER_MCP_SERVER_NAME_MAX_LEN,
 };
+use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::provider::id::ProviderId;
 use crate::run::id::RunId;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -25,6 +27,53 @@ pub struct ProviderCommandBinding {
     pub provider_name: ProviderId,
     /// The account the session's binding runs on.
     pub provider_account_id: ProviderAccountId,
+}
+
+branded_uuid_id! {
+    /// The particular connection that published a prompt, even across same-name reconnects.
+    PromptConnectionId
+}
+
+/// A connection and the provider registration that owned it when the prompt was listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderPromptOrigin {
+    /// The transport that answered the listing.
+    pub connection_id: PromptConnectionId,
+    /// The registration allowed to use it.
+    pub registration_id: RuntimeBindingId,
+}
+
+/// A native invocation goes into the composer. A prompt read goes to its original connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProviderPromptInvocation {
+    /// Insert the provider's own command.
+    Insert {
+        /// The exact command as the provider spells it.
+        text: ComposedText,
+        /// No daemon request is needed.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        origin: Option<Never>,
+    },
+    /// Read the prompt before inserting its text.
+    Read {
+        /// The route the server published the prompt on.
+        origin: ProviderPromptOrigin,
+        /// The text comes from the server.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        text: Option<Never>,
+    },
 }
 
 /// An input a tool server requests before it can supply a prompt.
@@ -172,10 +221,8 @@ provider_command_entry! {
     }
     /// A working tool server's prompt, grouped under the server that publishes it.
     Prompt {
-        /// The provider's own invocation, absent when the client reads the prompt over MCP.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
-        #[schemars(with = "ComposedText")]
-        call_form: Option<ComposedText>,
+        /// How the composer invokes this prompt.
+        invocation: ProviderPromptInvocation,
         /// Inputs to the prompt read, in the server's order.
         arguments: Vec<ProviderPromptArgument>,
         /// The tool server that publishes the prompt.
@@ -222,6 +269,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider listed, grouped by the binding it was read under.",
     definitions: &[
         Definition::read::<ProviderCommandBinding>(),
+        Definition::read::<PromptConnectionId>(),
+        Definition::read::<ProviderPromptOrigin>(),
+        Definition::read::<ProviderPromptInvocation>(),
         Definition::read::<ProviderPromptArgument>(),
         Definition::read::<ProviderCommandDeclaration>(),
         Definition::read::<ProviderCommandEntry>(),

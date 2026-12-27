@@ -23,18 +23,20 @@ use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::run_control::PickedSkill;
 use sidekicks_provider::driver::session_control::ProviderCommandsListener;
 use sidekicks_provider::driver::session_pack::SkillPack;
 use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use sidekicks_provider::port::run_host::RunHost;
-use sidekicks_provider::port::server_prompts::ServerPromptPort;
+use sidekicks_provider::port::server_prompts::{PromptRegistration, ServerPromptPort};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::AbortHandle;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
+use crate::mcp::proxy::CodexProxy;
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
@@ -51,6 +53,8 @@ pub(crate) struct CodexCommandSource {
     pub(crate) session_id: SessionId,
     /// The service its conversation is loaded on.
     pub(crate) service: Arc<CodexService>,
+    /// The conversation that owns the tool-server registrations.
+    pub(crate) proxy: Option<Weak<CodexProxy>>,
     /// The account.
     pub(crate) provider_account_id: ProviderAccountId,
     /// The session's own folder, or for a session with no live process the folder its runs work
@@ -72,6 +76,17 @@ impl CodexCommandSource {
             provider_name: DESCRIPTOR.provider_id(),
             provider_account_id: self.provider_account_id.clone(),
         }
+    }
+
+    fn prompt_registration(&self) -> Option<PromptRegistration> {
+        let proxy = self.proxy.as_ref()?.upgrade()?;
+        if !proxy.is_live() || proxy.origin()?.0 != &self.provider_account_id {
+            return None;
+        }
+        Some(PromptRegistration {
+            id: proxy.binding_id()?,
+            producer: proxy,
+        })
     }
 
     fn list(
@@ -125,6 +140,7 @@ impl CodexCommandSource {
             provider_account_id,
             working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),
             run_id: None,
+            proxy: None,
             daybreak: None,
         }
     }
@@ -295,6 +311,7 @@ impl CodexProviderCommandCache {
         live: bool,
     ) -> Result<ProviderCommandListResponse, CodexError> {
         let binding = source.binding();
+        let registration = source.prompt_registration();
         let mut entries = if live {
             self.held_listing_for(source).await?
         } else {
@@ -308,9 +325,9 @@ impl CodexProviderCommandCache {
                 .inspect_err(crate::daybreak::report_access_error)
                 .unwrap_or_default(),
         );
-        if let Some(port) = self.server_prompts.port() {
+        if let (Some(port), Some(registration)) = (self.server_prompts.port(), registration) {
             entries.extend(
-                port.read_prompts(source.session_id, binding.clone(), None)
+                port.read_prompts(source.session_id, binding.clone(), registration)
                     .await,
             );
         }
@@ -318,6 +335,8 @@ impl CodexProviderCommandCache {
             || (live
                 && (self.source_for)(source.session_id).is_none_or(|now| {
                     !source.connection.ptr_eq(&now.connection)
+                        || source.proxy.as_ref().map(Weak::as_ptr)
+                            != now.proxy.as_ref().map(Weak::as_ptr)
                         || source.provider_account_id != now.provider_account_id
                         || source.working_directory != now.working_directory
                         || source.daybreak != now.daybreak

@@ -156,9 +156,9 @@ mod tests {
     use rstest::rstest;
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
     use sidekicks_contracts::provider::driver::commands::{
-        ProviderCommandBinding, ProviderCommandEntry,
+        ProviderCommandBinding, ProviderCommandEntry, ProviderPromptInvocation,
     };
-    use sidekicks_contracts::wire::text::FreeFormText;
+    use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
     use sidekicks_provider::driver::contract::known_names::{
         DeliveredTool, ProviderAgent, ProviderKnownNames,
     };
@@ -223,7 +223,10 @@ mod tests {
                     enabled: None,
                     binding,
                     server: text("tracker"),
-                    call_form: None,
+                    invocation: ProviderPromptInvocation::Insert {
+                        text: ComposedText::new("/tracker:triage".to_owned()).expect("a command"),
+                        origin: None,
+                    },
                     arguments: Vec::new(),
                     title: None,
                 },
