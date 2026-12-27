@@ -788,8 +788,7 @@ impl<L: PageLink + 'static> RunPage<L> {
         let session = self.browser.inner.pages.session(self.session).await?;
         let mut live = session.live.lock().await;
         let frame = session.list();
-        let at = pages::index(&frame, &self.id)
-            .or_else(|_| usize::try_from(frame.active_index.get()))?;
+        let at = pages::index(&frame, &self.id)?;
         let page = self
             .browser
             .ensure(

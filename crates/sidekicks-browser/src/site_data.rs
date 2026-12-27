@@ -408,33 +408,37 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             self.inner.pages.remember_clear(&clear).await?;
         }
-        for connection in self.inner.browsers.profiles().await? {
-            if let Some(site) = &domain {
-                let mut expired = Vec::new();
-                for mut cookie in cookies(&connection).await? {
-                    if self::domain(field(&cookie, "domain")?) == site {
-                        cookie["expires"] = 0.into();
-                        expired.push(cookie);
+        self.inner
+            .browsers
+            .each_profile(async |connection| {
+                if let Some(site) = &domain {
+                    let mut expired = Vec::new();
+                    for mut cookie in cookies(&connection).await? {
+                        if self::domain(field(&cookie, "domain")?) == site {
+                            cookie["expires"] = 0.into();
+                            expired.push(cookie);
+                        }
                     }
-                }
-                write(&connection, expired).await?;
-            } else {
-                connection
-                    .call(None, "Storage.clearCookies", json!({}))
-                    .await?;
-            }
-            if !cookies_only {
-                for origin in &origins {
+                    write(&connection, expired).await?;
+                } else {
                     connection
-                        .call(
-                            None,
-                            "Storage.clearDataForOrigin",
-                            json!({"origin":origin,"storageTypes":"all"}),
-                        )
+                        .call(None, "Storage.clearCookies", json!({}))
                         .await?;
                 }
-            }
-        }
+                if !cookies_only {
+                    for origin in &origins {
+                        connection
+                            .call(
+                                None,
+                                "Storage.clearDataForOrigin",
+                                json!({"origin":origin,"storageTypes":"all"}),
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
         if !cookies_only {
             self.inner.pages.writer.write(vec![WriteStatement{
                 sql:Cow::Borrowed("DELETE FROM preview_origins WHERE origin IN (SELECT value FROM json_each(@origins))"),

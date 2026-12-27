@@ -37,7 +37,7 @@ export function addressFieldSubmission(
  * one. Deliberately broad, because a miss silently navigates to a local file. Matches `file:`,
  * a leading `/` (POSIX and `//server/share`), a leading backslash (root-relative, UNC, `\\?\`
  * and `\\.\` forms), `~`, and a drive letter with a colon, including drive-relative `C:secret.txt`
- * and bare `C:`. That last arm also refuses a hypothetical one-letter URI scheme, the cheap side.
+ * and bare `C:`. A numeric port on a single-letter host follows the service’s host:port rule.
  */
 export function isFileAddress(destination: string): boolean {
   const trimmed = destination.trim();
@@ -46,6 +46,6 @@ export function isFileAddress(destination: string): boolean {
     trimmed.startsWith("/") ||
     trimmed.startsWith("~") ||
     trimmed.startsWith("\\") ||
-    /^[a-z]:/iu.test(trimmed)
+    (/^[a-z]:/iu.test(trimmed) && !/^[a-z]:[0-9]+(?:[/?#]|$)/iu.test(trimmed))
   );
 }

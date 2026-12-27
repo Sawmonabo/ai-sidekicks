@@ -279,35 +279,56 @@ impl Browsers {
 
     /// Reads an existing shared profile without starting a browser on an unused installation.
     pub(crate) async fn primary(&self) -> Result<Option<Arc<Connection>>> {
-        if let Some(browser) = self
-            .active
-            .lock()
-            .await
-            .iter()
-            .flatten()
-            .find(|browser| !browser.secondary && !browser.connection.closed())
-        {
-            return Ok(Some(Arc::clone(&browser.connection)));
-        }
-        if !tokio::fs::try_exists(self.launch.folder.join("profile")).await? {
-            return Ok(None);
-        }
-        Ok(Some(self.connection(self.sandboxed(), None).await?))
+        let mut active = self.active.lock().await;
+        self.primary_locked(&mut active).await
     }
 
-    /// All profile contexts that may retain a cookie or origin.
-    pub(crate) async fn profiles(&self) -> Result<Vec<Arc<Connection>>> {
-        let mut profiles: Vec<_> = self.primary().await?.into_iter().collect();
-        profiles.extend(
-            self.active
-                .lock()
-                .await
-                .iter()
-                .flatten()
-                .filter(|browser| browser.secondary && !browser.connection.closed())
-                .map(|browser| Arc::clone(&browser.connection)),
-        );
-        Ok(profiles)
+    async fn primary_locked(
+        &self,
+        active: &mut [Option<Running>; 2],
+    ) -> Result<Option<Arc<Connection>>> {
+        // Either sandbox mode may have started first. Even after a failed restart,
+        // the surviving temporary profile cannot take the shared profile's place.
+        let index = active
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|browser| !browser.secondary))
+            .or_else(|| {
+                active
+                    .iter()
+                    .position(Option::is_some)
+                    .map(|other| 1 - other)
+            })
+            .unwrap_or_else(|| usize::from(self.sandboxed()));
+        if active[index]
+            .as_ref()
+            .is_none_or(|browser| browser.connection.closed())
+            && !tokio::fs::try_exists(self.launch.folder.join("profile")).await?
+        {
+            return Ok(None);
+        }
+        self.connection_locked(active, index != 0, None)
+            .await
+            .map(Some)
+    }
+
+    /// Excludes profile creation and retirement while clearing site data, so
+    /// carrying a temporary profile back cannot restore a just-cleared cookie.
+    pub(crate) async fn each_profile(
+        &self,
+        clear: impl AsyncFn(Arc<Connection>) -> Result<()>,
+    ) -> Result<()> {
+        let mut active = self.active.lock().await;
+        if let Some(primary) = self.primary_locked(&mut active).await? {
+            clear(primary).await?;
+        }
+        for browser in active
+            .iter()
+            .flatten()
+            .filter(|browser| browser.secondary && !browser.connection.closed())
+        {
+            clear(Arc::clone(&browser.connection)).await?;
+        }
+        Ok(())
     }
 
     /// Starts the needed sandbox mode, falling back once to the verified build.
@@ -316,16 +337,28 @@ impl Browsers {
         sandboxed: bool,
         session: Option<SessionId>,
     ) -> Result<Arc<Connection>> {
-        let index = usize::from(sandboxed);
         let mut active = self.active.lock().await;
+        self.connection_locked(&mut active, sandboxed, session)
+            .await
+    }
+
+    async fn connection_locked(
+        &self,
+        active: &mut [Option<Running>; 2],
+        sandboxed: bool,
+        session: Option<SessionId>,
+    ) -> Result<Arc<Connection>> {
+        let index = usize::from(sandboxed);
         if let Some(browser) = &mut active[index]
             && !browser.connection.closed()
         {
             browser.touched = Instant::now();
             return Ok(Arc::clone(&browser.connection));
         }
-        if let Some(ended) = active[index].take() {
-            ended.close().await;
+        for slot in active.iter_mut() {
+            if let Some(ended) = slot.take_if(|browser| browser.connection.closed()) {
+                ended.close().await;
+            }
         }
         if sandboxed && current_user_id() == Some(0) {
             return Err(crate::pages::Refusal::CannotStart(
