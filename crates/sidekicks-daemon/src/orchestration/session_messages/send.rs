@@ -366,26 +366,28 @@ impl SessionMessageService {
     }
 
     /// An answer, wake-up or reminder follows the same pause and delivery rules as a send.
-    pub(crate) async fn arrive(
+    pub(super) async fn arrive(
         &self,
         target: SessionId,
+        terminal: bool,
         sender: MessageSource,
         sender_name: String,
         kind: SessionMessageKind,
         id: QueueItemId,
     ) -> Result<(), SessionSendError> {
         let listing = self.directory.read_entries().await?;
-        // A hosted wait, answer or reminder keeps the app session it belongs
-        // to even if its conversation now also has a terminal address.
-        let hosted =
-            |entry: &SessionDirectoryEntry| entry.has_record && entry.id == target.text().as_str();
-        let Some(entry) = listing
-            .entries
-            .iter()
-            .find(|entry| hosted(entry) || entry.recipient() == Some(target))
-        else {
+        // A temporarily unverifiable recipient can be checked again. Do not bind a
+        // refusal (or a different provider's delivery) to this wake's permanent id.
+        let Some(entry) = listing.entries.iter().find(|entry| {
+            entry.origin.is_typed_in_terminal() == terminal
+                && entry.recipient() == Some(target)
+                && (terminal || entry.has_record)
+        }) else {
+            if !terminal && !self.accepting(target).await? {
+                return Ok(());
+            }
             return Err(SessionSendError::Refused(format!(
-                "Session {target} not found."
+                "The original receiving session {target} could not be verified."
             )));
         };
         let context = SendContext {
@@ -393,7 +395,7 @@ impl SessionMessageService {
             sender_name,
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             selected_conversation: entry.reference(),
-            is_terminal_target: !hosted(entry) && entry.origin.is_typed_in_terminal(),
+            is_terminal_target: terminal,
             source: sender,
             run_id: None,
             tool_call_id: None,
@@ -401,11 +403,10 @@ impl SessionMessageService {
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
-        let (_, result) = self.dispatch(context, id, kind, Vec::new(), None).await?;
-        match result {
-            SessionMessageSent::Sent | SessionMessageSent::Queued => Ok(()),
-            SessionMessageSent::Refused { words } => Err(SessionSendError::Refused(words)),
-        }
+        // An explicit refusal is a completed attempt. Retrying the same receipt
+        // cannot make it a success, while a directory or storage error may clear.
+        self.dispatch(context, id, kind, Vec::new(), None).await?;
+        Ok(())
     }
 
     /// A held result appears as an incoming message without launching a second turn.
@@ -464,18 +465,24 @@ impl SessionMessageService {
         let Some(source) = sender.session_id() else {
             return Ok(None);
         };
-        let terminal_caller = !matches!(origin, MessageSource::Hosted(_));
-        let log = match target {
-            SessionMessageTarget::Hosted(id) if terminal_caller => *id,
-            SessionMessageTarget::Terminal(_) if terminal_caller => return Ok(None),
-            _ => source,
+        let sender_log = matches!(origin, MessageSource::Hosted(_)).then_some(source);
+        let receiver_log = match target {
+            SessionMessageTarget::Hosted(id) if Some(*id) != sender_log => Some(*id),
+            _ => None,
         };
         let prior = self
             .directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_message_receipt(reader, log, &message_id.to_string())
-                    .map_err(SessionSendError::from)
+                // Deleting the session being waited on leaves only the caller's copy
+                // of its wake. A crash after posting can precede removal of the wait.
+                let id = message_id.to_string();
+                for log in sender_log.into_iter().chain(receiver_log) {
+                    if let Some(receipt) = read_message_receipt(reader, log, &id)? {
+                        return Ok::<_, SessionSendError>(Some(receipt));
+                    }
+                }
+                Ok(None)
             })
             .await?;
         let Some((created_at, send)) = prior else {

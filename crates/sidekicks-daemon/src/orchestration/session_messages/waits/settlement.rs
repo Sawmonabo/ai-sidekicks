@@ -210,6 +210,7 @@ impl SessionMessageService {
             } else {
                 self.arrive(
                     key.0,
+                    key.2.is_none(),
                     source,
                     name.clone(),
                     SessionMessageKind::WakeUp(end.clone()),

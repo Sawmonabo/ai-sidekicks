@@ -23,6 +23,13 @@ use super::send::SessionSendError;
 use super::states::SendContext;
 use super::waits::HostedWait;
 
+/// Work reserved before live callback admission. Provider reads wait for run recovery.
+pub(crate) struct MessageRecovery {
+    waits: Vec<sidekicks_session::messaging::waits::SessionWait>,
+    pending: Vec<SessionMessageUpdatedPayload>,
+    tasks: Vec<(SendContext, String)>,
+}
+
 impl SessionMessageService {
     /// Track the chain through the whole run, even when the message joined a running turn.
     pub(super) fn track_chain(&self, session: SessionId, run: RunId, chain: Vec<String>) {
@@ -71,7 +78,12 @@ impl SessionMessageService {
     }
 
     /// Recover the original sender and provider receipt for each in-flight message.
-    pub(super) async fn recover_sends(&self) -> Result<(), SessionSendError> {
+    pub(crate) async fn prepare_recovery(
+        &self,
+    ) -> Result<MessageRecovery, Box<dyn std::error::Error + Send + Sync>> {
+        self.recover_notes().await?;
+        let waits = self.reserve_waits().await?;
+        let mut tasks = Vec::new();
         let mut pending = Vec::new();
         for send in self.outstanding().await? {
             let sender = MessageSource::restore(&send.source_session_id, send.sender_origin)
@@ -80,7 +92,7 @@ impl SessionMessageService {
             if !send.is_terminal_target
                 && matches!(&send.content, Some(SessionMessageKind::TaskResult { .. }))
             {
-                self.recover_task_result(&context, send.message_id).await?;
+                tasks.push((context, send.message_id));
                 continue;
             }
             let run = send.receiver_run_id.filter(|_| send.starts_turn);
@@ -92,11 +104,28 @@ impl SessionMessageService {
                 pending.push(send);
             }
         }
+        Ok(MessageRecovery {
+            waits,
+            pending,
+            tasks,
+        })
+    }
+
+    /// Resume the startup snapshot only. Calls admitted since then own their own observers.
+    pub(crate) async fn recover(
+        self: &std::sync::Arc<Self>,
+        restored: MessageRecovery,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.restore_inboxes()?;
+        self.follow_restored(restored.waits);
+        for (context, message) in restored.tasks {
+            self.recover_task_result(&context, message).await?;
+        }
+        let pending = restored.pending;
         // Register all members of merged turns before following any replies.
         // Provider reads are serialized off the startup path.
-        if !pending.is_empty()
-            && let Some(service) = self.own.upgrade()
-        {
+        if !pending.is_empty() {
+            let service = std::sync::Arc::clone(self);
             tokio::spawn(async move {
                 let mut delivered = Vec::new();
                 for mut send in pending {
@@ -138,6 +167,8 @@ impl SessionMessageService {
                 }
             });
         }
+        self.recover_deliveries().await?;
+        self.arm_reminders().await;
         Ok(())
     }
 

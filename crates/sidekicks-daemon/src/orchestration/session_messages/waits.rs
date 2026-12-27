@@ -242,42 +242,42 @@ impl SessionMessageService {
 
     /// Rebuild whole calls before starting any observations. The earliest target might
     /// already have finished while the daemon was away.
-    pub(super) async fn recover_waits(&self) -> Result<(), SessionSendError> {
+    pub(super) async fn reserve_waits(&self) -> Result<Vec<SessionWait>, SessionSendError> {
         let waits = self.waits.every_wait().await?;
-        let mut grouped = HashMap::<WaitKey, Vec<SessionWait>>::new();
-        for wait in waits {
+        let mut grouped = HashMap::<WaitKey, Vec<QueueItemId>>::new();
+        for wait in &waits {
             let key = (
                 wait.session_id,
                 wait.tool_call_id.clone(),
                 wait.target.caller_run,
             );
-            grouped.entry(key).or_default().push(wait);
+            grouped.entry(key).or_default().push(wait.target.wake_id);
         }
-        for (key, group) in grouped {
-            let wake = group[0].target.wake_id;
-            let child = self.child_wait(&key, wake).await?;
-            let stop = self.stop.child_token();
-            lock(&self.pending).insert(
-                key.clone(),
-                Pending {
-                    wakes: group.iter().map(|wait| wait.target.wake_id).collect(),
-                    stop: stop.clone(),
-                    held: None,
-                    child,
-                    winner: None,
-                },
-            );
-            for wait in group {
-                self.follow(
-                    key.clone(),
-                    stop.clone(),
-                    wait.target,
-                    wait.turn_record,
-                    wait.received,
-                );
+        for (key, wakes) in grouped {
+            let child = self.child_wait(&key, wakes[0]).await?;
+            lock(&self.pending).entry(key).or_insert_with(|| Pending {
+                wakes,
+                stop: self.stop.child_token(),
+                held: None,
+                child,
+                winner: None,
+            });
+        }
+        Ok(waits)
+    }
+
+    /// A resumed run may have settled or canceled its call before observers start.
+    pub(super) fn follow_restored(&self, waits: Vec<SessionWait>) {
+        for wait in waits {
+            let key = (wait.session_id, wait.tool_call_id, wait.target.caller_run);
+            let stop = lock(&self.pending)
+                .get(&key)
+                .filter(|call| call.winner.is_none() && call.wakes.contains(&wait.target.wake_id))
+                .map(|call| call.stop.clone());
+            if let Some(stop) = stop {
+                self.follow(key, stop, wait.target, wait.turn_record, wait.received);
             }
         }
-        Ok(())
     }
 
     /// A deleted caller can no longer consume any wait result.

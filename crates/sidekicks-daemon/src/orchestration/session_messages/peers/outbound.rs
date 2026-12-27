@@ -168,6 +168,7 @@ impl SessionMessageService {
                 );
                 self.arrive(
                     row.local,
+                    row.binding.terminal,
                     MessageSource::Remote(row.binding.peer),
                     name,
                     SessionMessageKind::Answer { body },

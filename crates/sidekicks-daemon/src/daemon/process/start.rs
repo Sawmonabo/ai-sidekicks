@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::bridge::AgentBridge;
 use crate::agent_tools::session::list::SessionLineReads;
+use crate::agent_tools::tasks::BackgroundTasks;
 use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
 use crate::daemon::backup::git_folders::BackupGitFolders;
@@ -550,9 +551,9 @@ impl DaemonProcess {
         let session = self.session.insert(inputs.session);
         let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         let session_messages = inputs.session_messages;
-        // Restore prompt context before any recovered turn can take it.
-        session_messages
-            .recover_notes()
+        let tasks = BackgroundTasks::new(&providers.ports, Arc::clone(&session_messages));
+        let restored = session_messages
+            .prepare_recovery()
             .await
             .map_err(DaemonStartError::SessionMessages)?;
         providers
@@ -562,10 +563,7 @@ impl DaemonProcess {
             .map_err(DaemonStartError::ToolServer)?;
         self.tool_server = register_tool_server(ToolServerStart {
             actions: crate::agent_tools::session::SessionActions {
-                tasks: crate::agent_tools::tasks::BackgroundTasks::new(
-                    &providers.ports,
-                    Arc::clone(&session_messages),
-                ),
+                tasks,
                 folders: inputs.folders,
                 forks: inputs.forks,
                 groups: inputs.groups,
@@ -859,7 +857,7 @@ impl DaemonProcess {
             .await
             .map_err(|error| DaemonStartError::QueueRecovery(Box::new(error)))?;
         session_messages
-            .recover()
+            .recover(restored)
             .await
             .map_err(DaemonStartError::SessionMessages)?;
         // A returning receipt needs its restored waiting call before it can wake the sender.

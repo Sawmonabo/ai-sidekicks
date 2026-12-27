@@ -167,18 +167,6 @@ impl SessionMessageService {
         service
     }
 
-    /// Restore outstanding work once queue recovery and all driver registrations have finished.
-    pub(crate) async fn recover(
-        self: &Arc<Self>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.restore_inboxes()?;
-        self.recover_waits().await?;
-        self.recover_sends().await?;
-        self.recover_deliveries().await?;
-        self.arm_reminders().await;
-        Ok(())
-    }
-
     /// A new message releases a long-running question's foreground call.
     pub(crate) async fn incoming(&self, session_id: SessionId) {
         let mut incoming = self.incoming.subscribe();
@@ -240,6 +228,10 @@ impl SessionMessageService {
         };
         self.arrive(
             sender,
+            matches!(
+                context.source,
+                sidekicks_session::messaging::paused_queue::MessageSource::Terminal(_)
+            ),
             sidekicks_session::messaging::paused_queue::MessageSource::peer(
                 context.target_session_id,
                 context.is_terminal_target,
