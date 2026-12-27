@@ -21,14 +21,12 @@ import {
   validateRelayNegotiationResponse,
 } from "@ai-sidekicks/contracts/relay/negotiation";
 
-import { ChannelError, type Bytes, type MessagePipe } from "../pipe.js";
+import { ChannelError, type Bytes } from "../cipher.js";
+import { Inbox } from "../inbox.js";
+import type { MessagePipe } from "../pipe.js";
 
 const IDLE_MS = RELAY_IDLE_SECONDS * 1000;
 const SILENCE_MS = RELAY_SILENCE_SECONDS * 1000;
-// A browser WebSocket cannot pause inbound delivery. Keep at most the relay's eight
-// full messages, allowing bursts of smaller frames within the same byte budget.
-const MAX_INCOMING_BYTES = 8 * CHANNEL_MESSAGE_BYTES;
-const MAX_INCOMING_FRAMES = 512;
 
 /** Only displacement waits for an explicit reconnect. A move needs a fresh negotiation
  * and a permission change requires a new check with the issuer. Never forward arbitrary
@@ -51,6 +49,7 @@ export class RelayError extends ChannelError {
 
 /** Remains live through direct-path use. Closing this socket ends only this pipe. */
 export interface RelaySocket extends MessagePipe {
+  readonly stunAddress: string;
   readonly closed: Promise<RelayError>;
   /** Called once per wake or network change, including while all data uses another pipe. */
   probe(): void;
@@ -73,7 +72,7 @@ export async function openRelay(
   );
   if (!(requestedAt >= 0 && requestedAt <= now && now < deadline)) throw new RelayError("lost");
   const socket = upgrade(issuer, answer);
-  return new Connection(socket, signal, deadline).opening;
+  return new Connection(socket, signal, deadline, answer.stunAddress).opening;
 }
 
 function upgrade(issuer: SiteOrigin, answer: RelayNegotiationResponse): WebSocket {
@@ -130,13 +129,13 @@ class Connection implements RelaySocket {
   #lastPing = 0;
   #probeBy = Infinity;
   #unanswered = 0;
-  readonly #queue: Bytes[] = [];
-  #queued = 0;
-  #read: PromiseWithResolvers<Bytes> | undefined;
+  readonly #inbox = new Inbox();
+  readonly stunAddress: string;
   #drain: PromiseWithResolvers<void> | undefined;
   #drainTimer: number | undefined;
 
-  constructor(socket: WebSocket, signal: AbortSignal, deadline: number) {
+  constructor(socket: WebSocket, signal: AbortSignal, deadline: number, stunAddress: string) {
+    this.stunAddress = stunAddress;
     this.#socket = socket;
     this.#signal = signal;
     signal.addEventListener("abort", this.#abort, { once: true });
@@ -163,14 +162,7 @@ class Connection implements RelaySocket {
 
   async receive(): Promise<Bytes> {
     if (this.#expired(performance.now())) throw await this.closed;
-    if (this.#read) throw new RelayError("lost");
-    const message = this.#queue.shift();
-    if (message) {
-      this.#queued -= message.byteLength;
-      return message;
-    }
-    this.#read = Promise.withResolvers<Bytes>();
-    return this.#read.promise;
+    return this.#inbox.receive();
   }
 
   async send(message: Bytes): Promise<void> {
@@ -225,24 +217,9 @@ class Connection implements RelaySocket {
       if (this.#unanswered && --this.#unanswered === 0) this.#probeBy = Infinity;
     } else if (data === RELAY_PING) {
       this.#write(RELAY_PONG, now);
-    } else if (
-      !(data instanceof ArrayBuffer) ||
-      !data.byteLength ||
-      data.byteLength > CHANNEL_MESSAGE_BYTES
-    ) {
-      this.#finish(new RelayError("lost"));
-    } else if (this.#read) {
-      this.#read.resolve(new Uint8Array(data));
-      this.#read = undefined;
-    } else if (
-      this.#queue.length >= MAX_INCOMING_FRAMES ||
-      this.#queued + data.byteLength > MAX_INCOMING_BYTES
-    ) {
+    } else if (!this.#inbox.push(data)) {
       // Do not skip a sealed message. The whole connection must recover in order.
       this.#finish(new RelayError("lost"));
-    } else {
-      this.#queue.push(new Uint8Array(data));
-      this.#queued += data.byteLength;
     }
   }
 
@@ -299,10 +276,9 @@ class Connection implements RelaySocket {
     const socket = this.#socket;
     socket.onopen = socket.onmessage = socket.onclose = null;
     socket.close();
-    this.#queue.length = 0;
+    this.#inbox.close(failure);
     this.#open.reject(failure);
     this.#end.resolve(failure);
-    this.#read?.reject(failure);
     this.#drain?.reject(failure);
   }
 }

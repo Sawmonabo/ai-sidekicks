@@ -58,14 +58,9 @@ export class DeviceChannel {
     this.#phase = phase;
   }
 
-  /** Use only current verified statements. The host checks both original IDs and both
-   * certified public keys against its active chain through the lifetime of the carrier. */
-  static offer(
-    links: ChannelLinks,
-    key: DeviceKey,
-    current: (links: ChannelLinks) => boolean,
-  ): { channel: DeviceChannel; message: Bytes } {
-    const pins = Object.freeze({
+  /** Both carriers and any restored relay use the original certified identities. */
+  static pin(links: ChannelLinks): ChannelLinks {
+    return Object.freeze({
       device: Object.freeze({
         deviceId: links.device.deviceId,
         channelKey: Object.freeze({ ...links.device.channelKey }),
@@ -75,6 +70,14 @@ export class DeviceChannel {
         channelKey: Object.freeze({ ...links.machine.channelKey }),
       }),
     });
+  }
+
+  /** The host checks both original IDs and both certified keys for the carrier's lifetime. */
+  static offer(
+    pins: ChannelLinks,
+    key: DeviceKey,
+    current: (links: ChannelLinks) => boolean,
+  ): { channel: DeviceChannel; message: Bytes } {
     if (!current(pins)) throw new ChannelError();
     const offer: ChannelOffer = {
       channelVersion: CHANNEL_VERSION,

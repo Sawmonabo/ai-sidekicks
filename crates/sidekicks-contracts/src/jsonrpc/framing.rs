@@ -30,6 +30,8 @@ ts_constants! {
         (CHANNEL_MESSAGE_BYTES - CHANNEL_TAG_BYTES - FRAME_HEADER_BYTES) as u32;
     /// The credit each lane starts with in each direction, in body bytes.
     pub const INITIAL_LANE_CREDIT: u32 = 262_144;
+    /// The most open subscription lanes, excluding the control lane.
+    MAX_OPEN_LANES = incoming::MAX_OPEN_LANES;
     /// The most bytes of JSON one message carries: a send of 2^20 characters, the largest input a
     /// provider takes, at up to 6 bytes each once escaped as JSON (6 MiB), and 1 MiB for its
     /// envelope, the JSON-RPC members, its id of up to 256 bytes and the send's other members. It
