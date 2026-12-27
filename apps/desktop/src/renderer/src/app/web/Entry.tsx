@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { WebSignIn } from "#renderer/features/remote-control/index.js";
+import { WebSignIn } from "#renderer/features/web-sign-in/index.js";
 import { BROWSER_NAME } from "#renderer/services/web/bridge/host.js";
 import { installMeridianTokens } from "../token-installation.js";
 import { WebConsole } from "./WebConsole.js";
