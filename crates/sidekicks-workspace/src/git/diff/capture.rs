@@ -101,21 +101,6 @@ impl Patch {
         self.range.is_empty()
     }
 
-    /// Fail before a whole-buffer operation starts if the selection exceeds its budget.
-    pub fn require_buffered(&self) -> Result<(), DiffError> {
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selection| selection.len() > GIT_OUTPUT_MAX_BYTES)
-        {
-            return Err(GitError::OutputTooLarge {
-                bound: GIT_OUTPUT_MAX_BYTES,
-            }
-            .into());
-        }
-        Ok(())
-    }
-
     /// Materialize a patch for a whole-buffer consumer. Enforce the Git buffer limit
     /// on the comparison, including when the consumer collects all its files.
     /// Return a read error if the selected bytes cannot be recovered.
@@ -123,7 +108,12 @@ impl Patch {
         let Some(selection) = &self.selected else {
             return Ok(Vec::new());
         };
-        self.require_buffered()?;
+        if selection.len() > GIT_OUTPUT_MAX_BYTES {
+            return Err(GitError::OutputTooLarge {
+                bound: GIT_OUTPUT_MAX_BYTES,
+            }
+            .into());
+        }
         Ok(selection.bytes(self.range.clone()).await?)
     }
 }

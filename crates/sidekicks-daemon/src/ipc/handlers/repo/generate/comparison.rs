@@ -4,14 +4,17 @@
 use std::error::Error;
 use std::fmt::{Display, Write as _};
 
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_workspace::git::diff::FilePatch;
-use sidekicks_workspace::git::diff::working::read_changes;
+use sidekicks_workspace::git::diff::catalog::{Catalog, CatalogLink, CatalogWriter, FileStream};
+use sidekicks_workspace::git::diff::working::stream_changes;
 use sidekicks_workspace::git::process::hosting::GitHosting;
-use sidekicks_workspace::git::process::{GitCall, background_read};
+use sidekicks_workspace::git::process::{GitCall, GitRunner, background_read};
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
 
 use super::super::diff::ProjectOwner;
@@ -21,8 +24,9 @@ use super::{Form, Generate, failed};
 pub(super) struct Comparison {
     pub(super) form: Form,
     pub(super) context: String,
-    pub(super) committed: Vec<FilePatch>,
-    pub(super) working: Vec<FilePatch>,
+    pub(super) committed: Option<Catalog<String>>,
+    pub(super) working: Catalog<String>,
+    pub(super) unread_paths: Vec<FilesystemPath>,
 }
 
 impl Generate {
@@ -47,9 +51,11 @@ impl Generate {
             .map_err(comparison_error)?;
         let root = project.root.as_path();
         let place = project.place.as_ref();
-        let changes = read_changes(project.git, place, root, None)
+        let changes = stream_changes(project.git, place, root, None)
             .await
             .map_err(comparison_error)?;
+        let mut unread_paths = Vec::new();
+        let working = select(project.git, changes.files, &mut unread_paths).await?;
         let mut context = format!("Branch: {}\n", changes.base);
         let (form, committed) = if let Some(base) = base {
             let head = changes
@@ -63,16 +69,12 @@ impl Generate {
                 .proposed_changes(base, head)
                 .await
                 .map_err(comparison_error)?;
+            let files = select(project.git, committed, &mut unread_paths).await?;
             writeln!(context, "Target branch: {}", base.as_str()).expect("writing to a string");
-            (Form::ChangeRequest(host.kind()), committed)
+            (Form::ChangeRequest(host.kind()), Some(files))
         } else {
-            (Form::Commit, Vec::new())
+            (Form::Commit, None)
         };
-        // A generation pass can send an earlier batch before reaching the next file.
-        // Check both selections before handing any contents to the provider.
-        for file in committed.iter().chain(&changes.files) {
-            file.patch.require_buffered().map_err(comparison_error)?;
-        }
         if let Some(head) = changes.head {
             let arguments = [
                 "log",
@@ -101,10 +103,45 @@ impl Generate {
                 form,
                 context,
                 committed,
-                working: changes.files,
+                working,
+                unread_paths,
             },
             owner,
         ))
+    }
+}
+
+// A late mismatch invalidates even the first batch. Seal both selections before
+// model use, retaining only names and links to the original bytes, including binaries.
+async fn select(
+    git: &GitRunner,
+    mut files: FileStream,
+    unread_paths: &mut Vec<FilesystemPath>,
+) -> Result<Catalog<String>, HandlerError> {
+    let mut rows = CatalogWriter::new(git).await.map_err(comparison_error)?;
+    let mut unread_bytes = json_utf8_byte_length(unread_paths).map_err(comparison_error)?;
+    loop {
+        let batch = files.next_batch().await.map_err(comparison_error)?;
+        if batch.is_empty() {
+            files.finish().await.map_err(comparison_error)?;
+            return rows.finish().await.map_err(comparison_error);
+        }
+        for file in batch {
+            if file.is_unreadable() {
+                // Unlike the patches, the unread list must travel in a single reply.
+                let path = FilesystemPath::new(file.path).map_err(comparison_error)?;
+                unread_bytes += usize::from(!unread_paths.is_empty())
+                    + json_utf8_byte_length(&path).map_err(comparison_error)?;
+                if unread_bytes > MAX_MESSAGE_BYTES {
+                    return Err(failed("The list of unread files cannot fit in one reply.").into());
+                }
+                unread_paths.push(path);
+            } else {
+                rows.push(&file.path, CatalogLink::Patch(&file.patch))
+                    .await
+                    .map_err(comparison_error)?;
+            }
+        }
     }
 }
 

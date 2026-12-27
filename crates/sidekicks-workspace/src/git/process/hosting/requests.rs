@@ -14,8 +14,9 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use super::{
     GitHosting, HostingError, Output, account_status, github, invoke, request_order, run, tool_name,
 };
+use crate::git::diff::DiffError;
 use crate::git::diff::branch::merge_base;
-use crate::git::diff::{DiffError, FilePatch, read_patches};
+use crate::git::diff::catalog::{FileStream, stream_patches};
 use crate::git::worktree::reads::{UpstreamDistanceRead, read_ref_heads};
 
 #[derive(Deserialize)]
@@ -197,13 +198,13 @@ impl GitHosting<'_> {
             .collect())
     }
 
-    /// Read the commits this request would publish, even on a clean checkout. Resolve an
+    /// Stream the commits this request would publish, even on a clean checkout. Resolve an
     /// exact ref in the same order as the ship facts, without a fetch or a host request.
     pub async fn proposed_changes(
         &self,
         base: &GitRefName,
         head: &GitObjectId,
-    ) -> Result<Vec<FilePatch>, DiffError> {
+    ) -> Result<FileStream, DiffError> {
         let tracking = format!("refs/remotes/{}/{}", self.remote, base.as_str());
         let local = format!("refs/heads/{}", base.as_str());
         let refs = read_ref_heads(
@@ -226,7 +227,7 @@ impl GitHosting<'_> {
             head.as_str(),
         )
         .await?;
-        read_patches(
+        stream_patches(
             self.git,
             self.place,
             self.root,

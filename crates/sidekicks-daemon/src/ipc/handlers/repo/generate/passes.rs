@@ -5,9 +5,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::hosting::GitHostKind;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::generation::{GenerationReply, GenerationRequest};
+use sidekicks_std::utf8_stream::{Utf8Check, Utf8StreamDecoder};
+use sidekicks_workspace::git::diff::{DiffError, Patch};
 use tokio_util::sync::CancellationToken;
 
 use super::comparison::{Comparison, comparison_error};
@@ -136,30 +139,20 @@ impl Model {
             input: String::new(),
             notes: String::new(),
         };
-        let mut unread_paths = Vec::new();
         batch.append("", &changes.context).await?;
         for (scope, files) in [
             ("Committed", changes.committed),
-            ("Uncommitted", changes.working),
+            ("Uncommitted", Some(changes.working)),
         ] {
-            for file in files {
-                if file.is_unreadable() {
-                    unread_paths.push(
-                        FilesystemPath::new(file.path)
-                            .map_err(|error| HandlerError::Internal(Box::new(error)))?,
-                    );
-                    continue;
+            let Some(files) = files else { continue };
+            let mut index = 0;
+            while index < files.count() {
+                for path in batch.read(files.page(index)).await? {
+                    let patch = batch.read(files.patch(index)).await?;
+                    let label = format!("\n{scope} file {path:?}\n");
+                    batch.file(&label, &patch).await?;
+                    index += 1;
                 }
-                // Keep non-UTF-8 patch bytes as escapes. Git already encodes binary changes.
-                let bytes = cancel
-                    .run_until_cancelled(file.patch.bytes())
-                    .await
-                    .ok_or(HandlerError::Canceled)?
-                    .map_err(comparison_error)?;
-                let patch = String::from_utf8(bytes)
-                    .unwrap_or_else(|error| error.as_bytes().escape_ascii().to_string());
-                let label = format!("\n{scope} file {:?}\n", file.path);
-                batch.append(&label, &patch).await?;
             }
         }
         if !batch.notes.is_empty() {
@@ -171,7 +164,7 @@ impl Model {
             .await?;
         Ok(Generated {
             answer,
-            unread_paths,
+            unread_paths: changes.unread_paths,
         })
     }
 }
@@ -185,25 +178,84 @@ struct Batch<'model> {
 }
 
 impl Batch<'_> {
-    async fn append(&mut self, label: &str, mut text: &str) -> Result<(), HandlerError> {
+    async fn read<T>(
+        &self,
+        read: impl Future<Output = Result<T, DiffError>>,
+    ) -> Result<T, HandlerError> {
+        self.cancel
+            .run_until_cancelled(read)
+            .await
+            .ok_or(HandlerError::Canceled)?
+            .map_err(comparison_error)
+    }
+
+    async fn file(&mut self, label: &str, patch: &Patch) -> Result<(), HandlerError> {
         if label.len() + 4 > self.budget {
             return Err(failed("The model’s window cannot hold a changed file’s name.").into());
         }
-        // Start a whole file on the next pass where possible. Oversized files are
-        // split at UTF-8 boundaries and every piece is identified by the same path.
-        if !self.input.is_empty() && self.input.len() + label.len() + text.len() > self.budget {
+        // A single invalid byte changes how the entire patch is quoted. Keep the first
+        // page so that a file that fits in it needs only one read.
+        let mut bytes = self.read(patch.page(0, PAGE_MAX_BYTES)).await?;
+        let mut check = Utf8Check::default();
+        check.feed(&bytes);
+        let mut checked = bytes.len();
+        let available = self.budget.saturating_sub(self.input.len() + label.len());
+        let mut quoted_tail = 0;
+        while checked < patch.len() {
+            let page = self.read(patch.page(checked, PAGE_MAX_BYTES)).await?;
+            check.feed(&page);
+            checked += page.len();
+            if patch.len() <= available {
+                quoted_tail += page.escape_ascii().count();
+            }
+        }
+        // Prefer a fresh pass to splitting a file that can fit by itself.
+        if !self.input.is_empty()
+            && (patch.len() > available
+                || !check.is_utf8() && bytes.escape_ascii().count() + quoted_tail > available)
+        {
             self.summarize().await?;
         }
+        self.input.push_str(label);
+        let mut decoder = Utf8StreamDecoder::default();
+        let mut offset = 0;
         loop {
-            self.input.push_str(label);
+            offset += bytes.len();
+            if check.is_utf8() {
+                let mut text = String::with_capacity(bytes.len());
+                decoder.push(&bytes, |part| text.push_str(part));
+                self.append(label, &text).await?;
+            } else {
+                // Never split an escape or allocate an expanded copy of this page.
+                for &byte in &bytes {
+                    let escape = std::ascii::escape_default(byte);
+                    if self.input.len() + escape.len() > self.budget {
+                        self.summarize().await?;
+                        self.input.push_str(label);
+                    }
+                    self.input.extend(escape.map(char::from));
+                }
+            }
+            if offset == patch.len() {
+                return Ok(());
+            }
+            bytes = self.read(patch.page(offset, PAGE_MAX_BYTES)).await?;
+        }
+    }
+
+    // A storage page can end inside a pass. Repeat the path only when starting
+    // a new pass, always leaving the next complete character for that pass.
+    async fn append(&mut self, label: &str, mut text: &str) -> Result<(), HandlerError> {
+        while !text.is_empty() {
             let end = text.floor_char_boundary(self.budget - self.input.len());
             self.input.push_str(&text[..end]);
             text = &text[end..];
-            if text.is_empty() {
-                return Ok(());
+            if !text.is_empty() {
+                self.summarize().await?;
+                self.input.push_str(label);
             }
-            self.summarize().await?;
         }
+        Ok(())
     }
 
     async fn summarize(&mut self) -> Result<(), HandlerError> {

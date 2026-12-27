@@ -45,7 +45,7 @@ use crate::git::worktree::reads::{read_current_branch, read_tree_git_folder};
 use crate::wsl::{Request, Work, require_absolute};
 
 /// The working folder and the exact commit it was compared against.
-pub struct WorkingChanges<T> {
+pub struct WorkingChanges {
     /// The current branch or the session start for a plain folder.
     pub base: String,
     /// The pinned commit, absent for plain folders and unborn branches.
@@ -54,7 +54,7 @@ pub struct WorkingChanges<T> {
     /// or the empty tree of a branch with no commit.
     pub base_commit_id: GitObjectId,
     /// Every path in checkout order, including those Git could only identify.
-    pub files: T,
+    pub files: FileStream,
 }
 
 /// The session's private comparison tree in a project with no Git history.
@@ -91,30 +91,14 @@ struct Comparison<T> {
     unreadable: [GitSpool; 2],
 }
 
-/// Read the working folder on the disk that owns the index. Plain projects supply the
-/// daemon data folder and identity of the comparison tree.
-pub async fn read_changes(
-    git: &GitRunner,
-    place: Option<&Place>,
-    root: &Path,
-    plain: Option<(&Path, PlainCapture)>,
-) -> Result<WorkingChanges<Vec<FilePatch>>, DiffError> {
-    let selected = stream_changes(git, place, root, plain).await?;
-    Ok(WorkingChanges {
-        base: selected.base,
-        head: selected.head,
-        base_commit_id: selected.base_commit_id,
-        files: selected.files.collect().await?,
-    })
-}
-
 /// Stream changes from the owning disk. Fail on a Git, transport, storage or checkout error.
+/// Plain projects supply the daemon data folder and identity of the comparison tree.
 pub async fn stream_changes(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
     plain: Option<(&Path, PlainCapture)>,
-) -> Result<WorkingChanges<FileStream>, DiffError> {
+) -> Result<WorkingChanges, DiffError> {
     let (base, comparison) = if let Some(Place::Wsl(place)) = place {
         let request = Request(Work::Changes(Query {
             root: root.to_owned(),
@@ -165,7 +149,7 @@ async fn receive_changes(
 }
 
 /// Reads the working comparison's totals without generating or transferring patches.
-/// Returns the same checkout and Git errors as [`read_changes`].
+/// Returns the same checkout and Git errors as [`stream_changes`].
 pub async fn read_summary(
     git: &GitRunner,
     place: Option<&Place>,
