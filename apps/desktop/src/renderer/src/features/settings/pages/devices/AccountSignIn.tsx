@@ -15,13 +15,14 @@ import {
   type AccountSignInFailureReason,
   type AccountSignOutCause,
 } from "@ai-sidekicks/contracts/account/sign-in";
+import { DEVICE_LINK_EXPIRED } from "@ai-sidekicks/contracts/device";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { formatCount, formatLinkDigits, formatWireString } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { REQUEST_UNSENDABLE_CODE } from "#shared/daemon/forwarding.js";
 import { SignInAddress } from "../../components/SignInAddress.js";
@@ -36,19 +37,28 @@ export function AccountSignIn(props: {
   readonly state: AccountSignInReading;
 }): ReactNode {
   const { state } = props;
-  const { address, changeAddress, act, submit, browser, isPending, refusal } = useAccountSignIn(
-    props.bridge,
-    state,
-  );
+  const { address, changeAddress, act, submit, browser, isPending, refusal, pasting, setPasting } =
+    useAccountSignIn(props.bridge, state);
   const fieldError = useId();
-  if (state.state === "signingIn") {
+  if (state.state !== "signedOut") {
     return (
       <section
         className="meridian-settings-page__block"
         aria-label={DEVICES_CONTROLS.signIn.label}
         {...settingsControlAnchor(DEVICES_CONTROLS.signIn)}
       >
-        {state.step === "finishing" ? (
+        {state.state === "linking" && state.progress.step === "confirm" ? (
+          <AnnouncedLine
+            element="p"
+            className={STATUS}
+            words={`Confirm on ${formatWireString(state.progress.linkingName)} · ${formatLinkDigits(state.progress.digits)}`}
+            politeness="polite"
+          >
+            Confirm on <bdi>{formatWireString(state.progress.linkingName)}</bdi>.
+            <br />
+            <bdi dir="ltr">{formatLinkDigits(state.progress.digits)}</bdi>
+          </AnnouncedLine>
+        ) : state.state === "linking" || state.step === "finishing" ? (
           <AnnouncedLine element="p" className={STATUS} words="Signing in…" politeness="polite" />
         ) : (
           <>
@@ -98,6 +108,74 @@ export function AccountSignIn(props: {
     );
   }
 
+  if (pasting) {
+    const invalidLink =
+      refusal?.code === "account.relay.addressInvalid" || refusal?.code === REQUEST_UNSENDABLE_CODE;
+    return (
+      <form
+        key="link"
+        className="meridian-settings-page__block"
+        {...settingsControlAnchor(DEVICES_CONTROLS.signIn)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const link = new FormData(form).get("link");
+          form.reset();
+          if (typeof link === "string") void act(link);
+        }}
+      >
+        <label className="meridian-form__field">
+          <span className="meridian-form__label">Link for this computer</span>
+          <input
+            name="link"
+            type="password"
+            required
+            className="meridian-form__input"
+            autoComplete="off"
+            spellCheck={false}
+            autoCapitalize="none"
+            disabled={isPending}
+            aria-invalid={invalidLink}
+            aria-describedby={refusal ? fieldError : undefined}
+            onChange={() => {
+              if (refusal) setPasting(true);
+            }}
+          />
+        </label>
+        {refusal && (
+          <AnnouncedLine
+            element="p"
+            className={FAILED}
+            id={fieldError}
+            words={
+              invalidLink
+                ? "Couldn't link this computer · Check the link and relay address"
+                : startRefusal(refusal)
+            }
+            politeness="assertive"
+          />
+        )}
+        <div className="meridian-settings-page__actions">
+          <button
+            type="submit"
+            className={`${ACTION} meridian-settings-page__action--primary`}
+            disabled={isPending}
+          >
+            {isPending ? "Signing in…" : "Continue"}
+          </button>
+          <button
+            type="button"
+            className={ACTION}
+            disabled={isPending}
+            onClick={() => setPasting(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    );
+  }
+
   const invalid =
     state.relayOrigin === null &&
     (refusal?.code === "account.relay.addressInvalid" || refusal?.code === REQUEST_UNSENDABLE_CODE);
@@ -106,11 +184,20 @@ export function AccountSignIn(props: {
   const reason =
     refusal !== undefined
       ? startRefusal(refusal)
-      : last?.outcome === "failed"
+      : last?.outcome === "failed" || last?.outcome === "linkFailed"
         ? FAILURE_REASONS[last.reason]
         : undefined;
   const failure = reason === undefined ? ACCOUNT_SIGN_IN_EXPIRED : ACCOUNT_SIGN_IN_UNFINISHED;
-  const retry = !isPending && !invalid && (last !== undefined || refusal !== undefined);
+  const retry =
+    !isPending &&
+    !invalid &&
+    (last?.outcome === "failed" || last?.outcome === "expired" || refusal !== undefined);
+  const linkFailure =
+    last?.outcome === "linkExpired"
+      ? DEVICE_LINK_EXPIRED
+      : last?.outcome === "linkFailed" && reason !== undefined
+        ? `Couldn't link this computer · ${reason}`
+        : undefined;
   return (
     <form
       className="meridian-settings-page__block"
@@ -150,7 +237,13 @@ export function AccountSignIn(props: {
           politeness="assertive"
         />
       )}
-      <div {...settingsControlAnchor(DEVICES_CONTROLS.signIn)}>
+      {linkFailure && !retry && !invalid && !isPending && (
+        <AnnouncedLine element="p" className={FAILED} words={linkFailure} politeness="assertive" />
+      )}
+      <div
+        className="meridian-settings-page__actions"
+        {...settingsControlAnchor(DEVICES_CONTROLS.signIn)}
+      >
         {retry ? (
           <AnnouncedLine
             element="div"
@@ -170,6 +263,14 @@ export function AccountSignIn(props: {
             {isPending ? "Signing in…" : DEVICES_CONTROLS.signIn.label}
           </button>
         )}
+        <button
+          type="button"
+          className={ACTION}
+          disabled={isPending}
+          onClick={() => setPasting(true)}
+        >
+          Paste link
+        </button>
       </div>
     </form>
   );

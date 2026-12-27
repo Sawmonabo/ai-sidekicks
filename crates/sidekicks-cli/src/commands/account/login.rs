@@ -136,8 +136,10 @@ async fn follow(
                     Some(AccountSignInLastAttempt::Failed { reason }) => {
                         Err(CommandFailure::SignInFailed { reason }.into())
                     }
-                    None => Ok(None),
+                    None | Some(AccountSignInLastAttempt::LinkFailed { .. }
+                        | AccountSignInLastAttempt::LinkExpired {}) => Ok(None),
                 },
+                AccountSignInState::Linking { .. } => return Ok(None),
                 AccountSignInState::SigningIn { step: AccountSignInStep::Finishing, .. } => {
                     waiting = None;
                 }

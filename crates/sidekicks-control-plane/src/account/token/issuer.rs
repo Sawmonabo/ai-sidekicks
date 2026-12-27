@@ -12,7 +12,7 @@ use pasetors::{Local, Public, local, public};
 use serde_json::json;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::webauthn::ceremony::{
-    AccessToken, RefreshToken, WebAuthnAuthenticationVerifyResponse,
+    ACCESS_TOKEN_LIFETIME_SECONDS, AccessToken, RefreshToken, WebAuthnAuthenticationVerifyResponse,
 };
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
@@ -23,9 +23,6 @@ const TOKEN_ISSUER: &str = "ai-sidekicks-cp";
 
 /// The audience an access token names.
 const TOKEN_AUDIENCE: &str = "ai-sidekicks-api";
-
-/// How long an access token is good.
-const ACCESS_TOKEN_LIFETIME: SignedDuration = SignedDuration::from_secs(900);
 
 /// The scopes an access token carries; no route checks one yet.
 const ACCESS_TOKEN_SCOPE: &str = "session:read session:write run:create";
@@ -236,7 +233,8 @@ pub(in crate::account) fn mint_grant(
     let issued_at = write_instant(now);
     let mut access = build_claims(user_id, jkt, access_jti, family_id, &issued_at)?;
     access.audience(TOKEN_AUDIENCE)?;
-    access.expiration(&write_instant(now.checked_add(ACCESS_TOKEN_LIFETIME)?))?;
+    let lifetime = SignedDuration::from_secs(i64::from(ACCESS_TOKEN_LIFETIME_SECONDS));
+    access.expiration(&write_instant(now.checked_add(lifetime)?))?;
     access.add_additional("scope", ACCESS_TOKEN_SCOPE)?;
     let access_token = public::sign(&keys.signing, &access, None, None)?;
 
@@ -247,11 +245,6 @@ pub(in crate::account) fn mint_grant(
         refresh_token: RefreshToken::new(refresh_token).ok_or(TokenIssueError::Form)?,
         family_id: family_id.to_owned(),
     })
-}
-
-/// Seconds an access token is good, as a token reply's `expires_in` says it.
-pub(crate) fn read_access_token_lifetime() -> u32 {
-    u32::try_from(ACCESS_TOKEN_LIFETIME.as_secs()).expect("fifteen minutes of seconds fits a u32")
 }
 
 /// Verifies `token` as an access token this control plane signed: its signature, issuer,

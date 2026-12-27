@@ -23,13 +23,14 @@ export function useAccountSignIn(
   readonly browser: ReturnType<typeof useOpenSignInPage>;
   readonly address: string;
   changeAddress(next: string): void;
-  act(): Promise<void>;
+  setPasting(pasting: boolean): void;
+  act(link?: string): Promise<void>;
   submit(request: AccountSignInCodeSubmitRequest): Promise<AccountSignInCodeSubmitResponse>;
 } {
   const [address, setAddress] = useState("");
   const [startedHere, setStartedHere] = useState<AccountSignInAttemptId>();
   const latch = useGenerationLatch();
-  const key = state.state === "signingIn" ? state.attemptId : state.state;
+  const key = state.state === "signedOut" ? state.state : state.attemptId;
   const { value, publish } = useSubjectScopedState<Operation>(bridge, key, () => ({}));
   const browser = useOpenSignInPage(
     state.state === "signingIn" && state.step === "inBrowser"
@@ -41,15 +42,18 @@ export function useAccountSignIn(
       : undefined,
   );
 
-  async function act(): Promise<void> {
+  async function act(link?: string): Promise<void> {
     const claim = latch.claim(bridge, key);
     if (claim === undefined) return;
-    publish({ isPending: true });
-    if (state.state === "signingIn") {
+    publish({ isPending: true, pasting: link !== undefined });
+    if (state.state !== "signedOut") {
       const reply = await callDaemon(bridge, "account.signInAttempt.cancel", {
         attemptId: state.attemptId,
       });
       publish(reply.status === "refused" ? { refusal: reply.refusal } : {});
+    } else if (link !== undefined) {
+      const reply = await callDaemon(bridge, "account.signIn.link", { link: link.trim() });
+      publish(reply.status === "refused" ? { pasting: true, refusal: reply.refusal } : {});
     } else {
       const reply = await callDaemon(bridge, "account.signIn", {
         startedFrom: "app",
@@ -73,6 +77,9 @@ export function useAccountSignIn(
       setAddress(next);
       publish({});
     },
+    setPasting(pasting) {
+      publish({ pasting });
+    },
     act,
     async submit({ attemptId, code }: AccountSignInCodeSubmitRequest) {
       return unwrapDaemonReply(
@@ -83,6 +90,7 @@ export function useAccountSignIn(
 }
 
 interface Operation {
+  readonly pasting?: boolean;
   readonly isPending?: boolean;
   readonly refusal?: Refusal;
 }

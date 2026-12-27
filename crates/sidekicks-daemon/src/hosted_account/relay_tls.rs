@@ -163,7 +163,9 @@ impl HostedSignIn {
             AccountSignInState::SignedOut { cause, .. } => {
                 DaemonHostedAccount::SignedOut { cause: *cause }
             }
-            AccountSignInState::SigningIn { .. } => DaemonHostedAccount::SignedOut { cause: None },
+            AccountSignInState::SigningIn { .. } | AccountSignInState::Linking { .. } => {
+                DaemonHostedAccount::SignedOut { cause: None }
+            }
         };
         let relay = reading.relay.as_ref().map(|tls| DaemonRelayStatus {
             devices: reading

@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::browser::SiteOrigin;
+use crate::device::{LinkAddress, LinkDigits};
 use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -104,6 +105,15 @@ pub struct AccountSignInRequest {
     pub relay_address: Option<FreeFormText<ACCOUNT_RELAY_ADDRESS_MAX_LEN>>,
 }
 
+/// A link pasted into the local console. The fragment stays on this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AccountSignInLinkRequest {
+    /// The link supplied by a signed-in device.
+    pub link: LinkAddress,
+}
+
 /// A started sign-in or the relay's refusal before it issued a sign-in address.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
@@ -173,6 +183,28 @@ pub struct AccountSignInAttemptCancelResponse {
     pub status: SignInAttemptCancelStatus,
 }
 
+/// The public progress of a link. The service never publishes the link itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "step",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AccountLinkProgress {
+    /// The service is sending the proposal and waiting for the comparison.
+    Redeeming {},
+    /// The two screens can compare the number.
+    Confirm {
+        /// The device that needs to confirm.
+        linking_name: TrustName,
+        /// Compare these digits on both devices.
+        digits: LinkDigits,
+    },
+    /// Confirmation arrived and the service is verifying the signed enrollment.
+    Finishing {},
+}
+
 /// Where a waiting sign-in stands: the person is in the browser, or the service is finishing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -239,6 +271,13 @@ impl AccountSignInFailureReason {
     deny_unknown_fields
 )]
 pub enum AccountSignInLastAttempt {
+    /// The issuer closed the pairing or the local wait expired.
+    LinkExpired {},
+    /// A pasted link failed. A retry needs another link.
+    LinkFailed {
+        /// Why the sign-in failed.
+        reason: AccountSignInFailureReason,
+    },
     /// The attempt failed.
     Failed {
         /// Why.
@@ -339,7 +378,7 @@ macro_rules! sign_in_state {
 }
 
 sign_in_state! {
-    /// The newest sign-in state, never a queue of them: signed in, signing in, or signed out.
+    /// The latest state of the account and its one sign-in or linking attempt.
     pub enum AccountSignInState {
         /// Signed in.
         SignedIn {
@@ -347,6 +386,13 @@ sign_in_state! {
             user_id: UserId,
             /// The last name verified with the signed-in account.
             display_name: FreeFormText<{ usize::MAX }>,
+        },
+        /// A computer is waiting for confirmation on the device that supplied its link.
+        Linking {
+            /// The same attempt id used for cancellation in a browser sign-in.
+            attempt_id: AccountSignInAttemptId,
+            /// Where the link stands.
+            progress: AccountLinkProgress,
         },
         /// A sign-in waits.
         SigningIn {
@@ -399,6 +445,17 @@ methods! {
                 AccountRelayNotConfigured,
                 RelayConnectionFailed,
                 RelayRateLimited,
+            ],
+        },
+        /// Starts a sign-in as this computer through a link. Follow the sign-in subscription.
+        AccountSignInLink = mutation "account.signIn.link" {
+            mutating: true,
+            params: AccountSignInLinkRequest,
+            result: EmptyPayload,
+            refusals: [
+                AuthCallerRefused,
+                AccountAlreadySignedIn,
+                AccountRelayAddressInvalid,
             ],
         },
         /// Hands a pasted code to the attempt waiting for it.
@@ -478,6 +535,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountSignInAttemptId>(),
         Definition::read::<AccountSignInWay>(),
         Definition::read::<AccountSignInRequest>(),
+        Definition::read::<AccountSignInLinkRequest>(),
         Definition::read::<AccountSignInSource>(),
         Definition::read::<AccountSignInResponse>(),
         Definition::read::<AccountSignInCodeSubmitRequest>(),
@@ -485,6 +543,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountSignInAttemptCancelRequest>(),
         Definition::read::<AccountSignInAttemptCancelResponse>(),
         Definition::read::<AccountSignInStep>(),
+        Definition::read::<AccountLinkProgress>(),
         Definition::read::<AccountSignOutCause>(),
         Definition::read::<AccountSignInFailureReason>(),
         Definition::read::<AccountSignInLastAttempt>(),

@@ -139,6 +139,39 @@ pub enum LinkStatement {
     Machine(#[garde(dive)] MachineAddedStatement),
 }
 
+impl LinkStatement {
+    /// The enrollment and predecessor must be exactly the ones the two peers compared.
+    pub fn matches_proposal(
+        &self,
+        request: &DeviceLinkRedeemRequest,
+        head: &TrustStatementHash,
+    ) -> bool {
+        match (self, &request.recipient, &request.identity_key) {
+            (LinkStatement::Device(device), LinkRecipient::Device { device_id }, key) => {
+                &device.previous_hash == head
+                    && &device.device_id == device_id
+                    && &device.identity_key == key
+                    && device.channel_key == request.channel_key
+                    && device.name == request.name
+                    && device.platform == request.platform
+            }
+            (
+                LinkStatement::Machine(machine),
+                LinkRecipient::Machine { machine_id },
+                IdentityPublicKey::Ed25519 { public_key },
+            ) => {
+                let MachineIdentityKey::Ed25519 { public_key: key } = &machine.identity_key;
+                machine.previous_hash.as_ref() == Some(head)
+                    && &machine.machine_id == machine_id
+                    && key == public_key
+                    && machine.channel_key == request.channel_key
+                    && machine.name == request.name
+            }
+            _ => false,
+        }
+    }
+}
+
 /// `It matches` signs the enrollment for this pairing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

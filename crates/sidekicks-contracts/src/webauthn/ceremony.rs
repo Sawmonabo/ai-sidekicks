@@ -28,6 +28,8 @@ use crate::wire::text::{BoundedText, FreeFormText, pattern_text};
 use crate::wire::{self, Never, True, literal};
 
 ts_constants! {
+    /// Lifetime in seconds of an access token issued with a passkey, code or link grant.
+    pub const ACCESS_TOKEN_LIFETIME_SECONDS: u32 = 900;
     /// How long a ceremony's options stay good, in milliseconds: the challenge's own five minutes.
     pub const CEREMONY_TIMEOUT_MS: u32 = 300_000;
     /// The longest base64url part of an authenticator's answer a verify leg reads.

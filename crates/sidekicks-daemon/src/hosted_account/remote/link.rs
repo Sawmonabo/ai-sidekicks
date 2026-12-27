@@ -16,7 +16,7 @@ use sidekicks_contracts::device::link::proof::{comparison_info, mac_input, valid
 use sidekicks_contracts::device::{
     ConfirmLink, DeviceLinkPending, DeviceLinkRead, DeviceLinkReadRequest, DeviceLinkRedeemRequest,
     DeviceLinkStart, LINK_LIFETIME_SECONDS, LinkAddress, LinkComparison, LinkDigits, PairingId,
-    StartedLink,
+    StartedLink, TrustedMachineKey,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -31,6 +31,7 @@ use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use super::call::{Call, refused};
 use crate::hosted_account::oauth_client::RelayOAuthError;
 use crate::hosted_account::profile::call_failure;
+use crate::hosted_account::statements::matching_machines;
 
 #[derive(Clone, Default)]
 pub(super) struct Links(Arc<Mutex<HashMap<PairingId, Pairing>>>);
@@ -247,15 +248,7 @@ impl Call<'_> {
         let (session, trust) = self
             .service
             .device_trust(self.origin.clone(), Vec::new(), &self.cancel, |chain, _| {
-                if !chain
-                    .machines
-                    .iter()
-                    .map(|key| (key.machine_id, key.identity_key))
-                    .eq(machine_keys
-                        .as_slice()
-                        .iter()
-                        .map(|key| (&key.machine_id, &key.identity_key)))
-                {
+                if !matching_machines(&chain, machine_keys.as_slice()) {
                     return None;
                 }
                 chain
@@ -270,29 +263,20 @@ impl Call<'_> {
             return Err(refused());
         }
         let MachineIdentityKey::Ed25519 { public_key } = trust.view.ok_or_else(refused)?;
-        let info = comparison_info(
-            &IdentityPublicKey::Ed25519 { public_key },
-            &proposal.identity_key,
-            machine_keys.as_slice(),
-        );
-        let message = mac_input(&proposal, &proof_key_thumbprint);
         links.with(&input.pairing_id, now(), |phase| {
             let secret = match phase {
                 Phase::Waiting(secret) => secret,
                 Phase::Ready(checked) => return Ok(checked.display()),
             };
-            let mut proof = Hmac::<Sha256>::new_from_slice(secret.expose_secret())
-                .expect("HMAC accepts the pairing key");
-            proof.update(message.as_bytes());
-            proof
+            proposal_proof(secret, &proposal, &proof_key_thumbprint)
                 .verify_slice(proposal.mac.as_bytes())
                 .map_err(|_invalid| refused())?;
-            let mut bytes = [0; 4];
-            Hkdf::<Sha256>::new(None, secret.expose_secret())
-                .expand(info.as_bytes(), &mut bytes)
-                .expect("four bytes fit the HKDF output");
-            let digits = LinkDigits::new(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
-                .expect("the comparison is six digits");
+            let digits = comparison_digits(
+                secret,
+                &IdentityPublicKey::Ed25519 { public_key },
+                &proposal.identity_key,
+                machine_keys.as_slice(),
+            );
             let checked = Proposal {
                 request: proposal,
                 head: statement_head,
@@ -307,4 +291,33 @@ impl Call<'_> {
 
 fn expired() -> HandlerError {
     call_failure(RelayOAuthError::Procedure(RefusalCode::DeviceLinkExpired))
+}
+
+/// Bind the exact proposal to the key used to redeem and claim the link.
+pub(in crate::hosted_account) fn proposal_proof(
+    secret: &SecretBox<[u8; 32]>,
+    proposal: &DeviceLinkRedeemRequest,
+    proof_key_thumbprint: &OAuth32ByteValue,
+) -> Hmac<Sha256> {
+    let message = mac_input(proposal, proof_key_thumbprint);
+    let mut proof = Hmac::<Sha256>::new_from_slice(secret.expose_secret())
+        .expect("HMAC accepts the pairing key");
+    proof.update(message.as_bytes());
+    proof
+}
+
+/// Both participants display the same six digits, including leading zeros.
+pub(in crate::hosted_account) fn comparison_digits(
+    secret: &SecretBox<[u8; 32]>,
+    linking_key: &IdentityPublicKey,
+    new_key: &IdentityPublicKey,
+    machines: &[TrustedMachineKey],
+) -> LinkDigits {
+    let info = comparison_info(linking_key, new_key, machines);
+    let mut bytes = [0; 4];
+    Hkdf::<Sha256>::new(None, secret.expose_secret())
+        .expand(info.as_bytes(), &mut bytes)
+        .expect("four bytes fit the HKDF output");
+    LinkDigits::new(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
+        .expect("the comparison is six digits")
 }

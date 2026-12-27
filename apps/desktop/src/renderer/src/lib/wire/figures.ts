@@ -37,6 +37,11 @@ import {
 /** What a figure this module cannot stand behind renders as: an em dash, the same everywhere. */
 export const UNREADABLE_FIGURE = "—";
 
+/** Keep all six comparison digits, including leading zeros, in three pairs. */
+export function formatLinkDigits(digits: string): string {
+  return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4)].join(" ");
+}
+
 /** The closed byte-unit set, ascending; the index is the power of 1024. */
 export const BYTE_UNIT_LABELS = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
 

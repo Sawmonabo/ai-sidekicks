@@ -31,7 +31,9 @@ pub(super) async fn show(client: &CommandClient<'_>) -> anyhow::Result<String> {
     if !client.json {
         match current_state(client).await? {
             AccountSignInState::SignedIn { .. } => {}
-            AccountSignInState::SigningIn { .. } => return Ok("Signing in…".to_owned()),
+            AccountSignInState::SigningIn { .. } | AccountSignInState::Linking { .. } => {
+                return Ok("Signing in…".to_owned());
+            }
             AccountSignInState::SignedOut { cause, .. } => {
                 return Ok(cause.map_or_else(|| "Signed out".to_owned(), describe_sign_out));
             }

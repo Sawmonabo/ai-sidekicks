@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { DEVICE_LINK_EXPIRED, DEVICE_LINK_UNFINISHED } from "@ai-sidekicks/contracts/device";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 
 import { comparison } from "#renderer/services/web/encoding.js";
@@ -84,12 +85,12 @@ export function WebSignIn({
             kind: "start",
             message:
               error instanceof Expired
-                ? "This link has expired. Make a new one on a device you have already linked."
+                ? DEVICE_LINK_EXPIRED
                 : method.kind === "passkey"
                   ? "Couldn't sign in with that passkey."
                   : method.kind === "restore" && !address
                     ? "Couldn't open the saved sign-in."
-                    : "Nothing was linked. Make a new link to try again.",
+                    : DEVICE_LINK_UNFINISHED,
           });
       }
     },

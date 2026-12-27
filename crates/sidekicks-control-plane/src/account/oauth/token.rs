@@ -21,6 +21,7 @@ use sidekicks_contracts::account::oauth::{
 use sidekicks_contracts::trust_statement::{
     MachineAddedStatement, MachineIdentityKey, TrustStatementSignature,
 };
+use sidekicks_contracts::webauthn::ceremony::ACCESS_TOKEN_LIFETIME_SECONDS;
 
 use crate::account::devices::Changes;
 use crate::account::machine;
@@ -32,7 +33,7 @@ use crate::account::token::dpop_proof::{
     CheckedProof, ProofFault, ProofForm, check_dpop_proof, record_proof_jti,
 };
 use crate::account::token::issuer::{
-    FamilyOwner, TokenIssueError, issue_token_pair, open_refresh_token, read_access_token_lifetime,
+    FamilyOwner, TokenIssueError, issue_token_pair, open_refresh_token,
 };
 use crate::account::token::refresh_family::{
     FamilyRevokeReason, RefreshTrade, end_sign_ins, revoke_family, trade_refresh_token,
@@ -136,7 +137,7 @@ where
                                     let reply = OAuthRefreshTokenResponse {
                                         access_token: pair.access_token,
                                         token_type: OAuthTokenTypeDpop::Value,
-                                        expires_in: read_access_token_lifetime(),
+                                        expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
                                         refresh_token: pair.refresh_token,
                                     };
                                     Ok(Json(reply).into_response())
@@ -408,7 +409,7 @@ fn redeem_code<S: AccountStore>(
     Ok(Ok(OAuthAuthorizationCodeResponse {
         access_token: pair.access_token,
         token_type: OAuthTokenTypeDpop::Value,
-        expires_in: read_access_token_lifetime(),
+        expires_in: ACCESS_TOKEN_LIFETIME_SECONDS,
         refresh_token: pair.refresh_token,
         sidekicks_user_id: user.id,
         sidekicks_display_name: user.display_name,

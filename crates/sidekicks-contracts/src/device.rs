@@ -51,6 +51,11 @@ ts_constants! {
     pub const PAIRING_ID_MAX_LEN: usize = 256;
     /// A link and its proof expire together five minutes after start.
     pub const LINK_LIFETIME_SECONDS: u64 = 300;
+    /// Recovery when the pairing has expired.
+    pub const DEVICE_LINK_EXPIRED: &str =
+        "This link has expired. Make a new one on a device you have already linked.";
+    /// Recovery when the pairing ended without an enrollment.
+    pub const DEVICE_LINK_UNFINISHED: &str = "Nothing was linked. Make a new link to try again.";
     /// The longest push address: an APNs token or a Web Push endpoint.
     pub const PUSH_ADDRESS_MAX_LEN: usize = 2048;
     /// Where a device's pushes go.

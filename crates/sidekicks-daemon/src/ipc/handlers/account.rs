@@ -7,7 +7,7 @@ use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountRead};
 use sidekicks_contracts::account::sign_in::{
     AccountDelete, AccountPasskeyList, AccountPasskeyRemove, AccountSignIn,
     AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse, AccountSignInCodeSubmit,
-    AccountSignInCodeSubmitResponse, AccountSignInSubscribe, AccountSignOut,
+    AccountSignInCodeSubmitResponse, AccountSignInLink, AccountSignInSubscribe, AccountSignOut,
 };
 use sidekicks_contracts::device::{
     ControlPlaneCall, ControlPlaneSubscribe, DeviceStatementApply, DeviceTrustedList,
@@ -86,6 +86,16 @@ pub(crate) fn register(
     registry.register::<AccountSignIn, _>(move |request, context| {
         let account = Arc::clone(&sign_in);
         async move { account.sign_in(request, &context.cancellation).await }.boxed()
+    })?;
+    let link = Arc::clone(&account);
+    registry.register::<AccountSignInLink, _>(move |request, context| {
+        let account = Arc::clone(&link);
+        async move {
+            account.require_local(&context.origin)?;
+            account.link_machine(request, &context.cancellation).await?;
+            Ok(EmptyPayload {})
+        }
+        .boxed()
     })?;
     let submit = Arc::clone(&account);
     registry.register::<AccountSignInCodeSubmit, _>(move |request, context| {

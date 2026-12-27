@@ -1,12 +1,13 @@
 import type { ReactNode } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import { DEVICE_LINK_EXPIRED, DEVICE_LINK_UNFINISHED } from "@ai-sidekicks/contracts/device";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { formatElapsedClock } from "#renderer/lib/wire/figures.js";
+import { formatElapsedClock, formatLinkDigits } from "#renderer/lib/wire/figures.js";
 import type { DevicesPageProps } from "#renderer/registries/devices.js";
 import { useDeviceLink } from "./hooks/useDeviceLink.js";
 
@@ -83,7 +84,7 @@ export function DeviceLink({
         <AnnouncedLine
           element="p"
           className="meridian-settings-page__state"
-          words="Nothing was linked. Make a new link to try again."
+          words={DEVICE_LINK_UNFINISHED}
           politeness="polite"
         />
       )}
@@ -92,7 +93,7 @@ export function DeviceLink({
           code={state.refusal.code}
           detail={
             state.refusal.code === "device.link.expired"
-              ? "This link has expired. Make a new one on a device you have already linked."
+              ? DEVICE_LINK_EXPIRED
               : refusedActWords("link device", state.refusal)
           }
           isQuiet
@@ -129,7 +130,7 @@ function Comparison({
         politeness="polite"
       />
       <p>
-        <WireFigure value={`${digits.slice(0, 2)} ${digits.slice(2, 4)} ${digits.slice(4)}`} />
+        <WireFigure value={formatLinkDigits(digits)} />
       </p>
       <div className="meridian-settings-page__actions">
         <button type="button" className="meridian-action-button" onClick={agree}>

@@ -7,42 +7,12 @@ use sidekicks_contracts::device::{
     AppVersion, DeviceLinkRedeemRequest, LinkHost, LinkRecipient, LinkStatement,
 };
 use sidekicks_contracts::trust_statement::{
-    DeviceLinkedStatement, IdentityPublicKey, MachineIdentityKey, TrustStatementHash,
+    DeviceLinkedStatement, IdentityPublicKey, MachineIdentityKey,
 };
 
 use crate::account::machine;
 use crate::account::token::issuer::FamilyOwner;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
-
-pub(super) fn matches(
-    signed: &LinkStatement,
-    request: &DeviceLinkRedeemRequest,
-    head: &TrustStatementHash,
-) -> bool {
-    match (signed, &request.recipient, &request.identity_key) {
-        (LinkStatement::Device(device), LinkRecipient::Device { device_id }, key) => {
-            &device.previous_hash == head
-                && &device.device_id == device_id
-                && &device.identity_key == key
-                && device.channel_key == request.channel_key
-                && device.name == request.name
-                && device.platform == request.platform
-        }
-        (
-            LinkStatement::Machine(machine),
-            LinkRecipient::Machine { machine_id },
-            IdentityPublicKey::Ed25519 { public_key },
-        ) => {
-            let MachineIdentityKey::Ed25519 { public_key: key } = &machine.identity_key;
-            machine.previous_hash.as_ref() == Some(head)
-                && &machine.machine_id == machine_id
-                && key == public_key
-                && machine.channel_key == request.channel_key
-                && machine.name == request.name
-        }
-        _ => false,
-    }
-}
 
 pub(super) fn register<'a>(
     store: &impl AccountStore,

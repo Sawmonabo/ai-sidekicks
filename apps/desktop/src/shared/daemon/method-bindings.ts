@@ -533,6 +533,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     "account.passkey.list": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.list"],
     "account.passkey.remove": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.remove"],
     "account.signIn": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn"],
+    "account.signIn.link": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn.link"],
     "account.signIn.subscribe": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn.subscribe"],
     "account.signInCode.submit": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signInCode.submit"],
     "account.signInAttempt.cancel":

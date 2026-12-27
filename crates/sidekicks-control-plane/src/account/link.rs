@@ -221,7 +221,7 @@ pub(super) async fn confirm<S: SharedAccountStore, V: PasskeyVerifier, L>(
                 || !row
                     .comparison(store)?
                     .is_some_and(|current| current.machine_keys == machine_keys)
-                || !enrollment::matches(&signed, &proposal, &statement_head)
+                || !signed.matches_proposal(&proposal, &statement_head)
             {
                 return Ok(Err(ControlPlaneRefusal::refuse_statement()));
             }

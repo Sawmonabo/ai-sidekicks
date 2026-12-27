@@ -6,13 +6,12 @@ use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use jiff::{SignedDuration, Timestamp};
 use sidekicks_contracts::account::oauth::OAuthRevokeRequest;
+use sidekicks_contracts::webauthn::ceremony::ACCESS_TOKEN_LIFETIME_SECONDS;
 
 use crate::account::AccountRoutes;
 use crate::account::devices::Change;
 use crate::account::oauth::refusal::{OAuthForm, OAuthRefusal, add_no_store};
-use crate::account::token::issuer::{
-    AccessClaims, open_refresh_token, read_access_token_lifetime, verify_access_token,
-};
+use crate::account::token::issuer::{AccessClaims, open_refresh_token, verify_access_token};
 use crate::account::token::refresh_family::{FamilyRevokeReason, revoke_family};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::router::RequestId;
@@ -70,7 +69,7 @@ fn revoke_access_token<S: AccountStore>(
     access: &AccessClaims,
     now: Timestamp,
 ) -> Result<(), AccountStoreError> {
-    let lifetime = SignedDuration::from_secs(i64::from(read_access_token_lifetime()));
+    let lifetime = SignedDuration::from_secs(i64::from(ACCESS_TOKEN_LIFETIME_SECONDS));
     store.execute(
         "DELETE FROM revoked_jtis WHERE expires_at < ?1",
         &[SqlValue::Integer(now.as_second())],

@@ -12,6 +12,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::account::sign_in::ACCOUNT_MACHINE_KEY_CHANGED;
+use sidekicks_contracts::device::DEVICE_LINK_EXPIRED;
 use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_PROOF_ALGORITHM};
 use sidekicks_contracts::jsonrpc::issue::Issue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -181,8 +182,7 @@ impl ControlPlaneRefusal {
     pub(crate) fn refuse_expired_link() -> Self {
         Self::Plain(PlainRefusal {
             code: RefusalCode::DeviceLinkExpired,
-            message: "This link has expired. Make a new one on a device you have already linked."
-                .to_owned(),
+            message: DEVICE_LINK_EXPIRED.to_owned(),
         })
     }
 

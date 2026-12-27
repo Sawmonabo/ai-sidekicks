@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::account::sign_in::AccountSignInLastAttempt;
+use sidekicks_contracts::account::sign_in::{AccountSignInLastAttempt, AccountSignInState};
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 
 use super::HostedSignIn;
@@ -25,7 +25,15 @@ impl InstantJob for HostedSignIn {
                 return Ok(());
             }
             if session.attempt.is_some() {
-                self.end_attempt(&mut session, Some(AccountSignInLastAttempt::Expired {}));
+                let expired = if matches!(
+                    &self.state.borrow().account,
+                    AccountSignInState::Linking { .. }
+                ) {
+                    AccountSignInLastAttempt::LinkExpired {}
+                } else {
+                    AccountSignInLastAttempt::Expired {}
+                };
+                self.end_attempt(&mut session, Some(expired));
             } else if session.sign_out_due() {
                 if let Err(error) = self.flush_sign_out(&mut session).await {
                     tracing::error!(

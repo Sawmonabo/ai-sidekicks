@@ -51,6 +51,7 @@ mod stream;
 
 pub(crate) use self::certificate::PortCertificate;
 pub(crate) use self::feed::DeviceFollower;
+pub(super) use self::link::{comparison_digits, proposal_proof};
 
 /// One sign-in, including its token renewals. Signing back in starts another
 /// grant even if the issuer, user and machine are all unchanged.
@@ -321,8 +322,7 @@ impl HostedSignIn {
                 machine_id: grant.identity.machine_id.clone(),
                 identity_key: identity_key.clone(),
                 platform: HostedSignInStart::platform(),
-                service_version: AppVersion::new(self.services.version.as_str().to_owned())
-                    .expect("a release version fits the registration"),
+                service_version: self.services.app_version(),
             },
         )
         .await?;
@@ -410,6 +410,12 @@ impl HostedSignIn {
 }
 
 impl HostedSignInStart {
+    /// The same version accompanies enrollment and later registrations.
+    pub(super) fn app_version(&self) -> AppVersion {
+        AppVersion::new(self.version.as_str().to_owned())
+            .expect("a release version fits the registration")
+    }
+
     /// The same platform label accompanies enrollment and later registrations.
     pub(super) fn platform() -> PlatformDescription {
         PlatformDescription::new(sidekicks_platforms::native_platform().as_ref().to_owned())

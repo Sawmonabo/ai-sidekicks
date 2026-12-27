@@ -17,7 +17,8 @@ use sidekicks_contracts::account::sign_in::{
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::{
-    DeviceStatementList, DeviceStatementListRequest, MachineKeyReplacement,
+    DeviceLinkRedeemRequest, DeviceLinkRedeemResponse, DeviceStatementList,
+    DeviceStatementListRequest, LinkStatement, MachineKeyReplacement, TrustedMachineKey,
 };
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -26,7 +27,7 @@ use sidekicks_contracts::trust::canonical::{bound_challenge, canonical_bytes, st
 use sidekicks_contracts::trust::chain::{EndedKey, VerifiedChain, check_chain, passkey_checks};
 use sidekicks_contracts::trust::passkey::{AuthenticationCheck, CredentialCheck};
 use sidekicks_contracts::trust_statement::{
-    AccountPasskeyAddedKind, ChainStatement, ChannelPublicKey, MachineAddedKind,
+    AccountPasskeyAddedKind, ChainStatement, ChannelPublicKey, IdentityPublicKey, MachineAddedKind,
     MachineAddedStatement, MachineIdentityKey, TrustStatement, TrustStatementHash,
     TrustStatementSignature, UnsignedAccountPasskeyAddedStatement, UnsignedMachineAddedStatement,
 };
@@ -54,13 +55,7 @@ pub(super) async fn verify_sign_in(
     grant: &OAuthAuthorizationCodeRequest,
     reply: &OAuthAuthorizationCodeResponse,
 ) -> Result<(AccountReadResponse, VerifiedTrust<()>), Failure> {
-    let user = calls
-        .call::<AccountRead>(&EmptyPayload {})
-        .await
-        .map_err(|error| error.reason())?;
-    if user.user_id != reply.sidekicks_user_id {
-        return Err(Failure::Refused);
-    }
+    let user = sign_in_user(calls, reply.sidekicks_user_id).await?;
     let identity = &services.identity;
     let relying_party = calls.client.relay.host_str().ok_or(Failure::Refused)?;
     let origins = [calls.client.relay.origin().ascii_serialization()];
@@ -133,26 +128,76 @@ pub(super) async fn verify_sign_in(
             None
         }
     };
-    let trust = verify_trust(
+    verify_enrollment(
         services,
         origin,
-        user.user_id,
+        user,
         TrustSource::Account {
             calls,
             opening: opening.as_ref(),
             added: reply.sidekicks_machine_added.as_ref(),
         },
-        |_, _, _| (),
     )
     .await
-    .map_err(|error| match error {
-        TrustError::Relay(error) => error.reason(),
-        TrustError::Invalid | TrustError::Caller => Failure::PasskeyNotVerified,
-        TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed) => {
-            Failure::MachineKeyChanged
-        }
-        TrustError::Identity(_) | TrustError::History(_) => Failure::CredentialStoreUnavailable,
-    })?;
+}
+
+/// A device link needs a signed account read and the exact comparison that admitted this key.
+pub(super) async fn verify_link(
+    services: &HostedSignInStart,
+    calls: &SignedCalls,
+    origin: &SiteOrigin,
+    user_id: UserId,
+    statement: &LinkStatement,
+    proposal: &DeviceLinkRedeemRequest,
+    comparison: &DeviceLinkRedeemResponse,
+) -> Result<(AccountReadResponse, VerifiedTrust<()>), Failure> {
+    let user = sign_in_user(calls, user_id).await?;
+    verify_enrollment(
+        services,
+        origin,
+        user,
+        TrustSource::Link {
+            calls,
+            statement,
+            proposal,
+            comparison,
+        },
+    )
+    .await
+}
+
+async fn sign_in_user(
+    calls: &SignedCalls,
+    expected: UserId,
+) -> Result<AccountReadResponse, Failure> {
+    let user = calls
+        .call::<AccountRead>(&EmptyPayload {})
+        .await
+        .map_err(|error| error.reason())?;
+    if user.user_id != expected {
+        return Err(Failure::Refused);
+    }
+    Ok(user)
+}
+
+async fn verify_enrollment(
+    services: &HostedSignInStart,
+    origin: &SiteOrigin,
+    user: AccountReadResponse,
+    source: TrustSource<'_>,
+) -> Result<(AccountReadResponse, VerifiedTrust<()>), Failure> {
+    let linked = matches!(&source, TrustSource::Link { .. });
+    let trust = verify_trust(services, origin, user.user_id, source, |_, _, _| ())
+        .await
+        .map_err(|error| match error {
+            TrustError::Relay(error) => error.reason(),
+            TrustError::Invalid | TrustError::Caller if linked => Failure::Refused,
+            TrustError::Invalid | TrustError::Caller => Failure::PasskeyNotVerified,
+            TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed) => {
+                Failure::MachineKeyChanged
+            }
+            TrustError::Identity(_) | TrustError::History(_) => Failure::CredentialStoreUnavailable,
+        })?;
     if trust.ended.is_some() {
         return Err(Failure::MachineKeyChanged);
     }
@@ -185,6 +230,12 @@ pub(super) enum TrustSource<'a> {
         calls: &'a SignedCalls,
         opening: Option<&'a AccountChainOpenRequest>,
         added: Option<&'a MachineAddedStatement>,
+    },
+    Link {
+        calls: &'a SignedCalls,
+        statement: &'a LinkStatement,
+        proposal: &'a DeviceLinkRedeemRequest,
+        comparison: &'a DeviceLinkRedeemResponse,
     },
     Retained {
         client: &'a RelayOAuthClient,
@@ -219,9 +270,24 @@ pub(super) async fn verify_trust<T>(
     source: TrustSource<'_>,
     project: impl FnOnce(VerifiedChain<'_>, &[TrustStatement], MachineIdentityKey) -> T,
 ) -> Result<VerifiedTrust<T>, TrustError> {
-    let (client, added) = match source {
-        TrustSource::Account { calls, added, .. } => (calls.client.as_ref(), added),
-        TrustSource::Retained { client, .. } => (client, None),
+    let (client, added, link) = match source {
+        TrustSource::Account { calls, added, .. } => (calls.client.as_ref(), added, None),
+        TrustSource::Link {
+            calls,
+            statement,
+            proposal,
+            comparison,
+        } => {
+            let LinkStatement::Machine(added) = statement else {
+                return Err(TrustError::Invalid);
+            };
+            (
+                calls.client.as_ref(),
+                Some(added),
+                Some((statement, proposal, comparison)),
+            )
+        }
+        TrustSource::Retained { client, .. } => (client, None, None),
     };
     if client.relay.origin().ascii_serialization() != origin.as_str() {
         return Err(TrustError::Invalid);
@@ -251,7 +317,8 @@ pub(super) async fn verify_trust<T>(
             calls,
             opening: None,
             ..
-        } => {
+        }
+        | TrustSource::Link { calls, .. } => {
             let newer = calls
                 .call::<DeviceStatementList>(&DeviceStatementListRequest {
                     after: after.clone(),
@@ -304,6 +371,21 @@ pub(super) async fn verify_trust<T>(
     {
         return Err(TrustError::Invalid);
     }
+    if let Some((statement, proposal, comparison)) = link {
+        // Later changes, including revocation of the signer, must not change which keys
+        // and names were shown at the instant of enrollment.
+        if latest.position < retained {
+            return Err(TrustError::Invalid);
+        }
+        let before = check_chain(&statements[..latest.position], &verified)
+            .map_err(|_broken| TrustError::Invalid)?;
+        if !statement.matches_proposal(proposal, &before.head_hash)
+            || !matching_machines(&before, comparison.machine_keys.as_slice())
+            || !matching_signer(&before, latest.statement, comparison)
+        {
+            return Err(TrustError::Invalid);
+        }
+    }
     let keys = services.identity.key().await?;
     let active = trusted
         .machines
@@ -353,6 +435,39 @@ pub(super) async fn verify_trust<T>(
         key_replacements,
         view,
     })
+}
+
+/// Compare the issuer's entire ordered key list with the locally verified chain.
+pub(super) fn matching_machines(chain: &VerifiedChain<'_>, keys: &[TrustedMachineKey]) -> bool {
+    chain
+        .machines
+        .iter()
+        .map(|key| (key.machine_id, key.identity_key))
+        .eq(keys.iter().map(|key| (&key.machine_id, &key.identity_key)))
+}
+
+fn matching_signer(
+    chain: &VerifiedChain<'_>,
+    added: &TrustStatement,
+    comparison: &DeviceLinkRedeemResponse,
+) -> bool {
+    match sidekicks_contracts::trust::chain::statement_signatures(added) {
+        [TrustStatementSignature::Device { device_id, .. }] => chain.devices.iter().any(|device| {
+            device.device_id == device_id
+                && device.name == &comparison.linking_name
+                && device.identity_key == &comparison.linking_key
+        }),
+        [TrustStatementSignature::Machine { machine_id, .. }] => {
+            chain.machines.iter().any(|machine| {
+                let MachineIdentityKey::Ed25519 { public_key } = machine.identity_key;
+                machine.machine_id == machine_id
+                    && machine.name == &comparison.linking_name
+                    && matches!(&comparison.linking_key,
+                        IdentityPublicKey::Ed25519 { public_key: key } if key == public_key)
+            })
+        }
+        _ => false,
+    }
 }
 
 async fn check_first_passkey(

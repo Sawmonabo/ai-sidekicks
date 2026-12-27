@@ -9,8 +9,9 @@ use anyhow::Context as _;
 use fast_qr::qr::QRBuilder;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::device::{
-    ConfirmLink, ControlPlaneCallRequest as Request, DeviceLinkCancelRequest,
-    DeviceLinkReadRequest, LinkComparison, LinkDigits, PairingId, StartedLink,
+    ConfirmLink, ControlPlaneCallRequest as Request, DEVICE_LINK_UNFINISHED,
+    DeviceLinkCancelRequest, DeviceLinkReadRequest, LinkComparison, LinkDigits, PairingId,
+    StartedLink,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -79,7 +80,7 @@ pub(super) async fn link(
     }
     canceled?;
     client.render(&serde_json::json!({"linked":false}), |_| {
-        Ok("Nothing was linked. Make a new link to try again.".to_owned())
+        Ok(DEVICE_LINK_UNFINISHED.to_owned())
     })
 }
 

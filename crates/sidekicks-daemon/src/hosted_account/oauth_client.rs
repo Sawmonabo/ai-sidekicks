@@ -19,6 +19,7 @@ use sidekicks_contracts::account::oauth::{
 use sidekicks_contracts::account::sign_in::{
     ACCOUNT_MACHINE_KEY_CHANGED, ACCOUNT_RELAY_UNREACHABLE, AccountSignInFailureReason,
 };
+use sidekicks_contracts::device::DEVICE_LINK_EXPIRED;
 use sidekicks_contracts::jsonrpc::refusal::{RefusalCode, category::RefusalCategory};
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::relay::{RelayConnectionFailedDetails, RelayConnectionFailureReason};
@@ -332,9 +333,7 @@ fn procedure_message(code: RefusalCode) -> Option<&'static str> {
         RefusalCode::DeviceStatementRefused => {
             "Couldn’t verify the change · Check the device list and try again"
         }
-        RefusalCode::DeviceLinkExpired => {
-            "This link has expired. Make a new one on a device you have already linked."
-        }
+        RefusalCode::DeviceLinkExpired => DEVICE_LINK_EXPIRED,
         _ => return None,
     })
 }

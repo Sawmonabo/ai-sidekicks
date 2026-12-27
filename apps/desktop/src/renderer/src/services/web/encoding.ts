@@ -1,3 +1,5 @@
+import { formatLinkDigits } from "#renderer/lib/wire/figures.js";
+
 // Account protocols distinguish padded public keys from unpadded WebAuthn and DPoP fields.
 export function base64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
@@ -55,5 +57,5 @@ export function comparison(bytes: Uint8Array<ArrayBuffer>): string {
   const digits = String(
     new DataView(bytes.buffer, bytes.byteOffset).getUint32(0) % 1_000_000,
   ).padStart(6, "0");
-  return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4)].join(" ");
+  return formatLinkDigits(digits);
 }
