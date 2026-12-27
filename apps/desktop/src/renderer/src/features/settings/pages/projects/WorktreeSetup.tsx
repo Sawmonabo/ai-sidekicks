@@ -8,7 +8,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { useRowEdit } from "../../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 
 /** Only Save writes the draft, so an arriving project list cannot overwrite an unfinished edit. */
 export function WorktreeSetup(props: {

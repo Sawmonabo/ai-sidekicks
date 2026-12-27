@@ -6,6 +6,7 @@
 // pair. Nothing here runs on import: `AppProviders.tsx` calls it once with the window's
 // registries, and a test calls it with registries of its own.
 
+import { lazy } from "react";
 import type { EntityProjectorRegistry } from "#renderer/registries/entity-projectors/registry.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { InlineCardRegistry } from "#renderer/registries/inline-cards/registry.js";
@@ -44,7 +45,10 @@ import {
   RunningCommands,
   SessionScreen,
 } from "#renderer/features/sessions/index.js";
-import { registerSettingsScreen } from "#renderer/features/settings/index.js";
+import {
+  registerSettingsPageBody,
+  registerSettingsScreen,
+} from "#renderer/features/settings/index.js";
 import { registerSkillsScreen } from "#renderer/features/skills/index.js";
 import {
   registerTerminalCommands,
@@ -100,6 +104,14 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerTranscriptScreens(screens, { sessionScreen: SessionScreen });
   registerSessionsScreen(screens);
   registerSettingsScreen(screens);
+  registerSettingsPageBody(
+    "devices",
+    "remote-control",
+    lazy(async () => {
+      const { Devices } = await import("#renderer/features/remote-control/index.js");
+      return { default: Devices };
+    }),
+  );
   registerAgentsScreen(screens);
   registerSkillsScreen(screens);
   registerWorkflowScreens(screens, workflowCommandTargets);

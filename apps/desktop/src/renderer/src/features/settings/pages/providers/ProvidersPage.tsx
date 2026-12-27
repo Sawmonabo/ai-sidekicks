@@ -38,7 +38,7 @@ import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/list
 import type { SettingsControl } from "../../types.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import { SettingsRouteContext } from "../../hooks/useSettingsControlLanding.js";
-import { useRowEdit } from "../../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { hasPastedCredential, type AccountListReading } from "./account-readout.js";
 import {
   LOADING_NOTICE_DELAY_MS,

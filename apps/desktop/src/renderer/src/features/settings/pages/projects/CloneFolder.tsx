@@ -12,7 +12,7 @@ import type { MachineSettingsBinding } from "#renderer/services/machine-settings
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { PreferenceRow } from "../../components/PreferenceRow.js";
-import { useRowEdit } from "../../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { PROJECT_CONTROLS } from "./controls.js";
 
 /** The session picker asks this same question until a folder is chosen for one clone. */

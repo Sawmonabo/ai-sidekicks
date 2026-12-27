@@ -17,6 +17,10 @@ type Subscription<Name extends DaemonStreamMethod> = Name;
 export const ACCOUNT_SIGN_IN_STREAM: Subscription<"account.signIn.subscribe"> =
   "account.signIn.subscribe";
 
+/** The ports this computer shares with linked devices. */
+export const PORT_SHARE_STREAM: Subscription<"preview.portShare.subscribe"> =
+  "preview.portShare.subscribe";
+
 /** The signed-in account's device list, ending after one reading when access is off. */
 export const CONTROL_PLANE_STREAM: Subscription<"controlPlane.subscribe"> =
   "controlPlane.subscribe";
@@ -194,6 +198,7 @@ export const MACHINE_SETTINGS_STREAM: Extract<
 export type DaemonStream =
   | typeof ACCOUNT_SIGN_IN_STREAM
   | typeof CONTROL_PLANE_STREAM
+  | typeof PORT_SHARE_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
   | typeof PREVIEW_PAGE_STREAM

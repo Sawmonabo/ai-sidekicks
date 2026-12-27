@@ -1,3 +1,4 @@
+import { PORT_FIELD } from "#renderer/lib/port.js";
 import { useId, type ReactNode } from "react";
 import { DEFAULT_WORKFLOW_LISTENER_PORT } from "@ai-sidekicks/contracts/daemon/config";
 import type { WorkflowWebhookListenerReadResponse } from "@ai-sidekicks/contracts/workflow/definition/builder";
@@ -41,14 +42,9 @@ export function WorkflowPort({ config }: { readonly config: RuntimeConfig }): Re
             <input
               className="meridian-form__input"
               id={id}
-              type="number"
-              inputMode="numeric"
+              {...PORT_FIELD}
               aria-describedby={message ? [help, issue].join(" ") : help}
               aria-invalid={field.isInvalid}
-              min={1}
-              max={65535}
-              step={1}
-              required
               disabled={field.disabled}
               value={field.value}
               onChange={(event) => field.edit(event.currentTarget.value)}

@@ -14,8 +14,16 @@ import { DEVICES_CONTROLS } from "./controls.js";
 import { usePasskeys } from "./hooks/usePasskeys.js";
 
 /** This app can remove a passkey. Registration belongs to the browser or phone. */
-export function Passkeys({ account }: { readonly account: AccountSelection }): ReactNode {
-  const keys = usePasskeys(account);
+export function Passkeys({
+  account,
+  head,
+  changed,
+}: {
+  readonly account: AccountSelection;
+  readonly head?: string | null;
+  readonly changed?: () => void;
+}): ReactNode {
+  const keys = usePasskeys(account, head, changed);
   const { state, selected, removed } = keys;
   const locale = useClockLocale();
   const clock = useClock();
@@ -25,6 +33,10 @@ export function Passkeys({ account }: { readonly account: AccountSelection }): R
       {...settingsControlAnchor(DEVICES_CONTROLS.passkeys, "self")}
     >
       <h3 className="meridian-settings-page__section-head">{DEVICES_CONTROLS.passkeys.label}</h3>
+      <p className="meridian-settings-page__aside">
+        Sign in on a new phone or browser with a face scan, fingerprint or screen lock, with no
+        other device needed.
+      </p>
       {state.kind === "not-loaded" ? (
         <LoadingNotice clock={clock} title="Loading…" />
       ) : state.kind === "failed" ? (
@@ -34,8 +46,6 @@ export function Passkeys({ account }: { readonly account: AccountSelection }): R
           isQuiet
           onTryAgain={state.retryStanding === "spent" ? keys.refresh : undefined}
         />
-      ) : state.value.passkeys.length === 0 && removed === undefined ? (
-        <p className="meridian-settings-page__state">No passkeys</p>
       ) : (
         state.value.passkeys.map((key) =>
           key.addition === removed?.addition ? null : (

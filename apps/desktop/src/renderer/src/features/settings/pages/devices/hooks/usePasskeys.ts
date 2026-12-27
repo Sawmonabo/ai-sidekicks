@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AccountPasskey,
   AccountPasskeyListResponse,
   AccountSelection,
 } from "@ai-sidekicks/contracts/account/sign-in";
 
-import { useRowEdit } from "#renderer/features/settings/hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -14,7 +14,11 @@ import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTri
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
 /** Refresh on entry, focus and reconnect. A confirmation never follows a new head. */
-export function usePasskeys(account: AccountSelection) {
+export function usePasskeys(
+  account: AccountSelection,
+  head: string | null | undefined,
+  changed: (() => void) | undefined,
+) {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const subject = structuralKey([account.expectedRelayOrigin, account.expectedUserId]);
@@ -32,6 +36,13 @@ export function usePasskeys(account: AccountSelection) {
         subscribe: () => () => undefined,
       }),
   );
+  const previousHead = useRef(head);
+  useEffect(() => {
+    if (head !== previousHead.current) {
+      previousHead.current = head;
+      if (state.kind === "loaded" && state.value.head !== head) read.refresh("user-request");
+    }
+  }, [head, read, state]);
   const [selected, select] = useState<Selection>();
   const [removed, report] = useState<AccountPasskey>();
   const edit = useRowEdit();
@@ -71,6 +82,7 @@ export function usePasskeys(account: AccountSelection) {
           });
           // A lost reply can follow a committed removal. Read again, never repeat it.
           refresh();
+          changed?.();
           return reply;
         },
         () => {

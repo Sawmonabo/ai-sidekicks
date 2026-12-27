@@ -9,7 +9,7 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatElapsedClock, formatWireString } from "#renderer/lib/wire/figures.js";
 import { useOpenSignInPage } from "#renderer/features/settings/hooks/useOpenSignInPage.js";
-import { useSignInTimeLeft } from "../hooks/useSignInTimeLeft.js";
+import { useTimeLeft } from "#renderer/services/platform/hooks/useTimeLeft.js";
 import type { ProviderSignInCodeRequest } from "#renderer/services/provider-accounts/deliveries.js";
 import type { ProviderSignInCodeCall, ProviderSignInFlowState } from "../sign-in/flow.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -67,7 +67,7 @@ function SignInInProgress(
   const { flow, prompt, onCancel, onSignInAgain } = props;
   const { attempt, recovery } = flow;
   const isCanceling = flow.kind === "canceling";
-  const timeLeftMilliseconds = useSignInTimeLeft(
+  const timeLeftMilliseconds = useTimeLeft(
     attempt.userCode === undefined ? undefined : attempt.expiresAt,
   );
   const { refusal, openSignInPage, isOpening } = useOpenSignInPage({

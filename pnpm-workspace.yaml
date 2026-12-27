@@ -70,6 +70,8 @@ allowBuilds:
 # drift for a dependency several packages declare. Consumers reference the default catalog as
 # `"zod": "catalog:"` and a named one as `"vitest": "catalog:testing"`.
 catalog:
+  # Both React hosts render the single-use device link locally as inline SVG.
+  qrcode.react: 4.2.0
   # The desktop and the contracts tests share one schema library.
   zod: 4.6.5
   # WebCrypto lacks ChaCha20-Poly1305 on WebKit. Use the same channel profile on both page hosts.

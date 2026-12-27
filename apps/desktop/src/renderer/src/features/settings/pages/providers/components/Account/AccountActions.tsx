@@ -9,7 +9,7 @@ import type { ReactNode } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Rename } from "#renderer/features/settings/components/Rename.js";
-import { useRowEdit } from "#renderer/features/settings/hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";

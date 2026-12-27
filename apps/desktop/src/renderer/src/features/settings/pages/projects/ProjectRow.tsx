@@ -25,7 +25,7 @@ import type { SessionDirectoryState } from "#renderer/store/session/directory/st
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
 import { Rename } from "../../components/Rename.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
-import { useRowEdit } from "../../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import type { SettingsControl } from "../../types.js";
 import { branchRefusalDetail, PatternField } from "./BranchNames.js";
 import { projectControls, type ActiveProjectControls } from "./controls.js";

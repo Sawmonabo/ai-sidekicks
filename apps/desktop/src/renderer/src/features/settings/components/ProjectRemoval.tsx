@@ -10,7 +10,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
-import { useRowEdit } from "../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { settingsControlAnchor } from "../control/anchor.js";
 import type { SettingsControl } from "../types.js";
 

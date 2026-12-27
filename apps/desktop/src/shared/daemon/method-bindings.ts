@@ -12,6 +12,16 @@
 // a window's pane types through the client's one queue for that shell.
 
 import {
+  PREVIEW_PORT_METHOD_DESCRIPTORS,
+  type PreviewPortMethodDescriptors,
+  type PreviewPortMethodTypes,
+} from "@ai-sidekicks/contracts/preview/port";
+import {
+  RELAY_METHOD_DESCRIPTORS,
+  type RelayMethodDescriptors,
+  type RelayMethodTypes,
+} from "@ai-sidekicks/contracts/relay";
+import {
   ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS,
   type AccountSignInMethodDescriptors,
   type AccountSignInMethodTypes,
@@ -318,6 +328,8 @@ type WindowSignInMethods = Extract<
   `account.signIn${string}` | "account.passkey.list" | "account.passkey.remove"
 >;
 
+type PortShareMethod = Extract<keyof PreviewPortMethodTypes, `preview.portShare.${string}`>;
+
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
   BrowserMethodDescriptors &
@@ -333,6 +345,8 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   CallbackToolMethodDescriptors &
   CloudMethodDescriptors &
   ControlPlaneMethodDescriptors &
+  Pick<PreviewPortMethodDescriptors, PortShareMethod> &
+  Pick<RelayMethodDescriptors, "relay.reconnect"> &
   TurnMethodDescriptors &
   CommandMethodDescriptors &
   DaemonConfigMethodDescriptors &
@@ -395,6 +409,8 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   CallbackToolMethodTypes &
   CloudMethodTypes &
   ControlPlaneMethodTypes &
+  Pick<PreviewPortMethodTypes, PortShareMethod> &
+  Pick<RelayMethodTypes, "relay.reconnect"> &
   TurnMethodTypes &
   CommandMethodTypes &
   DaemonConfigMethodTypes &
@@ -536,6 +552,10 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...CALLBACK_TOOL_METHOD_DESCRIPTORS,
     ...CLOUD_METHOD_DESCRIPTORS,
     ...CONTROL_PLANE_METHOD_DESCRIPTORS,
+    "relay.reconnect": RELAY_METHOD_DESCRIPTORS["relay.reconnect"],
+    "preview.portShare.subscribe": PREVIEW_PORT_METHOD_DESCRIPTORS["preview.portShare.subscribe"],
+    "preview.portShare.add": PREVIEW_PORT_METHOD_DESCRIPTORS["preview.portShare.add"],
+    "preview.portShare.remove": PREVIEW_PORT_METHOD_DESCRIPTORS["preview.portShare.remove"],
     ...TURN_METHOD_DESCRIPTORS,
     ...COMMAND_METHOD_DESCRIPTORS,
     ...DAEMON_CONFIG_METHOD_DESCRIPTORS,

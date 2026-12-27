@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
-import { useRowEdit } from "../hooks/useRowEdit.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 
 /** Rename in place, keeping the draft open on refusal until the person edits or cancels. */
 export function Rename(props: {

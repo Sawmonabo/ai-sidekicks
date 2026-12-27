@@ -1,3 +1,4 @@
+import { readPort } from "#renderer/lib/port.js";
 import { useState } from "react";
 
 import { useWorkflowListener } from "#renderer/services/daemon/hooks/useWorkflowListener.js";
@@ -32,11 +33,12 @@ export function useWorkflowPort(config: RuntimeConfig) {
 
   function commit(field: HTMLInputElement): void {
     if (setting.failure) return;
-    if (!field.validity.valid || !/^\d+$/.test(field.value)) {
+    const port = readPort(field);
+    if (port === undefined) {
       setIsInvalid(true);
       return;
     }
-    void save(field.valueAsNumber);
+    void save(port);
   }
 
   const { failure } = setting;

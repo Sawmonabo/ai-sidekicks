@@ -1,0 +1,184 @@
+import type { ReactNode } from "react";
+import type { DeviceListReading } from "@ai-sidekicks/contracts/device";
+
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { formatClockTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import type { DevicesPageProps } from "#renderer/registries/devices.js";
+import { useDeviceList } from "#renderer/services/daemon/hooks/useDeviceList.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { DeviceCard, MachineCard } from "./Cards.js";
+import { DeviceLink } from "./DeviceLink.js";
+import { SharedPorts } from "./SharedPorts.js";
+
+/** The service follows changes only while enabled. Off gives one dated read per request. */
+export function Devices(props: DevicesPageProps): ReactNode {
+  const clock = useClock();
+  const { reply, retry } = useDeviceList(props.remoteControl);
+  if (!reply) return <LoadingNotice clock={clock} title="Loading…" />;
+  const reading = reply.status === "served" ? reply.value : undefined;
+  return (
+    <>
+      {reading?.displaced && <Reconnect />}
+      {reading === undefined || reading.type === "unread" ? (
+        <InlineRefusal
+          code={reply.status === "refused" ? reply.refusal.code : "devices-unread"}
+          detail="Couldn't load devices"
+          isQuiet
+          onTryAgain={retry}
+        />
+      ) : (
+        <List {...props} reading={reading} refresh={retry} />
+      )}
+    </>
+  );
+}
+
+function Reconnect(): ReactNode {
+  const bridge = usePlatformBridge();
+  const edit = useRowEdit();
+  return (
+    <div className="meridian-settings-page__actions">
+      <AnnouncedLine
+        element="span"
+        words="This computer is connected somewhere else too, so other devices cannot reach it."
+        politeness="polite"
+      />
+      <button
+        className="meridian-action-button"
+        type="button"
+        disabled={edit.pending}
+        onClick={() => edit.submit(() => callDaemon(bridge, "relay.reconnect", {}))}
+      >
+        Connect here
+      </button>
+      {edit.refusal && (
+        <InlineRefusal
+          code={edit.refusal.code}
+          detail={refusedActWords("connect here", edit.refusal)}
+          isQuiet
+        />
+      )}
+    </div>
+  );
+}
+
+function List({
+  reading,
+  refresh,
+  ...page
+}: DevicesPageProps & {
+  readonly reading: Exclude<DeviceListReading, { type: "unread" }>;
+  readonly refresh: () => void;
+}): ReactNode {
+  const clock = useClock();
+  const locale = useClockLocale();
+  const { machines, devices, statementHead } = reading.list;
+  const local = machines.find((entry) => entry.machineId === page.here);
+  const now = useRelativeTimesNow(
+    clock,
+    [...machines, ...devices].flatMap(({ lastSeenAt }) =>
+      lastSeenAt === null ? [] : [lastSeenAt],
+    ),
+  );
+  const at = reading.type === "held" ? formatClockTime(reading.asOf, locale, "minute") : "";
+  const historical =
+    reading.type === "held" ? (
+      <WireFigure value={at} hoverLabel={formatZonedDateTime(reading.asOf, locale)} />
+    ) : undefined;
+  const changed = (): void => {
+    if (reading.type === "held") refresh();
+  };
+  const common = { page, statementHead, now, historical, changed };
+  const revoked = new Map(
+    devices
+      .filter((device) => device.revokedAt !== null)
+      .map((device) => [device.deviceId, device.name]),
+  );
+  const names = new Map(machines.map((machine) => [machine.machineId, machine.name]));
+  const replacements = new Map(
+    reading.keyReplacements.map((event) => [event.machineId, event.statement]),
+  );
+  return (
+    <>
+      {reading.type === "held" && !reading.displaced && reading.reason === "unreachable" && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-settings-page__state"
+          words={`The relay cannot be reached. Last updated ${at}.`}
+          politeness="polite"
+        >
+          The relay cannot be reached. Last updated {historical}.
+        </AnnouncedLine>
+      )}
+      <section className="meridian-settings-page__block">
+        <h3 className="meridian-settings-page__section-head">Computers</h3>
+        <p className="meridian-settings-page__aside">Computers that run sessions.</p>
+        {machines.map((machine) => (
+          <MachineCard
+            key={machine.machineId}
+            {...common}
+            machine={machine}
+            replacement={replacements.get(machine.machineId)}
+          />
+        ))}
+      </section>
+      <section className="meridian-settings-page__block">
+        <h3 className="meridian-settings-page__section-head">Devices</h3>
+        <p className="meridian-settings-page__aside">
+          Phones and browsers you've linked to reach sessions remotely.
+        </p>
+        <DeviceLink
+          Address={page.Address}
+          anchor={page.anchor}
+          link={page.link}
+          changed={changed}
+        />
+        {devices
+          .filter((device) => device.revokedAt === null)
+          .map((device) => (
+            <DeviceCard
+              key={device.deviceId}
+              {...common}
+              device={device}
+              revoked={revoked}
+              names={names}
+            />
+          ))}
+        {revoked.size > 0 && (
+          <>
+            <h4 className="meridian-settings-page__section-head">Revoked</h4>
+            {devices
+              .filter((device) => device.revokedAt !== null)
+              .map((device) => (
+                <DeviceCard
+                  key={device.deviceId}
+                  {...common}
+                  device={device}
+                  revoked={revoked}
+                  names={names}
+                />
+              ))}
+          </>
+        )}
+      </section>
+      {page.renderPasskeys(statementHead, changed)}
+      {local && (
+        <SharedPorts
+          key={local.machineId}
+          machine={local.name}
+          ports={page.ports}
+          anchor={page.anchor}
+        />
+      )}
+    </>
+  );
+}

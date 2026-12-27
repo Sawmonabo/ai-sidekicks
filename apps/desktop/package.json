@@ -117,6 +117,7 @@
     "perfect-freehand": "1.2.3",
     "playwright": "1.64.0",
     "pngjs": "7.0.0",
+    "qrcode.react": "catalog:",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "remend": "1.4.0",

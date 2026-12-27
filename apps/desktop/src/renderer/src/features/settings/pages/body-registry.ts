@@ -1,13 +1,14 @@
 // A settings page mounts contributed content without importing another feature.
 
-import type { ReactNode } from "react";
+import type { ComponentType } from "react";
+import type { DevicesPageProps } from "#renderer/registries/devices.js";
 
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { type SingleEntryDescriptor } from "#renderer/lib/single-entry-registry.js";
 import { type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 
 /** A body a composition supplies for one settings page. */
-export type SettingsPageBody = () => ReactNode;
+export type SettingsPageBody = ComponentType<DevicesPageProps>;
 
 const pageBodiesByPageId = new KeyedRegistry<
   SettingsPageId,
@@ -23,8 +24,6 @@ const pageBodiesByPageId = new KeyedRegistry<
 
 /**
  * Fill a page's body. A second owner is refused; the same owner replaces its body.
- *
- * @consumedBy the Remote Control feature's Devices page body
  */
 export function registerSettingsPageBody(
   pageId: SettingsPageId,

@@ -16,7 +16,7 @@ import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
 import { MCP_CONTROLS } from "./mcp-servers/controls.js";
 import { NOTIFICATION_CONTROLS, WEB_MOMENTS } from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
-import { DEVICES_CONTROLS } from "./devices/controls.js";
+import { DEVICES_CONTROLS, deviceAwakeControl } from "./devices/controls.js";
 import { GENERAL_CONTROLS, generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
@@ -372,7 +372,7 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
         "shared ports",
       ],
       note: "Computers and devices linked to reach sessions remotely.",
-      controls: Object.values(DEVICES_CONTROLS),
+      controls: [...Object.values(DEVICES_CONTROLS), deviceAwakeControl(words)],
       body: () => import("./devices/Body.js"),
     },
   ];
