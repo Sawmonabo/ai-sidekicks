@@ -11,8 +11,7 @@ use serde::Deserialize;
 use sidekicks_contracts::account::oauth::{OAuth32ByteValue, OAuthFirstPasskey, OAuthRequestUri};
 use sidekicks_contracts::trust::canonical::bound_challenge;
 use sidekicks_contracts::trust_statement::{
-    MachineAddedStatement, PasskeyPublicKey, PlatformDescription, TrustStatementSignature,
-    UnsignedMachineAddedStatement,
+    MachineAddedStatement, PasskeyPublicKey, PlatformDescription, UnsignedMachineAddedStatement,
 };
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::webauthn::ceremony::{
@@ -26,7 +25,9 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use crate::account::oauth::pending::{Action, PendingRequest};
 use crate::account::oauth::refusal::add_no_store;
 use crate::account::settings::AccountSettings;
-use crate::account::webauthn::authentication::{PasskeyHolder, check_assertion, read_holder};
+use crate::account::webauthn::authentication::{
+    PasskeyHolder, check_assertion, read_holder, statement_signature,
+};
 use crate::account::webauthn::authenticator_list::{AuthenticatorList, read_provider_name};
 use crate::account::webauthn::challenge::{
     Ceremony, ChallengeOwner, consume_challenge, read_challenge, read_random_bytes,
@@ -490,20 +491,10 @@ async fn verify_sign_in<S, V: PasskeyVerifier, L>(
     if let Some(statement) = &row.machine_added {
         let statement: UnsignedMachineAddedStatement =
             serde_json::from_str(statement).map_err(AccountStoreError::from)?;
-        let (Some(authenticator_data), Some(client_data_json), Some(signature)) = (
-            Base64UrlText::encode(&answer.authenticator_data.decode()),
-            Base64UrlText::encode(&answer.client_data_json.decode()),
-            Base64UrlText::encode(&answer.signature.decode()),
-        ) else {
+        let Some(signature) = statement_signature(response, nonce) else {
             return Ok(None);
         };
-        approval.machine = Some(statement.sign(TrustStatementSignature::Passkey {
-            passkey_id: response.id.clone(),
-            authenticator_data,
-            client_data_json,
-            signature,
-            challenge_nonce: nonce.clone(),
-        }));
+        approval.machine = Some(statement.sign(signature));
     } else {
         if bound_challenge(&nonce.decode(), &row.code_challenge.decode()).as_str() != challenge {
             return Ok(None);

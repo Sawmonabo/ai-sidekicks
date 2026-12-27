@@ -251,6 +251,13 @@ impl RelayOAuthError {
                     RefusalCode::MachineRemoteControlOff => "Remote Control is off",
                     RefusalCode::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
                     RefusalCode::DeviceStatementNotFound => "That statement isn’t on this account",
+                    RefusalCode::DevicePushRefused => "Couldn’t update this device’s push address",
+                    RefusalCode::DeviceStatementRefused => {
+                        "Couldn’t verify the change · Check the device list and try again"
+                    }
+                    RefusalCode::DeviceLinkExpired => {
+                        "This link has expired. Make a new one on a device you have already linked."
+                    }
                     _ => return None,
                 };
                 Some(DomainError::new(message, *code))

@@ -62,7 +62,7 @@ impl HostedSignIn {
         Ok(EmptyPayload {})
     }
 
-    async fn device_trust<T>(
+    pub(super) async fn device_trust<T>(
         &self,
         caller: CallOrigin,
         updates: Vec<TrustStatement>,

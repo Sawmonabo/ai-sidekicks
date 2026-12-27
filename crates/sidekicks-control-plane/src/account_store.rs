@@ -48,9 +48,12 @@ CREATE TABLE webauthn_challenges (
   family_id       TEXT REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
   ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication','activation')),
   pending_credential TEXT,
+  pending_link    TEXT CHECK(pending_link IS NULL OR ceremony = 'authentication'),
+  link_user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
   expires_at      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   CHECK ((ceremony = 'activation') = (pending_credential IS NOT NULL)),
+  CHECK ((pending_link IS NULL) = (link_user_id IS NULL)),
   CHECK ((user_id IS NULL) = (family_id IS NULL)),
   UNIQUE(request_uri, ceremony)
 ) STRICT;
@@ -65,7 +68,7 @@ CREATE TABLE revoked_jtis (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'machineKeyChanged', 'unusedExpiry')),
+                                    'machineRemoved', 'machineKeyChanged', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL
 ) STRICT;
 
@@ -79,7 +82,7 @@ CREATE TABLE revoked_token_families (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'machineKeyChanged', 'unusedExpiry'))
+                                    'machineRemoved', 'machineKeyChanged', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
@@ -98,6 +101,22 @@ CREATE TABLE refresh_token_families (
 ) STRICT;
 
 CREATE INDEX idx_refresh_token_families_user ON refresh_token_families(user_id);
+
+CREATE TABLE device_links (
+  pairing_id       TEXT PRIMARY KEY,
+  family_id        TEXT NOT NULL REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
+  expires_at       INTEGER NOT NULL,
+  proposal         TEXT,
+  statement        TEXT,
+  confirmed_by     TEXT,
+  access_jti       TEXT,
+  claimed_at       INTEGER,
+  CHECK ((statement IS NULL) = (confirmed_by IS NULL)),
+  CHECK ((claimed_at IS NULL) = (access_jti IS NULL)),
+  CHECK (statement IS NULL OR proposal IS NOT NULL),
+  CHECK (claimed_at IS NULL OR statement IS NOT NULL)
+) STRICT;
+CREATE INDEX idx_device_links_expires ON device_links(expires_at);
 
 CREATE TABLE dpop_proof_jtis (
   jti              TEXT PRIMARY KEY,
@@ -151,7 +170,8 @@ CREATE TABLE devices (
   last_seen_at     INTEGER,
   revoked_at       INTEGER,
   push_platform    TEXT CHECK(push_platform IN ('apns', 'webPush')),
-  push_address     TEXT
+  push_address     TEXT,
+  push_registered_at_ms INTEGER
 ) STRICT;
 
 CREATE INDEX idx_devices_user ON devices(user_id);

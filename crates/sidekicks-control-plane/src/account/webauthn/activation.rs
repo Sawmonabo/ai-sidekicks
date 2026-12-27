@@ -17,7 +17,7 @@ use sidekicks_contracts::webauthn::credential::{
 use super::credential::{insert_credential, read_credential, revoke_credential};
 use super::verifier::{PasskeyVerifier, RegisteredPasskey};
 use crate::account::devices::Changes;
-use crate::account::statement_chain::{append_verified, verify_chain};
+use crate::account::statement_chain::{append_verified, head, verify_chain};
 use crate::account::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{
     AccountStore, AccountStoreError, SharedAccountStore, SqlValue, list_chain,
@@ -215,16 +215,7 @@ fn commit_change<S: AccountStore>(
     {
         return Ok(Ok(EmptyPayload {}));
     }
-    let current = store.query::<serde_json::Value>(
-        "SELECT 1 FROM trust_statements WHERE user_id = ?1 AND statement_hash = ?2 \
-         AND NOT EXISTS (SELECT 1 FROM trust_statements \
-                         WHERE user_id = ?1 AND previous_hash = ?2)",
-        &[
-            SqlValue::Text(user.clone()),
-            SqlValue::Text(previous.as_str().to_owned()),
-        ],
-    )?;
-    if current.is_empty() {
+    if head(store, user)?.as_ref() != Some(&previous) {
         return Ok(Err(ControlPlaneRefusal::refuse_statement()));
     }
     match change {

@@ -85,9 +85,12 @@ CREATE TABLE webauthn_challenges (
   family_id       TEXT REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
   ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication','activation')),
   pending_credential TEXT,
+  pending_link    TEXT CHECK(pending_link IS NULL OR ceremony = 'authentication'),
+  link_user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
   expires_at      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   CHECK ((ceremony = 'activation') = (pending_credential IS NOT NULL)),
+  CHECK ((pending_link IS NULL) = (link_user_id IS NULL)),
   CHECK ((user_id IS NULL) = (family_id IS NULL)),
   UNIQUE(request_uri, ceremony)
 ) STRICT;
@@ -97,6 +100,8 @@ CREATE INDEX idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
 ```
 
 **Each challenge is single-use.** The verifier matches the challenge, transaction id, ceremony, user, sign-in family, pushed request and original expiry on the account writer. It consumes a match by deletion or, for a verified passkey awaiting its signed addition, by changing the ceremony to `activation` and storing the attested public material. A verifier can no longer select that row. The pending key cannot authenticate. Activation requires the issuing family and original deadline. It consumes the pending row in the transaction that inserts the credential and appends the signed statement. Ending the family also removes its challenges and pending keys.
+
+Only a device enrolling through its own passkey has a `pending_link`. It holds the unsigned statement, challenge nonce, recipient proof-key thumbprint, host kind and version. The challenge expires or is spent with this proposal. Its `link_user_id` ties the proposal to the account at issue and clears it on account deletion.
 
 Each issue deletes expired rows using the expiry index. Only a sign-in page challenge carries a `request_uri`, with at most one challenge per ceremony on that request.
 
@@ -119,7 +124,7 @@ CREATE TABLE revoked_jtis (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'machineKeyChanged', 'unusedExpiry')),
+                                    'machineRemoved', 'machineKeyChanged', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL               -- aligns with the revoked token's natural expiry
 ) STRICT;
 
@@ -134,7 +139,7 @@ CREATE TABLE revoked_token_families (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'machineKeyChanged', 'unusedExpiry'))
+                                    'machineRemoved', 'machineKeyChanged', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
@@ -146,7 +151,7 @@ CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,              -- a UUID
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   machine_id       TEXT,                          -- set by machine sign-in, required to register or enable that machine
-  device_id        TEXT CHECK(device_id IS NULL OR machine_id IS NULL), -- set only by a confirmed device link
+  device_id        TEXT CHECK(device_id IS NULL OR machine_id IS NULL), -- set by a confirmed link or a passkey that signed this device’s addition
   cnf_jkt          TEXT NOT NULL,                 -- the thumbprint of the DPoP key the family is bound to
   current_jti      TEXT NOT NULL,                 -- the one refresh token of the family that may still be traded
   previous_jti     TEXT,                          -- the token the last trade replaced, traded again within 30 s of rotated_at for a copy of current_jti
@@ -238,6 +243,23 @@ CREATE INDEX idx_counted_requests_expires ON counted_requests(expires_at_ms);
 Who may drive the person's sessions is decided by an append-only chain of signed statements, which the control plane keeps and every machine verifies itself ([Spec-027 §Required Behavior](../../specs/027-remote-control.md#required-behavior)). The control plane holds each device's and each machine's public key and the chain; it never holds a private key or a linking secret, and it trusts nothing on its own: every machine verifies the chain itself and trusts a key only when a path of `machine.added`, `device.linked` and `account.passkey.added` statements reaches it from its own machine key, each signed while its signer was still trusted at that point in the chain. A `device.revoked`, `machine.removed` or `account.passkey.removed` ends the key it names at that point: a statement that key signs afterward is refused, and what it signed before stands, so every device, machine and passkey it added stays trusted. An ended key is never trusted again. Every public key carries its algorithm, because a phone's hardware key is P-256 and a machine's key is Ed25519.
 
 ```sql
+-- Owner: Plan-025 (Phase 5, five-minute device linking)
+CREATE TABLE device_links (
+  pairing_id       TEXT PRIMARY KEY,
+  family_id        TEXT NOT NULL REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
+  expires_at       INTEGER NOT NULL,
+  proposal         TEXT,
+  statement        TEXT,
+  confirmed_by     TEXT,
+  access_jti       TEXT,
+  claimed_at       INTEGER,
+  CHECK ((statement IS NULL) = (confirmed_by IS NULL)),
+  CHECK ((claimed_at IS NULL) = (access_jti IS NULL)),
+  CHECK (statement IS NULL OR proposal IS NOT NULL),
+  CHECK (claimed_at IS NULL OR statement IS NOT NULL)
+) STRICT;
+CREATE INDEX idx_device_links_expires ON device_links(expires_at);
+
 -- Owner: Plan-025 (Phase 2; kept until the device is forgotten)
 CREATE TABLE devices (
   device_id        TEXT PRIMARY KEY,
@@ -252,7 +274,8 @@ CREATE TABLE devices (
   last_seen_at     INTEGER,                       -- the end of its last relay connection; written at most once a minute
   revoked_at       INTEGER,
   push_platform    TEXT CHECK(push_platform IN ('apns', 'webPush')),
-  push_address     TEXT                           -- the APNs token or Web Push endpoint; dropped at revoke
+  push_address     TEXT,                          -- the APNs token or Web Push endpoint, dropped at revoke
+  push_registered_at_ms INTEGER                   -- last registration in milliseconds, strictly increasing per device until revoke
 ) STRICT;
 
 CREATE INDEX idx_devices_user ON devices(user_id);
@@ -300,9 +323,13 @@ CREATE UNIQUE INDEX idx_trust_statements_opening ON trust_statements(user_id)
 
 **Revocation progress.** The machine's signed `machine.statement.acknowledge` advances only its own enrollment in chain order. A revoked device lists the machines enrolled at revocation whose acknowledgements have yet to reach that statement. Neither registration nor a successful read clears it. Replacing the machine key clears the prior acknowledgement.
 
+**Single-use pairing.** A random 32-byte pairing ID names the opening sign-in until it cancels, ends, expires or confirms. The first redemption records a single proposal with its verified proof-key thumbprint, comparison keys and chain head. The secret and digits stay on the clients. Confirmation writes the signed statement, enrollment and new sign-in together. In that same step `confirmed_by` records the original family ID and `family_id` changes to the new sign-in. Revoking the original sign-in then leaves the confirmed installation linked. Revoking the recipient ends its claim.
+
+The first claim records only the access ID and claim instant. Recovery under the same proof key uses those original claims and the same untraded refresh ID for up to 30 seconds, bounded by the pairing deadline. No token is stored here. Every read enforces the five-minute deadline. Starting another link deletes expired receipts and unclaimed sign-in reservations. Account deletion cascades through the family.
+
 **Append-only.** A statement is never updated or deleted while the account exists; a forgotten device's `devices` row goes, and its `device.revoked` stays in the chain. Every channel open carries the chain head each side holds, and a machine that sees a newer head fetches the missing statements, so a control plane that withholds a statement from one machine is caught at the next connection of any honest device. For one person with a few machines and devices the chain stays under a hundred statements a year, about 30 KB.
 
-**Push.** A machine seals each push to the device's push key and hands the sealed bytes to the control plane, which looks up `push_address` and delivers through the person's own APNs or VAPID credentials. The control plane holds nothing that opens a notice, and keeps no notification queue or preference.
+**Push.** A machine seals each push to the device's push key and hands the sealed bytes to the control plane, which looks up `push_address` and delivers through the person's own APNs or VAPID credentials. Only a linked device can set its own address. A permanent push service rejection clears that address and platform only if the account, device, address, platform and registration time still match. The registration time survives expiration to distinguish another registration in the same millisecond. Revocation removes all three values. The control plane holds nothing that opens a notice and keeps no notification queue or preference.
 
 **Erasure.** All three tables carry `REFERENCES users(id)` and join the [Spec-020 §Erasure Paths](../../specs/020-data-retention-export-and-deletion.md#erasure-paths) Path-2 closure as hard-DELETE: an erased account's devices, machines and chain go with it.
 

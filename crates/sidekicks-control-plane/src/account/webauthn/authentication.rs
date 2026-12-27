@@ -9,20 +9,23 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, Method, Uri};
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sidekicks_contracts::session::id::UserId;
+use sidekicks_contracts::trust_statement::{ChallengeNonce, TrustStatementSignature};
 use sidekicks_contracts::webauthn::ceremony::{
     AuthenticationOptions, AuthenticationResponse, CEREMONY_TIMEOUT_MS, CredentialDescriptor,
     PublicKeyCredentialType, Required, Transports, WebAuthnAuthenticationOptionsIssueRequest,
     WebAuthnAuthenticationOptionsIssueResponse, WebAuthnAuthenticationVerifyRequest,
-    WebAuthnAuthenticationVerifyResponse,
 };
+use sidekicks_contracts::wire::base64::Base64UrlText;
 
+use crate::account::devices::Changes;
 use crate::account::oauth::pending::issue_page_challenge;
+use crate::account::oauth::refusal::add_no_store;
 use crate::account::settings::AccountSettings;
-use crate::account::token::dpop_proof::{ProofForm, check_dpop_proof, record_proof_jti};
+use crate::account::token::dpop_proof::TokenProof;
 use crate::account::token::issuer::{TokenPair, issue_token_pair};
 use crate::account::user_record::read_user;
 use crate::account::webauthn::challenge::{
@@ -36,15 +39,9 @@ use crate::account::webauthn::verifier::{
 use crate::account::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore};
 use crate::server::received_json::ReceivedJson;
-use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId};
+use crate::server::router::{ControlPlaneRefusal, RequestId};
 
-/// The parts of a request its `DPoP` proof is checked against.
-#[derive(Clone, Copy)]
-struct ProofRequest<'a> {
-    method: &'a Method,
-    uri: &'a Uri,
-    headers: &'a HeaderMap,
-}
+mod link;
 
 /// The passkey a sign-in names and the user holding it, read before the assertion is checked.
 pub(crate) struct PasskeyHolder {
@@ -73,32 +70,23 @@ where
 
 /// Verifies a sign-in under its challenge and answers the account with a token pair bound to the
 /// key of the request's `DPoP` proof, the token-request form, which carries no `ath`.
-pub(crate) async fn verify_authentication<S, V, L>(
+pub(in crate::account) async fn verify_authentication<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
+    proof: TokenProof,
     ReceivedJson(request): ReceivedJson<WebAuthnAuthenticationVerifyRequest>,
-) -> Result<Json<WebAuthnAuthenticationVerifyResponse>, ControlPlaneRefusal>
+) -> Result<Response, ControlPlaneRefusal>
 where
     S: SharedAccountStore,
     V: PasskeyVerifier,
 {
     let request_id = request_id.map(|Extension(request_id)| request_id);
     let settings = routes.read_settings(request_id.as_ref())?;
-    let proof_request = ProofRequest {
-        method: &method,
-        uri: &uri,
-        headers: &headers,
-    };
-    let outcome = sign_in(&routes, settings, proof_request, request).await;
+    let outcome = sign_in(&routes, settings, proof, request).await;
     let (user_id, pair) = settle(request_id.as_ref(), outcome)?;
-    Ok(Json(WebAuthnAuthenticationVerifyResponse {
-        user_id,
-        access_token: pair.access_token,
-        refresh_token: pair.refresh_token,
-    }))
+    let mut response = Json(pair.grant(user_id)).into_response();
+    add_no_store(&mut response);
+    Ok(response)
 }
 
 async fn compose_authentication_options<S, V, L>(
@@ -113,7 +101,16 @@ where
     let outcome = routes
         .store
         .run_step(move |store: &S::Store| {
+            let mut previous_hash = None;
             let (result, credential) = match request {
+                WebAuthnAuthenticationOptionsIssueRequest::Link(request) => {
+                    let (issued, previous) = match link::issue(store, request.link, now)? {
+                        Ok(issued) => issued,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    previous_hash = Some(previous);
+                    (Ok(issued), None)
+                }
                 WebAuthnAuthenticationOptionsIssueRequest::Statement(statement) => {
                     let issued = issue_challenge(
                         store,
@@ -141,10 +138,12 @@ where
                     None,
                 ),
             };
-            Ok::<_, crate::account::AccountRouteError>(result.map(|issued| (issued, credential)))
+            Ok::<_, crate::account::AccountRouteError>(
+                result.map(|issued| (issued, credential, previous_hash)),
+            )
         })
         .await?;
-    let (issued, credential) = match outcome {
+    let (issued, credential, previous_hash) = match outcome {
         Ok(result) => result,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -165,13 +164,14 @@ where
             }),
         },
         challenge_nonce: issued.nonce,
+        previous_hash,
     }))
 }
 
 async fn sign_in<S, V, L>(
     routes: &AccountRoutes<S, V, L>,
     settings: Arc<AccountSettings>,
-    proof_request: ProofRequest<'_>,
+    proof: TokenProof,
     request: WebAuthnAuthenticationVerifyRequest,
 ) -> RouteOutcome<(UserId, TokenPair)>
 where
@@ -179,28 +179,17 @@ where
     V: PasskeyVerifier,
 {
     let now = (routes.clock)()?;
-    let mut target = settings.origin.clone();
-    target.set_path(proof_request.uri.path());
-    let Ok(proof) = check_dpop_proof(
-        proof_request.headers,
-        proof_request.method,
-        &target,
-        now,
-        ProofForm::TokenRequest,
-    ) else {
-        return Ok(Err(refuse_proof()));
-    };
-
     let transaction_id = request.transaction_id;
     let credential_id = request.response.id.as_str().to_owned();
-    let jkt = proof.jkt.clone();
+
     // The proof's single use is spent before the challenge is read, so a replay leaves it.
     let read_step = {
         let credential_id = credential_id.clone();
-        move |store: &S::Store| -> RouteOutcome<(String, Option<PasskeyHolder>)> {
-            if !record_proof_jti(store, &proof, now)? {
-                return Ok(Err(refuse_proof()));
-            }
+        move |store: &S::Store| -> RouteOutcome<_> {
+            let jkt = match proof.spend(store, now)? {
+                Ok(key) => key,
+                Err(error) => return Ok(Err(error)),
+            };
             let challenge = read_challenge(
                 store,
                 &transaction_id,
@@ -212,15 +201,16 @@ where
                 return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
             };
             let holder = read_holder(store, &credential_id)?;
-            Ok(Ok((challenge, holder)))
+            let pending = link::read(store, &challenge, holder.as_ref())?;
+            Ok(Ok((challenge, holder, jkt, pending)))
         }
     };
-    let (challenge, holder) = match routes.store.run_step(read_step).await? {
+    let (challenge, holder, jkt, pending) = match routes.store.run_step(read_step).await? {
         Ok(read) => read,
         Err(refusal) => return Ok(Err(refusal)),
     };
 
-    let verdict = check_assertion(
+    let mut verdict = check_assertion(
         &routes.verifier,
         &settings,
         &request.response,
@@ -229,40 +219,64 @@ where
     )
     .await?;
 
+    let enrollment = if let Some(pending) = pending
+        && verdict.is_some()
+    {
+        let addition = pending
+            .verify(&routes.verifier, &settings, &request.response, &jkt)
+            .await?;
+        if addition.is_none() {
+            // Consume the failed challenge like any other refused assertion.
+            verdict = None;
+        }
+        addition
+    } else {
+        None
+    };
     // Read after the verifier's wait, so a challenge that expired during it is not consumed.
     let now = (routes.clock)()?;
-    let commit_step = move |store: &S::Store| -> RouteOutcome<(UserId, TokenPair)> {
-        let is_consumed = consume_challenge(
-            store,
-            &challenge,
-            &transaction_id,
-            Ceremony::Authentication,
-            ChallengeOwner::Authentication,
-            now,
-        )?;
-        if !is_consumed {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
-        }
-        let Some((assertion, holder)) = verdict else {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+    let commit_step =
+        move |store: &S::Store, changes: &mut Changes| -> RouteOutcome<(UserId, TokenPair)> {
+            let is_consumed = consume_challenge(
+                store,
+                &challenge,
+                &transaction_id,
+                Ceremony::Authentication,
+                ChallengeOwner::Authentication,
+                now,
+            )?;
+            if !is_consumed {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
+            }
+            let Some((assertion, holder)) = verdict else {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+            };
+            let holder_id = &holder.credential.user_id;
+            // Matches only while the passkey is still the holder's and its counter is below the
+            // presented one, so a revoke or a racing sign-in in between refuses this one.
+            if !advance_counter(
+                store,
+                &credential_id,
+                holder_id,
+                &holder.credential.public_key,
+                assertion.new_counter,
+                now,
+            )? {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+            }
+            let owner = match &enrollment {
+                None => None,
+                Some(addition) => {
+                    let Some(owner) = addition.commit(store, changes, holder_id, now)? else {
+                        return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+                    };
+                    Some(owner)
+                }
+            };
+            let pair = issue_token_pair(store, &settings.token_keys, holder_id, owner, &jkt, now)?;
+            Ok(Ok((holder.user_id, pair)))
         };
-        let holder_id = &holder.credential.user_id;
-        // Matches only while the passkey is still the holder's and its counter is below the
-        // presented one, so a revoke or a racing sign-in in between refuses this one.
-        if !advance_counter(
-            store,
-            &credential_id,
-            holder_id,
-            &holder.credential.public_key,
-            assertion.new_counter,
-            now,
-        )? {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
-        }
-        let pair = issue_token_pair(store, &settings.token_keys, holder_id, None, &jkt, now)?;
-        Ok(Ok((holder.user_id, pair)))
-    };
-    routes.store.run_step(commit_step).await
+    routes.run_update(commit_step).await
 }
 
 /// Reads the passkey with its owner's identity in the same step that reads the challenge.
@@ -321,6 +335,17 @@ pub(crate) async fn check_assertion<V: PasskeyVerifier>(
     )
 }
 
-fn refuse_proof() -> ControlPlaneRefusal {
-    ControlPlaneRefusal::Unauthenticated(AuthenticationFault::ProofInvalid)
+/// Preserve the verified assertion in the chain's bounded signature fields.
+pub(in crate::account) fn statement_signature(
+    response: &AuthenticationResponse,
+    nonce: &ChallengeNonce,
+) -> Option<TrustStatementSignature> {
+    let answer = &response.response;
+    Some(TrustStatementSignature::Passkey {
+        passkey_id: response.id.clone(),
+        authenticator_data: Base64UrlText::encode(&answer.authenticator_data.decode())?,
+        client_data_json: Base64UrlText::encode(&answer.client_data_json.decode())?,
+        signature: Base64UrlText::encode(&answer.signature.decode())?,
+        challenge_nonce: nonce.clone(),
+    })
 }

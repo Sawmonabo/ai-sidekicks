@@ -12,7 +12,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::account::devices::{Change, Changes};
 use crate::account::token::issuer::{
-    RefreshClaims, TokenIssueError, TokenKeys, TokenPair, mint_into_family,
+    FamilyOwner, RefreshClaims, TokenIssueError, TokenKeys, TokenPair, mint_into_family,
 };
 use crate::account::user_record::read_user;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
@@ -33,8 +33,10 @@ pub(crate) enum FamilyRevokeReason {
     RefreshReuse,
     /// An authorization code was presented again.
     CodeReuse,
-    /// A device or machine was removed from the account.
+    /// A linked device lost access to the account.
     DeviceRevoked,
+    /// A computer was removed and needs a new key before it can rejoin.
+    MachineRemoved,
     /// A passkey approved replacing this machine's old key.
     MachineKeyChanged,
     /// The family went unused past its limit.
@@ -49,6 +51,7 @@ impl FamilyRevokeReason {
             Self::RefreshReuse => "refreshReuse",
             Self::CodeReuse => "codeReuse",
             Self::DeviceRevoked => "deviceRevoked",
+            Self::MachineRemoved => "machineRemoved",
             Self::MachineKeyChanged => "machineKeyChanged",
             Self::UnusedExpiry => "unusedExpiry",
         }
@@ -74,7 +77,7 @@ struct RevokedFamily {
 
 /// The enrollment and rotation state of a currently authorized token family.
 #[derive(Deserialize)]
-pub(super) struct LiveFamily {
+pub(in crate::account) struct LiveFamily {
     /// The enrolled machine, absent for a passkey sign-in on a device.
     pub(super) machine_id: Option<MachineId>,
     /// Only confirmation of a link can bind a device to a passkey sign-in.
@@ -86,10 +89,23 @@ pub(super) struct LiveFamily {
     last_traded_at: Option<i64>,
 }
 
+impl LiveFamily {
+    /// Claim the original link grant. A lost reply has the same grace as a late
+    /// duplicate refresh, and trading the grant always ends that grace.
+    pub(in crate::account) fn initial_jti(
+        &self,
+        claimed_at: Option<i64>,
+        now: Timestamp,
+    ) -> Option<&str> {
+        let in_time = claimed_at.is_none_or(|at| now.as_second() - at < ROTATION_OVERLAP.as_secs());
+        (in_time && self.rotated_at.is_none()).then_some(&self.current_jti)
+    }
+}
+
 /// Check the same durable sign-in for access and refresh. Its row must still exist,
 /// belong to the token's user and key, and name a current enrollment when machine-bound.
 /// A listed access token stays unusable even while its family remains live.
-pub(super) fn live_family<S: AccountStore>(
+pub(in crate::account) fn live_family<S: AccountStore>(
     store: &S,
     family_id: &str,
     user_id: &str,
@@ -217,6 +233,43 @@ pub(in crate::account) fn trade_refresh_token<S: AccountStore>(
     })
 }
 
+/// End all sign-ins bound to this enrollment. Device and machine ids occupy different
+/// namespaces even when their text is the same.
+pub(in crate::account) fn end_sign_ins(
+    store: &impl AccountStore,
+    changes: &mut Changes,
+    user: &str,
+    owner: FamilyOwner<'_>,
+    reason: FamilyRevokeReason,
+    now: Timestamp,
+) -> Result<(), AccountStoreError> {
+    #[derive(Deserialize)]
+    struct Family {
+        family_id: String,
+    }
+    let (sql, id) = match owner {
+        FamilyOwner::Machine(id) => (
+            "SELECT family_id FROM refresh_token_families WHERE user_id = ?1 AND machine_id = ?2",
+            id,
+        ),
+        FamilyOwner::Device(id) => (
+            "SELECT family_id FROM refresh_token_families WHERE user_id = ?1 AND device_id = ?2",
+            id,
+        ),
+    };
+    let families = store.query::<Family>(
+        sql,
+        &[
+            SqlValue::Text(user.to_owned()),
+            SqlValue::Text(id.to_owned()),
+        ],
+    )?;
+    for family in families {
+        revoke_family(store, changes, &family.family_id, reason, now)?;
+    }
+    Ok(())
+}
+
 /// Ends the live family `family_id` for `reason` at `now` inside the caller's step: its row is
 /// deleted and its revoked row written. An already ended family stays ended.
 pub(in crate::account) fn revoke_family<S: AccountStore>(
@@ -255,11 +308,11 @@ pub(in crate::account) fn revoke_family<S: AccountStore>(
 /// The cause a refused trade names for a family revoked as `reason`; a sign-out names none.
 fn describe_revoke_reason(reason: FamilyRevokeReason) -> Option<OAuthErrorDescription> {
     match reason {
-        FamilyRevokeReason::SignOut => None,
+        FamilyRevokeReason::SignOut | FamilyRevokeReason::DeviceRevoked => None,
         FamilyRevokeReason::RefreshReuse | FamilyRevokeReason::CodeReuse => {
             Some(OAuthErrorDescription::ReusedSignIn)
         }
-        FamilyRevokeReason::DeviceRevoked => Some(OAuthErrorDescription::MachineRemoved),
+        FamilyRevokeReason::MachineRemoved => Some(OAuthErrorDescription::MachineRemoved),
         FamilyRevokeReason::MachineKeyChanged => Some(OAuthErrorDescription::MachineKeyChanged),
         FamilyRevokeReason::UnusedExpiry => Some(OAuthErrorDescription::UnusedSignIn),
     }

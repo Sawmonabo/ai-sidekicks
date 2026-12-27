@@ -118,7 +118,7 @@ pub(crate) async fn serve<S: SharedAccountStore>(
         }
     };
     drop(output);
-    if let Err(error) = sockets.disconnected(socket.user, socket.route).await {
+    if let Err(error) = sockets.disconnected(socket.user, [socket.route]).await {
         log_internal_failure(None, &error);
     }
     let _closed = timeout(Duration::from_secs(1), sink.send(close_message(reason))).await;

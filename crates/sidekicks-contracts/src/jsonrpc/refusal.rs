@@ -268,10 +268,14 @@ refusal_codes! {
     /// can reach any session through a project, a mount, a workspace or a tree, or any call while
     /// the local store is unavailable.
     DaemonWriteRefused = "daemon.writeRefused" (Unavailable, 503);
+    /// The time to confirm or claim the device link has passed.
+    DeviceLinkExpired = "device.link.expired" (FailedPrecondition, 410);
+    /// The relay cannot use this device's current push registration or deliver this notice.
+    DevicePushRefused = "device.push.refused" (FailedPrecondition, 409);
     /// `device.statement.list`'s `after` is no statement of the caller's chain the control plane
     /// keeps.
     DeviceStatementNotFound = "device.statement.notFound" (NotFound, 404);
-    /// A statement failed verification or does not extend the account's chain.
+    /// A statement failed verification or the requested change no longer matches the chain.
     DeviceStatementRefused = "device.statement.refused" (InvalidArgument, 422);
     /// An expired preview, a live run or an unavailable checkout prevented a Git action.
     GitActionUnavailable = "git.action.unavailable" (FailedPrecondition, 409);

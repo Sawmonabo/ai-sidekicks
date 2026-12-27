@@ -50,6 +50,7 @@ unicode-properties.workspace = true
 url.workspace = true
 uuid.workspace = true
 wasm-bindgen = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, features = ["static_secrets"] }
 
 [dev-dependencies]
 proptest.workspace = true

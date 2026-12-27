@@ -144,8 +144,16 @@ impl SignedInUser {
         action: impl FnOnce(&S::Store, &Self, &mut Changes) -> RouteOutcome<T> + Send + 'static,
     ) -> impl Future<Output = RouteOutcome<T>> + Send {
         let caller = self.clone();
+        let clock = routes.clock;
         routes.run_update(move |store, changes| {
-            caller.with_grant(store, || action(store, &caller, changes))
+            caller.with_grant(store, || {
+                if clock()? >= caller.claims.expires_at {
+                    return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                        AuthenticationFault::TokenExpired,
+                    )));
+                }
+                action(store, &caller, changes)
+            })
         })
     }
 

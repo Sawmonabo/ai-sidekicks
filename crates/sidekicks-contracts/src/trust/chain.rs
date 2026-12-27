@@ -664,7 +664,8 @@ impl<'a> ChainWalk<'a> {
     }
 }
 
-fn machine_key_bytes(key: &MachineIdentityKey) -> &[u8] {
+/// The exact machine identity bytes used by chain comparisons.
+pub(crate) fn machine_key_bytes(key: &MachineIdentityKey) -> &[u8] {
     match key {
         MachineIdentityKey::Ed25519 { public_key } => public_key.as_bytes(),
     }
@@ -676,15 +677,16 @@ fn channel_key_bytes(key: &ChannelPublicKey) -> &[u8] {
     }
 }
 
-fn device_key_bytes(key: &IdentityPublicKey) -> &[u8] {
+/// The exact device identity bytes used by chain comparisons.
+pub(crate) fn device_key_bytes(key: &IdentityPublicKey) -> &[u8] {
     match key {
         IdentityPublicKey::P256 { public_key } => public_key.as_bytes(),
         IdentityPublicKey::Ed25519 { public_key } => public_key.as_bytes(),
     }
 }
 
-// A statement's signatures, whatever its kind.
-fn statement_signatures(statement: &TrustStatement) -> &[TrustStatementSignature] {
+/// A statement's signatures in the order supplied, regardless of its kind.
+pub fn statement_signatures(statement: &TrustStatement) -> &[TrustStatementSignature] {
     match statement {
         TrustStatement::DeviceLinked { signatures, .. }
         | TrustStatement::DeviceRenamed { signatures, .. }

@@ -67,8 +67,10 @@ impl DurableObject for ForwardingObject {
                 let mut live = Live::default();
                 for raw in self.state.as_raw().get_websockets()? {
                     let ws = WebSocket::from(raw);
-                    if let Some(attached) = self.current(&ws)? {
-                        live.active.push(attached.socket);
+                    if let Some(attached) = ws.deserialize_attachment::<Attached>()? {
+                        if self.is_current(&ws, &attached)? {
+                            live.active.push(attached.socket);
+                        }
                     } else if ws.as_ref().ready_state() == 1
                         && let Some(tag) = self
                             .state
@@ -247,6 +249,12 @@ impl ForwardingObject {
         let Some(attached) = ws.deserialize_attachment::<Attached>()? else {
             return Ok(None);
         };
+        Ok(self.is_current(ws, &attached)?.then_some(attached))
+    }
+
+    // Closing an expired socket can leave it in the runtime's open set until the close
+    // handshake finishes. It must never be mistaken for an admission still in progress.
+    fn is_current(&self, ws: &WebSocket, attached: &Attached) -> Result<bool> {
         let state = self.state.as_raw().unchecked_ref::<AutoResponseState>();
         let replied = state
             .last_reply(ws.as_ref().as_ref())?
@@ -254,9 +262,9 @@ impl ForwardingObject {
         let last = replied.map_or(attached.received, |at| at.max(attached.received));
         if ws.as_ref().ready_state() != 1 || now()?.saturating_sub(last) >= SILENCE_SECONDS * 1000 {
             self.finish(ws, End::Closed, true)?;
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(attached))
+        Ok(true)
     }
 
     fn send(&self, ws: &WebSocket, frame: Bytes) -> Result<()> {

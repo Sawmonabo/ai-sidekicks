@@ -442,6 +442,7 @@ statements! {
     /// A device joins: its identity key, its channel key, its name and its platform.
     DeviceLinked = "device.linked" {
         statement: DeviceLinkedStatement,
+        unsigned: UnsignedDeviceLinkedStatement,
         kind: DeviceLinkedKind,
         previous_hash: TrustStatementHash,
         /// The device.
@@ -458,6 +459,7 @@ statements! {
     /// A device's one name changes.
     DeviceRenamed = "device.renamed" {
         statement: DeviceRenamedStatement,
+        unsigned: UnsignedDeviceRenamedStatement,
         kind: DeviceRenamedKind,
         previous_hash: TrustStatementHash,
         /// The device.
@@ -468,6 +470,7 @@ statements! {
     /// A device's key ends here; what it signed before stands.
     DeviceRevoked = "device.revoked" {
         statement: DeviceRevokedStatement,
+        unsigned: UnsignedDeviceRevokedStatement,
         kind: DeviceRevokedKind,
         previous_hash: TrustStatementHash,
         /// The device.
@@ -517,6 +520,7 @@ statements! {
     /// A machine's one name changes.
     MachineRenamed = "machine.renamed" {
         statement: MachineRenamedStatement,
+        unsigned: UnsignedMachineRenamedStatement,
         kind: MachineRenamedKind,
         previous_hash: TrustStatementHash,
         /// The machine.
@@ -527,6 +531,7 @@ statements! {
     /// A machine's key ends here; its store, sessions and id stay.
     MachineRemoved = "machine.removed" {
         statement: MachineRemovedStatement,
+        unsigned: UnsignedMachineRemovedStatement,
         kind: MachineRemovedKind,
         previous_hash: TrustStatementHash,
         /// The machine.

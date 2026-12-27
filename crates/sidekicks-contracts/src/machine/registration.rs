@@ -14,6 +14,7 @@ use crate::trust_statement::{
 };
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::pattern_text;
+use crate::wire::{NullableSchema, nullable};
 
 /// The longest DNS name, per RFC 1035.
 const DNS_NAME_MAX_LEN: usize = 253;
@@ -52,6 +53,10 @@ pub struct MachineRemoteControlUpdateRequest {
     pub machine_id: MachineId,
     /// Whether to allow Remote Control.
     pub enabled: bool,
+    /// The head used to choose another computer to disable. Null for this computer.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<TrustStatementHash>")]
+    pub expected_head: Option<TrustStatementHash>,
 }
 
 /// The permission held by the account, including when the machine is offline.
@@ -134,7 +139,7 @@ methods! {
             mutating: true,
             params: MachineRemoteControlUpdateRequest,
             result: MachineRemoteControlResponse,
-            refusals: [MachinePermissionDenied, MachineRemoteControlOnlyAtThisComputer],
+            refusals: [MachinePermissionDenied, MachineRemoteControlOnlyAtThisComputer, DeviceStatementRefused],
         },
         /// Confirms the machine's key and permission and refreshes platform and version.
         MachineRegister = mutation "machine.register" {
@@ -155,14 +160,14 @@ methods! {
             mutating: true,
             params: MachineRenameRequest,
             result: EmptyPayload,
-            refusals: [MachinePermissionDenied],
+            refusals: [MachinePermissionDenied, DeviceStatementRefused],
         },
         /// Removes the machine.
         MachineRemove = mutation "machine.remove" {
             mutating: true,
             params: MachineRemoveRequest,
             result: EmptyPayload,
-            refusals: [MachinePermissionDenied],
+            refusals: [MachinePermissionDenied, DeviceStatementRefused],
         },
         /// Writes the DNS challenge record for the machine's wildcard certificate.
         MachineCertificateChallengeUpdate = mutation "machine.certificateChallenge.update" {

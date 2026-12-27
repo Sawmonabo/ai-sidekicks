@@ -13,14 +13,13 @@ use strum::VariantArray;
 
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::machine::id::MachineId;
-use crate::machine::registration::{MachineRemoteControlUpdate, MachineRemove, MachineRename};
 use crate::machine::settings::NotificationKindSwitches;
-use crate::method::{Method, methods};
+use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::trust_statement::{
-    ChannelPublicKey, DeviceId, DeviceLinkedStatement, DeviceRenamedStatement,
-    DeviceRevokedStatement, IdentityPublicKey, MachineIdentityKey, PasskeyId, PlatformDescription,
-    TrustName, TrustSigner, TrustStatement, TrustStatementHash, TrustStatementKind,
+    ChannelPublicKey, DeviceId, DeviceRenamedStatement, DeviceRevokedStatement, IdentityPublicKey,
+    PasskeyId, PlatformDescription, TrustName, TrustSigner, TrustStatement, TrustStatementHash,
+    TrustStatementKind,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
@@ -30,11 +29,26 @@ use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
 use crate::wire::{AnyValue, NullableSchema, named_scalar, nullable};
 
+pub mod link;
+mod selection;
+pub use link::{
+    DeviceLinkCancelRequest, DeviceLinkClaimRequest, DeviceLinkClaimResponse,
+    DeviceLinkConfirmRequest, DeviceLinkPending, DeviceLinkReadRequest, DeviceLinkRedeemRequest,
+    DeviceLinkRedeemResponse, DeviceLinkStartResponse, LinkHost, LinkRecipient, LinkStatement,
+    TrustedMachineKey,
+};
+pub use selection::{
+    ConfirmLink, DisableMachine, LinkAddress, LinkComparison, LinkDigits, RemoveMachine,
+    RenameDevice, RenameMachine, RevokeDevice, StartedLink,
+};
+
 ts_constants! {
     /// The longest app or service version string.
     pub const APP_VERSION_MAX_LEN: usize = 64;
     /// The longest pairing id the control plane mints for one link.
     pub const PAIRING_ID_MAX_LEN: usize = 256;
+    /// A link and its proof expire together five minutes after start.
+    pub const LINK_LIFETIME_SECONDS: u64 = 300;
     /// The longest push address: an APNs token or a Web Push endpoint.
     pub const PUSH_ADDRESS_MAX_LEN: usize = 2048;
     /// Where a device's pushes go.
@@ -204,87 +218,6 @@ pub enum DeviceListEvent {
     Snapshot(#[garde(dive)] DeviceListSnapshot),
 }
 
-// Linking
-
-/// A single-use pairing, good for 5 minutes from when it was made.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DeviceLinkStartResponse {
-    /// The pairing.
-    pub pairing_id: PairingId,
-    /// When it ends.
-    #[garde(dive)]
-    pub expires_at: WireInstant,
-}
-
-/// The new device's half of the link: its keys, its name and platform, and a SHA-256 HMAC under
-/// the link's secret, which never reaches the control plane.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DeviceLinkRedeemRequest {
-    /// The pairing.
-    pub pairing_id: PairingId,
-    /// The device's identity key.
-    pub identity_key: IdentityPublicKey,
-    /// The device's channel key.
-    pub channel_key: ChannelPublicKey,
-    /// The device's name.
-    pub name: TrustName,
-    /// The device's platform.
-    pub platform: PlatformDescription,
-    /// The device's app version.
-    pub app_version: AppVersion,
-    /// The linking proof, a SHA-256 HMAC: 32 bytes.
-    pub mac: Base64Array<32>,
-}
-
-/// One machine key the linking side trusts, which the six digits bind.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TrustedMachineKey {
-    /// The machine.
-    pub machine_id: MachineId,
-    /// Its identity key.
-    pub identity_key: MachineIdentityKey,
-}
-
-/// What the new device needs to show the six digits: the linking side's name and key, and the
-/// machine keys it trusts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DeviceLinkRedeemResponse {
-    /// The linking side's name.
-    pub linking_name: TrustName,
-    /// The linking side's identity key.
-    pub linking_key: IdentityPublicKey,
-    /// The machine keys it trusts, at least one.
-    pub machine_keys: BoundedVec<TrustedMachineKey, 1, { usize::MAX }>,
-}
-
-/// `It matches`: the signed `device.linked` statement for this pairing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DeviceLinkConfirmRequest {
-    /// The pairing.
-    pub pairing_id: PairingId,
-    /// The statement.
-    #[garde(dive)]
-    pub statement: DeviceLinkedStatement,
-}
-
-/// `Cancel`, or `It doesn't match`: the pairing ends and nothing is linked.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct DeviceLinkCancelRequest {
-    /// The pairing.
-    pub pairing_id: PairingId,
-}
-
 // Rename, revoke, forget
 
 /// A rename, as the `device.renamed` statement the renaming device signs.
@@ -310,6 +243,8 @@ pub struct DeviceRevokeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct DeviceForgetRequest {
+    /// Guard the displayed revoked enrollment even if the id has since been used again.
+    pub statement_head: TrustStatementHash,
     /// The device.
     pub device_id: DeviceId,
 }
@@ -468,49 +403,63 @@ methods! {
             mutating: true,
             params: EmptyPayload,
             result: DeviceLinkStartResponse,
-            refusals: [],
+            refusals: [DeviceStatementRefused],
         },
         /// The new device's half of the link.
         DeviceLinkRedeem = mutation "device.link.redeem" {
             mutating: true,
             params: DeviceLinkRedeemRequest,
             result: DeviceLinkRedeemResponse,
-            refusals: [],
+            refusals: [DeviceLinkExpired, DeviceStatementRefused],
+        },
+        /// Wait for this pairing's proposal without consuming it.
+        DeviceLinkRead = query "device.link.read" {
+            mutating: false,
+            params: DeviceLinkReadRequest,
+            result: DeviceLinkPending,
+            refusals: [DeviceLinkExpired, DeviceStatementRefused],
+        },
+        /// Claim the linked grant with the same proof key used to redeem the link.
+        DeviceLinkClaim = mutation "device.link.claim" {
+            mutating: true,
+            params: DeviceLinkClaimRequest,
+            result: DeviceLinkClaimResponse,
+            refusals: [DeviceLinkExpired, DeviceStatementRefused],
         },
         /// `It matches`.
         DeviceLinkConfirm = mutation "device.link.confirm" {
             mutating: true,
             params: DeviceLinkConfirmRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DeviceLinkExpired, DeviceStatementRefused],
         },
         /// Ends a pairing with nothing linked.
         DeviceLinkCancel = mutation "device.link.cancel" {
             mutating: true,
             params: DeviceLinkCancelRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DeviceLinkExpired, DeviceStatementRefused],
         },
         /// Renames a device.
         DeviceRename = mutation "device.rename" {
             mutating: true,
             params: DeviceRenameRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DeviceStatementRefused],
         },
         /// Revokes a device.
         DeviceRevoke = mutation "device.revoke" {
             mutating: true,
             params: DeviceRevokeRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DeviceStatementRefused],
         },
         /// Forgets a revoked device's row.
         DeviceForget = mutation "device.forget" {
             mutating: true,
             params: DeviceForgetRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DeviceStatementRefused],
         },
         /// The chain after a statement.
         DeviceStatementList = query "device.statement.list" {
@@ -524,7 +473,7 @@ methods! {
             mutating: true,
             params: DevicePushAddressUpdateRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DevicePushRefused],
         },
     ];
 }
@@ -551,7 +500,7 @@ methods! {
             mutating: true,
             params: DeviceNotificationSettingsUpdateRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [AccountNotSignedIn, AuthCallerRefused, DeviceStatementRefused],
         },
     ];
 }
@@ -561,7 +510,7 @@ methods! {
 // Keep the published procedure list and each nested request's schema together.
 // No other method (in particular relay negotiation) can enter through this path.
 macro_rules! forwarded_calls {
-    ($($method:ident = $name:literal,)+) => {
+    ($($method:ident($input:ty) = $name:literal,)+) => {
         /// The control-plane procedures the service can sign for this window.
         #[derive(
             Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize,
@@ -580,27 +529,27 @@ macro_rules! forwarded_calls {
             #[doc = $name]
             #[serde(rename = $name)]
             $method {
-                /// The procedure's own request.
+                /// The local selection or hosted request, as appropriate.
                 #[garde(dive)]
-                input: <$method as Method>::Params,
+                input: $input,
             },
         )+}
     };
 }
 
 forwarded_calls! {
-    DeviceLinkStart = "device.link.start",
-    DeviceLinkRedeem = "device.link.redeem",
-    DeviceLinkConfirm = "device.link.confirm",
-    DeviceLinkCancel = "device.link.cancel",
-    DeviceRename = "device.rename",
-    DeviceRevoke = "device.revoke",
-    DeviceForget = "device.forget",
-    DeviceStatementList = "device.statement.list",
-    DevicePushAddressUpdate = "device.pushAddress.update",
-    MachineRename = "machine.rename",
-    MachineRemove = "machine.remove",
-    MachineRemoteControlUpdate = "machine.remoteControl.update",
+    DeviceLinkStart(EmptyPayload) = "device.link.start",
+    DeviceLinkRead(DeviceLinkReadRequest) = "device.link.read",
+    DeviceLinkConfirm(ConfirmLink) = "device.link.confirm",
+    DeviceLinkCancel(DeviceLinkCancelRequest) = "device.link.cancel",
+    DeviceRename(RenameDevice) = "device.rename",
+    DeviceRevoke(RevokeDevice) = "device.revoke",
+    DeviceForget(DeviceForgetRequest) = "device.forget",
+    DeviceStatementList(DeviceStatementListRequest) = "device.statement.list",
+    DevicePushAddressUpdate(DevicePushAddressUpdateRequest) = "device.pushAddress.update",
+    MachineRename(RenameMachine) = "machine.rename",
+    MachineRemove(RemoveMachine) = "machine.remove",
+    MachineRemoteControlUpdate(DisableMachine) = "machine.remoteControl.update",
 }
 
 named_scalar! {
@@ -697,7 +646,10 @@ methods! {
             refusals: [
                 AccountNotSignedIn,
                 AuthCallerRefused,
+                DeviceLinkExpired,
+                DevicePushRefused,
                 DeviceStatementNotFound,
+                DeviceStatementRefused,
                 MachinePermissionDenied,
                 MachineRemoteControlOnlyAtThisComputer,
                 RelayConnectionFailed,
@@ -720,6 +672,22 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DeviceStatementEvent>(),
         Definition::read::<DeviceListRowEvent>(),
         Definition::read::<DeviceListEvent>(),
+        Definition::read::<LinkHost>(),
+        Definition::read::<LinkStatement>(),
+        Definition::read::<DeviceLinkReadRequest>(),
+        Definition::read::<DeviceLinkPending>(),
+        Definition::read::<DeviceLinkClaimRequest>(),
+        Definition::read::<DeviceLinkClaimResponse>(),
+        Definition::read::<LinkAddress>(),
+        Definition::read::<LinkDigits>(),
+        Definition::read::<LinkComparison>(),
+        Definition::read::<ConfirmLink>(),
+        Definition::read::<StartedLink>(),
+        Definition::read::<DisableMachine>(),
+        Definition::read::<RemoveMachine>(),
+        Definition::read::<RenameDevice>(),
+        Definition::read::<RenameMachine>(),
+        Definition::read::<RevokeDevice>(),
         Definition::read::<DeviceLinkStartResponse>(),
         Definition::read::<TrustedMachineKey>(),
         Definition::read::<DeviceLinkRedeemResponse>(),

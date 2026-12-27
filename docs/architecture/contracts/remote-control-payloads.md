@@ -21,7 +21,7 @@ The machine's own record on the control plane: the daemon registers it, and the 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
 | `machine.remoteControl.read` | `query` | `MachineRemoteControlReadRequest` | `MachineRemoteControlResponse` gives the enrolled computer's permission on the account, including while offline. |
-| `machine.remoteControl.update` | `mutation` | `MachineRemoteControlUpdateRequest` | `MachineRemoteControlResponse` gives the stored permission. Any signed-in device on that account can turn it off. The local `controlPlane.call` accepts this procedure only for another computer with `enabled: false`. This computer's own switch goes through `machine.settings.update`. Enabling requires the selected machine's own live token family, otherwise `machine.remoteControl.onlyAtThisComputer` (403). |
+| `machine.remoteControl.update` | `mutation` | `MachineRemoteControlUpdateRequest` | `MachineRemoteControlResponse` gives the stored permission. Any signed-in device on that account can turn it off. For another computer, the service supplies `enabled: false` and its selected `expectedHead`. A stale head returns `device.statement.refused`. This computer supplies `expectedHead: null`. This computer's own switch goes through `machine.settings.update`. Enabling requires the selected machine's own live token family, otherwise `machine.remoteControl.onlyAtThisComputer` (403). |
 | `machine.statement.acknowledge` | `mutation` | `MachineStatementAcknowledgeRequest` with `statementHead` | `EmptyPayload` (`{}`). The credential selects the machine. It acknowledges a pending revocation only after verifying and committing that statement head locally. |
 | `machine.register` | `mutation` | `MachineRegisterRequest` | `EmptyPayload` (`{}`). The selected machine's own live token family and current enrolled key are required. A different key returns `machine.keyChanged` (409). The transaction checks permission again and returns `machine.remoteControl.off` (409) if disabled. Registration refreshes only platform and service version. |
 | `machine.rename` | `mutation` | `MachineRenameRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY (Plan-025 Phase 3) |
@@ -40,6 +40,7 @@ interface MachineRemoteControlReadRequest {
 interface MachineRemoteControlUpdateRequest {
   machineId: MachineId;
   enabled: boolean;
+  expectedHead: TrustStatementHash | null;
 }
 
 interface MachineRemoteControlResponse {
@@ -78,23 +79,45 @@ interface MachineCertificateChallengeUpdateRequest {
 
 The desktop and CLI follow `controlPlane.subscribe` with `{procedure: "device.subscribe", input: {}}`. After the subscription acknowledgment each `DeviceListReading` replaces the previous one. Its `type` is `live` with `list`, `held` with the last `list`, its `asOf` time and `reason` (`connecting`, `unreachable` or `notFollowing`), or `unread` with `reason` (`unreachable` or `signedOut`). The service shares the enabled machine's authenticated stream. Only a local caller can read it. Turning Remote Control off clears the list and closes subscriptions. While signed in with access off, an explicit read takes the first authenticated snapshot and closes the response. It returns `held` with `notFollowing` or an `unread` reason, then ends. It never registers the machine, keeps a list or retries. A device's `appVersion` is required and reads `null` until reported.
 
+### Local device actions
+
+`controlPlane.call` uses the signed-in account on this computer. The service supplies the DPoP proof for each request. Only a local caller can select one of these actions. No signing key or account token reaches the window or CLI.
+
+| Procedure | Local input | Local result and effect |
+| --- | --- | --- |
+| `device.link.start` | `{}` | `StartedLink` holds `pairingId`, the local `expiresAt` and the link URL for display. |
+| `device.link.read` | `{pairingId}` | `LinkComparison` has `type: "waiting"` after a bounded wait or `type: "ready"` with `name`, `platform` and six ASCII `digits` after verification. |
+| `device.link.confirm` | `{pairingId, digits}` | `{}` after signing and submitting exactly the displayed proposal. |
+| `device.link.cancel` | `{pairingId}` | `{}`. The service drops its proof even if the relay cannot be reached. |
+| `device.rename`, `machine.rename` | `{deviceId, statementHead, name}` or `{machineId, statementHead, name}` | `{}` after signing and submitting the rename. |
+| `device.revoke`, `machine.remove` | `{deviceId, statementHead}` or `{machineId, statementHead}` | `{}` after signing and submitting the revocation or removal. The service sends an accepted device revocation to each connected machine. |
+| `device.forget` | `{deviceId, statementHead}` | `{}` after removing the revoked card. |
+| `machine.remoteControl.update` | `{machineId, statementHead}` | `MachineRemoteControlResponse` for turning off another computer. This computer's switch goes through `machine.settings.update`. |
+| `device.statement.list`, `device.pushAddress.update` | Hosted request | Hosted result. |
+
+The selected head comes from the displayed list. A stale selection, a broken signed change or an attempt to forget an active device returns `device.statement.refused`. The service verifies and commits accepted statements against its retained account history. After a lost reply it obtains the signed continuation without resending the change.
+
 ### Device, Statement Chain And Push Method Registry
 
-The control-plane procedures that keep the person's devices, passkeys and trust chain, and deliver a sealed push. A device calls them directly; the desktop app follows `device.subscribe` through the service's `controlPlane.subscribe` and uses `controlPlane.call` for the [listed procedures only](./api-payload-contracts.md#controlplane). Every call is decided against the caller's verified PASETO `sub`, from any device the chain has not revoked, and the owning user is never a request member. The members are the ones [Spec-027 §Interfaces And Contracts](../../specs/027-remote-control.md#interfaces-and-contracts) states; the `device.*` shapes are in `crates/sidekicks-contracts/src/device.rs` and `device.push.send`'s in `crates/sidekicks-contracts/src/push.rs`, each landing with the unit that builds it.
+The control-plane procedures that keep the person's devices, passkeys and trust chain, and deliver a sealed push. A device calls them directly; the desktop app follows `device.subscribe` through the service's `controlPlane.subscribe` and uses `controlPlane.call` for the [listed procedures only](./api-payload-contracts.md#controlplane). Signed-in calls use the verified PASETO `sub` and require a current enrollment. A new device redeems and claims with its own DPoP key. The owning user is never a request member. The members are the ones [Spec-027 §Interfaces And Contracts](../../specs/027-remote-control.md#interfaces-and-contracts) states; the `device.*` shapes are in `crates/sidekicks-contracts/src/device.rs` and `device.push.send`'s in `crates/sidekicks-contracts/src/push.rs`, each landing with the unit that builds it.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
 | `device.subscribe` | `subscription` | `EmptyPayload` (`{}`) | `DeviceListSnapshot`, then `DeviceListEvent` (stream). Each snapshot includes `machines`, `devices`, `passkeys` and `statementHead` (the newest statement hash or `null` before the chain opens). Each machine reports account permission (`remoteControl`) separately from its relay presence (`reachable`). Statement events carry the statement kind as their name. Row events include `device.forgotten` and `machine.registered`. Each change, including a permission change alone, delivers a whole replacement snapshot in the same shape as the first. The stream uses keepalives and ends on token expiry or family revocation per [ADR-013](../../decisions/013-control-plane-api.md) (Plan-025 Phase 5). |
 | `device.link.start` | `mutation` | `EmptyPayload` (`{}`) | `DeviceLinkStartResponse` — opens the five-minute single-use link (Plan-025 Phase 5) |
 | `device.link.redeem` | `mutation` | `DeviceLinkRedeemRequest` | `DeviceLinkRedeemResponse` — the new device redeems the link; both devices then show the six digits derived from their keys (Plan-025 Phase 5) |
-| `device.link.confirm` | `mutation` | `DeviceLinkConfirmRequest` | `EmptyPayload` (`{}`) — posts the `device.linked` statement; re-linking on the same key is refused (Plan-025 Phase 5) |
+| `device.link.read` | `query` | `DeviceLinkReadRequest` `{pairingId}` | The initiating sign-in receives `DeviceLinkPending` with state `waiting` or `redeemed`. A redeemed link includes the proposal, proof key thumbprint, machine keys and statement head. |
+| `device.link.confirm` | `mutation` | `DeviceLinkConfirmRequest` `{pairingId, statement}` | `{}` after committing the exact `device.linked` or `machine.added` statement. |
+| `device.link.claim` | `mutation` | `DeviceLinkClaimRequest` `{pairingId}` | The redeeming proof key receives `DeviceLinkClaimResponse` with state `waiting` or `linked`. The latter includes the signed statement to verify and the bound grant. |
 | `device.link.cancel` | `mutation` | `DeviceLinkCancelRequest` | `EmptyPayload` (`{}`) (Plan-025 Phase 5) |
 | `device.rename` | `mutation` | `DeviceRenameRequest` | `EmptyPayload` (`{}`) — posts the `device.renamed` statement (Plan-025 Phase 5) |
 | `device.revoke` | `mutation` | `DeviceRevokeRequest` | `EmptyPayload` (`{}`) — posts the `device.revoked` statement (Plan-025 Phase 5) |
-| `device.forget` | `mutation` | `DeviceForgetRequest` | `EmptyPayload` (`{}`) — removes a revoked device's row; its `device.revoked` stays in the chain (Plan-025 Phase 5) |
+| `device.forget` | `mutation` | `DeviceForgetRequest` `{deviceId, statementHead}` | `EmptyPayload` (`{}`) — removes a revoked device's row; its `device.revoked` stays in the chain (Plan-025 Phase 5) |
 | `device.statement.list` | `query` | `DeviceStatementListRequest` `{after}` | `DeviceStatementListResponse` — the caller's account's statements after `after` in chain order, from the chain's opening when `after` is `null`; an `after` that is no statement of the account's chain is refused `device.statement.notFound` (404); served to a signed-in caller by `crates/sidekicks-control-plane/src/account/statement_chain.rs` (`list_statements`), not counted against a rate limit (Plan-025 Phase 2) |
 | `device.pushAddress.update` | `mutation` | `DevicePushAddressUpdateRequest` `{platform: "apns" \| "webPush", address}` | `EmptyPayload` (`{}`) — stored as `devices.push_address`, dropped at revoke (Plan-025 Phase 5) |
 | `device.push.send` | `mutation` | `DevicePushSendRequest` | `EmptyPayload` (`{}`) — **daemon-called**: the machine hands over a notice it sealed, and the control plane delivers it through the person's own APNs or VAPID credentials, storing nothing about it; every push expires after 24 hours (Plan-025 Phase 5) |
+
+**The link proof.** The initiating client appends `/#/link/<pairingId>/<secret>` to the HTTPS account origin. Both parts in the fragment are unpadded base64url. The fresh 32-byte secret stays on the two clients. Expired or used links return `device.link.expired` (410). The proposal binds the pairing, recipient, host kind, identity and channel keys, name, platform and app version. Its `mac` is HMAC-SHA256 under the link secret over the RFC 8785 bytes of `{proposal, proofKeyThumbprint}`, omitting `mac` from `proposal`. The original client verifies this proof against the actual redeeming key thumbprint and checks the machine keys against the signed chain. The displayed digits never travel to the issuer.
 
 **The six linking digits.** After `device.link.redeem`, both devices compute the six digits from the link's secret, both devices' keys and the list of machine keys: HKDF-SHA256, the secret as input key, an empty salt, the RFC 8785 bytes of `{linkingKey, newKey, machineKeys}` (keys base64url, `machineKeys` sorted by raw key bytes) as info, the first 4 output bytes big-endian mod 10^6, zero-padded to six. One fixed test vector (the secret, both devices' keys, the machine keys and the expected six digits), committed with the code that computes the digits, is checked by the service and by the phone.
 

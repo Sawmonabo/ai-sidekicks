@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sidekicks_contracts::account::methods::ExportedDevice;
+use jiff::Timestamp;
+use sidekicks_contracts::account::methods::{ExportedDevice, ExportedMachine};
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::{DeviceEntry, DeviceListSnapshot, MachineEntry, PasskeyEntry};
 use sidekicks_contracts::machine::id::MachineId;
@@ -11,9 +12,11 @@ use sidekicks_contracts::trust_statement::{
     DeviceId, IdentityPublicKey, MachineIdentityKey, TrustSigner, TrustStatement,
     TrustStatementHash, TrustStatementSignature,
 };
+use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::account::records::{read_devices, read_machines};
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue, map_chain};
+use crate::rate_limit::limiter::Clock;
 use crate::relay::Connection;
 use crate::server::log_internal_failure;
 
@@ -23,6 +26,8 @@ pub(super) struct Presence {
     machines: BTreeSet<MachineId>,
     devices: BTreeSet<DeviceId>,
     displaced: BTreeSet<DeviceId>,
+    /// The last device close observed on this live read, including throttled writes.
+    pub(super) last_seen: BTreeMap<DeviceId, Timestamp>,
 }
 
 struct Link {
@@ -60,28 +65,55 @@ impl Presence {
     }
 
     /// Only the last close counts. Bound timestamp writes even under rapid reconnects.
-    pub(super) fn note_ends(&self, store: &impl AccountStore, user: &str, ended: &[Connection]) {
+    pub(super) fn note_ends(
+        &mut self,
+        store: &impl AccountStore,
+        user: &str,
+        ended: &[Connection],
+        clock: Clock,
+    ) {
         if ended.is_empty() {
             return;
         }
+        let now = match clock() {
+            Ok(now) => now,
+            Err(error) => {
+                log_internal_failure(None, &error);
+                return;
+            }
+        };
         let result = store.write_step(|store| {
             for socket in ended {
                 let (sql, id) = match &socket.pair.peer {
-                    PeerId::Device { device_id } if !self.devices.contains(device_id) => (
-                        "UPDATE devices SET last_seen_at = unixepoch() WHERE user_id = ?1 \
-                         AND device_id = ?2 AND (last_seen_at IS NULL \
-                         OR last_seen_at <= unixepoch() - 60)",
-                        device_id.as_str(),
-                    ),
-                    PeerId::Machine { machine_id } if socket.pair.listener()
-                        && !self.machines.contains(machine_id) => (
-                        "UPDATE machines SET last_connected_at = unixepoch() WHERE user_id = ?1 \
+                    PeerId::Device { device_id } if !self.devices.contains(device_id) => {
+                        if self.last_seen.insert(device_id.clone(), now).is_some() {
+                            continue;
+                        }
+                        (
+                            "UPDATE devices SET last_seen_at = ?3 WHERE user_id = ?1 \
+                          AND device_id = ?2 AND (last_seen_at IS NULL OR last_seen_at <= ?3 - 60)",
+                            device_id.as_str(),
+                        )
+                    }
+                    PeerId::Machine { machine_id }
+                        if socket.pair.listener() && !self.machines.contains(machine_id) =>
+                    {
+                        (
+                            "UPDATE machines SET last_connected_at = ?3 WHERE user_id = ?1 \
                          AND machine_id = ?2",
-                        machine_id.as_str(),
-                    ),
+                            machine_id.as_str(),
+                        )
+                    }
                     _ => continue,
                 };
-                store.execute(sql, &[SqlValue::Text(user.to_owned()), SqlValue::Text(id.to_owned())])?;
+                store.execute(
+                    sql,
+                    &[
+                        SqlValue::Text(user.to_owned()),
+                        SqlValue::Text(id.to_owned()),
+                        SqlValue::Integer(now.as_second()),
+                    ],
+                )?;
             }
             Ok::<_, AccountStoreError>(())
         });
@@ -92,6 +124,32 @@ impl Presence {
 }
 
 impl List {
+    fn machines(
+        &self,
+        store: &impl AccountStore,
+        user: &str,
+    ) -> Result<Vec<(ExportedMachine, Progress)>, AccountStoreError> {
+        let mut active = Vec::new();
+        for row in read_machines(store, user)? {
+            let applied = row
+                .applied_statement_head
+                .as_ref()
+                .and_then(|hash| self.positions.get(hash).copied());
+            let machine = row.export()?;
+            if let Some((key, enrolled)) = self.enrollments.get(&machine.machine_id)
+                && *key == machine.identity_key
+            {
+                let progress = Progress {
+                    machine_id: machine.machine_id.clone(),
+                    enrolled: *enrolled,
+                    applied,
+                };
+                active.push((machine, progress));
+            }
+        }
+        Ok(active)
+    }
+
     fn link(&self, row: &ExportedDevice) -> Result<&Link, AccountStoreError> {
         self.links
             .get(&row.device_id)
@@ -168,19 +226,56 @@ impl List {
     }
 }
 
-/// Require the device row to match the current key in the signed chain before opening a relay.
+/// The machine identities included when confirming a link. The registration must still
+/// match the latest trusted addition, including for an offline computer.
+pub(in crate::account) fn active_machines(
+    store: &impl AccountStore,
+    user: &str,
+) -> Result<Vec<ExportedMachine>, AccountStoreError> {
+    Ok(List::read(store, user)?
+        .machines(store, user)?
+        .into_iter()
+        .map(|(machine, _)| machine)
+        .collect())
+}
+
+/// The current signed relationship for a device row still shown on this account.
+#[derive(PartialEq, Eq)]
+pub(super) enum LinkState {
+    /// The device can still act on the account.
+    Active,
+    /// Only the card remains and can be forgotten.
+    Revoked,
+}
+
+/// Require the current signed key and revocation state to match the stored device.
+pub(super) fn link_state(
+    store: &impl AccountStore,
+    user: &str,
+    id: &DeviceId,
+) -> Result<Option<LinkState>, AccountStoreError> {
+    let Some(row) = read_devices(store, user)?
+        .into_iter()
+        .find(|row| row.device_id == *id)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        if List::read(store, user)?.link(&row)?.revoked.is_none() {
+            LinkState::Active
+        } else {
+            LinkState::Revoked
+        },
+    ))
+}
+
+/// Only a current, unrevoked link authorizes a device.
 pub(in crate::account) fn is_linked(
     store: &impl AccountStore,
     user: &str,
     id: &DeviceId,
 ) -> Result<bool, AccountStoreError> {
-    let Some(row) = read_devices(store, user)?
-        .into_iter()
-        .find(|row| row.device_id == *id)
-    else {
-        return Ok(false);
-    };
-    Ok(List::read(store, user)?.link(&row)?.revoked.is_none())
+    Ok(link_state(store, user, id)? == Some(LinkState::Active))
 }
 
 /// Resolve an acknowledgement in the same ordering used to show pending revocations.
@@ -214,23 +309,8 @@ pub(super) fn read_snapshot(
     let list = List::read(store, user)?;
     let mut machines = Vec::new();
     let mut progress = Vec::new();
-    for row in read_machines(store, user)? {
-        let applied = row
-            .applied_statement_head
-            .as_ref()
-            .and_then(|hash| list.positions.get(hash).copied());
-        let machine = row.export()?;
-        let Some((key, enrolled)) = list.enrollments.get(&machine.machine_id) else {
-            continue;
-        };
-        if *key != machine.identity_key {
-            continue;
-        }
-        progress.push(Progress {
-            machine_id: machine.machine_id.clone(),
-            enrolled: *enrolled,
-            applied,
-        });
+    for (machine, applied) in list.machines(store, user)? {
+        progress.push(applied);
         machines.push(MachineEntry {
             reachable: presence.machines.contains(&machine.machine_id),
             machine_id: machine.machine_id,
@@ -252,6 +332,11 @@ pub(super) fn read_snapshot(
                 }
             }
         }
+        let last_seen_at = presence
+            .last_seen
+            .get(&row.device_id)
+            .and_then(|at| WireInstant::from_timestamp(*at))
+            .or(row.last_seen_at);
         devices.push(DeviceEntry {
             connected: presence.devices.contains(&row.device_id),
             seen_in_two_places: presence.displaced.contains(&row.device_id),
@@ -259,7 +344,7 @@ pub(super) fn read_snapshot(
             name: row.name,
             platform: row.platform,
             app_version: row.app_version,
-            last_seen_at: row.last_seen_at,
+            last_seen_at,
             linked_at: row.linked_at,
             linked_by: link.signer.clone(),
             revoked_at: row.revoked_at,

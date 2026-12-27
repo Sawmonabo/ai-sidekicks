@@ -9,9 +9,9 @@ use sidekicks_contracts::relay::forwarding::Route;
 use sidekicks_contracts::trust_statement::TrustStatement;
 
 use super::snapshot::Presence;
-use super::{Change, Changes, DeviceUpdates};
+use super::{Change, DeviceUpdates};
 use crate::account::{AccountRoutes, RouteOutcome, settle};
-use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore};
+use crate::account_store::{AccountStoreError, SharedAccountStore};
 use crate::rate_limit::limiter::Clock;
 use crate::relay::{Admission, Connection, End, Outlet};
 use crate::server::router::ControlPlaneRefusal;
@@ -153,16 +153,6 @@ impl Connections {
     }
 }
 
-impl DeviceUpdates {
-    fn changed(&self, store: &impl AccountStore, user: &str, ended: &[Connection]) {
-        let presence = self.with_account(user, |account| account.connections.presence());
-        presence.note_ends(store, user, ended);
-        let mut changes = Changes::default();
-        changes.record(user, Change::Refresh);
-        self.publish(store, changes);
-    }
-}
-
 impl<S: SharedAccountStore, V, L> AccountRoutes<S, V, L> {
     /// Share the account writer and its live list, without sharing its keys.
     pub(crate) fn sockets(&self) -> Sockets<S> {
@@ -259,7 +249,7 @@ impl<S: SharedAccountStore> Sockets<S> {
                         let ended = updates.with_account(&user, |account| {
                             account.connections.open(&mut socket, outlet, now)
                         });
-                        updates.changed(store, &user, &ended);
+                        updates.publish(store, &user, vec![Change::Refresh], ended, clock);
                         socket
                     })
                 },
@@ -272,18 +262,24 @@ impl<S: SharedAccountStore> Sockets<S> {
     pub(crate) async fn disconnected(
         &self,
         user: String,
-        route: Route,
+        routes: impl IntoIterator<Item = Route> + Send + 'static,
     ) -> Result<(), AccountStoreError> {
         let updates = self.devices.clone();
+        let clock = self.clock;
         self.store
             .run_step_then(
                 |_| Ok(()),
                 move |store, ()| {
-                    let ended = updates.with_account(&user, |account| {
-                        account.connections.remove(route, End::Closed, End::Closed)
+                    let ended: Vec<_> = updates.with_account(&user, |account| {
+                        routes
+                            .into_iter()
+                            .flat_map(|route| {
+                                account.connections.remove(route, End::Closed, End::Closed)
+                            })
+                            .collect()
                     });
                     if !ended.is_empty() {
-                        updates.changed(store, &user, &ended);
+                        updates.publish(store, &user, vec![Change::Refresh], ended, clock);
                     }
                 },
             )
@@ -361,15 +357,17 @@ impl<S: SharedAccountStore> Sockets<S> {
             }
             objects
         });
+        // One publication for a read, even if it found several stale routes. A late
+        // close can only remove a route present before the read began.
+        let mut ended = Vec::new();
         for (object, routes) in current {
-            let live = crate::relay::worker::live(env, &object).await?;
-            for route in routes {
-                if !live.contains(route) {
-                    self.disconnected(user.to_owned(), route)
-                        .await
-                        .map_err(|error| worker::Error::RustError(error.to_string()))?;
-                }
-            }
+            let live = crate::relay::worker::live(env, &object).await?.routes();
+            ended.extend(routes.into_iter().filter(|route| !live.contains(route)));
+        }
+        if !ended.is_empty() {
+            self.disconnected(user.to_owned(), ended)
+                .await
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
         }
         Ok(())
     }

@@ -3,6 +3,8 @@
 //! comes with. A proof's `jti` is single-use while its `iat` window is open, recorded in
 //! `dpop_proof_jtis`.
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -16,7 +18,9 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::dpop::{DPOP_PROOF_ALGORITHM, DPOP_PROOF_HEADER_NAME, DPOP_PROOF_TYPE};
 use url::Url;
 
+use crate::account::AccountRoutes;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
+use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId};
 
 /// How far a proof's `iat` may sit from the control plane's clock either way, in seconds; a
 /// recorded `jti` is kept that long past its `iat`.
@@ -51,6 +55,55 @@ pub(crate) struct CheckedProof {
     pub(crate) jti: String,
     /// When the proof says it was made, in Unix seconds.
     pub(crate) issued_at: i64,
+}
+
+/// Token-bound account procedures spend this proof in the same transaction as
+/// their first read. Signed resource calls and OAuth forms have distinct challenges.
+pub(in crate::account) struct TokenProof(CheckedProof);
+
+impl<S: Sync, V: Sync, L: Sync> FromRequestParts<AccountRoutes<S, V, L>> for TokenProof {
+    type Rejection = ControlPlaneRefusal;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        routes: &AccountRoutes<S, V, L>,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = parts.extensions.get::<RequestId>();
+        let mut target = routes.read_settings(request_id)?.origin.clone();
+        target.set_path(parts.uri.path());
+        let now = (routes.clock)()
+            .map_err(|error| ControlPlaneRefusal::refuse_internal_failure(request_id, &error))?;
+        check_dpop_proof(
+            &parts.headers,
+            &parts.method,
+            &target,
+            now,
+            ProofForm::TokenRequest,
+        )
+        .map(Self)
+        .map_err(|_fault| Self::refuse())
+    }
+}
+
+impl TokenProof {
+    /// Recheck the window after receiving the body. Only the first transaction
+    /// gets the thumbprint, including when the request goes on to wait.
+    pub(in crate::account) fn spend(
+        self,
+        store: &impl AccountStore,
+        now: Timestamp,
+    ) -> crate::account::RouteOutcome<String> {
+        if self.0.issued_at.abs_diff(now.as_second()) > PROOF_WINDOW_SECONDS.unsigned_abs()
+            || !record_proof_jti(store, &self.0, now)?
+        {
+            return Ok(Err(Self::refuse()));
+        }
+        Ok(Ok(self.0.jkt))
+    }
+
+    pub(in crate::account) fn refuse() -> ControlPlaneRefusal {
+        ControlPlaneRefusal::Unauthenticated(AuthenticationFault::ProofInvalid)
+    }
 }
 
 /// Why a proof was refused; every one answers `auth.dpopMismatch`, which names none of them.

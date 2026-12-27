@@ -259,7 +259,11 @@ impl HostedSignIn {
 
     // Snapshot rows carry no authority. Fetch and apply the authenticated signed
     // continuation if the snapshot is newer, and skip an obsolete answer.
-    async fn confirm_head(self: &Arc<Self>, grant: &RemoteGrant, head: TrustStatementHash) -> bool {
+    pub(super) async fn confirm_head(
+        self: &Arc<Self>,
+        grant: &RemoteGrant,
+        head: TrustStatementHash,
+    ) -> bool {
         let service = Arc::clone(self);
         let grant = grant.clone();
         let cancel = grant.stop.child_token();

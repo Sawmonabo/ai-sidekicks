@@ -9,17 +9,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::account::methods::{ACCOUNT_NAME_JSON_BYTES, fits_token_reply};
-use crate::account::oauth::OAuthRequestUri;
+use crate::account::oauth::{OAuth32ByteValue, OAuthRequestUri};
+use crate::device::{AppVersion, LinkHost};
 use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
 use crate::session::id::UserId;
 use crate::trust_statement::{
-    ChallengeNonce, CoseAlgorithm, PasskeyId, PasskeyPublicKey, PlatformDescription,
-    TrustStatementHash,
+    ChallengeNonce, ChannelPublicKey, CoseAlgorithm, DeviceId, IdentityPublicKey, PasskeyId,
+    PasskeyPublicKey, PlatformDescription, TrustName, TrustStatementHash,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::WebAddress;
 use crate::wire::base64::Base64UrlText;
+use crate::wire::instant::WireInstant;
 use crate::wire::list::BoundedVec;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{BoundedText, FreeFormText, pattern_text};
@@ -361,12 +363,50 @@ pub struct WebAuthnRequestOptionsIssueRequest {
     pub statement_hash: Option<Never>,
 }
 
-/// A sign-in options issue: for a statement, for account creation's first passkey, or for a
+/// A new installation's proposed keys for a passkey sign-in. The account and
+/// current predecessor come from the issuer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PasskeyDeviceLink {
+    /// The new installation.
+    pub device_id: DeviceId,
+    /// Its public signing key.
+    pub identity_key: IdentityPublicKey,
+    /// Its public channel key.
+    pub channel_key: ChannelPublicKey,
+    /// The name to show on other installations.
+    pub name: TrustName,
+    /// The platform holding these keys.
+    pub platform: PlatformDescription,
+    /// The app that holds this device.
+    pub kind: LinkHost,
+    /// The version requesting the link.
+    pub app_version: AppVersion,
+    /// The instant the new installation will verify in the signed statement.
+    #[garde(dive)]
+    pub issued_at: WireInstant,
+    /// The DPoP key that must claim the sign-in.
+    pub proof_key_thumbprint: OAuth32ByteValue,
+}
+
+/// An unauthenticated request to sign the new device's enrollment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebAuthnDeviceLinkOptionsIssueRequest {
+    /// Facts for this new installation.
+    #[garde(dive)]
+    pub link: PasskeyDeviceLink,
+}
+
+/// A sign-in options issue for a device, statement, account creation's first passkey, or a
 /// sign-in on the sign-in page. An arm reads only its own members, so `{requestUri}` never reads as
 /// the first passkey's arm and `{}` never as a sign-in page's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum WebAuthnAuthenticationOptionsIssueRequest {
+    /// Link a phone or browser in the sign-in ceremony.
+    Link(#[garde(dive)] Box<WebAuthnDeviceLinkOptionsIssueRequest>),
     /// Account creation's first passkey.
     FirstPasskey(#[garde(dive)] WebAuthnFirstPasskeyOptionsIssueRequest),
     /// A sign-in on the sign-in page.
@@ -386,7 +426,15 @@ pub struct WebAuthnAuthenticationOptionsIssueResponse {
     pub origin: RelyingPartyText,
     /// The options.
     pub options: AuthenticationOptions,
-    /// With a `statementHash`, the nonce the challenge was made from: SHA-256(nonce ‖ hash).
+    /// Only on a device link, the predecessor needed to check the challenge.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "TrustStatementHash")]
+    pub previous_hash: Option<TrustStatementHash>,
+    /// With a statement, the nonce the challenge was made from: SHA-256(nonce ‖ hash).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -658,7 +706,7 @@ methods! {
             mutating: true,
             params: WebAuthnAuthenticationOptionsIssueRequest,
             result: WebAuthnAuthenticationOptionsIssueResponse,
-            refusals: [AccountSignInRequestExpired],
+            refusals: [AccountSignInRequestExpired, DeviceStatementRefused],
         },
         /// Verifies a sign-in and issues a token pair bound to the proof's key.
         WebAuthnAuthenticationVerify = mutation "webauthn.authentication.verify" {
@@ -701,6 +749,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WebAuthnPasskeyAdditionOptionsIssueRequest>(),
         Definition::read::<WebAuthnRegistrationOptionsIssueRequest>(),
         Definition::read::<WebAuthnRegistrationOptionsIssueResponse>(),
+        Definition::read::<PasskeyDeviceLink>(),
+        Definition::read::<WebAuthnDeviceLinkOptionsIssueRequest>(),
         Definition::read::<WebAuthnStatementOptionsIssueRequest>(),
         Definition::read::<WebAuthnFirstPasskeyOptionsIssueRequest>(),
         Definition::read::<WebAuthnRequestOptionsIssueRequest>(),

@@ -9,8 +9,6 @@ publish.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = [
-  # The linking digits of a device link.
-  "hkdf",
   # The statements the machine's identity key signs.
   "ed25519-dalek",
   # Sealing a push notice to a linked device's push key.

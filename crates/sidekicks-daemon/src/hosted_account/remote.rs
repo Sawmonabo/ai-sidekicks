@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::AppVersion;
+use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::machine::registration::{
@@ -20,13 +21,13 @@ use sidekicks_contracts::relay::negotiation::{
     RelayNegotiate, RelayNegotiationRequest, RelayNegotiationResponse,
 };
 use sidekicks_contracts::trust_statement::{
-    MachineIdentityKey, PlatformDescription, TrustStatementHash,
+    MachineIdentityKey, PlatformDescription, TrustStatement, TrustStatementHash,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
 use sidekicks_store::machine::hosted_account::HostedAccount;
 use sidekicks_store::machine::identity_key::{IdentityKeyError, MachineIdentity};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -38,8 +39,10 @@ use super::sign_out::SignOut;
 use super::{HostedSignIn, HostedSignInStart, Session};
 use crate::remote::channel::Peer;
 
+mod actions;
 mod call;
 mod feed;
+mod link;
 mod stream;
 
 pub(crate) use self::feed::DeviceFollower;
@@ -59,6 +62,8 @@ pub(crate) struct RemoteGrant {
     // Only the session's copy is authoritative. A caller's grant is a selection.
     head: Option<TrustStatementHash>,
     list: feed::DeviceList,
+    links: link::Links,
+    revocations: broadcast::Sender<Arc<TrustStatement>>,
 }
 
 impl RemoteGrant {
@@ -78,6 +83,8 @@ impl RemoteGrant {
             resources: TaskTracker::new(),
             head: None,
             list: feed::DeviceList::default(),
+            links: link::Links::default(),
+            revocations: broadcast::Sender::new(MAX_CALLS_IN_FLIGHT),
         })
     }
 
@@ -107,6 +114,7 @@ impl RemoteGrant {
     /// Terminate both access and all connections before sending a revoke.
     pub(super) fn end(self) -> TaskTracker {
         self.stop.cancel();
+        self.links.clear();
         self.peers.send_replace(Arc::default());
         self.resources.close();
         self.resources
@@ -240,6 +248,7 @@ impl HostedSignIn {
                 MachineRemoteControlUpdateRequest {
                     machine_id: grant.identity.machine_id.clone(),
                     enabled,
+                    expected_head: None,
                 },
             )
             .await?;

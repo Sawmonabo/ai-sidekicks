@@ -60,7 +60,9 @@ impl Subscription {
                 grant: active,
                 sender,
             });
-            account.connections.presence()
+            let mut presence = account.connections.presence();
+            presence.last_seen.clone_from(&account.last_seen);
+            presence
         });
         (
             Self {
@@ -134,7 +136,8 @@ impl Drop for Subscription {
     }
 }
 
-async fn wait(duration: Duration) {
+/// Wait for an account event deadline on either host.
+pub(in crate::account) async fn wait(duration: Duration) {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep(duration).await;
     #[cfg(target_arch = "wasm32")]

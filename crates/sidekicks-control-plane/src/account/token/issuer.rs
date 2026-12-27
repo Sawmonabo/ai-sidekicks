@@ -10,7 +10,10 @@ use pasetors::token::UntrustedToken;
 use pasetors::version4::V4;
 use pasetors::{Local, Public, local, public};
 use serde_json::json;
-use sidekicks_contracts::webauthn::ceremony::{AccessToken, RefreshToken};
+use sidekicks_contracts::session::id::UserId;
+use sidekicks_contracts::webauthn::ceremony::{
+    AccessToken, RefreshToken, WebAuthnAuthenticationVerifyResponse,
+};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
@@ -57,6 +60,17 @@ pub(crate) struct TokenPair {
     pub(crate) refresh_token: RefreshToken,
     /// The family both tokens name.
     pub(crate) family_id: String,
+}
+
+impl TokenPair {
+    /// The proof-bound sign-in both a linked installation and a passkey holder receive.
+    pub(in crate::account) fn grant(self, user_id: UserId) -> WebAuthnAuthenticationVerifyResponse {
+        WebAuthnAuthenticationVerifyResponse {
+            user_id,
+            access_token: self.access_token,
+            refresh_token: self.refresh_token,
+        }
+    }
 }
 
 /// Why a pair could not be issued; the caller reads only a 500.
@@ -132,33 +146,58 @@ impl TokenKeys {
     }
 }
 
+/// The enrollment a grant may use. A standalone passkey sign-in has neither.
+pub(in crate::account) enum FamilyOwner<'a> {
+    /// An enrolled service.
+    Machine(&'a str),
+    /// A linked device.
+    Device(&'a str),
+}
+
 /// Mints an access and refresh token for `user_id` bound to `jkt` at `now`, and writes the
 /// refresh token's family row inside the caller's step.
-pub(crate) fn issue_token_pair<S: AccountStore>(
+pub(in crate::account) fn issue_token_pair<S: AccountStore>(
     store: &S,
     keys: &TokenKeys,
     user_id: &str,
-    machine_id: Option<&str>,
+    owner: Option<FamilyOwner<'_>>,
     jkt: &str,
     now: Timestamp,
 ) -> Result<TokenPair, TokenIssueError> {
-    // A UUID's text is its lowercase hyphenated form.
+    let (family_id, refresh_jti) = open_family(store, user_id, owner, jkt, now)?;
+    mint_into_family(keys, user_id, jkt, &family_id, &refresh_jti, now)
+}
+
+/// Reserve a sign-in inside the enrollment transaction. A recipient can claim it
+/// with its proof key later without the signing client ever receiving a token.
+pub(in crate::account) fn open_family(
+    store: &impl AccountStore,
+    user_id: &str,
+    owner: Option<FamilyOwner<'_>>,
+    jkt: &str,
+    now: Timestamp,
+) -> Result<(String, String), AccountStoreError> {
+    let (machine_id, device_id) = match owner {
+        Some(FamilyOwner::Machine(id)) => (SqlValue::Text(id.to_owned()), SqlValue::Null),
+        Some(FamilyOwner::Device(id)) => (SqlValue::Null, SqlValue::Text(id.to_owned())),
+        None => (SqlValue::Null, SqlValue::Null),
+    };
     let family_id = mint_uuid_v7().to_string();
     let refresh_jti = mint_uuid_v7().to_string();
-    let pair = mint_into_family(keys, user_id, jkt, &family_id, &refresh_jti, now)?;
     store.execute(
         "INSERT INTO refresh_token_families (family_id, user_id, cnf_jkt, current_jti, \
-         issued_at, machine_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         issued_at, machine_id, device_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         &[
             SqlValue::Text(family_id.clone()),
             SqlValue::Text(user_id.to_owned()),
             SqlValue::Text(jkt.to_owned()),
-            SqlValue::Text(refresh_jti),
+            SqlValue::Text(refresh_jti.clone()),
             SqlValue::Integer(now.as_second()),
-            machine_id.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
+            machine_id,
+            device_id,
         ],
     )?;
-    Ok(pair)
+    Ok((family_id, refresh_jti))
 }
 
 /// Mints a new access token and a refresh token whose id is `refresh_jti` into the existing
@@ -172,10 +211,30 @@ pub(crate) fn mint_into_family(
     refresh_jti: &str,
     now: Timestamp,
 ) -> Result<TokenPair, TokenIssueError> {
-    let issued_at = write_instant(now);
+    mint_grant(
+        keys,
+        user_id,
+        jkt,
+        family_id,
+        refresh_jti,
+        &mint_uuid_v7().to_string(),
+        now,
+    )
+}
 
-    let access_jti = mint_uuid_v7().to_string();
-    let mut access = build_claims(user_id, jkt, &access_jti, family_id, &issued_at)?;
+/// Sign the exact grant. A pairing recovering a lost reply reuses both token
+/// ids and their issuance instant, including the original access deadline.
+pub(in crate::account) fn mint_grant(
+    keys: &TokenKeys,
+    user_id: &str,
+    jkt: &str,
+    family_id: &str,
+    refresh_jti: &str,
+    access_jti: &str,
+    now: Timestamp,
+) -> Result<TokenPair, TokenIssueError> {
+    let issued_at = write_instant(now);
+    let mut access = build_claims(user_id, jkt, access_jti, family_id, &issued_at)?;
     access.audience(TOKEN_AUDIENCE)?;
     access.expiration(&write_instant(now.checked_add(ACCESS_TOKEN_LIFETIME)?))?;
     access.add_additional("scope", ACCESS_TOKEN_SCOPE)?;

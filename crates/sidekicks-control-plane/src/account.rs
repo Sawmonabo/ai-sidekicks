@@ -14,10 +14,14 @@ use sidekicks_contracts::account::methods::{
     AccountChainOpen, AccountExport, AccountNameUpdate, AccountRead,
 };
 use sidekicks_contracts::account::sign_in::AccountDelete;
-use sidekicks_contracts::device::{DeviceStatementList, DeviceSubscribe};
+use sidekicks_contracts::device::{
+    DeviceForget, DeviceLinkCancel, DeviceLinkClaim, DeviceLinkConfirm, DeviceLinkRead,
+    DeviceLinkRedeem, DeviceLinkStart, DeviceRename, DeviceRevoke, DeviceStatementList,
+    DeviceSubscribe,
+};
 use sidekicks_contracts::machine::registration::{
-    MachineRegister, MachineRemoteControlRead, MachineRemoteControlUpdate,
-    MachineStatementAcknowledge,
+    MachineRegister, MachineRemoteControlRead, MachineRemoteControlUpdate, MachineRemove,
+    MachineRename, MachineStatementAcknowledge,
 };
 use sidekicks_contracts::method::Method;
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,6 +59,7 @@ pub(crate) mod client_metadata;
 mod delete;
 mod devices;
 mod export;
+mod link;
 mod machine;
 mod oauth;
 mod records;
@@ -76,6 +81,7 @@ pub struct AccountRoutes<S, V, L> {
     settings: Result<Arc<AccountSettings>, Arc<SettingError>>,
     clock: Clock,
     devices: devices::DeviceUpdates,
+    pairings: link::Waits,
 }
 
 /// A failure inside an account route, which its caller reads only as the logged 500.
@@ -117,6 +123,7 @@ impl<S, V, L> AccountRoutes<S, V, L> {
             verifier,
             authenticator_list,
             devices: devices::DeviceUpdates::default(),
+            pairings: link::Waits::default(),
             settings: settings.map(Arc::new).map_err(Arc::new),
             clock,
         }
@@ -172,6 +179,17 @@ where
         (_, machine_acknowledge),
         (_, device_subscribe),
         (_, negotiate),
+        (_, machine_rename),
+        (_, machine_remove),
+        (_, devices_rename),
+        (_, devices_revoke),
+        (_, devices_forget),
+        (_, link_start),
+        (_, link_redeem),
+        (_, link_read),
+        (_, link_confirm),
+        (_, link_cancel),
+        (_, link_claim),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -237,7 +255,33 @@ where
         .route(&machine_register, post(machine::register::<S, V, L>))
         .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
         .route(&device_subscribe, post(devices::subscribe::<S, V, L>))
-        .route(&negotiate, post(relay::negotiate::<S, V, L>));
+        .route(&negotiate, post(relay::negotiate::<S, V, L>))
+        .route(&machine_rename, post(machine::rename::<S, V, L>))
+        .route(&machine_remove, post(machine::remove::<S, V, L>))
+        .route(&devices_rename, post(devices::rename::<S, V, L>))
+        .route(&devices_revoke, post(devices::revoke::<S, V, L>))
+        .route(&devices_forget, post(devices::forget::<S, V, L>))
+        .route(
+            &link_start,
+            post(link::start::<S, V, L>).route_layer(count()),
+        )
+        .route(
+            &link_redeem,
+            post(link::redeem::<S, V, L>).route_layer(count()),
+        )
+        .route(&link_read, post(link::read::<S, V, L>).route_layer(count()))
+        .route(
+            &link_confirm,
+            post(link::confirm::<S, V, L>).route_layer(count()),
+        )
+        .route(
+            &link_cancel,
+            post(link::cancel::<S, V, L>).route_layer(count()),
+        )
+        .route(
+            &link_claim,
+            post(link::claim::<S, V, L>).route_layer(count()),
+        );
     #[cfg(not(target_arch = "wasm32"))]
     let router = router.route(
         &format!("{RELAY_CONNECT_PATH}{{pair}}"),
@@ -258,7 +302,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 23] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 34] {
     [
         (
             MethodFilter::POST,
@@ -307,6 +351,17 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 23] {
         ),
         (MethodFilter::POST, route_path::<DeviceSubscribe>()),
         (MethodFilter::POST, route_path::<RelayNegotiate>()),
+        (MethodFilter::POST, route_path::<MachineRename>()),
+        (MethodFilter::POST, route_path::<MachineRemove>()),
+        (MethodFilter::POST, route_path::<DeviceRename>()),
+        (MethodFilter::POST, route_path::<DeviceRevoke>()),
+        (MethodFilter::POST, route_path::<DeviceForget>()),
+        (MethodFilter::POST, route_path::<DeviceLinkStart>()),
+        (MethodFilter::POST, route_path::<DeviceLinkRedeem>()),
+        (MethodFilter::POST, route_path::<DeviceLinkRead>()),
+        (MethodFilter::POST, route_path::<DeviceLinkConfirm>()),
+        (MethodFilter::POST, route_path::<DeviceLinkCancel>()),
+        (MethodFilter::POST, route_path::<DeviceLinkClaim>()),
     ]
 }
 

@@ -23,6 +23,7 @@ use sidekicks_contracts::trust_statement::{
 };
 
 use crate::account::devices::Changes;
+use crate::account::machine;
 use crate::account::oauth::OAUTH_TOKEN_PATH;
 use crate::account::oauth::refusal::{OAuthFormPairs, OAuthRefusal, add_no_store, refuse_proof};
 use crate::account::settings::AccountSettings;
@@ -31,10 +32,10 @@ use crate::account::token::dpop_proof::{
     CheckedProof, ProofFault, ProofForm, check_dpop_proof, record_proof_jti,
 };
 use crate::account::token::issuer::{
-    TokenIssueError, issue_token_pair, open_refresh_token, read_access_token_lifetime,
+    FamilyOwner, TokenIssueError, issue_token_pair, open_refresh_token, read_access_token_lifetime,
 };
 use crate::account::token::refresh_family::{
-    FamilyRevokeReason, RefreshTrade, revoke_family, trade_refresh_token,
+    FamilyRevokeReason, RefreshTrade, end_sign_ins, revoke_family, trade_refresh_token,
 };
 use crate::account::user_record::read_user;
 use crate::account::webauthn::credential::read_credential;
@@ -189,14 +190,6 @@ struct PushedRequest {
     machine_added: Option<String>,
 }
 
-#[serde_as]
-#[derive(Deserialize)]
-struct MachineKey {
-    user_id: String,
-    #[serde_as(as = "serde_with::Bytes")]
-    public_key: Vec<u8>,
-}
-
 // The verifier awaits outside the transaction. The grant compares the signed row and chain
 // head again before it can append the verified statement.
 async fn verify_addition<S: SharedAccountStore, V: PasskeyVerifier, L>(
@@ -343,11 +336,8 @@ fn redeem_code<S: AccountStore>(
     } else if row.machine_added.is_some() {
         return refuse(OAuthErrorCode::InvalidGrant);
     }
-    let machines: Vec<MachineKey> = store.query(
-        "SELECT user_id, public_key FROM machines WHERE machine_id = ?1",
-        &[SqlValue::Text(row.machine_id.clone())],
-    )?;
-    let enrolled = machines.first();
+    let registered = machine::registered_key(store, &row.machine_id)?;
+    let enrolled = registered.as_ref();
     if enrolled.is_some_and(|machine| machine.user_id != user_id) {
         return refuse(OAuthErrorCode::InvalidGrant);
     }
@@ -377,32 +367,34 @@ fn redeem_code<S: AccountStore>(
         append_verified(store, changes, &user_id, head, &[statement.clone().into()])?;
     }
     if replacing {
-        end_old_sign_ins(store, changes, &user_id, &row.machine_id, now)?;
+        end_sign_ins(
+            store,
+            changes,
+            &user_id,
+            FamilyOwner::Machine(&row.machine_id),
+            FamilyRevokeReason::MachineKeyChanged,
+            now,
+        )?;
     }
     if replacing || enrolled.is_none() {
-        store.execute(
-            "INSERT INTO machines (machine_id, user_id, public_key, key_algorithm, name, \
-             platform, service_version, registered_at) \
-             VALUES (?1, ?2, ?3, 'ed25519', ?4, ?5, ?6, ?7) \
-             ON CONFLICT(machine_id) DO UPDATE SET public_key = excluded.public_key, \
-             platform = excluded.platform, service_version = excluded.service_version, \
-             remote_control = 0, applied_statement_head = NULL, forwarding_region = NULL",
-            &[
-                SqlValue::Text(row.machine_id.clone()),
-                SqlValue::Text(user_id.clone()),
-                SqlValue::Blob(row.identity_public_key),
-                SqlValue::Text(row.machine_name),
-                SqlValue::Text(row.platform),
-                SqlValue::Text(row.service_version),
-                SqlValue::Integer(now.as_second()),
-            ],
+        machine::enroll(
+            store,
+            &user_id,
+            &row.machine_id,
+            machine::Registration {
+                public_key: row.identity_public_key,
+                name: row.machine_name,
+                platform: row.platform,
+                version: row.service_version,
+            },
+            now,
         )?;
     }
     let pair = issue_token_pair(
         store,
         &settings.token_keys,
         &user_id,
-        Some(&row.machine_id),
+        Some(FamilyOwner::Machine(&row.machine_id)),
         &proof.jkt,
         now,
     )?;
@@ -423,34 +415,4 @@ fn redeem_code<S: AccountStore>(
         sidekicks_first_passkey: first_passkey,
         sidekicks_machine_added: addition,
     }))
-}
-
-fn end_old_sign_ins<S: AccountStore>(
-    store: &S,
-    changes: &mut Changes,
-    user_id: &str,
-    machine_id: &str,
-    now: Timestamp,
-) -> Result<(), AccountStoreError> {
-    #[derive(Deserialize)]
-    struct Family {
-        family_id: String,
-    }
-    let families: Vec<Family> = store.query(
-        "SELECT family_id FROM refresh_token_families WHERE user_id = ?1 AND machine_id = ?2",
-        &[
-            SqlValue::Text(user_id.to_owned()),
-            SqlValue::Text(machine_id.to_owned()),
-        ],
-    )?;
-    for family in families {
-        revoke_family(
-            store,
-            changes,
-            &family.family_id,
-            FamilyRevokeReason::MachineKeyChanged,
-            now,
-        )?;
-    }
-    Ok(())
 }

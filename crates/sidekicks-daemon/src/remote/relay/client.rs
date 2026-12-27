@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::gateway::{self, Frames, Input, Leg, Outgoing, Pending, Write};
 use super::{Channels, End, Relay, RelayError, Socket};
+use crate::hosted_account::RemoteGrant;
 use crate::remote::channel::{Channel, ChannelError, Peer, Received};
 use crate::remote::direct::{self, Command};
 
@@ -193,6 +194,7 @@ impl Destination {
 
     pub(super) async fn initialize(
         &self,
+        grant: &RemoteGrant,
         frames: Frames,
         writes: mpsc::Sender<Write>,
         commands: mpsc::Sender<Command>,
@@ -216,6 +218,7 @@ impl Destination {
             link: exposed.get_or_init(|| link),
             status: &self.status,
         };
+        let revoke = grant.follow_revocations(&self.rpc, link.link);
         self.status.send_modify(|status| {
             status.generation = status.generation.wrapping_add(1);
             status.state = State::Connected(initialized);
@@ -223,7 +226,7 @@ impl Destination {
         let setup = direct::offer(commands, self.rpc.clone(), link.link);
         tokio::select! {
             _ = link.link.ended() => {}
-            () = setup => {
+            () = async { tokio::join!(setup, revoke); } => {
                 link.link.ended().await;
             }
         }

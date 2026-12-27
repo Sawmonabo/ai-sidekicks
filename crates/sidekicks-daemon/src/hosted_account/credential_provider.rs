@@ -93,6 +93,9 @@ impl SignedCalls {
             && matches!(
                 refusal.code,
                 RefusalCode::DeviceStatementNotFound
+                    | RefusalCode::DeviceLinkExpired
+                    | RefusalCode::DevicePushRefused
+                    | RefusalCode::DeviceStatementRefused
                     | RefusalCode::MachineKeyChanged
                     | RefusalCode::MachinePermissionDenied
                     | RefusalCode::MachineRemoteControlOff

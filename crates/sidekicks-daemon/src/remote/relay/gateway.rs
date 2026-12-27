@@ -280,7 +280,7 @@ impl Connections<'_> {
                     }
                     Endpoint::Client(destination) => {
                         destination
-                            .initialize(frames, writes, commands, &exposed)
+                            .initialize(self.grant, frames, writes, commands, &exposed)
                             .await;
                     }
                 }

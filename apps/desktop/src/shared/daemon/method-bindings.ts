@@ -21,6 +21,8 @@ import {
   type ControlPlaneMethodDescriptors,
   type ControlPlaneMethodTypes,
   type DeviceControlPlaneMethodTypes,
+  type LinkComparison,
+  type StartedLink,
 } from "@ai-sidekicks/contracts/device";
 import type { MachineMethodTypes } from "@ai-sidekicks/contracts/machine/registration";
 import {
@@ -474,11 +476,15 @@ export type DaemonResult<MethodName extends RegisteredDaemonMethod> =
   WindowMethodTypes[MethodName]["result"];
 
 /**
- * The outer method returns the selected procedure's result. Its request alone
+ * Pairing details stay local. Other calls return the hosted result. The request
  * selects the permitted names; neither hosted table is callable by the window.
  */
 export type ControlPlaneResult<Procedure extends DaemonParams<"controlPlane.call">["procedure"]> =
-  (DeviceControlPlaneMethodTypes & MachineMethodTypes)[Procedure]["result"];
+  Procedure extends "device.link.start"
+    ? StartedLink
+    : Procedure extends "device.link.read"
+      ? LinkComparison
+      : (DeviceControlPlaneMethodTypes & MachineMethodTypes)[Procedure]["result"];
 
 /** Each callable method's generated descriptor: its name, its kind and whether it mutates. */
 export type DaemonMethodBindings = {

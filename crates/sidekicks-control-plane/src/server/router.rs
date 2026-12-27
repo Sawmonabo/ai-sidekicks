@@ -169,6 +169,15 @@ impl ControlPlaneRefusal {
         })
     }
 
+    /// Unavailable pairings disclose no pending or linked identities.
+    pub(crate) fn refuse_expired_link() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::DeviceLinkExpired,
+            message: "This link has expired. Make a new one on a device you have already linked."
+                .to_owned(),
+        })
+    }
+
     /// No statement in a refused append is stored.
     pub(crate) fn refuse_statement() -> Self {
         Self::Plain(PlainRefusal {

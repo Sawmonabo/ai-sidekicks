@@ -2,7 +2,7 @@
 //! forwarding namespace for the first request, so placement follows the actual machine.
 //! The account verifies the signed route both before placement and after socket acceptance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Body;
@@ -58,8 +58,12 @@ pub(crate) struct Live {
 
 impl Live {
     /// A read can retire only the exact prior route that the forwarder no longer owns.
-    pub(crate) fn contains(&self, route: Route) -> bool {
-        self.active.iter().any(|s| s.route == route) || self.opening.contains(&route)
+    pub(crate) fn routes(self) -> HashSet<Route> {
+        self.active
+            .into_iter()
+            .map(|s| s.route)
+            .chain(self.opening)
+            .collect()
     }
 }
 
@@ -272,7 +276,7 @@ pub(crate) async fn account(
 ) -> Result<Response> {
     if request.path() == DROP {
         let Disconnect { user, route } = request.json().await?;
-        return match routes.sockets().disconnected(user, route).await {
+        return match routes.sockets().disconnected(user, [route]).await {
             Ok(()) => Response::empty(),
             Err(error) => Response::try_from(
                 ControlPlaneRefusal::refuse_internal_failure(None, &error).into_response(),
