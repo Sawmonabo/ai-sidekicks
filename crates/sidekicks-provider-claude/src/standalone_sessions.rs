@@ -160,34 +160,30 @@ async fn read_standalone_sessions(
     Ok(sessions)
 }
 
-/// One optional activity read after a new transcript appears. A conflicting PID or
-/// session cannot name this pull. Never adopt an alternate id from the registry.
-pub(crate) async fn pull_ready(
+/// Check the pull's exact native owner. A missing listing cannot prove that
+/// a previously working session has stopped.
+pub(crate) async fn pull_activity(
     sources: &ClaudeSpawnSources,
     home: &ClaudeRegistryHome,
     pid: u32,
     requested: &str,
-) -> Result<bool, DriverError> {
+) -> Result<Option<StandaloneTerminalActivity>, DriverError> {
     let Ok(rows) = list_claude_agents(sources, home, ListPurpose::Activity).await else {
-        return Ok(false);
+        return Ok(None);
     };
-    let mut ready = false;
+    let mut found = None;
     for row in rows {
         let same_process = row.pid == Some(u64::from(pid));
         let same_session = row.session_id.as_deref() == Some(requested);
-        if same_process && same_session {
-            ready = matches!(
-                read_activity(row.status.or(row.state), row.waiting_for),
-                StandaloneTerminalActivity::Idle
-                    | StandaloneTerminalActivity::WaitingOnPerson { .. }
-            );
+        if same_process && same_session && found.is_none() {
+            found = Some(read_activity(row.status.or(row.state), row.waiting_for));
         } else if same_process && row.session_id.is_some() || same_session && row.pid.is_some() {
             return Err(DriverError::Internal(
                 "Claude Code reported a different owner for the local copy.".into(),
             ));
         }
     }
-    Ok(ready)
+    Ok(found)
 }
 
 // One run of the list on `home`, ended past its time bound.

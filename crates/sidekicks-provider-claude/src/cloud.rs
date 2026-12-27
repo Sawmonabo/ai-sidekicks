@@ -22,10 +22,12 @@ use sidekicks_provider::cloud::{
     CloudEntitlement, CloudOperation, CloudPrompt, CloudSessions, CloudSubmission, CloudTarget,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::StandaloneTerminalActivity;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
+use sidekicks_std::retry::waits::retry_wait;
 
 use crate::DESCRIPTOR;
 use crate::live_sessions::ClaudeRegistryHome;
@@ -287,16 +289,17 @@ impl Pull<'_> {
         command: &mut CloudCommand,
     ) -> Result<Option<PullSnapshot>, DriverError> {
         let mut previous = None;
-        let mut checked = false;
-        let mut ready = false;
+        let mut pid = command.process_id;
+        let mut working = 0usize;
+        let mut ready = None;
         let mut stable = 0;
         let mut ended = false;
         loop {
-            let check = tokio::time::sleep(Duration::from_secs(1));
+            let check = tokio::time::sleep(retry_wait(working.saturating_sub(1)));
             tokio::pin!(check);
             loop {
                 tokio::select! {
-                    more = command.next(), if !ended => if !more { ended = true; },
+                    more = command.next(), if !ended => if !more { ended = true; break; },
                     () = &mut check => break,
                 }
             }
@@ -305,31 +308,47 @@ impl Pull<'_> {
                 if ended {
                     return Ok(None);
                 }
+                ready = None;
                 previous = None;
                 continue;
             }
             if previous == Some(snapshot) {
                 stable += 1;
-                if ready || ended || stable >= 2 {
+                if ended
+                    || ready == Some(snapshot)
+                    || (pid.is_none() && working == 0 && stable >= 2)
+                {
                     return Ok(Some(snapshot));
                 }
             } else {
                 stable = 0;
-            }
-            if !checked
-                && !ended
-                && let Some(pid) = command.process_id
-            {
-                checked = true;
-                ready = crate::standalone_sessions::pull_ready(
-                    self.sources,
-                    self.home,
-                    pid,
-                    self.requested,
-                )
-                .await?;
+                ready = None;
             }
             previous = Some(snapshot);
+            // A positive working report blocks adoption until an explicit transition
+            // or exit. Do not repeat an unsupported or unavailable activity command.
+            if !ended && let Some(process) = pid {
+                match crate::standalone_sessions::pull_activity(
+                    self.sources,
+                    self.home,
+                    process,
+                    self.requested,
+                )
+                .await?
+                {
+                    Some(
+                        StandaloneTerminalActivity::Idle
+                        | StandaloneTerminalActivity::WaitingOnPerson { .. },
+                    ) => {
+                        ready = Some(snapshot);
+                        working = 0;
+                    }
+                    Some(StandaloneTerminalActivity::Working) => {
+                        working = working.saturating_add(1)
+                    }
+                    None | Some(StandaloneTerminalActivity::Reported { .. }) => pid = None,
+                }
+            }
         }
     }
 }
