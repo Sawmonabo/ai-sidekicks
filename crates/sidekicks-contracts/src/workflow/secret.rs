@@ -246,10 +246,9 @@ workflow_secret_place! {
 }
 
 workflow_secret_place! {
-    /// The `workflow.secret.create` input: the daemon seals `secretValue` in the keychain before it
-    /// writes the record, so a keychain that cannot take it leaves no record. A `name` that breaks
-    /// the rule is refused with `workflow.secret.nameInvalid`, one the place already holds with
-    /// `workflow.secret.nameTaken`.
+    /// The `workflow.secret.create` input. A hidden removal intent covers the keychain item until
+    /// the daemon seals and verifies `secretValue`, then publishes the record. An invalid `name`
+    /// receives `workflow.secret.nameInvalid`, a duplicate receives `workflow.secret.nameTaken`.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(
         tag = "scope",
@@ -267,8 +266,8 @@ workflow_secret_place! {
     }
 }
 
-/// The `workflow.secret.update` input: a new value for one secret, sealed before the record's
-/// change is written.
+/// The `workflow.secret.update` input. The daemon seals and verifies the replacement under a fresh
+/// opaque key, then selects it and retires the previous key together. The secret keeps its id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

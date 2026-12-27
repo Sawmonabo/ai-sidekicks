@@ -851,13 +851,13 @@ interface WorkflowSecretListResponse {
   secrets: WorkflowSecretSummary[];
 }
 
-// WorkflowSecretCreate — workflow.secret.create. Seals a new secret's value in its store, then
-// commits its record, so a record never names a value its store does not hold. It answers with the
+// WorkflowSecretCreate — workflow.secret.create. A hidden removal intent covers the new item
+// until the daemon seals and verifies its value. It then publishes the record and returns the
 // new secret's `WorkflowSecretSummary`.
 type WorkflowSecretCreateRequest = { name: string; secretValue: string } & WorkflowSecretPlace;
 
-// WorkflowSecretUpdate — workflow.secret.update. Replaces a secret's value, sealed in its store
-// before the record's change commits.
+// WorkflowSecretUpdate — workflow.secret.update. Seals and verifies a replacement under a fresh
+// opaque key, then selects it and retires the old key atomically. The secretId stays the same.
 interface WorkflowSecretUpdateRequest {
   secretId: WorkflowSecretId;
   secretValue: string;

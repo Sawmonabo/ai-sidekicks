@@ -8,7 +8,7 @@
 /// A keychain service the daemon files items under; each feature that keeps a secret has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeychainService {
-    /// The workflow secrets' values, each under its secret's id.
+    /// Workflow secret values, each under an opaque key that changes on replacement.
     WorkflowSecrets,
     /// The write-probe-read-delete check's item, under a fresh account each start.
     Probe,
