@@ -4,7 +4,8 @@
 //! message's words, which stay in the sending session's own events. No table refers to `sessions`:
 //! the purge deletes a session's rows before its directory row.
 
-use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_store::database::schema::{SESSION_EVENTS_TABLE, SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
 
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
@@ -17,6 +18,7 @@ pub fn schema_parts() -> SchemaParts {
 }
 
 fn messaging_schema_sql() -> String {
+    let results = SessionEventType::WorkflowResultsPosted.as_str();
     let wait_forms = sql_list_of_every::<AgentToolWait>();
     format!(
         "
@@ -135,15 +137,24 @@ CREATE TABLE session_reminders (
 CREATE INDEX idx_session_reminders_due ON session_reminders(due_at);
 CREATE INDEX idx_session_reminders_session ON session_reminders(session_id);
 
--- Only the provider-facing outcome, never the message itself. Acknowledging a batch through
--- its last sequence leaves later arrivals for the next boundary.
+-- A tool outcome or a link to a posted result. Its summary and files stay in the event.
 CREATE TABLE session_delivery_notes (
-  sequence    INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id  TEXT NOT NULL,
-  note        TEXT NOT NULL
+  sequence           INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id         TEXT NOT NULL,
+  note               TEXT,
+  workflow_event_id  TEXT UNIQUE REFERENCES {SESSION_EVENTS_TABLE}(id) ON DELETE CASCADE,
+  CHECK ((note IS NULL) <> (workflow_event_id IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_session_delivery_notes ON session_delivery_notes(session_id, sequence);
+
+-- Enqueue only an original post. A copy names its source through causation_id.
+CREATE TRIGGER trg_workflow_result_delivery AFTER INSERT ON {SESSION_EVENTS_TABLE}
+WHEN NEW.type = '{results}' AND NEW.causation_id IS NULL
+BEGIN
+  INSERT INTO session_delivery_notes (session_id, workflow_event_id)
+  VALUES (NEW.session_id, NEW.id);
+END;
 "
     )
 }

@@ -529,9 +529,7 @@ impl DaemonProcess {
                 .start(self.work_stop.clone())
                 .map_err(crate::daemon::process::jobs::JobScheduleError::from)?;
         }
-        // The recovery pass's resumes are the first spawns and need the route, so the start waits
-        // here for the key; a stop asked meanwhile ends the wait and the start, and the release
-        // aborts the read.
+        // Recovery needs the route on its first spawn. A stop releases the key read.
         let tool_server_key = {
             let key_read = self
                 .tool_server_key_read
@@ -551,8 +549,12 @@ impl DaemonProcess {
         self.tool_server_key_read = None;
         let session = self.session.insert(inputs.session);
         let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
-        // Before the socket and the recovery pass, whose resumes are the first spawns.
         let session_messages = inputs.session_messages;
+        // Restore prompt context before any recovered turn can take it.
+        session_messages
+            .recover_notes()
+            .await
+            .map_err(DaemonStartError::SessionMessages)?;
         providers
             .ports
             .session_message_readings
@@ -824,8 +826,7 @@ impl DaemonProcess {
             () = self.work_stop.cancelled() => {}
         }
         self.check_stop("waiting for the providers' first reads")?;
-        // After the first reads too: a settle reads each provider's config, which may start its
-        // service. It runs in the background and never holds the start.
+        // Settle in the background after the first reads because a config read can start a service.
         mcp_mutations.settle_pending();
         mcp_owed_sign_outs.start_settle();
         // After the first reads, so each provider's read joins what its start runs.

@@ -192,6 +192,28 @@ CREATE TABLE session_open_sends (
 CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);
 CREATE INDEX idx_open_sends_target ON session_open_sends(target_session_id);
 
+-- A delivery outcome or conversion note can reach a tool boundary. A workflow result
+-- belongs to the next lead prompt. Neither kind starts a turn. Acknowledgment removes
+-- just the rows accepted at that boundary, including after delivery resumes on restart.
+CREATE TABLE session_delivery_notes (
+  sequence           INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id         TEXT NOT NULL,
+  note               TEXT,
+  workflow_event_id  TEXT UNIQUE REFERENCES session_events(id) ON DELETE CASCADE,
+  CHECK ((note IS NULL) <> (workflow_event_id IS NULL))
+) STRICT;
+
+CREATE INDEX idx_session_delivery_notes ON session_delivery_notes(session_id, sequence);
+
+-- The original post queues its own id in the same transaction. A fork names its source
+-- in causation_id, so the copy never queues another delivery.
+CREATE TRIGGER trg_workflow_result_delivery AFTER INSERT ON session_events
+WHEN NEW.type = 'workflow.results.posted' AND NEW.causation_id IS NULL
+BEGIN
+  INSERT INTO session_delivery_notes (session_id, workflow_event_id)
+  VALUES (NEW.session_id, NEW.id);
+END;
+
 -- What each session waits on: one row per awaited session of one waiting call, so the call is
 -- answered or woken at the first of them to finish or need the person, and still is after a restart.
 CREATE TABLE session_waits (

@@ -11,10 +11,19 @@ use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::contract::error::DriverError;
 
+/// Where the lead can accept context without starting another turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryBoundary {
+    /// A new message can also take workflow results posted to the session.
+    Prompt,
+    /// A running turn may collect send receipts but never consume a posted workflow result.
+    Tool,
+}
+
 /// The sender's outstanding delivery results, claimed by one turn boundary. Dropping an
 /// unaccepted batch leaves it available to a later boundary.
 pub struct DeliveryNotes<'a> {
-    /// The tool's own result words, in delivery order.
+    /// The result words and any posted files, in delivery order.
     pub text: String,
     /// Run only after the provider takes the notes. A failed receipt is a storage error.
     pub acknowledge: BoxFuture<'a, Result<(), DriverError>>,
@@ -180,12 +189,13 @@ pub trait SessionMessageReadingPublisher: Send + Sync {
     ) -> BoxFuture<'_, Result<SessionInboxRoute, DriverError>>;
 
     /// Whether this session has delivery results to collect at its next boundary.
-    fn has_notes(&self, session_id: SessionId) -> bool;
+    fn has_notes(&self, session_id: SessionId, boundary: DeliveryBoundary) -> bool;
 
     /// Claim this session's pending results, failing if they cannot be read.
     fn take_notes(
         &self,
         session_id: SessionId,
+        boundary: DeliveryBoundary,
     ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>>;
 
     /// Take one reading without blocking the provider's stream.

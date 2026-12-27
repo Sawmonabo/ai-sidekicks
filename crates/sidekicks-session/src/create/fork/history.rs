@@ -283,10 +283,13 @@ impl Prefix {
                 );
             }
         }
+        // Copied workflow posts belong to the transcript only. Their original session
+        // alone can still owe the result to its provider.
         if matches!(
             kind,
             SessionEventType::AgentRunRecoveryStepsAdded
                 | SessionEventType::AgentRunRecoveryResolved
+                | SessionEventType::WorkflowResultsPosted
         ) {
             envelope
                 .causation_id

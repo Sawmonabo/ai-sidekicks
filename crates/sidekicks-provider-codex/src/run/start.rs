@@ -25,7 +25,9 @@ use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt, Message
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
-use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReadingPublisher;
+use sidekicks_provider::port::session_message_reading_publisher::{
+    DeliveryBoundary, SessionMessageReadingPublisher,
+};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -446,13 +448,14 @@ impl CodexRunStart {
             .readings
             .as_ref()
             .and_then(|port| port.port());
-        let notes = match readings.filter(|port| port.has_notes(session_id)) {
-            Some(port) => port
-                .take_notes(session_id)
-                .await
-                .map_err(CodexError::Driver)?,
-            None => None,
-        };
+        let notes =
+            match readings.filter(|port| port.has_notes(session_id, DeliveryBoundary::Prompt)) {
+                Some(port) => port
+                    .take_notes(session_id, DeliveryBoundary::Prompt)
+                    .await
+                    .map_err(CodexError::Driver)?,
+                None => None,
+            };
         let mut send = self.begin_turn(hold, inbound, begin, deadline).await?;
         let params = send
             .params

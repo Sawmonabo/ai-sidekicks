@@ -11,7 +11,7 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::session_messages::{SessionMessageKind, SessionWaitEnd};
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
+    DeliveryBoundary, DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
     SessionMessageReadingPublisher,
 };
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -87,8 +87,8 @@ pub(crate) struct SessionMessageService {
     pub(crate) waits: SessionWaitStore,
     pending: PendingCalls,
     notes: notes::PendingNotes,
-    // Mark notes only after the conversion commits, even if the requester has disconnected.
-    _conversions: FollowerAttachment,
+    // Advertise new context only after the event and its pending note commit together.
+    _delivery_notes: FollowerAttachment,
     incoming: broadcast::Sender<SessionId>,
     own: Weak<Self>,
 }
@@ -131,14 +131,21 @@ impl SessionMessageService {
             arming: Mutex::new(()),
             pending: PendingCalls::default(),
             notes: notes::PendingNotes::default(),
-            _conversions: {
+            _delivery_notes: {
                 let messages: Weak<Self> = own.clone();
                 database.followers.follow_all(move |event| {
-                    if event.envelope.event_type() == SessionEventType::SessionConverted
+                    let kind = event.envelope.event_type();
+                    let boundary = if kind == SessionEventType::WorkflowResultsPosted {
+                        DeliveryBoundary::Prompt
+                    } else if kind == SessionEventType::SessionConverted
                         && event.envelope.payload().contains_key("note")
-                        && let Some(messages) = messages.upgrade()
                     {
-                        messages.notes.mark(event.envelope.session_id());
+                        DeliveryBoundary::Tool
+                    } else {
+                        return Ok(());
+                    };
+                    if let Some(messages) = messages.upgrade() {
+                        messages.notes.mark(event.envelope.session_id(), boundary);
                     }
                     Ok(())
                 })
@@ -155,7 +162,6 @@ impl SessionMessageService {
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.restore_inboxes()?;
-        self.recover_notes().await?;
         self.recover_waits().await?;
         self.recover_sends().await?;
         self.recover_deliveries().await?;
@@ -277,18 +283,19 @@ impl SessionMessageReadingPublisher for SessionMessageService {
         })
     }
 
-    fn has_notes(&self, session_id: SessionId) -> bool {
-        self.notes.has(session_id)
+    fn has_notes(&self, session_id: SessionId, boundary: DeliveryBoundary) -> bool {
+        self.notes.has(session_id, boundary)
     }
 
     fn take_notes(
         &self,
         session_id: SessionId,
+        boundary: DeliveryBoundary,
     ) -> futures::future::BoxFuture<
         '_,
         Result<Option<DeliveryNotes<'_>>, sidekicks_provider::driver::contract::error::DriverError>,
     > {
-        Box::pin(self.claim_notes(session_id))
+        Box::pin(self.claim_notes(session_id, boundary))
     }
 
     fn publish(&self, reading: SessionMessageReading) {

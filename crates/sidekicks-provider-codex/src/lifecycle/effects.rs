@@ -12,6 +12,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_provider::port::plan::{ProviderPlan, mint_plan_id};
 use sidekicks_provider::port::question::ProviderQuestion;
+use sidekicks_provider::port::session_message_reading_publisher::DeliveryBoundary;
 
 use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::CodexFrameEffects;
@@ -180,14 +181,14 @@ impl CodexDriverParts {
         let Some(port) = self.ports.session_message_readings.port() else {
             return;
         };
-        if self.independent_agent.is_some() || !port.has_notes(session_id) {
+        if self.independent_agent.is_some() || !port.has_notes(session_id, DeliveryBoundary::Tool) {
             return;
         }
         let port = Arc::clone(port);
         let slots = Arc::clone(&self.slots);
         self.tasks.spawn(async move {
             let send = async {
-                let Some(notes) = port.take_notes(session_id).await? else {
+                let Some(notes) = port.take_notes(session_id, DeliveryBoundary::Tool).await? else {
                     return Ok(());
                 };
                 let inbound = slots.require_live(session_id)?;

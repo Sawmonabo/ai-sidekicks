@@ -2,6 +2,8 @@
 
 use std::error::Error;
 
+use sidekicks_provider::port::session_message_reading_publisher::DeliveryBoundary;
+
 use super::ClaudeDeliveryStream;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::pause::ClaudeHookAnswer;
@@ -17,11 +19,16 @@ impl ClaudeDeliveryStream {
         hook_event_name: &'static str,
     ) {
         let session_id = live.session_id;
+        let boundary = if hook_event_name == "UserPromptSubmit" {
+            DeliveryBoundary::Prompt
+        } else {
+            DeliveryBoundary::Tool
+        };
         let port = self.dependencies.session_message_readings.port();
-        let notes = match port
-            .filter(|port| live.spawn_bound_legs.agent.is_none() && port.has_notes(session_id))
-        {
-            Some(port) => match port.take_notes(session_id).await {
+        let notes = match port.filter(|port| {
+            live.spawn_bound_legs.agent.is_none() && port.has_notes(session_id, boundary)
+        }) {
+            Some(port) => match port.take_notes(session_id, boundary).await {
                 Ok(notes) => notes,
                 Err(error) => {
                     tracing::error!(
