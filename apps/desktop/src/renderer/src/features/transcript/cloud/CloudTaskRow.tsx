@@ -11,6 +11,7 @@ import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRes
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
+import { OpenPageAction } from "../components/OpenPageAction.js";
 import { CloudTasksContext, cloudTaskFeeds } from "./CloudTasksProvider.js";
 import "./CloudTaskRow.css";
 
@@ -115,19 +116,12 @@ export function CloudTaskRow({
       <div className="meridian-cloud-task__line">
         <AnnouncedLine element="span" words={words} politeness="polite" />
         {url === undefined ? null : (
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            onClick={() => {
-              void bridge.native
-                .openExternal(url)
-                .catch(() =>
-                  setFailure({ revision: view?.revision, message: "Couldn't open the task page" }),
-                );
-            }}
-          >
-            Open on {new URL(url).hostname}
-          </button>
+          <OpenPageAction
+            key={taskId}
+            address={url}
+            label={`Open on ${new URL(url).hostname}`}
+            failure="Couldn't open the task page"
+          />
         )}
       </div>
       {applied?.outcome !== "partial" ? null : (

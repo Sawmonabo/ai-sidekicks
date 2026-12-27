@@ -1,7 +1,6 @@
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
-import { useState } from "react";
 import type { AgentRunStepLimitReachedPayload } from "@ai-sidekicks/contracts/session/controls/events";
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { TranscriptAction } from "../../components/TranscriptAction.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -23,7 +22,7 @@ export function LimitAction({
     return session === undefined ? null : <ContinueRun event={limit.event} session={session} />;
   const { kind, sessionId } = limit;
   return (
-    <LimitButton
+    <TranscriptAction
       label="Raise limit"
       act={async () => {
         paneOpenRequests.request({
@@ -34,44 +33,6 @@ export function LimitAction({
         return undefined;
       }}
     />
-  );
-}
-
-/** Keep one limit action unavailable while it runs and announce a refusal in place. */
-export function LimitButton({
-  label,
-  act,
-  first = false,
-  disabled = false,
-}: {
-  readonly label: string;
-  readonly act: () => Promise<string | undefined>;
-  readonly first?: boolean;
-  readonly disabled?: boolean;
-}): React.JSX.Element {
-  const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<string>();
-  return (
-    <>
-      {!first && " · "}
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={pending || disabled}
-        onClick={() => {
-          setPending(true);
-          setFailure(undefined);
-          void act()
-            .then(setFailure)
-            .finally(() => setPending(false));
-        }}
-      >
-        {label}
-      </button>
-      {failure === undefined ? null : (
-        <AnnouncedLine element="span" words={failure} politeness="assertive" />
-      )}
-    </>
   );
 }
 
@@ -87,7 +48,7 @@ function ContinueRun({
   const run = useSessionEntity(session, { kind: "run", id: event.runId });
   if (run?.state !== "interrupted" || run.runFacts?.isRewound) return null;
   return (
-    <LimitButton
+    <TranscriptAction
       label="Continue"
       disabled={locked}
       act={async () => {

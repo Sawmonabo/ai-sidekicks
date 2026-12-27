@@ -9,7 +9,8 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { useUsageResets } from "#renderer/services/provider-accounts/hooks/useUsageResets.js";
 import { WorkspaceEmail } from "../../components/WorkspaceLimitActions.js";
 import type { SystemMessageContent } from "../content.js";
-import { LimitButton } from "./LimitAction.js";
+import { OpenPageAction } from "../../components/OpenPageAction.js";
+import { TranscriptAction } from "../../components/TranscriptAction.js";
 
 /** The current notice owns its original payer and labels even when another account is selected. */
 export function UsageActions({
@@ -30,7 +31,7 @@ export function UsageActions({
         </Fragment>
       ))}
       {card.canContinue && (
-        <LimitButton
+        <TranscriptAction
           first={card.actions.length === 0}
           label="Continue with Luna Reserve"
           disabled={locked}
@@ -56,22 +57,10 @@ function UsageAction({
   readonly account: ProviderUsageAccount;
   readonly action: UsageLimitAction;
 }): ReactNode {
-  const bridge = usePlatformBridge();
   switch (target.action) {
     case "open":
       return (
-        <LimitButton
-          first
-          label={label}
-          act={async () => {
-            try {
-              await bridge.native.openExternal(target.address);
-              return undefined;
-            } catch {
-              return "Couldn't open the page";
-            }
-          }}
-        />
+        <OpenPageAction address={target.address} label={label} failure="Couldn't open the page" />
       );
     case "notify":
       return <WorkspaceEmail account={account} kind={target.kind} label={label} />;
