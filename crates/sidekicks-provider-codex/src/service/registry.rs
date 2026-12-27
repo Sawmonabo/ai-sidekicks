@@ -620,6 +620,8 @@ impl CodexServiceRegistry {
                 .collect();
             (all, unpublished)
         };
+        // Wake receipts waiting for a terminal whose service is currently absent.
+        self.terminal_membership.send_replace(());
         // Only after closing admission can a retirement safely leave its marked drain.
         self.dependencies.drains.call_off();
         let live_stops = join_all(services.iter().map(|service| {

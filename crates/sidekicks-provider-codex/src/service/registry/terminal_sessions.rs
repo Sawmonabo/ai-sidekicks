@@ -94,6 +94,29 @@ impl CodexServiceRegistry {
         })
     }
 
+    /// Wait for the same qualified terminal home, even after a failed start
+    /// removed its service. Listening first covers replacement during lookup.
+    pub(crate) async fn await_terminal_owner(
+        &self,
+        reference: SessionId,
+        thread: &str,
+    ) -> Option<Arc<CodexService>> {
+        loop {
+            let changed = self.when_terminal_sessions_change();
+            if self.lock().is_shutting_down {
+                return None;
+            }
+            if let Ok(Some((service, _))) = self
+                .terminal_service_for_thread(reference.text().as_str(), Some(thread))
+                .await
+                && service.watch_availability().reads_up()
+            {
+                return Some(service);
+            }
+            changed.await;
+        }
+    }
+
     /// Match the caller before consulting any thread named by the request.
     /// An original still draining may answer. An unpublished replacement may not.
     pub(crate) fn hook_service(

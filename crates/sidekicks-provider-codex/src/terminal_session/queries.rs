@@ -137,24 +137,45 @@ impl TerminalSessionQueries for CodexDriver {
             {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             }
-            let (service, thread) = terminal_service(
-                self,
-                &reference.to_string(),
-                recorded.as_ref().map(|turn| turn.conversation.as_str()),
-            )
-            .await?;
-            Ok(super::receipts::TerminalReceipt {
-                registry: Arc::clone(&self.registry),
+            let selected = self
+                .registry
+                .terminal_service_for_thread(
+                    reference.text().as_str(),
+                    recorded.as_ref().map(|turn| turn.conversation.as_str()),
+                )
+                .await?;
+            let registry = Arc::clone(&self.registry);
+            let readings = Arc::clone(&self.ports.session_message_readings);
+            let receipt = move |service, thread, observed| super::receipts::TerminalReceipt {
+                registry,
                 service,
                 thread,
                 message: message.to_string(),
                 prompt,
                 known: None,
-                observed: recorded.map(|turn| turn.turn),
-                readings: Arc::clone(&self.ports.session_message_readings),
+                observed,
+                readings,
+            };
+            if let Some((service, thread)) = selected {
+                return Ok(receipt(service, thread, recorded.map(|turn| turn.turn))
+                    .read()
+                    .await);
             }
-            .read()
-            .await)
+            if let Some(turn) = recorded {
+                // A missing service cannot block recovery of the remaining sends.
+                let registry = Arc::clone(&self.registry);
+                self.parts()?.tasks.spawn(async move {
+                    if let Some(service) = registry
+                        .await_terminal_owner(reference, &turn.conversation)
+                        .await
+                    {
+                        let pending = receipt(service, turn.conversation, Some(turn.turn));
+                        let first = pending.read().await;
+                        pending.publish(first, None, &pending.service.dependencies().tasks);
+                    }
+                });
+            }
+            Ok(SessionMessageReceipt::Unconfirmed)
         }
         .boxed()
     }

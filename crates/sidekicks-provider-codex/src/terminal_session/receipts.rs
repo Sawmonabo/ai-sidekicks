@@ -45,9 +45,11 @@ impl TerminalReceipt {
         }
         self.service.dependencies().tasks.spawn(async move {
             loop {
-                tokio::select! {
-                    () = availability.changed() => {}
-                    () = changes.next_of(&watch.thread) => {}
+                if watch.service.is_serving() {
+                    tokio::select! {
+                        () = availability.changed() => {}
+                        () = changes.next_of(&watch.thread) => {}
+                    }
                 }
                 match availability.rest().await {
                     CodexServiceRest::Up => {}
@@ -55,18 +57,14 @@ impl TerminalReceipt {
                     CodexServiceRest::Unanswered(_) => continue,
                     CodexServiceRest::ShutDown => return,
                     CodexServiceRest::Down => {
+                        let reference = watch.service.conversation_reference(&watch.thread);
                         let Some(next) = watch
                             .registry
-                            .home_service(&watch.service.home().codex_home)
+                            .await_terminal_owner(reference, &watch.thread)
+                            .await
                         else {
                             return;
                         };
-                        if Arc::ptr_eq(&next, &watch.service)
-                            || next.conversation_reference(&watch.thread)
-                                != watch.service.conversation_reference(&watch.thread)
-                        {
-                            return;
-                        }
                         watch.service = next;
                         availability = watch.service.watch_availability();
                         changes = watch
