@@ -339,11 +339,22 @@ export class HostedPage {
     const sequence = ++this.#capture;
     const placement = this.#placement;
     if (!placement || this.#closed || placement.address.visible === null) return undefined;
-    const tools = this.#dock === undefined ? undefined : this.contents.devToolsWebContents;
+    const dock = this.#dock;
+    const tools = dock === undefined ? undefined : this.contents.devToolsWebContents;
     const part = this.#pageBounds();
     const bounds = this.#view.getBounds();
+    const fitted = forMarks ? this.debugger.fitted : undefined;
+    const zoom = this.contents.getZoomFactor();
+    // capturePage uses coordinates relative to the inspected contents. Its dock and
+    // any unused space around an emulated viewport are outside the marks image.
+    const crop = fitted && {
+      x: 0,
+      y: 0,
+      width: Math.max(1, Math.round(fitted.width * fitted.scale)),
+      height: Math.max(1, Math.round(fitted.height * fitted.scale)),
+    };
     const [page, inspector] = await Promise.all([
-      this.contents.capturePage(),
+      this.contents.capturePage(crop),
       tools?.capturePage().catch((error: unknown) => {
         if (!forMarks) throw error;
         this.#options.onFailure("Couldn’t capture the page’s developer tools.");
@@ -353,8 +364,19 @@ export class HostedPage {
     if (sequence !== this.#capture || this.#placement?.window !== placement.window)
       return undefined;
     if (page.isEmpty()) throw new Error("The page hasn’t painted yet.");
-    const size = page.getSize();
-    const zoom = this.contents.getZoomFactor();
+    const latest = forMarks ? this.debugger.fitted : undefined;
+    const current = this.#view.getBounds();
+    if (
+      forMarks &&
+      (zoom !== this.contents.getZoomFactor() ||
+        fitted?.width !== latest?.width ||
+        fitted?.height !== latest?.height ||
+        fitted?.scale !== latest?.scale ||
+        this.#dock !== dock ||
+        current.width !== bounds.width ||
+        current.height !== bounds.height)
+    )
+      return undefined;
     const image = page.toPNG();
     const docked =
       inspector !== undefined &&
@@ -369,10 +391,12 @@ export class HostedPage {
     this.hold(!forMarks);
     return {
       image,
-      width: size.width / zoom,
-      height: size.height / zoom,
-      page: viewport,
-      ...(docked ? { tools: inspector.toPNG() } : {}),
+      width: fitted?.width ?? part.width / zoom,
+      height: fitted?.height ?? part.height / zoom,
+      page: crop
+        ? { ...viewport, width: crop.width / bounds.width, height: crop.height / bounds.height }
+        : viewport,
+      ...(docked ? { tools: { image: inspector.toPNG(), bounds: inspectorBounds(viewport) } } : {}),
     };
   }
 
@@ -442,6 +466,13 @@ async function pageMayHaveSelection(contents: WebContents): Promise<boolean> {
   } finally {
     clearTimeout(expire);
   }
+}
+
+function inspectorBounds(page: PreviewBounds): PreviewBounds {
+  if (page.x > 0) return { x: 0, y: 0, width: page.x, height: 1 };
+  if (page.width < 1 && page.height >= page.width)
+    return { x: page.width, y: 0, width: 1 - page.width, height: 1 };
+  return { x: 0, y: page.height, width: 1, height: 1 - page.height };
 }
 
 function rounded(bounds: PreviewBounds, scale: number): Rectangle {

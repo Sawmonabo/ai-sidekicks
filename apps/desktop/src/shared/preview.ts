@@ -57,7 +57,10 @@ export interface PreviewPicture {
   readonly width: number;
   readonly height: number;
   readonly page: PreviewBounds;
-  readonly tools?: Uint8Array;
+  readonly tools?: {
+    readonly image: Uint8Array;
+    readonly bounds: PreviewBounds;
+  };
 }
 
 /** The local browser bridge owns placement, focus and captures. Navigation belongs to the service. */

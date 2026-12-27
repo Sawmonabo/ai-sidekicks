@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   PREVIEW_MARK_SNAPSHOT_NOT_HELD_CODE,
   type PreviewPage,
@@ -15,6 +15,7 @@ import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
+import { markedPicture } from "../marks.js";
 import type { NativePage } from "./useNativePage.js";
 import type { PreviewPaneActs } from "./usePreviewPaneActs.js";
 
@@ -66,12 +67,26 @@ export function usePageMarks(
       staging.current = undefined;
     };
   }, [session, pageId]);
-  const finish = (): void => {
+  const { act } = native;
+  const { refuseLocally } = acts;
+  const finish = useCallback(() => {
     setTool(undefined);
-    void native.act("resume").catch(() => {
-      acts.refuseLocally("preview-unavailable", "Couldn’t resume this page.");
+    void act("resume").catch(() => {
+      refuseLocally("preview-unavailable", "Couldn’t resume this page.");
     });
-  };
+  }, [act, refuseLocally]);
+  const stagedId = sheet?.staged?.artifactId;
+  useEffect(() => {
+    if (!stagedId || busy) return;
+    const expected = ticket.current;
+    return session.composerRequests.onAttachmentRemoved(stagedId, () => {
+      // A revision drops its predecessor while this pane already owns a newer send.
+      if (ticket.current !== expected) return;
+      editing.current = undefined;
+      setSheet(undefined);
+      if (tool) finish();
+    });
+  }, [session, stagedId, busy, tool, finish, setSheet]);
   const resume = (): void => {
     // Escape is claimed while a send is pending. Keep its ticket so the next edit replaces
     // the attachment that send creates. A focused note may disappear without a blur.
@@ -175,10 +190,13 @@ export function usePageMarks(
             return undefined;
           }
         }
+        const element = native.root.current;
+        if (!element) throw new Error("The page is unavailable.");
+        const image = await markedPicture(element, picture, marks);
         const reply = await callDaemon(bridge, "preview.mark.send", {
           sessionId,
           pageId: source,
-          image: picture.image,
+          image,
           address,
           width: Math.round(picture.width),
           snapshotGeneration: generation,

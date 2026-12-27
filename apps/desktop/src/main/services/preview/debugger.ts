@@ -713,6 +713,13 @@ export class PageDebugger {
     };
   }
 
+  /** The capture shares the exact scale used to fit the agent's viewport and its input. */
+  public get fitted(): { width: number; height: number; scale: number } | undefined {
+    const { size } = this.conditions;
+    if (!this.#held || !size || size.width <= 0 || size.height <= 0) return undefined;
+    return { ...size, scale: this.#held.scale };
+  }
+
   get held(): boolean {
     return this.#held !== undefined;
   }

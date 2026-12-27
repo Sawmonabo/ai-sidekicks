@@ -1,13 +1,13 @@
 import "./Marks.css";
 import { useCallback, useState, useRef } from "react";
-import { getStroke } from "perfect-freehand";
 import {
   PREVIEW_MARK_NOTE_MAX_LEN,
   type PreviewMark,
   type PreviewPoint,
 } from "@ai-sidekicks/contracts/preview/methods";
-import type { PreviewPicture } from "#shared/preview.js";
+import type { PreviewBounds, PreviewPicture } from "#shared/preview.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { anchor, drawSheet } from "../marks.js";
 import type { PageMarks } from "../hooks/usePageMarks.js";
 import { AddressLineButton } from "./AddressLineButton.js";
 
@@ -58,30 +58,13 @@ export function MarksOverlay({
   const { page, tools, image } = picture;
   return (
     <div className="meridian-preview-sheet" style={!tool ? { pointerEvents: "none" } : undefined}>
-      <div
-        className="meridian-preview-sheet__page"
-        style={{
-          left: percent(page.x),
-          top: percent(page.y),
-          width: percent(page.width),
-          height: percent(page.height),
-        }}
-      >
+      <div className="meridian-preview-sheet__page" style={positioned(page)}>
         <FrozenImage bytes={image} />
         {sheet && tool ? <Drawing marks={marks} sheet={sheet} tool={tool} /> : null}
       </div>
       {tools ? (
-        <div
-          className="meridian-preview-sheet__tools"
-          style={
-            page.x > 0
-              ? { width: percent(page.x), top: 0, left: 0 }
-              : page.width < 1 && page.height >= page.width
-                ? { left: percent(page.width), top: 0 }
-                : { top: percent(page.height), left: 0 }
-          }
-        >
-          <FrozenImage bytes={tools} />
+        <div className="meridian-preview-sheet__tools" style={positioned(tools.bounds)}>
+          <FrozenImage bytes={tools.image} />
         </div>
       ) : null}
       {sheet && tool ? (
@@ -121,6 +104,15 @@ function FrozenImage({ bytes }: { readonly bytes: Uint8Array }): React.JSX.Eleme
     [bytes],
   );
   return <img ref={show} alt="" draggable={false} />;
+}
+
+function positioned(bounds: PreviewBounds): React.CSSProperties {
+  return {
+    left: percent(bounds.x),
+    top: percent(bounds.y),
+    width: percent(bounds.width),
+    height: percent(bounds.height),
+  };
 }
 
 function percent(fraction: number): string {
@@ -170,14 +162,14 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
   const path = useRef<PreviewPoint[]>([]);
   const [sketch, setSketch] = useState<PreviewMark | undefined>();
   const [selected, select] = useState<number | undefined>();
-  const point = (event: React.PointerEvent<SVGSVGElement>): PreviewPoint => {
+  const point = (event: React.PointerEvent<HTMLCanvasElement>): PreviewPoint => {
     const box = event.currentTarget.getBoundingClientRect();
     return {
       x: Math.max(0, Math.min(width, ((event.clientX - box.left) * width) / box.width)),
       y: Math.max(0, Math.min(height, ((event.clientY - box.top) * height) / box.height)),
     };
   };
-  const draw = (event: React.PointerEvent<SVGSVGElement>): PreviewMark | undefined => {
+  const draw = (event: React.PointerEvent<HTMLCanvasElement>): PreviewMark | undefined => {
     const [start] = path.current;
     if (!start) return undefined;
     const end = point(event);
@@ -203,7 +195,7 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
         marks.color ?? (sketch?.kind === "stroke" ? sketch.color : colorOf(event.currentTarget)),
     };
   };
-  const finish = (event: React.PointerEvent<SVGSVGElement>): void => {
+  const finish = (event: React.PointerEvent<HTMLCanvasElement>): void => {
     if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
     const mark = draw(event);
     path.current = [];
@@ -214,12 +206,14 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
   };
   return (
     <>
-      <svg
+      <canvas
+        ref={(canvas) => {
+          if (canvas)
+            drawSheet(canvas, sheet.picture, sketch ? [...sheet.marks, sketch] : sheet.marks);
+        }}
         className="meridian-preview-sheet__drawing"
         role="img"
         aria-label="Page marks"
-        viewBox={`0 0 ${width} ${height}`}
-        preserveAspectRatio="none"
         onPointerDown={(event) => {
           if (marks.busy || !event.isPrimary || event.button !== 0) return;
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -234,20 +228,15 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
           path.current = [];
           setSketch(undefined);
         }}
-      >
-        {sheet.marks.map((mark, index) => (
-          <Shape key={index} mark={mark} />
-        ))}
-        {sketch ? <Shape mark={sketch} /> : null}
-      </svg>
+      />
       {sheet.marks.map((mark, index) => {
-        const position =
-          mark.kind === "comment" ? mark.point : mark.kind === "box" ? mark.rect : mark.points[0];
+        const position = anchor(mark);
         const open = index === selected;
         return (
           <div
             key={index}
             className="meridian-preview-sheet__pin"
+            data-stroke={mark.kind === "stroke"}
             style={{ left: percent(position.x / width), top: percent(position.y / height) }}
           >
             {mark.kind === "stroke" ? null : (
@@ -294,23 +283,4 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
       })}
     </>
   );
-}
-
-function Shape({ mark }: { readonly mark: PreviewMark }): React.JSX.Element | null {
-  if (mark.kind === "box")
-    return (
-      <rect
-        {...mark.rect}
-        fill="none"
-        stroke="currentColor"
-        strokeDasharray="6 3"
-        strokeWidth={2}
-      />
-    );
-  if (mark.kind === "comment") return null;
-  const outline = getStroke(
-    mark.points.map((point) => [point.x, point.y]),
-    { size: 5 },
-  );
-  return <polygon points={outline.map((point) => point.join(",")).join(" ")} fill={mark.color} />;
 }

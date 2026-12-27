@@ -329,6 +329,21 @@ export class ComposerRequests {
     return this.#waitingHandBacks.length > 0 || owner?.hasDraft() === true;
   }
 
+  /** A staged sheet belongs to this draft only until its exact chip leaves it. */
+  public onAttachmentRemoved(id: string, release: () => void): (() => void) | undefined {
+    const draft = this.#draft;
+    if (!draft?.hasAttachment(id)) {
+      release();
+      return undefined;
+    }
+    const stop = draft.subscribe(() => {
+      if (draft.hasAttachment(id)) return;
+      stop();
+      release();
+    });
+    return stop;
+  }
+
   /** Retry only the save, and only while the draft still holds that exact attachment. */
   public retryAttachmentSave(
     id: string,
@@ -395,6 +410,7 @@ export class ComposerRequests {
 }
 
 interface SessionDraftOwner {
+  readonly subscribe: (listener: () => void) => () => void;
   readonly restoreMessage: ComposerRequestHandlers["returnToDraft"];
   readonly hasDraft: ComposerRequestHandlers["hasDraft"];
   readonly hasAttachment: ComposerRequestHandlers["hasAttachment"];

@@ -22,8 +22,12 @@
   position: absolute;
   display: flex;
   align-items: center;
-  transform: translate(-20%, -50%);
+  transform: translate(-50%, -50%);
   gap: var(--meridian-space-1);
+}
+.meridian-preview-sheet__pin[data-stroke="false"] button + button {
+  position: absolute;
+  inset-inline-start: calc(100% + var(--meridian-space-1));
 }
 .meridian-preview-sheet__pin button {
   border-radius: 50%;

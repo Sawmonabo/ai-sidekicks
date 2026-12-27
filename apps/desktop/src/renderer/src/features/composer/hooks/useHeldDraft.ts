@@ -68,6 +68,7 @@ export function sessionComposition(
     sessionStore.composerRequests.holdDraft({
       restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
       hasAttachment: (id) => heldDraft.hasAttachment(id),
+      subscribe: heldDraft.subscribe,
       hasDraft: () => hasDraft(heldDraft, staging),
       dispose: () => heldDraft.dispose(),
     });
