@@ -99,7 +99,6 @@ impl SearchConfig {
         connection: &CodexAppServerConnection,
         parent: &str,
         provider: Option<&str>,
-        role: Role,
     ) -> Result<bool, CodexError> {
         if self.disabled || matches!(provider, Some("gcp" | "amazon-bedrock-runtime")) {
             return Ok(true);
@@ -108,7 +107,6 @@ impl SearchConfig {
         if !provider
             .is_some_and(|id| id == OPENAI_PROVIDER_ID || self.standalone_providers.contains(id))
             || !self.standalone
-            || matches!(role, Role::UnnamedDefault)
         {
             return Ok(false);
         }
@@ -172,42 +170,52 @@ impl SearchGuard {
 
     // A full V1 fork rejects a role. V2 applies an explicit role on either
     // kind of fork, and applies an implicit default only with no history.
-    async fn spawning(
+    async fn restricts_spawn(
         &self,
         proxy: &CodexProxy,
         parent: &str,
         args: &Value,
-    ) -> Result<Option<Role>, CodexError> {
+    ) -> Result<bool, CodexError> {
         if args["fork_context"] == true {
-            return Ok(None);
+            return Ok(false);
         }
         if let Some(role) = args["agent_type"]
             .as_str()
             .map(str::trim)
             .filter(|r| !r.is_empty())
         {
-            return Ok(self.roles.contains(role).then_some(Role::Named));
+            return Ok(self.roles.contains(role));
         }
-        if !self.roles.contains(DEFAULT_ROLE) || !implicit_v1_default(args) {
-            return Ok(None);
+        if !self.roles.contains(DEFAULT_ROLE) {
+            return Ok(false);
         }
-        // V1 ignores extra arguments, so a task name alone cannot prove a V2 fork.
-        if !args["task_name"].is_string() {
-            return Ok(Some(Role::UnnamedDefault));
+        let v1 = implicit_v1_default(args);
+        // V2 accepts a null legacy fork flag as omitted. V1 requires a boolean
+        // when present and ignores task_name, so only consult the switch for
+        // requests whose interpretation can differ.
+        if !args["task_name"].is_string() || !args["fork_context"].is_null() {
+            return Ok(v1);
+        }
+        let v2 = args["fork_turns"]
+            .as_str()
+            .is_some_and(|fork| fork.trim().eq_ignore_ascii_case("none"));
+        if v1 == v2 {
+            return Ok(v1);
         }
         let connection = proxy
             .live_service()
             .ok_or_else(changed_route)?
             .connection()?;
-        if read_feature_switch(&connection, Some(parent.to_owned()), "multi_agent_v2").await?
-            != Some(true)
-        {
-            return Ok(Some(Role::UnnamedDefault));
-        }
-        Ok(args["fork_turns"]
-            .as_str()
-            .is_some_and(|fork| fork.trim().eq_ignore_ascii_case("none"))
-            .then_some(Role::Named))
+        // An unknown version cannot rule out the restricted default.
+        Ok(
+            match read_feature_switch(&connection, Some(parent.to_owned()), "multi_agent_v2")
+                .await?
+            {
+                Some(true) => v2,
+                Some(false) => v1,
+                None => true,
+            },
+        )
     }
 
     fn for_settings(settings: &CodexThreadSettings) -> Option<Self> {
@@ -273,12 +281,6 @@ impl CodexProxy {
     }
 }
 
-/// Only named roles have a tool list on the later standalone search hook.
-enum Role {
-    Named,
-    UnnamedDefault,
-}
-
 /// The names Codex serializes for PreToolUse, after namespace flattening.
 pub(crate) enum SearchCall {
     Spawn,
@@ -335,18 +337,14 @@ impl SearchCheck {
             .as_deref()
             .and_then(|raw| read_codex_object::<Value>(raw.get()))
             .ok_or_else(unavailable)?;
-        let role = if matches!(call, SearchCall::Spawn) {
-            let Some(role) = self
+        if matches!(call, SearchCall::Spawn)
+            && !self
                 .guard
-                .spawning(&self.proxy, &input.thread_id, &args)
+                .restricts_spawn(&self.proxy, &input.thread_id, &args)
                 .await?
-            else {
-                return Ok(None);
-            };
-            role
-        } else {
-            Role::Named
-        };
+        {
+            return Ok(None);
+        }
         let service = self.proxy.live_service().ok_or_else(changed_route)?;
         let connection = service.connection()?;
         let mut parent = &input.thread_id;
@@ -393,7 +391,7 @@ impl SearchCheck {
         let allowed = self
             .guard
             .config
-            .permits(&connection, parent, provider.as_deref(), role)
+            .permits(&connection, parent, provider.as_deref())
             .await?;
         if !self.proxy.is_live() {
             return Err(changed_route());
@@ -452,7 +450,6 @@ pub(in crate::session) async fn prepare_helper_resume(
                 connection,
                 helper.spawned_by.as_deref().ok_or_else(unavailable)?,
                 helper.model_provider.as_deref(),
-                Role::Named,
             )
             .await?
         {
