@@ -98,7 +98,20 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
           )}
         </SettingsFact>
       </dl>
-      {refusal && <InlineRefusal code={refusal.code} detail={refusal.detail} />}
+      {refusal &&
+        (value ? (
+          <InlineRefusal code={refusal.code} detail={refusal.detail} />
+        ) : (
+          <div {...settingsControlAnchor(RUNTIME_CONTROLS.cacheCheck, "self")}>
+            <InlineRefusal
+              isQuiet
+              code={refusal.code}
+              detail="Couldn't load package cache usage"
+              attempt={refusal}
+              onTryAgain={refresh}
+            />
+          </div>
+        ))}
       {pending ? (
         <AnnouncedLine element="p" words="Waiting for an install to finish…" politeness="polite" />
       ) : confirm ? (
@@ -125,14 +138,16 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
         </>
       ) : (
         <div className="meridian-settings-page__actions">
-          <Button
-            {...settingsControlAnchor(RUNTIME_CONTROLS.cacheCheck)}
-            className="meridian-action-button"
-            disabled={disabled}
-            onClick={refresh}
-          >
-            {RUNTIME_CONTROLS.cacheCheck.label}
-          </Button>
+          {(value || !refusal) && (
+            <Button
+              {...settingsControlAnchor(RUNTIME_CONTROLS.cacheCheck)}
+              className="meridian-action-button"
+              disabled={disabled}
+              onClick={refresh}
+            >
+              {RUNTIME_CONTROLS.cacheCheck.label}
+            </Button>
+          )}
           {CACHE_CHOICES.map((choice) => (
             <Button
               {...settingsControlAnchor(choice)}

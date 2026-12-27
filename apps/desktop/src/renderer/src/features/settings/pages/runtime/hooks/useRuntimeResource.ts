@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -19,7 +19,7 @@ export interface RuntimeResource<Reading, Change> {
   readonly refusal?: Refusal | undefined;
   readonly pending?: Change | undefined;
   readonly isReading: boolean;
-  readonly refresh: () => void;
+  readonly refresh: (() => void) | undefined;
   /** A control with its own refusal row can claim the failure of this press. */
   readonly save: (change: Change, onRefused?: (failure: Refusal) => void) => Promise<boolean>;
 }
@@ -91,15 +91,14 @@ function useRuntimeResource<Reading, Change>(
 ): RuntimeResource<Reading, Change> {
   const bridge = usePlatformBridge();
   const latch = useGenerationLatch();
-  const [revision, setRevision] = useState(0);
   const [pending, setPending] = useState<Change>();
   const [failure, setFailure] = useState<Refusal>();
-  const { value, publish } = useSubjectRead<DaemonReply<Reading>, DaemonReply<Reading> | undefined>(
-    bridge,
-    String(revision),
-    (_, signal) => read(signal),
-    { unsettled: () => undefined, settled: (answer) => answer },
-  );
+  const {
+    reply: value,
+    publish,
+    refresh,
+    retry,
+  } = useDaemonRead(read, 0, { subject: bridge, key: "runtime" });
   async function save(change: Change, onRefused?: (failure: Refusal) => void): Promise<boolean> {
     if (value?.status !== "served") return false;
     const claim = latch.claim(bridge, "save");
@@ -124,12 +123,15 @@ function useRuntimeResource<Reading, Change>(
     refusal: value?.status === "refused" ? value.refusal : failure,
     pending,
     isReading: value === undefined,
-    refresh: () => {
-      if (pending === undefined) {
-        setFailure(undefined);
-        setRevision((current) => current + 1);
-      }
-    },
+    refresh:
+      value?.status === "served"
+        ? () => {
+            if (pending === undefined) {
+              setFailure(undefined);
+              refresh();
+            }
+          }
+        : retry,
     save,
   };
 }

@@ -21,6 +21,8 @@ export function useDaemonRead<Value>(
   readonly retry: (() => void) | undefined;
   /** An edit or focus change can call for a fresh read at any time. */
   readonly refresh: () => void;
+  /** A write that returned the entire resource can replace this visit's reading. */
+  readonly publish: (answer: Extract<DaemonReply<Value>, { status: "served" }>) => void;
 } {
   const clock = useClock();
   const [attempt, setAttempt] = useState(0);
@@ -28,7 +30,7 @@ export function useDaemonRead<Value>(
   const subject = read === undefined ? CLOSED : (address?.subject ?? read);
   const key = structuralKey([address?.key ?? "", String(attempt)]);
   const { value: attempts } = useSubjectScopedState(subject, key, () => new ReadRetries(clock));
-  const { value } = useSubjectRead<DaemonReply<Value>, DaemonReply<Value> | undefined>(
+  const { value, publish } = useSubjectRead<DaemonReply<Value>, DaemonReply<Value> | undefined>(
     subject,
     key,
     (_key, signal) => read?.(signal),
@@ -42,5 +44,10 @@ export function useDaemonRead<Value>(
     },
     revision,
   );
-  return { reply: value, retry: attempts.standing === "spent" ? refresh : undefined, refresh };
+  return {
+    reply: value,
+    retry: attempts.standing === "spent" ? refresh : undefined,
+    refresh,
+    publish,
+  };
 }

@@ -147,6 +147,7 @@ export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): R
       )}
       {refusal && (
         <InlineRefusal
+          isQuiet
           code={refusal.code}
           detail={refusedActWords("load settings", refusal)}
           attempt={refusal}

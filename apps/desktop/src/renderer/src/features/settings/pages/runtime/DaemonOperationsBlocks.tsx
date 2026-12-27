@@ -149,12 +149,8 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
         <section className="meridian-settings-page__block">
           <h3 className="meridian-settings-page__section-head">Reported status</h3>
           {statusRegion}
-          {reading.phase === "read" ? (
-            <DamagedSessions
-              status={reading.status}
-              context={props.context}
-              onDelete={checkAgain}
-            />
+          {reading.kind === "loaded" ? (
+            <DamagedSessions status={reading.value} context={props.context} onDelete={checkAgain} />
           ) : null}
         </section>
       ) : null}
@@ -240,42 +236,42 @@ function renderStatusRegion(
   clockLocale: string,
   showsSecretsNotice: boolean,
 ): ReactNode {
-  switch (reading.phase) {
-    case "reading":
+  switch (reading.kind) {
+    case "not-loaded":
       return (
         <LoadingNotice clock={clock} placement="block" title={UNREPORTED_DAEMON_NOTICE.title} />
       );
-    case "read":
+    case "loaded":
       return (
         <>
           <dl className="meridian-settings-page__facts">
             <SettingsFact term="Reported state">
-              <ReportedState status={reading.status} clock={clock} locale={clockLocale} />
+              <ReportedState status={reading.value} clock={clock} locale={clockLocale} />
             </SettingsFact>
             <SettingsFact term="Processor">
               {renderUsageReading(
-                reading.status.processor === null
+                reading.value.processor === null
                   ? undefined
                   : {
-                      figure: formatPercent(reading.status.processor.percent / 100),
-                      exactValue: formatExactPercent(reading.status.processor.percent),
-                      readAt: reading.status.processor.readAt,
+                      figure: formatPercent(reading.value.processor.percent / 100),
+                      exactValue: formatExactPercent(reading.value.processor.percent),
+                      readAt: reading.value.processor.readAt,
                     },
                 clockLocale,
               )}
             </SettingsFact>
             <SettingsFact term="Memory">
               {renderUsageReading(
-                reading.status.memory === null
+                reading.value.memory === null
                   ? undefined
                   : formatMemoryUsage(
-                      reading.status.memory.residentBytes,
-                      reading.status.memory.readAt,
+                      reading.value.memory.residentBytes,
+                      reading.value.memory.readAt,
                     ),
                 clockLocale,
               )}
             </SettingsFact>
-            {renderServiceNotices(reading.status, showsSecretsNotice)}
+            {renderServiceNotices(reading.value, showsSecretsNotice)}
           </dl>
           <p className="meridian-settings-page__aside">
             Everything above is read from the service and is not edited here.
@@ -286,9 +282,10 @@ function renderStatusRegion(
     case "failed":
       return (
         <InlineRefusal
+          isQuiet
           code={reading.refusal.code}
           detail={NOT_ANSWERING_MESSAGE}
-          onTryAgain={checkAgain}
+          onTryAgain={reading.retryStanding === "spent" ? checkAgain : undefined}
           attempt={reading.refusal}
         />
       );

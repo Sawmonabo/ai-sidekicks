@@ -7,17 +7,17 @@
 //
 // What stales that reading is declared here as a thing that happened, never a clock: a
 // supervisor transition, a control this page dispatched settling, or the person pressing
-// `Check again`. Each goes to the reading's own `requestRead`. Nothing polls.
+// `Check again`. Each refresh shares one scheduler and its bounded retries. Nothing polls.
 
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
-import type { RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { DaemonConnection } from "#shared/daemon/status-topic.js";
 import {
-  DaemonStatusRead,
+  daemonStatusRead,
   type DaemonOperations,
   type DaemonStatusReading,
 } from "../daemon-status-read.js";
@@ -60,15 +60,10 @@ export function useDaemonStatus(
   const { value: statusRead } = useSubjectScopedResource(
     operations,
     DAEMON_STATUS_KEY,
-    () => new DaemonStatusRead(operations.readStatus, clock),
+    () => daemonStatusRead(operations, clock),
     CONTROLLER_DISPOSAL,
   );
-  const subscribe = useCallback(
-    (onChange: () => void) => statusRead.subscribe(onChange),
-    [statusRead],
-  );
-  const readSnapshot = useCallback(() => statusRead.reading, [statusRead]);
-  const reading = useSyncExternalStore(subscribe, readSnapshot, readSnapshot);
+  const reading = usePushDrivenRead(statusRead);
 
   const connectionKind = freshness.connection.kind;
   const { settledControlCount } = freshness;
@@ -77,29 +72,21 @@ export function useDaemonStatus(
   useEffect(() => {
     const previous = askedFor.current;
     askedFor.current = { statusRead, connectionKind, settledControlCount };
-    statusRead.requestRead(reasonFor(previous, askedFor.current));
+    if (previous?.statusRead !== statusRead) statusRead.start();
+    else if (previous.connectionKind !== connectionKind) statusRead.refresh("reconnect");
+    else if (previous.settledControlCount !== settledControlCount)
+      statusRead.refresh("user-request");
   }, [statusRead, connectionKind, settledControlCount]);
 
   const checkAgain = useCallback(() => {
-    statusRead.requestRead("user-request");
+    statusRead.refresh("user-request");
   }, [statusRead]);
   return { reading, checkAgain };
 }
 
 /** What one ask was made against. */
 interface AskedFor {
-  readonly statusRead: DaemonStatusRead;
+  readonly statusRead: ReturnType<typeof daemonStatusRead>;
   readonly connectionKind: DaemonConnection["kind"];
   readonly settledControlCount: number;
-}
-
-/**
- * Why the reading is asked again: it opened, the supervisor moved, or a control the person
- * confirmed settled, which is their own act asking what the service now says.
- */
-function reasonFor(previous: AskedFor | undefined, current: AskedFor): RefreshReason {
-  if (previous === undefined || previous.statusRead !== current.statusRead) {
-    return "subscribe";
-  }
-  return previous.connectionKind === current.connectionKind ? "user-request" : "reconnect";
 }

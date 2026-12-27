@@ -47,7 +47,8 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
   const { bridge, mainProcessState } = props.context;
   const operations = useMemo<DaemonOperations>(
     () => ({
-      readStatus: async () => unwrapDaemonReply(await callDaemon(bridge, "daemon.status.read", {})),
+      readStatus: async (signal) =>
+        unwrapDaemonReply(await callDaemon(bridge, "daemon.status.read", {}, { signal })),
       ...supervisorControls(bridge.daemon),
     }),
     [bridge],
