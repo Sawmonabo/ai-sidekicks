@@ -29,6 +29,7 @@ export function LimitRow({
   const dollars = limit.kind === "spend";
   const initial = limitInput(limit.kind, limit.value);
   const [draft, setDraft] = useState<string>();
+  const atFocus = useRef(limit.value);
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const skipped = useRef(false);
@@ -64,7 +65,8 @@ export function LimitRow({
       return;
     }
     setError(undefined);
-    if (value === limit.value) {
+    // An untouched field must not undo a limit another window changed during editing.
+    if (value === atFocus.current || value === limit.value) {
       setDraft(undefined);
       return;
     }
@@ -105,7 +107,10 @@ export function LimitRow({
           value={draft ?? limit.label}
           onFocus={() => {
             skipped.current = false;
-            setDraft(draft ?? initial);
+            if (draft === undefined) {
+              atFocus.current = limit.value;
+              setDraft(initial);
+            }
           }}
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={(event) => {

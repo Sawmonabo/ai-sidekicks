@@ -51,6 +51,8 @@ export function RulesSection({
     });
   }, [rules]);
   const revoke: RevokeRuleCommandInput["onRevoke"] = (ruleId, source) => {
+    if (mounted.current !== session || !listed.current.some((rule) => rule.ruleId === ruleId))
+      return;
     const actions = frameStore.toasts.pendingActs(session.sessionId);
     const claim = actions.claim(frameStore, `revoke:${ruleId}`);
     if (!claim) return;
@@ -85,7 +87,12 @@ export function RulesSection({
           setFailures((previous) => new Map(previous).set(ruleId, { ...failure, detail }));
         }
       }
-      frameStore.reportAct("revoke rule", local ? undefined : failure, session.sessionId, ruleId);
+      frameStore.reportAct(
+        "revoke rule",
+        source === "palette" ? failure : undefined,
+        session.sessionId,
+        ruleId,
+      );
       if (here) refresh();
     });
   };

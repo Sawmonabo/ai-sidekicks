@@ -169,14 +169,16 @@ impl CodexDriver {
             read_effective_config(read.config.clone()).map_err(internal)?;
         let policy = MemoryPolicy::read(&config, &read.origins, &requirements);
         let mut pending = None;
+        let mut launch_blocked = false;
         // Only the live thread's feature list includes its session flags. A fresh default
         // cannot describe the current thread or a change still waiting for a fork.
         let loaded = if let Some(view) = &live {
             match feature_switch(connection, Some(view.thread_id.clone())).await {
                 Ok(feature) => {
+                    launch_blocked = view.memory_restriction.is_some();
                     if feature.is_some()
                         && !policy.blocked()
-                        && view.memory_restriction.is_none()
+                        && !launch_blocked
                         && view.requested_memory != view.loaded_memory
                     {
                         pending = view.requested_memory;
@@ -194,14 +196,15 @@ impl CodexDriver {
         } else {
             let native = feature_switch(connection, None).await?;
             let mut choice = session.auto_memory;
-            if native.is_some_and(|native| policy.feature(&config, choice, native))
-                && (policy.blocked()
-                    || home
+            if native.is_some_and(|native| policy.feature(&config, choice, native)) {
+                launch_blocked = !policy.blocked()
+                    && home
                         .launch_restriction(&self.registry, Path::new(&folder))
                         .await?
-                        .is_some())
-            {
-                choice = Some(false);
+                        .is_some();
+                if policy.blocked() || launch_blocked {
+                    choice = Some(false);
+                }
             }
             (
                 native.map(|native| policy.feature(&config, choice, native)),
@@ -215,7 +218,7 @@ impl CodexDriver {
             session.session_id,
             home.service.home(),
             settings,
-            enabled,
+            policy.switch_reading(enabled, launch_blocked),
             self.sessions.views.thread_paths(session.session_id),
         )
         .await?;
@@ -274,7 +277,7 @@ async fn compose_codex_memory_read(
     session_id: SessionId,
     home: &CodexServiceHome,
     settings: CodexMemorySettings,
-    is_enabled: Option<bool>,
+    reading: SessionAutoMemoryReading,
     kept: Option<CodexThreadPaths>,
 ) -> Result<SessionMemoryReadResponse, DriverError> {
     let store = resolve_codex_memory_store(&home.codex_home, settings).await;
@@ -329,18 +332,7 @@ async fn compose_codex_memory_read(
         home_scope,
         auto_memory: SessionAutoMemory {
             requested: None,
-            reading: match is_enabled {
-                Some(enabled) => SessionAutoMemoryReading::Read {
-                    enabled,
-                    can_change: true,
-                    status: None,
-                },
-                None => SessionAutoMemoryReading::Unread {
-                    enabled: None,
-                    can_change: None,
-                    status: None,
-                },
-            },
+            reading,
             enabled_at_next_turn: None,
         },
         entries,
@@ -480,9 +472,15 @@ mod tests {
         let policy = MemoryPolicy::read(&memory, &HashMap::new(), &FeatureRequirements::default());
         let settings = CodexMemorySettings::read(config, is_feature_on).expect("the config reads");
         let is_enabled = policy.enabled(&memory, auto_memory, is_feature_on);
-        compose_codex_memory_read(new_session_id(), home, settings, Some(is_enabled), kept)
-            .await
-            .expect("the read answers")
+        compose_codex_memory_read(
+            new_session_id(),
+            home,
+            settings,
+            policy.switch_reading(Some(is_enabled), false),
+            kept,
+        )
+        .await
+        .expect("the read answers")
     }
 
     fn home_of(folder: &Path, kind: CodexHomeKind) -> CodexServiceHome {

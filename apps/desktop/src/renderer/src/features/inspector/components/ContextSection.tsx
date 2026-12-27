@@ -4,6 +4,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionContextCategory } from "@ai-sidekicks/contracts/session/inspector";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatCompactCount, formatCount, formatPercent } from "#renderer/lib/wire/figures.js";
 import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
@@ -57,9 +58,12 @@ export function ContextSection({
       {frame === undefined ? (
         <LoadingNotice clock={clock} placement="inline" title="Loading…" />
       ) : frame.kind === "lost" ? (
-        <button type="button" className="meridian-clickable-word" onClick={() => feed.reread()}>
-          Couldn't load context · Try again
-        </button>
+        <span className="meridian-inspection__note">
+          Couldn't load context{" "}
+          {frame.retryStanding === "spent" ? (
+            <TryAgainButton onPress={() => feed.reread()} />
+          ) : null}
+        </span>
       ) : null}
       {breakdown?.kind === "buckets" ? (
         <ul className="meridian-inspector__list">

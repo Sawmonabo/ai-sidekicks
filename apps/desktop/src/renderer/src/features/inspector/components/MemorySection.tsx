@@ -1,16 +1,11 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useState } from "react";
 import type { SessionMemoryReadResponse } from "@ai-sidekicks/contracts/session/inspector";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { readLeadProviderId } from "#renderer/services/daemon/session/event/agents.js";
 import { autoMemoryChoice, toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
-import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { selectStandingEvents } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { SourcePath, type SourceFiles } from "./SourcePath.js";
 
@@ -18,19 +13,17 @@ import { SourcePath, type SourceFiles } from "./SourcePath.js";
 export function MemorySection({
   session,
   memory,
+  providerName,
   fileRefs,
   isWorking,
 }: {
   readonly session: SessionStore;
   readonly memory: SessionMemoryReadResponse | undefined;
+  readonly providerName: string | undefined;
   readonly fileRefs: SourceFiles;
   readonly isWorking: boolean;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
-  const providers = useProviderSections();
-  const standing = useSessionStore(session, selectStandingEvents);
-  const lead = useMemo(() => readLeadProviderId(standing), [standing]);
-  const name = lead === undefined ? undefined : providerNameOf(providers, lead);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<{
     readonly words: string;
@@ -110,9 +103,9 @@ export function MemorySection({
         <Fragment key={path}>
           {sharedProject === true ? (
             <span className="meridian-inspection__note">
-              {name === undefined
+              {providerName === undefined
                 ? "Project notes shared across accounts"
-                : "Project notes shared across your " + name + " accounts"}
+                : "Project notes shared across your " + providerName + " accounts"}
             </span>
           ) : null}
           <SourcePath path={path} fileRefs={fileRefs} />
@@ -124,9 +117,9 @@ export function MemorySection({
       <HoverLabel text={memory.home} textRole="description">
         <span className="meridian-inspection__note">
           {memory.homeScope === "sharedAcrossAccounts"
-            ? name === undefined
+            ? providerName === undefined
               ? "Provider store shared across your accounts"
-              : "Provider store shared across your " + name + " accounts"
+              : "Provider store shared across your " + providerName + " accounts"
             : "This account’s own provider store"}
         </span>
       </HoverLabel>

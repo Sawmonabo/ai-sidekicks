@@ -90,7 +90,10 @@ export function InspectedEntity({
           code={state.refusal.code}
           detail="Couldn't load repositories"
           attempt={state.refusal}
-          onTryAgain={() => read.refresh("user-request")}
+          isQuiet
+          onTryAgain={
+            state.retryStanding === "spent" ? () => read.refresh("user-request") : undefined
+          }
         />
       ) : null}
       {mount && checkout ? (
@@ -216,7 +219,11 @@ function BranchFacts({
       <InlineRefusal
         code={state.refusal.code}
         detail={refusedActWords("load branch", state.refusal)}
-        onTryAgain={() => read?.refresh("user-request")}
+        isQuiet
+        attempt={state.refusal}
+        onTryAgain={
+          state.retryStanding === "spent" ? () => read?.refresh("user-request") : undefined
+        }
       />
     );
   if (state.kind === "not-loaded") return <Fact label="Branch">Loading…</Fact>;

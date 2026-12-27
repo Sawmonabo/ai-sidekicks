@@ -19,20 +19,28 @@ import "./ProviderInspection.css";
 export function ProviderInspection({
   session,
   frameStore,
+  providerName,
+  providerKey,
+  workspaceKey,
   isWorking,
 }: {
   readonly session: SessionStore;
   readonly frameStore: WindowStore;
+  readonly providerName: string | undefined;
+  readonly providerKey: string;
+  readonly workspaceKey: string;
   readonly isWorking: boolean;
 }): React.JSX.Element | null {
   const bridge = usePlatformBridge();
   const isWorkflow = useSessionStore(session, (state) => state.workflowDefinitionId !== undefined);
   if (isWorkflow) return null;
   const id = { sessionId: heldIdAsWireId<SessionId>(session.sessionId) };
+  // Retire reads and their file tokens on a change of owner without collapsing the headings.
   return (
     <>
       <Section session={session} section="memory" label="Memory">
         <SectionRead
+          key={providerKey}
           section="memory"
           session={session}
           load={(signal) => callDaemon(bridge, "session.memory.read", id, { signal })}
@@ -40,6 +48,7 @@ export function ProviderInspection({
           {(reply) => (
             <MemorySection
               session={session}
+              providerName={providerName}
               memory={reply?.value}
               fileRefs={reply?.fileRefs}
               isWorking={isWorking}
@@ -49,6 +58,7 @@ export function ProviderInspection({
       </Section>
       <Section session={session} section="hooks" label="Hooks">
         <SectionRead
+          key={providerKey}
           section="hooks"
           session={session}
           load={(signal) => callDaemon(bridge, "session.hook.list", id, { signal })}
@@ -58,6 +68,7 @@ export function ProviderInspection({
       </Section>
       <Section session={session} section="rules" label="Rules">
         <SectionRead
+          key={workspaceKey}
           section="rules"
           session={session}
           load={(signal) => callDaemon(bridge, "approval.rule.list", id, { signal })}

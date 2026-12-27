@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::wsl::GuestHome;
@@ -109,6 +110,27 @@ impl MemoryPolicy {
     /// Keep managed disablement in force for the app's helper prompts and folders as well.
     pub(in crate::session) fn blocked(&self) -> bool {
         self.restriction(true).is_some()
+    }
+
+    /// Availability describes reversing the effective setting. A managed restriction can
+    /// prevent applying the new value without preventing a session from saving its preference.
+    pub(super) fn switch_reading(
+        &self,
+        enabled: Option<bool>,
+        launch_blocked: bool,
+    ) -> SessionAutoMemoryReading {
+        match enabled {
+            Some(enabled) => SessionAutoMemoryReading::Read {
+                enabled,
+                can_change: self.restriction(!enabled).is_none() && (enabled || !launch_blocked),
+                status: None,
+            },
+            None => SessionAutoMemoryReading::Unread {
+                enabled: None,
+                can_change: None,
+                status: None,
+            },
+        }
     }
 
     fn restriction(&self, enabled: bool) -> Option<&'static str> {

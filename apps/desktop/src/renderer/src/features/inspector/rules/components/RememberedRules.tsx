@@ -1,5 +1,6 @@
 import type { RememberedRuleId, RememberedScope } from "@ai-sidekicks/contracts/approval";
 import type { SessionWaitingChange } from "@ai-sidekicks/contracts/session/controls/events";
+import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -26,13 +27,17 @@ export function RememberedRules(
   const rules = revoked?.length
     ? props.rules.filter(
         (rule) =>
-          !revoked.some(
-            ({ category, scope }) =>
-              rule.category === category &&
-              rule.scope.kind === scope.kind &&
-              rule.scope.sense === scope.sense &&
-              rule.scope.pattern === scope.pattern,
-          ),
+          !revoked.some(({ category, scope, since }) => {
+            if (
+              rule.category !== category ||
+              rule.scope.kind !== scope.kind ||
+              rule.scope.sense !== scope.sense ||
+              rule.scope.pattern !== scope.pattern
+            )
+              return false;
+            const order = compareInstants(parseInstant(rule.grantedAt), parseInstant(since));
+            return order <= 0;
+          }),
       )
     : props.rules;
   useRevokeRuleCommands({ rules, onRevoke: props.onRevoke });

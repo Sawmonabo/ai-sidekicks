@@ -3,6 +3,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { payerWords, readPayer } from "#renderer/lib/provider-accounts/listing.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
@@ -54,7 +55,13 @@ export function InspectorPaneBody({
       />
     );
   }
-  return <SessionDetails context={context} session={context.sessionStore} />;
+  return (
+    <SessionDetails
+      key={context.sessionStore.sessionId}
+      context={context}
+      session={context.sessionStore}
+    />
+  );
 }
 
 function SessionDetails({
@@ -129,6 +136,12 @@ function SessionDetails({
     isChat && attaching && Convert ? (
       <Convert bridge={bridge} sessionId={sessionId} onClose={() => setAttaching(false)} />
     ) : null;
+  const workspaceKey = structuralKey([
+    shape,
+    checkout?.workspace.id ?? "",
+    checkout?.workspace.fsRoot ?? "",
+    checkout?.workspace.state ?? "",
+  ]);
   const current = checkout ? { kind: "workspace" as const, id: checkout.workspace.id } : entity;
   return (
     <div className="meridian-inspector">
@@ -155,6 +168,15 @@ function SessionDetails({
       <SessionWebhooks key={sessionId} session={session} sessionId={sessionId} />
       <ProviderInspection
         session={session}
+        providerName={section?.name}
+        workspaceKey={workspaceKey}
+        providerKey={structuralKey([
+          workspaceKey,
+          lead?.agentId ?? "",
+          provider ?? "",
+          binding?.providerAccountId ?? "",
+          accountId ?? "",
+        ])}
         frameStore={frameStore}
         isWorking={listing?.activity === "running" || listing?.activity === "waiting"}
       />

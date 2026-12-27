@@ -9,6 +9,8 @@ import type {
 } from "@ai-sidekicks/contracts/session/inspector";
 import type { SessionAddress } from "@ai-sidekicks/contracts/session/methods";
 
+import { RealClock, type Clock } from "#renderer/lib/clock.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { SharedFeed } from "#renderer/store/shared-feed.js";
@@ -23,7 +25,7 @@ import { agentListFeedFor } from "../agent-list.js";
 export type SessionContextFrame =
   | { readonly kind: "read"; readonly reading: SessionContextReading }
   | { readonly kind: "empty" }
-  | { readonly kind: "lost" };
+  | { readonly kind: "lost"; readonly retryStanding: RetryStanding };
 
 interface SessionContextState {
   readonly costChange?: symbol;
@@ -33,7 +35,11 @@ interface SessionContextState {
   readonly addresses?: readonly SessionAddress[];
 }
 
-type ContextDelivery = SessionContextUpdate | "disconnected" | "refused" | "other-provider";
+type ContextDelivery =
+  | SessionContextUpdate
+  | "disconnected"
+  | { readonly refused: RetryStanding }
+  | "other-provider";
 type ContextFeed = SharedFeed<ContextDelivery, SessionContextState | undefined>;
 const CONTEXT = new HeldValueKey<ContextFeed>();
 
@@ -43,53 +49,55 @@ export function sessionContextFeed(
   session: SessionStore,
   sessionId: SessionId,
 ): ContextFeed {
-  return session.heldValues.valueOf(
-    CONTEXT,
-    () =>
-      new SharedFeed<ContextDelivery, SessionContextState | undefined>(
-        (onFrame) => followSessionContextReading(bridge, sessionId, onFrame),
-        {
-          initial: undefined,
-          open: () => (state, update) => {
-            if (update === "disconnected")
-              return {
-                ...state,
-                frame: { kind: "empty" },
-                addresses: [],
-                unreadableUsageFile: null,
-              };
-            if (update === "refused")
-              return {
-                ...state,
-                frame: { kind: "lost" },
-                addresses: [],
-                unreadableUsageFile: null,
-              };
-            if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
-            if ("costChanged" in update) return { ...state, costChange: Symbol() };
-            if ("unreadableUsageFile" in update)
-              return { ...state, unreadableUsageFile: update.unreadableUsageFile };
-            if ("tags" in update) return { ...state, tags: update.tags };
-            if ("reading" in update) {
-              return { ...state, frame: { kind: "read", reading: update.reading } };
-            }
-            // A session can be reachable before it has any measured usage.
-            const frame = state?.frame;
+  return session.heldValues.valueOf(CONTEXT, () => {
+    const clock = new RealClock();
+    const retries = new ReadRetries(clock);
+    return new SharedFeed<ContextDelivery, SessionContextState | undefined>(
+      (onFrame) => followSessionContextReading(bridge, sessionId, onFrame, clock, retries),
+      {
+        initial: undefined,
+        open: () => (state, update) => {
+          if (update === "disconnected")
             return {
               ...state,
-              frame: frame === undefined || frame.kind === "lost" ? { kind: "empty" } : frame,
-              addresses: update.addresses,
+              frame: { kind: "empty" },
+              addresses: [],
+              unreadableUsageFile: null,
             };
-          },
+          if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
+          if ("refused" in update)
+            return {
+              ...state,
+              frame: { kind: "lost", retryStanding: update.refused },
+              addresses: [],
+              unreadableUsageFile: null,
+            };
+          if ("costChanged" in update) return { ...state, costChange: Symbol() };
+          if ("unreadableUsageFile" in update)
+            return { ...state, unreadableUsageFile: update.unreadableUsageFile };
+          if ("tags" in update) return { ...state, tags: update.tags };
+          if ("reading" in update) {
+            return { ...state, frame: { kind: "read", reading: update.reading } };
+          }
+          // A session can be reachable before it has any measured usage.
+          const frame = state?.frame;
+          return {
+            ...state,
+            frame: frame === undefined || frame.kind === "lost" ? { kind: "empty" } : frame,
+            addresses: update.addresses,
+          };
         },
-      ),
-  );
+      },
+    );
+  });
 }
 
 function followSessionContextReading(
   bridge: PlatformBridge,
   sessionId: SessionId,
   onFrame: (update: ContextDelivery) => void,
+  clock: Clock,
+  retries: ReadRetries,
 ): Unsubscribe {
   // The destination may report before a handover commits. Recheck that same report when
   // the lead changes, even if the provider stays silent after the switch.
@@ -98,30 +106,34 @@ function followSessionContextReading(
     findSessionLead(sessionAgentLists.stateOf(agents, sessionId))?.binding.providerName;
   let provider = currentProvider();
   let latest: SessionContextReading | undefined;
-  const publish = (reading: SessionContextReading): void => {
-    onFrame(reading.provider === provider ? { reading } : "other-provider");
-  };
   const releaseAgents = sessionAgentLists.watch(agents, sessionId, () => {
     const next = currentProvider();
     if (next === provider) return;
     provider = next;
-    if (latest !== undefined) publish(latest);
+    if (latest !== undefined) {
+      onFrame(latest.provider === provider ? { reading: latest } : "other-provider");
+    }
   });
   const releaseContext = openReopeningSubscription<SessionContextUpdate>({
+    clock,
+    retries,
     signal: bridge.transportReconnect,
     subject: SESSION_CONTEXT_STREAM,
     firstOpenFailure: "refuseAndRetry",
-    open: (deliver, onEnded) =>
+    open: (deliver, onEnded, isCurrent) =>
       bridge.daemon.subscribe(SESSION_CONTEXT_STREAM, { sessionId }, deliver, (end) => {
+        if (!isCurrent()) return;
         latest = undefined;
         onFrame("disconnected");
         onEnded(end);
       }),
     onFrame: (update) => {
       if ("reading" in update) {
-        provider = currentProvider();
-        latest = update.reading;
-        publish(latest);
+        const reading = update.reading;
+        if (reading.sessionId !== sessionId) return;
+        latest = reading;
+        // A report racing a handover must not clear the active lead's last reading.
+        if (reading.provider === provider) onFrame(update);
       } else {
         onFrame(update);
       }
@@ -129,7 +141,7 @@ function followSessionContextReading(
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {
         latest = undefined;
-        onFrame("refused");
+        onFrame({ refused: retries.standing! });
       }
     },
   });

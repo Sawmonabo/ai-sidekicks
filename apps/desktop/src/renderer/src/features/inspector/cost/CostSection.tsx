@@ -96,12 +96,9 @@ export function CostSection({
   const rows = receipt ? costLines(receipt, providers, registry?.accounts) : [];
   const limits = receipt ? sessionLimits(receipt, steps) : [];
   const copy = useClipboardCopy(() => ({
-    text: [
-      ...rows.map((row) =>
-        [row.name, row.quantity, row.amount, row.billing].filter(Boolean).join(" · "),
-      ),
-      ...limits.map((row) => `${row.name} · ${row.label}`),
-    ].join("\n"),
+    text: rows
+      .map((row) => [row.name, row.quantity, row.amount, row.billing].filter(Boolean).join(" · "))
+      .join("\n"),
   }));
   const refresh = (): void => read.refresh("user-request");
 
@@ -120,7 +117,9 @@ export function CostSection({
         <InlineRefusal
           code={state.refusal.code}
           detail={refusedActWords("load cost", state.refusal)}
-          onTryAgain={refresh}
+          isQuiet
+          attempt={state.refusal}
+          onTryAgain={state.retryStanding === "spent" ? refresh : undefined}
         />
       ) : null}
       {unreadable ? (
