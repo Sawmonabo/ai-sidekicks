@@ -47,7 +47,9 @@ use self::answers::{
     ClaudeHeldQuestion, ClaudeQuestionRoute, compose_claude_ask_answer,
     compose_claude_question_answer, compose_claude_question_refusal, compose_pre_tool_use_allow,
 };
-use self::pending::{HeldRequest, PendingRequest, RequestTables, UnsentAnswer, write_answer};
+use self::pending::{
+    HeldRequest, PendingRequest, RequestTables, UnsentAnswer, record_unattributed, write_answer,
+};
 use self::plan_hold::withdrawn_hold_end;
 use self::question_prompts::read_question_prompts;
 use crate::DESCRIPTOR;
@@ -57,7 +59,7 @@ use crate::delivery::reviewer::{ClaudeReviewerCapture, read_claude_hook_denial};
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
-use crate::hooks::callbacks::{answer_claude_request, hooked_call_id};
+use crate::hooks::callbacks::{answer_claude_request, hooked_call_id, write_claude_answer};
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -67,8 +69,8 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
-    ClaudeHookCallback, ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
-    ClaudeInboundRequestId,
+    ClaudeHookCallback, ClaudeInboundError, ClaudeInboundRequest, ClaudeInboundRequestBody,
+    ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
 
 pub(crate) mod answers;
@@ -239,8 +241,8 @@ impl ClaudeInboundRequests {
             ClaudeInboundRequestBody::Elicitation(form) => {
                 self.ask_tool_server_form(session, request_id, form).await;
             }
-            ClaudeInboundRequestBody::Unrouted { subtype } => {
-                record_unattributed(session, &subtype, &request_id.wire);
+            ClaudeInboundRequestBody::Rejected(error) => {
+                reject_request(session, request_id, error).await;
             }
         }
     }
@@ -596,7 +598,7 @@ impl ClaudeInboundRequests {
                 | RegisteredHook::SettingsChanged
                 | RegisteredHook::PeerSend,
             )
-            | None => record_unattributed(session, "hook_callback", &request_id.wire),
+            | None => reject_request(session, request_id, ClaudeInboundError::Unavailable).await,
         }
     }
 
@@ -868,26 +870,19 @@ fn record_hand_off_failure(session_id: SessionId, kind: &str, error: &(dyn Error
     });
 }
 
-// A request with no run to hold, or of a kind the daemon does not answer, stays pending at Claude
-// Code; the record says so.
-fn record_unattributed(session: &ClaudeRequestSession<'_>, subtype: &str, request_id: &str) {
-    let request_id = sidekicks_provider::driver::diagnostics::bound_diagnostic_token(request_id);
-    emit_driver_diagnostic(&DriverDiagnosticRecord {
-        provider: DESCRIPTOR.provider_id(),
-        provider_account_id: Some(session.stream.provider_account_id()),
-        kind: DriverDiagnosticKind::UnmappedWireKind,
-        raw_wire_type: Some(format!("control_request/{subtype}")),
-        disposition_reason: "a request Claude Code holds no daemon run on, or of a kind the \
-                             daemon does not answer, is left pending at the provider"
-            .to_owned(),
-        details: Map::from_iter([
-            (
-                "sessionId".to_owned(),
-                Value::from(session.stream.session_id().to_string()),
-            ),
-            ("requestId".to_owned(), Value::from(request_id)),
-        ]),
-    });
+async fn reject_request(
+    session: &ClaudeRequestSession<'_>,
+    request_id: ClaudeInboundRequestId,
+    error: ClaudeInboundError,
+) {
+    let _ = write_claude_answer(
+        &*session.channel,
+        &session.stream.session_id(),
+        &session.stream.provider_account_id(),
+        request_id,
+        Err(error),
+    )
+    .await;
 }
 
 #[cfg(test)]

@@ -317,7 +317,10 @@ mod tests {
             .returning(move |request_id, answer| {
                 sink.lock()
                     .expect("the test's lock is never held across a panic")
-                    .push((request_id.wire, answer.get().to_owned()));
+                    .push((
+                        request_id.wire,
+                        answer.expect("a successful reply").get().to_owned(),
+                    ));
                 async { ClaudeWriteAttempt::Written }.boxed()
             });
         ClaudeToolServerCallContext {

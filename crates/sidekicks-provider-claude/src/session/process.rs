@@ -17,7 +17,6 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Serialize;
-use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
@@ -59,7 +58,7 @@ use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::{
-    ClaudeControlAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
+    ClaudeControlAnswer, ClaudeInboundAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_SETTINGS_FLAG};
@@ -225,20 +224,6 @@ struct ControlRequestLine<'line> {
     frame_type: &'static str,
     request_id: &'line str,
     request: &'line ClaudeControlRequest,
-}
-
-#[derive(Serialize)]
-struct ControlResponseLine<'line> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    response: ControlSuccess<'line>,
-}
-
-#[derive(Serialize)]
-struct ControlSuccess<'line> {
-    subtype: &'static str,
-    request_id: &'line str,
-    response: &'line RawValue,
 }
 
 #[derive(Serialize)]
@@ -575,7 +560,7 @@ impl ClaudeCodeProcess {
             launch.provider_session_id,
             launch.account,
         );
-        let reading = tokio::spawn(reader.read(child.output, raw_messages));
+        let reading = tokio::spawn(reader.read(child.output, raw_messages, input.clone()));
         let (end_sender, end) = watch::channel(None);
         let settlement = ProcessExitSettlement {
             reading,
@@ -754,24 +739,9 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
     fn answer_inbound_request(
         &self,
         request_id: ClaudeInboundRequestId,
-        answer: Box<RawValue>,
+        answer: ClaudeInboundAnswer,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
-        let line = compose_line(&ControlResponseLine {
-            frame_type: "control_response",
-            response: ControlSuccess {
-                subtype: "success",
-                request_id: &request_id.wire,
-                response: &answer,
-            },
-        });
-        let token = request_id.withdrawn;
-        let guard = match request_id.agent_notes {
-            Some(grant) => LineGuard::Control(Arc::clone(&grant.current), token.child_token()),
-            None => LineGuard::Inbound(token, request_id.tool),
-        };
-        self.input
-            .write_line(line, CLAUDE_REQUEST_DEADLINE, Some(guard))
-            .boxed()
+        self.input.write_answer(request_id, answer).boxed()
     }
 
     fn write_user_frame(&self, frame: ClaudeUserFrame) -> BoxFuture<'_, ClaudeWriteAttempt> {

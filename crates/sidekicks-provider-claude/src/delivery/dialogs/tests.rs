@@ -186,7 +186,9 @@ async fn a_persons_interrupt_cancels_the_refusal_and_delivers_none_of_its_end(
     channel
         .expect_answer_inbound_request()
         .withf(|request_id, answer| {
-            request_id.wire == "dialog-1" && answer.get() == r#"{"behavior":"cancelled"}"#
+            request_id.wire == "dialog-1"
+                && answer.as_ref().expect("a successful reply").get()
+                    == r#"{"behavior":"cancelled"}"#
         })
         .times(if is_written { 1 } else { 2 })
         .returning(move |_, _| {
@@ -350,9 +352,10 @@ fn writing_channel(written: &Arc<Mutex<Vec<(String, String)>>>) -> MockClaudePro
     channel
         .expect_answer_inbound_request()
         .returning(move |request_id, answer| {
-            sink.lock()
-                .expect("the sink is never poisoned")
-                .push((request_id.wire, answer.get().to_owned()));
+            sink.lock().expect("the sink is never poisoned").push((
+                request_id.wire,
+                answer.expect("a successful reply").get().to_owned(),
+            ));
             async { ClaudeWriteAttempt::Written }.boxed()
         });
     channel

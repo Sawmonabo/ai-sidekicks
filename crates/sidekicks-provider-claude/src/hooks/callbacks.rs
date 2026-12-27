@@ -41,7 +41,8 @@ use crate::hooks::registration::{
 };
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
-    ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
+    ClaudeHookCallback, ClaudeInboundAnswer, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeInboundRequestId, raw_answer,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 use crate::tools::ClaudeAgentTools;
@@ -662,9 +663,15 @@ pub(crate) async fn answer_claude_request(
     request_id: ClaudeInboundRequestId,
     answer: &impl Serialize,
 ) -> bool {
-    write_claude_answer(channel, session_id, provider_account_id, request_id, answer)
-        .await
-        .is_ok()
+    write_claude_answer(
+        channel,
+        session_id,
+        provider_account_id,
+        request_id,
+        Ok(raw_answer(answer)),
+    )
+    .await
+    .is_ok()
 }
 
 /// Distinguishes a wholly unsent answer from one the process might have read.
@@ -673,10 +680,8 @@ pub(crate) async fn write_claude_answer(
     session_id: &SessionId,
     provider_account_id: &ProviderAccountId,
     request_id: ClaudeInboundRequestId,
-    answer: &impl Serialize,
+    answer: ClaudeInboundAnswer,
 ) -> Result<(), ClaudeWriteDelivery> {
-    let answer = serde_json::value::to_raw_value(answer)
-        .expect("an answer the daemon composes always serializes");
     let mut attempt = channel
         .answer_inbound_request(request_id.clone(), answer)
         .await;
@@ -691,11 +696,10 @@ pub(crate) async fn write_claude_answer(
     {
         let mut refusal = request_id.clone();
         refusal.tool = None;
-        let answer = serde_json::value::to_raw_value(&ClaudeHookAnswer::Deny {
+        let answer = raw_answer(&ClaudeHookAnswer::Deny {
             reason: crate::session::mcp_server_readings::ClaudeMcpGrant::WITHHELD.to_owned(),
-        })
-        .expect("a hook refusal of strings always serializes");
-        attempt = channel.answer_inbound_request(refusal, answer).await;
+        });
+        attempt = channel.answer_inbound_request(refusal, Ok(answer)).await;
     }
     let (delivery, failure) = match attempt {
         ClaudeWriteAttempt::Written if request_id.withdrawn.is_cancelled() => {

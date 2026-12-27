@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_platforms::PinnedProcess;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
@@ -15,7 +14,9 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeControlSubtype, ClaudeThinkingDisplay,
 };
-use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
+use crate::session::transport::inbound::{
+    ClaudeControlAnswer, ClaudeInboundAnswer, ClaudeInboundRequestId,
+};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 
 /// Whether the original control target still owns the request at the pipe.
@@ -57,13 +58,13 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
         answer_by: Option<tokio::time::Instant>,
     ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>>;
 
-    /// Answers one request the process sent, under its own id, with `answer` as the response's
-    /// payload. Skip an answer withdrawn while queued and report an uncertain delivery
+    /// Answers one request the process sent, under its own id, with a success payload
+    /// or a native error. Skip an answer withdrawn while queued and report an uncertain delivery
     /// if the request was withdrawn during a write.
     fn answer_inbound_request(
         &self,
         request_id: ClaudeInboundRequestId,
-        answer: Box<RawValue>,
+        answer: ClaudeInboundAnswer,
     ) -> BoxFuture<'_, ClaudeWriteAttempt>;
 
     /// Writes one user message line, reporting how far the write got.

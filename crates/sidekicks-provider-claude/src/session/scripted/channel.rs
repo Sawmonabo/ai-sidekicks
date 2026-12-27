@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
@@ -19,7 +18,9 @@ use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
+use crate::session::transport::inbound::{
+    ClaudeControlAnswer, ClaudeInboundAnswer, ClaudeInboundRequestId,
+};
 use crate::session::transport::user_message::{
     ClaudeUserFrame, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
@@ -280,7 +281,7 @@ impl ClaudeProcessChannel for ScriptedChannel {
     fn answer_inbound_request(
         &self,
         request_id: ClaudeInboundRequestId,
-        answer: Box<RawValue>,
+        answer: ClaudeInboundAnswer,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
         if request_id.withdrawn.is_cancelled()
             || request_id
@@ -305,7 +306,13 @@ impl ClaudeProcessChannel for ScriptedChannel {
             }
             .boxed();
         }
-        let answer = serde_json::from_str(answer.get()).expect("an answer is JSON");
+        let answer = match answer {
+            Ok(answer) => serde_json::from_str(answer.get()).expect("an answer is JSON"),
+            Err(error) => {
+                let (error, code) = error.detail();
+                serde_json::json!({"subtype":"error", "error": error, "error_code": code})
+            }
+        };
         self.record(ScriptedWrite::Answer {
             request_id: request_id.wire,
             answer,

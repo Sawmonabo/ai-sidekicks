@@ -14,9 +14,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::{
-    ClaudeCodeProcess, ClaudeOutputReader, ClaudeProcessAccount, ClaudeProcessEnd,
-    ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener, ClaudeStreamFrame,
-    wait_out_startup_deadline,
+    ClaudeCodeProcess, ClaudeInputWriter, ClaudeOutputReader, ClaudeProcessAccount,
+    ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener,
+    ClaudeStreamFrame, wait_out_startup_deadline,
 };
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
@@ -146,7 +146,11 @@ async fn initialize_waits_its_deadline_only_outside_the_startup_hooks() {
         "conversation".to_owned(),
         ClaudeProcessAccount::default(),
     );
-    let reading = tokio::spawn(reader.read(output, DriverPorts::new().raw_provider_messages));
+    let reading = tokio::spawn(reader.read(
+        output,
+        DriverPorts::new().raw_provider_messages,
+        ClaudeInputWriter::start(tokio::io::sink()),
+    ));
     let deadline = tokio::spawn(wait_out_startup_deadline(running_hooks.clone()));
     settle_tasks().await;
 

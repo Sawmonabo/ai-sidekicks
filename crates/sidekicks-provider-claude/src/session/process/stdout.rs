@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
 
-use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use serde_json::Map;
 use sidekicks_platforms::ChildEnd;
 use sidekicks_provider::child_ending::ChildEnds;
@@ -24,10 +26,11 @@ use sidekicks_provider::port::raw_provider_messages::{
 };
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::io::AsyncRead;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, FramedRead};
 use tokio_util::sync::CancellationToken;
 
+use super::ClaudeInputWriter;
 use crate::DESCRIPTOR;
 use crate::session::control_requests::{ClaudeControlRequests, ClaudeControlSettlement};
 use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFrameRead};
@@ -36,8 +39,11 @@ use crate::session::process::{ClaudeProcessListener, ClaudeTurnHolds, release_en
 use crate::session::transport::declarations;
 use crate::session::transport::inbound::notes::ClaudeNoteEcho;
 use crate::session::transport::inbound::{
-    ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeControlFrameReader, ClaudeControlOutcome, ClaudeInboundError, ClaudeInboundRequestBody,
+    ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
+use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
+use crate::spawn::launch::control_only::SHORT_PROCESS_PENDING_LIMIT;
 
 /// Which arrivals a listener consumes. The reader always settles control replies directly.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +94,8 @@ pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // A repeated initialize can replay an open request under the same wire id.
 struct OpenRequest {
+    // Until both the guarded write and the provider's replay finish.
+    _reply: Option<Arc<OwnedSemaphorePermit>>,
     notes: ClaudeNoteEcho,
     tool_withdrawal: Option<CancellationToken>,
     withdrawn: CancellationToken,
@@ -98,7 +106,53 @@ struct OpenRequest {
 enum RequestKind {
     Dialog,
     Plan(blake3::Hash),
+    Rejected(ClaudeInboundError),
     Other,
+}
+
+// Unknown controls can arrive before the process answers initialize. Drive their replies
+// on the same reader so it keeps taking withdrawals even when stdin is full.
+struct DirectReplies {
+    input: ClaudeInputWriter,
+    pending: FuturesUnordered<BoxFuture<'static, bool>>,
+    room: Arc<Semaphore>,
+}
+
+impl DirectReplies {
+    // Each reply holds its byte budget through both the write and its echo. Charge at
+    // least one request slot, including for a stream of tiny requests with no echoes.
+    fn reject(
+        &mut self,
+        id: ClaudeInboundRequestId,
+        error: ClaudeInboundError,
+        bytes: usize,
+    ) -> ControlFlow<(), Arc<OwnedSemaphorePermit>> {
+        let cost = bytes.max(CLAUDE_OUTPUT_LINE_MAX_BYTES / SHORT_PROCESS_PENDING_LIMIT);
+        let Ok(permit) =
+            Arc::clone(&self.room).try_acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX))
+        else {
+            return ControlFlow::Break(());
+        };
+        let permit = Arc::new(permit);
+        let writing = Arc::clone(&permit);
+        let input = self.input.clone();
+        let withdrawn = id.withdrawn.clone();
+        self.pending.push(
+            async move {
+                let _writing = writing;
+                match input.write_answer(id, Err(error)).await {
+                    ClaudeWriteAttempt::Written => true,
+                    ClaudeWriteAttempt::Failed {
+                        delivery: ClaudeWriteDelivery::Unsent,
+                        ..
+                    } => withdrawn.is_cancelled(),
+                    ClaudeWriteAttempt::Failed { .. } => false,
+                }
+            }
+            .boxed(),
+        );
+        ControlFlow::Continue(permit)
+    }
 }
 
 /// What one process's output reader holds while it reads.
@@ -175,6 +229,7 @@ impl ClaudeOutputReader {
         mut self,
         output: Output,
         raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
+        input: ClaudeInputWriter,
     ) {
         let codec = AnyDelimiterCodec::new_with_max_length(
             b"\n".to_vec(),
@@ -183,25 +238,35 @@ impl ClaudeOutputReader {
         );
         let mut lines = FramedRead::new(output, codec);
         let mut running_hooks = HashSet::new();
-        while let Some(line) = lines.next().await {
+        let mut replies = DirectReplies {
+            input,
+            pending: FuturesUnordered::new(),
+            room: Arc::new(Semaphore::new(CLAUDE_OUTPUT_LINE_MAX_BYTES)),
+        };
+        loop {
+            let line = tokio::select! {
+                biased;
+                Some(written) = replies.pending.next(), if !replies.pending.is_empty() => {
+                    if written {
+                        continue;
+                    }
+                    self.stop_reader(DriverDiagnosticKind::ControlAnswerFailed, "could not write a control error to Claude Code");
+                    return;
+                }
+                line = lines.next() => line,
+            };
+            let Some(line) = line else { return };
             match line {
                 Ok(line) => {
                     if self
-                        .read_line(&line, &mut running_hooks, &raw_messages)
+                        .read_line(&line, &mut running_hooks, &raw_messages, &mut replies)
                         .await
                         .is_break()
                     {
-                        let reason =
-                            "the short Claude Code process exceeded its pending output limit";
-                        emit_driver_diagnostic(&self.compose_record(
+                        self.stop_reader(
                             DriverDiagnosticKind::ControlOnlyReadFailed,
-                            reason,
-                            None,
-                        ));
-                        self.requests.close_on_exit(reason.to_owned());
-                        if let Some(ends) = self.ends.upgrade() {
-                            ends.ask(ChildEnd::Stop);
-                        }
+                            "the Claude Code process exceeded its pending output limit",
+                        );
                         return;
                     }
                 }
@@ -235,11 +300,20 @@ impl ClaudeOutputReader {
         }
     }
 
+    fn stop_reader(&self, kind: DriverDiagnosticKind, reason: &str) {
+        emit_driver_diagnostic(&self.compose_record(kind, reason, None));
+        self.requests.close_on_exit(reason.to_owned());
+        if let Some(ends) = self.ends.upgrade() {
+            ends.ask(ChildEnd::Stop);
+        }
+    }
+
     async fn read_line(
         &mut self,
         line: &[u8],
         running_hooks: &mut HashSet<String>,
         raw_messages: &PortRegistration<Arc<dyn RawProviderMessages>>,
+        replies: &mut DirectReplies,
     ) -> ControlFlow<()> {
         let stripped = line.strip_suffix(b"\r").unwrap_or(line);
         if stripped.iter().all(u8::is_ascii_whitespace) {
@@ -255,23 +329,20 @@ impl ClaudeOutputReader {
         }
         let output = self.listener.output();
         // Invalidate old answers before either raw recording or ordered delivery can wait.
-        let request = match (
-            frame.as_ref().map(ClaudeStreamFrameRead::frame_type),
-            output,
-        ) {
-            (Some("control_response"), _) => {
+        let event = match frame.as_ref().map(ClaudeStreamFrameRead::frame_type) {
+            Some("control_response") => {
                 self.settle_answer(&text);
                 None
             }
-            (Some("control_request"), ClaudeProcessOutput::OrderedStream) => {
-                self.control_frames.read_request(&text)
-            }
-            (Some("control_cancel_request"), ClaudeProcessOutput::OrderedStream) => {
-                self.control_frames.read_cancel(&text)
-            }
+            Some("control_request") => self.control_frames.read_request(&text),
+            Some("control_cancel_request") => self.control_frames.read_cancel(&text),
             _ => None,
-        }
-        .and_then(|event| self.track_request(event));
+        };
+        let request = if let Some(event) = event {
+            self.route_request(event, output, replies, text.len())?
+        } else {
+            None
+        };
         // Kept as read, a line's carriage return with it.
         let record = record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line);
         let Some(frame) = frame else {
@@ -286,8 +357,7 @@ impl ClaudeOutputReader {
             return ControlFlow::Continue(());
         };
         match (frame.frame_type(), output) {
-            // A listener that never answers requests cannot produce echoes. Do not
-            // retain provider-supplied request or hook IDs for discarded arrivals.
+            // Direct replies never enter a second listener.
             ("control_response", _)
             | (_, ClaudeProcessOutput::ControlReplies)
             | ("control_request" | "control_cancel_request", ClaudeProcessOutput::Frames) => {
@@ -332,13 +402,29 @@ impl ClaudeOutputReader {
         ControlFlow::Continue(())
     }
 
-    fn track_request(
+    fn route_request(
         &mut self,
         mut event: ClaudeInboundRequestEvent,
-    ) -> Option<ClaudeInboundRequestEvent> {
+        output: ClaudeProcessOutput,
+        replies: &mut DirectReplies,
+        bytes: usize,
+    ) -> ControlFlow<(), Option<ClaudeInboundRequestEvent>> {
+        let mut direct = false;
         let previous = match &mut event {
             ClaudeInboundRequestEvent::Request(request) => {
                 let wire = &request.request_id.wire;
+                if output != ClaudeProcessOutput::OrderedStream {
+                    match &request.body {
+                        ClaudeInboundRequestBody::RequestUserDialog(_) => {
+                            return ControlFlow::Continue(None);
+                        }
+                        ClaudeInboundRequestBody::Rejected(_) => {}
+                        _ => {
+                            request.body =
+                                ClaudeInboundRequestBody::Rejected(ClaudeInboundError::Unavailable)
+                        }
+                    }
+                }
                 let kind = RequestKind::of(&request.body);
                 if let Some(active) = self.asked_ids.get(wire)
                     && active.kind == kind
@@ -347,16 +433,27 @@ impl ClaudeOutputReader {
                         // The dialog owner takes replays under the original token.
                         RequestKind::Dialog => {
                             request.request_id.withdrawn = active.withdrawn.clone();
-                            return Some(event);
+                            return ControlFlow::Continue(Some(event));
                         }
                         // Sending a replay to the listener would retire the original hold.
-                        RequestKind::Plan(_) if !active.withdrawn.is_cancelled() => return None,
-                        RequestKind::Plan(_) | RequestKind::Other => {}
+                        RequestKind::Plan(_) | RequestKind::Rejected(_)
+                            if !active.withdrawn.is_cancelled() =>
+                        {
+                            return ControlFlow::Continue(None);
+                        }
+                        RequestKind::Plan(_) | RequestKind::Rejected(_) | RequestKind::Other => {}
                     }
                 }
+                let reply = if let RequestKind::Rejected(error) = &kind {
+                    direct = true;
+                    Some(replies.reject(request.request_id.clone(), error.clone(), bytes)?)
+                } else {
+                    None
+                };
                 self.asked_ids.insert(
                     wire.clone(),
                     OpenRequest {
+                        _reply: reply,
                         notes: request.request_id.notes.clone(),
                         tool_withdrawal: match &request.body {
                             ClaudeInboundRequestBody::McpMessage(message) => {
@@ -371,6 +468,9 @@ impl ClaudeOutputReader {
             }
             ClaudeInboundRequestEvent::Cancel { request_id } => self.asked_ids.remove(request_id),
         };
+        let replaced = previous
+            .as_ref()
+            .is_some_and(|old| !matches!(old.kind, RequestKind::Rejected(_)));
         if let Some(previous) = previous {
             if let Some(tool) = previous.tool_withdrawal {
                 tool.cancel();
@@ -378,13 +478,35 @@ impl ClaudeOutputReader {
             previous.withdrawn.cancel();
             previous.notes.close(None);
         }
-        Some(event)
+        // A reused id retires the previous listener's hold even if this occurrence
+        // was answered on the reader. A direct answer never reaches a second handler.
+        if direct && let ClaudeInboundRequestEvent::Request(request) = event {
+            return ControlFlow::Continue(replaced.then_some(ClaudeInboundRequestEvent::Cancel {
+                request_id: request.request_id.wire,
+            }));
+        }
+        ControlFlow::Continue(Some(event))
     }
 
     fn settle_answer(&mut self, text: &str) {
         let Some(answer) = self.control_frames.read_response(text) else {
             return;
         };
+        // A late echo under a reused id must not remove a new withdrawal guard.
+        if let Some(active) = self.asked_ids.get(&answer.request_id) {
+            match (&active.kind, &answer.outcome) {
+                (RequestKind::Rejected(expected), outcome) if !expected.echoed(outcome) => return,
+                (RequestKind::Rejected(_), _) => {}
+                (
+                    _,
+                    ClaudeControlOutcome::Refused {
+                        error_code: Some(_),
+                        ..
+                    },
+                ) => return,
+                _ => {}
+            }
+        }
         // A replay acknowledges the original hook, never an outbound control request.
         if let Some(request) = self.asked_ids.remove(&answer.request_id) {
             request.notes.close(Some(&answer.outcome));
@@ -443,6 +565,9 @@ impl ClaudeOutputReader {
 
 impl RequestKind {
     fn of(body: &ClaudeInboundRequestBody) -> Self {
+        if let ClaudeInboundRequestBody::Rejected(error) = body {
+            return Self::Rejected(error.clone());
+        }
         if matches!(body, ClaudeInboundRequestBody::RequestUserDialog(_)) {
             return Self::Dialog;
         }
@@ -472,7 +597,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::watch;
 
-    use super::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
+    use super::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeInputWriter, ClaudeOutputReader};
     use crate::session::control_requests::ClaudeControlRequests;
     use crate::session::process::account::ClaudeProcessAccount;
     use crate::session::process::{ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame};
@@ -545,7 +670,11 @@ mod tests {
             .expect("the pipe takes the lines");
         drop(provider);
         reader(requests, Arc::clone(&listener), Weak::new())
-            .read(output, DriverPorts::new().raw_provider_messages)
+            .read(
+                output,
+                DriverPorts::new().raw_provider_messages,
+                ClaudeInputWriter::start(tokio::io::sink()),
+            )
             .await;
 
         let answer = pending
@@ -595,7 +724,11 @@ mod tests {
                         Arc::new(HeldFrames::default()),
                         Arc::downgrade(&ends_sender),
                     )
-                    .read(output, DriverPorts::new().raw_provider_messages)
+                    .read(
+                        output,
+                        DriverPorts::new().raw_provider_messages,
+                        ClaudeInputWriter::start(tokio::io::sink()),
+                    )
                     .await;
                     writing
                         .await

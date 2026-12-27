@@ -79,9 +79,9 @@ const CLAUDE_NO_SIGN_IN_SOURCE: &str = "none";
 /// Claude Code's own word for a claude.ai subscription's sign-in, as its `auth status` names it.
 pub(crate) const CLAUDE_SUBSCRIPTION_SOURCE: &str = "claude.ai";
 
-// Short reads can wait on control replies before draining their stream. Bound small arrivals
-// and outstanding IDs separately by count, and their combined bytes by one maximum line.
-const SHORT_PROCESS_PENDING_LIMIT: usize = 256;
+/// Bound pending arrivals and unanswered controls separately by count, and their bytes
+/// by one maximum line while the process is waiting on a control reply.
+pub(crate) const SHORT_PROCESS_PENDING_LIMIT: usize = 256;
 
 /// Each queued arrival holds its share of the byte budget until it is read.
 pub(crate) type ClaudeShortProcessMessage =

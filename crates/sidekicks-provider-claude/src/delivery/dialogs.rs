@@ -589,7 +589,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
     ) -> Result<(), DialogWriteFailure> {
         match session
             .channel
-            .answer_inbound_request(held.request_id.clone(), answer)
+            .answer_inbound_request(held.request_id.clone(), Ok(answer))
             .await
         {
             ClaudeWriteAttempt::Written => Ok(()),

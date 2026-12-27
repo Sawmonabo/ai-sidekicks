@@ -12,7 +12,7 @@ use crate::hooks::callbacks::write_claude_answer;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::arrivals::ClaudeArrivalSender;
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::inbound::ClaudeInboundRequestId;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, raw_answer};
 use crate::session::transport::user_message::ClaudeWriteDelivery;
 
 impl ClaudeDeliveryStream {
@@ -85,7 +85,7 @@ impl ClaudeDeliveryStream {
             &session_id,
             &live.admitted_provider_account_id(),
             request_id,
-            &answer,
+            Ok(raw_answer(&answer)),
         )
         .await;
         if matches!(written, Err(ClaudeWriteDelivery::Unsent))

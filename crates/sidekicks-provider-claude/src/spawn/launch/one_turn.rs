@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionClose;
@@ -26,13 +26,16 @@ use tokio_util::sync::CancellationToken;
 use crate::compaction::summary::read_compaction_summary;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::delivery::messages::ClaudeMessageFrame;
+use crate::delivery::requests::answers::compose_claude_ask_deny;
 use crate::delivery::streamed_blocks::{
     ClaudeFrameBlocks, ClaudeStreamedResponses, read_stream_event,
 };
 use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
-use crate::hooks::callbacks::{CopyHelpers, answer_claude_request, answer_copy_hook};
+use crate::hooks::callbacks::{
+    CopyHelpers, answer_claude_request, answer_copy_hook, write_claude_answer,
+};
 use crate::hooks::command_capture::ClaudeCommandOwner;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::errors::ClaudeSessionError;
@@ -45,7 +48,8 @@ use crate::session::transport::declarations::{
     ClaudeInboundFrameObservation, ClaudeMessageUsageObservation, ClaudeModelCost,
 };
 use crate::session::transport::inbound::{
-    ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeInboundAnswer, ClaudeInboundError, ClaudeInboundRequest, ClaudeInboundRequestBody,
+    ClaudeInboundRequestEvent, raw_answer,
 };
 use crate::session::transport::user_message::{
     ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
@@ -396,25 +400,29 @@ pub(crate) async fn answer_unwatched(
         calls.start(context, asked.request_id, message);
         return false;
     }
-    let answer = compose_unwatched_answer(&asked.body);
-    answer_claude_request(
+    let Some(answer) = compose_unwatched_answer(asked.body) else {
+        return false;
+    };
+    write_claude_answer(
         &*context.channel,
         &context.session_id,
         &context.provider_account_id,
         asked.request_id,
-        &answer,
+        answer,
     )
     .await
+    .is_ok()
 }
 
-/// A short command with no tool server answers every request here. A withdrawn
+/// A short command with no tool server answers its requests here. A withdrawn
 /// request that took no bytes leaves the command free to read its next frame.
 pub(crate) async fn answer_short_request(
     channel: &dyn ClaudeProcessChannel,
     asked: ClaudeInboundRequest,
 ) -> Result<(), ClaudeSessionError> {
-    let answer = serde_json::value::to_raw_value(&compose_unwatched_answer(&asked.body))
-        .expect("an answer the daemon composes always serializes");
+    let Some(answer) = compose_unwatched_answer(asked.body) else {
+        return Ok(());
+    };
     let withdrawn = asked.request_id.withdrawn.clone();
     match channel
         .answer_inbound_request(asked.request_id, answer)
@@ -429,20 +437,23 @@ pub(crate) async fn answer_short_request(
     }
 }
 
-// Declines an unattended process's asks and forms. Other requests pass.
-fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
-    match body {
-        ClaudeInboundRequestBody::CanUseTool(_) => {
-            json!({"behavior": "deny", "message": CLAUDE_UNWATCHED_ASK_DENIAL})
+// Short processes declare no dialog kinds. A response to another client's dialog
+// could settle it on that person's behalf.
+fn compose_unwatched_answer(body: ClaudeInboundRequestBody) -> Option<ClaudeInboundAnswer> {
+    Some(match body {
+        ClaudeInboundRequestBody::CanUseTool(_) => Ok(raw_answer(&compose_claude_ask_deny(
+            CLAUDE_UNWATCHED_ASK_DENIAL,
+        ))),
+        ClaudeInboundRequestBody::Elicitation(_) => Ok(raw_answer(&compose_elicitation_result(
+            &Value::Null,
+            &QuestionReply::Close(QuestionClose::Declined),
+        ))),
+        ClaudeInboundRequestBody::McpMessage(_) | ClaudeInboundRequestBody::HookCallback(_) => {
+            Err(ClaudeInboundError::Unavailable)
         }
-        ClaudeInboundRequestBody::Elicitation(_) => {
-            compose_elicitation_result(&Value::Null, &QuestionReply::Close(QuestionClose::Declined))
-        }
-        ClaudeInboundRequestBody::McpMessage(_)
-        | ClaudeInboundRequestBody::HookCallback(_)
-        | ClaudeInboundRequestBody::RequestUserDialog(_)
-        | ClaudeInboundRequestBody::Unrouted { .. } => json!({}),
-    }
+        ClaudeInboundRequestBody::RequestUserDialog(_) => return None,
+        ClaudeInboundRequestBody::Rejected(error) => Err(error),
+    })
 }
 
 impl ClaudeOneTurnSpend {

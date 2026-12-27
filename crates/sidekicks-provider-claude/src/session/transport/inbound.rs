@@ -2,7 +2,7 @@
 //! its withdrawal of one, and its answers to the daemon's own requests. Each is read into structs
 //! that name only the members read, the members relayed unread kept as raw JSON, so a frame nested
 //! at any depth reads; a request is read by its `subtype` first, then by that subtype's own struct.
-//! A frame nothing can take is recorded, since its sender waits on an answer that never comes.
+//! A malformed or unsupported request with an id receives a native error under that id.
 
 use std::sync::Arc;
 
@@ -21,7 +21,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
+use crate::capability_probe::UNSUPPORTED_REQUEST;
 use crate::event_normalizer::CLAUDE_PLAN_EXIT_TOOL_NAME;
+use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudePermissionMode;
@@ -121,11 +123,53 @@ pub(crate) enum ClaudeInboundRequestBody {
     McpMessage(ClaudeMcpMessage),
     /// A form a tool server Claude Code connects to itself asks the person to fill in.
     Elicitation(ClaudeElicitation),
-    /// A request of a subtype the daemon does not know, which stays pending at the provider.
-    Unrouted {
-        /// Its subtype, bounded for diagnostics.
-        subtype: String,
-    },
+    /// A request for which only a negative answer is valid.
+    Rejected(ClaudeInboundError),
+}
+
+/// A reply to a request from Claude Code, preserving its native error branch.
+pub(crate) type ClaudeInboundAnswer = Result<Box<RawValue>, ClaudeInboundError>;
+
+/// Serialize a successful payload without adding a second layer of JSON.
+pub(crate) fn raw_answer(answer: &impl Serialize) -> Box<RawValue> {
+    serde_json::value::to_raw_value(answer)
+        .expect("an answer the daemon composes always serializes")
+}
+
+/// Only an unknown subtype establishes an unsupported control. A malformed known
+/// request or a callback the host cannot supply is an ordinary control error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeInboundError {
+    /// The provider asked for a control the host does not recognize.
+    Unsupported(String),
+    /// The request lacks its required fields.
+    Malformed,
+    /// No callback is available on this process.
+    Unavailable,
+}
+
+impl ClaudeInboundError {
+    /// Match the writer's response after the same bounded reading as every other reply.
+    pub(crate) fn echoed(&self, outcome: &ClaudeControlOutcome) -> bool {
+        let ClaudeControlOutcome::Refused { error, error_code } = outcome else {
+            return false;
+        };
+        let (words, code) = self.detail();
+        code == error_code.as_deref()
+            && read_provider_words(&words).is_some_and(|expected| expected.as_str() == error)
+    }
+
+    /// The bounded failure description and optional code echoed to Claude Code.
+    pub(crate) fn detail(&self) -> (String, Option<&'static str>) {
+        match self {
+            Self::Unsupported(subtype) => (
+                format!("Unsupported control request subtype: {subtype}"),
+                Some(UNSUPPORTED_REQUEST),
+            ),
+            Self::Malformed => ("Malformed control request".to_owned(), None),
+            Self::Unavailable => ("Control callback unavailable".to_owned(), None),
+        }
+    }
 }
 
 /// The original server name on a tool call, independent of the delivered tool name.
@@ -377,7 +421,7 @@ impl ClaudeControlFrameReader {
         }
     }
 
-    /// Reads a `control_request` frame's text; `None`, recorded, when it names no id or subtype.
+    /// A request with no usable id cannot be answered.
     pub(crate) fn read_request(&mut self, frame: &str) -> Option<ClaudeInboundRequestEvent> {
         let read = read_object::<ControlRequestFrame>(frame);
         let request_id = read.as_ref().and_then(|frame| frame.request_id.clone());
@@ -386,46 +430,99 @@ impl ClaudeControlFrameReader {
             .as_deref()
             .and_then(|request| read_object::<RequestSubtype>(request.get()))
             .and_then(|request| request.subtype);
-        let (Some(request_id), Some(request), Some(subtype)) = (request_id, request, subtype)
-        else {
+        let Some(request_id) = request_id.filter(|id| !id.trim().is_empty()) else {
             self.report_malformed("control_request");
             return None;
         };
-        let diagnostic_subtype = bound_diagnostic_token(&subtype);
-        let body = match subtype.as_str() {
-            "can_use_tool" => read_body(&request, |mut ask: ClaudeToolUseAsk| {
-                if ask.tool_name.as_deref() == Some(CLAUDE_PLAN_EXIT_TOOL_NAME) {
-                    let plan = ask
-                        .input
-                        .take()
-                        .and_then(|input| read_object::<ClaudePlanInput>(input.get()))
-                        .unwrap_or_default();
-                    ask.plan = Some(Box::new(plan));
-                }
-                ClaudeInboundRequestBody::CanUseTool(ask)
-            }),
-            "hook_callback" => read_body(&request, ClaudeInboundRequestBody::HookCallback),
-            "request_user_dialog" => {
-                read_body(&request, ClaudeInboundRequestBody::RequestUserDialog)
-            }
-            "mcp_message" => read_body(&request, ClaudeInboundRequestBody::McpMessage),
-            "elicitation" => read_body(&request, ClaudeInboundRequestBody::Elicitation),
-            _ => {
-                self.once_reported.report(&self.record(
-                    DriverDiagnosticKind::UnmappedWireKind,
-                    format!("control_request/{diagnostic_subtype}"),
-                    "a control request of a subtype the daemon does not know stays pending",
-                ));
-                None
-            }
-        }
-        .unwrap_or_else(|| ClaudeInboundRequestBody::Unrouted {
-            subtype: diagnostic_subtype.to_owned(),
-        });
+        let body = subtype
+            .filter(|name| !name.trim().is_empty())
+            .zip(request)
+            .and_then(|(subtype, request)| self.read_request_body(&subtype, &request))
+            .unwrap_or_else(|| {
+                self.report_malformed("control_request");
+                ClaudeInboundRequestBody::Rejected(ClaudeInboundError::Malformed)
+            });
         Some(ClaudeInboundRequestEvent::Request(ClaudeInboundRequest {
             request_id: ClaudeInboundRequestId::new(request_id),
             body,
         }))
+    }
+
+    fn read_request_body(
+        &mut self,
+        subtype: &str,
+        request: &RawValue,
+    ) -> Option<ClaudeInboundRequestBody> {
+        let body = match subtype {
+            "can_use_tool" => read_body(request, |mut ask: ClaudeToolUseAsk| {
+                if ask.tool_name.as_deref() == Some(CLAUDE_PLAN_EXIT_TOOL_NAME) {
+                    ask.plan = ask
+                        .input
+                        .take()
+                        .and_then(|input| read_object::<ClaudePlanInput>(input.get()))
+                        .map(Box::new);
+                }
+                ClaudeInboundRequestBody::CanUseTool(ask)
+            }),
+            "hook_callback" => read_body(request, ClaudeInboundRequestBody::HookCallback),
+            "request_user_dialog" => {
+                read_body(request, ClaudeInboundRequestBody::RequestUserDialog)
+            }
+            "mcp_message" => read_body(request, ClaudeInboundRequestBody::McpMessage),
+            "elicitation" => read_body(request, ClaudeInboundRequestBody::Elicitation),
+            _ => {
+                let cleaned = read_provider_words(subtype)?;
+                let subtype = bound_diagnostic_token(cleaned.as_str());
+                self.once_reported.report(&self.record(
+                    DriverDiagnosticKind::UnmappedWireKind,
+                    format!("control_request/{subtype}"),
+                    "an unsupported control request was refused",
+                ));
+                Some(ClaudeInboundRequestBody::Rejected(
+                    ClaudeInboundError::Unsupported(subtype.to_owned()),
+                ))
+            }
+        }?;
+        // The subtype is known. Keep invalid required fields distinct from a missing
+        // callback. Never settle an undeclared dialog on another client's behalf.
+        let named = |value: &Option<String>| value.as_ref().is_some_and(|v| !v.trim().is_empty());
+        let object = |value: &Option<Box<RawValue>>| {
+            value.as_ref().is_some_and(|v| v.get().starts_with('{'))
+        };
+        match &body {
+            ClaudeInboundRequestBody::HookCallback(hook) => {
+                if !named(&hook.callback_id) || !object(&hook.input) {
+                    return None;
+                }
+                if hook
+                    .callback_id
+                    .as_deref()
+                    .and_then(RegisteredHook::of)
+                    .is_none()
+                {
+                    return Some(ClaudeInboundRequestBody::Rejected(
+                        ClaudeInboundError::Unavailable,
+                    ));
+                }
+            }
+            ClaudeInboundRequestBody::CanUseTool(ask)
+                if !named(&ask.tool_name) || (ask.plan.is_none() && !object(&ask.input)) =>
+            {
+                return None;
+            }
+            ClaudeInboundRequestBody::McpMessage(message)
+                if !named(&message.server_name) || !object(&message.message) =>
+            {
+                return None;
+            }
+            ClaudeInboundRequestBody::Elicitation(form)
+                if !named(&form.mcp_server_name) || form.message.is_none() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        Some(body)
     }
 
     /// Reads a `control_cancel_request` frame's text; `None`, recorded, when it names no id.

@@ -7,12 +7,14 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
+use sidekicks_provider::driver::diagnostics::{
+    DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
+};
 use sidekicks_provider::driver::session_control::ResumedRequests;
 use sidekicks_provider::port::permission_ask::{AgentNoteGrant, ProviderRuleNotKeptError};
 use sidekicks_provider::port::plan::PlanRegistration;
@@ -23,10 +25,11 @@ use uuid::Uuid;
 
 use super::answers::compose_claude_ask_deny;
 use super::tool_server_form::ClaudeHeldForm;
-use super::{ClaudeHeldAsk, ClaudeHeldQuestion, ClaudeRequestAnswerError};
+use super::{ClaudeHeldAsk, ClaudeHeldQuestion, ClaudeRequestAnswerError, ClaudeRequestSession};
+use crate::DESCRIPTOR;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
-use crate::session::transport::inbound::ClaudeInboundRequestId;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, raw_answer};
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 /// What a pending request holds the person's answer for.
@@ -451,7 +454,9 @@ pub(super) async fn write_answer(
                 UnsentAnswer::KeepPending | UnsentAnswer::StopProcess => {}
             }
             *state = AnswerState::Unconfirmed;
-            channel.answer_inbound_request(id, raw_answer(answer)).await
+            channel
+                .answer_inbound_request(id, Ok(raw_answer(answer)))
+                .await
         }
         AnswerState::Unconfirmed => ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Indeterminate,
@@ -479,7 +484,7 @@ pub(super) async fn write_answer(
         withheld = saving.then_some(reason);
         let id = ClaudeInboundRequestId::held(request_id.to_owned(), withdrawn.clone());
         attempt = channel
-            .answer_inbound_request(id, raw_answer(&compose_claude_ask_deny(reason)))
+            .answer_inbound_request(id, Ok(raw_answer(&compose_claude_ask_deny(reason))))
             .await;
     }
     match attempt {
@@ -521,11 +526,6 @@ pub(super) async fn write_answer(
     Ok(())
 }
 
-fn raw_answer(answer: &Value) -> Box<serde_json::value::RawValue> {
-    serde_json::value::to_raw_value(answer)
-        .expect("an answer the daemon composes always serializes")
-}
-
 // Closes the recording `admission` of `request_id`, if it is the one still pending.
 fn close_recording(
     tables: &Mutex<RequestTables>,
@@ -544,4 +544,28 @@ fn close_recording(
         tables.close(session_id, request_id);
     }
     pending
+}
+
+/// A request no run owns must stay pending at Claude Code.
+pub(super) fn record_unattributed(
+    session: &ClaudeRequestSession<'_>,
+    subtype: &str,
+    request_id: &str,
+) {
+    let request_id = bound_diagnostic_token(request_id);
+    emit_driver_diagnostic(&DriverDiagnosticRecord {
+        provider: DESCRIPTOR.provider_id(),
+        provider_account_id: Some(session.stream.provider_account_id()),
+        kind: DriverDiagnosticKind::UnmappedWireKind,
+        raw_wire_type: Some(format!("control_request/{subtype}")),
+        disposition_reason: "a request without a matching run stays pending at Claude Code"
+            .to_owned(),
+        details: Map::from_iter([
+            (
+                "sessionId".to_owned(),
+                Value::from(session.stream.session_id().to_string()),
+            ),
+            ("requestId".to_owned(), Value::from(request_id)),
+        ]),
+    });
 }

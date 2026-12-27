@@ -12,13 +12,18 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use serde::Serialize;
+use serde_json::value::RawValue;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::compose_line;
+use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::inbound::{ClaudeInboundAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{
     ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
@@ -77,6 +82,28 @@ impl LineGuard {
 enum LineFailure {
     Withdrawn(io::Error),
     Input(io::Error),
+}
+
+#[derive(Serialize)]
+struct ControlResponseLine<'line> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    response: ControlReply<'line>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum ControlReply<'line> {
+    Success {
+        request_id: &'line str,
+        response: &'line RawValue,
+    },
+    Error {
+        request_id: &'line str,
+        error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_code: Option<&'static str>,
+    },
 }
 
 // One line waiting for the writer. A line enqueued without an answer has no state and no sender.
@@ -140,8 +167,42 @@ impl ClaudeInputWriter {
         }
     }
 
+    /// All inbound answers share the request's original withdrawal signal through flush.
+    pub(super) async fn write_answer(
+        &self,
+        request_id: ClaudeInboundRequestId,
+        answer: ClaudeInboundAnswer,
+    ) -> ClaudeWriteAttempt {
+        let wire = request_id.wire.as_str();
+        let response = match &answer {
+            Ok(response) => ControlReply::Success {
+                request_id: wire,
+                response,
+            },
+            Err(failure) => {
+                let (error, error_code) = failure.detail();
+                ControlReply::Error {
+                    request_id: wire,
+                    error,
+                    error_code,
+                }
+            }
+        };
+        let line = compose_line(&ControlResponseLine {
+            frame_type: "control_response",
+            response,
+        });
+        let token = request_id.withdrawn;
+        let guard = match request_id.agent_notes {
+            Some(grant) => LineGuard::Control(Arc::clone(&grant.current), token.child_token()),
+            None => LineGuard::Inbound(token.child_token(), request_id.tool),
+        };
+        self.write_line(line, CLAUDE_REQUEST_DEADLINE, Some(guard))
+            .await
+    }
+
     /// Writes one line in order. At the deadline, take back a queued line or withdraw a
-    /// claimed control or turn message and await the writer's byte count. Other claimed
+    /// claimed control, inbound answer or turn message and await the writer's byte count. Other claimed
     /// writes remain `Indeterminate`.
     pub(crate) async fn write_line(
         &self,
@@ -151,9 +212,11 @@ impl ClaudeInputWriter {
     ) -> ClaudeWriteAttempt {
         let state = Arc::new(AtomicU8::new(QUEUED));
         let withdraw = match &guard {
-            Some(LineGuard::Control(_, token) | LineGuard::Task(_, token)) => {
-                Some(token.clone().drop_guard())
-            }
+            Some(
+                LineGuard::Control(_, token)
+                | LineGuard::Task(_, token)
+                | LineGuard::Inbound(token, _),
+            ) => Some(token.clone().drop_guard()),
             _ => None,
         };
         let take_back_on_drop = TakeBackOnDrop {
