@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::error::Error;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -325,6 +326,19 @@ pub enum WriterRead {
     AfterExit,
 }
 
+/// A competing effect was refused before dispatch. Already accepted work can
+/// wait for ownership even when a wake or a driver wrapped the refusal.
+#[derive(Debug, thiserror::Error)]
+#[error("the desktop cannot write this conversation")]
+pub struct DesktopWriterRefusal;
+
+impl DesktopWriterRefusal {
+    /// Whether the conversation writer blocked this operation.
+    pub fn is_among_causes(error: &(dyn Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |&cause| cause.source()).any(<dyn Error>::is::<Self>)
+    }
+}
+
 /// Only the desktop writer may change a hosted conversation. A peer reaching a
 /// terminal uses its verified live route instead.
 pub fn require_desktop_writer(
@@ -344,7 +358,8 @@ pub fn require_desktop_writer(
         }
     };
     Err(DomainError::new(message, RefusalCode::SessionChangeRefused)
-        .with_detail(serde_json::json!({"sessionId":session_id,"writer":writer})))
+        .with_detail(serde_json::json!({"sessionId":session_id,"writer":writer}))
+        .with_source(DesktopWriterRefusal))
 }
 
 /// One observation of the original execution environment.

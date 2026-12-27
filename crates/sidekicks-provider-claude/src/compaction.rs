@@ -70,6 +70,8 @@ pub(crate) async fn compact_claude_context(
             reason: CompactionRefusal::CommandAbsent,
         });
     }
+    // A relaunch can replace the process after the queue checked the saved binding.
+    restarts.check_live_writer(live).await?;
     // Only the stream reads the command's turn and its boundary, so a session without one is
     // refused.
     let Some(stream) = start.streams.get(session_id) else {

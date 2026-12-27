@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::error::Error;
-use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::FutureExt as _;
@@ -39,6 +38,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, SessionProcessState,
 };
 use sidekicks_provider::driver::error_causes::RecoveryOrigin;
+use sidekicks_provider::driver::session_messages::DesktopWriterRefusal;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::idle_sleep::{IdleSleepError, SessionIdleSleep};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
@@ -201,9 +201,7 @@ impl RunQueue {
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         // Never held across the driver's call, which every send of the session would wait on.
         drop(hold);
-        let answered = self
-            .call_compaction(session_id, driver.as_ref(), None)
-            .await;
+        let answered = self.call_compaction(session_id, &driver, None).await;
         drop(call);
         let fallback = match &answered {
             Err(error) if is_refused_for_now(error) => {
@@ -301,6 +299,13 @@ impl RunQueue {
         drop(call);
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let (answered, turn_changed) = match answered {
+            Err(error) | Ok((Err(error), _)) if DesktopWriterRefusal::is_among_causes(&error) => {
+                // Opening, waking and the final driver check can each lose the
+                // writer. Nothing was sent, so preserve the original queued item.
+                drop(mark);
+                lead.release(self, queue_hold).await?;
+                return Ok(FirstCompaction::WriterBlocked);
+            }
             Ok(answered) => answered,
             Err(open_failure) => {
                 drop(mark);
@@ -433,8 +438,7 @@ impl RunQueue {
     // the compaction's answer or failure, with the driver's signal of the session's next turn
     // change, taken before the call so a change during it still wakes, or at once where the
     // process the queue held open is gone, forgotten so the next ask opens it; fails as the open
-    // or the forget fails. The items behind it go under the compaction's lead hold `hold_id`, as
-    // `call_compaction_handing_behind` hands them.
+    // or the forget fails. The items behind it go under the compaction's lead hold `hold_id`.
     async fn compact_opened(
         &self,
         session_id: SessionId,
@@ -459,7 +463,7 @@ impl RunQueue {
         let turn_changed = driver.when_turn_changes(session_id);
         let process_before = driver.session_process_state(&session_id);
         let answered = self
-            .call_compaction_handing_behind(session_id, run_id, hold_id, &driver)
+            .call_compaction(session_id, &driver, Some((run_id, hold_id)))
             .await;
         let changed = match &answered {
             Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
@@ -483,33 +487,46 @@ impl RunQueue {
         Ok((answered, changed))
     }
 
-    // The held compaction's call for the queued run `run_id`, the items waiting behind it handed
-    // under the compaction's lead hold `hold_id` once the driver's turn signal, taken before the
-    // call, answers the command's own hold of the session's turn. The chain is drained before the
-    // answer, so the run's start reads each hand settled; a hand that could not be read leaves its
-    // items to that start.
-    async fn call_compaction_handing_behind(
+    // Both paths own the lead here. Check before waking a sleeping process and
+    // again after that wait, with the queue lock free throughout.
+    async fn call_compaction(
         &self,
         session_id: SessionId,
-        run_id: RunId,
-        hold_id: LeadHoldId,
         driver: &Arc<dyn ProviderDriver>,
+        queued: Option<(RunId, LeadHoldId)>,
     ) -> Result<CompactionAnswer, QueueError> {
-        let command_holds_turn = driver.when_turn_changes(session_id);
-        let mut call = pin!(self.call_compaction(session_id, driver.as_ref(), Some(run_id)));
+        self.admission.require_writer(session_id).await?;
+        let _awake = self
+            .awake
+            .hold_awake(session_id)
+            .await
+            .map_err(QueueError::NotAwake)?;
+        self.admission.require_writer(session_id).await?;
+        let params = CompactContextParams {
+            session_id,
+            run_id: queued.map(|(run, _)| run),
+        };
+        // Subscribe only after wake-up so its own turn changes cannot send
+        // the waiting items ahead of the command.
+        let hand = queued.map(|(run, hold)| (run, hold, driver.when_turn_changes(session_id)));
+        let mut call = driver.compact_context(params);
+        let Some((run_id, hold_id, command_holds_turn)) = hand else {
+            return Ok(call.await?);
+        };
         let answered = tokio::select! {
             // An answer ready beside the signal wins, so nothing is handed behind a call that
             // already ended.
             biased;
-            answered = &mut call => return answered,
+            answered = &mut call => return Ok(answered?),
             () = command_holds_turn => {
-                let handed = match self.session_lock.hold_checked(session_id).await {
-                    Ok(hold) => self.delivery
+                let handed = async {
+                    let hold = self.session_lock.hold_checked(session_id).await?;
+                    self.admission.require_writer(session_id).await?;
+                    self.delivery
                         .hand_behind_compaction(&hold, run_id, hold_id, driver)
                         .await
-                        .map_err(QueueError::from),
-                    Err(error) => Err(error),
-                };
+                        .map_err(QueueError::from)
+                }.await;
                 if let Err(error) = handed {
                     tracing::warn!(
                         session_id = %session_id,
@@ -523,25 +540,7 @@ impl RunQueue {
             }
         };
         self.delivery.settle(session_id).await;
-        answered
-    }
-
-    // The driver's compaction of the session, its process held up, woken first where it sleeps;
-    // `run_id` is the queued run it runs first for, if any. The driver's answer is data.
-    async fn call_compaction(
-        &self,
-        session_id: SessionId,
-        driver: &dyn ProviderDriver,
-        run_id: Option<RunId>,
-    ) -> Result<CompactionAnswer, QueueError> {
-        let _awake = self
-            .awake
-            .hold_awake(session_id)
-            .await
-            .map_err(QueueError::NotAwake)?;
-        Ok(driver
-            .compact_context(CompactContextParams { session_id, run_id })
-            .await?)
+        Ok(answered?)
     }
 
     /// Holds the lead of the session `hold` holds for a compaction, its provider calls marked under

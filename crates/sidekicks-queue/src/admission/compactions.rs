@@ -45,6 +45,8 @@ pub(crate) enum FirstCompaction {
     NothingToRun,
     /// The compaction ran and its end is written.
     Ended,
+    /// Another writer took the conversation before dispatch. The item stays first.
+    WriterBlocked,
     /// The driver refused `compaction_id`, sending nothing to the provider, for a turn in flight
     /// or a process down, starting or ending; it waits, still first.
     RefusedForNow {
@@ -97,6 +99,14 @@ impl QueueAdmission {
                 FirstCompaction::NothingToRun => return Ok(CompactionsRun::Ran { has_ended }),
                 FirstCompaction::Stopped => return Ok(CompactionsRun::Stopped),
                 FirstCompaction::Ended => has_ended = true,
+                FirstCompaction::WriterBlocked => {
+                    // The queue and lead holds have both been released. Use the
+                    // usual admission wait so cancellation and shutdown still win.
+                    let mut spend = self.watch_spend(session_id);
+                    if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
+                        return Ok(CompactionsRun::Stopped);
+                    }
+                }
                 FirstCompaction::RefusedForNow {
                     compaction_id,
                     mut turn_changed,
@@ -176,6 +186,7 @@ impl QueueAdmission {
             {
                 FirstCompaction::Ended => {}
                 FirstCompaction::NothingToRun
+                | FirstCompaction::WriterBlocked
                 | FirstCompaction::RefusedForNow { .. }
                 | FirstCompaction::Stopped => break,
             }
