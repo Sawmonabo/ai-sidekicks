@@ -26,6 +26,8 @@ pub(crate) struct ClaudeUserFrame {
     /// Local evidence for a held answer. Never sent in the provider's message.
     #[serde(skip)]
     pub(crate) continuation: Option<ClaudeContinueWrite>,
+    #[serde(skip)]
+    checks: Vec<FrameCheck>,
     /// Always `user`.
     #[serde(rename = "type")]
     frame_type: ClaudeUserFrameType,
@@ -46,18 +48,34 @@ pub(crate) struct ClaudeUserFrame {
 }
 
 impl ClaudeUserFrame {
-    /// Recheck on each stdin poll with the number of bytes already accepted.
-    /// All checks share the original dispatch and settlement.
+    /// Check ownership before the first byte, without making a steer withdrawable.
+    /// On a guarded turn the same checks also see the number of bytes accepted.
     pub(crate) fn require_current(
         &mut self,
         check: impl Fn(usize) -> io::Result<()> + Send + 'static,
     ) {
-        let hand = self
-            .continuation
+        self.checks.push(Box::new(check));
+    }
+
+    /// Keep the input withdrawable through flush, sharing any existing settlement.
+    pub(crate) fn require_until_written(
+        &mut self,
+        check: impl Fn(usize) -> io::Result<()> + Send + 'static,
+    ) {
+        self.continuation
             .get_or_insert_with(|| ClaudeContinueWrite::new(None, || true, |_| {}));
-        if let Some(owner) = lock(&hand.owner).as_mut() {
-            owner.checks.push(Box::new(check));
+        self.require_current(check);
+    }
+
+    /// Share the checks between the writer and a caller reclaiming a queued line.
+    pub(crate) fn into_write(self) -> Option<ClaudeUserWrite> {
+        if self.continuation.is_none() && self.checks.is_empty() {
+            return None;
         }
+        Some(ClaudeUserWrite {
+            checks: Arc::new(Mutex::new(self.checks)),
+            continuation: self.continuation,
+        })
     }
 }
 
@@ -180,6 +198,31 @@ pub(crate) fn unsent_input(cause: io::Error) -> DriverError {
         .unwrap_or_else(|cause| ClaudeSessionError::InputUnwritable(cause).into())
 }
 
+type FrameCheck = Box<dyn Fn(usize) -> io::Result<()> + Send>;
+
+/// Admission checks survive settlement so an unsent take-back keeps its refusal.
+#[derive(Clone)]
+pub(crate) struct ClaudeUserWrite {
+    checks: Arc<Mutex<Vec<FrameCheck>>>,
+    /// Only turns with an explicit hold can withdraw an already claimed input.
+    pub(crate) continuation: Option<ClaudeContinueWrite>,
+}
+
+impl ClaudeUserWrite {
+    /// Preserve local refusals ahead of withdrawal and the pipe deadline.
+    pub(crate) fn check(&self, accepted: usize) -> io::Result<bool> {
+        if accepted == 0 || self.continuation.is_some() {
+            for check in lock(&self.checks).iter() {
+                check(accepted)?;
+            }
+        }
+        Ok(self
+            .continuation
+            .as_ref()
+            .is_none_or(ClaudeContinueWrite::current))
+    }
+}
+
 /// The queued caller and the writer can each finish this hand. Only the one
 /// that took the line decides whether to keep the continued turn.
 #[derive(Clone)]
@@ -190,7 +233,6 @@ pub(crate) struct ClaudeContinueWrite {
 
 struct ContinueOwner {
     current: Box<dyn Fn() -> bool + Send>,
-    checks: Vec<Box<dyn Fn(usize) -> io::Result<()> + Send>>,
     dispatch: Option<ContinueDispatch>,
     settle: Box<dyn FnOnce(bool) + Send>,
 }
@@ -205,7 +247,6 @@ impl ClaudeContinueWrite {
         Self {
             owner: Arc::new(Mutex::new(Some(ContinueOwner {
                 current: Box::new(current),
-                checks: Vec::new(),
                 dispatch,
                 settle: Box::new(settle),
             }))),
@@ -214,15 +255,11 @@ impl ClaudeContinueWrite {
     }
 
     /// A blocked writer must check the original process, account and route on wake.
-    pub(crate) fn check(&self, accepted: usize) -> io::Result<bool> {
-        let owner = lock(&self.owner);
-        let Some(owner) = owner.as_ref() else {
-            return Ok(false);
-        };
-        for check in &owner.checks {
-            check(accepted)?;
-        }
-        Ok(!self.withdrawn.is_cancelled() && (owner.current)())
+    fn current(&self) -> bool {
+        !self.withdrawn.is_cancelled()
+            && lock(&self.owner)
+                .as_ref()
+                .is_some_and(|owner| (owner.current)())
     }
 
     /// The caller left while the pipe could still be blocked.
@@ -281,6 +318,7 @@ pub(crate) fn compose_claude_user_frame(
     };
     ClaudeUserFrame {
         continuation: None,
+        checks: Vec::new(),
         frame_type: ClaudeUserFrameType::User,
         uuid: message_uuid,
         message: ClaudeUserMessage {

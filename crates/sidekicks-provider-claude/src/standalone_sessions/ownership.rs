@@ -42,7 +42,8 @@ impl ClaudeSpawnSources {
         };
         let (home, guest, _) = self.saved_home(session_id, binding, read).await?;
         // Resolving a home can wait on the guest. Look up current slots only now.
-        let app = slots().and_then(|slots| slots.live_session(session_id));
+        let slots = slots();
+        let app = slots.and_then(|slots| slots.live_session(session_id));
         if let Some(live) = &app {
             let legs = &live.spawn_bound_legs;
             if live.provider_session_id != *native
@@ -53,9 +54,21 @@ impl ClaudeSpawnSources {
                 return Ok(ConversationWriter::Unverified);
             }
         }
-        self.writer(home, native, guest, app.as_deref(), read)
+        let writer = self
+            .writer(home, native, guest, app.as_deref(), read)
             .await
-            .map_err(internal)
+            .map_err(internal)?;
+        // A concurrent read can be the only evidence of overlap before stdin
+        // wakes. Never apply an earlier process's evidence to its replacement.
+        if let Some(live) = app
+            && (writer != ConversationWriter::External
+                || slots
+                    .and_then(|slots| slots.live_session(session_id))
+                    .is_some_and(|current| Arc::ptr_eq(&current, &live)))
+        {
+            return Ok(live.observe_writer(writer));
+        }
+        Ok(writer)
     }
 
     /// Resolve the original execution place and configuration for observation and return.
@@ -107,17 +120,17 @@ impl ClaudeSpawnSources {
                     .writer(folder, native, legs.guest.clone(), app, WriterRead::Current)
                     .await;
                 result.unwrap_or_else(|error| {
-                    tracing::warn!(session_id = %legs.session_id, %error, "could not verify the conversation writer");
+                    tracing::warn!(
+                        session_id = %legs.session_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not verify the conversation writer"
+                    );
                     ConversationWriter::Unverified
                 })
             }
             None => ConversationWriter::Unverified,
         };
-        if writer == ConversationWriter::External
-            && let Some(live) = app
-        {
-            live.overlapped_terminal.store(true, Ordering::Release);
-        }
+        let writer = app.map_or(writer, |live| live.observe_writer(writer));
         require_desktop_writer(legs.session_id, writer)
     }
 
@@ -179,13 +192,16 @@ impl ClaudeSpawnSources {
         {
             return Ok(ConversationWriter::External);
         }
-        Ok(app.map_or(owner, |live| live.after_overlap(owner)))
+        Ok(owner)
     }
 }
 
 impl LiveClaudeSession {
     // This process can still hold history from before the terminal's last turn.
-    fn after_overlap(&self, writer: ConversationWriter) -> ConversationWriter {
+    fn observe_writer(&self, writer: ConversationWriter) -> ConversationWriter {
+        if writer == ConversationWriter::External {
+            self.overlapped_terminal.store(true, Ordering::Release);
+        }
         if writer == ConversationWriter::Available
             && self.overlapped_terminal.load(Ordering::Acquire)
         {
@@ -206,7 +222,7 @@ impl LiveClaudeSession {
             let live = process.upgrade().ok_or(std::io::ErrorKind::BrokenPipe)?;
             require_desktop_writer(
                 live.session_id,
-                live.after_overlap(ConversationWriter::Available),
+                live.observe_writer(ConversationWriter::Available),
             )
             .map_err(DriverError::from)
             .map_err(std::io::Error::other)

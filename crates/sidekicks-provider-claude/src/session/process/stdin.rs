@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
+use sidekicks_provider::driver::session_messages::DesktopWriterRefusal;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -25,7 +26,7 @@ use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::{ClaudeInboundAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{
-    ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
+    ClaudeContinueWrite, ClaudeUserWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
 
 // A line's place: waiting in the queue, being written, or given up by its caller before the
@@ -40,8 +41,8 @@ pub(super) enum LineGuard {
     Control(ClaudeControlGuard, CancellationToken),
     /// A targeted task operation is admitted once, before the first byte.
     Task(ClaudeControlGuard, CancellationToken),
-    /// A guarded turn message can be withdrawn until the pipe accepts it.
-    Continue(ClaudeContinueWrite, tokio::time::Instant),
+    /// Ordinary steers check ownership only before their first byte.
+    User(ClaudeUserWrite, tokio::time::Instant),
     /// The provider withdrew its control request. Even a partial reply must stop.
     Inbound(CancellationToken, Option<ClaudeControlGuard>),
     /// A private model check needs the original actor until its prompt is sent.
@@ -61,12 +62,28 @@ impl LineGuard {
         }
     }
 
+    fn continuation(&self) -> Option<&ClaudeContinueWrite> {
+        match self {
+            Self::User(hand, _) => hand.continuation.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn withdraw_on_timeout(&self) -> bool {
+        match self {
+            Self::Control(..) | Self::Task(..) | Self::Inbound(..) => true,
+            Self::User(hand, _) => hand.continuation.is_some(),
+            Self::Hook(_) => false,
+        }
+    }
+
     fn refusal(&self, accepted: usize) -> Option<io::Error> {
         match self {
-            Self::Continue(hand, deadline) => match hand.check(accepted) {
+            Self::User(hand, deadline) => match hand.check(accepted) {
                 Err(error) => Some(error),
                 Ok(false) => Some(input_closed()),
-                Ok(true) => (tokio::time::Instant::now() >= *deadline)
+                Ok(true) => (hand.continuation.is_some()
+                    && tokio::time::Instant::now() >= *deadline)
                     .then(|| io::ErrorKind::TimedOut.into()),
             },
             Self::Control(current, token) => {
@@ -121,7 +138,7 @@ impl Drop for PendingLine {
         // A terminated writer must release the frame barrier even if its
         // caller also left. Once writing began only an exact echo can settle.
         if self.done.is_some()
-            && let Some(LineGuard::Continue(hand, _)) = &self.guard
+            && let Some(hand) = self.guard.as_ref().and_then(LineGuard::continuation)
             && let Some(state) = &self.state
         {
             hand.finish(Err(delivery_of(state)));
@@ -139,7 +156,7 @@ pub(crate) struct ClaudeInputWriter {
 // Takes a caller's line back when its future is dropped while the line still waits.
 struct TakeBackOnDrop {
     state: Arc<AtomicU8>,
-    continuation: Option<ClaudeContinueWrite>,
+    user: Option<ClaudeUserWrite>,
 }
 
 impl ClaudeInputWriter {
@@ -205,8 +222,8 @@ impl ClaudeInputWriter {
     }
 
     /// Writes one line in order. At the deadline, take back a queued line or withdraw a
-    /// claimed control, inbound answer or turn message and await the writer's byte count. Other claimed
-    /// writes remain `Indeterminate`.
+    /// claimed control, inbound answer or guarded turn and await the writer's byte count.
+    /// Other claimed writes remain `Indeterminate`.
     pub(crate) async fn write_line(
         &self,
         bytes: Vec<u8>,
@@ -214,6 +231,7 @@ impl ClaudeInputWriter {
         guard: Option<LineGuard>,
     ) -> ClaudeWriteAttempt {
         let state = Arc::new(AtomicU8::new(QUEUED));
+        let withdraw_on_timeout = guard.as_ref().is_some_and(LineGuard::withdraw_on_timeout);
         let withdraw = match &guard {
             Some(
                 LineGuard::Control(_, token)
@@ -224,8 +242,8 @@ impl ClaudeInputWriter {
         };
         let take_back_on_drop = TakeBackOnDrop {
             state: Arc::clone(&state),
-            continuation: match &guard {
-                Some(LineGuard::Continue(hand, _)) => Some(hand.clone()),
+            user: match &guard {
+                Some(LineGuard::User(hand, _)) => Some(hand.clone()),
                 _ => None,
             },
         };
@@ -241,25 +259,32 @@ impl ClaudeInputWriter {
         }
         let settled = match tokio::time::timeout(deadline, &mut answered).await {
             Ok(answer) => answer,
-            Err(_)
-                if !take_back(&state)
-                    && (withdraw.is_some() || take_back_on_drop.continuation.is_some()) =>
-            {
+            Err(_) => {
+                let user = take_back_on_drop.user.as_ref();
+                let timeout = || {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the Claude Code process did not take the line in time",
+                    )
+                };
+                if take_back(&state) {
+                    // A writer refusal discovered while another line blocked stdin
+                    // takes precedence only when we know this line never left.
+                    let cause = user
+                        .and_then(|hand| hand.check(0).err())
+                        .filter(|error| DesktopWriterRefusal::is_among_causes(error))
+                        .unwrap_or_else(timeout);
+                    return failed(ClaudeWriteDelivery::Unsent, cause);
+                }
+                if !withdraw_on_timeout {
+                    return failed(delivery_of(&state), timeout());
+                }
                 // WRITING can still mean a full pipe before the first byte. The
                 // writer selects withdrawal ahead of the pipe and closes it only
                 // if it has already accepted a partial frame.
                 drop(withdraw);
                 drop(take_back_on_drop);
                 answered.await
-            }
-            Err(_) => {
-                return failed(
-                    delivery_of(&state),
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the Claude Code process did not take the line in time",
-                    ),
-                );
             }
         };
         settled.unwrap_or_else(|_| failed(delivery_of(&state), input_closed()))
@@ -275,7 +300,11 @@ impl ClaudeInputWriter {
 impl Drop for TakeBackOnDrop {
     fn drop(&mut self) {
         let unsent = take_back(&self.state) || self.state.load(Ordering::Acquire) == ABANDONED;
-        if let Some(hand) = &self.continuation {
+        if let Some(hand) = self
+            .user
+            .as_ref()
+            .and_then(|user| user.continuation.as_ref())
+        {
             if unsent {
                 hand.finish(Err(ClaudeWriteDelivery::Unsent));
             } else {
@@ -330,7 +359,7 @@ async fn write_lines<Input>(
         {
             continue;
         }
-        if let Some(LineGuard::Continue(hand, _)) = guard {
+        if let Some(hand) = guard.as_ref().and_then(LineGuard::continuation) {
             hand.queued();
         }
         // A withdrawn write can still be waiting for room for its first byte. Only
@@ -347,9 +376,12 @@ async fn write_lines<Input>(
                     () = dispatch.cancel.cancelled() => {},
                     () = tokio::time::sleep_until(dispatch.deadline) => {},
                 },
-                Some(LineGuard::Continue(hand, deadline)) => tokio::select! {
-                    () = hand.withdrawn() => {},
-                    () = tokio::time::sleep_until(*deadline) => {},
+                Some(LineGuard::User(user, deadline)) => match &user.continuation {
+                    Some(hand) => tokio::select! {
+                        () = hand.withdrawn() => {},
+                        () = tokio::time::sleep_until(*deadline) => {},
+                    },
+                    None => std::future::pending().await,
                 },
                 None => std::future::pending().await,
             }
@@ -357,7 +389,7 @@ async fn write_lines<Input>(
         let written = tokio::select! {
             biased;
             () = closed.cancelled() => {
-                let delivery = if matches!(guard, Some(LineGuard::Continue(..) | LineGuard::Control(..) | LineGuard::Task(..) | LineGuard::Inbound(..))) {
+                let delivery = if guard.as_ref().is_some_and(LineGuard::withdraw_on_timeout) {
                     delivery_after(accepted)
                 } else {
                     ClaudeWriteDelivery::Indeterminate
@@ -370,7 +402,9 @@ async fn write_lines<Input>(
                     .and_then(|guard| guard.refusal(accepted))
                     .unwrap_or_else(input_closed)
             )),
-            written = write_whole_line(&mut input, &line.bytes, &mut accepted, guard.as_ref(), &closed) => written,
+            written = write_whole_line(
+                &mut input, &line.bytes, &mut accepted, guard.as_ref(), &closed
+            ) => written,
         };
         match written {
             Ok(()) => answer(&mut line, ClaudeWriteAttempt::Written),
@@ -471,7 +505,7 @@ fn delivery_after(written: usize) -> ClaudeWriteDelivery {
 }
 
 fn answer(line: &mut PendingLine, attempt: ClaudeWriteAttempt) {
-    if let Some(LineGuard::Continue(hand, _)) = &line.guard {
+    if let Some(hand) = line.guard.as_ref().and_then(LineGuard::continuation) {
         hand.finish(match &attempt {
             ClaudeWriteAttempt::Written => Ok(()),
             ClaudeWriteAttempt::Failed { delivery, .. } => Err(*delivery),

@@ -683,8 +683,8 @@ impl ClaudeCodeProcess {
         let bytes = compose_line(&frame);
         let guard = hook.map(LineGuard::Hook).or_else(|| {
             frame
-                .continuation
-                .map(|hand| LineGuard::Continue(hand, Instant::now() + CLAUDE_REQUEST_DEADLINE))
+                .into_write()
+                .map(|hand| LineGuard::User(hand, Instant::now() + CLAUDE_REQUEST_DEADLINE))
         });
         self.input
             .write_line(bytes, CLAUDE_REQUEST_DEADLINE, guard)
