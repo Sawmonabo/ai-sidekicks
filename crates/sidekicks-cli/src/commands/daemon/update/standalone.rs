@@ -19,11 +19,14 @@ use sidekicks_contracts::daemon::idle_restart::{
 };
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
-use sidekicks_platforms::service::{SERVICE_MISMATCH, packaged_service_update, scheduled_service};
+use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_platforms::service::{
+    SERVICE_MISMATCH, packaged_service_update, scheduled_service, verify_service_program,
+};
 use sidekicks_platforms::wsl::RuntimeLibrary;
 use sidekicks_platforms::{
     CtrlCListener, DaemonInstance, EntryIdentity, PinnedProcess, ServiceOwner, entry_identity,
-    pin_identified_process, read_verified_helper_arguments, real_path, service_registration,
+    pin_identified_process, real_path, service_registration,
 };
 use tokio::time::timeout;
 
@@ -49,6 +52,7 @@ struct Target {
 struct Responder {
     process: PinnedProcess,
     identity: ProcessIdentity,
+    reported_image: Option<String>,
     version: ReleaseVersion,
     compatible: bool,
 }
@@ -112,7 +116,9 @@ pub(super) fn run(
                 .await?)
         })
         .await?;
-        let endpoint = daemon_endpoint(&context.instance, ctrl_c).await?;
+        let endpoint = daemon_endpoint(&context.instance, ctrl_c)
+            .await?
+            .with_pinned_listener();
         let (original, previous) = prepared.original();
         let old = target
             .wait_for_idle(&endpoint, original, ctrl_c, progress)
@@ -207,7 +213,7 @@ impl Target {
         connection: &DaemonConnection,
         image: EntryIdentity,
     ) -> anyhow::Result<Responder> {
-        let (status, compatible) = ready_service(connection).await?;
+        let (status, compatible, listener) = ready_service(connection).await?;
         let target = self.clone();
         tokio::task::spawn_blocking(move || {
             target.verify(image, Some(&status.process_identity))?;
@@ -220,13 +226,12 @@ impl Target {
             );
             let identity = status.process_identity;
             let process = pin_identified_process(&identity)?.context(SERVICE_MISMATCH)?;
-            ensure!(
-                read_verified_helper_arguments(&process, &[image])?.is_some(),
-                SERVICE_MISMATCH
-            );
+            let reported_image = status.process_image.map(BoundedText::into_string);
+            verify_service_program(&listener, &process, image, reported_image.as_deref())?;
             Ok(Responder {
                 process,
                 identity,
+                reported_image,
                 version: status.version,
                 compatible,
             })
@@ -329,13 +334,7 @@ impl Target {
             let target = self.clone();
             let launched = tokio::task::spawn_blocking(move || {
                 target.verify(image, Some(&ready.identity))?;
-                let selected = child.record()?.context(SERVICE_MISMATCH)?;
-                let answering = responder.record()?.context(SERVICE_MISMATCH)?;
-                ensure!(
-                    selected.same_process(&answering)
-                        && read_verified_helper_arguments(&child, &[image])?.is_some(),
-                    SERVICE_MISMATCH
-                );
+                verify_service_program(&responder, &child, image, ready.reported_image.as_deref())?;
                 Ok::<_, anyhow::Error>(child)
             })
             .await??;

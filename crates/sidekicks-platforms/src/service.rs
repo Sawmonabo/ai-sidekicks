@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 
-use crate::{DaemonInstance, ServiceOwner};
+use crate::{DaemonInstance, EntryIdentity, PinnedProcess, ServiceOwner};
 
 /// The login task's mode when the account has a second, noninteractive service.
 pub const BANNERS_MODE: &str = "banners";
@@ -378,6 +378,43 @@ impl ServiceHold {
             _mutex: None,
         }))
     }
+}
+
+/// The mapped image to report where containment prevents another process from reading it.
+/// Fails if the executable cannot be identified.
+pub fn service_image() -> io::Result<Option<EntryIdentity>> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::running_program::mapped_image().map(Some);
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
+}
+
+/// Require both pins to name the same live service running the selected file. Linux
+/// reports its own mapped image on the pinned link. Other systems inspect the process.
+pub fn verify_service_program(
+    peer: &PinnedProcess,
+    process: &PinnedProcess,
+    expected: EntryIdentity,
+    reported: Option<&str>,
+) -> io::Result<()> {
+    let mismatch = || io::Error::other(SERVICE_MISMATCH);
+    let selected = process.record()?.ok_or_else(mismatch)?;
+    let answering = peer.record()?.ok_or_else(mismatch)?;
+    if !selected.same_process(&answering) {
+        return Err(mismatch());
+    }
+    #[cfg(target_os = "linux")]
+    let matches = reported == Some(expected.to_string().as_str())
+        && !peer.wait_for_exit(std::time::Duration::ZERO)?;
+    #[cfg(not(target_os = "linux"))]
+    let matches = {
+        let _ = reported;
+        crate::read_verified_helper_arguments(process, &[expected])?.is_some()
+    };
+    if !matches {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 /// Reports the started program or wakes a signed-in banner listener if necessary.

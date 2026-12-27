@@ -11,17 +11,21 @@ use garde::Validate as _;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::daemon::status::{
-    DaemonProcessState, DaemonStatusRead, DaemonStatusReadResponse,
+    DAEMON_STATUS_TEXT_MAX_LEN, DaemonProcessState, DaemonStatusRead,
 };
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::platform::Arch;
+use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::{
-    RELEASE_MANIFEST_FIELD_MAX_LEN, ReleaseManifest, ReleaseManifestArtifact, Sha256Hex,
+    RELEASE_MANIFEST_FIELD_MAX_LEN, ReleaseManifest, ReleaseManifestArtifact, ReleaseVersion,
+    Sha256Hex,
 };
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_platforms::wsl::{self, RuntimeLibrary};
-use sidekicks_platforms::{EntryIdentity, RUNNING_ARCH, native_platform};
+use sidekicks_platforms::{EntryIdentity, PinnedProcess, RUNNING_ARCH, native_platform};
 pub use sidekicks_std::outbound_http::download::DownloadProgress;
 use sidekicks_std::outbound_http::download::{
     CheckedDownloadError, ExpectedDigest, request_download,
@@ -31,6 +35,7 @@ use sidekicks_std::outbound_http::{CappedBodyError, outbound_client_builder, rea
 use self::installation::{Installation, Release};
 use crate::daemon_connection::handshake_wait::{FIRST_PAUSE, LONGEST_PAUSE};
 use crate::daemon_connection::{DaemonConnection, HANDSHAKE_DEADLINE};
+use crate::daemon_ending::{DaemonEndingError, read_status};
 use crate::error::ClientError;
 
 mod installation;
@@ -69,6 +74,23 @@ pub struct PreparedUpdate {
     archives: Option<RuntimePair<File>>,
 }
 
+/// The status fields that identify a service even when its other diagnostics
+/// belong to an incompatible protocol.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    process_state: DaemonProcessState,
+    /// The process generation the listener must still hold.
+    pub process_identity: ProcessIdentity,
+    /// The mapped executable where process containment requires self-reporting.
+    #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
+    pub process_image: Option<BoundedText<1, DAEMON_STATUS_TEXT_MAX_LEN>>,
+    /// The data folder the service owns.
+    pub data_directory: FilesystemPath,
+    /// The service's display version.
+    pub version: ReleaseVersion,
+}
+
 /// Failure before a standalone release can be installed.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
@@ -93,6 +115,9 @@ pub enum UpdateError {
     /// The service stopped answering on the selected link.
     #[error("Could not read the background service status.")]
     Status(#[from] ClientError),
+    /// An incompatible replacement still has to identify itself before cleanup.
+    #[error("Could not identify the updated background service.")]
+    Identity(#[from] DaemonEndingError),
     /// The handshake completed before startup, but the service never became ready.
     #[error("The background service did not finish starting.")]
     NotReady,
@@ -300,28 +325,43 @@ async fn download_artifact(
 
 /// Read the status on the answering link alone. The socket is bound before
 /// recovery finishes. Wait only through startup, within the handshake deadline.
-/// Return that link's status and compatibility. Fail on a lost or changed link,
-/// a stopping service or an expired wait.
+/// Return that link's status, compatibility and listener pin. Fail on an unpinned,
+/// lost or changed link, a stopping service or an expired wait.
 pub async fn ready_service(
     connection: &DaemonConnection,
-) -> Result<(DaemonStatusReadResponse, bool), UpdateError> {
+) -> Result<(UpdateStatus, bool, PinnedProcess), UpdateError> {
     let client = connection.client();
+    let handshake = connection.state_changes().borrow().clone();
+    let listener = handshake.listener.ok_or(UpdateError::NotReady)?;
     let link = client.current_link()?;
-    let handshake = connection.initialize_response();
     tokio::time::timeout(HANDSHAKE_DEADLINE, async {
         let mut pause = FIRST_PAUSE;
         loop {
-            let status = client
-                .call_on::<DaemonStatusRead>(&EmptyPayload {}, &link)
-                .await?;
+            let status = if handshake.initialize_response.compatible {
+                let status = client
+                    .call_on::<DaemonStatusRead>(&EmptyPayload {}, &link)
+                    .await?;
+                UpdateStatus {
+                    process_state: status.process_state,
+                    process_identity: status.process_identity,
+                    process_image: status.process_image,
+                    data_directory: status.data_directory,
+                    version: status.version,
+                }
+            } else {
+                read_status(client, Some(&link)).await?
+            };
             match status.process_state {
                 DaemonProcessState::Running | DaemonProcessState::Degraded => {
                     if !Arc::ptr_eq(&link, &client.current_link()?)
-                        || !Arc::ptr_eq(&handshake, &connection.initialize_response())
+                        || !Arc::ptr_eq(
+                            &handshake.initialize_response,
+                            &connection.initialize_response(),
+                        )
                     {
                         return Err(UpdateError::NotReady);
                     }
-                    return Ok((status, handshake.compatible));
+                    return Ok((status, handshake.initialize_response.compatible, listener));
                 }
                 DaemonProcessState::Stopping => return Err(UpdateError::NotReady),
                 DaemonProcessState::Starting => {

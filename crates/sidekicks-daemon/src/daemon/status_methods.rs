@@ -33,7 +33,8 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_platforms::{Spawner, wsl};
+use sidekicks_platforms::service::service_image;
+use sidekicks_platforms::{EntryIdentity, Spawner, wsl};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_state};
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_store::credential_store::items::SecretItems;
@@ -44,6 +45,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_workspace::git::worktree::occupancy::standing_folders_sql;
 use sidekicks_workspace::wsl::distribution_place;
+use tokio::sync::OnceCell;
 
 use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
@@ -150,6 +152,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
     let mut response = DaemonStatusReadResponse {
         process_state: (deps.read_process_state)(),
         process_identity: deps.process_identity.clone(),
+        process_image: read_process_image().await,
         version: deps.version.clone(),
         protocol_version: BoundedText::new(CURRENT_PROTOCOL_VERSION.to_owned())
             .ok_or_else(|| internal("the protocol version is no status text"))?,
@@ -190,6 +193,30 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         }
     };
     Ok(response)
+}
+
+// Replacing the installation cannot change this process's mapped executable.
+// Keep status available on a failed read, but withhold the proof an update needs.
+async fn read_process_image() -> Option<BoundedText<1, DAEMON_STATUS_TEXT_MAX_LEN>> {
+    static IMAGE: OnceCell<Option<EntryIdentity>> = OnceCell::const_new();
+    let image = IMAGE
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(service_image)
+                .await
+                .map_err(std::io::Error::other)?
+        })
+        .await;
+    match image {
+        Ok(Some(identity)) => BoundedText::new(identity.to_string()),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "The service executable could not be identified"
+            );
+            None
+        }
+    }
 }
 
 // Keep the service's diagnostic reply available even with a large recovery block or library.

@@ -294,6 +294,15 @@ pub struct DaemonStatusReadResponse {
     /// The service's own process as the system knows it, by which a client that found it running
     /// ends it and never a process that took over its id.
     pub process_identity: ProcessIdentity,
+    /// The mapped executable's file identity on systems where containment prevents
+    /// the client from inspecting it. Absent when unavailable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "StatusText")]
+    pub process_image: Option<StatusText>,
     /// The service's own version.
     pub version: ReleaseVersion,
     /// The protocol version it speaks.

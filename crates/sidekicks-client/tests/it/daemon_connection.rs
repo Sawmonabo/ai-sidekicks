@@ -28,6 +28,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::directory::SessionCreate;
 use sidekicks_contracts::session::methods::SessionRead;
+use sidekicks_platforms::PinnedProcess;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 use tokio::sync::{mpsc, watch};
@@ -500,7 +501,7 @@ impl DaemonConnector for MemoryConnector {
         clippy::unused_async_trait_impl,
         reason = "the in-memory daemon answers at once, where the real connector awaits a socket"
     )]
-    async fn open_stream(&self) -> Result<DuplexStream, ClientError> {
+    async fn open_stream(&self) -> Result<(DuplexStream, Option<PinnedProcess>), ClientError> {
         lock(&self.attempted_at).push(Instant::now());
         let not_listening = || ClientError::Unavailable {
             reason: ConnectionUnavailableReason::NotListening,
@@ -513,7 +514,7 @@ impl DaemonConnector for MemoryConnector {
         if self.attempts.send(daemon_side).is_err() {
             return Err(not_listening());
         }
-        Ok(client_side)
+        Ok((client_side, None))
     }
 
     #[expect(

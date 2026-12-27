@@ -111,7 +111,7 @@ pub(crate) fn report_program() -> io::Result<()> {
         _ => return Err(io::Error::other("Invalid service notification socket.")),
     };
     let process = process_identity(pid)?.ok_or_else(|| io::Error::other("No service process."))?;
-    let image = crate::posix::entry_identity::identity_of(&std::fs::metadata("/proc/self/exe")?);
+    let image = crate::linux::running_program::mapped_image()?;
     let message = format!("STATUS={}", receipt(&process, image));
     let sender = UnixDatagram::unbound()?;
     sender.set_write_timeout(Some(Duration::from_secs(1)))?;

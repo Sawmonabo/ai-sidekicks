@@ -508,7 +508,9 @@ async fn read_process_identity(
         .process_identity)
 }
 
-async fn read_status<T: serde::de::DeserializeOwned>(
+/// Read the lifecycle fields needed across protocol versions. Fail if the selected
+/// link is lost or the service cannot provide those fields.
+pub(crate) async fn read_status<T: serde::de::DeserializeOwned>(
     client: &JsonRpcClient,
     link: Option<&Arc<LinkShared>>,
 ) -> Result<T, DaemonEndingError> {

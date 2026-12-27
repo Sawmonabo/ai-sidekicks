@@ -34,8 +34,8 @@ use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::service::{SelectedService, scheduled_service};
 use sidekicks_platforms::{
-    DaemonInstance, DaemonRunFolder, RunFolderRefused, ServiceOwner, check_private_run_folder,
-    daemon_run_folder,
+    DaemonInstance, DaemonRunFolder, PinnedProcess, RunFolderRefused, ServiceOwner,
+    check_private_run_folder, daemon_run_folder, read_peer_process,
 };
 use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::mutex_lock::lock;
@@ -93,6 +93,7 @@ pub struct DaemonEndpoint {
     isolated: Option<DaemonInstance>,
     /// Whether the handshake presents the token file's token.
     presents_token: bool,
+    pin_listener: bool,
     scheduled_start: Option<ScheduledStart>,
     scope: CallScope,
 }
@@ -118,9 +119,11 @@ pub trait DaemonConnector: Send + Sync + 'static {
     /// The stream a connection runs over.
     type Stream: AsyncRead + AsyncWrite + Send + 'static;
 
-    /// Opens a stream to the daemon. Fails with `ClientError::Unavailable` when nothing answers,
-    /// and `RunFolder` when the stream reaches no daemon of this account's alone.
-    fn open_stream(&self) -> impl Future<Output = Result<Self::Stream, ClientError>> + Send;
+    /// Opens a stream to the daemon with the listener pin when requested. Fails with
+    /// `ClientError::Unavailable` on a dial or pin error, or `RunFolder` for an unsafe folder.
+    fn open_stream(
+        &self,
+    ) -> impl Future<Output = Result<(Self::Stream, Option<PinnedProcess>), ClientError>> + Send;
 
     /// Reads the session token the daemon wrote at its current start, or answers `None` for a
     /// caller that presents none. Fails with `ClientError::Token` when it cannot be read.
@@ -167,6 +170,8 @@ pub struct ConnectionStatus {
     pub state: ConnectionState,
     /// Replaced only when a new socket opens, never when a quiet socket answers a ping.
     pub initialize_response: Arc<ConnectionInitializeResponse>,
+    /// The listener pinned before presenting this handshake's token, when requested.
+    pub(crate) listener: Option<PinnedProcess>,
     /// The process verified before replay on the socket that answered the handshake.
     pub verified_process: Option<ProcessIdentity>,
     /// The desktop can use only lifecycle requests until this process restarts.
@@ -212,6 +217,7 @@ impl DaemonEndpoint {
             run_folder,
             isolated: None,
             presents_token: true,
+            pin_listener: false,
             scheduled_start: None,
             scope: CallScope::Client,
         }
@@ -230,6 +236,13 @@ impl DaemonEndpoint {
     #[must_use]
     pub fn with_call_scope(mut self, scope: CallScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// Require a pin of the actual listener before the standalone update handshake.
+    #[must_use]
+    pub fn with_pinned_listener(mut self) -> Self {
+        self.pin_listener = true;
         self
     }
 
@@ -533,7 +546,7 @@ impl DaemonConnector for DaemonEndpoint {
         self.scheduled_start.as_ref()
     }
 
-    async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
+    async fn open_stream(&self) -> Result<(LocalSocketStream, Option<PinnedProcess>), ClientError> {
         if self.isolated.is_some() || self.scheduled_start.is_some() {
             self.read_run_folder(|endpoint| {
                 endpoint.checked_folder()?;
@@ -564,12 +577,18 @@ impl DaemonConnector for DaemonEndpoint {
         };
         // A folder another account made or can write could hold a token of its own, and on macOS
         // and Linux a socket of its own, which would then prove nothing.
-        self.read_run_folder(|endpoint| {
+        self.read_run_folder(move |endpoint| {
             check_private_run_folder(&endpoint.run_folder.folder_path)?;
-            Ok(())
+            if !endpoint.pin_listener {
+                return Ok((stream, None));
+            }
+            // Inspection failure on an open socket must never authorize an offline swap.
+            let peer = read_peer_process(&stream)
+                .map_err(|error| ClientError::not_connected(LinkFault::Io(Arc::new(error))))?
+                .ok_or_else(|| ClientError::not_connected(LinkFault::PeerClosed))?;
+            Ok((stream, Some(peer)))
         })
-        .await?;
-        Ok(stream)
+        .await
     }
 
     /// Reads the token file unless the endpoint presents no token; a file whose text is no token
@@ -686,8 +705,8 @@ async fn open_link_with_token<C: DaemonConnector>(
     connector: &C,
     token: Option<NegotiationText>,
 ) -> (Option<NegotiationText>, Result<OpenedLink, ClientError>) {
-    let stream = match connector.open_stream().await {
-        Ok(stream) => stream,
+    let (stream, listener) = match connector.open_stream().await {
+        Ok(opened) => opened,
         Err(error) => return (None, Err(error)),
     };
     let token = match token {
@@ -750,6 +769,7 @@ async fn open_link_with_token<C: DaemonConnector>(
                 let status = ConnectionStatus {
                     state: ConnectionState::Open,
                     initialize_response: Arc::new(response),
+                    listener,
                     verified_process,
                     restart_only,
                     verified_launch,
