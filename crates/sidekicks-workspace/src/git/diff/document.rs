@@ -50,6 +50,7 @@ use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
 mod gap;
 pub mod picture;
+pub mod workflow;
 mod working;
 
 pub(crate) use gap::snapshot::Snapshots;
@@ -86,9 +87,36 @@ pub async fn resolve_paths(
     folder: PathBuf,
     request: Option<TranscriptPathResolveRequest>,
 ) -> io::Result<Option<(ReviewCheckout, Vec<TranscriptPath>)>> {
-    let root = repository.checkout();
-    let is_managed = !repository.is_project();
-    let checked = if let Some(distribution) = distribution_place(place) {
+    let Some((disk, paths)) = check_paths(
+        git,
+        place,
+        repository.checkout(),
+        folder,
+        !repository.is_project(),
+        request,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let revision = workspace_revision(session_id, place, repository)?;
+    let checkout = ReviewCheckout {
+        workspace_id: repository.workspace_id,
+        version: checkout_version(&revision, &disk)?,
+        workflow_run_id: None,
+    };
+    Ok(Some((checkout, paths)))
+}
+
+async fn check_paths(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    folder: PathBuf,
+    is_managed: bool,
+    request: Option<TranscriptPathResolveRequest>,
+) -> io::Result<Option<(Sha256Hex, Vec<TranscriptPath>)>> {
+    if let Some(distribution) = distribution_place(place) {
         let passive = matches!(
             request,
             Some(TranscriptPathResolveRequest::Paths { literal: None, .. })
@@ -105,24 +133,15 @@ pub async fn resolve_paths(
         ));
         if passive {
             // Rendering prose or a saved version never needs to start a distribution.
-            wsl::request_if_running(git.spawner(), distribution, &work)
+            Ok(wsl::request_if_running(git.spawner(), distribution, &work)
                 .await?
-                .flatten()
+                .flatten())
         } else {
-            wsl::request(git.spawner(), distribution, &work).await?
+            wsl::request(git.spawner(), distribution, &work).await
         }
     } else {
-        local_paths(root, folder, is_managed, request).await?
-    };
-    let Some((disk, paths)) = checked else {
-        return Ok(None);
-    };
-    let revision = workspace_revision(session_id, place, repository)?;
-    let checkout = ReviewCheckout {
-        workspace_id: repository.workspace_id,
-        version: checkout_version(&revision, &disk)?,
-    };
-    Ok(Some((checkout, paths)))
+        local_paths(root, folder, is_managed, request).await
+    }
 }
 
 // Only the service owns the session records. A distribution can check their digest against the
@@ -180,7 +199,7 @@ pub fn registration(
     .map_err(io::Error::other)
 }
 
-/// The live session's directories and the exact file a native action must still name.
+/// The checkout's directories and the exact file a native action must still name.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ReviewTarget {
     root: PathBuf,
@@ -200,7 +219,10 @@ impl ReviewTarget {
         let repository = working
             .repository
             .as_ref()
-            .filter(|repo| repo.workspace_id == expected.checkout.workspace_id)
+            .filter(|repo| {
+                expected.checkout.workflow_run_id.is_none()
+                    && repo.workspace_id == expected.checkout.workspace_id
+            })
             .ok_or_else(stale_target)?;
         if expected.version.commit.is_some()
             && (!repository.is_project() || repository.vcs_type != VcsType::Git)

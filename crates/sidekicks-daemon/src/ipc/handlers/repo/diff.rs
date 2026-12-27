@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use sidekicks_artifact::read::workspace_version_count;
 use sidekicks_contracts::canonical_json::CanonicalBytes;
 use sidekicks_contracts::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
@@ -20,12 +20,13 @@ use sidekicks_contracts::repo::git_reads::{
     ReviewCheckout,
 };
 use sidekicks_contracts::repo::methods::ProjectFileRead;
-use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::methods::TranscriptPathResolve;
 use sidekicks_contracts::transcript::path::{
     TranscriptPathResolveRequest, TranscriptPathResolveResponse,
 };
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -45,6 +46,7 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_workspace::git::diff::DiffError;
 use sidekicks_workspace::git::diff::branch::{BranchPair, History, local_branches, read_branch};
 use sidekicks_workspace::git::diff::catalog::FileStream;
+use sidekicks_workspace::git::diff::document::workflow::WorkflowFolder;
 use sidekicks_workspace::git::diff::document::{registration, resolve_paths};
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_summary, stream_changes};
 use sidekicks_workspace::git::process::GitRunner;
@@ -74,9 +76,9 @@ pub(super) struct ProjectOwner {
     folder: Arc<SessionWorkingFolder>,
 }
 
-/// The recorded branch, newest checkpoint by path, pinned definition and most recent workflow
-/// step by path. Commit attribution shares the run checkout and agent tree readers.
-pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 4;
+/// The recorded branch, newest checkpoint by path, pinned definition, editor workspace and
+/// latest workflow step by path. Commit attribution shares the run checkout and agent tree readers.
+pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 5;
 
 const WORKING_FOLDER_FAILURE: &str = "Couldn't load working folder";
 
@@ -534,7 +536,14 @@ impl Review {
             request_url.as_ref(),
         )?;
         let catalog = self
-            .project_catalog(&project, session_id, &gaps, patches, commits)
+            .project_catalog(
+                &project,
+                session_id,
+                &origin.checkout,
+                &gaps,
+                patches,
+                commits,
+            )
             .await?;
         self.require_checkout(session_id, &origin).await?;
         Ok(Selection::new(
@@ -630,8 +639,9 @@ impl Review {
             point: to,
             commit_id: compared.head.clone(),
         };
+        let editor = self.workflow_editor(session_id, run, &checkout).await;
         let catalog = self
-            .workflow_catalog(run, &checkout, &gaps, side, compared)
+            .workflow_catalog(run, &checkout, editor, &gaps, side, compared)
             .await?;
         let owner = (definition, checkout);
         if self.workflow_source(session_id, run).await? != owner {
@@ -658,6 +668,95 @@ impl Review {
             catalog,
         ))
     }
+
+    // A snapshot can outlive its workspace. Live disk checks must not prevent
+    // reading captured files, including when the mount is no longer attached.
+    async fn workflow_editor(
+        &self,
+        session: SessionId,
+        run: WorkflowRunId,
+        expected: &RunCheckout,
+    ) -> Option<ReviewCheckout> {
+        let folder = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                workflow_folder(reader, session, run).map_err(ReviewError::from)
+            })
+            .await;
+        let folder = match folder {
+            Ok(Some(folder))
+                if folder.source == expected.source
+                    && folder.mount == expected.repo_mount_id
+                    && folder.lineage == expected.lineage_id
+                    && folder.place == expected.place =>
+            {
+                folder
+            }
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(%run, %error, "Could not check the workflow's editor workspace");
+                return None;
+            }
+        };
+        match folder.checkout(&self.git, session).await {
+            Ok(checked) => checked,
+            Err(error) => {
+                tracing::debug!(%run, %error, "The workflow checkout is unavailable for editing");
+                None
+            }
+        }
+    }
+}
+
+/// Read the original execution workspace for an editor offer or redemption.
+/// A released run keeps its registration even after its session changes folders.
+/// Return none for a detached mount or missing owner, and propagate database failures.
+pub(crate) fn workflow_folder(
+    reader: &Connection,
+    session: SessionId,
+    run: WorkflowRunId,
+) -> rusqlite::Result<Option<WorkflowFolder>> {
+    let snapshot = reader.unchecked_transaction()?;
+    let workspace = snapshot
+        .prepare_cached(
+            "SELECT workspace.id, workspace.updated_at
+           FROM workflow_runs run
+           JOIN run_execution_contexts context
+             ON context.run_id=run.id AND context.session_id=run.session_id
+           JOIN workspaces workspace
+             ON workspace.id=context.workspace_id AND workspace.session_id=run.session_id
+           JOIN repo_mounts mount ON mount.id=workspace.repo_mount_id
+          WHERE run.id=?1 AND run.session_id=?2 AND mount.state=?3
+            AND (workspace.workflow_run_id IS NULL OR workspace.workflow_run_id=run.id)",
+        )?
+        .query_row(
+            params![
+                run.text().as_str(),
+                session.text().as_str(),
+                <&str>::from(RepoMountState::Attached)
+            ],
+            |row| {
+                Ok((
+                    text_column(row, 0, |text| WorkspaceId::new(&text))?,
+                    text_column(row, 1, WireInstant::try_from)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((workspace_id, updated_at)) = workspace else {
+        return Ok(None);
+    };
+    Ok(
+        read_run_checkout(&snapshot, run.into())?.map(|checkout| WorkflowFolder {
+            run,
+            workspace_id,
+            updated_at,
+            mount: checkout.repo_mount_id,
+            lineage: checkout.lineage_id,
+            place: checkout.place,
+            source: checkout.source,
+        }),
+    )
 }
 
 fn label(text: String) -> Result<NonEmptyText, ReviewError> {

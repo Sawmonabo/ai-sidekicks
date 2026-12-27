@@ -146,8 +146,8 @@ pub struct ProjectBranchListResponse {
     pub counts_as_of: Option<WireInstant>,
 }
 
-/// The checkout in which the daemon resolved a file. A later read still derives the folder
-/// from the session. This constraint can only refuse a read after the checkout changes.
+/// The checkout in which the daemon resolved a file. The service derives the folder
+/// from its own records again before using the path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewCheckout {
@@ -155,6 +155,14 @@ pub struct ReviewCheckout {
     pub workspace_id: WorkspaceId,
     /// The session, mount, workspace revision and disk identities, without exposing paths.
     pub version: Sha256Hex,
+    /// Only a workflow's editor offer names the run whose recorded checkout owns the file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowRunId")]
+    pub workflow_run_id: Option<WorkflowRunId>,
 }
 
 /// A branch or change request offers a working file only when its tip and blob match.

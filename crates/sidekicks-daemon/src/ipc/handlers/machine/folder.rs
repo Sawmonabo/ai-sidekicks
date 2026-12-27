@@ -9,17 +9,18 @@ use sidekicks_contracts::repo::folders::{
 };
 use sidekicks_contracts::repo::methods::{MachineFolderList, MachineFolderNativePath};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_workspace::folder::list::FolderListService;
+use sidekicks_workspace::folder::list::{FolderListService, NativeFolder};
 use sidekicks_workspace::repo::errors::RepoRefusal;
-use sidekicks_workspace::working_folder::{
-    SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
-};
+use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+
+use crate::ipc::handlers::repo::diff::workflow_folder;
 
 /// Register folder listing and native path resolution on the local service.
 pub(crate) fn register_machine_folders(
@@ -36,17 +37,22 @@ pub(crate) fn register_machine_folders(
                     MachineFolderNativePathRequest::Project { .. } => (None, None),
                     MachineFolderNativePathRequest::Session {
                         session_id, review, ..
-                    } => (
-                        Some(working_folder(&reads, *session_id).await?),
-                        review.as_ref().map(|_| *session_id),
-                    ),
+                    } => {
+                        let run = review
+                            .as_ref()
+                            .and_then(|origin| origin.checkout.workflow_run_id);
+                        (
+                            native_folder(&reads, *session_id, run).await?,
+                            review.as_ref().map(|_| (*session_id, run)),
+                        )
+                    }
                 };
                 let target = native
                     .native_path(request, folder.as_ref())
                     .await
                     .map_err(|error| HandlerError::Refused(error.into()))?;
-                if let Some(session_id) = recheck
-                    && Some(working_folder(&reads, session_id).await?) != folder
+                if let Some((session_id, run)) = recheck
+                    && native_folder(&reads, session_id, run).await? != folder
                 {
                     return Err(HandlerError::Refused(
                         RepoRefusal::RootResolutionFailed {
@@ -69,13 +75,20 @@ pub(crate) fn register_machine_folders(
     )
 }
 
-async fn working_folder(
+async fn native_folder(
     reads: &DatabaseReadPool,
     session_id: SessionId,
-) -> Result<SessionWorkingFolder, HandlerError> {
+    run: Option<WorkflowRunId>,
+) -> Result<Option<NativeFolder>, HandlerError> {
     let result = reads
         .read(ReadLength::Short, move |reader| {
-            Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
+            Ok::<_, DatabaseReadError>(match run {
+                Some(run) => workflow_folder(reader, session_id, run)
+                    .map(|folder| folder.map(NativeFolder::Workflow))
+                    .map_err(WorkingFolderReadError::from),
+                None => read_working_folder(reader, &session_id)
+                    .map(|folder| Some(NativeFolder::Session(folder))),
+            })
         })
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;

@@ -12,7 +12,7 @@ use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
 use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent, DiffFile};
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
-use sidekicks_contracts::repo::git_reads::{ProjectFileSide, ReviewFileOffer};
+use sidekicks_contracts::repo::git_reads::{ProjectFileSide, ReviewCheckout, ReviewFileOffer};
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
@@ -54,7 +54,7 @@ pub(super) struct Catalog {
     layout: BandCatalog,
     commits: Option<Index<HistoryEntry>>,
     subjects: Option<Subjects>,
-    moved: bool,
+    editor: Option<ReviewCheckout>,
 }
 
 impl Catalog {
@@ -84,7 +84,7 @@ impl Catalog {
             .map(|(entry, span)| DiffCatalogFile {
                 picture: offers_picture(&entry.file),
                 file: entry.file,
-                editor: !self.moved && entry.offer.is_some(),
+                editor: self.editor.is_some() && entry.offer.is_some(),
                 first_band: SafeInt::from_usize(span.start),
                 band_count: SafeInt::from_usize(span.len()),
             })
@@ -107,15 +107,18 @@ impl Catalog {
         Ok(selected)
     }
 
-    pub(super) async fn editor(&self, file: usize) -> Result<ReviewFileOffer, ReviewError> {
-        if self.moved {
-            return Err(ReviewError::Unavailable);
-        }
-        self.files
+    pub(super) async fn editor(
+        &self,
+        file: usize,
+    ) -> Result<(ReviewCheckout, ReviewFileOffer), ReviewError> {
+        let checkout = self.editor.as_ref().ok_or(ReviewError::Unavailable)?;
+        let offer = self
+            .files
             .entry(file)
             .await?
             .offer
-            .ok_or(ReviewError::Unavailable)
+            .ok_or(ReviewError::Unavailable)?;
+        Ok((checkout.clone(), offer))
     }
 
     // Unreadable entries are merged with the Git stream. Do not assume lexical ordering.
@@ -193,6 +196,7 @@ impl Catalog {
         git: &GitRunner,
         files: FileWriter,
         patches: FileStream,
+        editor: Option<ReviewCheckout>,
     ) -> Result<Catalog, ReviewError> {
         let blocks = patches.finish().await?;
         let (files, totals) = files.finish().await?;
@@ -203,7 +207,7 @@ impl Catalog {
             blocks,
             commits: None,
             subjects: None,
-            moved: false,
+            editor,
         })
     }
 }
@@ -219,6 +223,7 @@ impl Review {
         &self,
         project: &Project<'_>,
         session: SessionId,
+        checkout: &ReviewCheckout,
         gaps: &GapAuthority,
         mut patches: FileStream,
         history: Option<History>,
@@ -278,7 +283,8 @@ impl Review {
                     .await?;
             }
         }
-        let mut catalog = Catalog::finish(&self.git, writer, patches).await?;
+        let mut catalog =
+            Catalog::finish(&self.git, writer, patches, Some(checkout.clone())).await?;
         if let Some(mut history) = history {
             let mut commits = CatalogWriter::new(&self.git).await?;
             let lineage = project.lineage_id;
@@ -307,8 +313,10 @@ impl Review {
             catalog.commits = Some(commits.finish().await?);
             catalog.subjects = history.subjects();
         }
-        if let Some(tip) = tip {
-            catalog.moved = !is_current(&self.git, place, root, &tip).await?;
+        if let Some(tip) = tip
+            && !is_current(&self.git, place, root, &tip).await?
+        {
+            catalog.editor = None;
         }
         Ok(catalog)
     }
@@ -317,15 +325,30 @@ impl Review {
         &self,
         run: WorkflowRunId,
         checkout: &RunCheckout,
+        mut editor: Option<ReviewCheckout>,
         gaps: &GapAuthority,
         side: ProjectFileSide,
         mut compared: WorkflowDiff,
     ) -> Result<Catalog, ReviewError> {
         let mut writer = FileWriter::new(&self.git).await?;
         loop {
-            let batch = compared.patches.next_batch().await?;
+            let mut batch = compared.patches.next_batch().await?;
             if batch.is_empty() {
-                return Catalog::finish(&self.git, writer, compared.patches).await;
+                return Catalog::finish(&self.git, writer, compared.patches, editor).await;
+            }
+            // Keep the immutable comparison readable even if the live disk
+            // disappears partway through. Suppress earlier offers as well.
+            if editor.is_some()
+                && let Err(error) = offer_paths(
+                    &self.git,
+                    checkout.place.as_ref(),
+                    &checkout.source.checkout_root,
+                    &mut batch,
+                )
+                .await
+            {
+                tracing::debug!(%run, %error, "Could not check the workflow's live files");
+                editor = None;
             }
             let paths = batch
                 .iter()

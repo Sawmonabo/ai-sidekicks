@@ -52,6 +52,7 @@ pub(super) struct Selection {
     owner: Owner,
     frame: GitDiffFrame,
     catalog: Catalog,
+    closed: CancellationToken,
     // A quick look reads one side to completion before starting the next.
     picture: AsyncMutex<Option<Preview>>,
 }
@@ -61,7 +62,6 @@ struct Preview {
     before: bool,
     picture: Picture,
     pixels: u64,
-    closed: CancellationToken,
 }
 
 struct Subscription {
@@ -277,14 +277,13 @@ impl Selection {
             GitDiffWindow::Find { path } => GitDiffPageResponse::Find {
                 file: self.catalog.find(&path).await?,
             },
-            GitDiffWindow::Editor { file } => GitDiffPageResponse::Editor {
-                checkout: self
-                    .frame
-                    .checkout
-                    .clone()
-                    .ok_or(ReviewError::Unavailable)?,
-                open_file: self.catalog.editor(index(file)?).await?,
-            },
+            GitDiffWindow::Editor { file } => {
+                let (checkout, open_file) = self.catalog.editor(index(file)?).await?;
+                GitDiffPageResponse::Editor {
+                    checkout,
+                    open_file,
+                }
+            }
             GitDiffWindow::Picture {
                 file,
                 before,

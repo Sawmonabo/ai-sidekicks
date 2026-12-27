@@ -54,6 +54,7 @@ use sidekicks_std::settle_all::SettleFailures;
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::diff::document::ReviewTarget;
+use crate::git::diff::document::workflow::WorkflowFolder;
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{ROOT_RESOLUTION_GIT_TIMEOUT, refusal_of_filesystem_failure};
@@ -91,6 +92,15 @@ pub enum RepositoryCheckError {
     Resolve(#[from] io::Error),
 }
 
+/// The service-selected owner of a session file or a workflow editor offer.
+#[derive(PartialEq, Eq)]
+pub enum NativeFolder {
+    /// The session's current working folder.
+    Session(SessionWorkingFolder),
+    /// The original run's execution folder, independent of later session moves.
+    Workflow(WorkflowFolder),
+}
+
 /// Lists the machine's folders for another device's folder chooser.
 pub struct FolderListService {
     home_folder: PathBuf,
@@ -109,7 +119,7 @@ impl FolderListService {
     pub async fn native_path(
         &self,
         request: MachineFolderNativePathRequest,
-        folder: Option<&SessionWorkingFolder>,
+        folder: Option<&NativeFolder>,
     ) -> Result<MachineFolderNativePathResponse, RepoRefusal> {
         let (place, path, review) = match request {
             MachineFolderNativePathRequest::Project { place, path } => {
@@ -119,17 +129,28 @@ impl FolderListService {
                 session_id,
                 path,
                 review,
-            } => {
-                let folder = folder.ok_or(RepoRefusal::RootResolutionFailed {
-                    reason: RepoMountRootResolutionReason::NotReadable,
-                    detail: None,
-                })?;
-                let review = review
-                    .map(|origin| ReviewTarget::new(session_id, folder, origin))
-                    .transpose()
-                    .map_err(|error| refusal_of_filesystem_failure(&error))?;
-                (folder.place.clone(), path, review)
-            }
+            } => match (folder, review) {
+                (Some(NativeFolder::Session(folder)), review) => {
+                    let target = review
+                        .map(|origin| ReviewTarget::new(session_id, folder, origin))
+                        .transpose()
+                        .map_err(|error| refusal_of_filesystem_failure(&error))?;
+                    (folder.place.clone(), path, target)
+                }
+                (Some(NativeFolder::Workflow(folder)), Some(origin)) => {
+                    let target = folder
+                        .target(&self.git, session_id, origin)
+                        .await
+                        .map_err(|error| refusal_of_filesystem_failure(&error))?;
+                    (folder.place.clone(), path, Some(target))
+                }
+                _ => {
+                    return Err(RepoRefusal::RootResolutionFailed {
+                        reason: RepoMountRootResolutionReason::NotReadable,
+                        detail: None,
+                    });
+                }
+            },
         };
         let Some(Place::Wsl(place)) = place else {
             if let Some(target) = review {

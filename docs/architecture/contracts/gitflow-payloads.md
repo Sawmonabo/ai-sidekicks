@@ -41,11 +41,12 @@ interface GitBranchContextReadResponse {
 interface ReviewCheckout {
   workspaceId: WorkspaceId;
   version: string; // opaque digest of the session, workspace revision, mount and disk identity
+  workflowRunId?: WorkflowRunId; // only on an editor offer from a workflow comparison
 }
 
 // Main pairs each checked file with its response's checkout for editor and file manager actions.
 interface ReviewFileOffer {
-  path: string; // absolute on the disk that owns the session
+  path: string; // absolute on the disk that owns the checkout
   version: {
     entry: string; // name and file identity, stable across ordinary edits
     commit?: { head: string; blob: string }; // branch and change request offers only
@@ -697,7 +698,7 @@ After the subscription acknowledgment, `git.diff.subscribe` sends one frame and 
 
 The frame gives totals for the entire selection. A `files` window requests between one and `DIFF_FILE_GROUP` entries. The page byte limit can shorten the response. Binary and unreadable files keep their own ordinals. A `find` window matches the exact destination or deleted path. Its reply omits `file` only when the path is absent.
 
-When someone presses Open in editor, the desktop requests an `editor` window by file ordinal. Main pairs the returned offer with the selected checkout. Only regular files in that checkout qualify. Branch and change request comparisons require the checked-out tip and a matching blob. Workflow snapshots have no editor targets.
+When someone presses Open in editor, the desktop requests an `editor` window by file ordinal. Main pairs the returned offer with the selected checkout. Only regular files in that checkout qualify. Branch and change request comparisons require the checked-out tip and a matching blob. A workflow comparison offers a file only when it still exists in the run’s recorded checkout. The service verifies the original session, run, workspace, attached mount and file identity again when opening it, even if the session has since moved. The snapshot stays readable when the checkout or file is gone.
 
 Each file's layout starts at `firstBand` and spans its own `bandCount` consecutive bands. Layout pages advance by the number of bands returned, up to the frame's `bandCount`. Each band summarizes complete hunks or part of one hunk. Its zero-based `start` addresses the first block. Read up to `DIFF_BAND_BLOCKS` consecutive blocks at a time. The original hunk numbers and exclusive source bounds survive paging. Body counts omit gaps and continuation rows. The `pieces` array holds the fragment count of each long line in a band of continuations. A block contains complete signed lines, or one UTF-8 piece with a column and both side cursors. A replacement can span several pure deletion and insertion blocks. Their lines pair across boundaries by position.
 
