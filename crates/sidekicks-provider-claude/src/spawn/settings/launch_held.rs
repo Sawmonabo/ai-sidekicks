@@ -23,9 +23,9 @@ use sidekicks_std::mutex_lock::lock;
 use crate::session::transport::control::{ClaudePermissionsDocument, ClaudeSandboxSettings};
 
 /// What a process holds from its launch that no later flag-settings send can take back: a later
-/// send joins a launch value and never removes it. A process launched at Sandboxed keeps out every
-/// stdio server; one that continues an interrupted turn also holds its deny rules and a sandbox
-/// holding only what the session never takes away while the process lives.
+/// send joins a launch value and never removes it. A process launched at Sandboxed
+/// either protects its local servers or excludes them. A continued turn also
+/// holds its launch deny rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeLaunchHeldRules {
     /// The process's switches can be changed only by a new launch.
@@ -34,7 +34,7 @@ pub(crate) struct ClaudeLaunchHeldRules {
     pub(crate) withheld_users: Vec<String>,
     /// Disabled names when the address-only launch successfully read the switches.
     pub(crate) sandbox_switch_offs: Option<Vec<String>>,
-    // Whether every stdio server is kept out, until the session's sandbox wraps them.
+    // The address-only fallback when local launches cannot be protected.
     pub(super) keeps_out_stdio_servers: bool,
     // Whether its start's send holds the file tools to the working directories.
     pub(super) blocks_writes_outside: bool,
@@ -107,14 +107,19 @@ struct ClaudeOwedRelaunch {
     waiting: Vec<ClaudeWaitingChange>,
 }
 
+impl ClaudeOwedRelaunch {
+    fn waiting_for_programs(&self) -> bool {
+        !self.rules.blocks_turn() && self.waiting.iter().any(|item| item.waits_for_programs)
+    }
+}
+
 // One change that waits, with the held values it left standing: deny rules the session no longer
-// gives, and below Sandboxed the launch's keep-out of stdio servers and the hold on the file tools.
-// It waits while any stands.
+// gives, a change in local program protection, or the launch hold on file tools.
 #[derive(Debug)]
 struct ClaudeWaitingChange {
     change: SessionWaitingChange,
     denies: Vec<String>,
-    keeps_out_stdio_servers: bool,
+    waits_for_programs: bool,
     blocks_writes_outside: bool,
 }
 
@@ -145,6 +150,11 @@ impl ClaudeLaunchHeld {
     /// Whether the process keeps every stdio server out from its launch.
     pub(crate) fn keeps_out_stdio_servers_at_launch(&self) -> bool {
         self.rules.keeps_out_stdio_servers
+    }
+
+    /// Only a sandboxed launch with its own protected entry can keep local programs.
+    pub(crate) fn protects_programs(&self) -> bool {
+        self.holds_sandbox() && !self.keeps_out_stdio_servers_at_launch()
     }
 
     /// Disabled at the address-only launch, absent without a successful read.
@@ -182,9 +192,8 @@ impl ClaudeLaunchHeld {
     /// longer gives, keeps out the stdio servers from its launch below Sandboxed, holds the file
     /// tools to the working directories below Sandboxed, which a send carrying that hold starts
     /// and no send lifts, or keeps any server out in place, whose processes only a relaunch ends.
-    /// A held sandbox owes nothing, since a move off Sandboxed sends it off. Each held value left
-    /// standing waits as the change that left it, a keep-out in place as none, since it waits for
-    /// no background work; a change waits while any of its values still stands.
+    /// A protected launch keeps its stricter sandbox until idle. An ordinary one
+    /// cannot adopt the protected entry in place, even with an empty inventory.
     pub(crate) fn record_owed(
         &self,
         permissions: &ClaudePermissionsDocument,
@@ -197,11 +206,9 @@ impl ClaudeLaunchHeld {
             .iter()
             .filter(|rule| !permissions.deny.contains(rule))
             .collect();
-        let keeps_out_below_sandboxed =
-            rules.keeps_out_stdio_servers && level != Some(PermissionLevel::Sandboxed);
-        let is_kept_out_in_place = self
-            .held_programs()
-            .is_some_and(|programs| !programs.is_empty());
+        let waits_for_programs = self.held_programs().is_some()
+            || (self.keeps_out_stdio_servers_at_launch() || self.protects_programs())
+                && level != Some(PermissionLevel::Sandboxed);
         let mut owed = lock(&self.owed);
         owed.blocks_writes_outside |= permissions
             .block_writes_outside_working_directories
@@ -209,11 +216,7 @@ impl ClaudeLaunchHeld {
         let blocks_below_sandboxed =
             owed.blocks_writes_outside && level != Some(PermissionLevel::Sandboxed);
         if !owed.rules.blocks_turn() {
-            owed.rules = if !missing.is_empty()
-                || keeps_out_below_sandboxed
-                || blocks_below_sandboxed
-                || is_kept_out_in_place
-            {
+            owed.rules = if !missing.is_empty() || waits_for_programs || blocks_below_sandboxed {
                 RuleRelaunch::AfterBackgroundWork
             } else {
                 RuleRelaunch::None
@@ -221,12 +224,12 @@ impl ClaudeLaunchHeld {
         }
         for waiting in &mut owed.waiting {
             waiting.denies.retain(|deny| missing.contains(&deny));
-            waiting.keeps_out_stdio_servers &= keeps_out_below_sandboxed;
+            waiting.waits_for_programs &= waits_for_programs;
             waiting.blocks_writes_outside &= blocks_below_sandboxed;
         }
         owed.waiting.retain(|waiting| {
             !waiting.denies.is_empty()
-                || waiting.keeps_out_stdio_servers
+                || waiting.waits_for_programs
                 || waiting.blocks_writes_outside
         });
         let new_denies: Vec<String> = missing
@@ -239,17 +242,17 @@ impl ClaudeLaunchHeld {
             })
             .cloned()
             .collect();
-        let is_keep_out_new = keeps_out_below_sandboxed
+        let is_program_wait_new = waits_for_programs
             && !owed
                 .waiting
                 .iter()
-                .any(|waiting| waiting.keeps_out_stdio_servers);
+                .any(|waiting| waiting.waits_for_programs);
         let is_block_new = blocks_below_sandboxed
             && !owed
                 .waiting
                 .iter()
                 .any(|waiting| waiting.blocks_writes_outside);
-        if new_denies.is_empty() && !is_keep_out_new && !is_block_new {
+        if new_denies.is_empty() && !is_program_wait_new && !is_block_new {
             return;
         }
         let since = WireInstant::now();
@@ -260,7 +263,7 @@ impl ClaudeLaunchHeld {
                     matches!(waiting.change, SessionWaitingChange::LevelMoved { .. })
                 }) {
                     moved.denies.extend(new_denies);
-                    moved.keeps_out_stdio_servers |= is_keep_out_new;
+                    moved.waits_for_programs |= is_program_wait_new;
                     moved.blocks_writes_outside |= is_block_new;
                     return;
                 }
@@ -284,9 +287,23 @@ impl ClaudeLaunchHeld {
         owed.waiting.push(ClaudeWaitingChange {
             change,
             denies: new_denies,
-            keeps_out_stdio_servers: is_keep_out_new,
+            waits_for_programs: is_program_wait_new,
             blocks_writes_outside: is_block_new,
         });
+    }
+
+    /// An in-place change must wait for idle even if work began during the
+    /// writer check. A mandatory retirement takes priority.
+    pub(crate) fn waiting_for_programs(&self) -> bool {
+        lock(&self.owed).waiting_for_programs()
+    }
+
+    /// Keep the pending level change until the next opportunity to take it.
+    pub(crate) fn defer_program_relaunch(&self) {
+        let mut owed = lock(&self.owed);
+        if owed.waiting_for_programs() {
+            owed.rules = RuleRelaunch::AfterBackgroundWork;
+        }
     }
 
     /// A frame can start or finish the work holding up a pending change.

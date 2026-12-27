@@ -54,7 +54,9 @@ use crate::session::settings_file::{
     read_claude_settings_file, refuse_unread_settings,
 };
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::control::{POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE};
+use crate::session::transport::control::{
+    ClaudeSettingsReply, POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
+};
 
 mod filesystem;
 
@@ -203,10 +205,11 @@ impl ClaudeDriver {
         live: &LiveClaudeSession,
     ) -> io::Result<McpProgramSandbox> {
         let turn = hold_claude_permission_sends(live.session_id).await;
+        let (sandbox, reply) = live
+            .current_program_settings(&turn, StdioHelper::Server)
+            .await?;
         Ok(McpProgramSandbox {
-            command: live
-                .current_program_settings(&turn, StdioHelper::Server)
-                .await?,
+            command: sandbox.resolve(reply)?,
             records: Arc::clone(&self.sandbox.records),
         })
     }
@@ -215,24 +218,30 @@ impl ClaudeDriver {
 impl LiveClaudeSession {
     /// Share the permission turn's settings read across a policy change and
     /// any other consumers of this process's current sandbox.
-    pub(crate) async fn current_program_settings(
+    pub(crate) async fn current_program_settings<'a>(
         &self,
-        turn: &ClaudePermissionSendTurn,
+        turn: &'a ClaudePermissionSendTurn,
         helper: StdioHelper,
-    ) -> io::Result<StdioSandbox> {
+    ) -> io::Result<(filesystem::ClaudeServerSandbox, &'a ClaudeSettingsReply)> {
+        let legs = &self.spawn_bound_legs;
+        // During a level relaxation the original sandbox stays in force for the
+        // provider's protected prefix. A separate resource launch uses its own level.
         let posture = lock(&self.settings)
             .execution_posture
             .clone()
             .filter(|posture| posture.permission_level() == PermissionLevel::Sandboxed)
+            .or_else(|| {
+                (helper == StdioHelper::Prefix && self.launch_held.protects_programs())
+                    .then(|| legs.execution_posture.clone())
+                    .flatten()
+            })
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        let legs = &self.spawn_bound_legs;
         let flags = legs
             .live_sandbox(&posture)
             .await
             .map_err(io::Error::other)?;
         let settings = turn.settings(self).await.map_err(io::Error::other)?;
-        legs.server_sandbox(helper, &flags.filesystem)
-            .resolve(settings)
+        Ok((legs.server_sandbox(helper, &flags.filesystem), settings))
     }
 }
 

@@ -57,6 +57,9 @@ pub(crate) struct ClaudeMcpServerReadings {
     // A status refresh alone cannot undo a switch that requires a new process.
     blocked_until_relaunch: BTreeSet<McpServerName>,
     programs: BTreeSet<String>,
+    // Only addresses this process reported. A pending mode change can
+    // supersede an ordinary refresh while its status request is in flight.
+    address_sources: Arc<BTreeMap<String, Option<String>>>,
     // Only private copies inherit this launch policy. A settings refresh leaves
     // the reported tools and binding lifetimes untouched.
     resource_suspended: Arc<AtomicBool>,
@@ -114,10 +117,33 @@ impl ClaudeMcpServerReadings {
                 .as_ref()
                 .is_some_and(|omitted| omitted.contains_key(name))
             || launch.excludes_programs() && self.programs.contains(name.as_str())
-            || !self.bindings.contains_key(name)
-                && launch
-                    .held_programs()
-                    .is_some_and(|held| held.contains_key(name.as_str()))
+            || launch
+                .held_programs()
+                .is_some_and(|held| held.contains_key(name.as_str()))
+    }
+
+    // An unknown transport cannot be used or enabled during a pending move.
+    // It is not evidence that this process runs a particular server.
+    fn blocks_access(
+        &self,
+        name: &McpServerName,
+        launch: &ClaudeLaunchHeld,
+        source: Option<&str>,
+    ) -> bool {
+        if self.excluded(name, launch) {
+            return true;
+        }
+        if launch.held_programs().is_none() || source == Some("sdk") {
+            // The call owner separately requires a current in-process route.
+            return false;
+        }
+        self.address_sources
+            .get(name.as_str())
+            .is_none_or(|origin| {
+                source
+                    .zip(origin.as_deref())
+                    .is_some_and(|(sent, observed)| sent != observed)
+            })
     }
 
     /// Keeps the sources of dynamic entries from the command line of this very process.
@@ -168,7 +194,7 @@ impl LiveClaudeSession {
     /// unprotected copy of an existing one. The saved switch governs the next process.
     pub(crate) fn switch_excluded_program(&self, name: &McpServerName, enabled: bool) -> bool {
         let mut readings = lock(&self.mcp_server_readings);
-        if readings.is_ended || !readings.excluded(name, &self.launch_held) {
+        if readings.is_ended || !readings.blocks_access(name, &self.launch_held, None) {
             return false;
         }
         if enabled {
@@ -186,7 +212,9 @@ impl LiveClaudeSession {
         }
         self.publish_servers(&mut readings);
         drop(readings);
-        self.launch_held.require_relaunch_before_next_turn();
+        if !self.launch_held.waiting_for_programs() {
+            self.launch_held.require_relaunch_before_next_turn();
+        }
         true
     }
 
@@ -509,9 +537,13 @@ impl LiveClaudeSession {
         };
         let refresh = Arc::clone(&lock(&self.mcp_server_readings).refresh);
         let _turn = refresh.lock().await;
-        if lock(&self.mcp_server_readings).is_ended {
-            return;
-        }
+        let previous = {
+            let readings = lock(&self.mcp_server_readings);
+            if readings.is_ended {
+                return;
+            }
+            Arc::clone(&readings.address_sources)
+        };
         let answer = match self
             .channel
             .send_control_request(ClaudeControlRequest::McpStatus {})
@@ -529,6 +561,12 @@ impl LiveClaudeSession {
             }
         };
         let mut reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
+        if let Some(sources) = reply.address_sources() {
+            let mut readings = lock(&self.mcp_server_readings);
+            if Arc::ptr_eq(&previous, &readings.address_sources) && !readings.is_ended {
+                readings.address_sources = Arc::new(sources);
+            }
+        }
         if let Some(rows) = &mut reply.servers {
             rows.0.retain(|row| !row.is_sdk());
         }

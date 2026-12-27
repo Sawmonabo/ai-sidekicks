@@ -261,8 +261,8 @@ impl LiveClaudeSession {
 
 /// Moves a live session to the posture `params` names, at its level and writable roots: its
 /// permission mode, unless the session plans, then its whole permission rules with `session_rules`
-/// in force and its command sandbox, on at Sandboxed and removed at every other level, or turned
-/// off where the process holds one from its launch, then the posture it runs at. A move onto
+/// in force and its command sandbox. A protected entry holds its stricter sandbox until
+/// idle replacement. A move onto
 /// Sandboxed in a process launched below it keeps out every stdio server Claude Code reports, in
 /// place, and a move off it lets them in again; what the process holds that the session no longer
 /// gives, or keeps out in place, is recorded as an owed relaunch. A move that fails after its mode
@@ -286,14 +286,13 @@ pub(crate) async fn move_claude_permission_level(
         .unwrap_or_else(|| lock(&live.settings).session_mode);
     let launch_held = &live.launch_held;
     let kept_out_before = launch_held.held_programs();
-    let stdio_servers_kept_out = if level == PermissionLevel::Sandboxed
-        && !launch_held.keeps_out_stdio_servers_at_launch()
-    {
-        let held = kept_out_before.as_deref().cloned().unwrap_or_default();
-        Some(read_stdio_servers_to_keep_out(live, held).await?)
-    } else {
-        None
-    };
+    let stdio_servers_kept_out =
+        if level == PermissionLevel::Sandboxed && !launch_held.holds_sandbox() {
+            let held = kept_out_before.as_deref().cloned().unwrap_or_default();
+            Some(read_stdio_servers_to_keep_out(live, held).await?)
+        } else {
+            None
+        };
     let names: Vec<_> = stdio_servers_kept_out
         .iter()
         .flat_map(|held| held.keys().cloned())
@@ -308,19 +307,23 @@ pub(crate) async fn move_claude_permission_level(
         path_rules,
     )
     .await?;
+    let protected = launch_held.protects_programs();
     let sandbox = if level == PermissionLevel::Sandboxed {
-        ClaudeSandboxSend::On(
+        Some(ClaudeSandboxSend::On(
             live.spawn_bound_legs
                 .live_sandbox(posture)
                 .await
                 .map_err(ClaudePermissionsError::Compose)?,
-        )
+        ))
+    } else if protected {
+        // This process still uses the protected prefix. Removing native isolation
+        // would also remove the evidence that identifies its Bash commands.
+        None
     } else if launch_held.holds_sandbox() {
-        // A sandbox given at launch outlasts a removed one, so it alone is turned off.
-        ClaudeSandboxSend::Off
+        Some(ClaudeSandboxSend::Off)
     } else {
-        // Removed, a sandbox the person's own settings turn on is left to Claude Code.
-        ClaudeSandboxSend::Removed
+        // A sandbox the person's own settings turn on is left to Claude Code.
+        Some(ClaudeSandboxSend::Removed)
     };
     if level == PermissionLevel::Reviewed
         && !live
@@ -334,7 +337,13 @@ pub(crate) async fn move_claude_permission_level(
     live.verify_permission(params.check.as_ref()).await?;
     let scope_changed = lock(&live.settings).execution_posture.as_ref() != Some(posture);
     let resources = scope_changed.then(|| live.invalidate_resource_programs());
-    if scope_changed && let Some(programs) = live.suspend_programs() {
+    let retains_launch = protected
+        && (level != PermissionLevel::Sandboxed
+            || live.spawn_bound_legs.execution_posture.as_ref() == Some(posture));
+    if scope_changed
+        && !retains_launch
+        && let Some(programs) = live.suspend_programs()
+    {
         // Applying flags does not disconnect existing stdio servers. A new
         // scope requires retirement of this launch even if a later send fails.
         launch_held.require_relaunch_before_next_turn();
@@ -390,7 +399,7 @@ pub(crate) async fn move_claude_permission_level(
             ClaudeControlRequest::ApplyFlagSettings {
                 settings: ClaudeFlagSettings {
                     permissions: Some(permissions.clone()),
-                    sandbox: Some(sandbox),
+                    sandbox,
                     allowed_mcp_servers: if stdio_servers_kept_out.is_some() {
                         Some(ClaudeStdioKeepOutSend::KeptOut)
                     } else if kept_out_before.is_some() {

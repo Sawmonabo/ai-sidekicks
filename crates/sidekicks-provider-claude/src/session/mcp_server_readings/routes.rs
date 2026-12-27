@@ -45,7 +45,10 @@ impl LiveClaudeSession {
         reply: &ClaudeMcpStatusReply,
         held: &mut ClaudeHeldPrograms,
     ) {
-        let readings = lock(&self.mcp_server_readings);
+        let mut readings = lock(&self.mcp_server_readings);
+        if let Some(sources) = reply.address_sources() {
+            readings.address_sources = Arc::new(sources);
+        }
         let current = reply.servers.as_ref().map(|rows| {
             ClaudeMcpLoad::read(
                 &rows.0,
@@ -58,17 +61,24 @@ impl LiveClaudeSession {
                 readings.restrictions.clone(),
             )
         });
-        // A missing list cannot release the last known native connections.
-        let (names, bindings) = match &current {
-            Some(load) => (
-                reply.stdio_server_names().map(str::to_owned).collect(),
-                &load.bindings,
-            ),
-            None => (readings.programs.clone(), &readings.bindings),
-        };
-        for name in names {
-            held.entry(name.clone())
-                .or_insert_with(|| bindings.get(&McpServerName::new(name).ok()?).cloned());
+        // Keep the last known connections too. A missing or partial status list
+        // cannot prove Claude Code disconnected a running local program.
+        if let Some(load) = &current {
+            for name in reply.stdio_server_names() {
+                held.entry(name.to_owned()).or_insert_with(|| {
+                    load.bindings
+                        .get(&McpServerName::new(name.to_owned()).ok()?)
+                        .cloned()
+                });
+            }
+        }
+        for name in &readings.programs {
+            held.entry(name.clone()).or_insert_with(|| {
+                readings
+                    .bindings
+                    .get(&McpServerName::new(name.clone()).ok()?)
+                    .cloned()
+            });
         }
     }
 
@@ -341,7 +351,9 @@ impl LiveClaudeSession {
                 continue;
             };
             let _permission = hold_claude_permission_sends(self.session_id).await;
-            if !self.is_program_excluded(&server)
+            let blocked =
+                lock(&self.mcp_server_readings).blocks_access(&server, &self.launch_held, None);
+            if !blocked
                 && let Err(error) = self
                     .channel
                     .send_control_request(ClaudeControlRequest::McpReconnect {
@@ -489,6 +501,7 @@ impl ClaudeDriver {
         let missing = || DriverError::from(not_a_session_server(binding.server_name()));
         let name = McpServerName::new(server_name.clone()).map_err(|_| missing())?;
         let permission = hold_claude_permission_sends(session_id).await;
+        let blocked = lock(&live.mcp_server_readings).blocks_access(&name, &live.launch_held, None);
         if live
             .spawn_bound_legs
             .on_mcp_server_status
@@ -496,6 +509,7 @@ impl ClaudeDriver {
             .and_then(|sink| sink.binding_id())
             .as_ref()
             != Some(&binding_id)
+            || blocked
             || live
                 .mcp_binding(&name)
                 .is_none_or(|(current, enabled)| current != binding || !enabled)

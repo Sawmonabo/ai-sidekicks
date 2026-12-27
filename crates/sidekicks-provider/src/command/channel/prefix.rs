@@ -140,10 +140,11 @@ enum Settings {
     Starting,
     Pending,
     Ready {
-        sandbox: Arc<StdioSandbox>,
+        // The provider may enforce settings we cannot reproduce for a server.
+        sandbox: Option<Arc<StdioSandbox>>,
         revision: u64,
     },
-    Checking(Arc<StdioSandbox>, u64),
+    Checking(Option<Arc<StdioSandbox>>, u64),
     Unavailable,
     Retired,
 }
@@ -200,9 +201,14 @@ impl Programs {
     fn authorize(&self, action: Action) -> io::Result<watch::Ref<'_, Settings>> {
         let settings = self.settings.borrow();
         let allowed = match action {
-            Action::Server | Action::Native | Action::Hook => {
-                matches!(*settings, Settings::Ready { .. })
-            }
+            Action::Server => matches!(
+                *settings,
+                Settings::Ready {
+                    sandbox: Some(_),
+                    ..
+                }
+            ),
+            Action::Native | Action::Hook => matches!(*settings, Settings::Ready { .. }),
             Action::StartupHook => matches!(*settings, Settings::Starting),
             Action::Refuse => true,
         };
@@ -212,16 +218,21 @@ impl Programs {
         Ok(settings)
     }
 
-    /// Publish once, after the launch settings are acknowledged.
-    pub fn initialized(&self, sandbox: Option<StdioSandbox>) {
+    /// Only a confirmed provider sandbox permits native commands. A server
+    /// additionally needs a policy the local runtime can enforce.
+    pub fn initialized(&self, native_ready: bool, sandbox: Option<StdioSandbox>) {
         self.settings.send_if_modified(|state| {
             if !matches!(state, Settings::Pending) {
                 return false;
             }
-            *state = sandbox.map_or(Settings::Unavailable, |s| Settings::Ready {
-                sandbox: Arc::new(s),
-                revision: 1,
-            });
+            *state = if native_ready {
+                Settings::Ready {
+                    sandbox: sandbox.map(Arc::new),
+                    revision: 1,
+                }
+            } else {
+                Settings::Unavailable
+            };
             true
         });
     }
@@ -264,7 +275,7 @@ impl ProgramChange {
 
     /// Keep running servers only if this is still their latest read and the
     /// effective settings agree. A superseding read owns its own decision.
-    pub fn unchanged(&self, current: &StdioSandbox) -> bool {
+    pub fn unchanged(&self, current: Option<&StdioSandbox>) -> bool {
         let mut changed = false;
         self.policy.programs().settings.send_if_modified(|state| {
             let Settings::Checking(previous, check) = state else {
@@ -273,12 +284,12 @@ impl ProgramChange {
             if *check != self.check {
                 return false;
             }
-            if previous.as_ref() != current {
+            if previous.as_deref() != current {
                 changed = true;
                 return false;
             }
             *state = Settings::Ready {
-                sandbox: Arc::clone(previous),
+                sandbox: previous.clone(),
                 revision: self.check,
             };
             true
@@ -749,7 +760,7 @@ impl CommandEndpoint {
                 return false;
             };
             policy.note_hooks(&[]);
-            *state = Settings::Checking(Arc::clone(previous), check);
+            *state = Settings::Checking(previous.clone(), check);
             true
         });
         suspended.then(|| ProgramChange {
@@ -839,7 +850,7 @@ impl CommandEndpoint {
                         .map_err(|_| io::ErrorKind::NotConnected)?
                     {
                         Settings::Ready {
-                            sandbox: current,
+                            sandbox: Some(current),
                             revision,
                         } => {
                             permit.revision = *revision;

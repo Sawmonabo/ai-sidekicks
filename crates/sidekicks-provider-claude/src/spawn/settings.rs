@@ -2,8 +2,8 @@
 //! conversation, its agent view held off, every message from another session let in, a session's
 //! advisor, output style and set `Auto memory` switch, in its `env` the variables the app sets on
 //! every process, a session process's command variables and the telemetry switches, the tool
-//! servers a session process keeps out, every stdio server among them at Sandboxed until the
-//! session's sandbox wraps them, every hook of the person's off in a process no one watches, and
+//! servers a session process keeps out, the protected entry for eligible local programs at
+//! Sandboxed, every hook of the person's off in a process no one watches, and
 //! on an account's home what keeps the process on that account over the person's settings copy
 //! there.
 //! Beside it, the flag settings a session process is sent right after `initialize`: the
@@ -37,6 +37,7 @@ use sidekicks_workspace::git::process::environment::{
 };
 
 use crate::DESCRIPTOR;
+use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::hooks::command_capture::CLAUDE_POWERSHELL_TOOL_NAME;
 use crate::session::added_folders::ClaudeAddedFolder;
@@ -133,7 +134,7 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) disabled_mcpjson_servers: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     denied_mcp_servers: Vec<ClaudeServerExclusion>,
-    /// At Sandboxed, every stdio server kept out.
+    /// Local programs stay out until the launch has a protected entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) allowed_mcp_servers: Option<ClaudeServersAtAnAddressOnly>,
     /// The deny rules a process that continues an interrupted turn holds from its launch.
@@ -277,10 +278,22 @@ impl ClaudeSpawnSettings {
         }
     }
 
+    /// Discovery has finished under the address-only policy. Replace that
+    /// restriction only for the actual provider launch. The credential
+    /// switches, including a refusal to prompt, remain unchanged.
+    pub(crate) fn protect_programs(&mut self, held: &mut ClaudeLaunchHeldRules, program: &str) {
+        self.env.insert(
+            Cow::Borrowed(CLAUDE_SHELL_PREFIX_COMMAND.variable),
+            program.to_owned(),
+        );
+        self.allowed_mcp_servers = None;
+        held.keeps_out_stdio_servers = false;
+    }
+
     /// Puts into the document what a process of `legs` holds from its launch, `start_permissions`
     /// being the flags it gets after `initialize`. Sandboxed requires a sandbox from startup,
-    /// writable only in the git and command channel folders until the first send. It excludes
-    /// stdio servers and confines the file tools to the working directories. A turn continuing
+    /// writable only in the git and command channel folders until the first send. The probe bars
+    /// local programs and confines the file tools to the working directories. A turn continuing
     /// before `initialize` also needs the deny rules from startup, but no irrevocable allow.
     pub(crate) fn hold_from_launch(
         &mut self,

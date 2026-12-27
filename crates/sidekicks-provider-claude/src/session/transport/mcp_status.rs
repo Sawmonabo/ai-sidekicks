@@ -3,7 +3,7 @@
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::de::IntoDeserializer;
@@ -19,7 +19,7 @@ use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolAnnot
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
-use crate::mcp::config::{HTTP_TYPE, STDIO_TYPE};
+use crate::mcp::config::{HTTP_TYPE, SSE_TYPE, STDIO_TYPE, WS_TYPE, normalize_transport_type};
 
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
 /// member is read leniently. A row's private transport stays in memory for this process alone.
@@ -155,6 +155,27 @@ impl ClaudeMcpStatusReply {
             .unwrap_or_default()
     }
 
+    /// Only a unique native row can establish the transport of a named call.
+    /// A missing list provides no replacement for this process's last reading.
+    pub(crate) fn address_sources(&self) -> Option<BTreeMap<String, Option<String>>> {
+        let mut sources = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for row in &self.servers.as_ref()?.0 {
+            let Some(name) = row.name.as_deref() else {
+                continue;
+            };
+            if row.is_sdk() {
+                continue;
+            }
+            if !seen.insert(name) {
+                sources.remove(name);
+            } else if row.has_address_transport() {
+                sources.insert(name.to_owned(), row.origin().map(str::to_owned));
+            }
+        }
+        Some(sources)
+    }
+
     /// The names of the servers Claude Code reports reaching over stdio, by the row's own
     /// `transport`.
     pub(crate) fn stdio_server_names(&self) -> impl Iterator<Item = &str> {
@@ -167,6 +188,24 @@ impl ClaudeMcpStatusReply {
 }
 
 impl ClaudeMcpServerStatusRow {
+    // Claude Code can identify an address by config.type alone. A source
+    // (including a managed one) says nothing about the transport.
+    fn has_address_transport(&self) -> bool {
+        let config = self.config.as_ref();
+        if config.is_some_and(|entry| entry.command.is_some()) {
+            return false;
+        }
+        let outer = normalize_transport_type(self.transport.as_deref());
+        let inner = normalize_transport_type(config.and_then(|entry| entry.transport.as_deref()));
+        if outer.zip(inner).is_some_and(|(a, b)| a != b) {
+            return false;
+        }
+        matches!(
+            outer.or(inner),
+            Some(HTTP_TYPE | SSE_TYPE | WS_TYPE | "claudeai-proxy")
+        )
+    }
+
     /// Only the provider's transport field identifies a native program.
     pub(crate) fn is_stdio(&self) -> bool {
         self.transport.as_deref() == Some(STDIO_TYPE)

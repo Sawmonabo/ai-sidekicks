@@ -397,31 +397,23 @@ impl ClaudeCommandChannel {
         self.channel.requests_folder()
     }
 
-    /// The exact static program this owner installed, in its own spelling.
-    pub(crate) fn protected_program(&self) -> Option<&str> {
-        self.channel.protected_program()?.to_str()
-    }
-
-    /// Only the settings actually sent at launch may arm a protected prefix.
+    /// Select the actual installed entry and its policy together. Without
+    /// either one, leave this launch's address-only restriction in place.
     pub(crate) fn prefix_policy(
         &self,
-        selected: Option<&str>,
         session: &str,
         permissions: &ClaudeFlagSettings,
-    ) -> io::Result<Option<impl FnOnce(ProviderProcessIdentity) -> Arc<dyn PrefixPolicy> + use<>>>
-    {
-        if self
-            .protected_program()
-            .is_none_or(|path| selected != Some(path))
-        {
-            return Ok(None);
-        }
+    ) -> Option<(
+        &str,
+        impl FnOnce(ProviderProcessIdentity) -> Arc<dyn PrefixPolicy> + use<>,
+    )> {
         let Some(ClaudeSandboxSend::On(_)) = &permissions.sandbox else {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return None;
         };
-        let driver = self.sandbox.clone().ok_or(io::ErrorKind::NotConnected)?;
+        let program = self.channel.protected_program()?.to_str()?;
+        let driver = self.sandbox.clone()?;
         let session = session.to_owned();
-        Ok(Some(move |process| {
+        Some((program, move |process| {
             Arc::new(LaunchPolicy {
                 session,
                 process,

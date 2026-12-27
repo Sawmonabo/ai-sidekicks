@@ -26,7 +26,6 @@ use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolSe
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::DESCRIPTOR;
-use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
@@ -41,6 +40,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
 use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::permission_level::claude_permission_mode_for;
+use crate::session::permission_level::confirm_started_sandbox;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
     ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener,
@@ -266,6 +266,18 @@ pub(crate) async fn bring_up_claude_process(
             }
         }
     }
+    // The discovery probe has no launch pin. Only the actual process may
+    // use the protected entry. Copies without personal sources gain none.
+    let policy = if sandboxed && (persons_servers.is_some() || has_managed_mcp_file) {
+        legs.command_channel.as_ref().and_then(|channel| {
+            let (program, policy) =
+                channel.prefix_policy(&request.provider_session_id, &start_permissions)?;
+            settings.protect_programs(&mut launch_held_rules, program);
+            Some(policy)
+        })
+    } else {
+        None
+    };
     launch_held_rules.uses_launch_switches = uses_launch_switches;
     if let Some(read) = &mut persons_servers {
         if settings.allowed_mcp_servers.is_some() {
@@ -337,19 +349,6 @@ pub(crate) async fn bring_up_claude_process(
     let in_process_servers = spawn
         .in_process_servers
         .map_or_default(|servers| servers.server_names());
-    let policy = match &legs.command_channel {
-        Some(channel) => channel
-            .prefix_policy(
-                settings
-                    .env
-                    .get(CLAUDE_SHELL_PREFIX_COMMAND.variable)
-                    .map(String::as_str),
-                &request.provider_session_id,
-                &start_permissions,
-            )
-            .map_err(ClaudeLaunchError::Spawn)?,
-        None => None,
-    };
     let process = launcher
         .start(
             ClaudeProcessLaunch {
@@ -458,7 +457,10 @@ pub(crate) async fn bring_up_claude_process(
     {
         Ok((initialize, settings_readback)) => {
             if let Some(policy) = policy {
-                policy.programs().initialized(programs);
+                // Session establishment owns the provider's refusal. Pending
+                // servers must not receive a grant before the same confirmation.
+                let ready = confirm_started_sandbox(initialize.sandbox_enabled).is_ok();
+                policy.programs().initialized(ready, programs);
             }
             Ok(ClaudeBroughtUp {
                 local_server_names,

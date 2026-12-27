@@ -36,6 +36,13 @@ pub(super) enum ClaudeRelaunch {
     Build,
     /// Apply values held from the last start.
     StartChange,
+    /// A stricter in-place server restriction may wait for a new idle interval.
+    AfterBackgroundWork {
+        /// The launch's original account admission.
+        admission: Weak<()>,
+        /// The idle interval at which the relaunch was taken.
+        turn: u64,
+    },
     /// An unsent opening needs a different agent prompt on its selected model.
     Model {
         /// The selected model's full id.
@@ -132,18 +139,40 @@ impl ClaudeSessionRestarts {
 
     /// Applies launch-only changes before the next turn, keeping the conversation and binding.
     /// Skips a replaced process and reports any resume failure to the caller and the directory.
-    pub(crate) async fn relaunch_for_start_change(
-        &self,
+    pub(crate) fn relaunch_for_start_change(
+        self: &Arc<Self>,
         live: &Arc<LiveClaudeSession>,
-    ) -> Result<(), DriverError> {
-        let session_id = live.session_id;
-        // The runs keep their binding, so the session directory records no new one.
-        let Some((_, answer)) = self.relaunch(live, ClaudeRelaunch::StartChange).await? else {
-            return Ok(());
+        required_before_turn: bool,
+    ) -> impl Future<Output = Result<(), DriverError>> + Send + 'static + use<> {
+        // Capture before scheduling: a new turn can arrive while the writer
+        // check waits. Never let a deferred level change end that turn.
+        let reason = if !required_before_turn && live.launch_held.waiting_for_programs() {
+            ClaudeRelaunch::AfterBackgroundWork {
+                admission: live
+                    .account
+                    .admission()
+                    .map(|(_, pin)| pin)
+                    .unwrap_or_default(),
+                turn: self.routes.turn_mark(live.session_id),
+            }
+        } else {
+            ClaudeRelaunch::StartChange
         };
-        self.check_start_resume(session_id, answer.result)
-            .await
-            .map(drop)
+        let (restarts, live) = (Arc::clone(self), Arc::clone(live));
+        async move {
+            // The runs keep their binding, so the directory records no new one.
+            let result = restarts.relaunch(&live, reason).await;
+            if !matches!(&result, Ok(Some(_))) {
+                live.launch_held.defer_program_relaunch();
+            }
+            let Some((_, answer)) = result? else {
+                return Ok(());
+            };
+            restarts
+                .check_start_resume(live.session_id, answer.result)
+                .await
+                .map(drop)
+        }
     }
 
     async fn check_start_resume(
@@ -189,11 +218,21 @@ impl ClaudeSessionRestarts {
         let Some((stream, relaunching, close)) = self
             .after_settlement(live.session_id, |table, _| {
                 let stream = self.live_stream(live);
+                if matches!(reason, ClaudeRelaunch::AfterBackgroundWork { .. })
+                    && (!live.launch_held.waiting_for_programs()
+                        || stream
+                            .as_ref()
+                            .is_some_and(|stream| stream.has_background_work()))
+                {
+                    return None;
+                }
                 let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
                 let reserve = || self.reserve_relaunch_in(table, live, draining);
                 let (mark, close) = if let ClaudeRelaunch::Model {
                     admission, turn, ..
-                } = &reason
+                }
+                | ClaudeRelaunch::AfterBackgroundWork { admission, turn } =
+                    &reason
                 {
                     if admission.strong_count() == 0
                         || self.routes.turn_mark(live.session_id) != *turn

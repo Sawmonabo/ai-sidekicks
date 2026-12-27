@@ -349,13 +349,10 @@ impl ClaudeSessionRestarts {
             .cloned()
     }
 
-    /// Relaunches `session_id`'s live process before a turn that starts on it where the relaunch
-    /// its launch owes the session is due, no turn and no background work running; while
-    /// background work runs the turn goes ahead under the held values, unless the relaunch is
-    /// owed before the next turn. Answers whether it relaunched; fails as
-    /// [`Self::relaunch_for_start_change`].
+    /// Apply due startup settings before the next turn. Stricter held values can
+    /// wait for background work. Fails as [`Self::relaunch_for_start_change`].
     pub(crate) async fn relaunch_owed_before_turn(
-        &self,
+        self: &Arc<Self>,
         session_id: SessionId,
     ) -> Result<bool, DriverError> {
         let Some(live) = self.slots.live_session(session_id) else {
@@ -377,7 +374,7 @@ impl ClaudeSessionRestarts {
         if !pending && !self.take_due_relaunch(&live) {
             return Ok(false);
         }
-        self.relaunch_for_start_change(&live).await?;
+        self.relaunch_for_start_change(&live, pending).await?;
         Ok(true)
     }
 
@@ -388,12 +385,13 @@ impl ClaudeSessionRestarts {
         if !self.take_due_relaunch(live) {
             return;
         }
-        let (restarts, live) = (Arc::clone(self), Arc::clone(live));
+        let session_id = live.session_id;
+        let change = self.relaunch_for_start_change(live, false);
         tokio::spawn(async move {
-            if let Err(error) = restarts.relaunch_for_start_change(&live).await {
+            if let Err(error) = change.await {
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
-                    live.session_id,
+                    session_id,
                     "the relaunch a value held from its launch owed",
                     &error,
                 );

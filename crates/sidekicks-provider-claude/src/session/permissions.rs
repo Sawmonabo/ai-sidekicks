@@ -217,7 +217,11 @@ impl ClaudeRunStart {
                     && live
                         .current_program_settings(turn, StdioHelper::Prefix)
                         .await
-                        .is_ok_and(|settings| programs.unchanged(&settings));
+                        .is_ok_and(|(sandbox, reply)| {
+                            // A successful read can still lack a usable local policy.
+                            // Keep native-only access if that remains the case.
+                            programs.unchanged(sandbox.resolve(reply).ok().as_ref())
+                        });
                 if !retained && let Err(error) = programs.retire().await {
                     tracing::warn!(
                         kind = ?error.kind(), "could not confirm protected server retirement"

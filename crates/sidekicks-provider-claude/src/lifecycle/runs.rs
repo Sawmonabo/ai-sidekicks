@@ -53,7 +53,10 @@ impl ClaudeDriver {
                 .get(session_id)
                 .map(|stream| stream.step_bound());
             if started_bound.is_some_and(|started| started != params.step_bound) {
-                parts.restarts.relaunch_for_start_change(&live).await?;
+                parts
+                    .restarts
+                    .relaunch_for_start_change(&live, true)
+                    .await?;
             } else {
                 parts.restarts.relaunch_owed_before_turn(session_id).await?;
             }

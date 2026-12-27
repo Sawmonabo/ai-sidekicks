@@ -54,8 +54,8 @@ pub(crate) use self::session_tool_servers::{
 pub(crate) const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
 // A project's or a plugin's file of servers.
 const SERVERS_FILE: &str = ".mcp.json";
-// The `type` of an entry reached over a WebSocket, which only the read takes.
-const WS_TYPE: &str = "ws";
+/// The `type` of an entry reached over a WebSocket.
+pub(crate) const WS_TYPE: &str = "ws";
 
 /// The member of a Claude Code config file, a server file or a plugin's manifest that lists
 /// servers by name.
