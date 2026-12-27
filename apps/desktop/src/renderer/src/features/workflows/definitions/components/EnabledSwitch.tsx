@@ -8,7 +8,7 @@ import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 
 /** Show the requested position until the write settles and the new library row arrives. */
 export function EnabledSwitch(props: {
-  readonly hold: HoldDefinition;
+  readonly hold?: HoldDefinition;
   readonly definition: WorkflowDefinitionSummary;
   readonly bridge: PlatformBridge;
   readonly refresh: () => void;

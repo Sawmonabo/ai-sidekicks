@@ -78,6 +78,10 @@ export function useDefinitionWindow(shown: readonly WorkflowDefinitionSummary[],
 }
 
 /** A row that owns a control or a write stays mounted when the list moves. */
-export function useHeldDefinition(hold: HoldDefinition, id: string, active: boolean): void {
-  useLayoutEffect(() => (active ? hold(id) : undefined), [hold, id, active]);
+export function useHeldDefinition(
+  hold: HoldDefinition | undefined,
+  id: string,
+  active: boolean,
+): void {
+  useLayoutEffect(() => (active ? hold?.(id) : undefined), [hold, id, active]);
 }

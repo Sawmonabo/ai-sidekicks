@@ -68,9 +68,11 @@ function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): Reac
         control={clone}
         descriptionLines={[clone.hint]}
         renderWriteRefusal={(failure) => <FolderFailure failure={failure} />}
-        renderControlRow={() => (
-          <CloneFolder bridge={bridge} preferences={preferences} projectCount={entries.length} />
-        )}
+        renderControlRow={() =>
+          hasServiceAnswered && (
+            <CloneFolder bridge={bridge} preferences={preferences} projectCount={entries.length} />
+          )
+        }
       />
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">{environment.heading}</h3>

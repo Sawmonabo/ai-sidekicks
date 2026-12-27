@@ -1,8 +1,9 @@
-import { useCallback, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, type ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
@@ -24,6 +25,8 @@ export function CloneFolder(props: {
 }): ReactNode {
   const { bridge, preferences } = props;
   const picker = useFolderPicker(bridge, "preference");
+  const chooser = useGenerationLatch();
+  useLayoutEffect(() => () => chooser.supersede(bridge, "cloneFolder"), [bridge, chooser]);
   const clock = useClock();
   const { submit, pending, refusal } = useRowEdit();
   const saved = preferences.settings.cloneFolder;
@@ -65,8 +68,14 @@ export function CloneFolder(props: {
               className="meridian-clickable-word"
               disabled={pending || preferences.isPending("cloneFolder")}
               onClick={() => {
+                const connection = bridge.transportReconnect.connection;
+                const choice = chooser.currentClaim(bridge, "cloneFolder");
                 submit(picker.pick, (picked) => {
-                  if (picked !== null) preferences.choose("cloneFolder", placedFolderInput(picked));
+                  choice.settle(() => {
+                    if (picked === null || connection !== bridge.transportReconnect.connection)
+                      return;
+                    preferences.choose("cloneFolder", placedFolderInput(picked));
+                  });
                 });
               }}
             >

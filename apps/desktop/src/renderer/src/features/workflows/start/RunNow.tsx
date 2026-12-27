@@ -1,5 +1,6 @@
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { useContext, useId, useState } from "react";
 import { WorkflowServiceReadyContext } from "../service-ready.js";
@@ -12,6 +13,7 @@ import { Popover } from "@base-ui/react/popover";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { PackageWarnings } from "../components/PackageWarnings.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -72,7 +74,7 @@ export function RunNow(props: StartProps): React.JSX.Element {
       ) : open && props.saved !== undefined ? (
         <RunForm
           key={JSON.stringify([props.saved.workflowVersionId, execution?.nodeId, execution?.scope])}
-          hasPreviousInput={props.hasPreviousInput === true}
+          previousRunId={props.previousRunId}
           disabled={props.disabled === true}
           definition={props.saved}
           repositoryParam={props.repositoryParam}
@@ -97,6 +99,7 @@ export function RunNow(props: StartProps): React.JSX.Element {
 type StartProps = (
   | {
       readonly saved: WorkflowDefinitionReadResponse;
+      readonly previousRunId: WorkflowRunId | undefined;
       readonly repositoryParam: string | undefined;
       readonly latestVersionId?: never;
     }
@@ -108,7 +111,6 @@ type StartProps = (
   readonly bridge: PlatformBridge;
   readonly definitionId: WorkflowDefinitionId;
   readonly disabled?: boolean;
-  readonly hasPreviousInput?: boolean;
   readonly start: WorkflowStart;
 };
 
@@ -116,7 +118,7 @@ interface RunFormProps {
   readonly definition: WorkflowDefinitionReadResponse;
   readonly bridge: PlatformBridge;
   readonly execution: PartialExecution | undefined;
-  readonly hasPreviousInput: boolean;
+  readonly previousRunId: WorkflowRunId | undefined;
   readonly disabled: boolean;
   readonly label: string;
   readonly start: WorkflowStart;
@@ -151,14 +153,14 @@ function LibraryRunForm(
       {...props}
       repositoryParam={repositoryParam}
       execution={undefined}
-      hasPreviousInput={false}
+      previousRunId={undefined}
       disabled={false}
     />
   );
 }
 
 function RunForm(props: RunFormProps): React.JSX.Element {
-  const { definition, execution, bridge, start, repositoryParam } = props;
+  const { definition, execution, bridge, start, repositoryParam, previousRunId } = props;
   const picker = useFolderPicker(bridge);
   const ready = useContext(WorkflowServiceReadyContext);
   const folders = useReadScope(bridge, ready ? "folder" : undefined);
@@ -166,11 +168,12 @@ function RunForm(props: RunFormProps): React.JSX.Element {
   const fields = trigger.inputs ?? [];
   const asksRepository = execution === undefined || repositoryParam === undefined;
   const repositories = useRepositoryChoices(bridge, ready && asksRepository);
-  const canReuse = execution !== undefined && props.hasPreviousInput && fields.length > 0;
-  const [reuse, setReuse] = useState(false);
+  // A reconnect can leave the previous run unread or replace it while this form stays open.
+  const [reuseRun, setReuseRun] = useState<WorkflowRunId>();
+  const reuseInput = reuseRun !== undefined;
+  const previousUnavailable = reuseInput && reuseRun !== previousRunId;
   const refusedInputs =
     start.state.kind === "refused" ? start.state.refusal.workflowInputs : undefined;
-  const reuseInput = canReuse && reuse && refusedInputs === undefined;
   const initialProject =
     repositoryParam === undefined ? undefined : trigger.params[repositoryParam];
   const [repository, setRepository] = useState(
@@ -185,7 +188,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
     return `${name} is needed before this can run.`;
   }
   function submit(): void {
-    if (busy) return;
+    if (submitDisabled) return;
     const errors = new Set<string>();
     const values = Object.fromEntries(
       (reuseInput ? [] : fields).map((field) => {
@@ -217,6 +220,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
     });
   }
   const busy = !ready || props.disabled || start.state.kind === "sending";
+  const submitDisabled = busy || previousUnavailable || (reuseInput && refusedInputs !== undefined);
   return (
     <form
       className="meridian-workflow-fields"
@@ -232,27 +236,41 @@ function RunForm(props: RunFormProps): React.JSX.Element {
             value={repository}
             onChange={(next) => {
               start.reset();
-              setReuse(false);
+              setReuseRun(undefined);
               setIssues(new Set());
               setRepository(next);
             }}
           />
         )}
-        {canReuse && (
-          <label>
-            <input
-              type="checkbox"
-              checked={reuseInput}
-              disabled={refusedInputs !== undefined}
-              onChange={(event) => {
-                start.reset();
-                setReuse(event.target.checked);
-                setIssues(new Set());
-              }}
-            />
-            Reuse previous input from this repository when available
-          </label>
-        )}
+        {execution !== undefined &&
+          fields.length > 0 &&
+          (previousRunId !== undefined || reuseInput) && (
+            <label>
+              <input
+                type="checkbox"
+                checked={reuseInput}
+                disabled={!reuseInput && refusedInputs !== undefined}
+                onChange={(event) => {
+                  start.reset();
+                  setReuseRun(event.target.checked ? previousRunId : undefined);
+                  setIssues(new Set(refusedInputs));
+                }}
+              />
+              {ready && previousUnavailable ? (
+                <AnnouncedLine
+                  element="span"
+                  words={
+                    previousRunId === undefined
+                      ? "Reuse previous input · Run unavailable"
+                      : "Reuse previous input · Run changed"
+                  }
+                  politeness="polite"
+                />
+              ) : (
+                "Reuse previous input from this repository when available"
+              )}
+            </label>
+          )}
         {!reuseInput &&
           fields.map((field, index) => (
             <ParamLeafField
@@ -281,7 +299,6 @@ function RunForm(props: RunFormProps): React.JSX.Element {
                 return round.isCurrent ? folder : null;
               }}
               onAnswerChange={(value) => {
-                setReuse(false);
                 start.reset();
                 setIssues((previous) => {
                   const remaining = new Set([...previous, ...(refusedInputs ?? [])]);
@@ -302,7 +319,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
       )}
       <div className="meridian-workflow-line">
         <Popover.Close disabled={!ready || start.state.kind === "sending"}>Cancel</Popover.Close>
-        <ActionButton tone="primary" type="submit" disabled={busy}>
+        <ActionButton tone="primary" type="submit" disabled={submitDisabled}>
           {props.label}
         </ActionButton>
       </div>

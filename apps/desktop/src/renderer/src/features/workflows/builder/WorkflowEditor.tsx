@@ -352,7 +352,7 @@ export function WorkflowEditor(props: {
           }}
         />
         {!comparing && saveButton("save")}
-        {control !== undefined && run !== undefined ? (
+        {panel === undefined && control !== undefined && run !== undefined ? (
           <RunProgressControl
             key={`${run.workflowRunId}/${control}`}
             action={control}
@@ -367,8 +367,8 @@ export function WorkflowEditor(props: {
             saved={saved}
             repositoryParam={repositoryParam}
             start={launchRun}
-            disabled={!runnable || unsaved !== undefined}
-            hasPreviousInput={run !== undefined}
+            disabled={!runnable || unsaved !== undefined || control !== undefined}
+            previousRunId={run === undefined ? undefined : latest}
           />
         ) : (
           <ActionButton
