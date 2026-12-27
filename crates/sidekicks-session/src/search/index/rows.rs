@@ -659,7 +659,7 @@ fn whole_source_row_of(
         Some(SessionEventType::AgentToolCallInvoked) => {
             match event_payload(&text)? {
                 ToolText::Session(call) => {
-                    text = call.heading();
+                    text = call.heading(reader.reader, row, BODY_COLUMN + 1)?;
                     session_call = Some(call);
                 }
                 ToolText::Ordinary(heading) => text = heading,
@@ -726,7 +726,7 @@ fn whole_source_row_of(
         text,
         body,
         output: if kind == IndexRowKind::Event {
-            pages::Output::read(row, session_call)?
+            pages::Output::read(row, session_call, &reader.numbers)?
         } else {
             None
         },

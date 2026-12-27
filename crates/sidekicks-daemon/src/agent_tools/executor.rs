@@ -170,6 +170,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
                     .stop_origins(invocation.session_id, invocation.terminal.as_ref())
             });
             let mut row = self.start_row(&invocation).await?;
+            let position_refusal = Self::position_refusal(&invocation);
             let mut invocation = invocation;
             let arguments = std::mem::take(&mut invocation.arguments);
             let mut links = Vec::new();
@@ -186,7 +187,9 @@ impl CallbackToolExecutor for SessionToolExecutor {
             // The tool may already have created a session or delivered a message.
             // A failed transcript write must not replace that outcome.
             if let Some(row) = row
-                && let Err(error) = self.end_row(&invocation, row, &result).await
+                && let Err(error) = self
+                    .end_row(&invocation, row, &result, position_refusal)
+                    .await
             {
                 tracing::error!(
                     tool = invocation.tool_name.as_str(),

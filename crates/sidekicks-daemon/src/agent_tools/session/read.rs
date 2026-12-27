@@ -25,7 +25,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 pub(super) use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
 use sidekicks_provider::driver::import::terminal::TerminalRow;
 use sidekicks_session::service::SessionService;
-use sidekicks_session::transcript::tool::session_text;
+use sidekicks_session::transcript::tool::{NestedToolText, imported_heading, session_text};
 use sidekicks_session::transcript::window::TranscriptReadError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::SESSION_EVENTS_TABLE;
@@ -424,9 +424,22 @@ impl SessionReading<'_> {
                 // The protocol page alone determines which rows and bytes were read.
                 // A nested display can be longer than its protocol reply.
                 if display.len() < READ_PAGE_MAX_BYTES {
-                    let session_tool = self
-                        .visible_session_tool(parts.id, parts.event_type, parts.payload)
-                        .await?;
+                    let inline = match parts.content {
+                        RowContent::Available(text) => Some(text),
+                        _ => None,
+                    };
+                    let session_tool = match self
+                        .visible_session_tool(parts.id, parts.event_type, parts.payload, inline)
+                        .await?
+                    {
+                        Some(NestedToolText::Display(text)) => Some(text),
+                        Some(NestedToolText::Answer { start }) => Some(
+                            self.body_of(&parts, start)
+                                .await?
+                                .unwrap_or_else(|| "Output unavailable".into()),
+                        ),
+                        None => None,
+                    };
                     let visible = session_tool
                         .as_ref()
                         .or(piece.display.as_ref())
@@ -461,7 +474,8 @@ impl SessionReading<'_> {
         id: &str,
         kind: &str,
         payload: &Map<String, Value>,
-    ) -> Result<Option<String>, AgentToolError> {
+        inline: Option<&str>,
+    ) -> Result<Option<NestedToolText>, AgentToolError> {
         if !matches!(
             SessionEventType::from_wire_name(kind),
             Some(
@@ -481,8 +495,7 @@ impl SessionReading<'_> {
                 .directory
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    session_text(reader, session, &id, bound, READ_PAGE_MAX_BYTES)
-                        .map_err(AgentToolError::from)
+                    session_text(reader, session, &id, bound).map_err(AgentToolError::from)
                 })
                 .await?;
             if call.is_some() {
@@ -492,15 +505,20 @@ impl SessionReading<'_> {
         let family = payload
             .get("action")
             .and_then(|action| action.get("appToolFamily"));
-        Ok(
-            (family.and_then(Value::as_str) == Some("session")).then(|| {
-                payload
-                    .get("toolWord")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Tool")
-                    .to_owned()
-            }),
-        )
+        if family.and_then(Value::as_str) != Some("session") {
+            return Ok(None);
+        }
+        let word = payload
+            .get("toolWord")
+            .and_then(Value::as_str)
+            .unwrap_or("Tool");
+        let display = match inline {
+            Some(input) if kind == SessionEventType::AgentToolCallInvoked.as_str() => {
+                imported_heading(word, input)
+            }
+            _ => word.to_owned(),
+        };
+        Ok(Some(NestedToolText::Display(display)))
     }
 
     // The line that ends `piece`, the row `output`'s text cut at its byte `cut`: the id and the
@@ -569,7 +587,7 @@ impl SessionReading<'_> {
             }),
         };
         if event_type == SessionEventType::AgentMessageSent.as_str() {
-            let body = self.body_of(parts).await?;
+            let body = self.body_of(parts, 0).await?;
             return Ok(Some(lines_after("answer: ", &body.unwrap_or_default())));
         }
         if shown.is_answer_only {
@@ -646,14 +664,21 @@ impl SessionReading<'_> {
 
     // A row's body as far as a page shows it: the one its row carries, or a large one read part
     // by part until it runs past a page.
-    async fn body_of(&self, parts: &RowParts<'_>) -> Result<Option<String>, AgentToolError> {
+    async fn body_of(
+        &self,
+        parts: &RowParts<'_>,
+        start: u64,
+    ) -> Result<Option<String>, AgentToolError> {
         match parts.content {
-            RowContent::Available(body) => Ok(Some(body.to_owned())),
+            RowContent::Available(body) => Ok(usize::try_from(start)
+                .ok()
+                .and_then(|start| body.get(start..))
+                .map(str::to_owned)),
             RowContent::Unavailable => Ok(None),
             RowContent::Large(_) => {
                 let mut body = String::new();
                 let read = self
-                    .read_body_parts(parts.id, 0, |part| {
+                    .read_body_parts(parts.id, start, |part| {
                         body.push_str(part);
                         if body.len() > READ_PAGE_MAX_BYTES {
                             ControlFlow::Break(())

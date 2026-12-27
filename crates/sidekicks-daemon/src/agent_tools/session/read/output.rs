@@ -17,6 +17,7 @@ use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::BodyReadOffsetRefused;
+use sidekicks_session::transcript::tool::NestedToolText;
 use sidekicks_store::credential_store::seed_item::Seed;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::SessionEventReads;
@@ -82,6 +83,14 @@ struct LineSelection<'search> {
     first: u64,
     last: u64,
     search: Option<&'search str>,
+}
+
+// A page's numbered model text, optionally paired with the exact answer slices
+// after the provider introduction. Only the original body determines its cursor.
+struct NumberedPage {
+    lines: Vec<String>,
+    answer: Option<Vec<String>>,
+    next: Option<LineCursor>,
 }
 
 // A text's numbered lines as it is read part by part, split where `str::lines` splits it, with
@@ -188,6 +197,68 @@ impl SessionReading<'_> {
         } else {
             None
         };
+        let tool = self
+            .visible_session_tool(output, kind, payload, inline)
+            .await?;
+        let answer_start = match &tool {
+            Some(NestedToolText::Answer { start }) => Some(*start),
+            _ => None,
+        };
+        let page = self
+            .numbered_page(output, inline, &from, lines, search, answer_start)
+            .await?;
+        let empty = || match search {
+            Some(_) => "No matching lines",
+            None => "No lines in this range",
+        };
+        if page.lines.is_empty() {
+            return Ok(ReadPage {
+                words: if search.is_some() {
+                    no_matching_lines(output)
+                } else {
+                    no_lines_in_range(output)
+                },
+                display: empty().into(),
+            });
+        }
+        let mut words = page.lines.join("\n");
+        let selected = match tool {
+            Some(NestedToolText::Display(display)) => {
+                // A provider wrapper can change both byte counts and line breaks.
+                // Run the same selection over the authoritative visible text alone.
+                let at = display_cursor(&from, &display);
+                Some(
+                    self.numbered_page(output, Some(&display), &at, lines, search, None)
+                        .await?
+                        .lines,
+                )
+            }
+            _ => page.answer,
+        };
+        let display = match selected {
+            Some(lines) if lines.is_empty() => empty().into(),
+            Some(lines) => lines.join("\n"),
+            None => words.clone(),
+        };
+        if let Some(next) = page.next {
+            words.push('\n');
+            words.push_str(&sidekicks_agent::tools::session::more_trailer(
+                &self.line_cursor(output, &next),
+            ));
+        }
+        Ok(ReadPage { words, display })
+    }
+
+    async fn numbered_page(
+        &self,
+        output: &str,
+        inline: Option<&str>,
+        from: &LineCursor,
+        lines: Option<LineRange>,
+        search: Option<&str>,
+        answer_start: Option<u64>,
+    ) -> Result<NumberedPage, AgentToolError> {
+        let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
         let (first, last) = match lines {
             None => (1, u64::MAX),
             Some(LineRange::Span { first, last }) => (first.get(), last.get()),
@@ -201,6 +272,7 @@ impl SessionReading<'_> {
             }
         };
         let mut pieces: Vec<String> = Vec::new();
+        let mut answer = answer_start.map(|_| Vec::new());
         let mut length = 0;
         let mut goes_on_at: Option<LineCursor> = None;
         // Takes one numbered line, or the page of a line that holds the search, answering whether
@@ -220,9 +292,23 @@ impl SessionReading<'_> {
                 });
                 return false;
             }
-            if piece_length > READ_PAGE_MAX_BYTES {
-                let shown = page_cut(line.text, READ_PAGE_MAX_BYTES - label.len());
-                pieces.push(format!("{label}{}", &line.text[..shown]));
+            let shown = if piece_length > READ_PAGE_MAX_BYTES {
+                page_cut(line.text, READ_PAGE_MAX_BYTES - label.len())
+            } else {
+                line.text.len()
+            };
+            let text = &line.text[..shown];
+            pieces.push(format!("{label}{text}"));
+            if let (Some(answer), Some(start)) = (&mut answer, answer_start) {
+                let skip = start.saturating_sub(line.start);
+                if let Ok(skip) = usize::try_from(skip)
+                    && let Some(visible) = text.get(skip..)
+                    && (skip == 0 || search.is_none_or(|term| line.text[skip..].contains(term)))
+                {
+                    answer.push(format!("{label}{visible}"));
+                }
+            }
+            if shown < line.text.len() {
                 goes_on_at = Some(LineCursor {
                     line: line.number,
                     offset: line.start + byte_count(shown),
@@ -231,7 +317,6 @@ impl SessionReading<'_> {
                 return false;
             }
             length += piece_length;
-            pieces.push(format!("{label}{}", line.text));
             true
         };
         let selection = LineSelection {
@@ -239,7 +324,7 @@ impl SessionReading<'_> {
             last,
             search,
         };
-        let mut body_lines = BodyLines::from_cursor(&from, selection);
+        let mut body_lines = BodyLines::from_cursor(from, selection);
         let read = self
             .read_output_parts(output, inline, from.offset, |part| {
                 body_lines.take(part, &mut each)
@@ -249,28 +334,11 @@ impl SessionReading<'_> {
             ControlFlow::Continue(()) => body_lines.finish(&mut each),
             ControlFlow::Break(()) => {}
         }
-        if pieces.is_empty() {
-            return Ok(match search {
-                Some(_) => ReadPage {
-                    words: no_matching_lines(output),
-                    display: "No matching lines".into(),
-                },
-                None => ReadPage {
-                    words: no_lines_in_range(output),
-                    display: "No lines in this range".into(),
-                },
-            });
-        }
-        let text = pieces.join("\n");
-        let mut page = match goes_on_at {
-            Some(next) => ReadPage::with_cursor(text, &self.line_cursor(output, &next)),
-            None => ReadPage::plain(text),
-        };
-        if let Some(mut display) = self.visible_session_tool(output, kind, payload).await? {
-            display.truncate(display.floor_char_boundary(READ_PAGE_MAX_BYTES));
-            page.display = display;
-        }
-        Ok(page)
+        Ok(NumberedPage {
+            lines: pieces,
+            answer,
+            next: goes_on_at,
+        })
     }
 
     // How many lines an output holds, read part by part; `None` for an output the session holds
@@ -418,6 +486,30 @@ impl SessionReading<'_> {
             return Err(refused());
         }
         Ok(from)
+    }
+}
+
+// Use the requested line even if the provider introduced extra bytes. Inside
+// a long line, stay on a character boundary and never wrap back to page one.
+fn display_cursor(from: &LineCursor, display: &str) -> LineCursor {
+    let start = if from.line == 1 {
+        0
+    } else {
+        display
+            .match_indices('\n')
+            .nth(usize::try_from(from.line - 2).unwrap_or(usize::MAX))
+            .map_or(display.len(), |(offset, _)| offset + 1)
+    };
+    let offset = if from.place == LinePlace::Inside {
+        let byte = usize::try_from(from.offset).unwrap_or(usize::MAX);
+        display.floor_char_boundary(byte).max(start)
+    } else {
+        start
+    };
+    LineCursor {
+        line: from.line,
+        offset: byte_count(offset),
+        place: from.place,
     }
 }
 

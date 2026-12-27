@@ -112,6 +112,7 @@ impl SessionToolExecutor {
             } => (hold, digest, prior),
         };
         let mut created = prior.as_ref().and_then(|saved| saved.created.clone());
+        let mut unaddressed = prior.as_ref().and_then(|saved| saved.target);
         let outcome = async {
             let id = *hold.key();
             let listing = &self
@@ -187,19 +188,21 @@ impl SessionToolExecutor {
                     )])
                     .await
                     .map_err(AgentToolError::failed)?;
-                let mut confirmed = None;
                 let prepared = self
                     .create_start(
                         &Authority::Tool(call),
                         creation,
                         row.as_mut(),
-                        &mut confirmed,
+                        &mut unaddressed,
                     )
                     .await;
                 let (started, target) = prepared.inspect_err(|_| {
-                    created = confirmed.map(|session| {
-                        format!("Session {session} created · First message not sent")
-                    });
+                    // A fork with skipped files already returned a full creation report.
+                    if !row.as_ref().is_some_and(|row| row.failed) {
+                        created = unaddressed.map(|session| {
+                            format!("Session {session} created · First message not sent")
+                        });
+                    }
                 })?;
                 let result = started.result.to_string();
                 created = Some(result.clone());
@@ -239,6 +242,7 @@ impl SessionToolExecutor {
                 .label(super::Selected::Local(&target).title());
             if let Some(row) = row.as_mut() {
                 super::transcript::address(row, recipient.clone());
+                unaddressed = None;
             }
             self.prompt(
                 call,
@@ -258,6 +262,25 @@ impl SessionToolExecutor {
             .await
         }
         .await;
+        // The session can commit before a checkout, group or receipt fails.
+        // A failed title lookup must never replace the original cause or retry creation.
+        if let (Err(_), Some(session), Some(row)) = (&outcome, unaddressed, row.as_mut()) {
+            match self.directory.read_entries().await {
+                Ok(entries) => {
+                    if let Some(target) = entries
+                        .entries
+                        .iter()
+                        .find(|entry| entry.has_record && entry.id == session.text().as_str())
+                    {
+                        let title = entries
+                            .labels(&super::remote::Reports::default())
+                            .label(super::Selected::Local(target).title());
+                        super::transcript::address(row, title);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "could not read the new session title"),
+            }
+        }
         outcome.map_err(|error| prompt_error(created.as_deref(), error, row.as_mut()))
     }
 
@@ -776,6 +799,7 @@ fn copy_for_prompt(
     }
     report.push_str(&body);
     if let Some(row) = row {
+        *confirmed = Some(session_id);
         row.failed = true;
         row.result = Some(RESULT.to_owned());
         row.body = Some(body);

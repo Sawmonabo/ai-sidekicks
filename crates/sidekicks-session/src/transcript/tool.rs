@@ -6,10 +6,14 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::SOURCE_EPOCH_PAYLOAD_KEY;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
+use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::content::codec::{StoredBodyPlace, stored_body_place_sql};
@@ -60,14 +64,40 @@ pub(crate) enum ToolText {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionText {
     word: String,
-    #[serde(default)]
-    subject: String,
+    subject: Option<String>,
     result: Option<String>,
     body: Option<String>,
     #[serde(default)]
     failed: bool,
+    progress: Option<Progress>,
+    #[serde(default)]
+    file_count: u64,
     /// The deferred reply is held separately in the task's output.
     pub(crate) task_answer_start: Option<u64>,
+}
+
+// The first delivery owns the message and its attachments. A later status
+// update of the same delivery may have neither.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    target_name: String,
+    state: SessionMessageState,
+    reason: Option<String>,
+    waiting: bool,
+    queued_for_resume: bool,
+}
+
+/// What a nested session read can show for this event.
+pub enum NestedToolText {
+    /// A presentation with no byte correspondence to the provider payload.
+    Display(String),
+    /// A verified answer is a suffix of the original output. Keep the original
+    /// line and cursor positions and omit the introduction.
+    Answer {
+        /// Byte offset of the answer in the original output.
+        start: u64,
+    },
 }
 
 /// Results without an opening have a row of their own, visible only inside the session.
@@ -277,18 +307,31 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
                 ),
                 before,
             );
+            let progress = latest(
+                &format!(
+                    "update_row.type = '{SESSION}'
+                     AND update_row.correlation_id = sent.correlation_id
+                     AND json_extract(update_row.payload, '$.messageId') = sent.correlation_id"
+                ),
+                before,
+            );
             message_join = format!(
                 "LEFT JOIN session_events AS sent ON sent.rowid =
                  CASE WHEN json_extract(delivery.payload, '$.word')
                            IN ('SessionSend', 'SessionStart')
-                      THEN {message} END"
+                      THEN {message} END
+                 LEFT JOIN session_events AS progress ON progress.rowid =
+                 CASE WHEN sent.rowid IS NOT NULL THEN {progress} END"
             );
             format!(
                 "CASE WHEN sent.rowid IS NOT NULL THEN
                      json_set(delivery.payload, '$.subject',
                        '@' || json_extract(sent.payload, '$.targetName') ||
                        coalesce(' · ' ||
-                         nullif(json_extract(sent.payload, '$.content.body'), ''), ''))
+                         nullif(json_extract(sent.payload, '$.content.body'), ''), ''),
+                       '$.progress', json_remove(coalesce(progress.payload, sent.payload),
+                                                '$.content', '$.attachments'),
+                       '$.fileCount', json_array_length(sent.payload, '$.attachments'))
                   WHEN {session_tool} THEN coalesce(delivery.payload, json_object('word', {word}))
                   ELSE json_quote({label}
                     || coalesce(' ' || json_extract(result.payload, '$.action.notebookCellId'), '')
@@ -343,18 +386,116 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
     )
 }
 
+impl Progress {
+    fn label(&self) -> String {
+        let name = &self.target_name;
+        match self.state {
+            SessionMessageState::Queued if self.queued_for_resume => {
+                format!("Queued · @{name} is paused")
+            }
+            SessionMessageState::Queued => "Queued".into(),
+            SessionMessageState::Sent => "Sent".into(),
+            SessionMessageState::Held => format!("Held by @{name}"),
+            SessionMessageState::Refused => self
+                .reason
+                .as_ref()
+                .map_or_else(|| "Refused".into(), |reason| format!("Refused · {reason}")),
+            SessionMessageState::NotDelivered => "Not delivered".into(),
+            SessionMessageState::Delivered | SessionMessageState::Replied => "Delivered".into(),
+        }
+    }
+}
+
+/// The visible words from a live or verified imported invocation.
+pub fn session_subject(arguments: &Map<String, Value>) -> String {
+    [
+        "question", "message", "note", "group", "project", "query", "name",
+    ]
+    .into_iter()
+    .find_map(|field| arguments.get(field)?.as_str())
+    .unwrap_or_default()
+    .to_owned()
+}
+
+fn with_subject(word: &str, subject: &str) -> String {
+    if subject.is_empty() {
+        word.to_owned()
+    } else {
+        format!("{word} {subject}")
+    }
+}
+
+/// A verified imported session tool has no local call update. Only the same
+/// visible fields as a live invocation are safe to recover from its arguments.
+pub fn imported_heading(word: &str, input: &str) -> String {
+    match serde_json::from_str::<Map<String, Value>>(input) {
+        Ok(arguments) => with_subject(word, &session_subject(&arguments)),
+        Err(_) => word.to_owned(),
+    }
+}
+
 impl SessionText {
     /// The displayed tool word and the resolved subject, including any message.
-    pub(crate) fn heading(&self) -> String {
-        if self.subject.is_empty() {
-            self.word.clone()
-        } else {
-            format!("{} {}", self.word, self.subject)
+    /// Read bounded arguments only when a verified opening has no hosted update.
+    pub(crate) fn heading(
+        &self,
+        reader: &Connection,
+        row: &rusqlite::Row<'_>,
+        column: usize,
+    ) -> rusqlite::Result<String> {
+        if let Some(subject) = &self.subject {
+            return Ok(with_subject(&self.word, subject));
         }
+        if let Some(body) = StoredBodyPlace::read(row, column)?
+            && body
+                .content_length
+                .is_some_and(|length| length <= PAGE_MAX_BYTES as u64)
+        {
+            let mut input = String::new();
+            let _ = body.stream_column(reader, column, |frame| {
+                input.push_str(frame);
+                ControlFlow::<()>::Continue(())
+            })?;
+            return Ok(imported_heading(&self.word, &input));
+        }
+        Ok(self.word.clone())
     }
 
     /// Visible result and expanded body, preserving blank lines in the answer.
-    pub(crate) fn output(self) -> String {
+    pub(crate) fn output(mut self, numbers: Option<&LocalNumberFormat>) -> String {
+        if let Some(progress) = self.progress
+            && !(self.word == "SessionStart" && self.failed)
+        {
+            let received = matches!(
+                progress.state,
+                SessionMessageState::Sent
+                    | SessionMessageState::Delivered
+                    | SessionMessageState::Replied
+            );
+            let has_outcome = received && (progress.waiting || self.word == "SessionStart");
+            if !has_outcome || self.result.is_none() {
+                self.result = Some(progress.label());
+                self.body = None;
+                self.failed = matches!(
+                    progress.state,
+                    SessionMessageState::Refused | SessionMessageState::NotDelivered
+                );
+            }
+            if self.file_count > 0
+                && let Some(result) = &mut self.result
+            {
+                let count = numbers.map_or_else(
+                    || LocalNumberFormat::read().count(self.file_count),
+                    |numbers| numbers.count(self.file_count),
+                );
+                let unit = if self.file_count == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                result.push_str(&format!(" · {count} {unit}"));
+            }
+        }
         let mut text = if self.failed {
             String::from("Failed\n")
         } else {
@@ -383,19 +524,47 @@ pub(crate) fn answer_frame<'a>(mut frame: &'a str, skip: &mut u64) -> &'a str {
     frame
 }
 
+// A provider may have wrapped the result as JSON. Only reuse its line offsets
+// for an immediate answer if the complete displayed reply is the literal suffix.
+fn reply_start(
+    reader: &Connection,
+    body: &StoredBodyPlace,
+    reply: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let Some(start) = body
+        .content_length
+        .and_then(|len| len.checked_sub(reply.len() as u64))
+    else {
+        return Ok(None);
+    };
+    let mut skip = start;
+    let mut remaining = reply.as_bytes();
+    let matched = body.stream_column(reader, 2, |frame| {
+        let ignored = skip.min(frame.len() as u64);
+        skip -= ignored;
+        let Some(rest) = remaining.strip_prefix(&frame.as_bytes()[ignored as usize..]) else {
+            return ControlFlow::Break(());
+        };
+        remaining = rest;
+        ControlFlow::Continue(())
+    })?;
+    Ok((matched.is_continue() && remaining.is_empty()).then_some(start))
+}
+
 /// Resolve a nested invocation or completion through the same opening used by search.
-/// A background reply must belong to this exact task. Decode at most one read page.
+/// A background reply must belong to this exact task. Read only its introduction.
 /// Fails if the readable display data cannot be retrieved or decoded.
 pub fn session_text(
     reader: &Connection,
     session: SessionId,
     event_id: &str,
     read_bound: i64,
-    limit: usize,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<Option<NestedToolText>> {
     static READ: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "SELECT {display}, event.type, {body} FROM session_events AS event
+            "SELECT {display}, event.type, {body}, answer.rowid IS NOT NULL,
+                    event.content_payload IS NOT NULL
+               FROM session_events AS event
                JOIN session_events AS invocation ON invocation.rowid =
                  CASE WHEN event.type = '{OPENING}' THEN event.rowid ELSE {opening} END
                LEFT JOIN session_events AS answer ON answer.rowid = event.rowid
@@ -406,7 +575,7 @@ pub fn session_text(
             display = display_sql("invocation", Display::Search, "@read_bound"),
             opening = opening_sql("event"),
             answer = display_sql("invocation", Display::Answer, "@read_bound"),
-            body = stored_body_place_sql("answer"),
+            body = stored_body_place_sql("event"),
             readable = readable_event_sql("event"),
         )
     });
@@ -427,30 +596,45 @@ pub fn session_text(
                 };
                 let kind: String = row.get(1)?;
                 if kind == OPENING {
-                    return Ok(Some(call.heading()));
+                    return Ok(Some(NestedToolText::Display(call.heading(reader, row, 2)?)));
                 }
-                if let Some(start) = call.task_answer_start
+                if let Some(mut skip) = call.task_answer_start
+                    && row.get::<_, bool>(5)?
                     && let Some(body) = StoredBodyPlace::read(row, 2)?
                 {
-                    let mut skip = if kind == FAILED { 0 } else { start };
-                    let mut reply = String::new();
-                    let _ = body.stream_column(reader, 2, |frame| {
-                        let answer = answer_frame(frame, &mut skip);
-                        let room = limit - reply.len();
-                        reply.push_str(&answer[..answer.floor_char_boundary(room)]);
-                        if answer.len() >= room {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    })?;
-                    return Ok(Some(reply));
+                    let mut start = 0;
+                    if kind != FAILED {
+                        let _ = body.stream_column(reader, 2, |frame| {
+                            start += (frame.len() - answer_frame(frame, &mut skip).len()) as u64;
+                            if skip == 0 {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })?;
+                    }
+                    return Ok(Some(NestedToolText::Answer { start }));
                 }
-                Ok(Some(if call.result.is_none() && call.body.is_none() {
-                    call.heading()
-                } else {
-                    call.output()
-                }))
+                if call.progress.is_none() && call.result.is_none() && call.body.is_none() {
+                    return Ok(Some(NestedToolText::Display(with_subject(
+                        &call.word,
+                        call.subject.as_deref().unwrap_or_default(),
+                    ))));
+                }
+                let answered = kind == COMPLETED
+                    && call.word == "SessionAsk"
+                    && call.task_answer_start.is_none()
+                    && !call.failed;
+                let display = call.output(None);
+                if answered
+                    && !display.is_empty()
+                    && row.get::<_, bool>(6)?
+                    && let Some(body) = StoredBodyPlace::read(row, 2)?
+                    && let Some(start) = reply_start(reader, &body, &display)?
+                {
+                    return Ok(Some(NestedToolText::Answer { start }));
+                }
+                Ok(Some(NestedToolText::Display(display)))
             },
         )
         .optional()?;

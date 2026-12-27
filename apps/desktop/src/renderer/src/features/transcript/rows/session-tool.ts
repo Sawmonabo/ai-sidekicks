@@ -160,12 +160,23 @@ function deliveryOf(
     };
   }
   const receiving = message.senderOrigin !== "hosted" || message.sourceSessionId !== row.sessionId;
-  const name = receiving ? message.sourceName : message.targetName;
-  const id = receiving ? message.sourceSessionId : message.targetSessionId;
-  const hosted = receiving
-    ? message.senderOrigin === "hosted"
-    : message.byPerson || !message.isTerminalTarget;
-  const peer = peerLabels([{ name, sessionId: id, hosted }], directory)[0]!;
+  // A tool delivery records the title at selection, including collisions with
+  // terminal and remote sessions that the local directory cannot see.
+  const peer =
+    !receiving && !message.byPerson
+      ? `@${message.targetName}`
+      : peerLabels(
+          [
+            receiving
+              ? {
+                  name: message.sourceName,
+                  sessionId: message.sourceSessionId,
+                  hosted: message.senderOrigin === "hosted",
+                }
+              : { name: message.targetName, sessionId: message.targetSessionId, hosted: true },
+          ],
+          directory,
+        )[0]!;
   const body = wordsOf(message.content, peer);
   const files = message.attachments;
   const count =

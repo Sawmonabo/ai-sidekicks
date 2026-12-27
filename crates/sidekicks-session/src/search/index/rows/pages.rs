@@ -7,6 +7,7 @@ use rusqlite::{Row, named_params};
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_search::index::find_page_end;
+use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_std::terminal_text::{ShownText, TerminalTextReader};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
 use sidekicks_store::events::content::codec::StoredBodyPlace;
@@ -36,6 +37,7 @@ impl Output {
     pub(super) fn read(
         row: &Row<'_>,
         session: Option<SessionText>,
+        numbers: &LocalNumberFormat,
     ) -> rusqlite::Result<Option<Self>> {
         let Some(call) = session else {
             return Self::stored(row, None);
@@ -43,7 +45,7 @@ impl Output {
         if let Some(start) = call.task_answer_start {
             return Self::stored(row, Some(start));
         }
-        let text = call.output();
+        let text = call.output(Some(numbers));
         Ok((!text.is_empty()).then_some(Self::Answer(text)))
     }
 
