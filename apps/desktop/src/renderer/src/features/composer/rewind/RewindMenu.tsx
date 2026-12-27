@@ -123,10 +123,16 @@ function RewindChoices({
   const restore = sessionRestore(sessionStore, bridge);
   useEffect(() => {
     const controller = new AbortController();
-    void readSentMessages(bridge, sessionStore.sessionId, page.before, controller.signal, {
-      direction: "older",
-      field: "firstWords",
-    }).then((reply) => {
+    void readSentMessages(
+      bridge,
+      sessionStore,
+      page.before === undefined ? undefined : { next: page.before },
+      controller.signal,
+      {
+        direction: "older",
+        field: "firstWords",
+      },
+    ).then((reply) => {
       if (controller.signal.aborted) {
         return;
       }

@@ -26,6 +26,8 @@ export interface MessageAnchorRowKeyInputs {
   readonly sessionStore: SessionStore;
   /** The cursor of the message to land on, or `undefined` for an ordinary open. */
   readonly messageAnchorCursor: string | undefined;
+  /** An explicit press can name the very same cursor again after the row left. */
+  readonly messageVisit?: object | undefined;
   /** The history the page around a message outside the window is read through, if any. */
   readonly history: TranscriptHistory | undefined;
   /** The key a log event drawn under a send's key is drawn under, by the event's id. */
@@ -66,16 +68,19 @@ export function useMessageAnchorRowKey(inputs: MessageAnchorRowKeyInputs): Messa
   // lacked can arrive. Keyed on them, the lookup runs then and not on every streamed append.
   const oldestEvent = useSessionStore(sessionStore, selectOldestEvent);
   const newestDetachedEvent = useSessionStore(sessionStore, selectNewestDetachedEvent);
-  const eventId = useMemo(
-    () =>
-      messageAnchorCursor === undefined || oldestEvent === undefined
-        ? undefined
-        : sessionStore.readable
-            .getState()
-            .transcript.find((event) => event.cursor === messageAnchorCursor)?.id,
-    [sessionStore, messageAnchorCursor, oldestEvent, newestDetachedEvent],
+  const { visit, eventId } = useMemo(
+    () => ({
+      visit: inputs.messageVisit ?? messageAnchorCursor,
+      eventId:
+        messageAnchorCursor === undefined || oldestEvent === undefined
+          ? undefined
+          : sessionStore.readable
+              .getState()
+              .transcript.find((event) => event.cursor === messageAnchorCursor)?.id,
+    }),
+    [sessionStore, messageAnchorCursor, inputs.messageVisit, oldestEvent, newestDetachedEvent],
   );
-  const readBack = useReadBackToMessage(messageAnchorCursor, eventId, inputs.history);
+  const readBack = useReadBackToMessage(messageAnchorCursor, eventId, inputs.history, visit);
   // One lookup: a message sent from this window is drawn under its send's key.
   const rowKey =
     eventId === undefined ? undefined : (inputs.rowKeyByEventId.get(eventId) ?? eventId);
@@ -89,24 +94,20 @@ export function useMessageAnchorRowKey(inputs: MessageAnchorRowKeyInputs): Messa
   // most once before that, so a reader who folds the group afterwards is not overruled on the
   // next append.
   const unfoldRow = inputs.unfoldRow;
-  const settledCursor = useRef<string | undefined>(undefined);
-  const unfoldedCursor = useRef<string | undefined>(undefined);
+  const settledVisit = useRef<typeof visit>(undefined);
+  const unfoldedVisit = useRef<typeof visit>(undefined);
   useEffect(() => {
-    if (messageAnchorCursor === undefined || settledCursor.current === messageAnchorCursor) {
+    if (messageAnchorCursor === undefined || settledVisit.current === visit) {
       return;
     }
     if (landingRowKey !== undefined) {
-      settledCursor.current = messageAnchorCursor;
+      settledVisit.current = visit;
       return;
     }
-    if (
-      rowKey !== undefined &&
-      unfoldedCursor.current !== messageAnchorCursor &&
-      unfoldRow(rowKey)
-    ) {
-      unfoldedCursor.current = messageAnchorCursor;
+    if (rowKey !== undefined && unfoldedVisit.current !== visit && unfoldRow(rowKey)) {
+      unfoldedVisit.current = visit;
     }
-  }, [landingRowKey, rowKey, messageAnchorCursor, unfoldRow]);
+  }, [landingRowKey, rowKey, messageAnchorCursor, visit, unfoldRow]);
 
   return { landingRowKey, readBack };
 }

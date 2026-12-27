@@ -123,3 +123,62 @@
   text-align: center;
   padding-block: var(--meridian-space-2);
 }
+
+/* The mark's width and the edge zone both scale with the conversation floor. */
+.meridian-transcript-viewport__ask-edge {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  block-size: 0;
+  inline-size: calc(var(--meridian-space-3) / 2);
+  margin-inline-start: auto;
+  margin-inline-end: var(--meridian-space-1);
+  pointer-events: none;
+  user-select: none;
+}
+
+.meridian-transcript-viewport__asks {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: var(--meridian-space-3);
+  block-size: calc(100cqh - 2 * var(--meridian-space-3));
+  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+  opacity: 0;
+}
+
+.meridian-transcript-viewport__asks[data-shown="true"] {
+  opacity: 1;
+}
+
+@starting-style {
+  .meridian-transcript-viewport__asks[data-shown="true"] {
+    opacity: 0;
+  }
+}
+
+.meridian-transcript-viewport__ask {
+  position: absolute;
+  inset-inline: 0;
+  block-size: 1px;
+  background: var(--meridian-edge-strong);
+  cursor: pointer;
+}
+
+.meridian-transcript-viewport__asks[data-shown="true"] .meridian-transcript-viewport__ask {
+  pointer-events: auto;
+}
+
+.meridian-transcript-viewport__ask::before {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--meridian-space-1));
+}
+
+.meridian-transcript-viewport__ask:hover {
+  background: var(--meridian-text);
+}
+
+.meridian-transcript-viewport__ask[data-current="true"] {
+  background: var(--meridian-accent);
+  block-size: 2px;
+}

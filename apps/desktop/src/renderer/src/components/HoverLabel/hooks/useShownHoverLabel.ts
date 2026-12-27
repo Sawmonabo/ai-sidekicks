@@ -37,6 +37,7 @@ import { watchElementsResize, type ElementResizeWatch } from "#renderer/lib/elem
 import {
   HOVER_LABEL_CLIPPED_ATTRIBUTE,
   HOVER_LABEL_SIDE_ATTRIBUTE,
+  HOVER_LABEL_SINGLE_LINE_ATTRIBUTE,
   HOVER_LABEL_SIDES,
   HOVER_LABEL_TEXT_ATTRIBUTE,
   type HoverLabelSide,
@@ -45,6 +46,7 @@ import {
 /** The label a window shows: its trigger, its words and the side it prefers. */
 export interface ShownHoverLabel {
   readonly anchor: Element;
+  readonly singleLine: boolean;
   readonly text: string;
   readonly side: HoverLabelSide | undefined;
 }
@@ -366,6 +368,7 @@ export function useShownHoverLabel(
       attributeFilter: [
         HOVER_LABEL_TEXT_ATTRIBUTE,
         HOVER_LABEL_SIDE_ATTRIBUTE,
+        HOVER_LABEL_SINGLE_LINE_ATTRIBUTE,
         HOVER_LABEL_CLIPPED_ATTRIBUTE,
       ],
     });
@@ -511,6 +514,7 @@ function shownOf(tracked: TrackedElements, boxes: Set<Element>): ShownHoverLabel
   return {
     anchor,
     // Present: the trigger selector matched this element.
+    singleLine: anchor.hasAttribute(HOVER_LABEL_SINGLE_LINE_ATTRIBUTE),
     text: anchor.getAttribute(HOVER_LABEL_TEXT_ATTRIBUTE) ?? "",
     side: sideOf(anchor.getAttribute(HOVER_LABEL_SIDE_ATTRIBUTE)),
   };
@@ -527,7 +531,10 @@ function isSameLabel(
   next: ShownHoverLabel | undefined,
 ): boolean {
   return (
-    current?.anchor === next?.anchor && current?.text === next?.text && current?.side === next?.side
+    current?.anchor === next?.anchor &&
+    current?.text === next?.text &&
+    current?.side === next?.side &&
+    current?.singleLine === next?.singleLine
   );
 }
 

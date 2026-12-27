@@ -7,7 +7,7 @@
 // directly, so no style here sets them; `role="feed"` is declared on the sizer and its article
 // children by `VirtualRow`, so the relationship does not rest on whatever a registered row
 // renderer draws, and the history line above the sizer is no entry of it. Attention is steered by
-// luminance, never motion: the only transition is the pill's hover color. The binding's one
+// luminance, never motion: the pointer rail fades at the edge. The binding's one
 // selection tracker reaches the rows through context, beside what a long markdown body reads to
 // draw only the blocks near the reader.
 
@@ -52,6 +52,8 @@ export interface TranscriptViewportProps {
   readonly isShown: boolean;
   /** A run is still being written, which marks the log busy for a screen reader. */
   readonly hasActiveTurn?: boolean;
+  /** A zero-height pointer rail at the viewport edge. */
+  readonly askRail?: React.ReactNode;
   /**
    * The head control that walks back into the rows before this window's head, drawn above the
    * first row where the caller has a read to give it. Absent, nothing renders at the head.
@@ -105,6 +107,7 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
             role="region"
             aria-label={props.feedLabel}
           >
+            {props.askRail}
             {/*
              * In the flow, above the rows: the virtualizer counts its height as the space before
              * the list, and the viewport holds the reader's row when that height changes.

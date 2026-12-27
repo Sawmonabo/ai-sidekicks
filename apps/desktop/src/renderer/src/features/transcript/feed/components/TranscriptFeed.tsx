@@ -38,6 +38,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { findReadRefusal } from "#renderer/lib/reads/wire-state.js";
 import { RowRevealProvider } from "../../reveal/components/RowRevealProvider.js";
+import { AskRail } from "../../viewport/components/AskRail.js";
 import { TranscriptViewport } from "../../viewport/components/TranscriptViewport.js";
 import { LoadEarlier } from "../../history/components/LoadEarlier.js";
 import { type TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
@@ -158,6 +159,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     parentStore: props.parentStore,
     sessionStore: props.sessionStore,
     clock,
+    messageVisit: command.visit,
     messageAnchorCursor: command.cursor ?? props.messageAnchorCursor,
     readTranscriptPage: props.readTranscriptPage,
     drawsBody: props.rowRenderer.drawsBody,
@@ -589,6 +591,20 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
                         <DimmedRowsContext value={dimmedRows}>
                           <TranscriptViewport
                             binding={viewport}
+                            askRail={
+                              props.child === undefined &&
+                              props.readTranscriptPage &&
+                              props.isActive !== false &&
+                              isDrawable ? (
+                                <AskRail
+                                  key={props.sessionStore.sessionId}
+                                  session={props.sessionStore}
+                                  binding={viewport}
+                                  rows={transcriptWindow.rows}
+                                  onJump={command.jumpToAsk}
+                                />
+                              ) : undefined
+                            }
                             renderRow={renderRow}
                             feedLabel={props.feedLabel}
                             emptyTitle={props.child === undefined ? undefined : "No output yet"}

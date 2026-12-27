@@ -53,7 +53,12 @@ export function WindowHoverLabel(): React.JSX.Element {
               event.preventDefault();
             }}
           >
-            <span className="meridian-hover-label__box">{shown?.text}</span>
+            <span
+              className="meridian-hover-label__box"
+              data-single-line={shown?.singleLine || undefined}
+            >
+              {shown?.text}
+            </span>
           </Tooltip.Popup>
         </Tooltip.Positioner>
       </Tooltip.Portal>

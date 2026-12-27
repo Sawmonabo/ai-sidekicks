@@ -89,6 +89,7 @@ export interface TranscriptFeedWindowsInputs {
   readonly clock: Clock;
   /** The event cursor of the message a link opened the session at, or `undefined` for none. */
   readonly messageAnchorCursor: string | undefined;
+  readonly messageVisit?: object | undefined;
   /**
    * The `transcript.read` the history past the store's window is read with. A composition with
    * none offers no history, and the store keeps every row it was given.
@@ -351,6 +352,7 @@ export function useTranscriptFeedWindows(
   const saved = firstReadSettled ? place?.saved : undefined;
   const { landingRowKey, readBack } = useMessageAnchorRowKey({
     sessionStore: inputs.sessionStore,
+    messageVisit: inputs.messageVisit,
     messageAnchorCursor: inputs.messageAnchorCursor ?? saved?.cursor,
     history,
     rowKeyByEventId,
@@ -407,6 +409,7 @@ export function useTranscriptFeedWindows(
       childValues,
       isChangingRow,
       landingRowKey,
+      messageVisit: inputs.messageVisit,
       messageReadBack: saved ? undefined : readBack,
       rememberedRowHeights,
       heightKindOf,
@@ -429,6 +432,7 @@ export function useTranscriptFeedWindows(
       childValues,
       isChangingRow,
       landingRowKey,
+      inputs.messageVisit,
       saved,
       readBack,
       rememberedRowHeights,

@@ -38,10 +38,14 @@ export const HOVER_LABEL_SIDE_ATTRIBUTE = "data-hover-label-side";
 /** The trigger repeats its text only when it or a marked part of it is clipped. */
 export const HOVER_LABEL_CLIPPED_ATTRIBUTE = "data-hover-label-when-clipped";
 
+/** A short preview that stays on one line when the window is narrow. */
+export const HOVER_LABEL_SINGLE_LINE_ATTRIBUTE = "data-hover-label-single-line";
+
 /** Props for `HoverLabel`. */
 export type HoverLabelProps = HoverLabelWords & {
   /** Defaults to `top`. */
   readonly side?: HoverLabelSide;
+  readonly singleLine?: boolean;
   /**
    * The one element the label belongs to. It passes the props it is handed onto its own element,
    * and sets no `aria-label` of its own when `textRole` is `name`.
@@ -53,6 +57,7 @@ export type HoverLabelProps = HoverLabelWords & {
 export interface HoverLabelTriggerProps {
   readonly [HOVER_LABEL_TEXT_ATTRIBUTE]?: string | undefined;
   readonly [HOVER_LABEL_SIDE_ATTRIBUTE]?: HoverLabelSide | undefined;
+  readonly [HOVER_LABEL_SINGLE_LINE_ATTRIBUTE]?: "" | undefined;
   readonly [HOVER_LABEL_CLIPPED_ATTRIBUTE]?: "" | undefined;
   readonly "aria-label"?: string | undefined;
   readonly "aria-describedby"?: string | undefined;
@@ -75,6 +80,7 @@ export function HoverLabel(props: HoverLabelProps): React.JSX.Element {
       ? {}
       : {
           [HOVER_LABEL_TEXT_ATTRIBUTE]: text,
+          ...(props.singleLine ? { [HOVER_LABEL_SINGLE_LINE_ATTRIBUTE]: "" } : {}),
           ...(props.textRole === "visible-text" ? { [HOVER_LABEL_CLIPPED_ATTRIBUTE]: "" } : {}),
           ...(props.side === undefined ? {} : { [HOVER_LABEL_SIDE_ATTRIBUTE]: props.side }),
           ...(props.textRole === "name" ? { "aria-label": text } : {}),

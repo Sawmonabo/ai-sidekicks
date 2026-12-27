@@ -71,6 +71,8 @@ export type MessageReadBack = "reading-back" | "not-in-history";
 /** A link to a message as one render names it: the row it lands on and its reading back. */
 export interface MessageLink {
   readonly isRestoring?: boolean;
+  /** A new explicit jump may point at the last landing again. */
+  readonly visit?: object | undefined;
   /** The drawn row the link lands on, or `undefined` while the window holds none. */
   readonly landingRowKey: string | undefined;
   /** How reading back toward a message the log lacks stands, or `undefined` when none is owed. */
@@ -125,6 +127,7 @@ export class ViewportLanding {
   #pendingLanding: { readonly rowKey: string; readonly caller: RowLandingCaller } | undefined;
   /** The row a link's message last landed on, so naming it again does not pull the reader back. */
   #messageRowKey: string | undefined;
+  #messageVisit: object | undefined;
   #restoredRowKey: string | undefined;
   /** Whether following ended for a linked message still being read back. */
   #isReadingBackToMessage = false;
@@ -206,7 +209,11 @@ export class ViewportLanding {
    */
   public followMessageLink(link: MessageLink): void {
     const { landingRowKey, readBack } = link;
-    if (landingRowKey !== undefined && landingRowKey !== this.#messageRowKey) {
+    if (
+      landingRowKey !== undefined &&
+      (landingRowKey !== this.#messageRowKey || link.visit !== this.#messageVisit)
+    ) {
+      this.#messageVisit = link.visit;
       this.#messageRowKey = landingRowKey;
       this.#restoredRowKey = link.isRestoring ? landingRowKey : undefined;
       this.landOnRow(landingRowKey, "message-anchor");

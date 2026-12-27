@@ -65,7 +65,7 @@ export function useSentMessageRecall(
     const controller = new AbortController();
     pending.current = controller;
     setFailure(undefined);
-    void readSentMessages(bridge, sessionStore.sessionId, from, controller.signal, {
+    void readSentMessages(bridge, sessionStore, from, controller.signal, {
       direction,
       field: "message",
       query,

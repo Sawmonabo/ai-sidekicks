@@ -174,6 +174,7 @@ export interface UseTranscriptViewportOptions extends ViewportConditions {
    * first committed render that holds it, and the log takes focus there.
    */
   readonly landingRowKey?: string | undefined;
+  readonly messageVisit?: object | undefined;
   /** How reading back toward a linked message the log lacks stands, or `undefined` for none. */
   readonly messageReadBack?: MessageReadBack | undefined;
   /**
@@ -319,6 +320,7 @@ export function useTranscriptViewport(
     { rows, isChangingRow },
     {
       landingRowKey: savedRow?.rowKey ?? landingRowKey,
+      visit: options.messageVisit,
       readBack: messageReadBack,
       isRestoring: savedRow !== undefined,
     },

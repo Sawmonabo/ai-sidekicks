@@ -28,6 +28,13 @@
   overflow-wrap: anywhere;
 }
 
+.meridian-hover-label__box[data-single-line] {
+  max-inline-size: min(48ch, var(--available-width));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Where the pointer is coarse a held touch on a labeled control opens its label alone: no system
    callout and no text selection. A mouse never meets this. */
 @media (pointer: coarse) {
