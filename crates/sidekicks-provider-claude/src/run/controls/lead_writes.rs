@@ -233,6 +233,13 @@ impl ClaudeRunControls {
             let Err(refusal) = self.start.start_daemon_turn(session_id, opening).await else {
                 return Ok(());
             };
+            if target
+                .as_ref()
+                .and_then(|target| target.approval.as_ref())
+                .is_some_and(|receipt| receipt.attempted())
+            {
+                return Err(refusal);
+            }
             let claude_code_run = self
                 .start
                 .find_claude_code_turn_run(session_id, &refusal)
@@ -259,6 +266,9 @@ impl ClaudeRunControls {
             return Err(session_process_unavailable(session_id).into());
         }
         let mut frame = compose_claude_user_frame(text, message_uuid, Vec::new());
+        let is_approval = target
+            .as_ref()
+            .is_some_and(|target| target.approval.is_some());
         if let Some(target) = target {
             let start = self.start.clone();
             let run_id = lead.run_id;
@@ -279,7 +289,13 @@ impl ClaudeRunControls {
         }
         self.write_message(&live, lead.run_id, frame, true)
             .await
-            .map_err(DriverError::from)
+            .map_err(|failure| {
+                if is_approval && failure.delivery == ClaudeWriteDelivery::Indeterminate {
+                    crate::run::prompts::unanswered_message(failure.error)
+                } else {
+                    failure.into()
+                }
+            })
     }
 
     // A guarded write can settle after its caller stopped waiting. Only the

@@ -316,9 +316,9 @@ impl CodexFrameDelivery {
         }))
     }
 
-    /// Admit a direct-input helper before sending anything to its thread. No later
-    /// parent can inherit the input. An unanswered start keeps its admitted
-    /// route for the actual frames, and never goes out a second time.
+    /// Admit a direct-input helper before sending anything to its thread. A discussion
+    /// stays bound to its original carrier. A confirmed approval follows its exact
+    /// helper. An unanswered start keeps its admitted route for the actual frames.
     pub(crate) async fn continue_helper(
         &self,
         task: &mut CodexSessionTask<'_>,
@@ -352,6 +352,7 @@ impl CodexFrameDelivery {
         let carrier = self
             .direct_carrier(record, thread, parent, previous)
             .ok_or_else(missing)?;
+        let parent = carrier.carrier.run_id;
         let _payer = record
             .service
             .hold_payer(&target.provider_account_id, &target.connection)?;
@@ -527,8 +528,10 @@ impl CodexFrameDelivery {
             };
             run
         };
-        if carrier.run_id != parent
-            || carrier.binding_id != resting.binding_id
+        // A discussion selected a particular previous run. An approval instead
+        // names a verified native thread that can span several turns of its owner.
+        if (previous.is_some()
+            && (carrier.run_id != parent || carrier.binding_id != resting.binding_id))
             || record.binding_id.as_ref() != Some(&carrier.binding_id)
             || carrier.agent_id != resting.agent_id
         {

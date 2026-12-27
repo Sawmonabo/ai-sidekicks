@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::run_control::{DenialOverrideOutcome, OverrideDenialParams};
@@ -155,7 +154,7 @@ impl CodexSessionControls {
             thread_id.clone(),
             event,
             &inbound,
-            params.helper_parent,
+            params,
             hook_admission,
         )
         .await;
@@ -188,7 +187,7 @@ async fn send_approval(
     thread_id: String,
     event: Value,
     inbound: &CodexSessionInboundSender,
-    parent_run_id: Option<RunId>,
+    params: OverrideDenialParams,
     hook_admission: Arc<HookAdmission>,
 ) -> Result<Option<IdleApproval>, CodexError> {
     let connection = reading.connection?;
@@ -198,6 +197,8 @@ async fn send_approval(
         detail: "This approval does not belong to the open conversation.".to_owned(),
         cause: None,
     };
+    // A loaded helper is already registered on this actor's root. Before
+    // reattaching a resting helper, prove that same ancestry with Codex.
     if !reading.is_thread_loaded {
         let payer = call.hold()?;
         let mut seen = HashSet::new();
@@ -246,6 +247,9 @@ async fn send_approval(
     };
     hook_admission.verify(&service)?;
     let approval = ThreadApproveGuardianDeniedActionParams { event, thread_id };
+    if !service.bind_approval(&connection, params.bind_recipient.as_ref()) {
+        return Err(changed());
+    }
     connection
         .request_guarded_start(
             THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
@@ -257,7 +261,7 @@ async fn send_approval(
         conversation: IdleConversation {
             session_id: inbound.session_id(),
             inbound: inbound.clone(),
-            parent_run_id,
+            parent_run_id: params.helper_parent,
             last_turn_id: reading.last_turn_id,
             posture: reading.execution_posture,
             hook_admission,

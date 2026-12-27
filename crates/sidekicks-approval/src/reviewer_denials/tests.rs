@@ -9,7 +9,6 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::approval::{ApprovalDenialOverrideRequest, ReviewerDenialId};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
@@ -58,8 +57,6 @@ struct Fixture {
     attachment: Option<FollowerAttachment>,
     session_id: SessionId,
     run_id: RunId,
-    // The binding of the run to the first provider.
-    binding_id: RuntimeBindingId,
 }
 
 impl Fixture {
@@ -84,10 +81,9 @@ impl Fixture {
             attachment,
             session_id,
             run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-            binding_id: RuntimeBindingId::new("unbound".to_owned()).expect("a binding id"),
         };
         fixture.run_id = fixture.queue_run().await;
-        fixture.binding_id = bind_run_to_first_provider(&fixture.database, fixture.run_id);
+        let _binding = bind_run_to_first_provider(&fixture.database, fixture.run_id);
         fixture
     }
 
@@ -270,7 +266,7 @@ impl Fixture {
                     session_id: self.session_id,
                     denial_id,
                 },
-                crate::reviewer_denials::ApprovalDispatch::send,
+                |press| async move { press.driver.override_denial(press.params).await },
             ),
         )
         .await

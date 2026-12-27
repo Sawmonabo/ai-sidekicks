@@ -11,7 +11,6 @@ use sidekicks_provider::driver::rewind::{RewindConversationParams, RewindConvers
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
 
 use super::ClaudeConversationCuts;
 use super::fork::ClaudeForkRestart;
@@ -530,7 +529,6 @@ fn cuts_of(session: &ScriptedSession) -> Arc<ClaudeConversationCuts> {
         dialogs: Arc::clone(&session.parts.run_controls.dialogs),
         streams: Arc::clone(&session.start.streams),
         context_readings: Arc::clone(&session.parts.establishment.task_services.context_readings),
-        reviewer_denials: Arc::new(PortRegistration::new("reviewer denials")),
     })
 }
 

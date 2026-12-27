@@ -23,15 +23,12 @@ use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::thread_frame_router::{
     RoutableProviderFrame, ThreadFrameFamilyClass, ThreadFrameRouter, ThreadFrameRouterConfig,
 };
 use sidekicks_provider::usage_delta_accountant::UsageDeltaAccountant;
-use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{SetOnce, watch};
 use tokio::time::Instant;
 
@@ -341,9 +338,6 @@ pub(crate) struct LiveClaudeSession {
     /// Set once the process's task has ended: after its `Exit` arrival, by when the task has taken
     /// whole every arrival its reader queued before the exit, or on an abort or a panic.
     pub(crate) task_ended: SetOnce<()>,
-    /// The binding of each run that took the session's turn on this process, whose held `Allow
-    /// once` presses are released once the process is gone, ended runs' included.
-    pub(crate) served_bindings: Mutex<HashSet<RuntimeBindingId>>,
     /// The socket the process listens on, the path the daemon chose and passed it at its start;
     /// `None` where none could be made.
     pub(crate) messaging_socket: Option<ProcessSocket>,
@@ -447,27 +441,6 @@ impl LiveClaudeSession {
         self.account
             .read()
             .expect("a session's process is made on an account and only ever moved onto another")
-    }
-
-    /// Records that a run on `binding_id` took the session's turn on this process.
-    pub(crate) fn record_served_binding(&self, binding_id: RuntimeBindingId) {
-        lock(&self.served_bindings).insert(binding_id);
-    }
-
-    /// Releases the held `Allow once` presses of every binding this process served, through
-    /// `reviewer_denials` once the approvals are registered, and forgets them, once the process is
-    /// gone or no longer the session's.
-    pub(crate) fn release_served_presses(
-        &self,
-        reviewer_denials: &PortRegistration<Arc<dyn ReviewerDenialPort>>,
-    ) {
-        let Some(reviewer_denials) = reviewer_denials.port() else {
-            return;
-        };
-        let served = std::mem::take(&mut *lock(&self.served_bindings));
-        for binding_id in &served {
-            reviewer_denials.release_held_presses(binding_id);
-        }
     }
 }
 

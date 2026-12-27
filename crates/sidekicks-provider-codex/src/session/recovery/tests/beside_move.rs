@@ -96,7 +96,6 @@ async fn a_session_busy_through_two_build_moves_moves_to_the_newest_service_once
     let (session_relaunched, mut relaunches) = relaunch_listener();
     let recovery = session.recovery(
         programs.path(),
-        Arc::new(PortRegistration::new("reviewer denial")),
         Arc::new(PortRegistration::new("process gone")),
         session_relaunched,
     );

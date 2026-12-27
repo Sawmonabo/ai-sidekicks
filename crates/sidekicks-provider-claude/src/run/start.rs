@@ -3,7 +3,7 @@
 //! to a provider turn that claimed the session first. Only a daemon opening that can start
 //! a new process wakes a sleeping session.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -65,6 +65,7 @@ mod commands;
 mod daemon;
 mod settings;
 
+pub(crate) use approval::{ClaudeApprovalReceipt, ClaudeNarrationTarget};
 pub(crate) use commands::ClaudeCommandCheck;
 
 /// The process whose permission applies at delivery.
@@ -124,37 +125,6 @@ pub(crate) enum ClaudeDaemonTurnOpening {
         /// The message's id.
         message_id: String,
     },
-}
-
-/// An initiating lead's process and uninterrupted payer admission.
-#[derive(Clone)]
-pub(crate) struct ClaudeNarrationTarget {
-    /// The process that held the stopped command.
-    pub(crate) owner: Weak<LiveClaudeSession>,
-    /// Retired by any account move.
-    pub(crate) account: Weak<()>,
-}
-
-impl ClaudeNarrationTarget {
-    fn owns(&self, live: &Arc<LiveClaudeSession>) -> bool {
-        self.owner.ptr_eq(&Arc::downgrade(live))
-            && live
-                .account
-                .admission()
-                .is_some_and(|(_, active)| active.ptr_eq(&self.account))
-    }
-
-    /// A queued writer must still target the same process, payer and turn.
-    pub(crate) fn owns_turn(&self, start: &ClaudeRunStart, session: SessionId, run: RunId) -> bool {
-        start
-            .slots
-            .live_session(session)
-            .is_some_and(|live| self.owns(&live))
-            && start
-                .routes
-                .lead_run_on(session)
-                .is_some_and(|lead| lead.run_id == run)
-    }
 }
 
 enum OpeningSource<'a> {
@@ -641,7 +611,6 @@ impl ClaudeRunStart {
         if let Some(servers) = &live.tool_servers {
             servers.refresh_browser_tools();
         }
-        live.record_served_binding(binding_id);
         let params = match &source {
             OpeningSource::Message(params, _) => {
                 if let Err(error) = self.apply_turn_settings(live, params).await {
@@ -717,6 +686,7 @@ impl ClaudeRunStart {
             OpeningSource::Narration(target, _) => Some(target),
             _ => None,
         };
+        let approval = target.as_ref().and_then(|target| target.approval.clone());
         let start = self.clone();
         let process = Arc::downgrade(live);
         frame.continuation = Some(ClaudeContinueWrite::new(
@@ -749,7 +719,12 @@ impl ClaudeRunStart {
             stream.guard_turn_speed(&mut frame);
         }
         match live.channel.write_user_frame(frame).await {
-            ClaudeWriteAttempt::Written => Ok(sent),
+            ClaudeWriteAttempt::Written => {
+                if let Some(receipt) = approval {
+                    receipt.record(Ok(()));
+                }
+                Ok(sent)
+            }
             // A write that never left releases the hold now, as a settled turn would, a move
             // parked for the turn starting.
             ClaudeWriteAttempt::Failed {
@@ -776,6 +751,9 @@ impl ClaudeRunStart {
                     "a run's opening words, which Claude Code may still take,",
                     &cause,
                 );
+                if let Some(receipt) = approval {
+                    receipt.record(Err(crate::run::prompts::unanswered_message(cause)));
+                }
                 Ok(sent)
             }
         }

@@ -5,7 +5,6 @@ use std::error::Error;
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 
@@ -56,7 +55,7 @@ pub trait ReviewerDenialPort: Send + Sync {
         opening: OpeningDelivery,
     ) -> BoxFuture<'_, DenialIntake>;
 
-    /// The provider process behind `binding_id` has ended, so an `Allow once` pressed on one of its
+    /// The provider process with `spawn_sequence` has ended, so an `Allow once` pressed on one of its
     /// blocks and held, or still waiting on its answer, may be pressed again.
-    fn release_held_presses(&self, binding_id: &RuntimeBindingId);
+    fn release_held_presses(&self, spawn_sequence: u64);
 }

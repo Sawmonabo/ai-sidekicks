@@ -15,7 +15,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
 };
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
 use sidekicks_provider::process_identity::ProviderProcessIds as _;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
@@ -123,8 +122,6 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     pub(crate) provider_commands: Arc<CodexProviderCommandCache>,
     /// Which provider process runs each session, where each session's service process is kept.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
-    /// The approval pipeline's reviewer blocks, whose held presses a retired binding lets go.
-    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
 }
 
 /// A conversation established and not yet open: its record and queue, the claim that holds its

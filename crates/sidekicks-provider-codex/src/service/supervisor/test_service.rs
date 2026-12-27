@@ -351,6 +351,7 @@ pub(crate) fn test_codex_service_dependencies(
         sidekicks_provider::driver::session_pack::SkillPack::default(),
     );
     Arc::new(CodexServiceDependencies {
+        reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
         pool,
         command_search: Arc::new(
             sidekicks_provider::command_search::ProviderCommandSearch::new(

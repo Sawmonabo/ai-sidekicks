@@ -356,21 +356,14 @@ impl CodexSessionEstablishment {
             .filter(|_| verified && fork.is_none())
             .map(|proxy| proxy.generation());
         record.daemon_tool_servers = tool_servers;
-        let retired = if record.binding_id.as_ref() == Some(&binding_id) {
-            None
-        } else {
+        if record.binding_id.as_ref() != Some(&binding_id) {
             record.end_mcp_server_status_leg();
             record.on_mcp_server_status = function_legs.on_mcp_server_status;
-            record.binding_id.replace(binding_id)
-        };
+            record.binding_id = Some(binding_id);
+        }
         if let Some(proxy) = record.mcp_proxy() {
             proxy.set_status(record.on_mcp_server_status.clone());
             proxy.report_bindings();
-        }
-        // An `Allow once` held on the retired binding's blocks can be pressed again.
-        if let (Some(retired), Some(denials)) = (retired, self.dependencies.reviewer_denials.port())
-        {
-            denials.release_held_presses(&retired);
         }
         record.turn_boundaries = resumed
             .listed_turns

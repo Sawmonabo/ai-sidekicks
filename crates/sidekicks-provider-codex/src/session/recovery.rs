@@ -22,7 +22,6 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::driver::ports::{ProcessGoneListener, SessionRelaunchListener};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
@@ -88,8 +87,6 @@ pub(crate) struct CodexServiceRecoveryDependencies {
     pub(crate) dispatch: Arc<dyn InboundDispatch>,
     /// Sends the person's answers to a held lead whose continuation Codex still runs.
     pub(crate) answer_steers: Arc<CodexAnswerSteers>,
-    /// Lets a block's `Allow once` be pressed again once its process ended.
-    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The queue's intake of a session whose process ended.
     pub(crate) process_gone: Arc<PortRegistration<Arc<dyn ProcessGoneListener>>>,
     /// The session directory's intake of a resume recovery started.
@@ -321,12 +318,6 @@ impl CodexServiceRecovery {
         for run_id in dropped.run_ids.iter().chain(&dropped.helper_run_ids) {
             self.end_run_on_exit(service, session_id, *run_id, exit)
                 .await;
-        }
-        if let (Some(binding_id), Some(denials)) = (
-            &dropped.binding_id,
-            self.dependencies.reviewer_denials.port(),
-        ) {
-            denials.release_held_presses(binding_id);
         }
         if is_lead && let Some(listener) = self.dependencies.process_gone.port() {
             listener.process_gone(session_id);

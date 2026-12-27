@@ -10,7 +10,6 @@ use rstest::rstest;
 use rusqlite::params;
 use sidekicks_contracts::approval::{ApprovalDenialOverrideRequest, ReviewerDenialId};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -22,6 +21,7 @@ use sidekicks_provider::driver::run_control::DenialOverrideOutcome;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort as _;
+use sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
 use super::{ANSWER_WAIT, Fixture, PROVIDER_RECORD};
@@ -101,7 +101,7 @@ async fn a_refused_press_never_reaches_the_driver(
                 session_id,
                 denial_id,
             },
-            crate::reviewer_denials::ApprovalDispatch::send,
+            |press| async move { press.driver.override_denial(press.params).await },
         ),
     )
     .await
@@ -149,7 +149,7 @@ enum FirstAnswer {
 // refusal again and sends nothing until the process it went to has ended, however the release and
 // the answer are ordered, and the press after that sends and is recorded. Killed by recording on a
 // refusal, by a held press that sends again, by a hold the process's end does not release, by a
-// release that reaches another binding's hold, and by a hold written after an earlier release.
+// release that reaches another process's hold, and by a hold written after an earlier release.
 #[rstest]
 #[case::refused(FirstAnswer::Refused)]
 #[case::unanswered(FirstAnswer::Unanswered)]
@@ -157,7 +157,7 @@ enum FirstAnswer {
 #[tokio::test]
 async fn a_press_the_driver_did_not_take_records_nothing(#[case] first: FirstAnswer) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let service: Arc<OnceLock<(Weak<ReviewerDenials>, RuntimeBindingId)>> = Arc::default();
+    let service: Arc<OnceLock<Weak<ReviewerDenials>>> = Arc::default();
     let ended_process = Arc::clone(&service);
     let fixture = Fixture::new(
         driver_answering(&calls, move |call| match (call, first) {
@@ -168,11 +168,11 @@ async fn a_press_the_driver_did_not_take_records_nothing(#[case] first: FirstAns
             (0, FirstAnswer::Unanswered) => Err(unanswered()),
             (0, FirstAnswer::UnansweredAfterItsProcessEnded) => {
                 // The process's exit is reported before its pending request fails.
-                let (denials, binding_id) = ended_process.get().expect("the service is set");
+                let denials = ended_process.get().expect("the service is set");
                 denials
                     .upgrade()
                     .expect("the service is running")
-                    .release_held_presses(binding_id);
+                    .release_held_presses(TEST_PROVIDER_PROCESS.spawn_sequence);
                 Err(unanswered())
             }
             _ => Ok(()),
@@ -181,7 +181,7 @@ async fn a_press_the_driver_did_not_take_records_nothing(#[case] first: FirstAns
     )
     .await;
     service
-        .set((Arc::downgrade(&fixture.denials), fixture.binding_id.clone()))
+        .set(Arc::downgrade(&fixture.denials))
         .expect("the service is set once");
     let denial_id = fixture.recorded_block().await;
 
@@ -192,16 +192,18 @@ async fn a_press_the_driver_did_not_take_records_nothing(#[case] first: FirstAns
         }
         FirstAnswer::Unanswered => {
             assert_eq!(refusal_code(refused), Some(RefusalCode::ProviderTimeout));
-            fixture.denials.release_held_presses(
-                &RuntimeBindingId::new("another-binding".to_owned()).expect("a binding id"),
-            );
+            fixture
+                .denials
+                .release_held_presses(TEST_PROVIDER_PROCESS.spawn_sequence + 1);
             let held = fixture
                 .press(denial_id)
                 .await
                 .expect_err("the press is held");
             assert_eq!(refusal_code(held), Some(RefusalCode::ProviderTimeout));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            fixture.denials.release_held_presses(&fixture.binding_id);
+            fixture
+                .denials
+                .release_held_presses(TEST_PROVIDER_PROCESS.spawn_sequence);
         }
         FirstAnswer::UnansweredAfterItsProcessEnded => {
             assert_eq!(refusal_code(refused), Some(RefusalCode::ProviderTimeout));
@@ -252,7 +254,9 @@ async fn a_taken_press_whose_record_failed_is_recorded_by_the_next() {
         .execute("DROP TRIGGER refuse_override", [])
         .expect("the test lets overrides through");
     tokio::time::sleep(Duration::from_millis(5)).await;
-    fixture.denials.release_held_presses(&fixture.binding_id);
+    fixture
+        .denials
+        .release_held_presses(TEST_PROVIDER_PROCESS.spawn_sequence);
 
     let allowed = fixture
         .press(denial_id)
@@ -370,7 +374,8 @@ fn driver_answering(
 ) -> MockProviderDriver {
     let calls = Arc::clone(calls);
     let mut driver = MockProviderDriver::new();
-    driver.expect_override_denial().returning(move |_| {
+    driver.expect_override_denial().returning(move |params| {
+        (params.bind_recipient)(TEST_PROVIDER_PROCESS.spawn_sequence);
         let answer = answers(calls.fetch_add(1, Ordering::SeqCst));
         async move { answer.map(|()| DenialOverrideOutcome::Delivered) }.boxed()
     });

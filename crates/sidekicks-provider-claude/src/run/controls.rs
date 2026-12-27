@@ -702,6 +702,7 @@ impl ClaudeRunControls {
                 Some(crate::run::start::ClaudeNarrationTarget {
                     owner: Arc::downgrade(&live),
                     account: account.clone(),
+                    approval: None,
                 })
             }
         };

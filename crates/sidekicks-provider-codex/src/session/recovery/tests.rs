@@ -56,16 +56,25 @@ async fn a_process_exit_ends_the_paused_run_and_releases_its_presses_before_the_
         &steps,
         RefusedRelaunchStep::Nothing,
     );
+    session.scripted.report_process(27);
+    let service = Arc::clone(&session.scripted.service);
+    let recipient = service.process_identity().expect("the serving process");
+    assert!(service.bind_approval(
+        &service.connection().expect("the connection"),
+        &|sequence| {
+            assert_eq!(sequence, recipient.spawn_sequence);
+        }
+    ));
     let binding_id = session.record_binding().await;
     let run_id = new_run_id();
     let session_id = session.task.record.session_id;
-    session.task.record.binding_id = Some(binding_id.clone());
+    session.task.record.binding_id = Some(binding_id);
     session
         .task
         .record
         .paused_run_id_by_interrupted_turn_id
         .insert("turn-1".to_owned(), run_id);
-    let service = Arc::clone(&session.scripted.service);
+    let _connection = service.withdraw_exited_process();
 
     session
         .task
@@ -77,7 +86,7 @@ async fn a_process_exit_ends_the_paused_run_and_releases_its_presses_before_the_
     assert_eq!(
         steps.read(),
         [
-            (format!("release {binding_id:?}"), ended.clone()),
+            (format!("release {}", recipient.spawn_sequence), Vec::new()),
             (format!("gone {session_id}"), ended),
         ]
     );
@@ -262,11 +271,13 @@ fn test_recovery(
     steps: &Arc<Steps>,
     refused: RefusedRelaunchStep,
 ) -> Arc<CodexServiceRecovery> {
-    let reviewer_denials = Arc::new(PortRegistration::new("reviewer denial"));
-    reviewer_denials
+    session
+        .scripted
+        .dependencies
+        .reviewer_denials
         .register(Arc::new(RecordingReviewerDenials::new({
             let steps = Arc::clone(steps);
-            move |binding_id| steps.push(format!("release {binding_id:?}"))
+            move |sequence| steps.push(format!("release {sequence}"))
         })) as Arc<dyn ReviewerDenialPort>)
         .expect("the port registers once");
     let process_gone = Arc::new(PortRegistration::new("process gone"));
@@ -283,7 +294,7 @@ fn test_recovery(
     session_relaunched
         .register(relaunches)
         .expect("the port registers once");
-    session.recovery(folder, reviewer_denials, process_gone, session_relaunched)
+    session.recovery(folder, process_gone, session_relaunched)
 }
 
 // Serves, as the service, every conversation it is asked to resume, with no turns on it, each

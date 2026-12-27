@@ -650,8 +650,7 @@ impl ClaudeSlotClose {
 
     /// Closes the process for a bring-up that follows, at once or at the session's wake, keeping
     /// its runs bound for the next process: closes its channel, retires its run routes after it,
-    /// empties the slot, releases the reviewer presses it served and tells the queue the process
-    /// is gone.
+    /// empties the slot and tells the queue the process is gone.
     pub(crate) async fn retire_for_bring_up(self, routes: &ClaudeRunRoutes, ports: &DriverPorts) {
         self.close_channel().await;
         self.retire_stopped(routes, ports);
@@ -669,16 +668,14 @@ impl ClaudeSlotClose {
         self.retire_stopped(routes, ports);
     }
 
-    // What a retire leaves once the process is stopped: its run routes retired, the slot empty,
-    // its served presses released and the queue told the process is gone.
+    // Retire the routes and empty the slot before telling the queue the process is gone.
     fn retire_stopped(self, routes: &ClaudeRunRoutes, ports: &DriverPorts) {
-        let live = Arc::clone(&self.session);
+        let session_id = self.session_id;
         // Once the process is stopped, so a frame read before it still reaches its run.
-        routes.retire_run_routes(live.session_id);
+        routes.retire_run_routes(session_id);
         self.finish();
-        live.release_served_presses(&ports.reviewer_denials);
         if let Some(process_gone) = ports.process_gone.port() {
-            process_gone.process_gone(live.session_id);
+            process_gone.process_gone(session_id);
         }
     }
 }

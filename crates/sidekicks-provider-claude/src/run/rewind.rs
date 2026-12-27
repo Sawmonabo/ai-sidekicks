@@ -24,13 +24,11 @@ use sidekicks_provider::driver::rewind::{
 };
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
 use strum::EnumString;
 
 use crate::delivery::dialogs::ClaudeProviderDialogs;
@@ -146,9 +144,6 @@ pub(crate) struct ClaudeConversationCuts {
     pub(crate) streams: Arc<ClaudeSessionStreams>,
     /// Each live session's context reads, read again once a turn too long to fit is cut out.
     pub(crate) context_readings: Arc<ClaudeContextReadings>,
-    /// The approvals, once registered, which an applied cut lets go every served binding's held
-    /// `Allow once` presses through.
-    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
 }
 
 /// The first prompt to remove, including turns Claude Code started outside the daemon.
@@ -291,8 +286,7 @@ impl ClaudeConversationCuts {
     /// Brings the session to a cut before one of the person's messages that Claude Code already
     /// made, as a landed [`Self::rewind`] leaves it, asking Claude Code for nothing: a choice the
     /// running turn is held on is settled as an interrupt's is, the run holding the turn ends
-    /// interrupted, its open turn ended, and every run's binding goes, the held `Allow once`
-    /// presses of every binding the process served let go once the approvals are registered.
+    /// interrupted, its open turn ended, and every run's binding goes.
     /// Fails as the settle fails.
     pub(crate) async fn adopt(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
         let settled_run = self.settle_lead_choice(live).await?;
@@ -308,8 +302,8 @@ impl ClaudeConversationCuts {
     /// turn Claude Code started since; then the session's task ends the run with the failure the
     /// stream kept for it, which says why the conversation still holds the turn where the cut did
     /// not land: Claude Code's reason for a refusal, none where its record shows the message
-    /// already cut away, and the request's own failure where it failed. A landed cut lets go the
-    /// presses of every binding the process served and reads the session's context again.
+    /// already cut away, and the request's own failure where it failed. A landed cut reads
+    /// the session's context again.
     pub(crate) fn hand_back_too_long_turn(
         self: &Arc<Self>,
         live: Arc<LiveClaudeSession>,
@@ -359,10 +353,6 @@ impl ClaudeConversationCuts {
                 }
             };
             let is_landed = cut_failure.is_none();
-            // Every run the process served is retired, so none still needs its presses.
-            if is_landed {
-                live.release_served_presses(&cuts.reviewer_denials);
-            }
             stream.end_too_long_run(run_id, cut_failure, removed).await;
             if is_landed {
                 cuts.context_readings.request_read(&live, None);
@@ -408,8 +398,8 @@ impl ClaudeConversationCuts {
 
     // What a landed cut leaves on the driver: the held lead ends interrupted, its open turn ended,
     // before its binding goes, since no end can reach it after; every run's hold on the turn and
-    // the session's sent messages go, and so do the presses every binding the process served
-    // held. A command's hold stays, since the process still runs or drops that command.
+    // the session's sent messages go. A command's hold stays, since the process still runs
+    // or drops that command. An unanswered approval stays with the running process.
     async fn settle_landed_cut(
         &self,
         live: &LiveClaudeSession,
@@ -455,8 +445,6 @@ impl ClaudeConversationCuts {
         }
         self.routes.retire_run_turn(session_id);
         self.lock_prompts().forget_session(session_id);
-        // Every run the process served is retired, so none still needs its presses.
-        live.release_served_presses(&self.reviewer_denials);
     }
 
     // Sends the cut back to before `target_message_id`, holding the turn end `hold` names while it

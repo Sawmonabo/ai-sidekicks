@@ -90,8 +90,8 @@ pub(crate) enum PortCall {
     AskWithdrawn(String),
     /// A reviewer's block, by the run it was made in.
     Denial(RunId),
-    /// The held presses of an ended process's binding, released.
-    PressesReleased(RuntimeBindingId),
+    /// The held presses of an ended process, released.
+    PressesReleased(u64),
     /// A session's process told gone, once a test registers the recorder for it.
     ProcessGone(SessionId),
     /// A distinct provider rename.
@@ -231,8 +231,8 @@ impl ReviewerDenialPort for RecordingPorts {
             .boxed()
     }
 
-    fn release_held_presses(&self, binding_id: &RuntimeBindingId) {
-        lock(&self.calls).push(PortCall::PressesReleased(binding_id.clone()));
+    fn release_held_presses(&self, spawn_sequence: u64) {
+        lock(&self.calls).push(PortCall::PressesReleased(spawn_sequence));
     }
 }
 

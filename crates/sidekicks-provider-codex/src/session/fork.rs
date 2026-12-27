@@ -19,7 +19,6 @@ use sidekicks_provider::driver::session_control::{
     MoveSessionToForkParams, MoveSessionToForkResult, PermissionCheck, SelectedModel,
     permission_level_not_offered,
 };
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
@@ -91,8 +90,6 @@ pub(crate) struct CodexForkDependencies {
     pub(crate) callback_tool_host: Arc<PortRegistration<Arc<CallbackToolHost>>>,
     /// Answers the calls each fork's hook rows make on its hooks entry.
     pub(crate) hook_tools: Arc<CodexHookTools>,
-    /// The reviewer's denials, whose held presses on a binding the fork retires are released.
-    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The compaction waits, whose wait on a conversation the session leaves ends.
     pub(crate) pending_compactions: PendingCompactionRegistry,
     /// The session directory, which answers the legs of the binding a fork moves the session to.
@@ -661,13 +658,7 @@ async fn move_record_to_fork(
     )
     .await?;
     let record = &mut *task.record;
-    let retired = std::mem::replace(&mut record.binding_id, binding_id);
-    // An `Allow once` held on the retired binding's blocks can be pressed again.
-    if let (Some(retired), Some(denials)) = (retired, dependencies.reviewer_denials.port())
-        && record.binding_id.as_ref() != Some(&retired)
-    {
-        denials.release_held_presses(&retired);
-    }
+    record.binding_id = binding_id;
     let forked_thread_id = forked.thread_id.clone();
     let previous_settings = forked.install(record, connection, profile_fallback);
     // Only recovery forks still have a continuation to authorize.

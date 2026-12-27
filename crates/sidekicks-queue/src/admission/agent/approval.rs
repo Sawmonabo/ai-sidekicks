@@ -65,7 +65,7 @@ impl RunQueue {
                                 .run_with_lead_free(
                                     press.params.session_id,
                                     LeadWake::IfNeeded,
-                                    |_| press.send(),
+                                    |_| async move { press.driver.override_denial(press.params).await },
                                 )
                                 .await
                                 .map_err(approval_error)?
@@ -137,9 +137,9 @@ impl QueueAdmission {
                 Ok::<_, QueueError>((parent, active))
             })
             .await?;
+        let active_run = active.is_some();
         if let Some(binding) = active {
-            if (press.params.helper_parent.is_some() && binding.run_id != original_run)
-                || binding.resume_handle.as_ref() != Some(&resume_handle)
+            if binding.resume_handle.as_ref() != Some(&resume_handle)
                 || binding.spawn_config.provider_account_id != press.params.account
                 || !Arc::ptr_eq(
                     &press.driver,
@@ -150,12 +150,15 @@ impl QueueAdmission {
             }
             owner.run_id = binding.run_id;
             owner.binding_id = binding.id;
-            return press.send().await.map_err(Into::into);
         }
         // A native helper may still be reachable through a held bridge. Its parent is
         // never the recipient, even when the provider can reopen the helper itself.
-        if press.params.helper_parent.is_some() {
-            return press.send().await.map_err(Into::into);
+        if active_run || press.params.helper_parent.is_some() {
+            return press
+                .driver
+                .override_denial(press.params)
+                .await
+                .map_err(Into::into);
         }
         self.check_child_start(&hold, parent, Some(agent)).await?;
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
@@ -238,10 +241,15 @@ impl ApprovalTurn {
             agent_id: agent.agent_id,
             step_bound,
         });
-        let result = press.send().await;
-        let delivered = matches!(result, Ok(DenialOverrideOutcome::Delivered));
+        let result = press.driver.override_denial(press.params).await;
+        // A write cut after the turn took its posture may still start the turn. Keep
+        // the run alive, but let the approval service hold the unanswered press.
+        let started = matches!(
+            result,
+            Ok(DenialOverrideOutcome::Delivered) | Err(DriverError::Unanswered(_))
+        );
         *lock(&self.receipt) = Some(result);
-        if !delivered {
+        if !started {
             return Err("the agent's approval turn did not start".into());
         }
         delivery

@@ -1,7 +1,6 @@
 //! What a service's process exit takes from one session, dropped on the session's task: its turns
 //! with their routes, pauses and continues, and its helpers' child runs.
 
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 
 use crate::compaction::forget_codex_compaction;
@@ -9,15 +8,12 @@ use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 
-/// What a process exit took from one session: the runs whose turns ended with it, its helpers'
-/// child runs, and the binding its conversation ran under.
+/// The runs whose turns ended with the process and its helpers' child runs.
 pub(crate) struct CodexDroppedTurns {
     /// The runs whose turns ended, each once, oldest turn first, none a helper's child run.
     pub(crate) run_ids: Vec<RunId>,
     /// The helpers' child runs, each once.
     pub(crate) helper_run_ids: Vec<RunId>,
-    /// The binding, `None` before the session's first run.
-    pub(crate) binding_id: Option<RuntimeBindingId>,
 }
 
 /// Drops every turn the session held on a service whose process ended, on the session's task: the
@@ -78,6 +74,5 @@ pub(crate) fn drop_codex_turns(
     CodexDroppedTurns {
         run_ids,
         helper_run_ids,
-        binding_id: record.binding_id.clone(),
     }
 }

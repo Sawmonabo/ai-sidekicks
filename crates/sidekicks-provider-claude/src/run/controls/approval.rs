@@ -5,14 +5,16 @@ use std::sync::Arc;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::HelperMessage;
-use sidekicks_provider::driver::run_control::{OverrideDenialParams, SteerRank};
+use sidekicks_provider::driver::run_control::{
+    DenialOverrideOutcome, OverrideDenialParams, SteerRank,
+};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
 
 use super::ClaudeRunControls;
 use crate::delivery::reviewer::compose_claude_override_sentence;
 use crate::run::routes::ClaudeRunRoute;
-use crate::run::start::{ClaudeNarrationTarget, claude_session_unavailable};
+use crate::run::start::{ClaudeApprovalReceipt, ClaudeNarrationTarget, claude_session_unavailable};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 
 impl ClaudeRunControls {
@@ -24,7 +26,7 @@ impl ClaudeRunControls {
     pub(crate) async fn override_denial(
         &self,
         params: &OverrideDenialParams,
-    ) -> Result<(), DriverError> {
+    ) -> Result<DenialOverrideOutcome, DriverError> {
         let sentence =
             compose_claude_override_sentence(&params.provider_denial).ok_or_else(|| {
                 DriverError::Internal("the denial is not in Claude Code's shape".into())
@@ -47,8 +49,16 @@ impl ClaudeRunControls {
         {
             return Err(unavailable());
         }
+        // Mark before the final slot check. An exit before the mark makes that
+        // check fail, and an exit afterwards can release the unanswered request.
+        (params.bind_recipient)(live.process_identity.spawn_sequence);
+        if !self.start.is_live(&live) || live.process_exit.get().is_some() {
+            return Err(unavailable());
+        }
         let route = self.start.routes.route_of(params.run_id);
-        if let Some(parent) = params.helper_parent {
+        if params.helper_parent.is_some() {
+            // The recorded child run and live invocation identify this helper, even
+            // if a later turn now owns its enclosing conversation.
             let Some(ClaudeRunRoute::Child(route)) = route else {
                 return Err(unavailable());
             };
@@ -57,14 +67,10 @@ impl ClaudeRunControls {
                 .helper_control(&live, params.run_id, &route)
                 .ok_or_else(unavailable)?;
             let mut steers = lock(&self.helper_steers);
-            if route.parent_run_id != parent
-                || route.session_id != params.session_id
+            if route.session_id != params.session_id
                 || route.is_refused
+                || account.upgrade().is_none()
                 || !current()
-                || params
-                    .independent
-                    .as_ref()
-                    .is_some_and(|owner| owner.binding_id != route.binding_id)
             {
                 return Err(unavailable());
             }
@@ -74,7 +80,7 @@ impl ClaudeRunControls {
                 [HelperMessage::narration(sentence)],
                 SteerRank::NextStep,
             );
-            return Ok(());
+            return Ok(DenialOverrideOutcome::Delivered);
         }
         // A conversation root can outlive the turn that recorded its denial.
         if route.is_some_and(|route| {
@@ -88,17 +94,20 @@ impl ClaudeRunControls {
             text: sentence,
             origin: OutboundTextOrigin::SystemNarration,
         };
+        let receipt = Arc::new(ClaudeApprovalReceipt::default());
         let target = ClaudeNarrationTarget {
             owner: Arc::downgrade(&live),
             account,
+            approval: Some(Arc::clone(&receipt)),
         };
         let uuid = mint_uuid_v7().to_string();
         if let Some(owner) = &params.independent {
             if let Some(opening) = &owner.opening {
-                return self
+                let started = self
                     .start
                     .open_approved_turn(&live, owner.run_id, opening, target, &text, uuid)
                     .await;
+                return receipt.outcome(started);
             }
             let lead = self
                 .start
@@ -108,17 +117,21 @@ impl ClaudeRunControls {
                 .ok_or_else(unavailable)?;
             return self
                 .steer_lead(params.session_id, lead, &text, uuid, Some(target), None)
-                .await;
+                .await
+                .map(|()| DenialOverrideOutcome::Delivered);
         }
         self.start
-            .retry_after_turn_change(params.session_id, || {
-                self.write_to_lead_once(
-                    params.session_id,
-                    text.clone(),
-                    uuid.clone(),
-                    Some(target.clone()),
-                    None,
-                )
+            .retry_after_turn_change(params.session_id, || async {
+                let started = self
+                    .write_to_lead_once(
+                        params.session_id,
+                        text.clone(),
+                        uuid.clone(),
+                        Some(target.clone()),
+                        None,
+                    )
+                    .await;
+                receipt.outcome(started)
             })
             .await
     }

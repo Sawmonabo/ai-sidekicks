@@ -17,6 +17,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
 use sidekicks_provider::driver::ports::StartAccount;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
+use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -132,6 +133,8 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
     /// The driver's shared model windows and measured compaction points.
     pub(crate) model_windows: Arc<crate::model_windows::CodexModelWindowCache>,
+    /// One service can receive approvals from several sessions and their agents.
+    pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
     /// The daemon's spawner thread.
     pub(crate) spawner: Spawner,
     /// The serving processes of the connections the daemon holds, for the caller check.
@@ -212,6 +215,8 @@ struct LiveService {
     version: Option<SpawnedProviderVersionReading>,
     // Minted where the process is pinned, so a later process on a reused pid is another.
     process: Option<ProviderProcessIdentity>,
+    // A joined listener has no pid. Retain its sequence through every redial too.
+    approval_sequence: Option<u64>,
 }
 
 /// One Codex service and the daemon's connection on it.

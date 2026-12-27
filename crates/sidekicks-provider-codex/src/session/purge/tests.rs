@@ -47,7 +47,6 @@ async fn a_missed_delete_restarts_its_service_once_and_no_purge_sends_it_more_me
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let recovery = session.recovery(
         folder.path(),
-        Arc::new(PortRegistration::new("reviewer denial")),
         Arc::new(PortRegistration::new("process gone")),
         Arc::new(PortRegistration::new("session relaunched")),
     );

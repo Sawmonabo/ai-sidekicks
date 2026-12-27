@@ -40,6 +40,7 @@ pub(super) type StopReceipt = oneshot::Sender<Vec<Ticket>>;
 /// An explicit stop that must finish before the service can start again. Keep
 /// the pin, the record and the authority to restore the previous publication.
 pub(in crate::service::supervisor) struct PendingStop {
+    approval_sequence: Option<u64>,
     ticket: u64,
     process: CodexServiceProcess,
     drain: bool,
@@ -50,6 +51,7 @@ pub(in crate::service::supervisor) struct PendingStop {
 type StopDeadline = watch::Receiver<Option<Instant>>;
 
 struct Stop {
+    approval_sequence: Option<u64>,
     ticket: u64,
     process: Option<CodexServiceProcess>,
     earlier: Option<EarlierRecordFile>,
@@ -241,6 +243,7 @@ impl ServiceRunner {
                     let limit = *deadline.borrow();
                     close_connection(&started.connection, limit).await;
                     let stop = Stop {
+                        approval_sequence: None,
                         ticket,
                         process: started.process,
                         physical_socket: Some(started.physical_socket),
@@ -255,6 +258,7 @@ impl ServiceRunner {
                     earlier_record_file,
                 }) => {
                     let stop = Stop {
+                        approval_sequence: None,
                         ticket,
                         process,
                         physical_socket: None,
@@ -283,9 +287,20 @@ impl ServiceRunner {
     ) {
         let dialing = self.tickets();
         self.track(launch);
-        let connection = service.lock_live().withdraw_connection(true);
+        let (connection, approval_sequence) = {
+            let mut live = service.lock_live();
+            let connection = live.withdraw_connection(true);
+            // Joined and retained processes can still take the request after a disconnect.
+            let sequence = match (&self.process, end) {
+                (None, _)
+                | (Some(CodexServiceProcess::Lasting { .. }), LastingServiceEnd::Keep) => None,
+                _ => live.approval_sequence.take(),
+            };
+            (connection, sequence)
+        };
         service.lock_routing().settle_closed(None);
         let stop = Stop {
+            approval_sequence,
             ticket: launch,
             process: self.process.take(),
             physical_socket: service.physical_socket(),
@@ -358,6 +373,7 @@ impl Stop {
                         }
                     };
                 *held = Some(PendingStop {
+                    approval_sequence: self.approval_sequence,
                     ticket: self.ticket,
                     process,
                     drain,
@@ -456,6 +472,7 @@ impl PendingStop {
                 }
             }
         }
+        service.release_approvals(prior.approval_sequence);
         service.retire_personal_files();
         let prior = held
             .take()

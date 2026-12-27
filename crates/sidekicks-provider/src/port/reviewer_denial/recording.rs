@@ -1,10 +1,9 @@
 //! A reviewer-denial port for the drivers' tests: it keeps whether each block it takes may be
-//! allowed once, and hands each released binding to the test.
+//! allowed once, and hands each released spawn sequence to the test.
 
 use std::sync::Mutex;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::port::reviewer_denial::{
@@ -15,12 +14,12 @@ use crate::port::reviewer_denial::{
 /// each release handed to `on_release`.
 pub struct RecordingReviewerDenials {
     overridable: Mutex<Vec<bool>>,
-    on_release: Box<dyn Fn(&RuntimeBindingId) + Send + Sync>,
+    on_release: Box<dyn Fn(u64) + Send + Sync>,
 }
 
 impl RecordingReviewerDenials {
-    /// An intake that hands each binding whose held presses are released to `on_release`.
-    pub fn new(on_release: impl Fn(&RuntimeBindingId) + Send + Sync + 'static) -> Self {
+    /// An intake that hands each process whose held presses are released to `on_release`.
+    pub fn new(on_release: impl Fn(u64) + Send + Sync + 'static) -> Self {
         Self {
             overridable: Mutex::default(),
             on_release: Box::new(on_release),
@@ -43,7 +42,7 @@ impl ReviewerDenialPort for RecordingReviewerDenials {
         Box::pin(async { Ok(None) })
     }
 
-    fn release_held_presses(&self, binding_id: &RuntimeBindingId) {
-        (self.on_release)(binding_id);
+    fn release_held_presses(&self, spawn_sequence: u64) {
+        (self.on_release)(spawn_sequence);
     }
 }

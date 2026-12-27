@@ -402,6 +402,7 @@ impl CodexDriver {
             spawner: services.spawner.clone(),
             provider_services: Arc::clone(&services.provider_services),
             processes: Arc::clone(&services.processes),
+            reviewer_denials: Arc::clone(&services.ports.reviewer_denials),
             child_records: Arc::clone(&services.child_records),
             program: Arc::new(CodexInstalledProgram::new(
                 Arc::clone(&services.command_search),
@@ -631,7 +632,6 @@ impl CodexDriver {
                 run_routes: Arc::clone(&sessions.run_routes),
                 provider_commands: Arc::clone(&sessions.provider_commands),
                 processes,
-                reviewer_denials: Arc::clone(&ports.reviewer_denials),
             },
         ));
         let rate_limits = self.rate_limits.clone();
@@ -664,7 +664,6 @@ impl CodexDriver {
                 run_ends: Arc::clone(&engine),
                 dispatch: Arc::clone(&dispatch),
                 answer_steers: Arc::clone(&answer_steers),
-                reviewer_denials: Arc::clone(&ports.reviewer_denials),
                 process_gone: Arc::clone(&ports.process_gone),
                 session_relaunched: Arc::clone(&ports.session_relaunched),
                 rate_limits: rate_limits.clone(),
@@ -741,7 +740,6 @@ impl CodexDriver {
                     tool_server_route: Arc::clone(&ports.tool_server_route),
                     callback_tool_host: Arc::clone(&ports.callback_tool_host),
                     hook_tools: Arc::clone(&sessions.hook_tools),
-                    reviewer_denials: Arc::clone(&ports.reviewer_denials),
                     pending_compactions: pending_compactions.clone(),
                     session_relaunched: Arc::clone(&ports.session_relaunched),
                 },

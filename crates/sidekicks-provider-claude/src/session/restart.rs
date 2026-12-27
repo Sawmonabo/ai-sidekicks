@@ -188,8 +188,8 @@ impl ClaudeSessionRestarts {
     }
 
     /// Takes `live`'s process, which ended on its own while its slot held it, the slot already
-    /// released so no run starts on it: each run it held ends on `exit`, its held presses are let
-    /// go, and the session restarts after its window's wait or stops restarting. `exit` is `None`
+    /// released so no run starts on it. Each run it held ends on `exit`, and the session
+    /// restarts after its window's wait or stops restarting. `exit` is `None`
     /// for an end no wait read.
     pub(crate) async fn process_exited(
         self: &Arc<Self>,
@@ -259,7 +259,6 @@ impl ClaudeSessionRestarts {
                 );
             }
         }
-        live.release_served_presses(&self.ports.reviewer_denials);
         self.report_gone(session_id);
         match outcome {
             None => {}

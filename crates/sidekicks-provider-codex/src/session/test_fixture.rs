@@ -39,7 +39,6 @@ use sidekicks_provider::driver::test_registry::{
     RecordedQueue, new_agent_id, new_run_id, new_session_id, test_driver_services,
 };
 use sidekicks_provider::port::question::ProviderQuestion;
-use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::pricing::live::LivePricing;
@@ -259,7 +258,6 @@ impl TestCodexSession {
                 tool_server_route: Arc::new(PortRegistration::new("tool server route")),
                 callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
                 hook_tools: Arc::new(CodexHookTools::new(Vec::new(), Arc::clone(&run_routes))),
-                reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
                 pending_compactions,
                 session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
             },
@@ -444,16 +442,14 @@ impl TestCodexSession {
             run_routes: Arc::clone(&self.task.run_routes),
             provider_commands,
             processes: Arc::clone(&self.processes),
-            reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
         })
     }
 
     /// A recovery over the session's slots, service, engine and [`Self::establishment`] in
-    /// `folder`, telling `reviewer_denials`, `process_gone` and `session_relaunched`.
+    /// `folder`, telling `process_gone` and `session_relaunched`.
     pub(crate) fn recovery(
         &self,
         folder: &Path,
-        reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
         process_gone: Arc<PortRegistration<Arc<dyn ProcessGoneListener>>>,
         session_relaunched: Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
     ) -> Arc<CodexServiceRecovery> {
@@ -466,7 +462,6 @@ impl TestCodexSession {
                 run_ends: Arc::clone(&self.engine) as _,
                 dispatch: Arc::clone(&self.engine) as _,
                 answer_steers: self.answer_steers(),
-                reviewer_denials,
                 process_gone,
                 session_relaunched,
                 rate_limits: CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),

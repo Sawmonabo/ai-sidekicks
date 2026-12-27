@@ -112,7 +112,7 @@ impl ClaudeRunStart {
                     .hold_turn(
                         run_id,
                         session_id,
-                        run.binding_id.clone(),
+                        run.binding_id,
                         ClaudeTurnOpener::ClaudeCode,
                     )
                     .map_err(|_held| {
@@ -141,7 +141,6 @@ impl ClaudeRunStart {
                     )
                     .await
                     .inspect_err(|_| self.routes.unbind_run(run_id))?;
-                live.record_served_binding(run.binding_id);
                 if let ClaudeDaemonTurnOpening::Peer {
                     inbox,
                     frame,

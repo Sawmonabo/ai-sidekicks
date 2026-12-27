@@ -348,12 +348,9 @@ impl ClaudeSessionEstablishment {
         lead
     }
 
-    // The predecessor once its fork is adopted: `lead`, the run whose turn it held, ends failed
-    // and is forgotten, and it is stopped at once, so neither its running turn nor what it queued
-    // writes into the conversation it leaves; the presses its bindings held are let go, a move
-    // parked for the turn it held starts on the fork, as no turn's settlement follows that turn's
-    // release, and the fork's context is read, since Claude Code answers that read with no turn
-    // and the figure the session shows is the predecessor's until then.
+    // Stop the predecessor as soon as its fork is adopted so queued writes cannot reach
+    // the old conversation. The fork takes any parked move and refreshes its context
+    // because the superseded run's turn will never settle on the new process.
     async fn stop_superseded(&self, predecessor: &LiveClaudeSession, lead: Option<ClaudeBoundRun>) {
         let session_id = predecessor.session_id;
         if let Some(lead) = lead {
@@ -364,7 +361,6 @@ impl ClaudeSessionEstablishment {
         }
         // The process's task retains its guest watch through the exit's command settlement.
         predecessor.channel.terminate().await;
-        predecessor.release_served_presses(&self.sources.ports.reviewer_denials);
         if let Some(fork) = self.slots.live_session(session_id) {
             self.task_services
                 .restarts

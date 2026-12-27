@@ -5,6 +5,7 @@
 //! stopping a helper alone and re-attaching a session's helpers after a restart.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -341,6 +342,9 @@ pub struct ApprovalAgent {
 /// of the block, as the daemon kept it, relayed back unchanged.
 #[derive(Clone)]
 pub struct OverrideDenialParams {
+    /// Hold a pending press against the serving process's daemon-wide spawn sequence.
+    /// Called before dispatch, while a change of process can still prevent the write.
+    pub bind_recipient: Arc<dyn Fn(u64) + Send + Sync>,
     /// The session.
     pub session_id: SessionId,
     /// The run the block was made in.

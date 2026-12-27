@@ -44,7 +44,6 @@ async fn a_restart_that_panics_clears_its_mark_and_tells_its_waiter() {
                 .expect("the port registers once");
             let recovery = session.recovery(
                 folder.path(),
-                Arc::new(PortRegistration::new("reviewer denial")),
                 Arc::new(PortRegistration::new("process gone")),
                 session_relaunched,
             );

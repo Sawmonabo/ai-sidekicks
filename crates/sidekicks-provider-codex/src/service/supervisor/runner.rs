@@ -146,6 +146,52 @@ pub(super) fn stop_grace_by(deadline: tokio::time::Instant) -> Duration {
         .saturating_sub(KILL_REAP_SHARE)
 }
 
+impl CodexService {
+    /// Bind before writing on this exact connection, under the lock that withdraws it.
+    /// A socket redial keeps the same recipient, even for a listener with no known pid.
+    pub(crate) fn bind_approval(
+        &self,
+        connection: &Arc<CodexAppServerConnection>,
+        bind: &dyn Fn(u64),
+    ) -> bool {
+        let mut live = self.lock_live();
+        if !live
+            .connection
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, connection))
+        {
+            return false;
+        }
+        let process = live.process;
+        let sequence = live.approval_sequence.get_or_insert_with(|| {
+            process.map_or_else(
+                || self.dependencies.processes.mint_spawn_sequence(),
+                |identity| identity.spawn_sequence,
+            )
+        });
+        bind(*sequence);
+        true
+    }
+
+    // Releasing a process must also cover agents or conversations already detached from it.
+    fn release_approvals(&self, sequence: Option<u64>) {
+        if let (Some(sequence), Some(port)) = (sequence, self.dependencies.reviewer_denials.port())
+        {
+            port.release_held_presses(sequence);
+        }
+    }
+
+    /// A confirmed process exit withdraws the connection and settles its presses together.
+    pub(crate) fn withdraw_exited_process(&self) -> Option<Arc<CodexAppServerConnection>> {
+        let mut live = self.lock_live();
+        let connection = live.withdraw_connection(true);
+        let sequence = live.approval_sequence.take();
+        drop(live);
+        self.release_approvals(sequence);
+        connection
+    }
+}
+
 impl super::LiveService {
     // Invalidate outstanding hooks under the same lock that withdraws the
     // connection. The closing handshake can finish much later.
@@ -614,13 +660,20 @@ impl ServiceRunner {
         // newly started process proves all of its predecessor's caches are gone.
         if started.process.is_some() && !retained {
             service.lock_routing().rate_limits.threads = Default::default();
+            let former = service.lock_live().approval_sequence.take();
+            service.release_approvals(former);
         }
         if started.earlier_record_file.is_none() || retained {
             // A rejoined process has only its record. A transient child uses
             // pipes. Neither writes through a previous launch's log handle.
             *service.lock_lasting_log_file() = None;
         }
-        *service.lock_live() = super::LiveService {
+        // A joined or retained listener can outlive a planned disconnect. A
+        // confirmed exit or stop already took its sequence.
+        let mut live = service.lock_live();
+        let approval_sequence = live.approval_sequence.take();
+        *live = super::LiveService {
+            approval_sequence,
             retained,
             connection: Some(started.connection),
             hook_commands: started.terminal.commands,
@@ -637,6 +690,7 @@ impl ServiceRunner {
             target: started.target,
             credential: started.credential,
         };
+        drop(live);
         self.process = started.process;
         if retained {
             service.check_quota_threads(launch, None);
@@ -675,7 +729,11 @@ impl ServiceRunner {
     }
 
     async fn disconnect(&mut self, service: &Arc<CodexService>, is_process_gone: bool) {
-        let connection = service.lock_live().withdraw_connection(is_process_gone);
+        let connection = if is_process_gone {
+            service.withdraw_exited_process()
+        } else {
+            service.lock_live().withdraw_connection(false)
+        };
         if is_process_gone {
             service.retire_personal_files();
             {

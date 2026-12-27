@@ -422,8 +422,6 @@ impl ClaudeDriver {
                     }
                 }
             }
-            slot.session()
-                .release_served_presses(&self.sources.ports.reviewer_denials);
             if is_closed {
                 slot.finish();
             }

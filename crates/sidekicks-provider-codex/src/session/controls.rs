@@ -659,6 +659,7 @@ mod tests {
             }
         });
         let allow = controls.override_denial(OverrideDenialParams {
+            bind_recipient: Arc::new(|_| {}),
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
             account: session.task.record.provider_account_id.clone(),
@@ -738,6 +739,7 @@ mod tests {
             }
         });
         let allow_idle = controls.override_denial(OverrideDenialParams {
+            bind_recipient: Arc::new(|_| {}),
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
             account: session.task.record.provider_account_id.clone(),

@@ -32,7 +32,6 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
@@ -165,13 +164,12 @@ enum BlockedCallRead {
 /// A press held after its first send: the request is in flight, the provider got the override with
 /// no answer back, or it took it and its record failed.
 enum HeldPress {
-    /// The binding whose process the request in flight went to; a release that lands before the
-    /// answer drops it, so an unanswered request to an ended process holds nothing.
-    Pending { binding_id: RuntimeBindingId },
-    /// The refusal the press answered and the binding whose process the request went to.
+    /// Process selected by the driver before writing. An early exit clears this mark.
+    Pending { spawn_sequence: u64 },
+    /// The provider could still take the request while this process lives.
     Unanswered {
         refusal: DomainError,
-        binding_id: RuntimeBindingId,
+        spawn_sequence: u64,
     },
     /// The instant the provider took the override, which a later press records.
     Answered { overridden_at: WireInstant },
@@ -190,29 +188,12 @@ struct DeniedConversation {
     independent: Option<ApprovalAgent>,
 }
 
-/// One serialized press. Admission selects the current binding of the original conversation
-/// before the driver receives it, so a lost reply is held against the actual sender.
+/// One serialized press for admission to the original provider conversation.
 pub struct ApprovalDispatch {
-    records: Arc<ReviewerDenials>,
-    denial_id: ReviewerDenialId,
-    binding_id: RuntimeBindingId,
     /// The original provider's driver.
     pub driver: Arc<dyn ProviderDriver>,
     /// The recorded denial and the conversation it belongs to.
     pub params: OverrideDenialParams,
-}
-
-impl ApprovalDispatch {
-    /// Send once on the selected binding, retaining an uncertain receipt until its release.
-    pub async fn send(self) -> Result<DenialOverrideOutcome, DriverError> {
-        let binding_id = self
-            .params
-            .independent
-            .as_ref()
-            .map_or(self.binding_id, |owner| owner.binding_id.clone());
-        lock(&self.records.held_presses).insert(self.denial_id, HeldPress::Pending { binding_id });
-        self.driver.override_denial(self.params).await
-    }
 }
 
 /// What a press read: the session's state, the block and its earlier override.
@@ -311,7 +292,7 @@ pub struct ReviewerDenials {
     /// Orders the presses on one block, so two at once hand it to the provider once.
     presses: KeyedLock<ReviewerDenialId>,
     /// The presses held after their first send, changed under the map's lock: a press writes its
-    /// pending mark before the driver call and keeps it only if no release dropped it meanwhile.
+    /// pending mark before the provider write and keeps it only if no release dropped it meanwhile.
     /// No holder awaits or panics while it changes the map, so a poisoned lock holds whole marks.
     held_presses: Mutex<HashMap<ReviewerDenialId, HeldPress>>,
     // Where a test holds a block's read on the pool's thread once it found no row.
@@ -561,12 +542,14 @@ impl ReviewerDenials {
         let driver = self.providers.lookup(&binding.provider_name)?;
         let provider_denial = RawValue::from_string(denial.provider_denial)
             .map_err(DenialOverrideError::StoredDenial)?;
+        let records = Arc::clone(self);
         let sent = dispatch(ApprovalDispatch {
-            records: Arc::clone(self),
-            denial_id,
             driver,
-            binding_id: binding.id,
             params: OverrideDenialParams {
+                bind_recipient: Arc::new(move |spawn_sequence| {
+                    lock(&records.held_presses)
+                        .insert(denial_id, HeldPress::Pending { spawn_sequence });
+                }),
                 session_id,
                 run_id: denial.run_id,
                 helper_parent,
@@ -595,11 +578,11 @@ impl ReviewerDenials {
                 // lives; a process that already ended dropped the pending mark.
                 let mut held_presses = lock(&self.held_presses);
                 if let Some(held) = held_presses.get_mut(&denial_id)
-                    && let HeldPress::Pending { binding_id } = held
+                    && let HeldPress::Pending { spawn_sequence } = held
                 {
                     *held = HeldPress::Unanswered {
                         refusal: copy_of_refusal(&refusal),
-                        binding_id: binding_id.clone(),
+                        spawn_sequence: *spawn_sequence,
                     };
                 }
                 Err(refusal.into())
@@ -658,19 +641,15 @@ impl ReviewerDenialPort for ReviewerDenials {
         Box::pin(async move { Ok(self.take(denial, opening).await?) })
     }
 
-    /// The process behind `binding_id` has ended, so nothing can still take an override sent to
-    /// it: a press held on one, or still waiting on its answer, sends again. A driver that has
-    /// released a binding never answers a later request to it as unanswered: such a request fails
-    /// as refused, so no press is held on a binding that will not be released again.
-    fn release_held_presses(&self, binding_id: &RuntimeBindingId) {
+    fn release_held_presses(&self, spawn_sequence: u64) {
         lock(&self.held_presses).retain(|_, held| match held {
             HeldPress::Pending {
-                binding_id: sent_to,
+                spawn_sequence: recipient,
             }
             | HeldPress::Unanswered {
-                binding_id: sent_to,
+                spawn_sequence: recipient,
                 ..
-            } => sent_to != binding_id,
+            } => *recipient != spawn_sequence,
             HeldPress::Answered { .. } => true,
         });
     }

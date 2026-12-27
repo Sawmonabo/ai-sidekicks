@@ -485,9 +485,6 @@ impl ClaudeSessionEstablishment {
                     *is_copy = true;
                 }
                 self.bring_up_and(start, async |live| {
-                    if continued_run_id.is_some() || closed_lead.is_some() {
-                        live.record_served_binding(binding_id.clone());
-                    }
                     if carried.is_some() || closed_lead.is_some() {
                         let input = closed_lead.map(|(run_id, answers, dispatch)| ClaudeHeldLead {
                             live: Arc::clone(live),

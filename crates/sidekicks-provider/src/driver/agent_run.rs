@@ -702,8 +702,8 @@ impl<Parts> AgentRuns<Parts> {
         Some(Arc::clone(&routes.agents.get(&binding.agent_id)?.parts))
     }
 
-    /// Resolves a reviewer's override on the exact process and binding selected by admission.
-    /// An independent agent that closed while the press was in flight loses its route.
+    /// Resolve the recorded agent and conversation. A native helper can outlive its
+    /// original parent run, so its driver must check the helper itself on that process.
     pub fn approval_conversation(
         &self,
         params: &OverrideDenialParams,
@@ -721,20 +721,23 @@ impl<Parts> AgentRuns<Parts> {
             return Err(unavailable().into());
         }
         let routes = lock(&self.routes);
-        let run = routes
-            .runs
-            .get(&owner.run_id)
-            .filter(|run| run.agent_id == owner.agent_id && run.binding_id == owner.binding_id)
-            .ok_or_else(unavailable)?;
         let live = routes
             .agents
-            .get(&run.agent_id)
+            .get(&owner.agent_id)
             .filter(|live| {
                 live.session_id == params.session_id
-                    && live.handle.resume_handle == run.handle.resume_handle
                     && Some(&live.handle.resume_handle) == params.resume_handle.as_ref()
             })
             .ok_or_else(unavailable)?;
+        if params.helper_parent.is_none()
+            && !routes.runs.get(&owner.run_id).is_some_and(|run| {
+                run.agent_id == owner.agent_id
+                    && run.binding_id == owner.binding_id
+                    && live.handle.resume_handle == run.handle.resume_handle
+            })
+        {
+            return Err(unavailable().into());
+        }
         Ok(Arc::clone(&live.parts))
     }
 

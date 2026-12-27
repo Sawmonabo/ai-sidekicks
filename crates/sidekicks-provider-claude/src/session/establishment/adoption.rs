@@ -432,7 +432,6 @@ impl ClaudeSessionEstablishment {
             tool_servers,
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
-            served_bindings: Mutex::default(),
             messaging_socket,
             mcp_server_readings: Mutex::new(
                 crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
