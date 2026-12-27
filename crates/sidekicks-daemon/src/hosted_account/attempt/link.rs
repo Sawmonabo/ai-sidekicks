@@ -234,7 +234,6 @@ impl HostedSignIn {
             return Err(failed(Failure::CredentialStoreUnavailable));
         }
         let thumbprint = generated_text(grant.key.thumbprint());
-        let mut advanced = false;
         let comparison = loop {
             if !valid_proposal(&proposal) {
                 return Err(failed(Failure::MachineKeyChanged));
@@ -243,7 +242,12 @@ impl HostedSignIn {
             proposal.mac = Base64Array::new(proof.finalize().into_bytes().into());
             match grant.pairing_call::<DeviceLinkRedeem>(&proposal).await {
                 Ok(comparison) => break comparison,
-                Err(PairingFailure::Retired) if !advanced => {
+                Err(PairingFailure::Retired)
+                    if grant
+                        .rejoin
+                        .as_ref()
+                        .is_none_or(|current| current.pairing != proposal.pairing_id) =>
+                {
                     let session = self.session.lock().await;
                     if !session.is_current(id)
                         || grant.cancel.is_cancelled()
@@ -281,7 +285,6 @@ impl HostedSignIn {
                     };
                     proposal.channel_key = next.keys.channel_key.clone();
                     proposal.previous_enrollment = Some(next.predecessor());
-                    advanced = true;
                 }
                 Err(error) => return Err(error.outcome()),
             }

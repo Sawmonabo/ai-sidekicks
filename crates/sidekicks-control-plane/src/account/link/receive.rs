@@ -117,8 +117,8 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
 }
 
 // Called only at an inactive id in the verified account history. A peer may have
-// removed a confirmed proposal before the claimant could receive it. Only a precise
-// match for that latest pair can invite one successor on the still-unused pairing.
+// removed a confirmed proposal before the claimant could receive it. The installed
+// pair identifies the first peer link. A staged pair must match the latest one.
 fn retired_proposal(
     history: &[TrustStatement],
     id: &str,
@@ -130,6 +130,13 @@ fn retired_proposal(
     else {
         return false;
     };
+    let Some(prior) = &proposal.previous_enrollment else {
+        let ChannelPublicKey::X25519 {
+            public_key: channel,
+        } = &proposal.channel_key;
+        return first_peer(history, id, proposed.as_bytes(), channel.as_bytes())
+            .is_some_and(|(_, hash)| admits_machine(history, id, Some(&hash)));
+    };
     for (index, statement) in history.iter().enumerate().rev() {
         if let TrustStatement::MachineAdded {
             machine_id,
@@ -139,20 +146,11 @@ fn retired_proposal(
         } = statement
             && machine_id.as_str() == id
         {
-            if proposed != public_key || channel_key != &proposal.channel_key {
-                return false;
-            }
-            if let Some(prior) = &proposal.previous_enrollment {
-                return prior
+            return proposed == public_key
+                && channel_key == &proposal.channel_key
+                && prior
                     .resolve(history, id)
                     .is_some_and(|hash| machine_link(history, index, Some(&hash)));
-            }
-            let ChannelPublicKey::X25519 {
-                public_key: channel,
-            } = channel_key;
-            return first_peer(history, id, proposed.as_bytes(), channel.as_bytes()).is_some_and(
-                |(first, hash)| first == index && admits_machine(history, id, Some(&hash)),
-            );
         }
     }
     false

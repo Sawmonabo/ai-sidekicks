@@ -30,6 +30,8 @@ use crate::machine::registry::trust::{PriorEnrollment, TrustedSuffix};
 pub struct Rejoin {
     /// Only this issuer may receive this pending proposal.
     pub origin: SiteOrigin,
+    /// The invitation that already created this pair cannot create another.
+    pub pairing: PairingId,
     /// The exact addition that must have been removed.
     pub previous: PriorEnrollment,
     /// The proposed keys, inactive until the signed enrollment is verified.
@@ -99,16 +101,14 @@ impl Staged {
     }
 
     fn proposal(self, origin: &SiteOrigin) -> Option<Rejoin> {
-        let mut keys = self
-            .candidates
-            .iter()
-            .filter(|item| &item.origin == origin)
-            .map(Candidate::keys);
+        let mut candidates = self.candidates.iter().filter(|item| &item.origin == origin);
+        let latest = candidates.next_back()?;
         Some(Rejoin {
             origin: origin.clone(),
+            pairing: latest.pairing.clone(),
             previous: self.previous,
-            keys: keys.next_back()?,
-            earlier: keys.collect(),
+            keys: latest.keys(),
+            earlier: candidates.map(Candidate::keys).collect(),
         })
     }
 
@@ -190,7 +190,7 @@ impl Staged {
 pub enum RejoinRequest<'a> {
     /// Recover an existing peer confirmation only.
     SignIn,
-    /// A new invitation can use retained history or reuse an unclaimed proposal.
+    /// A new invitation can use retained history. Otherwise try the installed pair first.
     Link(&'a PairingId),
     /// The installed pair itself was refused on this still-unused invitation.
     FirstRetired(&'a PairingId),
@@ -303,14 +303,15 @@ impl MachineIdentity {
                 candidates: Vec::new(),
             },
         };
-        if staged.latest(origin).is_some() {
-            return Ok(staged.proposal(origin));
-        }
         let pairing = match request {
+            RejoinRequest::SignIn => return Ok(staged.proposal(origin)),
             RejoinRequest::Link(id) if staged.previous.retained.is_some() => id,
             RejoinRequest::FirstRetired(id) if staged.previous.retained.is_none() => id,
             _ => return Ok(None),
         };
+        if staged.latest(origin).is_some() {
+            return Ok(staged.proposal(origin));
+        }
         staged.propose(store, origin, pairing).await.map(Some)
     }
 
