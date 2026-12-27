@@ -8,15 +8,16 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, QueueItemId,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_contracts::session::methods::{
     SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
 };
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_session::messaging::paused_queue::read_sent_message;
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageSender, SessionMessageSent, SessionMessageTarget,
+};
+use sidekicks_queue::service::RunQueue;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::SessionMessageService;
@@ -29,36 +30,31 @@ impl SessionMessageService {
         &self,
         request: AgentQueueItemCreateRequest,
         target: SessionId,
+        queue: &RunQueue,
     ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
         let sender = request.session_id;
         let queue_item_id = QueueItemId::new(request.client_idempotency_key.as_str())
             .expect("a client UUID is a queue item id");
-        let created_at = WireInstant::now();
-        let existing = self
-            .directory
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, SessionSendError>(read_sent_message(
-                    reader,
-                    sender,
-                    &queue_item_id.to_string(),
-                )?)
-            })
+        let from = SessionMessageSender::Person(sender);
+        let to = SessionMessageTarget::Hosted(target);
+        let (created_at, result) = if let Some(saved) = self
+            .receipt(queue_item_id, &from, &to, false)
             .await
-            .map_err(send_error)?;
-        let queued = if let Some(message) = existing {
-            if message.state == SessionMessageState::Refused {
+            .map_err(send_error)?
+        {
+            saved
+        } else {
+            if sender == target {
                 return Err(refused(
-                    message.reason.unwrap_or_else(|| "Not delivered".to_owned()),
+                    "Address the message to another session.".to_owned(),
                 ));
             }
-            message.state == SessionMessageState::Queued
-        } else {
             if request.first_send.is_some() {
                 return Err(refused(
                     "A draft's first send must address its own session.".to_owned(),
                 ));
             }
+            queue.check_mentions(&request.mentions).await?;
             let (sender_name, target_name) = self
                 .directory
                 .pool
@@ -127,25 +123,37 @@ impl SessionMessageService {
                     result: SessionSendResult::Refused { reason, .. },
                     ..
                 } => return Err(refused(reason)),
-                SessionSendAnswer::State { result, .. } => {
-                    matches!(result, SessionSendResult::Queued { .. })
+                SessionSendAnswer::State {
+                    result: SessionSendResult::NotDelivered { reason, .. },
+                    ..
+                } => {
+                    return Err(refused(
+                        reason.unwrap_or_else(|| "Not delivered".to_owned()),
+                    ));
+                }
+                SessionSendAnswer::State {
+                    created_at,
+                    result: SessionSendResult::Queued { .. },
+                } => (created_at, SessionMessageSent::Queued),
+                SessionSendAnswer::State { created_at, .. } => {
+                    (created_at, SessionMessageSent::Sent)
                 }
             }
         };
-        Ok(if queued {
-            AgentQueueItemCreateResponse::Queued {
+        Ok(match result {
+            SessionMessageSent::Refused { words } => return Err(refused(words)),
+            SessionMessageSent::Queued => AgentQueueItemCreateResponse::Queued {
                 queue_item_id,
                 created_at,
                 handed_back_reason: None,
                 not_delivered_reason: None,
-            }
-        } else {
-            AgentQueueItemCreateResponse::Admitted {
+            },
+            SessionMessageSent::Sent => AgentQueueItemCreateResponse::Admitted {
                 queue_item_id,
                 created_at,
                 handed_back_reason: None,
                 not_delivered_reason: None,
-            }
+            },
         })
     }
 }

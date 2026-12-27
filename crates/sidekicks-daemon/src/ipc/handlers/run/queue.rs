@@ -115,8 +115,7 @@ pub(crate) fn register_run_queue(
         async move {
             let device_id = context.calling_device(AgentQueueItemCreate::DESCRIPTOR.method)?;
             if let Some(target) = request.to {
-                queue.check_mentions(&request.mentions).await?;
-                return messages.send_composed(request, target).await;
+                return messages.send_composed(request, target, &queue).await;
             }
             Ok(queue.create(request, device_id).await?)
         }

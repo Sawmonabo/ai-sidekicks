@@ -14,7 +14,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, text_column,
+};
 
 /// Reads for admission, a send, the head of a queue, an interruption and recovery.
 pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 7;
@@ -97,24 +99,21 @@ pub fn delivered_statement(message: &HeldMessage) -> WriteStatement {
     }
 }
 
-/// Read the original send for replay of a composer's idempotency key.
-pub fn read_sent_message(
-    reader: &Connection,
-    source_session_id: SessionId,
-    message_id: &str,
-) -> rusqlite::Result<Option<SessionMessageUpdatedPayload>> {
-    Ok(read_original(reader, source_session_id, message_id)?.map(|(_, send)| send))
-}
-
-/// Read the event a driver reading refers to. With a terminal caller the local log is the target's.
-pub fn read_original(
+/// Replay the original parties, contents and timestamp with the last recorded outcome.
+/// A terminal caller has only the receiving session's log.
+pub fn read_message_receipt(
     reader: &Connection,
     log_session_id: SessionId,
     message_id: &str,
-) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
+) -> rusqlite::Result<Option<(WireInstant, SessionMessageUpdatedPayload)>> {
     reader
         .prepare_cached(
-            "SELECT id, payload FROM session_events
+            "SELECT occurred_at, payload, (
+            SELECT payload FROM session_events
+            WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+              AND sequence > original.sequence
+            ORDER BY sequence DESC LIMIT 1
+        ) FROM session_events AS original
         WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
         ORDER BY sequence LIMIT 1",
         )?
@@ -125,10 +124,31 @@ pub fn read_original(
                 SessionEventType::SessionMessageUpdated.as_str()
             ],
             |row| {
-                Ok((
-                    row.get(0)?,
-                    text_column(row, 1, |text| serde_json::from_str(&text))?,
-                ))
+                let mut first: SessionMessageUpdatedPayload = text_column(row, 1, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })?;
+                let latest: Option<SessionMessageUpdatedPayload> =
+                    optional_text_column(row, 2, |text| {
+                        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                    })?;
+                if let Some(latest) = latest {
+                    if latest.message_id != first.message_id
+                        || first.source_session_id != latest.source_session_id
+                        || first.target_session_id != latest.target_session_id
+                        || first.is_terminal_caller != latest.is_terminal_caller
+                        || first.is_terminal_target != latest.is_terminal_target
+                        || first.by_person != latest.by_person
+                    {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            "the delivery receipt belongs to another message".into(),
+                        ));
+                    }
+                    first.state = latest.state;
+                    first.reason = latest.reason;
+                }
+                Ok((text_column(row, 0, WireInstant::try_from)?, first))
             },
         )
         .optional()

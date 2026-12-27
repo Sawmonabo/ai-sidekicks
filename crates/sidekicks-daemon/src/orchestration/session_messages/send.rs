@@ -16,7 +16,9 @@ use sidekicks_contracts::session::draft::{
     SessionAttachmentLimitReason, SessionAttachmentRefusalCause,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -28,6 +30,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageTarget,
 };
 use sidekicks_session::messaging::SessionMessagingError;
+use sidekicks_session::messaging::paused_queue::read_message_receipt;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
@@ -121,10 +124,10 @@ pub(crate) enum SessionSendError {
 /// model reads in place of a state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SessionSendAnswer {
-    /// The message's state, with the daemon's id for it.
+    /// The message's state, including the original time on replay.
     State {
-        /// The daemon's id for the message.
-        message_id: QueueItemId,
+        /// The time of the first committed event or a terminal handoff.
+        created_at: WireInstant,
         /// Where it stands.
         result: SessionSendResult,
     },
@@ -304,10 +307,10 @@ impl SessionMessageService {
                 .states
                 .hop_chain(context.sender_session_id, context.run_id),
         };
-        let result = match self
+        let (created_at, outcome) = self
             .dispatch(context, message_id, kind, attachments, sender)
-            .await?
-        {
+            .await?;
+        let result = match outcome {
             SessionMessageSent::Sent => SessionSendResult::Sent { name, id },
             SessionMessageSent::Queued => SessionSendResult::Queued { name, id },
             SessionMessageSent::Refused { words } => SessionSendResult::Refused {
@@ -316,7 +319,7 @@ impl SessionMessageService {
                 reason: words,
             },
         };
-        Ok(SessionSendAnswer::State { message_id, result })
+        Ok(SessionSendAnswer::State { created_at, result })
     }
 
     /// An answer, wake-up or reminder follows the same pause and delivery rules as a send.
@@ -354,7 +357,8 @@ impl SessionMessageService {
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
-        match self.dispatch(context, id, kind, Vec::new(), None).await? {
+        let (_, result) = self.dispatch(context, id, kind, Vec::new(), None).await?;
+        match result {
             SessionMessageSent::Sent | SessionMessageSent::Queued => Ok(()),
             SessionMessageSent::Refused { words } => Err(SessionSendError::Refused(words)),
         }
@@ -406,6 +410,67 @@ impl SessionMessageService {
         .await
     }
 
+    /// Check the original route before accepting any saved result. A terminal sender
+    /// leaves the receipt on the receiving conversation.
+    pub(super) async fn receipt(
+        &self,
+        message_id: QueueItemId,
+        sender: &SessionMessageSender,
+        target: &SessionMessageTarget,
+        terminal_caller: bool,
+    ) -> Result<Option<(WireInstant, SessionMessageSent)>, SessionSendError> {
+        let Some(source) = sender.session_id() else {
+            return Ok(None);
+        };
+        let log = match target {
+            SessionMessageTarget::Hosted(id) if terminal_caller => *id,
+            SessionMessageTarget::Terminal(_) if terminal_caller => return Ok(None),
+            _ => source,
+        };
+        let prior = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                read_message_receipt(reader, log, &message_id.to_string())
+                    .map_err(SessionSendError::from)
+            })
+            .await?;
+        let Some((created_at, send)) = prior else {
+            return Ok(None);
+        };
+        let same_target = match target {
+            SessionMessageTarget::Hosted(id) => {
+                !send.is_terminal_target && send.target_session_id == *id
+            }
+            SessionMessageTarget::Terminal(id) => {
+                send.is_terminal_target && send.target_session_id.text().as_str() == id
+            }
+        };
+        if !same_target
+            || send.message_id != message_id.to_string()
+            || send.source_session_id != source.text().as_str()
+            || send.is_terminal_caller != terminal_caller
+            || send.by_person != matches!(sender, SessionMessageSender::Person(_))
+        {
+            return Err(SessionSendError::Refused(
+                "This message ID already belongs to another delivery.".to_owned(),
+            ));
+        }
+        let result = match send.state {
+            SessionMessageState::Queued => SessionMessageSent::Queued,
+            SessionMessageState::Refused | SessionMessageState::NotDelivered => {
+                SessionMessageSent::Refused {
+                    words: send.reason.unwrap_or_else(|| "Not delivered".to_owned()),
+                }
+            }
+            SessionMessageState::Sent
+            | SessionMessageState::Delivered
+            | SessionMessageState::Held
+            | SessionMessageState::Replied => SessionMessageSent::Sent,
+        };
+        Ok(Some((created_at, result)))
+    }
+
     async fn dispatch(
         &self,
         context: SendContext,
@@ -413,7 +478,7 @@ impl SessionMessageService {
         kind: SessionMessageKind,
         attachments: Vec<FilesystemPath>,
         sender: Option<&ToolSender>,
-    ) -> Result<SessionMessageSent, SessionSendError> {
+    ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
         let delivery = SessionMessageDelivery {
             message_id,
             target: if context.is_terminal_target {
@@ -427,15 +492,35 @@ impl SessionMessageService {
             attachments,
         };
         let target = context.target_session_id;
-        let inserted = self.states.open(
+        let _hold = self
+            .deliveries
+            .acquire_all([context.sender_session_id, target])
+            .await;
+        if (context.composer_mentions.is_some() || context.tool_call_id.is_none())
+            && let Some(previous) = self
+                .receipt(
+                    message_id,
+                    &delivery.sender,
+                    &delivery.target,
+                    context.is_terminal_caller,
+                )
+                .await?
+        {
+            return Ok(previous);
+        }
+        if !self.states.open(
             &delivery,
-            context,
+            context.clone(),
             sender.and_then(|sender| sender.terminal.as_ref()),
-        );
-        let sent = self.deliver(delivery, inserted, sender).await;
+        ) {
+            return Err(SessionSendError::Refused(
+                "This message is already being delivered.".to_owned(),
+            ));
+        }
+        let sent = self.deliver(delivery, &context, sender).await;
         if matches!(
             sent,
-            Ok(SessionMessageSent::Sent | SessionMessageSent::Queued)
+            Ok((_, SessionMessageSent::Sent | SessionMessageSent::Queued))
         ) {
             let _subscribers = self.incoming.send(target);
         } else {

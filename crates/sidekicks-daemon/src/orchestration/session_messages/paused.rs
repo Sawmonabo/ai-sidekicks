@@ -12,6 +12,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -24,10 +25,11 @@ use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 use sidekicks_session::directory::lookups::{session_exists, session_exists_statement};
 use sidekicks_session::driver_resolution::{read_session_driver, read_session_provider};
+use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
     HeldMessage, PausedMessages, delivered_statement, enqueue_statement, held_for, is_open_send,
-    next_held, open_send_statement, open_sends, queued_targets, read_open_send, read_original,
+    next_held, open_send_statement, open_sends, queued_targets, read_open_send,
 };
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
@@ -262,37 +264,11 @@ impl SessionMessageService {
     pub(super) async fn deliver(
         &self,
         delivery: SessionMessageDelivery,
-        inserted: bool,
+        context: &SendContext,
         sender: Option<&ToolSender>,
-    ) -> Result<SessionMessageSent, SessionSendError> {
+    ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
         let id = delivery.message_id.to_string();
-        let context = self
-            .states
-            .context(&id)
-            .ok_or_else(|| SessionSendError::Internal("missing registered session send".into()))?;
         let target = context.target_session_id;
-        let _hold = self
-            .deliveries
-            .acquire_all([context.sender_session_id, target])
-            .await;
-        if (context.composer_mentions.is_some() || context.tool_call_id.is_none() || !inserted)
-            && let Some((_, previous)) = self.original(&context, &id).await?
-        {
-            if inserted {
-                self.states.close(&id);
-            }
-            return Ok(match previous.state {
-                SessionMessageState::Queued => SessionMessageSent::Queued,
-                SessionMessageState::Refused => SessionMessageSent::Refused {
-                    words: previous.reason.unwrap_or_default(),
-                },
-                SessionMessageState::Sent
-                | SessionMessageState::Delivered
-                | SessionMessageState::Held
-                | SessionMessageState::NotDelivered
-                | SessionMessageState::Replied => SessionMessageSent::Sent,
-            });
-        }
         let result = if !context.is_terminal_target && !self.accepting(target).await? {
             SessionMessageSent::Refused {
                 words: "The receiving session is closed or deleted.".to_owned(),
@@ -308,17 +284,17 @@ impl SessionMessageService {
             self.hand_over(delivery.clone(), sender).await?
         };
         let (state, reason) = initial_state(&result);
-        let send = payload_of(delivery, &context, state, reason);
+        let send = payload_of(delivery, context, state, reason);
         // After the driver accepts the message its receipt belongs to the delivery.
         let progress = match sender {
             Some(held) if result != SessionMessageSent::Sent => Progress::Pending(held),
             _ => Progress::Initial(sender.and_then(|sender| sender.wait.as_ref())),
         };
-        self.write_move(send, &context, None, progress).await?;
+        let created_at = self.write_move(send, context, None, progress).await?;
         if result == SessionMessageSent::Queued {
             self.states.close(&id);
         }
-        Ok(result)
+        Ok((created_at, result))
     }
 
     async fn hand_over(
@@ -464,25 +440,6 @@ impl SessionMessageService {
         Ok(())
     }
 
-    async fn original(
-        &self,
-        context: &SendContext,
-        id: &str,
-    ) -> Result<Option<(String, SessionMessageUpdatedPayload)>, SessionSendError> {
-        let session_id = if context.is_terminal_caller {
-            context.target_session_id
-        } else {
-            context.sender_session_id
-        };
-        let id = id.to_owned();
-        self.directory
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                read_original(reader, session_id, &id).map_err(SessionSendError::from)
-            })
-            .await
-    }
-
     /// Record an answer a provider's held call consumed without starting another turn.
     pub(super) async fn record_held_reply(
         &self,
@@ -492,7 +449,8 @@ impl SessionMessageService {
         let _hold = self.deliveries.acquire(context.target_session_id).await;
         let send = payload_of(delivery, context, SessionMessageState::Delivered, None);
         self.write_move(send, context, None, Progress::Initial(None))
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Advance an existing send in order. A provider can return a message to a pause that
@@ -587,7 +545,7 @@ impl SessionMessageService {
         context: &SendContext,
         receiver_run_id: Option<RunId>,
         progress: Progress<'_>,
-    ) -> Result<(), SessionSendError> {
+    ) -> Result<WireInstant, SessionSendError> {
         let source = context.sender_session_id;
         let target = context.target_session_id;
         let initial = matches!(progress, Progress::Initial(_) | Progress::Pending(_));
@@ -615,23 +573,42 @@ impl SessionMessageService {
                     .await
                     .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             }
-            return Ok(());
+            return Ok(WireInstant::now());
         };
+        let created_at = WireInstant::try_from(envelope.occurred_at.as_str().to_owned())
+            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
         let writes = &mut options.transactional_prelude;
-        if initial && let Some(mentions) = &context.composer_mentions {
+        if initial
+            && matches!(
+                send.state,
+                SessionMessageState::Sent | SessionMessageState::Queued
+            )
+            && let Some(mentions) = &context.composer_mentions
+        {
+            let occurred_at = created_at.as_str();
             writes.extend(composer_statements(
                 source,
-                mentions.clone(),
-                WireInstant::now().as_str(),
+                mentions
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != target)
+                    .collect(),
+                occurred_at,
             ));
-            if send.state != SessionMessageState::Refused {
-                writes.extend(
-                    sidekicks_session::queue_store::staged_set::unstage_statement(
-                        source,
-                        &context.composer_attachments,
-                    ),
-                );
+            if sender && receiver {
+                writes.push(recorded_session_link_statement(&RecordedSessionLink {
+                    source_session_id: source,
+                    target_session_id: target,
+                    kind: SessionLinkKind::Messaged,
+                    occurred_at: occurred_at.to_owned(),
+                }));
             }
+            writes.extend(
+                sidekicks_session::queue_store::staged_set::unstage_statement(
+                    source,
+                    &context.composer_attachments,
+                ),
+            );
         }
         let event_id = match progress {
             Progress::Initial(receipt) => {
@@ -729,7 +706,7 @@ impl SessionMessageService {
                 is_open_send(&send),
             );
         }
-        Ok(())
+        Ok(created_at)
     }
 
     /// Build just the hosted sides. The first local event is the durable copy. A receiver

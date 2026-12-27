@@ -16,7 +16,7 @@ use sidekicks_provider::callback_tools::tasks::{BackgroundResult, BackgroundStar
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
-use sidekicks_session::messaging::paused_queue::read_sent_message;
+use sidekicks_session::messaging::paused_queue::read_message_receipt;
 use sidekicks_session::run::held_tool_calls::{read_held_task, read_task_end};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
@@ -46,7 +46,7 @@ impl BackgroundTasks {
                 else {
                     // An interrupted turn may never have echoed its handle to the transcript.
                     if damage(&session).is_none()
-                        && let Some(send) = read_sent_message(reader, session, &id)?
+                        && let Some((_, send)) = read_message_receipt(reader, session, &id)?
                         && let Some(SessionMessageKind::TaskResult { body }) = send.content
                         && let Some(run) = send.run_id
                         && same_agent(reader, session, current, run)?
