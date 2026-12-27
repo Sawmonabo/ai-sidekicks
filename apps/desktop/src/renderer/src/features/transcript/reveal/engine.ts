@@ -165,7 +165,7 @@ export class RevealEngine {
     if (this.#lanesById.size === 0) {
       return "idle";
     }
-    // A lane with no work is settled: a quarantined lane released what it will not reveal.
+    // A held lane can also be waiting for the rest of a word.
     if (this.#workingLanes.length === 0) {
       return "settled";
     }
@@ -294,6 +294,8 @@ export class RevealEngine {
     const fairShare = Math.max(1, Math.floor(budget / workingLanes.length));
     const catchUpCeiling = fairShare * REVEAL_CATCH_UP_MULTIPLIER;
     const failures: string[] = [];
+    // A long word can be paid for over several frames and published in one.
+    const before = workingLanes.reduce((sum, lane) => sum + lane.publishedText.length, 0);
     let spent = 0;
 
     for (const lane of workingLanes) {
@@ -335,11 +337,16 @@ export class RevealEngine {
     }
     // Armed before the frame is published, so a subscriber reads whether another drain follows.
     this.#armFrame();
-    this.#frameEmitter.emit({ charactersRevealed: spent });
+    const charactersRevealed =
+      workingLanes.reduce((sum, lane) => sum + lane.publishedText.length, 0) - before;
+    this.#frameEmitter.emit({ charactersRevealed });
     // The series key comes from the scheduler, which also retires it on dispose: the task key
     // alone repeats across schedulers (one per feed), and two spellings of one key retire
     // nothing.
-    recordRevealDrain(this.#frameScheduler.meterSeriesKeyFor(this.#frameTaskKey), spent);
+    recordRevealDrain(
+      this.#frameScheduler.meterSeriesKeyFor(this.#frameTaskKey),
+      charactersRevealed,
+    );
   }
 
   #advanceLane(lane: RevealLane, share: number, failures: string[]): number {

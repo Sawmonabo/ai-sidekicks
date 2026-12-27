@@ -7,6 +7,7 @@ import {
 } from "../rows/markdown/block-window/estimate.js";
 import {
   MAX_REVEAL_WORDS_PER_SECOND,
+  REVEAL_GATE_TAIL_CHARACTERS,
   REVEAL_CATCH_UP_MULTIPLIER,
   revealCharacterLimit,
 } from "./caps.js";
@@ -21,6 +22,7 @@ const CALM_MS = 250;
 export interface LiveReply {
   readonly body: StreamedText;
   readonly clock: Clock;
+  readonly wholeWords: boolean;
   readonly readWidthPx: () => number | undefined;
 }
 
@@ -36,9 +38,14 @@ export class WordPace {
   #elapsedMs = 0;
   #wordCount = 0;
   #credit = 1;
+  #firstWordPending: boolean;
+  // An overlong word can consume several frame allocations before any of it
+  // reaches the screen. Retain only its length, never a second copy of the text.
+  #charged = 0;
 
   public constructor(reply: LiveReply, alreadyDrawn: number) {
     this.reply = reply;
+    this.#firstWordPending = reply.wholeWords && alreadyDrawn === 0;
     this.#started = reply.clock.now();
     this.#lastArrival = this.#started;
     this.#lastFrame = this.#started;
@@ -50,6 +57,28 @@ export class WordPace {
     return this.reply.clock.now() - this.#lastFrame;
   }
 
+  /** Leading whitespace or Markdown punctuation does not spend the first word's turn. */
+  public get firstWordPending(): boolean {
+    return this.#firstWordPending;
+  }
+
+  /** Once the wire ends inside a word, wait for its continuation or the row's close. */
+  public waitingForBoundary(rope: RevealTextRope): boolean {
+    return (
+      !this.reply.body.isComplete &&
+      this.#charged > 0 &&
+      this.#charged === rope.pendingCharacterCount
+    );
+  }
+
+  /** An immediate reveal drains any partly charged word as well. */
+  public finish(rope: RevealTextRope): number {
+    this.#charged = 0;
+    this.#pendingSince = undefined;
+    if (rope.sourceLength > 0) this.#firstWordPending = false;
+    return rope.advance(rope.pendingCharacterCount);
+  }
+
   /** Count just the arriving text. A large dump cannot raise the rate beyond its ceiling. */
   public arrive(rope: RevealTextRope): void {
     const { body, clock } = this.reply;
@@ -59,10 +88,11 @@ export class WordPace {
       this.#pendingSince = now;
       this.#lastFrame = now;
     }
-    const sample = body.slice(this.#lastLength, this.#lastLength + revealCharacterLimit(32) * 2);
+    const start = Math.max(0, this.#lastLength - REVEAL_GATE_TAIL_CHARACTERS);
+    const sample = body.slice(start, this.#lastLength + revealCharacterLimit(32) * 2);
     let count = 0;
     for (const word of words.segment(sample)) {
-      if (word.isWordLike) count += 1;
+      if (word.isWordLike && start + word.index >= this.#lastLength) count += 1;
     }
     this.#elapsedMs += Math.min(count > 10 ? 1_000 : BOOTSTRAP_MS, now - this.#lastArrival);
     this.#wordCount += count;
@@ -74,7 +104,14 @@ export class WordPace {
   public advance(rope: RevealTextRope, share: number): number {
     const { clock, body, readWidthPx } = this.reply;
     const now = clock.now();
-    const backlog = rope.lookahead(Math.max(share, revealCharacterLimit(32)) * 2);
+    // Start with enough already charged text to recognize a continuation. A
+    // long token costs the same bounded scan on its last frame as on its first.
+    const charged = this.#charged;
+    const start = Math.max(0, charged - REVEAL_GATE_TAIL_CHARACTERS);
+    const backlog = body.slice(
+      rope.length + start,
+      rope.length + charged + Math.max(share, revealCharacterLimit(32)) * 2,
+    );
     const type = { ...DEFAULT_BLOCK_TYPOGRAPHY, widthPx: readWidthPx() };
     const lines = estimateBlockHeightPx(lineLengthsOf(backlog), false, type) / type.lineHeightPx;
     if (lines >= 8 || now - (this.#pendingSince ?? now) >= CATCH_UP_AFTER_MS) {
@@ -94,27 +131,44 @@ export class WordPace {
     const gear = now < this.#catchUpUntil ? REVEAL_CATCH_UP_MULTIPLIER : 1;
     this.#credit += (Math.min(now - this.#lastFrame, CATCH_UP_AFTER_MS) * rate * gear) / 1_000;
     this.#lastFrame = now;
-    if (this.#credit < 1) return 0;
+    if (this.#credit < 1 || share <= 0) return 0;
     let taken = 0;
-    let end = Math.min(share, backlog.length);
+    const ceiling = Math.min(charged + share, rope.pendingCharacterCount);
+    let end = ceiling;
     for (const segment of words.segment(backlog)) {
-      if (segment.index >= end) break;
+      const from = start + segment.index;
+      if (from >= ceiling) break;
       if (!segment.isWordLike) continue;
-      if (
-        taken >= Math.floor(this.#credit) ||
-        (taken > 0 && segment.index + segment.segment.length > share)
-      ) {
-        end = segment.index;
+      const to = from + segment.segment.length;
+      if (to < charged) continue;
+      if (taken >= Math.floor(this.#credit)) {
+        end = from;
+        break;
+      }
+      const open =
+        to === start + backlog.length && (to < body.length - rope.length || !body.isComplete);
+      if (this.reply.wholeWords && (open || to > ceiling)) {
+        if (from > charged || taken > 0) {
+          end = from;
+          break;
+        }
+        this.#charged = Math.min(to, ceiling);
+        return this.#charged - charged;
+      }
+      if (taken > 0 && to > ceiling) {
+        end = from;
         break;
       }
       taken += 1;
     }
-    this.#credit = Math.max(0, this.#credit - Math.max(taken, 1));
+    this.#charged = 0;
+    if (taken > 0) this.#firstWordPending = false;
+    if (!this.#firstWordPending) this.#credit = Math.max(0, this.#credit - Math.max(taken, 1));
     const revealed = rope.advance(end);
     if (rope.isSettled) {
-      this.#credit = 0;
+      this.#credit = this.#firstWordPending ? 1 : 0;
       this.#pendingSince = undefined;
     }
-    return revealed;
+    return revealed - charged;
   }
 }

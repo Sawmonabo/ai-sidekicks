@@ -102,6 +102,11 @@ export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescr
   return kind === undefined ? undefined : DESCRIPTORS_BY_ROW_KIND[kind];
 }
 
+/** Whether the arriving event contributes to a reply in the conversation. */
+export function isReplyBodyEvent(kind: string): boolean {
+  return ROW_KIND_BY_EVENT_TYPE.get(kind) === "agent-message";
+}
+
 /** Whether the event owns a tool input or result, even when another row draws it. */
 export function isToolBodyEvent(kind: string): boolean {
   return ROW_KIND_BY_EVENT_TYPE.get(kind) === "tool-call";

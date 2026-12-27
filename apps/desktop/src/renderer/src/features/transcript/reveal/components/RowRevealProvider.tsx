@@ -13,11 +13,9 @@ import { type PublishedText } from "#renderer/lib/text/published.js";
 /** How a row body reaches the text one lane of the reveal engine is publishing. */
 export interface RowRevealContextValue {
   /**
-   * The published text for one lane, as the lane's stable handle, or `undefined` for a lane with
-   * nothing on it.
-   *
-   * Empty and absent are collapsed deliberately: a row body takes any text as a live
-   * body and would render an empty one as a turn whose author said nothing.
+   * The published prefix for one lane. An empty live prefix while the first word
+   * is arriving prevents readers and Copy from falling through to raw wire chunks.
+   * Only a row without a held lane uses its stored body instead.
    */
   readonly publishedTextFor: (laneId: string) => PublishedText | undefined;
   /** What each reply row has drawn, kept after its lane retires or its row unmounts. */

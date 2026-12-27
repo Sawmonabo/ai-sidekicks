@@ -17,6 +17,7 @@ import {
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import { type AnimationFrameScheduler } from "../../animation-frame-scheduler.js";
 import { DrawnReplyText, replyCopyFlavorOf } from "../../copy/drawn-reply-text.js";
+import { isReplyBodyEvent } from "../../rows/kind.js";
 import { RevealEngine } from "../engine.js";
 import { type RowRevealContextValue } from "../components/RowRevealProvider.js";
 import { type RevealDelta } from "../model.js";
@@ -159,7 +160,12 @@ export function useReveal(options: UseRevealOptions): RevealBinding {
           previous?.content?.status === "available" && previous.content.body === body
             ? body.length
             : body.initialLength;
-        engine.follow(row.id, { body, clock, readWidthPx }, alreadyDrawn, instant);
+        engine.follow(
+          row.id,
+          { body, clock, readWidthPx, wholeWords: isReplyBodyEvent(row.kind) },
+          alreadyDrawn,
+          instant,
+        );
       }
       setIsDraining(engine.isDraining);
       setLaneRevision(engine.laneRevision);
@@ -172,10 +178,7 @@ export function useReveal(options: UseRevealOptions): RevealBinding {
 
   const channel = useMemo<RowRevealContextValue>(
     () => ({
-      publishedTextFor: (laneId: string) => {
-        const published = engine.publishedText(laneId);
-        return published === undefined || published.length === 0 ? undefined : published;
-      },
+      publishedTextFor: (laneId: string) => engine.publishedText(laneId),
       drawnReplyText,
       subscribe: (sink: () => void) =>
         engine.subscribe(() => {

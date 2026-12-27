@@ -33,10 +33,12 @@ export class RevealLane {
   /** Publish the first word straight away, or all arrivals with reduced motion. */
   public arrive(isImmediate: boolean): number {
     this.pace?.arrive(this.#rope);
-    if (isImmediate) return this.#rope.advance(this.#rope.pendingCharacterCount);
-    return this.#rope.revision === 0 && this.hasWork()
-      ? (this.pace?.advance(this.#rope, revealCharacterLimit()) ?? 0)
-      : 0;
+    if (isImmediate) return this.pace?.finish(this.#rope) ?? 0;
+    if ((this.#rope.revision !== 0 && !this.pace?.firstWordPending) || !this.hasWork()) return 0;
+    // Publication and the charged share differ for a word crossing frames.
+    const previous = this.#rope.length;
+    this.pace?.advance(this.#rope, revealCharacterLimit());
+    return this.#rope.length - previous;
   }
 
   public get laneId(): string {
@@ -63,9 +65,11 @@ export class RevealLane {
     this.#rope.releasePending();
   }
 
-  /** True while the lane has text left to reveal and has not been quarantined. */
+  /** True only when the next frame can advance without a new arrival. */
   public hasWork(): boolean {
-    return !this.#isQuarantined && !this.#rope.isSettled;
+    return (
+      !this.#isQuarantined && !this.#rope.isSettled && !this.pace?.waitingForBoundary(this.#rope)
+    );
   }
 
   public get isSettled(): boolean {
@@ -118,7 +122,7 @@ export class RevealLane {
   }
 
   /**
-   * Reveal up to `share` more characters, stopping where `gate` would show a partial
+   * Charge up to `share` more characters, stopping where `gate` would show a partial
    * construct. Throws whatever the rope throws; the caller owns the quarantine because a failed
    * transition also concerns the frame's other lanes.
    */
