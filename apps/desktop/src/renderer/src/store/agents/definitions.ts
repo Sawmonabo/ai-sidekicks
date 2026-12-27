@@ -17,6 +17,17 @@ export type AgentDefinitionFeed = Feed<Delivery>;
 /** An unopened inventory is distinct from an empty or refused one. */
 export type AgentDefinitions = Delivery | { readonly status: "reading" };
 
+/** A call from another provider still runs the saved target. A workflow can choose another. */
+export function definitionLoadError(
+  entry: AgentDefinitionListEntry,
+  target: string | undefined = entry.bindings.default.providerName,
+): AgentDefinitionListEntry["loadErrors"][number] | undefined {
+  return (
+    entry.loadErrors.find((error) => error.sourceUnavailable) ??
+    entry.loadErrors.find((error) => error.provider === target)
+  );
+}
+
 /** A registry delivery replaces definitions, workflow counts and last use together. */
 type Delivery =
   | ({ readonly status: "served" } & AgentDefinitionListResponse)

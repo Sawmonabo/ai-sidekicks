@@ -145,6 +145,17 @@ pub(in crate::definition) struct StoredDefinition {
     pub(in crate::definition) updated_at: WireInstant,
 }
 
+impl StoredDefinition {
+    /// A provider-specific load error leaves other bindings available. A failed source read
+    /// or a duplicate label leaves only repair data, even for a newly registered provider.
+    pub(super) fn load_failed_on(&self, provider: &ProviderId) -> bool {
+        self.load_errors
+            .as_slice()
+            .iter()
+            .any(|error| error.source_unavailable.is_some() || error.provider == *provider)
+    }
+}
+
 /// Why a definition's read or write failed; a refused or failed write kept nothing.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::definition) enum AgentDefinitionStoreError {
@@ -494,35 +505,25 @@ impl AgentDefinitionStore {
         pool: &DatabaseReadPool,
         session_id: Option<SessionId>,
     ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
-        Self::read_list(pool, session_id, SETTLED, false).await
-    }
-
-    /// Include failed loads in the session scope so a handoff can distinguish
-    /// a refused definition from an unreadable role on the writing provider.
-    pub(super) async fn list_for_handoff(
-        pool: &DatabaseReadPool,
-        session_id: SessionId,
-    ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
-        Self::read_list(pool, Some(session_id), SETTLED, true).await
+        Self::read_list(pool, session_id, SETTLED).await
     }
 
     /// Include quarantined records so a scan keeps their names reserved.
     pub(super) async fn for_scan(
         pool: &DatabaseReadPool,
     ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
-        Self::read_list(pool, None, "1", false).await
+        Self::read_list(pool, None, "1").await
     }
 
     async fn read_list(
         pool: &DatabaseReadPool,
         session_id: Option<SessionId>,
         selection: &'static str,
-        include_errors: bool,
     ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
         pool.read(ReadLength::Long, move |connection| {
             let scope = session_id.map_or_default(|_| {
                 format!(
-                    "AND orphaned = 0 AND (?2 OR load_errors = '[]')
+                    "AND orphaned = 0
                  AND (scope = '{SCOPE_GLOBAL}' OR scope_ref = {})
                  AND ((scope = '{SCOPE_GLOBAL}' AND origin = '{ORIGIN_OURS}')
                    OR distro IS (SELECT json_extract(place, '$.distro')
@@ -535,7 +536,7 @@ impl AgentDefinitionStore {
                  ORDER BY name_folded, id"
             ))?;
             let rows = if let Some(id) = session_id {
-                statement.query_map((id.text().as_str(), include_errors), read_definition_row)?
+                statement.query_map([id.text().as_str()], read_definition_row)?
             } else {
                 statement.query_map([], read_definition_row)?
             };

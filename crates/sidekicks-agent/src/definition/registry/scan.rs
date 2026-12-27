@@ -548,6 +548,11 @@ impl DefinitionRegistry {
                         .collect(),
                 };
             }
+            // A rejected file supplies no runnable configuration. Retain its provider's reason
+            // and the fields needed for repair, even if another driver becomes available later.
+            for error in &mut errors {
+                error.source_unavailable = Some(Default::default());
+            }
             if let Some(old) = old {
                 if old.fields == fields
                     && old.load_errors.as_slice() == errors

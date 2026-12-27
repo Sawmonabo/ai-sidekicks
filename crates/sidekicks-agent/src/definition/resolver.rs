@@ -24,6 +24,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 
 use super::run_start_resolution::AgentResolutionError;
 use super::store::{DefinitionOrigin, StoredDefinition};
+use crate::errors::AgentDefinitionRefusal;
 
 /// Resolves exactly the binding the caller selected. Refuses an unknown provider, account or
 /// model and propagates read failures. The provider decides the effort it can apply.
@@ -154,13 +155,14 @@ pub(super) async fn resolve_binding(
     Ok((binding, account_pin))
 }
 
-fn select_binding(
+/// Check the actual target before exposing any of the saved configuration.
+pub(super) fn select_binding(
     definition: Option<&StoredDefinition>,
     requested: Option<ProviderToken>,
 ) -> Result<(ProviderId, Option<&SupportedListedBinding>), AgentResolutionError> {
     let definition_id = definition.map(|stored| stored.definition_id);
     let bindings = definition.map(|stored| &stored.fields.bindings);
-    if let Some(name) = requested {
+    let (provider, binding) = if let Some(name) = requested {
         let Some(provider) = ProviderId::new(name.as_str().to_owned()) else {
             return Err(AgentResolutionError::Refused(
                 WorkflowStepAgentResolutionRefusedDetails::ProviderUnsupported {
@@ -180,20 +182,27 @@ fn select_binding(
                     | AgentListedProviderBinding::Unsupported(_) => None,
                 })
         });
-        return Ok((provider, binding));
+        (provider, binding)
+    } else {
+        match &bindings
+            .ok_or(AgentResolutionError::MissingProvider)?
+            .default
+        {
+            AgentListedProviderBinding::Supported(row) => (row.provider_name.clone(), Some(row)),
+            AgentListedProviderBinding::Unsupported(row) => {
+                return Err(AgentResolutionError::Refused(
+                    WorkflowStepAgentResolutionRefusedDetails::ProviderUnsupported {
+                        definition_id,
+                        unsupported_provider_name: row.unsupported_provider_name.clone(),
+                    },
+                ));
+            }
+        }
+    };
+    if definition.is_some_and(|row| row.load_failed_on(&provider)) {
+        return Err(AgentDefinitionRefusal::Unreadable.into());
     }
-    match &bindings
-        .ok_or(AgentResolutionError::MissingProvider)?
-        .default
-    {
-        AgentListedProviderBinding::Supported(row) => Ok((row.provider_name.clone(), Some(row))),
-        AgentListedProviderBinding::Unsupported(row) => Err(AgentResolutionError::Refused(
-            WorkflowStepAgentResolutionRefusedDetails::ProviderUnsupported {
-                definition_id,
-                unsupported_provider_name: row.unsupported_provider_name.clone(),
-            },
-        )),
-    }
+    Ok((provider, binding))
 }
 
 // The account used to list the models also pays for this run, even if the current mark moves.

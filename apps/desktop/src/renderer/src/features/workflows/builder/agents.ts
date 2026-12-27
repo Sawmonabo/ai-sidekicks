@@ -12,6 +12,7 @@ import type {
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { kindOf } from "../canvas/kinds.js";
+import { definitionLoadError } from "#renderer/store/agents/definitions.js";
 import type { WorkflowIssue } from "./document.js";
 
 /** Resolve the selected provider against this agent alone, including a team member's own setup. */
@@ -25,6 +26,7 @@ export function agentChoice(
   general: boolean;
   providerName: string | undefined;
   saved: AgentListedProviderBinding | undefined;
+  loadError: AgentDefinitionListEntry["loadErrors"][number] | undefined;
   issue: string | undefined;
 } {
   const value = params[field.id];
@@ -34,21 +36,24 @@ export function agentChoice(
   const defaults = selected?.bindings.default;
   const provider = binding["providerName"] ?? defaults?.providerName;
   const providerName = typeof provider === "string" ? provider : undefined;
+  const loadError =
+    selected === undefined ? undefined : definitionLoadError(selected, providerName);
   const saved =
-    providerName === undefined
+    providerName === undefined || loadError !== undefined
       ? undefined
       : defaults?.providerName === providerName
         ? defaults
         : selected?.bindings.overrides.find((row) => row.providerName === providerName);
   const issue =
-    selected === undefined && !general
+    loadError?.reason ??
+    (selected === undefined && !general
       ? "Choose a sidekick."
       : providerName === undefined
         ? "Choose a provider."
         : selected !== undefined && saved === undefined && !binding["modelId"]
           ? "Choose a model for this provider."
-          : undefined;
-  return { selected, binding, general, providerName, saved, issue };
+          : undefined);
+  return { selected, binding, general, providerName, saved, issue, loadError };
 }
 
 /** Clear missing choices only in the editor. The stored version stays intact until Save. */

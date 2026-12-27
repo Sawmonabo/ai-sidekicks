@@ -155,6 +155,7 @@ pub(crate) fn load_failure(provider: &ProviderId, reason: &str) -> ProviderLoadE
     ProviderLoadError {
         provider: provider.clone(),
         reason,
+        source_unavailable: None,
     }
 }
 

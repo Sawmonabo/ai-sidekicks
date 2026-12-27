@@ -6,6 +6,7 @@ import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/contro
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
 import { isAvailableInPlace, isDisabledInProject } from "#renderer/store/catalog-origin.js";
+import { definitionLoadError } from "#renderer/store/agents/definitions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { aliasesOf, consoleWord } from "./console/words.js";
 import { resolveCommand, type CommandScope } from "./console/recognizer.js";
@@ -206,7 +207,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
           entry.projectId === projectId &&
           !entry.orphaned &&
           !isDisabledInProject(entry, projectId) &&
-          entry.loadErrors.length === 0 &&
+          definitionLoadError(entry) === undefined &&
           isAvailableInPlace(entry, input.place),
       )
       .map((entry) => entry.callForms[providerName]?.text),
@@ -229,9 +230,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       description: agent.description,
       agent,
       callForm,
-      loadError:
-        agent.loadErrors.find((failure) => failure.provider === providerName)?.reason ??
-        agent.loadErrors[0]?.reason,
+      loadError: definitionLoadError(agent)?.reason,
     });
   }
   for (const prompt of list?.serverPrompts ?? []) {

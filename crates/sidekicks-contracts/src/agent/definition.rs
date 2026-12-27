@@ -18,12 +18,12 @@ use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::schema::{push_all_of, required_member};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
-use crate::wire::inline_scalar_definition;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::record::{JsonRecord, Record, RecordKey};
 use crate::wire::text::{FreeFormText, NonEmptyText};
+use crate::wire::{True, inline_scalar_definition};
 use binding::{AgentDefinitionBindings, AgentListedBindings, AgentProviderBinding};
 
 pub mod binding;
@@ -442,8 +442,7 @@ definition_record! {
     }
 }
 
-/// One provider's failure to load a definition's file or a skill's folder, with the reason, so the
-/// entry grays on that provider alone.
+/// One provider's failure to load a definition's file or a skill's folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderLoadError {
@@ -451,6 +450,14 @@ pub struct ProviderLoadError {
     pub provider: ProviderId,
     /// Why it fails.
     pub reason: FreeFormText<AGENT_REASON_MAX_LEN>,
+    /// The saved agent has only repair data. No binding can run from this source.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub source_unavailable: Option<True>,
 }
 
 impl ListKey for ProviderLoadError {

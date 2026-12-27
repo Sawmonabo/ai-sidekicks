@@ -84,6 +84,17 @@
   background: var(--meridian-surface-sunken);
 }
 
+.meridian-axis-field__option[data-disabled] {
+  color: var(--meridian-text-muted);
+  cursor: default;
+}
+
+.meridian-axis-field__option > .meridian-axis-field__advisory {
+  display: block;
+  overflow-wrap: anywhere;
+  font-family: var(--meridian-font-sans);
+}
+
 .meridian-axis-field__empty,
 .meridian-axis-field__advisory {
   font-size: var(--meridian-text-xs);

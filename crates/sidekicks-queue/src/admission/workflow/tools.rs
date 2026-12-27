@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use serde_json::{Map, Value};
 use sidekicks_agent::definition::run_start_resolution::helper_description;
 use sidekicks_agent::tools::bridge::{ATTACHED_TOOL, WorkflowToolArguments};
+use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
@@ -80,9 +81,21 @@ pub(super) async fn prepare(
         });
     }
     for (index, helper) in opening.helpers.iter().enumerate() {
-        let (name, description) = helper_description(pool, session_id, helper.definition)
-            .await
-            .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
+        let binding = helper
+            .binding
+            .as_ref()
+            .map(|binding| {
+                serde_json::from_value::<AgentBindingOverrides>(serde_json::to_value(binding)?)
+            })
+            .transpose()?;
+        let (name, description) = helper_description(
+            pool,
+            session_id,
+            helper.definition,
+            binding.and_then(|binding| binding.provider_name),
+        )
+        .await
+        .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
         let key = format!("{HELPER}{index}");
         write!(
             descriptions,

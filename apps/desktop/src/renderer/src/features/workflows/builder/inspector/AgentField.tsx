@@ -20,6 +20,7 @@ import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
+import { definitionLoadError } from "#renderer/store/agents/definitions.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { reviewedUnavailableWords } from "../../words.js";
 import { agentChoice } from "../agents.js";
@@ -36,7 +37,7 @@ export function AgentField(props: {
   const { registry, agents } = props.inspection.editing;
   const { field, params, reading } = props;
   const { sections } = reading;
-  const { selected, binding, general, providerName, saved, issue } = agentChoice(
+  const { selected, binding, general, providerName, saved, issue, loadError } = agentChoice(
     agents,
     field,
     params,
@@ -63,7 +64,7 @@ export function AgentField(props: {
   );
   const { bridge, clock } = props.inspection.location.sources;
   const pinned = account.value !== "";
-  const selectedPayer = pinned ? payer : undefined;
+  const selectedPayer = pinned && loadError === undefined ? payer : undefined;
   const { state, read } = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
@@ -157,7 +158,7 @@ export function AgentField(props: {
   }
   const choice = general ? "" : selected?.definitionId;
   const options = [...(field.required === true ? [] : [""]), ...(agents?.keys() ?? [])];
-  const ready = general || selected !== undefined;
+  const ready = general || (selected !== undefined && !loadError?.sourceUnavailable);
   const project = props.inspection.editing.document.trigger?.params["project"];
   return (
     <fieldset>
@@ -165,6 +166,11 @@ export function AgentField(props: {
       <AxisCombobox
         label="Run as"
         options={options}
+        disabledReason={(id) => {
+          const row = agents?.get(id);
+          const error = row && definitionLoadError(row);
+          return error?.sourceUnavailable ? error.reason : undefined;
+        }}
         value={choice}
         labelOf={(id) => (id === "" ? "General" : (agents?.get(id)?.name ?? "Missing sidekick"))}
         renderOption={(id) => {
@@ -198,10 +204,13 @@ export function AgentField(props: {
         <AxisCombobox
           label="Provider"
           options={sections.map((section) => section.provider)}
+          disabledReason={(id) => selected && definitionLoadError(selected, id)?.reason}
           value={provider}
           labelOf={(id) => sections.find((row) => row.provider === id)?.name ?? id}
           onReset={
-            binding["providerName"] !== undefined && providerName !== defaultProvider
+            binding["providerName"] !== undefined &&
+            providerName !== defaultProvider &&
+            (selected === undefined || definitionLoadError(selected) === undefined)
               ? () => chooseProvider(defaultProvider)
               : undefined
           }
@@ -210,7 +219,7 @@ export function AgentField(props: {
           }}
         />
       )}
-      {ready && provider !== undefined && (
+      {ready && provider !== undefined && loadError === undefined && (
         <>
           {report?.failure !== undefined ? (
             <p role="alert">

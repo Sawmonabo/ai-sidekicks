@@ -19,6 +19,8 @@ export interface AxisComboboxProps {
   readonly labelOf?: (value: string) => string;
   /** An option can include identifying details beyond its searchable name. */
   readonly renderOption?: (value: string) => React.ReactNode;
+  /** Keep an unavailable value and its reason in the list, including a saved selection. */
+  readonly disabledReason?: (value: string) => string | undefined;
   readonly value: string | undefined;
   readonly onValueChange: (value: string | undefined) => void;
   /** Where popups portal. The frame's overlay root; `undefined` is its own window's body. */
@@ -59,7 +61,10 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
         items={options as string[]}
         value={props.value ?? null}
         itemToStringLabel={labelOf}
-        onValueChange={(next: string | null) => props.onValueChange(next ?? undefined)}
+        onValueChange={(next: string | null) => {
+          if (next === null || props.disabledReason?.(next) === undefined)
+            props.onValueChange(next ?? undefined);
+        }}
       >
         <Combobox.Trigger
           className="meridian-axis-field__trigger meridian-form__input"
@@ -79,11 +84,22 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
           />
           <Combobox.Empty className="meridian-axis-field__empty">No value matches</Combobox.Empty>
           <Combobox.List className="meridian-axis-field__list">
-            {(option: string) => (
-              <Combobox.Item key={option} value={option} className="meridian-axis-field__option">
-                {props.renderOption?.(option) ?? labelOf(option)}
-              </Combobox.Item>
-            )}
+            {(option: string) => {
+              const reason = props.disabledReason?.(option);
+              return (
+                <Combobox.Item
+                  key={option}
+                  value={option}
+                  className="meridian-axis-field__option"
+                  disabled={reason !== undefined}
+                >
+                  {props.renderOption?.(option) ?? labelOf(option)}
+                  {reason !== undefined && (
+                    <span className="meridian-axis-field__advisory">{reason}</span>
+                  )}
+                </Combobox.Item>
+              );
+            }}
           </Combobox.List>
         </OverlayComboboxPopup>
       </Combobox.Root>

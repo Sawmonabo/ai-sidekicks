@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::path::Path;
 
-use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
+use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentId, AgentResolvedConfiguration, ToolName,
@@ -30,7 +30,7 @@ use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAc
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_workspace::wsl::native_place;
 
-use super::resolver::resolve_binding;
+use super::resolver::{resolve_binding, select_binding};
 use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
 use super::tool_catalog::find_unlisted_tools;
 use crate::errors::AgentDefinitionRefusal;
@@ -133,8 +133,10 @@ pub async fn helper_description(
     pool: &DatabaseReadPool,
     session_id: SessionId,
     definition_id: AgentDefinitionId,
+    provider: Option<ProviderToken>,
 ) -> Result<(ToolName, String), AgentResolutionError> {
     let saved = read_available(pool, definition_id, Some(session_id)).await?;
+    select_binding(Some(&saved), provider)?;
     Ok((saved.fields.name, saved.fields.description))
 }
 
@@ -170,9 +172,6 @@ async fn read_available(
     }
     if stored.is_orphaned {
         return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
-    }
-    if !stored.load_errors.as_slice().is_empty() {
-        return Err(AgentDefinitionRefusal::Unreadable.into());
     }
     Ok(stored)
 }

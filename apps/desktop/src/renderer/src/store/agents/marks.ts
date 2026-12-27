@@ -5,7 +5,7 @@ import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { isAvailableInPlace, isDisabledInProject } from "../catalog-origin.js";
 import type { SessionStore } from "../session/store.js";
-import type { AgentDefinitions } from "./definitions.js";
+import { definitionLoadError, type AgentDefinitions } from "./definitions.js";
 import type { SessionAgentListState } from "./list.js";
 
 /** Find the saved name and mark for a child or a commit's verified maker. */
@@ -27,14 +27,14 @@ export function indexChildMarks(
       if (
         session === undefined ||
         entry.orphaned ||
+        definitionLoadError(entry) !== undefined ||
         isDisabledInProject(entry, projectId) ||
         !isAvailableInPlace(entry, session.place) ||
         (entry.scope === "project" && entry.projectId !== projectId)
       )
         continue;
       for (const [provider, form] of Object.entries(entry.callForms)) {
-        if (form === undefined || entry.loadErrors.some((error) => error.provider === provider))
-          continue;
+        if (form === undefined) continue;
         const key = structuralKey([provider, form.identifier]);
         if (entry.scope === "project" && !projectRoles.has(key)) {
           projectRoles.add(key);

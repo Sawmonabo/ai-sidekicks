@@ -91,11 +91,7 @@ async fn active_definitions(
     library: &SkillLibrary,
     handoff: Option<&ProviderId>,
 ) -> Result<Vec<StoredDefinition>, Box<dyn Error + Send + Sync>> {
-    let mut definitions = if handoff.is_some() {
-        AgentDefinitionStore::list_for_handoff(pool, session_id).await?
-    } else {
-        AgentDefinitionStore::list(pool, Some(session_id)).await?
-    };
+    let mut definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
     {
         let visibility = library.visibility();
         definitions.retain(|row| match &row.place.origin {
@@ -113,7 +109,7 @@ async fn active_definitions(
             if matches!(&row.place.origin, DefinitionOrigin::Provider(id) if id == provider)
                 && row.fields.bindings.default.provider_name() == Some(provider)
                 && row.source_path.extension().is_some_and(|ext| ext == "toml")
-                && !row.load_errors.as_slice().is_empty()
+                && row.load_failed_on(provider)
                 && !super::registry::scan::duplicate_name(row)
             {
                 let registry = library
@@ -124,8 +120,14 @@ async fn active_definitions(
                 registry.check_role_source(row).await?;
             }
         }
-        definitions.retain(|row| row.load_errors.as_slice().is_empty());
     }
+    definitions.retain(|row| {
+        row.fields
+            .bindings
+            .default
+            .provider_name()
+            .is_some_and(|target| !row.load_failed_on(target))
+    });
     Ok(definitions)
 }
 

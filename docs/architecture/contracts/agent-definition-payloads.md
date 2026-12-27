@@ -236,7 +236,7 @@ type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
   memoryPath?: string; // the folder left in place when the definition is deleted
   orphaned: boolean; // a provider's file was renamed or deleted outside the app: the record keeps its extras until it is reattached or discarded
   disabledInProvider: boolean; // the provider's own configuration switches the agent off
-  loadErrors: ProviderLoadError[]; // one per provider whose load of the file fails, unique by provider; [] when every provider loads it, so the entry grays only on the provider it fails on
+  loadErrors: ProviderLoadError[]; // unique by provider, empty when every provider loads the file
   // A definition whose file names a provider this app doesn't run is listed too, its chip reading
   // `<name> · not supported here`. The read carries that name apart from the binding's ProviderId,
   // and starting the definition is refused with `agent.definition.resolutionRefused`, reason
@@ -247,6 +247,7 @@ type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
 interface ProviderLoadError {
   provider: ProviderId;
   reason: string;
+  sourceUnavailable?: true; // a failed source read or duplicate keeps repair data only and blocks every binding
 }
 interface AgentDefinitionListResponse {
   definitions: AgentDefinitionListEntry[];
