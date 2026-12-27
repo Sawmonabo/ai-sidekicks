@@ -2,11 +2,14 @@
 //! name, project, activity and a chat's document count among them, read a page at a time for the
 //! opening list and by id for the sessions that changed.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::directory::{
-    SessionActivity, SessionExchange, SessionListChatEntry, SessionListDamage, SessionListEntry,
-    SessionListGroup, SessionListProjectEntry,
+    ConversationStatus, SessionActivity, SessionExchange, SessionListChatEntry, SessionListDamage,
+    SessionListEntry, SessionListGroup, SessionListProjectEntry,
 };
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
@@ -16,6 +19,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, safe_int_column, text_column,
 };
@@ -42,6 +46,7 @@ pub(super) struct ListRowSql {
     page: String,
     some: String,
     history_damage: Box<HistoryDamage>,
+    pub(super) conversations: Mutex<HashMap<SessionId, ConversationStatus>>,
 }
 
 impl ListRowSql {
@@ -83,6 +88,7 @@ impl ListRowSql {
         );
         Self {
             history_damage: Box::new(history_damage),
+            conversations: Mutex::default(),
             page: format!("{row} WHERE s.rowid > @after ORDER BY s.rowid LIMIT @limit"),
             some: format!("{row} WHERE s.id IN (SELECT value FROM json_each(@sessionIds))"),
         }
@@ -100,7 +106,7 @@ impl ListRowSql {
             .prepare_cached(&self.page)?
             .query_map(
                 named_params! { "@after": after_position, "@limit": limit },
-                |row| row_of(row, &*self.history_damage),
+                |row| row_of(row, self),
             )?
             .collect()
     }
@@ -117,7 +123,7 @@ impl ListRowSql {
         connection
             .prepare_cached(&self.some)?
             .query_map(named_params! { "@sessionIds": ids }, |row| {
-                row_of(row, &*self.history_damage)
+                row_of(row, self)
             })?
             .collect()
     }
@@ -133,13 +139,14 @@ pub(super) struct SessionListRow {
     pub(super) entry: Option<SessionListEntry>,
 }
 
-fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionListRow> {
+fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow> {
     let session_id = text_column(row, 1, |text| SessionId::new(&text))?;
     let shape: SessionShape = text_column(row, 2, closed_word)?;
     let name = optional_text_column(row, 4, FreeFormText::new)?;
     let first_message_preview = optional_text_column(row, 5, FreeFormText::new)?;
     let state = text_column(row, 3, closed_word)?;
-    let history_damage = damage(&session_id).map(Box::new);
+    let history_damage = (facts.history_damage)(&session_id).map(Box::new);
+    let conversation = lock(&facts.conversations).get(&session_id).copied();
     let is_create_unfinished = row.get::<_, bool>("unfinished")?.then(True::default);
     let activity = text_column(row, 13, closed_word)?;
     let pinned_at = optional_text_column(row, 7, WireInstant::try_from)?;
@@ -177,6 +184,7 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
             state,
             is_create_unfinished,
             history_damage,
+            conversation,
             activity,
             activity_renewed_at,
             pinned_at,
@@ -227,6 +235,7 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
                         state,
                         is_create_unfinished,
                         history_damage,
+                        conversation,
                         activity,
                         activity_renewed_at,
                         pinned_at,

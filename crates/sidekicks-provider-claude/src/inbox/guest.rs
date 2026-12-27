@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket_name};
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
-use crate::live_sessions::{conversation_writer, terminal_session};
+use crate::live_sessions::{RegistryWatch, conversation_writer, terminal_session};
 use crate::session::conversation_file::{
     find_claude_conversation_file, find_claude_taken_messages, peer_replies, terminal_page,
 };
@@ -62,6 +62,8 @@ pub(crate) enum TerminalOperation {
         /// The daemon's scoped reference.
         reference: String,
     },
+    /// Follow a single configuration home in the existing login.
+    WatchWriters(PathBuf),
     /// Check a saved conversation against this login's own process registry.
     Writer {
         /// Configuration home on the distribution's disk.
@@ -161,6 +163,16 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                     } => {
                         let session = terminal_session(&folder, Some(&place), &reference).await?;
                         stream.reply(&session).await
+                    }
+                    TerminalOperation::WatchWriters(folder) => {
+                        let mut watch = RegistryWatch::open(folder).await?;
+                        loop {
+                            let entries = tokio::select! {
+                                changed = watch.next() => changed?,
+                                closed = wait_for_release(&mut stream) => return closed,
+                            };
+                            stream.reply(&entries).await?;
+                        }
                     }
                     TerminalOperation::Writer {
                         folder,

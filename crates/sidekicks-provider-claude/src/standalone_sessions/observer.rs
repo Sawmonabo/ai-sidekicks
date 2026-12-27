@@ -1,0 +1,253 @@
+//! The session list follows each distinct configuration home once. Registry
+//! changes invalidate activity. Only Claude's own list can supply that activity.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::session::directory::{ConversationStatus, SessionActivity};
+use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::{
+    StandaloneTerminalActivity, StandaloneTerminalSession,
+};
+use sidekicks_provider::driver::session_messages::{WriterSnapshot, conversation_reference};
+use sidekicks_provider::wsl::{GuestTarget, account_guest};
+use sidekicks_std::file::run_on_blocking_thread;
+
+use super::distribution::terminal_homes;
+use super::{ListPurpose, read_standalone_sessions};
+use crate::DESCRIPTOR;
+use crate::inbox::distribution::GuestTerminal;
+use crate::inbox::guest::TerminalOperation;
+use crate::lifecycle::{ClaudeDriver, internal};
+use crate::live_sessions::{RegistryMember, RegistryWatch};
+
+type Publish = dyn Fn(WriterSnapshot) + Send + Sync;
+
+enum Changes {
+    Native(RegistryWatch),
+    Distribution(WslStream),
+}
+
+impl ClaudeDriver {
+    /// Changes of guest or installation discard the old selection. A guest that
+    /// has stopped can only be opened again by an explicit action elsewhere.
+    pub(super) async fn follow_writers(
+        self: Arc<Self>,
+        place: Option<WslPlace>,
+        home: PathBuf,
+        publish: Arc<Publish>,
+    ) {
+        let mut running = wsl::running_distributions(&self.sources.spawner);
+        let mut installations = self.sources.ports.installation_changes.subscribe();
+        loop {
+            running.mark_unchanged();
+            let disconnected = place
+                .as_ref()
+                .and_then(|place| wsl::server_disconnect(&self.sources.spawner, place));
+            let connected = place.is_none() || disconnected.is_some();
+            let observe = async {
+                if let Err(error) = self
+                    .watch_home(place.as_ref(), &home, connected, &*publish)
+                    .await
+                {
+                    tracing::warn!(%error, "could not observe Claude conversation ownership");
+                    publish(None);
+                }
+            };
+            let restart = async {
+                tokio::select! {
+                    changed = installations.changed() => changed.is_ok(),
+                    changed = async {
+                        if let Some(disconnected) = disconnected {
+                            disconnected.cancelled().await;
+                            true
+                        } else {
+                            loop {
+                                if running.changed().await.is_err() { break false; }
+                                if place.as_ref().is_some_and(|place|wsl::is_live(&self.sources.spawner,place)) { break true; }
+                            }
+                        }
+                    }, if place.is_some() => changed,
+                }
+            };
+            tokio::pin!(restart);
+            let again = tokio::select! {
+                again = &mut restart => again,
+                () = observe => restart.await,
+            };
+            if !again {
+                return;
+            }
+        }
+    }
+
+    async fn watch_home(
+        &self,
+        place: Option<&WslPlace>,
+        home: &Path,
+        connected: bool,
+        publish: &Publish,
+    ) -> Result<(), DriverError> {
+        let sources = &self.sources;
+        let guest = if let Some(place) = place {
+            if !connected {
+                let inventory = wsl::distributions(&sources.spawner)
+                    .await
+                    .map_err(internal)?;
+                let stopped = inventory
+                    .iter()
+                    .any(|entry| entry.place == *place && !entry.is_running);
+                publish(stopped.then(HashMap::new));
+                return Ok(());
+            }
+            Some(
+                account_guest(
+                    &sources.spawner,
+                    &sources.command_search,
+                    &DESCRIPTOR,
+                    GuestTarget::Running(place),
+                    None,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let owner = sources
+            .check_conversation_home(home, guest.as_deref())
+            .await?;
+        let selected = if guest.is_none() {
+            owner.retain(&sources.data_folder, None).await?
+        } else {
+            None
+        };
+        let mut changes = match guest {
+            Some(guest) => {
+                let terminal = GuestTerminal {
+                    home: guest,
+                    spawner: sources.spawner.clone(),
+                };
+                Changes::Distribution(
+                    terminal
+                        .open(TerminalOperation::WatchWriters(home.to_owned()))
+                        .await
+                        .map_err(internal)?,
+                )
+            }
+            None => Changes::Native(
+                RegistryWatch::open(home.to_owned())
+                    .await
+                    .map_err(internal)?,
+            ),
+        };
+        let mut previous = None;
+        loop {
+            let mut members: Vec<RegistryMember> = match &mut changes {
+                Changes::Native(watch) => watch.next().await,
+                Changes::Distribution(stream) => stream.read_reply().await,
+            }
+            .map_err(internal)?;
+            if let Some(selected) = &selected {
+                let selected = selected.clone();
+                run_on_blocking_thread(move || selected.verify_entry())
+                    .await
+                    .map_err(internal)?;
+            }
+            let started = self.launcher.live_process_ids(place);
+            members.retain(|member| !started.contains(&member.pid));
+            if previous.as_ref() == Some(&members) {
+                continue;
+            }
+            let mut snapshot = HashMap::new();
+            let mut writers = HashMap::new();
+            for member in &members {
+                let Some(native) = member.native.as_deref().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let reference =
+                    conversation_reference(&DESCRIPTOR.provider_id(), place, home, native);
+                let writer = if writers.insert(reference, member.pid).is_some() {
+                    ConversationWriter::Unverified
+                } else {
+                    ConversationWriter::External
+                };
+                snapshot.insert(
+                    reference,
+                    ConversationStatus {
+                        writer,
+                        activity: None,
+                    },
+                );
+            }
+            let unread = members
+                .iter()
+                .any(|entry| entry.native.as_ref().is_none_or(String::is_empty));
+            previous = Some(members);
+            if unread {
+                publish(None);
+                continue;
+            }
+            // Publish the hold before queuing behind another list or waiting for
+            // a CLI reply. A failure to report activity cannot unlock this writer.
+            publish(Some(snapshot.clone()));
+            if snapshot.is_empty() {
+                continue;
+            }
+            let listed = match self.activity_in(place, home).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read Claude terminal activity");
+                    continue;
+                }
+            };
+            for entry in listed {
+                let Some(status) = snapshot.get_mut(&entry.reference) else {
+                    continue;
+                };
+                if status.writer != ConversationWriter::External
+                    || entry.process_id.as_ref() != writers.get(&entry.reference)
+                {
+                    continue;
+                }
+                status.activity = match entry.activity {
+                    StandaloneTerminalActivity::Working => Some(SessionActivity::Running),
+                    StandaloneTerminalActivity::WaitingOnPerson { .. } => {
+                        Some(SessionActivity::Waiting)
+                    }
+                    StandaloneTerminalActivity::Idle => Some(SessionActivity::Idle),
+                    StandaloneTerminalActivity::Reported { .. } => None,
+                };
+            }
+            publish(Some(snapshot));
+        }
+    }
+
+    async fn activity_in(
+        &self,
+        place: Option<&WslPlace>,
+        folder: &Path,
+    ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
+        let _one_read = self.standalone_list.lock().await;
+        let home = terminal_homes(&self.sources)
+            .await?
+            .into_iter()
+            .find(|home| home.place() == place && home.config_folder() == folder)
+            .ok_or_else(|| {
+                internal(io::Error::other(
+                    "Claude's original configuration is unavailable",
+                ))
+            })?;
+        read_standalone_sessions(
+            &self.sources,
+            &[home],
+            &self.launcher,
+            ListPurpose::Activity,
+        )
+        .await
+    }
+}

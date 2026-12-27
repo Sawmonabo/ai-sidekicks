@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,7 +25,7 @@ use sidekicks_provider::driver::import::terminal::{
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageReceipt, SessionWaitEnd, TerminalSessionQueries, TerminalTurn, WriterRead,
-    conversation_reference,
+    WriterSnapshot, conversation_reference,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
@@ -32,7 +33,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use tokio_util::sync::CancellationToken;
 
 use super::distribution::terminal_homes;
-use super::{read_standalone_sessions, registry_environment};
+use super::{ListPurpose, read_standalone_sessions, registry_environment};
 use crate::inbox::deliver::{ClaudeInboxDeliveryError, request_idle_notice};
 use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
@@ -63,6 +64,15 @@ impl TerminalSessionQueries for ClaudeDriver {
                 .bound_home(&binding.spawn_config.provider_account_id, None)
                 .ok(),
         }
+    }
+
+    fn observe_writers(
+        self: Arc<Self>,
+        place: Option<WslPlace>,
+        home: PathBuf,
+        publish: Arc<dyn Fn(WriterSnapshot) + Send + Sync>,
+    ) -> Option<BoxFuture<'static, ()>> {
+        Some(Box::pin(self.follow_writers(place, home, publish)))
     }
 
     fn conversation_writer<'read>(
@@ -369,10 +379,15 @@ impl ClaudeDriver {
     ) -> Result<Option<TerminalEntry>, DriverError> {
         let _one_read = self.standalone_list.lock().await;
         let homes = terminal_homes(&self.sources).await?;
-        let mut entries = read_standalone_sessions(&self.sources, &homes, &self.launcher)
-            .await?
-            .into_iter()
-            .filter(|entry| entry.reference.text().as_str() == reference);
+        let mut entries = read_standalone_sessions(
+            &self.sources,
+            &homes,
+            &self.launcher,
+            ListPurpose::Directory,
+        )
+        .await?
+        .into_iter()
+        .filter(|entry| entry.reference.text().as_str() == reference);
         let listed = entries.next();
         if entries.next().is_some() {
             return Err(gone());

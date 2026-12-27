@@ -788,6 +788,8 @@ impl DaemonProcess {
             .start();
         self.session_attachments =
             Some(start_session_attachments(session, &followers, binding_cursors).await?);
+        let directory = &session_messages.directory;
+        directory.follow_writers(session, &followers, self.work_stop.clone());
         let repo = self
             .repo
             .as_ref()

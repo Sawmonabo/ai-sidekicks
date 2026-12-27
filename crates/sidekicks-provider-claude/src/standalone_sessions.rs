@@ -3,13 +3,14 @@
 //! with each session's status, what it waits on and a background job's state in Claude Code's
 //! words. Only processes started by this daemon are left out.
 //! The session directory joins saved conversations to a terminal in their original home.
-//! Budget: the list is read only when the session directory is read, by `session_list`,
-//! `session_search` and `session_read` and by the send hook's check of a target name, never on a
-//! timer. A read runs one list process per registry home, one after another, and the driver runs
+//! The directory and independent writer watch share the list. The watch asks only for a
+//! home whose external membership or activity changed, never on a timer. A read runs
+//! one list process per registry home, one after another, and the driver runs
 //! one read at a time, so at most one list process runs, at about 0.08 s and 98 MB at its peak,
 //! each ended past 10 s and none left running.
 
 mod distribution;
+mod observer;
 mod ownership;
 mod queries;
 
@@ -54,7 +55,13 @@ impl ClaudeDriver {
     ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
         let _one_read = self.standalone_list.lock().await;
         let homes = distribution::terminal_homes(&self.sources).await?;
-        read_standalone_sessions(&self.sources, &homes, &self.launcher).await
+        read_standalone_sessions(
+            &self.sources,
+            &homes,
+            &self.launcher,
+            ListPurpose::Directory,
+        )
+        .await
     }
 }
 
@@ -121,17 +128,24 @@ enum ClaudeAgentsListError {
     NotTheList { words: String },
 }
 
+#[derive(Clone, Copy)]
+enum ListPurpose {
+    Directory,
+    Activity,
+}
+
 /// The sessions Claude Code lists in each of `homes`, in the homes' order and the list's own,
 /// each named by its session id, one with none left out as nothing could address it. A session
 /// whose process `launcher` started is left out. Fails as a home's list cannot be run or read.
-pub(crate) async fn read_standalone_sessions(
+async fn read_standalone_sessions(
     sources: &ClaudeSpawnSources,
     homes: &[ClaudeRegistryHome],
     launcher: &ClaudeProcessLauncher,
+    purpose: ListPurpose,
 ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
     let mut sessions = Vec::new();
     for home in homes {
-        let rows = list_claude_agents(sources, home)
+        let rows = list_claude_agents(sources, home, purpose)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         // A process started before Claude Code listed it is among these.
@@ -149,8 +163,14 @@ pub(crate) async fn read_standalone_sessions(
 async fn list_claude_agents(
     sources: &ClaudeSpawnSources,
     home: &ClaudeRegistryHome,
+    purpose: ListPurpose,
 ) -> Result<Vec<ClaudeAgentsListRow>, ClaudeAgentsListError> {
-    match tokio::time::timeout(CLAUDE_AGENTS_LIST_TIMEOUT, run_claude_agents(sources, home)).await {
+    match tokio::time::timeout(
+        CLAUDE_AGENTS_LIST_TIMEOUT,
+        run_claude_agents(sources, home, purpose),
+    )
+    .await
+    {
         Ok(listed) => listed,
         Err(_elapsed) => Err(ClaudeAgentsListError::PastTimeBound),
     }
@@ -204,12 +224,14 @@ async fn registry_environment<'home>(
 async fn run_claude_agents(
     sources: &ClaudeSpawnSources,
     home: &ClaudeRegistryHome,
+    purpose: ListPurpose,
 ) -> Result<Vec<ClaudeAgentsListRow>, ClaudeAgentsListError> {
     let (mut environment, account_home) = registry_environment(sources, home)
         .await
         .map_err(ClaudeAgentsListError::Build)?;
-    // The terminal question goes through the shared launcher, which hands over its own home.
-    if let Some(folder) = account_home
+    // Watching activity must leave the active profile and its setup alone.
+    if matches!(purpose, ListPurpose::Directory)
+        && let Some(folder) = account_home
         && home.place().is_none()
     {
         sources

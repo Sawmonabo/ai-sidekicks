@@ -3,7 +3,7 @@
 //! them or they run on their own, and the one resolution of a name or id a model passes to the
 //! session it names.
 //!
-//! The directory keeps nothing between lookups: each lookup reads the sessions' rows, every
+//! The list follows writer changes separately. Each lookup reads the sessions' rows, every
 //! driver's terminal sessions and this computer's name as they are then, so a session started or
 //! renamed, a terminal that left or a computer renamed since the daemon started is seen, and a
 //! restart has nothing to rebuild.
@@ -26,7 +26,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, SessionDirectoryLookup};
-use sidekicks_session::run::stored_leg::read_lead_binding_on;
+use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding_on};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -40,8 +40,9 @@ use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_f
 use sidekicks_workspace::wsl::distribution_place;
 
 mod identity;
+mod ownership;
 pub(crate) use identity::resolve_session_reference;
-use identity::{Conversation, join_conversations};
+use identity::{Conversation, ConversationHome, join_conversations};
 
 /// The word `session_update` and `session_group` read as the calling session.
 const THIS_SESSION: &str = "this";
@@ -164,6 +165,9 @@ pub(crate) enum SessionDirectoryError {
     /// The execution place of a saved conversation could not be read.
     #[error(transparent)]
     Folder(#[from] WorkingFolderReadError),
+    /// The lead's native conversation could not be located.
+    #[error("the lead's original configuration home is unavailable")]
+    MissingHome,
     /// This machine's row could not be read.
     #[error(transparent)]
     LocalMachine(#[from] LocalMachineError),
@@ -178,6 +182,11 @@ struct DriverTerminalSessions<'registry> {
     provider: &'registry ProviderId,
     in_service: Result<Vec<SharedTerminalSession>, DriverError>,
     standalone: Result<Vec<StandaloneTerminalSession>, DriverError>,
+}
+
+struct SavedLead {
+    snapshot: LeadBinding,
+    scope: Option<(Conversation, ConversationHome)>,
 }
 
 // One hosted session's directory facts as its row and its lead's binding give them.
@@ -387,10 +396,33 @@ impl SessionDirectory {
         .await
     }
 
+    fn saved_lead(
+        reader: &rusqlite::Connection,
+        id: SessionId,
+        providers: &ProviderRegistry,
+        damage: &DamagedFromSequenceReader,
+    ) -> Result<Option<SavedLead>, SessionDirectoryError> {
+        let bound = session_read_bound(damage, &id, None);
+        let Some(snapshot) = read_lead_binding_on(reader, &id, bound, None, true)? else {
+            return Ok(None);
+        };
+        let scope = if let Some(binding) = &snapshot.binding {
+            let folder = read_working_folder(reader, &id)?;
+            Conversation::of_binding(
+                providers,
+                binding,
+                distribution_place(folder.place.as_ref()),
+            )
+        } else {
+            None
+        };
+        Ok(Some(SavedLead { snapshot, scope }))
+    }
+
     // The hosted sessions with a lead, each with its lead's provider and model, in one read.
     async fn read_hosted_sessions(&self) -> Result<Vec<HostedSession>, SessionDirectoryError> {
         let providers = Arc::clone(&self.providers);
-        let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
+        let damage = Arc::clone(&self.read_damaged_from_sequence);
         self.pool
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
@@ -408,22 +440,13 @@ impl SessionDirectory {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut sessions = Vec::with_capacity(rows.len());
                 for (id, name, state, project) in rows {
-                    let read_bound = session_read_bound(&*read_damaged_from_sequence, &id, None);
-                    let Some(snapshot) = read_lead_binding_on(reader, &id, read_bound, None, true)?
+                    let Some(SavedLead { snapshot, scope }) =
+                        Self::saved_lead(reader, id, &providers, &*damage)?
                     else {
                         continue;
                     };
                     let lead = snapshot.lead;
-                    let conversation = if let Some(binding) = &snapshot.binding {
-                        let folder = read_working_folder(reader, &id)?;
-                        Conversation::of_binding(
-                            &providers,
-                            binding,
-                            distribution_place(folder.place.as_ref()),
-                        )
-                    } else {
-                        None
-                    };
+                    let conversation = scope.map(|(conversation, _)| conversation);
                     sessions.push(HostedSession {
                         id,
                         owner_unverified: snapshot.binding.is_some() && conversation.is_none(),

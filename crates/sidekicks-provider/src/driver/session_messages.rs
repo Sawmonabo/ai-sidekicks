@@ -3,8 +3,10 @@
 //! cases a wait is worded in.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::directory::ConversationStatus;
 use sidekicks_contracts::session::id::SessionId;
 pub use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
 use sidekicks_contracts::session::ownership::ConversationWriter;
@@ -227,11 +230,26 @@ pub fn require_desktop_writer(
         .with_detail(serde_json::json!({"sessionId":session_id,"writer":writer})))
 }
 
+/// The independent writers in one home by conversation reference. A missing
+/// snapshot means that the watch could not establish who is present.
+pub type WriterSnapshot = Option<HashMap<SessionId, ConversationStatus>>;
+
 /// A question on a copy of a terminal conversation and a read of its turn after a restart.
 pub trait TerminalSessionQueries {
     /// The configuration folder that holds a saved conversation. A binding with unreadable
     /// recovery data cannot be matched to a terminal by its native id alone.
     fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf>;
+
+    /// Keep a shared list current without authorizing a write from a cached observation.
+    /// Drivers whose service already owns the conversation need no independent watch.
+    fn observe_writers(
+        self: Arc<Self>,
+        _place: Option<WslPlace>,
+        _home: PathBuf,
+        _publish: Arc<dyn Fn(WriterSnapshot) + Send + Sync>,
+    ) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
 
     /// Check for a writer independent of the app's session. Shared-service drivers
     /// serialize writes inside that service.

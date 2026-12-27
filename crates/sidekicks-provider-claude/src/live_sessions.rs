@@ -3,17 +3,18 @@
 //! supported answer gives: delivery to a session typed in a terminal finds its socket by its
 //! `sessionId`, and the send hook judges a target by the `name`, socket and `hostSessionId` each
 //! running session's entry holds. The list of those sessions is Claude Code's own
-//! `claude agents --json`. The
-//! registry is Claude Code's, written while the daemon reads it and shaped by its version, so it
-//! is read at each call, never cached or watched, every field is optional, and a file that cannot
-//! be read still says a session is running there.
+//! `claude agents --json`. Claude can rewrite the registry during a read. Each
+//! lookup reads it afresh. Watches only invalidate an earlier reading. Fields are
+//! optional, and an unreadable file can still belong to a running session.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
@@ -34,6 +35,7 @@ use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_workspace::file_watch::{FileWatch, FileWatchNotice, WalkFilter, WatchedRoot};
 
 use crate::DESCRIPTOR;
 use crate::inbox::distribution::GuestTerminal;
@@ -94,26 +96,14 @@ pub(crate) async fn conversation_writer(
 ) -> io::Result<ConversationWriter> {
     let mut ended: Option<ProcessRecord> = None;
     loop {
-        let files = match list_registry_files(&folder.join(REGISTRY_FOLDER)).await {
-            Ok(files) => files,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ConversationWriter::Available);
-            }
-            Err(error) => return Err(error),
-        };
+        let files = registry_files(&folder.join(REGISTRY_FOLDER)).await?;
         let mut external = None;
         for (process_id, file) in files {
             let session = read_registry_file(process_id, file.clone()).await;
             if session.session_id.as_deref().is_some_and(|id| id != native) {
                 continue;
             }
-            let Some(candidate) = run_on_blocking_thread(move || pin_live_process(process_id))
-                .await
-                .map_err(io::Error::from)?
-            else {
-                continue;
-            };
-            let Some(process) = candidate.record()? else {
+            let Some((candidate, process)) = pin_writer(process_id).await? else {
                 continue;
             };
             if ended
@@ -425,6 +415,118 @@ async fn resolve_socket(
     Ok(Some(resolved.join(name)))
 }
 
+/// Only enough information to invalidate a saved conversation and request the
+/// provider's current activity. Never grants permission to write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RegistryMember {
+    /// Process in the execution place that owns this registry.
+    pub(crate) pid: u32,
+    /// A missing id leaves its identity unknown.
+    pub(crate) native: Option<String>,
+    /// A registry rewrite can mean a change in activity even with the same id.
+    modified: Option<SystemTime>,
+    /// A reused process number is a different writer.
+    process: ProcessRecord,
+}
+
+/// One filtered watch per configuration home in the place running Claude.
+/// Also observe process exits, since a crash can leave the last registry file behind.
+pub(crate) struct RegistryWatch {
+    registry: PathBuf,
+    files: FileWatch,
+    live: Option<Vec<PinnedProcess>>,
+}
+
+impl RegistryWatch {
+    /// Arm before taking the first snapshot. The sessions folder may not yet exist.
+    pub(crate) async fn open(home: PathBuf) -> io::Result<Self> {
+        let root = WatchedRoot {
+            path: home.clone(),
+            filter: WalkFilter::new(|path| {
+                path.as_os_str().is_empty()
+                    || path.strip_prefix(REGISTRY_FOLDER).is_ok_and(|entry| {
+                        entry.as_os_str().is_empty()
+                            || (entry.components().count() == 1 && registry_pid(entry).is_some())
+                    })
+            }),
+        };
+        let (files, _) = <FileWatch>::start(vec![root])
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            registry: home.join(REGISTRY_FOLDER),
+            files,
+            live: None,
+        })
+    }
+
+    /// Read once at startup and again after a coalesced file change or a pinned exit.
+    pub(crate) async fn next(&mut self) -> io::Result<Vec<RegistryMember>> {
+        if let Some(live) = self.live.as_ref() {
+            let mut exits = live
+                .iter()
+                .map(PinnedProcess::wait_for_end)
+                .collect::<FuturesUnordered<_>>();
+            tokio::select! {
+                notice = self.files.next_notice() => match notice {
+                    Some(FileWatchNotice::Changed(_) | FileWatchNotice::Incomplete) => {}
+                    Some(FileWatchNotice::Failed(error)) => return Err(io::Error::other(error)),
+                    None => return Err(io::Error::other("Claude's session watch is unavailable")),
+                },
+                Some(exit) = exits.next() => exit?,
+            }
+        }
+        let files = registry_files(&self.registry).await?;
+        let mut members = Vec::new();
+        let mut live = Vec::new();
+        for (pid, path) in files {
+            let Some((owner, process)) = pin_writer(pid).await? else {
+                continue;
+            };
+            let modified = tokio::fs::metadata(&path)
+                .await
+                .ok()
+                .and_then(|metadata| metadata.modified().ok());
+            let session = read_registry_file(pid, path).await;
+            members.push(RegistryMember {
+                pid,
+                native: session.session_id,
+                modified,
+                process,
+            });
+            live.push(owner);
+        }
+        members.sort_unstable_by_key(|member| member.pid);
+        self.live = Some(live);
+        Ok(members)
+    }
+}
+
+async fn pin_writer(pid: u32) -> io::Result<Option<(PinnedProcess, ProcessRecord)>> {
+    run_on_blocking_thread(move || {
+        let Some(owner) = pin_live_process(pid)? else {
+            return Ok(None);
+        };
+        Ok(owner.record()?.map(|process| (owner, process)))
+    })
+    .await
+    .map_err(io::Error::from)
+}
+
+async fn registry_files(registry: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
+    match list_registry_files(registry).await {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+fn registry_pid(path: &Path) -> Option<u32> {
+    if path.extension()?.to_str()? != REGISTRY_FILE_EXTENSION {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
 // Each `<pid>.json` file in `registry` with its process id; the key files beside them are never
 // opened.
 async fn list_registry_files(registry: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
@@ -432,16 +534,7 @@ async fn list_registry_files(registry: &Path) -> io::Result<Vec<(u32, PathBuf)>>
     let mut files = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str())
-            != Some(REGISTRY_FILE_EXTENSION)
-        {
-            continue;
-        }
-        let process_id = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.parse::<u32>().ok());
-        if let Some(process_id) = process_id {
+        if let Some(process_id) = registry_pid(&path) {
             files.push((process_id, path));
         }
     }

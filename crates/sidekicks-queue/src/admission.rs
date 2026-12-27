@@ -408,7 +408,7 @@ impl QueueAdmission {
     }
 
     /// Tells what waits on `session_id`'s runs that one of them, or its provider process, changed.
-    pub(crate) fn note_run_change(&self, session_id: SessionId) {
+    pub fn note_run_change(&self, session_id: SessionId) {
         self.run_changes.raise(session_id);
     }
 

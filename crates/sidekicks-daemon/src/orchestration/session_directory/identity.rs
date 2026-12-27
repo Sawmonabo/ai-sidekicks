@@ -2,10 +2,12 @@
 //! A provider id joins two listings only inside the original home and execution place.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_agent::tools::session::errors::{SharedNameHolder, shared_name};
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_messages::{
@@ -18,9 +20,16 @@ use super::{
     caller_unlisted,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ConversationHome {
+    pub(super) provider: ProviderId,
+    pub(super) place: Option<WslPlace>,
+    pub(super) folder: PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Conversation {
-    reference: SessionId,
+    pub(super) reference: SessionId,
     native: String,
     terminal_name: Option<String>,
 }
@@ -38,14 +47,21 @@ impl Conversation {
         providers: &ProviderRegistry,
         binding: &RuntimeBinding,
         place: Option<&WslPlace>,
-    ) -> Option<Self> {
+    ) -> Option<(Self, ConversationHome)> {
         let native = binding.resume_handle.as_ref()?;
         let home = providers
             .lookup(&binding.provider_name)
             .ok()?
             .conversation_home(binding)?;
         let reference = conversation_reference(&binding.provider_name, place, &home, native);
-        Some(Self::new(reference, native.clone()))
+        Some((
+            Self::new(reference, native.clone()),
+            ConversationHome {
+                provider: binding.provider_name.clone(),
+                place: place.cloned(),
+                folder: home,
+            },
+        ))
     }
 }
 

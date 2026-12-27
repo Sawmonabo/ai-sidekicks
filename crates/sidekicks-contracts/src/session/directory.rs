@@ -29,6 +29,7 @@ use crate::session::methods::{
     SessionEventSubscribeRequest, SessionPendingWorkingFolder, SessionState, SessionStreamFrame,
 };
 use crate::session::name::SESSION_NAME_MAX_LEN;
+use crate::session::ownership::ConversationWriter;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
 use crate::wire::instant::WireInstant;
@@ -146,6 +147,22 @@ pub enum SessionListDamage {
     },
 }
 
+/// Independent ownership, including an idle terminal, leaves desktop activity unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationStatus {
+    /// Whether another writer holds the conversation or ownership is uncertain.
+    pub writer: ConversationWriter,
+    /// Present only for work, a wait or idleness reported by the independent client.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionActivity")]
+    pub activity: Option<SessionActivity>,
+}
+
 /// Declares one arm of [`SessionListEntry`]: the members every row draws, then the arm's own.
 macro_rules! session_list_entry_arm {
     ($(#[$attribute:meta])+ pub struct $name:ident { $($arm:tt)* }) => {
@@ -196,6 +213,10 @@ macro_rules! session_list_entry_arm {
             #[schemars(with = "SessionListDamage")]
             #[garde(dive)]
             pub history_damage: Option<Box<SessionListDamage>>,
+            /// Present while desktop submissions to the same conversation must wait.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "ConversationStatus")]
+            pub conversation: Option<ConversationStatus>,
             /// The row's state word.
             pub activity: SessionActivity,
             /// When the daemon last published `activity`.
@@ -708,6 +729,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionExchange>(),
         Definition::read::<SessionListGroup>(),
         Definition::read::<SessionListDamage>(),
+        Definition::read::<ConversationStatus>(),
         Definition::read::<SessionListEntry>(),
         Definition::read::<SessionSubscribeResponse>(),
         Definition::read::<SessionListChange>(),

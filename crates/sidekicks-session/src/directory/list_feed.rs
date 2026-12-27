@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::session::directory::{
-    SESSION_ACTIVITY_RENEW_INTERVAL_MS, SessionActivity, SessionListDamage, SessionListEntry,
+    ConversationStatus, SESSION_ACTIVITY_RENEW_INTERVAL_MS, SessionActivity, SessionListDamage,
+    SessionListEntry,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -224,6 +225,27 @@ impl SessionListFeed {
             _tasks: tasks,
         });
         Ok(self.join_open_list().expect("the list just stored is open"))
+    }
+
+    /// Publish a change in the independent client's hold to every open window.
+    /// Returns whether the session needs to reconsider parked work.
+    pub fn set_conversation_status(
+        &self,
+        id: SessionId,
+        status: Option<ConversationStatus>,
+    ) -> bool {
+        let previous = {
+            let mut conversations = lock(&self.row_sql.conversations);
+            match status {
+                Some(value) => conversations.insert(id, value),
+                None => conversations.remove(&id),
+            }
+        };
+        if previous == status {
+            return false;
+        }
+        self.refresh([id]);
+        previous.map(|value| value.writer) != status.map(|value| value.writer)
     }
 
     /// Wakes a projection reader when a list write committed without a session event.
