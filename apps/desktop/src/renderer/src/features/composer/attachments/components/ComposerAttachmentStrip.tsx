@@ -224,6 +224,7 @@ function RefusalLine(props: {
       element="p"
       className="meridian-composer-attachment__remedy"
       words={line}
+      attempt={refusal}
       politeness="assertive"
     >
       {line}

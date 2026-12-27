@@ -17,6 +17,7 @@ import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
@@ -194,7 +195,14 @@ export class ComposerStaging {
     if (includeRefusals && (refusals.length > 0 || pickerRefusal !== undefined)) {
       destination.#publish({
         ...destination.#snapshot,
-        refusals: [...destination.#snapshot.refusals, ...refusals],
+        refusals: [
+          ...new Map(
+            [...destination.#snapshot.refusals, ...refusals].map((line) => [
+              line.clientStagingId,
+              line,
+            ]),
+          ).values(),
+        ],
         pickerRefusal: pickerRefusal ?? destination.#snapshot.pickerRefusal,
         pickCount: pickCount ?? destination.#snapshot.pickCount,
       });
@@ -350,6 +358,7 @@ export class ComposerStaging {
   /** A draft subscription may have landed the same replacement before the cover reply. */
   public replaceFile(previous: ArtifactId, replacement: SessionAttachmentSummary): void {
     const { extras, files } = this.#heldDraft.snapshot();
+    this.#setRemoval({ kind: "staged", artifactId: previous });
     if (!extras.attachments?.includes(previous)) return;
     const attachments = [
       ...new Set(extras.attachments.map((id) => (id === previous ? replacement.artifactId : id))),
@@ -383,6 +392,7 @@ export class ComposerStaging {
     }
     this.#heldDraft.removeFile(artifactId);
     if (belongsToQueue) {
+      this.#setRemoval({ kind: "staged", artifactId });
       return;
     }
     this.#remove(file, () => this.#heldDraft.addFiles([file]));
@@ -434,25 +444,31 @@ export class ComposerStaging {
     this.#withdraw({ kind: "staged", artifactId: file.artifactId }, attachmentName(file), restore);
   }
 
+  #setRemoval(target: RemovalTarget, failure?: Omit<StagingRefusalLine, "clientStagingId">): void {
+    const key = removalKey(target);
+    const refusals = this.#snapshot.refusals.filter((line) => line.clientStagingId !== key);
+    if (failure) refusals.push({ ...failure, clientStagingId: key });
+    else if (refusals.length === this.#snapshot.refusals.length) return;
+    this.#publish({ ...this.#snapshot, refusals });
+  }
+
   #withdraw(target: RemovalTarget, name: string, restore?: () => void): void {
     void this.#calls?.remove(target).then((reply) => {
-      if (reply.status !== "refused") return;
       const destination = this.#destination ?? this;
+      if (reply.status !== "refused") {
+        destination.#setRemoval(target);
+        return;
+      }
       const putBack = destination === this ? restore : undefined;
       putBack?.();
-      destination.#publish({
-        ...destination.#snapshot,
-        refusals: [
-          ...destination.#snapshot.refusals,
-          {
-            clientStagingId: target.kind === "staged" ? target.artifactId : target.clientStagingId,
-            name,
-            cause: refusalOf(reply.refusal),
-            retry: undefined,
-            removing: true,
-            ...(putBack === undefined ? { retryRemoval: () => this.#withdraw(target, name) } : {}),
-          },
-        ],
+      destination.#setRemoval(target, {
+        name,
+        cause: refusalOf(reply.refusal),
+        retry: undefined,
+        removing: true,
+        ...(putBack === undefined
+          ? { retryRemoval: () => destination.#withdraw(target, name) }
+          : {}),
       });
     });
   }
@@ -788,6 +804,14 @@ function causeOf(
           return { kind: "ownWords", words: cause.detail };
       }
   }
+}
+
+// Artifact ids and pending ids can have the same text. Neither is a copy refusal.
+function removalKey(target: RemovalTarget): string {
+  return structuralKey([
+    target.kind,
+    target.kind === "staged" ? target.artifactId : target.clientStagingId,
+  ]);
 }
 
 function isCopyFailure(cause: SessionAttachmentRefusalCause): boolean {
