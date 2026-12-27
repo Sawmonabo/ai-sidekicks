@@ -31,7 +31,8 @@ import {
 } from "./client/process.js";
 import { DaemonLink } from "./link/status.js";
 import type { ServiceExit, StartedService } from "./service/start.js";
-import { DaemonSupervisor, type DaemonSupervisorOptions } from "./supervisor.js";
+import { DaemonSupervisor } from "./supervisor.js";
+import type { DaemonSupervisorOptions } from "./service/supervision.js";
 
 /** The process id of the service the supervisor finds running. */
 export const FOUND_SERVICE_PROCESS_ID = 3000;

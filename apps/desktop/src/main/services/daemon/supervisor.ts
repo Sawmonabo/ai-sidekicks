@@ -24,7 +24,6 @@ import type {
   MainProcessState,
   ServiceCannotStop,
 } from "#shared/daemon/status-topic.js";
-import type { LoginAgent } from "#main/operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import {
@@ -32,7 +31,6 @@ import {
   DaemonRefusal,
   type ClientHelperConnectOutcome,
   type ClientHelperListener,
-  type ClientHelperProcess,
 } from "./client/process.js";
 import type { ClientHelperHandshake, ClientHelperLinkState } from "./client/messages.js";
 import {
@@ -48,51 +46,11 @@ import {
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
 import { flushService } from "./quit-flush.js";
 import { ServiceStatus, type SupervisorPhase } from "./service/status.js";
-import type { OfflineBackups } from "./service/backups.js";
+import type { DaemonSupervisorOptions, ServiceEndingMethod } from "./service/supervision.js";
+import { waitForIdle, type IdleRestart } from "./service/idle-restart.js";
 import { describeExit, type StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
-
-/** What the supervisor reaches the service through, and where it records what went wrong. */
-export interface DaemonSupervisorOptions {
-  readonly backups: OfflineBackups;
-  readonly loginAgent?: LoginAgent | undefined;
-  /** Where the supervisor publishes the service's state and the connected client. */
-  readonly link: DaemonLink;
-  /** The one client connection, process identity reads and shutdown. */
-  readonly helper: Pick<
-    ClientHelperProcess,
-    | "connect"
-    | "closeLink"
-    | "dispose"
-    | "listen"
-    | "call"
-    | "subscribe"
-    | "facts"
-    | "readServiceStatus"
-    | "wasStopped"
-    | "whileSignedOut"
-    | "endDaemon"
-    | "endDaemonProcess"
-    | "waitForDaemonErase"
-    | "readProcessIdentity"
-  >;
-  /** Recheck before spawning after a scheduler lookup. External management omits this operation. */
-  readonly startService:
-    | ((canStart: () => boolean) => Promise<StartedService | undefined>)
-    | undefined;
-  /** Verify the preceding erase has been acknowledged before sending another. */
-  readonly prepareErase: () => Promise<void>;
-  /** Reopen for profile cleanup only once the erasing service has exited. */
-  readonly finishErase: (
-    result: DaemonDataEraseResponse | undefined,
-    serviceExit: Promise<void>,
-  ) => Promise<void>;
-  readonly log: Pick<MainDiagnosticLog, "write">;
-}
-
-/** The person's two requests that end the service's work. */
-export type ServiceEndingMethod = "daemon.stop" | "daemon.restart";
 
 /** Main's supervisor of the background service. */
 export class DaemonSupervisor implements ClientHelperListener {
@@ -104,7 +62,8 @@ export class DaemonSupervisor implements ClientHelperListener {
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
   #startingLink: OpeningLink | undefined;
-  #isRestoring = false;
+  #maintenance: "erase" | "restore" | "update" | undefined;
+  #withdrawRestart: AbortController | undefined;
   /** The service this app started last, while it has not been seen to exit. */
   #startedService: StartedService | undefined;
   /** An ending under way; the next start waits it out, so the service can take the data folder. */
@@ -115,7 +74,6 @@ export class DaemonSupervisor implements ClientHelperListener {
   /** Whether a link has been lost since the service last answered, so starts read as a return. */
   #isBringingBack = false;
   #isStopRequested = false;
-  #isErasing = false;
   #unwatchLogin: (() => void) | undefined;
   /** Why the service cannot start, as its status file or the last connect's failure said. */
   #cannotStart: MainProcessState["cannotStart"];
@@ -126,8 +84,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#log.write({ level: "warning", source: LOG_SOURCE, message });
   };
 
-  readonly #canRefresh = (): boolean =>
-    !this.#isLettingGo() && !this.#isErasing && !this.#isRestoring && !this.#ending;
+  readonly #canRefresh = (): boolean => !this.#isLettingGo() && !this.#maintenance && !this.#ending;
 
   public constructor(options: DaemonSupervisorOptions) {
     this.#options = options;
@@ -178,7 +135,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     backup: BackupListEntry,
     offlineFolder?: string | null,
   ): Promise<DaemonBackupRestoredPayload> {
-    if (this.#isRestoring || this.#isErasing || this.#ending !== undefined) {
+    if (this.#maintenance || this.#ending !== undefined) {
       throw new Error("The background service is already stopping or replacing its data.");
     }
     if (this.#phase !== "linked" && this.#phase !== "degraded" && this.#phase !== "stopped") {
@@ -191,7 +148,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     ) {
       throw new Error("The background service changed. Choose a backup again.");
     }
-    this.#isRestoring = true;
+    this.#maintenance = "restore";
     let shouldRestart = false;
     try {
       // An explicit offline restore starts the replacement even after a prior Stop.
@@ -223,7 +180,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       shouldRestart = true;
       return restored;
     } finally {
-      this.#isRestoring = false;
+      this.#maintenance = undefined;
       if (shouldRestart || (current !== undefined && this.#current === undefined))
         this.#startNow(false);
     }
@@ -235,7 +192,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   #startNow(freshStart: boolean): void {
-    if (this.#isErasing || this.#isRestoring) return;
+    if (this.#maintenance) return;
     if (this.#phase === "starting" || this.#phase === "linked" || this.#isLettingGo()) {
       return;
     }
@@ -271,7 +228,8 @@ export class DaemonSupervisor implements ClientHelperListener {
     const identity = this.#current?.identity;
     this.#helper.closeLink();
     if (
-      !this.#isErasing &&
+      this.#maintenance !== "erase" &&
+      this.#maintenance !== "update" &&
       this.#options.startService !== undefined &&
       identity !== undefined &&
       this.#ending === undefined
@@ -298,27 +256,59 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** Stop or restart the service. Reject with a DaemonRefusal if the ending fails. */
   public async endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
-    if (this.#isErasing || this.#isRestoring) {
-      throw new Error("The service is already replacing its data.");
+    if (this.#maintenance) {
+      throw new Error("The service is already updating or replacing its data.");
     }
     return this.#endService(method);
+  }
+
+  /** Keep admission open until the daemon closes it. Only install after that same process exits. */
+  public async restartWhenIdle(request: IdleRestart): Promise<boolean> {
+    const identity = this.#connectedIdentity();
+    if (!identity || this.#maintenance || this.#ending) throw new Error(NOT_CONNECTED_MESSAGE);
+    this.#maintenance = "update";
+    this.#withdrawRestart = new AbortController();
+    let handedOff = false;
+    try {
+      const signal = AbortSignal.any([request.signal, this.#withdrawRestart.signal]);
+      if (!(await waitForIdle(this.#helper, this.#link, identity, signal, request.onFrame)))
+        return false;
+      this.#helper.closeLink();
+      this.#linkLost();
+      const drained = this.#helper.endDaemonProcess(identity, "idleRestart").then((outcome) => {
+        if (outcome.end === undefined) throw new DaemonRefusal(outcome.error as JsonRpcError);
+      });
+      this.#trackEnding(drained);
+      await drained;
+      if (this.#isLettingGo()) return false;
+      await request.install();
+      handedOff = true;
+      return true;
+    } finally {
+      this.#withdrawRestart = undefined;
+      if (!handedOff) {
+        this.#maintenance = undefined;
+        if (!this.#current) this.#startNow(false);
+        else if (this.#current.isReconnecting) this.#endingFailed();
+      }
+    }
   }
 
   /** Wait for the erase's own shutdown. Killing a disconnected service could interrupt deletion. */
   public async requestErase(): Promise<DaemonDataEraseResponse> {
     const identity = this.#connectedIdentity();
     if (identity === undefined) throw new Error(NOT_CONNECTED_MESSAGE);
-    if (this.#isErasing || this.#isRestoring || this.#ending !== undefined) {
+    if (this.#maintenance || this.#ending !== undefined) {
       throw new Error("The service is already stopping or replacing its data.");
     }
-    this.#isErasing = true;
+    this.#maintenance = "erase";
     try {
       await this.#options.prepareErase();
       if (this.#connectedIdentity() !== identity) {
         throw new Error("The background service changed before the erase. Try again.");
       }
     } catch (failure) {
-      this.#isErasing = false;
+      this.#maintenance = undefined;
       if (this.#current === undefined) this.#startNow(false);
       throw failure;
     }
@@ -329,7 +319,7 @@ export class DaemonSupervisor implements ClientHelperListener {
           (result) => this.#options.finishErase(result, this.#helper.waitForDaemonErase(identity)),
           (failure: unknown) => {
             if (failure instanceof DaemonRefusal && !mayHaveLostReply(failure.refusal)) {
-              this.#isErasing = false;
+              this.#maintenance = undefined;
               if (this.#current === undefined) this.#startNow(false);
               return;
             }
@@ -338,7 +328,7 @@ export class DaemonSupervisor implements ClientHelperListener {
           },
         )
         .finally(() => {
-          this.#isErasing = false;
+          this.#maintenance = undefined;
         }),
     );
     try {
@@ -368,9 +358,10 @@ export class DaemonSupervisor implements ClientHelperListener {
    */
   public async flushAtQuit(): Promise<void> {
     this.#phase = "quitting";
+    this.#withdrawRestart?.abort();
     this.#clearRetry();
     try {
-      if (this.#current !== undefined && !this.#isErasing) {
+      if (this.#current !== undefined && this.#maintenance !== "erase") {
         await flushService(this.#helper);
       }
     } finally {
@@ -388,6 +379,7 @@ export class DaemonSupervisor implements ClientHelperListener {
    */
   public dispose(): Promise<void> {
     this.#phase = "disposed";
+    this.#withdrawRestart?.abort();
     this.#unwatchLogin?.();
     this.#clearRetry();
     this.#current = undefined;
@@ -406,7 +398,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     // Explicit Restart resumes from the observation made now. A later Stop
     // must still prevent replacement after the ending finishes.
     const ending = isStop
-      ? this.#helper.endDaemon("stop", this.#isRestoring ? "restore" : undefined)
+      ? this.#helper.endDaemon("stop", this.#maintenance === "restore" ? "restore" : undefined)
       : this.#helper.wasStopped(true).then(() => this.#helper.endDaemon("restart"));
     this.#trackEnding(ending.then(() => undefined));
     let outcome: DaemonEndingOutcome;
@@ -635,8 +627,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       this.#current === current &&
       this.#options.startService !== undefined &&
       !this.#isStopRequested &&
-      !this.#isErasing &&
-      !this.#isRestoring &&
+      !this.#maintenance &&
       this.#ending === undefined
     );
   }
@@ -724,7 +715,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#isLettingGo()) {
       return;
     }
-    if (this.#isStopRequested || this.#isErasing || this.#isRestoring) {
+    if (this.#isStopRequested || this.#maintenance) {
       this.#phase = "stopped";
       this.#link.detach(this.#stateOf({ kind: "stopped" }));
       return;
@@ -768,7 +759,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   /** The helper's ending of the process `identity` names; an ending that failed is logged. */
   async #endingOf(identity: ProcessIdentity): Promise<void> {
     if (await this.#helper.wasStopped()) return;
-    const outcome = await this.#helper.endDaemonProcess(identity);
+    const outcome = await this.#helper.endDaemonProcess(identity, "unresponsive");
     if (outcome.error !== undefined) {
       this.#logEndingFailure((outcome.error as JsonRpcError).message);
     }

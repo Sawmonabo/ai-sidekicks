@@ -358,12 +358,15 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   /**
-   * End the service process `identity` names at once, as one whose link died or that never
-   * answered: the terminate signal, and the kill once the drain bound and its grace have passed.
+   * End the named process. Allow an idle restart the full drain before signaling.
    */
-  public endDaemonProcess(identity: ProcessIdentity): Promise<DaemonEndingOutcome> {
+  public endDaemonProcess(
+    identity: ProcessIdentity,
+    reason: "unresponsive" | "idleRestart",
+  ): Promise<DaemonEndingOutcome> {
     return this.#askService(this.#endings, (askId) => ({
       kind: "daemon.endProcess",
+      afterIdleRestart: reason === "idleRestart",
       askId,
       identity,
     }));
@@ -486,6 +489,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     params: unknown,
     onValue: (value: MainStreamValue<Method>) => void,
     onEnded: (end: DaemonSubscriptionEnd) => void,
+    restartIdentity?: ProcessIdentity,
   ): () => void {
     const helper = this.#helper;
     if (helper === undefined) {
@@ -505,6 +509,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       method,
       params,
       attachments: [],
+      ...(restartIdentity && { restartIdentity }),
     });
     return () => {
       if (this.#streams.delete(streamId)) {

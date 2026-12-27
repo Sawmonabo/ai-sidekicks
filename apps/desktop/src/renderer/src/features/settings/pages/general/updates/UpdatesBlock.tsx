@@ -3,8 +3,8 @@
 // The read-out renders exactly the members of the `UpdateState` union on the preload contract.
 // Nothing downloads or restarts without a press: the check control exists only before an update
 // is found, the download control only on the `available` arm and the restart control only on
-// `ready`, the updater's word that the download completed; the restart asks nothing, since the
-// service keeps every session, run and shell going through it. The console never derives
+// `ready`, the updater's word that the download completed. A restart waits for running
+// work and offers Cancel until admission closes. The console never derives
 // readiness from a percent, and only `downloading` carries one and renders a bar. A failure the
 // updater reports offers `Try again`, which does the failed step again. A control whose call
 // fails draws a fixed line for that control under the controls, which stay drawn. Under the
@@ -15,6 +15,7 @@ import { useState, type ReactNode } from "react";
 import type { UpdateFailedStep } from "#shared/preload-api.js";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
@@ -39,6 +40,7 @@ const UPDATER_CONTROL_FAILED = "updater-control-failed";
 
 /** What the update block is handed. */
 export interface UpdatesBlockProps {
+  readonly navigation: RouteNavigation;
   /** The shared updater reading, also shown on every window's rail. */
   readonly reading: UpdateReading;
   /** The version this install runs, which the idle line names as the newest seen. */
@@ -88,6 +90,7 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
             </p>
           )}
           <UpdateReadOut
+            navigation={props.navigation}
             reading={reading}
             runningVersion={props.runningVersion}
             clock={clock}
@@ -100,7 +103,7 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
             }}
           />
         </div>
-        {status === "idle" || status === "checking" ? (
+        {status === "idle" || status === "checking" || status === "rolledBack" ? (
           <button
             type="button"
             className="meridian-settings-page__action meridian-action-button"
@@ -122,6 +125,15 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
             }}
           >
             Download
+          </button>
+        ) : null}
+        {status === "waiting" ? (
+          <button
+            type="button"
+            className="meridian-settings-page__action meridian-action-button"
+            onClick={() => press(() => updater.cancelRestart(), "Couldn't cancel restart")}
+          >
+            Cancel
           </button>
         ) : null}
         {status === "ready" ? (

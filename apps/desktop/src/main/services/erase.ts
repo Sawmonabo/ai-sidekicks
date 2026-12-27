@@ -17,6 +17,7 @@ import {
   type MainDiagnosticLog,
 } from "./diagnostic-log.js";
 import { clearOwnerOnlyFiles } from "./owner-only-file.js";
+import { relaunchArguments } from "./app-link.js";
 import { forgetSavedSites } from "./preview/partition.js";
 import { brokenFilePath, lastGoodCopyPath } from "./settings-file-copies.js";
 
@@ -53,7 +54,7 @@ export async function finishDesktopErase(
     });
   }
   // Skip normal quit so old windows cannot write their places while cleanup is pending.
-  if (canRestart) app.relaunch();
+  if (canRestart) app.relaunch({ args: relaunchArguments() });
   app.exit(0);
 }
 

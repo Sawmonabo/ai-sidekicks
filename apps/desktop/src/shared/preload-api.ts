@@ -41,6 +41,7 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { DaemonWorkInFlight } from "@ai-sidekicks/contracts/daemon/idle-restart";
 
 import type { AppFacts, MachineClock } from "./app-facts.js";
 import type { AppearanceChoice, AppearanceGrounds, PaintedAppearance } from "./appearance.js";
@@ -247,6 +248,9 @@ export type UpdateState = (
   | { readonly status: "downloading"; readonly percent: number }
   | { readonly status: "verifying" }
   | { readonly status: "ready"; readonly version: string }
+  | { readonly status: "waiting"; readonly waitingOn: DaemonWorkInFlight }
+  | { readonly status: "restarting" }
+  | { readonly status: "rolledBack"; readonly version: string }
   | { readonly status: "error"; readonly step: UpdateFailedStep }
 ) & {
   /** The version the updater found, on an arm that names one. */
@@ -630,6 +634,7 @@ export interface PreloadApi {
     requestCheck(): Promise<void>;
     requestDownload(): Promise<void>;
     requestRestart(): Promise<void>;
+    cancelRestart(): Promise<void>;
   };
 
   /**
@@ -819,6 +824,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       requestCheck: () => stubThrow("update.requestCheck"),
       requestDownload: () => stubThrow("update.requestDownload"),
       requestRestart: () => stubThrow("update.requestRestart"),
+      cancelRestart: () => stubThrow("update.cancelRestart"),
     },
     machineSettings: {
       read: () => stubThrow("machineSettings.read"),

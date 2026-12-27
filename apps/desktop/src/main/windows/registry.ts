@@ -198,23 +198,7 @@ export class OpenWindows {
     app.on("before-quit", (event) => {
       if (import.meta.env.DEV) this.#pendingReload?.abort();
       if (event.defaultPrevented) return;
-      if (this.#isQuitting || this.#hiddenWindowArguments === undefined) {
-        return;
-      }
-      this.#isQuitting = true;
-      // Every console window open now comes back at the next start, and only those; each one's
-      // close writes the file.
-      this.#keepOnlyPlacesOf(this.#windows);
-      const hiddenWindow = this.#hiddenWindow;
-      // Already gone when a probe or a crash closed every window before the quit.
-      if (hiddenWindow === undefined || hiddenWindow.baseWindow.isDestroyed()) {
-        this.#closeEveryWindow();
-        return;
-      }
-      hiddenWindow.view.webContents.once("destroyed", () => {
-        this.#closeEveryWindow();
-      });
-      hiddenWindow.baseWindow.close();
+      this.prepareForQuit();
     });
     // Subscribed so the app's own quit decides: unsubscribed, Electron quits when the hidden
     // window goes, which a quit already under way does not need asked again.
@@ -224,6 +208,27 @@ export class OpenWindows {
         this.#reopenWindowUsedLast();
       }
     });
+  }
+
+  /** Save the open windows before an ordinary quit or an update closes them. */
+  public prepareForQuit(): void {
+    if (this.#isQuitting || this.#hiddenWindowArguments === undefined) {
+      return;
+    }
+    this.#isQuitting = true;
+    // Every console window open now comes back at the next start, and only those; each one's
+    // close writes the file.
+    this.#keepOnlyPlacesOf(this.#windows);
+    const hiddenWindow = this.#hiddenWindow;
+    // Already gone when a probe or a crash closed every window before the quit.
+    if (hiddenWindow === undefined || hiddenWindow.baseWindow.isDestroyed()) {
+      this.#closeEveryWindow();
+      return;
+    }
+    hiddenWindow.view.webContents.once("destroyed", () => {
+      this.#closeEveryWindow();
+    });
+    hiddenWindow.baseWindow.close();
   }
 
   /**

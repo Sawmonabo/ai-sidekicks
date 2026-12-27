@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
 
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SettingsPageId } from "#renderer/routing/settings-page-ids.js";
@@ -32,6 +33,8 @@ export interface SettingsControl {
  */
 export interface SettingsPageContext {
   readonly bridge: PlatformBridge;
+  /** Follow a link to the session or workflow holding an update. */
+  readonly navigation: RouteNavigation;
   /** Renderer-local page navigation — the deep-link grammar's other half. */
   readonly openPage: (pageId: SettingsPageId) => void;
   /**

@@ -624,7 +624,7 @@ class ClientHelper {
 
   async #openStream(
     channel: Channel,
-    request: Extract<ClientHelperRequest, { readonly kind: "stream.open" }>,
+    request: Extract<MainToClientHelperMessage, { readonly kind: "stream.open" }>,
   ): Promise<void> {
     const { streamId, method } = request;
     const refusal = requestRefusal(channel.kind, method, true, request.params);
@@ -643,11 +643,9 @@ class ClientHelper {
     }
     const link = await opening;
     if (channel.streams.get(streamId) !== held) return;
+    const lost: DaemonSubscriptionEnd = { reason: "failed", message: NOT_ANSWERING_MESSAGE };
     if ("isClosed" in link || link !== this.#linkOutcome) {
-      this.#endStream(channel, streamId, held, {
-        reason: "failed",
-        message: NOT_ANSWERING_MESSAGE,
-      });
+      this.#endStream(channel, streamId, held, lost);
       return;
     }
     if ("error" in link) {
@@ -663,13 +661,11 @@ class ClientHelper {
           if (channel.streams.get(streamId) !== held) return;
           if (held.accept(event)) void this.#deliver(channel, streamId, held);
         },
+        channel.kind === "main" ? JSON.stringify(request.restartIdentity) : undefined,
       );
       if (channel.streams.get(streamId) !== held || link !== this.#linkOutcome) {
         if (opened.streamId !== undefined) link.client.cancelStream(opened.streamId);
-        this.#endStream(channel, streamId, held, {
-          reason: "failed",
-          message: NOT_ANSWERING_MESSAGE,
-        });
+        this.#endStream(channel, streamId, held, lost);
         return;
       }
       if (opened.unsentRefusal !== undefined) {

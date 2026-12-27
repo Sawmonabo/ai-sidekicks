@@ -66,7 +66,7 @@ export async function answerServiceAsk(
         return {
           kind: "daemon.ended",
           askId: ask.askId,
-          outcome: await addon.endDaemonProcess(JSON.stringify(ask.identity)),
+          outcome: await addon.endDaemonProcess(JSON.stringify(ask.identity), ask.afterIdleRestart),
         };
       case "daemon.waitForErase":
         return {

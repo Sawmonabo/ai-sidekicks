@@ -26,5 +26,8 @@ export function createUpdateBridge(ipc: Pick<PreloadIpc, "invoke" | "on">): Prel
     requestRestart: async (): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.requestUpdateRestart);
     },
+    cancelRestart: async (): Promise<void> => {
+      await ipc.invoke(BRIDGE_CHANNELS.cancelUpdateRestart);
+    },
   };
 }

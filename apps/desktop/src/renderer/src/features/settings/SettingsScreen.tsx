@@ -136,6 +136,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
 
   const pageContext: SettingsPageContext = {
     bridge: context.bridge,
+    navigation: frameStore,
     openPage,
     selection: settingsSelection(pageRoute),
     retainedSessionId,

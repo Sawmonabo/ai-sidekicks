@@ -18,6 +18,10 @@ import {
   type DaemonDataMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/data";
 import {
+  DAEMON_IDLE_RESTART_METHOD_DESCRIPTORS,
+  type DaemonIdleRestartMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/idle-restart";
+import {
   DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   type DaemonLifecycleMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/lifecycle";
@@ -62,6 +66,7 @@ export type MainMethodTypes = WindowMethodTypes &
   DaemonDataMethodTypes &
   Pick<AttentionMethodTypes, "attention.banner.settle"> &
   DaemonLifecycleMethodTypes &
+  DaemonIdleRestartMethodTypes &
   DaemonAppDiagnosticMethodTypes &
   MachineSettingsMethodTypes &
   Pick<RepoMethodTypes, "machine.folder.nativePath"> &
@@ -80,6 +85,7 @@ const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.fr
   ...DAEMON_DATA_METHOD_DESCRIPTORS,
   "attention.banner.settle": ATTENTION_METHOD_DESCRIPTORS["attention.banner.settle"],
   ...DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
+  ...DAEMON_IDLE_RESTART_METHOD_DESCRIPTORS,
   ...DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,
   "machine.folder.nativePath": REPO_METHOD_DESCRIPTORS["machine.folder.nativePath"],

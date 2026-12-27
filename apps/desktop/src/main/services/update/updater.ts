@@ -10,6 +10,7 @@ import { describeFailure } from "#shared/failure-message.js";
 import type { MainOperatingSystem } from "../../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { isMissingPath } from "../missing-path.js";
+import { installRelease, type DesktopInstall } from "./install.js";
 import {
   offeredRelease,
   readRecord,
@@ -42,6 +43,8 @@ export class AppUpdates {
   #selected: Release | undefined;
   #staged: Release | undefined;
   #automatic: ReturnType<typeof setInterval> | undefined;
+  #desktop: DesktopInstall | undefined;
+  #restart: AbortController | undefined;
   #active: { request: Request; answer: Promise<AppUpdateReply> } | undefined;
 
   private constructor(options: UpdateOptions) {
@@ -98,11 +101,74 @@ export class AppUpdates {
     }
   }
 
+  /** A running desktop can perform the quit work and supervise the selected service. */
+  public attach(desktop: DesktopInstall): void {
+    this.#desktop = desktop;
+  }
+
   /** An inspection uses no download, record write or change of the screen. */
   public request(request: Request): Promise<AppUpdateReply> {
+    if (this.#restart) {
+      const version = this.#record?.staged?.version;
+      return Promise.resolve(
+        request === "inspect" && version ? { kind: "available", version } : { kind: "failed" },
+      );
+    }
     const requested = request === "download" ? this.#record?.latest : undefined;
     if (request === "download" && !requested) return this.#run("check");
     return this.#run(request, requested);
+  }
+
+  /** Rebind a previous launch's cached download through the same updater before stopping work. */
+  public async restart(): Promise<void> {
+    if (this.#restart) return;
+    const desktop = this.#desktop;
+    const feed = this.#feed;
+    const release = this.#record?.latest;
+    if (
+      !desktop ||
+      !feed ||
+      !release ||
+      this.#record?.staged?.version !== release.version ||
+      (this.#state.status !== "ready" &&
+        !(this.#state.status === "error" && this.#state.step === "restart"))
+    ) {
+      throw new Error("There is no staged update to install.");
+    }
+    const controller = new AbortController();
+    this.#restart = controller;
+    try {
+      if (this.#staged !== release) {
+        const answer = await this.#run("download", release);
+        if (answer.kind !== "ready" || answer.version !== release.version) return;
+      }
+      const installed = await desktop.supervisor.restartWhenIdle({
+        signal: controller.signal,
+        onFrame: (frame) => {
+          this.#show(
+            frame.kind === "waiting"
+              ? { status: "waiting", waitingOn: frame.waitingOn }
+              : { status: "restarting" },
+          );
+        },
+        install: () => installRelease(feed, desktop),
+      });
+      if (!installed) this.#offer(release);
+    } catch (failure) {
+      this.#options.log.write({
+        level: "error",
+        source: SOURCE,
+        message: describeFailure(failure),
+      });
+      this.#show({ status: "error", step: isVerificationFailure(failure) ? "verify" : "restart" });
+    } finally {
+      this.#restart = undefined;
+    }
+  }
+
+  /** Closing the subscription after admission has closed cannot cancel the install. */
+  public cancelRestart(): void {
+    if (this.#state.status !== "restarting") this.#restart?.abort();
   }
 
   #run(request: Request, requested?: Release): Promise<AppUpdateReply> {
@@ -110,7 +176,10 @@ export class AppUpdates {
     if (active) {
       if (active.request === request || (request === "inspect" && active.request !== "download"))
         return active.answer;
-      return active.answer.then(() => this.#run(request, requested));
+      const owner = this.#restart;
+      return active.answer.then(() =>
+        owner === this.#restart ? this.#run(request, requested) : { kind: "failed" as const },
+      );
     }
     const answer = this.#perform(request, requested).finally(() => {
       this.#active = undefined;

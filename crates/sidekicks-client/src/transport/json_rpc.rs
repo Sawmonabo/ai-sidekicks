@@ -277,7 +277,20 @@ impl JsonRpcClient {
     + Send
     + 'static
     + use<> {
-        let opening = self.issue(Ok(request), Answer::Subscribe, None, None);
+        self.subscribe_raw_on(request, None)
+    }
+
+    /// Subscribe on the same link that verified a lifecycle request's responder.
+    /// A lost link fails a pinned opening instead of moving it to a new responder.
+    pub(crate) fn subscribe_raw_on(
+        &self,
+        request: RawRequest,
+        link: Option<&Arc<LinkShared>>,
+    ) -> impl Future<Output = Result<(RawReply, Subscription<RawReply>), ClientError>>
+    + Send
+    + 'static
+    + use<> {
+        let opening = self.issue(Ok(request), Answer::Subscribe, None, link);
         async move { Ok(opening.await?.into_stream(read_raw_value)) }
     }
 

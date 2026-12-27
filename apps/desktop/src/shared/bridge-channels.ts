@@ -53,6 +53,7 @@ export const BRIDGE_CHANNELS = {
   requestUpdateCheck: "update.requestCheck",
   requestUpdateDownload: "update.requestDownload",
   requestUpdateRestart: "update.requestRestart",
+  cancelUpdateRestart: "update.cancelRestart",
 } as const;
 
 /** A channel the preload invokes. */
@@ -172,6 +173,7 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "update.requestCheck": [BRIDGE_CHANNELS.requestUpdateCheck],
   "update.requestDownload": [BRIDGE_CHANNELS.requestUpdateDownload],
   "update.requestRestart": [BRIDGE_CHANNELS.requestUpdateRestart],
+  "update.cancelRestart": [BRIDGE_CHANNELS.cancelUpdateRestart],
   "machineSettings.read": [BRIDGE_CHANNELS.readMachineSettings],
   "machineSettings.write": [BRIDGE_CHANNELS.writeMachineSettings],
   "machineSettings.subscribe": [

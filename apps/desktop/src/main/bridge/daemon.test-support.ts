@@ -295,6 +295,8 @@ export async function bridgeOverLink(
     updates: {
       state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },
       request: vi.fn(),
+      restart: vi.fn(),
+      cancelRestart: vi.fn(),
     },
     log,
     appDiagnosticRelay: new AppDiagnosticRelay({ link, log, now: () => new Date() }),

@@ -144,6 +144,9 @@ export class UpdaterReadingHolder {
 export function isUpdateStaged(reading: UpdateReading): boolean {
   return (
     reading.kind === "state" &&
-    (reading.state.staged !== undefined || reading.state.status === "ready")
+    (reading.state.staged !== undefined ||
+      reading.state.status === "ready" ||
+      reading.state.status === "waiting" ||
+      reading.state.status === "restarting")
   );
 }

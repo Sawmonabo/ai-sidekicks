@@ -50,6 +50,7 @@ export function updatePathStepOf(
     case "unavailable":
     case "idle":
     case "checking":
+    case "rolledBack":
       return undefined;
     case "available":
       return "Checked";
@@ -58,6 +59,8 @@ export function updatePathStepOf(
     case "verifying":
       return "Checking the signature…";
     case "ready":
+    case "waiting":
+    case "restarting":
       return RESTART_TO_FINISH;
     case "error":
       return UPDATE_PATH_STEP_BY_FAILED_STEP[state.step];
@@ -99,6 +102,16 @@ export function updateStateLine(
       return ["Checking the signature…"];
     case "ready":
       return ["Ready to install · ", figurePart("wire", state.version)];
+    case "waiting":
+      return ["Waiting for running work to finish"];
+    case "restarting":
+      return ["Restarting…"];
+    case "rolledBack":
+      return [
+        "Couldn't update to ",
+        figurePart("wire", state.version),
+        " · Background service didn't start",
+      ];
   }
 }
 

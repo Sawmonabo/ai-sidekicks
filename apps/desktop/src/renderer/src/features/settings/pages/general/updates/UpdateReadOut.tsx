@@ -5,6 +5,9 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
+import { WaitingWork } from "./WaitingWork.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -25,6 +28,7 @@ const UPDATE_FAILED_CODE = "update-failed";
  * plus the read not having landed or being refused.
  */
 export function UpdateReadOut(props: {
+  readonly navigation: RouteNavigation;
   readonly reading: UpdateReading;
   /** The version this install runs, which the idle line names as the newest seen. */
   readonly runningVersion: string;
@@ -113,12 +117,21 @@ export function UpdateReadOut(props: {
       </>
     );
   }
-  const isBusy = state.status === "checking" || state.status === "verifying";
+  const isBusy =
+    state.status === "checking" || state.status === "verifying" || state.status === "restarting";
   return (
     <>
       <p className="meridian-settings-page__state" aria-busy={isBusy ? true : undefined}>
         {line}
       </p>
+      {state.status === "waiting" && (
+        <WaitingWork work={state.waitingOn} navigation={props.navigation} />
+      )}
+      {state.status === "rolledBack" && (
+        <p className="meridian-settings-page__aside">
+          Back on <WireFigure value={props.runningVersion} />
+        </p>
+      )}
       {lastCheckedAt === undefined ? null : (
         <p className="meridian-settings-page__aside">
           <FigureSentence parts={lastCheckedLine(lastCheckedAt, nowMilliseconds, clockLocale)} />

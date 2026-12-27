@@ -27,6 +27,8 @@ const LOG_SOURCE = "main/services/daemon";
  * that could not be.
  */
 export interface QuitFlushOptions {
+  /** A native update has already prepared the windows. Its quit must not be intercepted. */
+  readonly handedToInstaller?: () => boolean;
   /** The daemon client's flush bound as it stands at the quit, in milliseconds. */
   readonly flushWaitMs: () => number;
   readonly log: Pick<MainDiagnosticLog, "write" | "drain" | "lastWriteFailure">;
@@ -61,6 +63,7 @@ export function installQuitFlush(
   let isFlushing = false;
 
   app.on("before-quit", (event) => {
+    if (options.handedToInstaller?.()) return;
     if (isFlushed) {
       isFlushed = false;
       return;

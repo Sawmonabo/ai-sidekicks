@@ -36,6 +36,7 @@ export function updaterReporting(
     requestCheck: controls.requestCheck ?? (() => Promise.resolve()),
     requestDownload: controls.requestDownload ?? (() => Promise.resolve()),
     requestRestart: controls.requestRestart ?? (() => Promise.resolve()),
+    cancelRestart: () => Promise.resolve(),
   };
 }
 
@@ -166,6 +167,7 @@ function UpdatesBlockOnReading(props: {
   const isPastLoadingDelay = useSettingsFileLoadingDelay(props.preferences.snapshot, clock);
   return (
     <UpdatesBlock
+      navigation={{ navigate: () => undefined }}
       reading={reading}
       onReadAgain={readAgain}
       runningVersion="1.3.0"

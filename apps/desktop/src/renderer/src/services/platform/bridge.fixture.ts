@@ -203,6 +203,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       requestCheck: () => refuseAbsentCapability("update.requestCheck"),
       requestDownload: () => refuseAbsentCapability("update.requestDownload"),
       requestRestart: () => refuseAbsentCapability("update.requestRestart"),
+      cancelRestart: () => refuseAbsentCapability("update.cancelRestart"),
     },
     machineSettings: {
       read: () => refuseAbsentCapability("machineSettings.read"),

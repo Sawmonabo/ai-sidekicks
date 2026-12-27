@@ -94,8 +94,15 @@ export type ClientHelperServiceAsk =
       readonly presentsToken: boolean;
     }
   | {
-      /** Only an unresponsive service is signaled. An erase must finish on its own. */
-      readonly kind: "daemon.endProcess" | "daemon.waitForErase";
+      /** A link loss can require an immediate signal. An idle restart drains first. */
+      readonly kind: "daemon.endProcess";
+      readonly afterIdleRestart: boolean;
+      readonly askId: number;
+      readonly identity: ProcessIdentity;
+    }
+  | {
+      /** An erase must finish on its own. */
+      readonly kind: "daemon.waitForErase";
       readonly askId: number;
       readonly identity: ProcessIdentity;
     }
@@ -162,7 +169,7 @@ export type PageHostAnswer = { readonly kind: "page.answered"; readonly askId: n
  */
 export type MainToClientHelperMessage =
   | PageHostAnswer
-  | ClientHelperRequest
+  | (ClientHelperRequest & { readonly restartIdentity?: ProcessIdentity })
   | ClientHelperServiceAsk
   | {
       /** Connect, or connect again once the last connect failed or the link was closed. */

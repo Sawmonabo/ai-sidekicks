@@ -41,6 +41,7 @@ function controllableUpdater(): {
       requestCheck: () => Promise.resolve(),
       requestDownload: () => Promise.resolve(),
       requestRestart: () => Promise.resolve(),
+      cancelRestart: () => Promise.resolve(),
     },
     settleRead: (state) => {
       settle?.(state);

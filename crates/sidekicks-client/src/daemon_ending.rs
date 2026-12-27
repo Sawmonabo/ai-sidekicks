@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use futures::future::Either;
 use serde::Deserialize;
+use sidekicks_contracts::daemon::idle_restart::DaemonIdleRestartSubscribe;
 use sidekicks_contracts::daemon::lifecycle::{
     DAEMON_STOP_DRAIN_BOUND_MS, DaemonFlush, DaemonRestart, DaemonStop,
 };
@@ -33,8 +34,9 @@ use crate::daemon_connection::{
 };
 use crate::error::{ClientError, LinkFault};
 use crate::service_status::{PendingStop, remove_stale_stopping};
-use crate::transport::json_rpc::{JsonRpcClient, typed_request};
+use crate::transport::json_rpc::{JsonRpcClient, RawReply, typed_request};
 use crate::transport::link::LinkShared;
+use crate::transport::subscription::Subscription;
 use crate::{DAEMON_FLUSH_WAIT, DAEMON_KILL_GRACE};
 
 /// Ends a pinned process: asks it to stop, then kills it once the grace passes without its exit.
@@ -197,6 +199,47 @@ pub async fn end_unanswered_process(
     )
     .await
     .map(|(end, _)| end)
+}
+
+/// Open the restart wait only on the caller's selected process. Recheck its
+/// identity on the same socket that will take the request. A lost socket,
+/// changed responder or failed status read must never restart a replacement.
+pub async fn open_idle_restart(
+    client: &JsonRpcClient,
+    selected: &ProcessIdentity,
+) -> Result<(RawReply, Subscription<RawReply>), DaemonEndingError> {
+    let link = client.current_link()?;
+    let identity = timeout(
+        crate::daemon_connection::HANDSHAKE_DEADLINE,
+        read_process_identity(client, Some(&link)),
+    )
+    .await
+    .map_err(|error| DaemonEndingError::Wait(io::Error::new(io::ErrorKind::TimedOut, error)))??;
+    if &identity != selected {
+        return Err(DaemonEndingError::Pin(io::Error::other(
+            "The selected service changed before restart.",
+        )));
+    }
+    let request = typed_request::<DaemonIdleRestartSubscribe>(&EmptyPayload {})?;
+    Ok(client.subscribe_raw_on(request, Some(&link)).await?)
+}
+
+/// Finish the restart that closed admission on `process`. The service is
+/// already draining, so never send a second restart or record a manual stop.
+/// Return `None` for an orderly exit or the system's ending after the bound.
+/// Fail if waiting for or ending this exact process failed.
+pub async fn finish_idle_restart(
+    terms: &DaemonEndingTerms,
+    process: PinnedProcess,
+) -> Result<Option<ChildEnd>, DaemonEndingError> {
+    let drain_at = Instant::now() + terms.drain_bound;
+    if let Ok(ended) = tokio::time::timeout_at(drain_at, process.wait_for_end()).await {
+        ended.map_err(DaemonEndingError::Wait)?;
+        return Ok(None);
+    }
+    end_process(terms, process, drain_at + terms.kill_grace, None)
+        .await
+        .map(|(end, _)| Some(end))
 }
 
 /// The real bounds, and the daemon's process ended alone, the lasting sessions it started spared.

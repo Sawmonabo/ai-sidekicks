@@ -68,6 +68,8 @@ beforeEach(async () => {
     updates: {
       state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },
       request: vi.fn(),
+      restart: vi.fn(),
+      cancelRestart: vi.fn(),
     },
     log,
     appDiagnosticRelay: { reportFromWindow: vi.fn() },

@@ -89,7 +89,7 @@ export interface BridgeHandlerServices {
   /** Main's side of the client helper, which each page's port is handed to. */
   readonly helperProcess: Pick<ClientHelperProcess, "adoptWindowPort">;
   readonly daemonLink: Pick<DaemonLink, "client" | "subscribe">;
-  readonly updates: Pick<AppUpdates, "state" | "request">;
+  readonly updates: Pick<AppUpdates, "state" | "request" | "restart" | "cancelRestart">;
   readonly log: Pick<MainDiagnosticLog, "write">;
   /**
    * Where what a window records about itself goes, on to the background service's diagnostic log.
@@ -468,7 +468,8 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       if (services.updates.state.status === "unavailable") refuseUnavailableUpdate();
       await services.updates.request("download");
     },
-    [BRIDGE_CHANNELS.requestUpdateRestart]: refuseUnavailableUpdate,
+    [BRIDGE_CHANNELS.requestUpdateRestart]: () => services.updates.restart(),
+    [BRIDGE_CHANNELS.cancelUpdateRestart]: () => services.updates.cancelRestart(),
     [BRIDGE_CHANNELS.readKeyboardMap]: () => keyboardMapFile.read(),
     [BRIDGE_CHANNELS.readMenuKeys]: readMenuKeys,
     [BRIDGE_CHANNELS.writeKeyboardMap]: (_event, map) =>

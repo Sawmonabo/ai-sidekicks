@@ -578,25 +578,44 @@ function startApplication(
       // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
+        let handedToInstaller = false;
+        const saveWindows = async (): Promise<void> => {
+          const pending = await Promise.allSettled([
+            previewPages.carry(),
+            openWindows.flushRenderer(),
+          ]);
+          for (const result of pending) {
+            if (result.status === "rejected") throw result.reason;
+          }
+        };
+        const stopFollowing = (): void => {
+          notifications.dispose();
+          stopRetention();
+        };
+        updates.attach({
+          supervisor,
+          saveWindows,
+          beforeQuit: () => {
+            handedToInstaller = true;
+            stopFollowing();
+            openWindows.prepareForQuit();
+            void supervisor.dispose();
+          },
+        });
         supervisor.start();
         quitPending = installQuitFlush(
           app,
           async () => {
             try {
-              notifications.dispose();
-              stopRetention();
-              const pending = await Promise.allSettled([
-                previewPages.carry(),
-                openWindows.flushRenderer(),
-              ]);
-              for (const result of pending) {
-                if (result.status === "rejected") throw result.reason;
-              }
+              updates.cancelRestart();
+              stopFollowing();
+              await saveWindows();
             } finally {
               await supervisor.flushAtQuit();
             }
           },
           {
+            handedToInstaller: () => handedToInstaller,
             flushWaitMs: () => helperProcess.flushWaitMs,
             log,
             reportUnwrittenLog: (message) => {

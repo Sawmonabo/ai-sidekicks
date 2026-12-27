@@ -55,6 +55,7 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
         </SettingsFact>
       </dl>
       <UpdatesBlock
+        navigation={props.context.navigation}
         reading={updateReading.reading}
         onReadAgain={updateReading.readAgain}
         runningVersion={app.version}

@@ -11,6 +11,10 @@
 import type { App } from "electron";
 
 import { BANNER_ARGUMENT } from "@ai-sidekicks/contracts/app-identity";
+import {
+  APP_UPDATE_CHECK_ARGUMENT,
+  APP_UPDATE_STAGE_ARGUMENT,
+} from "@ai-sidekicks/contracts/release-manifest";
 import { APP_LINK_SCHEME } from "@ai-sidekicks/contracts/app-link/target";
 import { parseAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 
@@ -48,6 +52,19 @@ const LOG_SOURCE = "main/services/app-link";
 // Matched without regard to case, as a URI scheme is, so a link the parser refuses for its case is
 // still found, refused and logged rather than taken for a plain second launch.
 const APP_LINK_ARGUMENT = new RegExp(`^${APP_LINK_SCHEME}:`, "iu");
+
+/** Keep profile and host switches, removing actions that belong only to the first launch. */
+export function relaunchArguments(): string[] {
+  return process.argv
+    .slice(1)
+    .filter(
+      (argument) =>
+        !APP_LINK_ARGUMENT.test(argument) &&
+        argument !== BANNER_ARGUMENT &&
+        argument !== APP_UPDATE_CHECK_ARGUMENT &&
+        argument !== APP_UPDATE_STAGE_ARGUMENT,
+    );
+}
 
 /**
  * Routes every link that reaches this app, the one on this launch's own command line included,

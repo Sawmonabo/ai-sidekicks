@@ -23,16 +23,19 @@ use serde_json::Value;
 use sidekicks_client::DAEMON_FLUSH_WAIT;
 use sidekicks_client::daemon_connection::{ConnectionState, DaemonConnection, HANDSHAKE_DEADLINE};
 use sidekicks_client::daemon_ending::{
-    DaemonEndingError, DaemonEndingTerms, end_unanswered_process,
+    DaemonEndingError, DaemonEndingTerms, end_unanswered_process, finish_idle_restart,
+    open_idle_restart,
 };
 use sidekicks_client::error::ClientError;
 use sidekicks_client::terminal_write::{PaneWrite, ShellInput, ShellTarget, WriteNotice};
 use sidekicks_client::transport::json_rpc::{JsonRpcClient, RawReply, RawRequest};
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_client::untyped_call;
+use sidekicks_contracts::daemon::idle_restart::DaemonIdleRestartSubscribe;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalId;
@@ -299,7 +302,8 @@ impl DaemonClient {
 
     /// Opens a subscription to `method` after checking its params; each value and the end go to
     /// `on_event`, the next value taken only once the page's callback returned. A refused check
-    /// answers as the outcome's `unsent_refusal`, sending nothing.
+    /// answers as the outcome's `unsent_refusal`, sending nothing. Only an idle restart
+    /// needs the identity from the selected service's status.
     #[napi]
     pub async fn subscribe(
         &self,
@@ -307,6 +311,7 @@ impl DaemonClient {
         params_json: String,
         attachments: Vec<Buffer>,
         on_event: ThreadsafeFunction<StreamEvent, (), StreamEvent, napi::Status, false>,
+        restart_identity: Option<String>,
     ) -> SubscribeOutcome {
         let request = match checked_request(&method, params_json, attachments, true) {
             Ok(request) => request,
@@ -319,13 +324,28 @@ impl DaemonClient {
                 };
             }
         };
-        let (acknowledgment, subscription) = match self.client.subscribe_raw(request).await {
+        let opened = if request.descriptor.method == DaemonIdleRestartSubscribe::DESCRIPTOR.method {
+            match serde_json::from_str::<ProcessIdentity>(
+                restart_identity.as_deref().unwrap_or_default(),
+            ) {
+                Ok(identity) => open_idle_restart(&self.client, &identity)
+                    .await
+                    .map_err(|error| ending_error(&error)),
+                Err(error) => Err(ending_error(&DaemonEndingError::Identity(error))),
+            }
+        } else {
+            self.client
+                .subscribe_raw(request)
+                .await
+                .map_err(|error| wire_error(&error))
+        };
+        let (acknowledgment, subscription) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 return SubscribeOutcome {
                     stream_id: None,
                     acknowledgment: None,
-                    error: Some(wire_error(&error)),
+                    error: Some(error),
                     unsent_refusal: None,
                 };
             }
@@ -493,17 +513,27 @@ impl ShellInputHandle {
     }
 }
 
-/// Ends the daemon's process `process_identity_json` names, for a link that died: the terminate
-/// signal at once, and the kill once the drain bound and the grace have passed. A process that
+/// End the named daemon, giving an acknowledged idle restart the full drain
+/// before signaling. An unresponsive process is signaled at once. A process that
 /// is not running, or holds the id but is another, is never signaled. Answers which end took
 /// effect, or the error in the wire's shape.
 #[napi]
-pub async fn end_daemon_process(process_identity_json: String) -> DaemonEndingOutcome {
+pub async fn end_daemon_process(
+    process_identity_json: String,
+    after_idle_restart: bool,
+) -> DaemonEndingOutcome {
     let ended = async {
         let Some(process) = daemon_process(&process_identity_json)? else {
             return Ok(DaemonEnded::ProcessNotFound);
         };
-        end_unanswered_process(&DaemonEndingTerms::default(), process)
+        let terms = DaemonEndingTerms::default();
+        if after_idle_restart {
+            return finish_idle_restart(&terms, process)
+                .await
+                .map(|end| end.map_or(DaemonEnded::Exited, child_ended))
+                .map_err(|error| ending_error(&error));
+        }
+        end_unanswered_process(&terms, process)
             .await
             .map(child_ended)
             .map_err(|error| ending_error(&error))
