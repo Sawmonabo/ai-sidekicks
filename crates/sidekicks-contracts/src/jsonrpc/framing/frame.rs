@@ -8,15 +8,15 @@ use tokio_util::codec::{Decoder, Encoder};
 use super::{FRAME_HEADER_BYTES, FramingError, MAX_CHUNK_BYTES};
 
 /// DATA's kind byte.
-const DATA_KIND: u8 = 0x01;
+pub(super) const DATA_KIND: u8 = 0x01;
 /// CREDIT's kind byte.
-const CREDIT_KIND: u8 = 0x02;
+pub(super) const CREDIT_KIND: u8 = 0x02;
 /// ABORT's kind byte.
-const ABORT_KIND: u8 = 0x03;
+pub(super) const ABORT_KIND: u8 = 0x03;
 /// DATA's flag for a message's last chunk.
-const END_FLAG: u8 = 0b01;
+pub(super) const END_FLAG: u8 = 0b01;
 /// The flag that closes the lane after this message (DATA) or now (ABORT).
-const CLOSE_FLAG: u8 = 0b10;
+pub(super) const CLOSE_FLAG: u8 = 0b10;
 
 /// A lane number in its sender's direction; lanes are never reused within a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

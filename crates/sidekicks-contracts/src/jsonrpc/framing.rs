@@ -12,6 +12,16 @@ pub mod incoming;
 pub mod outgoing;
 
 ts_constants! {
+    /// A chunk of a lane's message.
+    DATA_KIND = frame::DATA_KIND;
+    /// A grant of more bytes on a lane.
+    CREDIT_KIND = frame::CREDIT_KIND;
+    /// Discard a lane's partial message.
+    ABORT_KIND = frame::ABORT_KIND;
+    /// The last DATA chunk of a message.
+    END_FLAG = frame::END_FLAG;
+    /// Close the lane after this DATA message or immediately on ABORT.
+    CLOSE_FLAG = frame::CLOSE_FLAG;
     /// The bytes of a frame's header: kind, flags, lane and length.
     pub const FRAME_HEADER_BYTES: usize = 10;
     /// The most body bytes one DATA frame carries: the largest channel message, less its 16-byte
@@ -187,11 +197,10 @@ pub(super) fn check_cap(part: MessagePart, observed: usize) -> Result<(), Framin
     Ok(())
 }
 
-/// The TypeScript module of the frame codec's limits.
+/// The TypeScript module of the frame codec's header and limits.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "jsonrpc/framing",
-    doc: "The frame codec's limits: the header, the largest chunk, a lane's first credit and a \
-          message's caps.",
+    doc: "The frame codec's kinds, flags, header size, chunk limits, lane credit and message caps.",
     definitions: &[],
     constants: TS_CONSTANTS,
     method_tables: &[],

@@ -72,6 +72,8 @@ allowBuilds:
 catalog:
   # The desktop and the contracts tests share one schema library.
   zod: 4.6.5
+  # WebCrypto lacks ChaCha20-Poly1305 on WebKit. Use the same channel profile on both page hosts.
+  "@noble/ciphers": 2.4.0
   # The Worker and the daemon use the same passkey verifier.
   "@simplewebauthn/server": 14.0.3
 catalogs:

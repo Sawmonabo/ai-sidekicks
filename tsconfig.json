@@ -3,6 +3,7 @@
   "files": [],
   "references": [
     { "path": "./crates/sidekicks-contracts/js" },
+    { "path": "./crates/sidekicks-client/js" },
     { "path": "./crates/sidekicks-search/js" },
     { "path": "./apps/desktop" }
   ]

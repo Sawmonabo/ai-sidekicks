@@ -1,0 +1,37 @@
+{
+  "name": "@ai-sidekicks/channel",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "description": "Authenticated device channels for the web client and iPhone app.",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24.21.0"
+  },
+  "exports": {
+    ".": {
+      "@ai-sidekicks/source": "./src/pipe.ts",
+      "types": "./dist/pipe.d.ts",
+      "import": "./dist/pipe.js"
+    },
+    "./relay/websocket": {
+      "@ai-sidekicks/source": "./src/relay/websocket.ts",
+      "types": "./dist/relay/websocket.d.ts",
+      "import": "./dist/relay/websocket.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@ai-sidekicks/contracts": "workspace:*",
+    "@noble/ciphers": "catalog:"
+  }
+}

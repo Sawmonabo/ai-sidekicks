@@ -144,7 +144,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ChannelProfile>(),
         Definition::read::<NoiseProtocolName>(),
         Definition::read::<ChannelOffer>(),
-        Definition::read::<ChannelAnswer>(),
+        Definition::read::<ChannelAnswer>().checked(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[],

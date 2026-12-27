@@ -38,7 +38,7 @@ The monorepo layout for implementation is:
 | --- | --- |
 | `crates/sidekicks-contracts/` | Shared protocol contracts: the Rust types (serde shapes, garde checks) every cross-container type comes from, the method table and the frame codec. |
 | `crates/sidekicks-contracts/js/` | The TypeScript types and Ajv validators generated from `crates/sidekicks-contracts`, committed and never edited, beside the hand-written pieces a schema cannot carry. |
-| `crates/sidekicks-client/` | The typed daemon client the CLI links and the desktop loads through its addon crate, `crates/sidekicks-client-addon/`, whose Node-API package is `crates/sidekicks-client-addon/js/`, in the client helper process. |
+| `crates/sidekicks-client/` | The typed daemon client the CLI links and the desktop loads through its addon crate, `crates/sidekicks-client-addon/`, whose Node-API package is `crates/sidekicks-client-addon/js/`, in the client helper process. The web client and the iPhone app use `@ai-sidekicks/channel` in `crates/sidekicks-client/js/` for the encrypted channel. |
 | `crates/sidekicks-daemon/` | The Local Runtime Daemon's program over its library crates: the start, the IPC handlers, orchestration, Remote Control and observability. |
 | `crates/`, the daemon's library crates (`sidekicks-std` up to `sidekicks-recovery`) | The Local Runtime Daemon's execution services, one crate per concern beneath the program, from shared primitives and the store up through providers, sessions, approvals, the run queue and recovery; [crates/AGENTS.md](../../crates/AGENTS.md) gives their order. |
 | `crates/sidekicks-control-plane/` | Control Plane services: the statement chain, device linking, machine registration and the relay. |
