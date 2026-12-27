@@ -221,15 +221,9 @@ fn addressed_body<'a>(
     };
     let name = format!("{prefix}{title}");
     let tail = content.strip_prefix(token).ok_or_else(recipient_changed)?;
-    let suffix = tail.strip_prefix(" · ").and_then(|words| {
-        let id = words
-            .split_whitespace()
-            .next()?
-            .trim_end_matches([',', ';', ':', '!', '?', ')', '.']);
-        SessionId::new(id).ok()
-    });
+    // A disambiguating ID must be complete and included in the token itself.
     if (token != name && token != format!("{name} · {target}"))
-        || (token == name && suffix.is_some())
+        || tail.starts_with(" ·")
         || !(tail.is_empty()
             || tail.starts_with(char::is_whitespace)
             || tail.starts_with([',', ';', ':', '!', '?', ')'])

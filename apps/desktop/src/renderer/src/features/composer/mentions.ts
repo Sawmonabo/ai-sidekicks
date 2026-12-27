@@ -35,8 +35,10 @@ export function addressMessage(
       session &&
       (entry.text === session.text || entry.text === sessionMention(session.name, session.id));
     if (start === 0 && canAddress) {
+      // A separator inside the matched title is part of it. A trailing one needs a full ID.
       if (
         !current ||
+        text.startsWith(" ·", entry.text.length) ||
         (recipient && (recipient.sessionId !== entry.sessionId || recipient.text !== entry.text)) ||
         (!recipient &&
           picks.some((pick) => pick.text === entry.text && pick.sessionId !== entry.sessionId))
@@ -48,19 +50,9 @@ export function addressMessage(
     }
   }
   if (recipient && !to) return "stale";
-  if (canAddress && text.startsWith("@") && !opensWithFile(text)) {
-    // A pasted or partially edited disambiguator must never fall back to a shorter name.
-    const suffix = /^@[^\n]*? · ([^\s,;:!?)]+)/u.exec(text);
-    const id = suffix && readSessionId(suffix[1]?.replace(/\.$/u, "") ?? "");
+  if (canAddress && !recipient && text.startsWith("@") && !opensWithFile(text)) {
+    if (!to && hasUnresolvedAddress(text)) return "stale";
     if (
-      suffix &&
-      id &&
-      !suffix[0].slice(1).includes(" @") &&
-      (to?.sessionId !== id || !to.text.endsWith(" · " + id))
-    )
-      return "stale";
-    if (
-      !recipient &&
       sessions.some(({ name, text: token }) => {
         const bare = sessionMention(name);
         return (
@@ -74,4 +66,15 @@ export function addressMessage(
     ...(to ? { to } : {}),
     ...(named.size ? { mentions: [...named.values()] } : {}),
   };
+}
+
+// A pasted title can contain spaces and separators. Only a complete ID before the next
+// mention or line break identifies an address when the directory no longer knows the title.
+function hasUnresolvedAddress(text: string): boolean {
+  const [opening] = text.split(/[\r\n]|\s@/u, 1);
+  if (!opening || !/^@\S/u.test(opening)) return false;
+  for (const [, word] of opening.matchAll(/ · ([^\s,;:!?)]+)/gu)) {
+    if (word && readSessionId(word.replace(/\.$/u, ""))) return true;
+  }
+  return false;
 }
