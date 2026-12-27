@@ -468,7 +468,11 @@ const { "terminal.write": _shellWrite, ...WINDOW_TERMINAL_METHOD_DESCRIPTORS } =
 
 /** What is read of any one method's generated descriptor without knowing which method it is. */
 export interface WindowMethodDescriptor {
+  readonly method: string;
   readonly procedureType: "query" | "mutation" | "subscription";
+  readonly mutating: boolean;
+  readonly keyed: boolean;
+  readonly takesCallSlot: boolean;
 }
 
 /** One daemon query or mutation a window calls, by its wire name. */
@@ -503,13 +507,7 @@ export type ControlPlaneResult<Procedure extends DaemonParams<"controlPlane.call
       : (DeviceControlPlaneMethodTypes & MachineMethodTypes)[Procedure]["result"];
 
 /** Each callable method's generated descriptor: its name, its kind and whether it mutates. */
-export type DaemonMethodBindings = {
-  readonly [MethodName in RegisteredDaemonMethod]: {
-    readonly method: MethodName;
-    readonly procedureType: "query" | "mutation";
-    readonly mutating: boolean;
-  };
-};
+export type DaemonMethodBindings = Pick<WindowMethodTables, RegisteredDaemonMethod>;
 
 /** The request one subscription is opened with, as its generated table states it. */
 export type DaemonStreamRequest<StreamMethod extends DaemonStreamMethod> =

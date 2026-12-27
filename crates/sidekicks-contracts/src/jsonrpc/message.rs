@@ -34,14 +34,15 @@ ts_constants! {
     /// Preview reports take no slot. It changes only with a new dated protocol version, so a
     /// conforming client is never refused.
     pub const MAX_CALLS_IN_FLIGHT: usize = 100;
+    /// The time in which a lost keyed call can be sent once more after a disconnect.
+    KEYED_CALL_RESEND_WINDOW_MS = crate::method::KEYED_CALL_RESEND_WINDOW.as_millis();
+    /// The notification that asks the daemon to stop a call it has not answered. The call
+    /// still gets exactly one response, `-32800` with `request.canceled` if stopped before commit.
+    pub const CANCEL_REQUEST_METHOD: &str = "$/cancelRequest";
     /// The refusal a client reports when the daemon cannot be reached: nothing listens on its
     /// socket, no link stands, or the link to it dropped; `fields.reason` says which.
     CONNECTION_UNAVAILABLE_CODE = RefusalCode::ConnectionUnavailable;
 }
-
-/// The notification that asks the daemon to stop a call it has not answered; the call still gets
-/// exactly one response, `-32800` with `request.canceled` when it stopped before committing.
-pub const CANCEL_REQUEST_METHOD: &str = "$/cancelRequest";
 
 const _: () = assert!(
     is_protocol_method_name(CANCEL_REQUEST_METHOD),
@@ -573,7 +574,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<JsonRpcErrorResponseSchema>(),
         Definition::read::<JsonRpcResponseEnvelopeSchema>(),
         Definition::read::<JsonRpcMessage>(),
-        Definition::read::<JsonRpcServerMessageSchema>(),
+        Definition::read::<JsonRpcServerMessageSchema>().checked(),
         Definition::read::<ConnectionUnavailableReason>(),
         Definition::read::<ProtocolVersionInvalidReason>(),
         Definition::read::<ObservedType>(),

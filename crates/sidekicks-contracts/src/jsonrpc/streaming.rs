@@ -229,10 +229,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           `*.subscribe` method answers with. A subscription holds only its place, never a queue, \
           so its frames drop nothing a consumer cannot read back.",
     definitions: &[
-        Definition::read::<SubscriptionId>(),
-        Definition::read::<SubscriptionEndParams>(),
+        Definition::read::<SubscriptionId>().checked(),
+        Definition::read::<SubscriptionEndParams>().checked(),
         Definition::read::<SubscribeAcknowledgmentResponse>(),
-        Definition::read::<SubscriptionNotifyParams<AnyValue>>(),
+        Definition::read::<SubscriptionNotifyParams<AnyValue>>().checked(),
         Definition::read::<SubscriptionCancelRequest>(),
         Definition::read::<SubscriptionCancelResponse>(),
     ],

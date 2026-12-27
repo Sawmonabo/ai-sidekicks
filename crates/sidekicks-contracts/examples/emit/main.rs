@@ -266,6 +266,8 @@ fn method_table_json(
                     }),
                 ),
                 ("mutating", json!(method.is_mutating)),
+                ("keyed", json!(method.keyed)),
+                ("takesCallSlot", json!(method.takes_call_slot)),
                 ("params", json!(reference(method.params)?)),
                 ("result", json!(reference(method.result)?)),
             ]);

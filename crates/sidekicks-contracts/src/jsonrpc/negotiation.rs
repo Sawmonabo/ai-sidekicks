@@ -198,7 +198,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProtocolVersion>(),
         Definition::read::<ConnectionInitializeRequest>(),
         Definition::read::<NegotiationIncompatibleReason>(),
-        Definition::read::<ConnectionInitializeResponse>(),
+        Definition::read::<ConnectionInitializeResponse>().checked(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[],

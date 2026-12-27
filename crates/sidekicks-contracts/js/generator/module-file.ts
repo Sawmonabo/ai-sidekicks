@@ -85,7 +85,9 @@ function writeMethodTable(
       type:
         `readonly ${key}: { readonly method: ${key}; ` +
         `readonly procedureType: ${JSON.stringify(method.procedureType)}; ` +
-        `readonly mutating: ${String(method.mutating)}; };`,
+        `readonly mutating: ${String(method.mutating)}; ` +
+        `readonly keyed: ${String(method.keyed)}; ` +
+        `readonly takesCallSlot: ${String(method.takesCallSlot)}; };`,
       types: `readonly ${key}: { ${types
         .map(([member, name]) => `readonly ${member}: ${name};`)
         .join(" ")} };`,
@@ -93,7 +95,8 @@ function writeMethodTable(
       value:
         `${key}: /* @__PURE__ */ Object.freeze({ method: ${key}, ` +
         `procedureType: ${JSON.stringify(method.procedureType)}, ` +
-        `mutating: ${String(method.mutating)} }),`,
+        `mutating: ${String(method.mutating)}, keyed: ${String(method.keyed)}, ` +
+        `takesCallSlot: ${String(method.takesCallSlot)} }),`,
     };
   });
   return [

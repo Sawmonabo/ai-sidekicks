@@ -26,6 +26,8 @@ export interface ContractMethod {
   readonly method: string;
   readonly procedureType: "query" | "mutation" | "subscription";
   readonly mutating: boolean;
+  readonly keyed: boolean;
+  readonly takesCallSlot: boolean;
   readonly params: string;
   readonly result: string;
   readonly emission?: string;
@@ -139,11 +141,21 @@ const MODULE_FILE_SCHEMA = {
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["method", "procedureType", "mutating", "params", "result"],
+              required: [
+                "method",
+                "procedureType",
+                "mutating",
+                "keyed",
+                "takesCallSlot",
+                "params",
+                "result",
+              ],
               properties: {
                 method: { type: "string", pattern: WIRE_NAME },
                 procedureType: { enum: ["query", "mutation", "subscription"] },
                 mutating: { type: "boolean" },
+                keyed: { type: "boolean" },
+                takesCallSlot: { type: "boolean" },
                 params: { type: "string", pattern: TYPE_REFERENCE },
                 result: { type: "string", pattern: TYPE_REFERENCE },
                 emission: { type: "string", pattern: TYPE_REFERENCE },

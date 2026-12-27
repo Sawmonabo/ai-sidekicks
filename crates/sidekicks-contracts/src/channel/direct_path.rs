@@ -91,7 +91,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<ChannelPath>(),
         Definition::read::<ChannelDirectPathSubscribeRequest>().checked(),
-        Definition::read::<ChannelDirectPathState>(),
+        Definition::read::<ChannelDirectPathState>().checked(),
         Definition::read::<ChannelDirectPathCandidateAddRequest>().checked(),
     ],
     constants: TS_CONSTANTS,
