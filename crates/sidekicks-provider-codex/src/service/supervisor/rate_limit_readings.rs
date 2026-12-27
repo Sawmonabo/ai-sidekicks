@@ -52,6 +52,8 @@ pub(crate) struct CodexRateLimitReading {
     pub(crate) provider_account_id: Option<ProviderAccountId>,
     /// The login that supplied these readings, even if the service has since moved.
     pub(crate) credential: Option<Arc<CatalogCredential>>,
+    /// The last complete request whose answer still owns the snapshot.
+    pub(crate) applied: Option<u64>,
     /// The readings.
     pub(crate) observation: CodexRateLimitObservation,
     /// How many changes the service's readings had taken; a larger one is newer.
@@ -59,32 +61,50 @@ pub(crate) struct CodexRateLimitReading {
 }
 
 impl CodexRateLimitReadings {
-    fn select_login(&mut self, service: &CodexService) {
-        let Some(account) = service.provider_account_id() else {
-            return;
+    // Only a confirmed hand identifies the payer of an unthreaded frame. A second
+    // service can already use another workspace under the same local account.
+    fn select_login(&mut self, service: &CodexService) -> Option<String> {
+        let account = service.provider_account_id();
+        let (selected, workspace) = match account.as_ref() {
+            Some(account) if service.uses_handed_login() => {
+                match service.dependencies().switching.quota_login(account) {
+                    Some((login, workspace)) => (Some(login), workspace),
+                    None => (None, None),
+                }
+            }
+            Some(account) => (CatalogCredential::for_account(service, account), None),
+            None => (None, None),
         };
-        if self
-            .credential
-            .as_ref()
-            .is_some_and(|login| login.available(service, &account))
-        {
-            return;
-        }
-        let selected = CatalogCredential::for_account(service, &account)
-            .filter(|login| login.available(service, &account));
-        if self.credential.is_some() || selected.is_some() {
+        let selected = selected.filter(|login| {
+            account
+                .as_ref()
+                .is_some_and(|id| login.available(service, id))
+        });
+        let changed = match (&self.credential, &selected) {
+            (Some(prior), Some(current)) => !Arc::ptr_eq(prior, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
             self.reads_out.clear();
             self.applied = None;
             self.observation = CodexRateLimitObservation::default();
             self.credential = selected;
         }
+        workspace
     }
 
     /// Merges a pushed `account/rateLimits/updated` into the readings, and into what each read
     /// still out lays over its answer, or drops every such read where it is a hard stop; answers
     /// whether the readings changed.
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
-        self.select_login(service);
+        let workspace = self.select_login(service);
+        if service.uses_handed_login()
+            && (self.credential.is_none()
+                || !crate::rate_limits::matches_workspace(update, workspace.as_deref()))
+        {
+            return false;
+        }
         if is_codex_hard_stop(update) {
             self.applied = None;
             self.reads_out.clear();
@@ -242,6 +262,7 @@ impl CodexService {
         CodexRateLimitReading {
             provider_account_id: self.provider_account_id(),
             credential: routing.rate_limits.credential.clone(),
+            applied: routing.rate_limits.applied,
             observation: routing.rate_limits.observation.clone(),
             arrival: routing.rate_limits.arrival,
         }
@@ -253,10 +274,10 @@ impl CodexService {
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
     pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> (u64, CodexAnswerHook) {
-        let sent = {
+        let (sent, carried) = {
             let mut routing = self.lock_routing();
-            routing.rate_limits.select_login(self);
-            routing.rate_limits.send_read()
+            let carried = routing.rate_limits.select_login(self);
+            (routing.rate_limits.send_read(), carried)
         };
         let routing = Arc::clone(&self.routing);
         (
@@ -266,6 +287,7 @@ impl CodexService {
                     answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
                 let reply = reply.as_ref().filter(|value| {
                     crate::rate_limits::matches_workspace(value, workspace.as_deref())
+                        && crate::rate_limits::matches_workspace(value, carried.as_deref())
                 });
                 lock(&routing).rate_limits.answer_read(sent, reply);
             }),

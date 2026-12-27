@@ -13,6 +13,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::is_same_token;
 use crate::server_requests::{CodexRefresh, CodexTokenRefresher};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexServiceId;
 use crate::service::switching::{CarriedSignIn, CodexSwitchingAccount};
 use crate::transport::connection::CodexAppServerConnection;
@@ -94,6 +95,10 @@ impl ServiceRefresh {
             .await
             .inspect_err(|error| report_refusal(error))
             .ok()?;
+        // A renewal can return a newer sign-in on the same workspace. Only its
+        // confirmed delivery may move the service to that login.
+        let service = lock(&owner.serving).upgrade()?;
+        let credential = CatalogCredential::for_hand(&service, &account).await;
         let hand = Arc::clone(&owner.hands).lock_owned().await;
         // The renewal released its home before waiting for this service's login.
         // A changed directory cannot authorize even a rollback to the prior payer.
@@ -147,7 +152,7 @@ impl ServiceRefresh {
                     withdrawn,
                     observation: renewal.observation,
                     delivered: Box::new(move || {
-                        owner.renew_carried_token(&account, &workspace, renewed);
+                        owner.renew_carried_token(&account, &workspace, renewed, credential);
                         drop(hand);
                     }),
                 })

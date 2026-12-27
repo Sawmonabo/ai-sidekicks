@@ -61,7 +61,7 @@ export function QuotaTable(props: {
         </tr>
       </thead>
       <tbody>
-        {props.rows.map(({ window }, index) => {
+        {props.rows.map(({ window, behindAccountGeneration }, index) => {
           const nameId = `${tableId}-limit-${String(index)}`;
           const reset = window.resetsAt === undefined ? undefined : parseInstant(window.resetsAt);
           const hasReset =
@@ -100,18 +100,16 @@ export function QuotaTable(props: {
                   value={formatClockTime(window.observedAt, clockLocale)}
                   hoverLabel={formatZonedDateTime(window.observedAt, clockLocale)}
                 />
+                {behindAccountGeneration && (
+                  <div className="meridian-settings-page__aside">
+                    From before this account’s credential changed
+                  </div>
+                )}
               </td>
             </tr>
           );
         })}
       </tbody>
-      {props.rows.some((row) => row.behindAccountGeneration) && (
-        <tfoot>
-          <tr>
-            <td colSpan={4}>From before this account’s credential changed</td>
-          </tr>
-        </tfoot>
-      )}
     </table>
   );
 }

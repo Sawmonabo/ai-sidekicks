@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api_key::{connection_once_back, log_in_with_api_key};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::home::CodexHomeKind;
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
@@ -479,6 +480,7 @@ impl CodexSwitchingAccount {
         };
         self.windows.close();
         let payment = self.current_payment(account);
+        let credential = CatalogCredential::for_hand(service, account).await;
         log_in_with_api_key(&connection, &selected, api_key).await?;
         if !service.is_current_connection(&connection)
             || service.uses_handed_login() && !self.is_serving(service)
@@ -499,6 +501,9 @@ impl CodexSwitchingAccount {
                 return Err(CodexError::Driver(crate::account::switch::changed_service()));
             };
             login.rejected = false;
+            login.credential = credential;
+        } else {
+            service.register_login();
         }
         self.confirm_key(account);
         service.confirm_login_settings(&connection).await;

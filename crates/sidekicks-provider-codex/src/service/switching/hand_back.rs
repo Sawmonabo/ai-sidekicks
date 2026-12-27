@@ -19,6 +19,7 @@ use crate::account::CodexAccountLegs;
 use crate::account::switch::move_detached;
 use crate::auth_status::{CodexAccountReading, read_codex_account_state, read_codex_auth_mode};
 use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::service::switching::{
     CarriedAccount, CarriedSignIn, CodexBindingMoveResult, CodexSwitchingAccount, PreparedLogin,
@@ -312,7 +313,8 @@ impl CodexSwitchingAccount {
             return Ok(());
         }
         let _registration = self.reserve_login(&account).await?;
-        let (folders, super::CodexHandedLogin::Tokens(tokens)) = self.read_login(&account).await?
+        let (folders, super::CodexHandedLogin::Tokens(tokens), credential) =
+            self.read_login(service, &account).await?
         else {
             return Ok(());
         };
@@ -343,7 +345,15 @@ impl CodexSwitchingAccount {
                     {
                         return false;
                     }
-                    carry(&owner.carried, &owner.switches, account, sign_in);
+                    service.restart_rate_limits(|| {
+                        carry(
+                            &owner.carried,
+                            &owner.switches,
+                            account,
+                            sign_in,
+                            credential,
+                        );
+                    });
                     true
                 })),
             )
@@ -455,7 +465,7 @@ impl CodexSwitchingAccount {
             return Ok(());
         };
         let _registration = self.reserve_login(&previous).await?;
-        let (folders, login) = self.read_login(&previous).await?;
+        let (folders, login, credential) = self.read_login(service, &previous).await?;
         if current().is_none() {
             return Ok(());
         }
@@ -500,7 +510,7 @@ impl CodexSwitchingAccount {
                         return false;
                     }
                     let refused = window.to.clone();
-                    let pending = land_hand_back(&carried, &service, window, sign_in);
+                    let pending = land_hand_back(&carried, &service, window, sign_in, credential);
                     let _gone = unqueued.send((refused, pending));
                     true
                 })),
@@ -552,6 +562,7 @@ fn land_hand_back(
     service: &CodexService,
     window: HandBackWindow,
     sign_in: CarriedSignIn,
+    credential: Option<Arc<CatalogCredential>>,
 ) -> Vec<WatchedSession> {
     let HandBackWindow {
         previous,
@@ -565,6 +576,7 @@ fn land_hand_back(
             &service.dependencies().switching.switches,
             previous.clone(),
             sign_in,
+            credential,
         );
     });
     service.dependencies().switching.confirm_key(&previous);

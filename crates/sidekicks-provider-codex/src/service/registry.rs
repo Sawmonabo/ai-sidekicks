@@ -224,6 +224,9 @@ impl CodexServiceRegistry {
             .handing
             .write(account.clone())
             .await;
+        // Custody has committed the replacement. Retire the old identity once
+        // before any service can acknowledge the new key.
+        self.dependencies.switching.admissions.signing_in(account);
         let services = self.account_services(account);
         for service in &services {
             service

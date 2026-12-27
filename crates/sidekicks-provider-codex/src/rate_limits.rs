@@ -8,10 +8,14 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::{Arc, Mutex, Weak};
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::methods::{ProviderUsageReset, ProviderUsageResets};
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountId, ProviderAuthMode,
+};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -20,7 +24,8 @@ use sidekicks_provider::port::run_host::{
     LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
 };
 use sidekicks_provider::port::usage_sink::{
-    ProviderQuotaWindow, QuotaCoverage, QuotaCredential, QuotaReport, UsageSink,
+    PreparedQuota, ProviderQuotaWindow, QuotaCoverage, QuotaCredential, QuotaFiling, QuotaReport,
+    UsageSink,
 };
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -265,8 +270,102 @@ struct FiledRateLimits {
 // Identical numbers on a replacement credential are still a new reading.
 struct FiledAccountLimits {
     credential: Weak<CatalogCredential>,
-    windows: Vec<ProviderQuotaWindow>,
+    windows: Vec<FiledWindow>,
     arrival: Option<(CodexServiceId, u64)>,
+    whole: Option<(CodexServiceId, u64)>,
+}
+
+struct FiledWindow {
+    window: ProviderQuotaWindow,
+    // A sparse write completed while the account read was in progress.
+    pushed: bool,
+}
+
+impl FiledRateLimits {
+    fn for_login(
+        &mut self,
+        account: ProviderAccountId,
+        login: Weak<CatalogCredential>,
+    ) -> &mut FiledAccountLimits {
+        let entry = self
+            .accounts
+            .entry(account)
+            .or_insert_with(|| FiledAccountLimits {
+                credential: login.clone(),
+                windows: Vec::new(),
+                arrival: None,
+                whole: None,
+            });
+        if !entry.credential.ptr_eq(&login) {
+            entry.credential = login;
+            entry.windows.clear();
+            entry.arrival = None;
+            entry.whole = None;
+        }
+        entry
+    }
+}
+
+impl QuotaFiling for CodexRateLimitFiling {
+    fn prepare(
+        &self,
+        account: ProviderAccountId,
+        observed_generation: CredentialGeneration,
+        mut windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxFuture<'_, PreparedQuota<'_>> {
+        async move {
+            let hold = self.filings.acquire(account.clone()).await;
+            if let Some(prior) = lock(&self.filed).accounts.get(&account)
+                && prior
+                    .credential
+                    .upgrade()
+                    .is_some_and(|login| login.matches_generation(observed_generation))
+            {
+                for pushed in prior.windows.iter().filter(|row| row.pushed) {
+                    replace_window(&mut windows, pushed.window.clone());
+                }
+            }
+            let accepted = windows.clone();
+            PreparedQuota {
+                windows,
+                recorded: Box::new(move || {
+                    if let Some(prior) = lock(&self.filed).accounts.get_mut(&account) {
+                        prior.windows = accepted
+                            .into_iter()
+                            .map(|window| FiledWindow {
+                                window,
+                                pushed: false,
+                            })
+                            .collect();
+                        if let Some(whole) = prior.whole.take()
+                            && prior
+                                .arrival
+                                .is_none_or(|arrival| !is_not_newer(whole, arrival))
+                        {
+                            prior.arrival = Some(whole);
+                        }
+                    }
+                    drop(hold);
+                }),
+            }
+        }
+        .boxed()
+    }
+}
+
+// Use the projection key, including the fallback label for a window without a length.
+fn replace_window(windows: &mut Vec<ProviderQuotaWindow>, new: ProviderQuotaWindow) {
+    if let Some(old) = windows.iter_mut().find(|old| same_window(old, &new)) {
+        *old = new;
+    } else {
+        windows.push(new);
+    }
+}
+
+fn same_window(left: &ProviderQuotaWindow, right: &ProviderQuotaWindow) -> bool {
+    left.limit_id == right.limit_id
+        && left.window_mins == right.window_mins
+        && (left.window_mins.is_some() || left.label == right.label)
 }
 
 /// What one whole read of an account's rate limits answered: every window it named, the plan its
@@ -278,15 +377,6 @@ pub(crate) struct CodexRateLimitRead {
     pub(crate) plan: Option<String>,
     /// The limit resets the account can redeem, `None` where the reply carried no count.
     pub(crate) reset_credits: Option<ProviderUsageResets>,
-}
-
-/// Who records a read's windows.
-#[derive(Clone, Copy)]
-enum Filing {
-    /// The filing records the windows that moved.
-    Record,
-    /// The caller records the whole set, so the filing only counts them as recorded.
-    RecordedByCaller,
 }
 
 // The reset-credit details cost Codex a second lookup the rows never carry.
@@ -406,35 +496,57 @@ impl CodexRateLimitFiling {
         workspace: Option<&str>,
         credit_details: bool,
     ) -> Result<CodexRateLimitRead, CodexError> {
-        let read = Self::request(service, requests, workspace, credit_details).await?;
-        self.file_reading(service, Filing::Record).await;
+        let (_, read) = Self::request(service, requests, workspace, credit_details).await?;
+        self.file(service).await;
         Ok(read)
     }
 
-    /// Reads the account's rate limits whole on `service` for a caller that records the whole set
-    /// itself: the readings are kept as [`Self::read`] keeps them and count as recorded, so no
-    /// window of the read is recorded twice and a later push records only what moved since. Fails
-    /// as the read fails, the readings then left as they were.
+    /// Take only this request's accepted snapshot with the pushes the reader laid
+    /// over it. A missing set remains unanswered. The observer credits the complete
+    /// set only after storage succeeds. Fails on a lost ticket or provider error.
     pub(crate) async fn read_whole(
         &self,
         service: &CodexService,
         workspace: Option<&str>,
     ) -> Result<CodexRateLimitRead, CodexError> {
         let connection = service.connection()?;
-        let read = Self::request(service, (&connection).into(), workspace, false).await?;
-        self.file_reading(service, Filing::RecordedByCaller).await;
+        let account = service.provider_account_id();
+        if let Some(id) = &account {
+            let _hold = self.filings.acquire(id.clone()).await;
+            if let Some(prior) = lock(&self.filed).accounts.get_mut(id) {
+                prior.whole = None;
+                for row in &mut prior.windows {
+                    row.pushed = false;
+                }
+            }
+        }
+        let (ticket, mut read) =
+            Self::request(service, (&connection).into(), workspace, false).await?;
+        if read.windows.is_empty() {
+            return Ok(read);
+        }
+        let reading = service.rate_limit_reading();
+        if reading.provider_account_id != account
+            || reading.applied != Some(ticket)
+            || service.uses_handed_login()
+                && !account
+                    .as_ref()
+                    .zip(reading.credential.as_ref())
+                    .is_some_and(|(id, login)| login.owns_reading(service, id))
+        {
+            return Err(CodexError::Transport {
+                detail: "The Codex usage reading was superseded.".to_owned(),
+                cause: None,
+            });
+        }
+        read.windows = compose_codex_quota_windows(&reading.observation);
+        if let (Some(account), Some(credential)) = (account, reading.credential) {
+            let _hold = self.filings.acquire(account.clone()).await;
+            lock(&self.filed)
+                .for_login(account, Arc::downgrade(&credential))
+                .whole = Some((service.id(), reading.arrival));
+        }
         Ok(read)
-    }
-
-    /// Records `service`'s readings as they stand under the account it ran on as they arrived, the
-    /// switching service's the one it carried: the windows whose reading changed since the
-    /// account's last recording, in one sparse set; a reading older in the service's arrival order
-    /// than one already recorded is not recorded, so the newer set stands. A set the record
-    /// refused is recorded again with the next reading. A service on no account, the terminal
-    /// service on the person's own folder, names none, which the record requires, so its readings
-    /// stay unrecorded, logged once; so do readings that come before the usage record registers.
-    pub(crate) async fn file(&self, service: &CodexService) {
-        self.file_reading(service, Filing::Record).await;
     }
 
     async fn send(
@@ -456,12 +568,12 @@ impl CodexRateLimitFiling {
         requests: CodexRequests<'_>,
         workspace: Option<&str>,
         credit_details: bool,
-    ) -> Result<CodexRateLimitRead, CodexError> {
+    ) -> Result<(u64, CodexRateLimitRead), CodexError> {
         let mut params = rate_limit_params(None);
         if credit_details {
             params.exclude_reset_credit_details = None;
         }
-        let (_, reply) = Self::send(service, requests, workspace, params).await?;
+        let (ticket, reply) = Self::send(service, requests, workspace, params).await?;
         let reply: Value =
             serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
                 detail: "The Codex app-server \"account/rateLimits/read\" response could not be \
@@ -487,12 +599,12 @@ impl CodexRateLimitFiling {
                 .get("rateLimitResetCredits")
                 .and_then(read_reset_credits),
         };
-        Ok(read)
+        Ok((ticket, read))
     }
 
-    // Files `service`'s readings as `filing` says: recorded here, or counted as recorded by the
-    // caller that records the whole set.
-    async fn file_reading(&self, service: &CodexService, filing: Filing) {
+    /// File the changed windows of an authenticated service snapshot in arrival order.
+    /// A failed write leaves them eligible for the next filing.
+    pub(crate) async fn file(&self, service: &CodexService) {
         let reading = service.rate_limit_reading();
         let Some(provider_account_id) = reading.provider_account_id else {
             if !mem::replace(&mut lock(&self.filed).is_unfiled_reading_logged, true) {
@@ -502,12 +614,8 @@ impl CodexRateLimitFiling {
             }
             return;
         };
-        let usage = match filing {
-            Filing::Record => match self.usage.port() {
-                Some(usage) => Some(Arc::clone(usage)),
-                None => return,
-            },
-            Filing::RecordedByCaller => None,
+        let Some(usage) = self.usage.port() else {
+            return;
         };
         // Held through the recording, so a reading one clone is recording is not recorded again
         // by another, and one taken earlier is not recorded after it.
@@ -522,67 +630,70 @@ impl CodexRateLimitFiling {
         let arrival = (service.id(), reading.arrival);
         let windows = compose_codex_quota_windows(&reading.observation);
         let changed = {
-            let filed = lock(&self.filed);
-            let prior = filed
-                .accounts
-                .get(&provider_account_id)
-                .filter(|row| row.credential.ptr_eq(&login));
+            let mut filed = lock(&self.filed);
+            let prior = filed.for_login(provider_account_id.clone(), login.clone());
             if prior
-                .and_then(|row| row.arrival)
+                .arrival
                 .is_some_and(|filed| is_not_newer(arrival, filed))
             {
                 return;
             }
-            select_changed_codex_quota_windows(
-                prior.map_or(&[], |row| row.windows.as_slice()),
-                &windows,
-            )
-        };
-        if changed.is_empty() {
-            return;
-        }
-        let recorded = match usage {
-            Some(usage) => {
-                usage
-                    .record_quota_windows(
-                        DESCRIPTOR.provider_id(),
-                        provider_account_id.clone(),
-                        QuotaReport {
-                            credential: QuotaCredential::Login(Box::new(move |generation| {
-                                credential.matches_generation(generation)
-                            })),
-                            coverage: QuotaCoverage::Sparse,
-                            windows: changed,
-                        },
-                    )
-                    .await
+            // A push can restore an omitted meter at its old value while the
+            // whole read is waiting to be stored. Keep it without writing it twice.
+            let after_whole = prior
+                .whole
+                .is_some_and(|whole| is_not_newer(whole, arrival) && whole != arrival);
+            let changed = windows
+                .into_iter()
+                .filter(|window| {
+                    if let Some(row) = prior.windows.iter_mut().find(|row| &row.window == window) {
+                        row.pushed |= after_whole;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect::<Vec<_>>();
+            if changed.is_empty() {
+                prior.arrival = Some(arrival);
+                return;
             }
-            None => Ok(()),
+            changed
         };
+        let source = Arc::clone(&credential);
+        let recorded = usage
+            .record_quota_windows(
+                DESCRIPTOR.provider_id(),
+                provider_account_id.clone(),
+                QuotaReport {
+                    credential: QuotaCredential::Login(Box::new(move |generation| {
+                        source.matches_generation(generation)
+                    })),
+                    coverage: QuotaCoverage::Sparse,
+                    windows: changed.clone(),
+                },
+            )
+            .await;
         if let Err(error) = &recorded {
             tracing::warn!(
                 error = &**error as &(dyn std::error::Error + 'static),
                 "the codex account's rate limits could not be recorded"
             );
         }
-        let mut filed = lock(&self.filed);
-        let prior = filed
-            .accounts
-            .entry(provider_account_id)
-            .or_insert_with(|| FiledAccountLimits {
-                credential: login.clone(),
-                windows: Vec::new(),
-                arrival: None,
-            });
-        if !prior.credential.ptr_eq(&login) {
-            prior.credential = login;
-            prior.windows.clear();
-            prior.arrival = None;
-        }
-        if recorded.is_ok() {
+        if recorded.is_ok() && credential.owns_reading(service, &provider_account_id) {
+            let mut filed = lock(&self.filed);
+            let prior = filed.for_login(provider_account_id, login);
             prior.arrival = Some(arrival);
+            for window in changed {
+                prior
+                    .windows
+                    .retain(|row| !same_window(&row.window, &window));
+                prior.windows.push(FiledWindow {
+                    window,
+                    pushed: true,
+                });
+            }
         }
-        keep_recorded_codex_quota_windows(&mut prior.windows, windows, recorded.is_ok());
     }
 }
 
@@ -590,32 +701,6 @@ impl CodexRateLimitFiling {
 // only within one service, so a reading from another service is always taken.
 fn is_not_newer(arrival: (CodexServiceId, u64), filed: (CodexServiceId, u64)) -> bool {
     arrival.0 == filed.0 && arrival.1 <= filed.1
-}
-
-// The windows of `windows` that `filed` does not hold as they are: a window whose reading is
-// unchanged since it was recorded is not recorded again.
-fn select_changed_codex_quota_windows(
-    filed: &[ProviderQuotaWindow],
-    windows: &[ProviderQuotaWindow],
-) -> Vec<ProviderQuotaWindow> {
-    windows
-        .iter()
-        .filter(|window| !filed.contains(window))
-        .cloned()
-        .collect()
-}
-
-// `filed` then holds each of `windows` it already held, and all of them once `is_recorded`, so a
-// refused set reads as changed again.
-fn keep_recorded_codex_quota_windows(
-    filed: &mut Vec<ProviderQuotaWindow>,
-    windows: Vec<ProviderQuotaWindow>,
-    is_recorded: bool,
-) {
-    *filed = windows
-        .into_iter()
-        .filter(|window| is_recorded || filed.contains(window))
-        .collect();
 }
 
 // The label Codex's own app draws a window by when the window names no length, by its slot.

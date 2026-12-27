@@ -61,6 +61,24 @@ impl ObserverShared {
         } else {
             figures.coverage
         };
+        let mut windows = figures.windows.clone();
+        let mut recorded = None;
+        if coverage == QuotaCoverage::Whole
+            && let Some(filing) = self
+                .legs
+                .get(&account.provider)
+                .and_then(|legs| legs.quota_filing())
+        {
+            let prepared = filing
+                .prepare(
+                    account.account_id.clone(),
+                    account.credential_generation,
+                    windows,
+                )
+                .await;
+            windows = prepared.windows;
+            recorded = Some(prepared.recorded);
+        }
         self.usage
             .record_quota_windows(
                 account.provider.clone(),
@@ -68,11 +86,14 @@ impl ObserverShared {
                 QuotaReport {
                     credential: QuotaCredential::Generation(generation),
                     coverage,
-                    windows: figures.windows.clone(),
+                    windows,
                 },
             )
             .await
             .map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
+        if let Some(recorded) = recorded {
+            recorded();
+        }
         let mut bindings = figures.identity.bindings();
         bindings.extend([
             text_binding("@account_id", account.account_id.as_str()),

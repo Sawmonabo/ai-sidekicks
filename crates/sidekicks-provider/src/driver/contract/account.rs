@@ -40,7 +40,7 @@ use crate::account::credential_home::CredentialHome;
 use crate::account::registry::{HealthObservation, ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::error::DriverError;
-use crate::port::usage_sink::{ProviderQuotaWindow, QuotaCoverage};
+use crate::port::usage_sink::{ProviderQuotaWindow, QuotaCoverage, QuotaFiling};
 use crate::wsl::{GuestDispatch, GuestHome};
 
 pub mod usage_actions;
@@ -529,6 +529,11 @@ pub struct ObservedAccountIdentity {
 /// A provider's limits read of one account's home, the background observer's one read, run in the
 /// home the caller names and no other.
 pub trait ProviderObserveLegs: Send + Sync {
+    /// Shared ordering with a driver's concurrent quota pushes, where it tracks them.
+    fn quota_filing(&self) -> Option<&dyn QuotaFiling> {
+        None
+    }
+
     /// Reads `provider_account_id`'s limits in `folders` and no other home, spending no model
     /// turn. Has no bound of its own, the caller bounds it. Fails with the driver's error when the
     /// read could not start or no answer came.

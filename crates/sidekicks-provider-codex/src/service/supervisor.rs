@@ -372,8 +372,7 @@ impl CodexService {
         self.holds_home_link.store(is_held, Ordering::Release);
     }
 
-    /// The kind of service it is, as its last start found it; a session's recovery and a
-    /// conversation's purge read it.
+    /// The service kind found at its last start.
     pub(crate) fn kind(&self) -> CodexServiceKind {
         self.lock_supervision().kind()
     }
@@ -384,8 +383,7 @@ impl CodexService {
         self.process_identity().map(|identity| identity.process_id)
     }
 
-    /// The identity of the process the daemon started or re-pinned, while it runs: its pid and
-    /// the spawn sequence drawn when it was pinned.
+    /// The running process's pid and spawn sequence.
     pub(crate) fn process_identity(&self) -> Option<ProviderProcessIdentity> {
         self.lock_live().process
     }
@@ -398,6 +396,11 @@ impl CodexService {
     /// Only the service handling the new sign-in can use that login without restarting.
     pub(crate) fn signing_in(&self, account: &ProviderAccountId) {
         self.dependencies.switching.admissions.signing_in(account);
+        self.register_login();
+    }
+
+    /// Pin this fixed service to the sign-in it just accepted.
+    pub(super) fn register_login(&self) {
         let credential = CatalogCredential::fixed(self);
         self.lock_live().credential = credential;
     }
@@ -817,9 +820,7 @@ impl CodexService {
         }
     }
 
-    /// Starts a connection to the service's `process`: a redial of the process the reading is of
-    /// keeps the reading whole, so no session hears its warnings again, and any other begins its
-    /// reports and config warnings again.
+    /// A redial keeps the process's reports. A new process starts them afresh.
     fn start_connection(&self, process: Option<ProcessRecord>) {
         self.lock_routing().start_connection(process);
     }

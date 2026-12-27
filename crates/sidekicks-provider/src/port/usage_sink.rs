@@ -25,6 +25,26 @@ use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
 
+/// A provider that also files sparse pushes can order a complete account write with them.
+pub trait QuotaFiling: Send + Sync {
+    /// Incorporate any pushes that arrived during this read. The returned receipt
+    /// holds only the filing turn. Drop it on failure or call it after the write.
+    fn prepare(
+        &self,
+        account: ProviderAccountId,
+        observed_generation: CredentialGeneration,
+        windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxFuture<'_, PreparedQuota<'_>>;
+}
+
+/// One complete set and the receipt for precisely those windows.
+pub struct PreparedQuota<'a> {
+    /// The final windows for the account write.
+    pub windows: Vec<ProviderQuotaWindow>,
+    /// Advance duplicate suppression only after successful recording.
+    pub recorded: Box<dyn FnOnce() + Send + 'a>,
+}
+
 /// Which omitted meters a quota report retires.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QuotaCoverage {

@@ -30,6 +30,7 @@ use sidekicks_provider::driver::contract::account::{
     SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::port::usage_sink::QuotaFiling;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
@@ -252,6 +253,10 @@ impl ProviderTokenStatusLegs for CodexAccountLegs {
 }
 
 impl ProviderObserveLegs for CodexAccountLegs {
+    fn quota_filing(&self) -> Option<&dyn QuotaFiling> {
+        Some(&self.rate_limits)
+    }
+
     fn observe(
         &self,
         provider_account_id: ProviderAccountId,

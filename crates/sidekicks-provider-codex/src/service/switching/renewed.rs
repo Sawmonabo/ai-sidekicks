@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::held::{LoginChange, LoginHold};
 use super::{CarriedSignIn, CodexSwitchingAccount, compose_login};
 use crate::account::auth_file::{CodexAuthTokens, is_same_token};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -171,6 +172,7 @@ impl Renewal {
     ) -> Result<bool, CodexError> {
         let owner = &service.dependencies().switching;
         let _registration = owner.reserve_login(&self.account).await?;
+        let credential = CatalogCredential::for_hand(service, &self.account).await;
         self.folders
             .verify()
             .await
@@ -197,7 +199,7 @@ impl Renewal {
                     let owner = &service.dependencies().switching;
                     owner.windows.revision() == revision
                         && owner.serves_connection(&service, &connection)
-                        && owner.renew_carried_token(&account, &workspace, renewed)
+                        && owner.renew_carried_token(&account, &workspace, renewed, credential)
                 })),
             )
             .await;

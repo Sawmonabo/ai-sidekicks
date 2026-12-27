@@ -1,6 +1,8 @@
 //! Read each login from its registered home and keep credentials in memory.
 //! An ambiguous login cannot authorize further requests until Codex confirms a hand.
 
+use std::sync::Arc;
+
 use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -16,6 +18,7 @@ use super::{
 use crate::account::api_key::read_codex_api_key;
 use crate::account::auth_file::{CodexAuthTokens, is_same_token, read_codex_auth_tokens};
 use crate::account::login::CodexLoginAccountParams;
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::home::{CodexHomeKind, resolve_codex_account_folders};
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
@@ -106,6 +109,23 @@ impl CodexSwitchingAccount {
         lock(&self.switches).note(before.as_ref(), None);
     }
 
+    /// Return only the login actually handed to this service. The account can already
+    /// be signed in again elsewhere while this process is still busy.
+    pub(in crate::service) fn quota_login(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Option<(Arc<CatalogCredential>, Option<String>)> {
+        let current = lock(&self.carried);
+        let login = current
+            .as_ref()
+            .filter(|login| !login.rejected && &login.provider_account_id == account)?;
+        let workspace = match &login.sign_in {
+            CarriedSignIn::Tokens { workspace, .. } => Some(workspace.clone()),
+            CarriedSignIn::ApiKey => None,
+        };
+        Some((Arc::clone(login.credential.as_ref()?), workspace))
+    }
+
     /// A key hand may need to restore this account after signing it out.
     pub(super) fn carried_workspace(&self) -> Option<(ProviderAccountId, String)> {
         let current = lock(&self.carried);
@@ -135,6 +155,7 @@ impl CodexSwitchingAccount {
         provider_account_id: &ProviderAccountId,
         workspace: &str,
         access_token: SecretString,
+        credential: Option<Arc<CatalogCredential>>,
     ) -> bool {
         if let Some(CarriedAccount {
             sign_in:
@@ -144,6 +165,7 @@ impl CodexSwitchingAccount {
                     ..
                 },
             rejected,
+            credential: original,
             ..
         }) = lock(&self.carried)
             .as_mut()
@@ -153,6 +175,7 @@ impl CodexSwitchingAccount {
                 return false;
             }
             *handed = access_token;
+            *original = credential;
             *rejected = false;
             return true;
         }
@@ -166,8 +189,17 @@ impl CodexSwitchingAccount {
     /// signs in with is missing.
     pub(super) async fn read_login(
         &self,
+        service: &CodexService,
         provider_account_id: &ProviderAccountId,
-    ) -> Result<(LaunchFolders, CodexHandedLogin), CodexError> {
+    ) -> Result<
+        (
+            LaunchFolders,
+            CodexHandedLogin,
+            Option<Arc<CatalogCredential>>,
+        ),
+        CodexError,
+    > {
+        let credential = CatalogCredential::for_hand(service, provider_account_id).await;
         let (folders, kind) =
             resolve_codex_account_folders(&self.provider_accounts, provider_account_id)
                 .await
@@ -183,7 +215,7 @@ impl CodexSwitchingAccount {
             let tokens = self.read_token_login(provider_account_id, &folders).await?;
             CodexHandedLogin::Tokens(tokens)
         };
-        Ok((LaunchFolders::Account(folders, None), login))
+        Ok((LaunchFolders::Account(folders, None), login, credential))
     }
 
     /// A catalog command would read this home, while the service uses the handed login.

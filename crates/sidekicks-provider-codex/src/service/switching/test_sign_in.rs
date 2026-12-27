@@ -115,7 +115,7 @@ impl ProviderAccountReader for AccountHomes {
         &self,
         _provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn Error + Send + Sync>>> {
-        async { Err("the test reads no credential generation".into()) }.boxed()
+        async { Ok(CredentialGeneration::new(1).expect("the initial generation")) }.boxed()
     }
 
     fn read_observed_auth_mode(

@@ -113,6 +113,23 @@ impl CatalogCredential {
                 .is_some_and(|homes| !homes.is_signing_in(account))
     }
 
+    /// Capture before selecting a hand's token. A failed generation check leaves the
+    /// service unable to attribute quota until another confirmed hand.
+    pub(in crate::service) async fn for_hand(
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> Option<Arc<Self>> {
+        let credential = Self::for_account(service, account)?;
+        if let Err(error) = credential.verify(service, account).await {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the Codex hand could not identify its quota credential"
+            );
+            return None;
+        }
+        Some(credential)
+    }
+
     /// A fixed process cannot borrow a more recent login from another service.
     /// A switching service carries the login captured with the reading.
     pub(crate) fn owns_reading(
@@ -121,10 +138,17 @@ impl CatalogCredential {
         account: &ProviderAccountId,
     ) -> bool {
         self.available(service, account)
-            && (service.uses_handed_login()
-                || service
+            && if service.uses_handed_login() {
+                service
+                    .dependencies()
+                    .switching
+                    .quota_login(account)
+                    .is_some_and(|(original, _)| Arc::ptr_eq(&original, self))
+            } else {
+                service
                     .catalog_credential()
-                    .is_none_or(|original| Arc::ptr_eq(&original, self)))
+                    .is_none_or(|original| Arc::ptr_eq(&original, self))
+            }
     }
 
     /// Check the generation read for this payer against the original login. A delayed

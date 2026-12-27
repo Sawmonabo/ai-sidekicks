@@ -46,6 +46,7 @@ use crate::account::login::CodexLoginAccountParams;
 use crate::account::switch::{changed_service, move_detached};
 use crate::account::token_refresh::CodexTokenRenewer;
 use crate::lifecycle::account_move::{CodexMoveBindings, CommittedMove};
+use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::switching::hand_back::{FirstRequestWatch, HandBackWindows, WatchedSession};
@@ -142,6 +143,7 @@ struct KeyAdmission {
 struct CarriedAccount {
     provider_account_id: ProviderAccountId,
     sign_in: CarriedSignIn,
+    credential: Option<Arc<CatalogCredential>>,
     // Learning of a new token on disk cannot repair this service's rejected login.
     rejected: bool,
     withdrawn: CancellationToken,
@@ -383,14 +385,22 @@ impl CodexSwitchingAccount {
         // taking its snapshot next must find this supervisor and its payer.
         let _registration = self.reserve_login(&account).await?;
         if carried {
-            let (folders, login) = self.read_login(&account).await?;
+            let (folders, login, credential) = self.read_login(service, &account).await?;
             let prepared = self.prepare_login(connection, login).await?;
             self.windows.close();
             self.settle_handed_login(
                 prepared.params.hand(connection, &folders, None).await,
                 prepared.is_signed_out,
             )?;
-            carry(&self.carried, &self.switches, account, prepared.sign_in);
+            service.restart_rate_limits(|| {
+                carry(
+                    &self.carried,
+                    &self.switches,
+                    account,
+                    prepared.sign_in,
+                    credential,
+                );
+            });
         } else {
             self.hand_switch_holding(
                 LoginOrigin::Starting,
@@ -518,7 +528,7 @@ impl CodexSwitchingAccount {
             // The start holds the reservation through publication.
             None
         };
-        let (folders, login) = self.read_login(&to).await?;
+        let (folders, login, credential) = self.read_login(service, &to).await?;
         if serving && !self.serves_connection(service, connection) {
             return Err(CodexError::Transport {
                 detail: "The Codex connection changed before the account switch.".to_owned(),
@@ -561,7 +571,7 @@ impl CodexSwitchingAccount {
                         KeyAdmission::default();
                     let mut previous = None;
                     service.restart_rate_limits(|| {
-                        previous = carry(&carried, &switches, to.clone(), sign_in);
+                        previous = carry(&carried, &switches, to.clone(), sign_in, credential);
                     });
                     let (watched, pending) =
                         move_attached_sessions(&service, &to, named, actor.as_ref());
@@ -690,6 +700,7 @@ fn carry(
     switches: &Mutex<AccountSwitches>,
     provider_account_id: ProviderAccountId,
     sign_in: CarriedSignIn,
+    credential: Option<Arc<CatalogCredential>>,
 ) -> Option<ProviderAccountId> {
     let mut carried = lock(carried);
     let before = carried.take();
@@ -700,6 +711,7 @@ fn carry(
     *carried = Some(CarriedAccount {
         provider_account_id,
         sign_in,
+        credential,
         rejected: false,
         withdrawn: CancellationToken::new(),
     });
