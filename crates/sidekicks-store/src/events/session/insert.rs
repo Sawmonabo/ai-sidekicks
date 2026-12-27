@@ -40,13 +40,13 @@ const INSERT_SESSION_EVENT_SQL: &str = "INSERT INTO session_events (
        category, type, actor, payload,
        correlation_id, causation_id, version, content_payload,
        run_id, run_version, turn_number, join_key, joins_sequence, target_run_id, tool_call_id,
-       patch_file_index, patch_text_offset, workflow_run_id
+       patch_file_index, patch_text_offset, workflow_run_id, historical
      ) VALUES (
        @id, @session_id, @sequence, @occurred_at, @monotonic_ns,
        @category, @type, @actor, @payload,
        @correlation_id, @causation_id, @version, @content_payload,
        @run_id, @run_version, @turn_number, @join_key, @joins_sequence, @target_run_id,
-       @tool_call_id, @patch_file_index, @patch_text_offset, @workflow_run_id
+       @tool_call_id, @patch_file_index, @patch_text_offset, @workflow_run_id, @historical
      )";
 
 const HEAD_SEQUENCE_SQL: &str = "SELECT sequence
@@ -234,6 +234,7 @@ pub fn insert_session_event(
             "@patch_text_offset": patch_place
                 .and_then(|place| place.text_offset)
                 .map(stored_index),
+            "@historical": event.historical,
             "@workflow_run_id": event.workflow_run_id().as_ref().map(UuidText::as_str),
         })?;
     // Runs for the service's own sentinel session too, whose cursor is written and never read.

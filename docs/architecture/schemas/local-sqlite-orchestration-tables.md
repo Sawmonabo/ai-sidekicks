@@ -223,10 +223,10 @@ CREATE TABLE session_delivery_notes (
 
 CREATE INDEX idx_session_delivery_notes ON session_delivery_notes(session_id, sequence);
 
--- The original post queues its own id in the same transaction. A fork names its source
--- in causation_id, so the copy never queues another delivery.
+-- Only a new original post queues its own id. Repair preserves an existing pending
+-- note only for the same original post in the same session.
 CREATE TRIGGER trg_workflow_result_delivery AFTER INSERT ON session_events
-WHEN NEW.type = 'workflow.results.posted' AND NEW.causation_id IS NULL
+WHEN NEW.type = 'workflow.results.posted' AND NEW.causation_id IS NULL AND NEW.historical = 0
 BEGIN
   INSERT INTO session_delivery_notes (session_id, workflow_event_id)
   VALUES (NEW.session_id, NEW.id);

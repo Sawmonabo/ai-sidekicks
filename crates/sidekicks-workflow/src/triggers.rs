@@ -35,6 +35,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventDraft};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::machine::registry::MachineRegistry;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -60,10 +61,12 @@ pub use webhook::intake::{
 };
 
 /// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
-pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 11;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
+    /// The first unreadable event in each session, if any.
+    pub read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The daemon's one set of channels to the distributions that own watched paths.
     pub spawner: sidekicks_platforms::Spawner,
     /// Session subscriptions authenticate and receive events separately from workflow starts.

@@ -416,7 +416,7 @@ impl Prefix {
             linkage.content_body = Some(body);
         }
         self.appends.push((
-            SessionEventDraft::checked(self.session_id, envelope.actor.flatten(), &event)?,
+            SessionEventDraft::copied(self.session_id, envelope.actor.flatten(), &event)?,
             linkage,
         ));
         Ok(())

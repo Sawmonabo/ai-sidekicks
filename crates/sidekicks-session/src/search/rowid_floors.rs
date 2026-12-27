@@ -1,5 +1,5 @@
-//! Which index rows a held search's view still names. A source table gives a new row the rowid
-//! after its highest, so once a delete lowers a table's highest rowid, a later row can take a rowid
+//! Which index rows a held search's view still names. Event positions never repeat. Title, group and tag
+//! rows can reuse a deleted rowid, so after a delete a later row can take a rowid
 //! a held view indexed, and reading that key from the database would read another row. Every such
 //! delete logs the table's new highest rowid. A row the view indexed is still that row while its
 //! source rowid is no higher than every highest rowid logged since the view's database state; one

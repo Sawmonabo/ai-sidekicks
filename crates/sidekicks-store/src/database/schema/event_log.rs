@@ -30,7 +30,8 @@ pub(super) fn event_log_schema_sql() -> String {
 -- ---------------------------------------------------------------------------
 CREATE TABLE {SESSION_EVENTS_TABLE} (
   -- The rowid, declared so a VACUUM keeps it: the search index keys its rows on it.
-  rowid             INTEGER PRIMARY KEY,
+  -- Never reuse the position of a purged event. Workflow triggers resume after that position.
+  rowid             INTEGER PRIMARY KEY AUTOINCREMENT,
   id                TEXT NOT NULL UNIQUE,
   -- A session's id, or a reserved daemon-scope id for a daemon-scope event; no foreign key.
   session_id        TEXT NOT NULL,
@@ -80,6 +81,8 @@ CREATE TABLE {SESSION_EVENTS_TABLE} (
   -- The workflow run whose own event this is, written by the append from the typed event; NULL
   -- on every other event. `run_id` is an agent's run.
   workflow_run_id   TEXT,
+  -- A fork or repair copied this row. It belongs to history and must not start work.
+  historical        INTEGER NOT NULL DEFAULT 0 CHECK (historical IN (0, 1)),
   UNIQUE (session_id, sequence)
 ) STRICT;
 

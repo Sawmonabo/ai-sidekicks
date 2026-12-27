@@ -17,6 +17,8 @@ use sidekicks_contracts::workflow::run::trigger::{
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use tokio::sync::{Notify, watch};
 
 use super::{Armed, Definition, Source, TriggerServices, Worker, delivery::Occurrence};
@@ -43,12 +45,27 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "SELECT event.rowid,event.type,event.session_id,event.occurred_at,event.payload,
+        "SELECT rowid,session_id,sequence FROM session_events
+         WHERE rowid>?1 AND historical=0 AND type IN ({types})
+         ORDER BY rowid LIMIT {PAGE}"
+    )
+});
+
+// Read only eligible rows. In particular, no JSON join may inspect an unreadable payload.
+static EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH eligible AS MATERIALIZED (
+            SELECT event.rowid,event.type,event.session_id,event.occurred_at,event.payload,
+                   event.run_id,event.workflow_run_id
+            FROM session_events event
+            WHERE event.rowid IN (SELECT value FROM json_each(?1)) AND {readable}
+         )
+         SELECT event.rowid,event.type,event.session_id,event.occurred_at,event.payload,
                 source.id,source.chain_root_run_id,version.definition_id,
                 EXISTS (SELECT 1 FROM workflow_runs member
                         WHERE member.chain_root_run_id=source.chain_root_run_id
                         AND member.chain_from_error=1)
-            FROM session_events event
+            FROM eligible event
             LEFT JOIN runs agent ON agent.run_id=event.run_id
             LEFT JOIN approval_requests approval
                 ON approval.id=json_extract(event.payload,'$.approvalRequestId')
@@ -56,8 +73,8 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                 json_extract(event.payload,'$.workflowRunId'),
                 agent.parent_run_id,approval.workflow_run_id)
             LEFT JOIN workflow_versions version ON version.id=source.workflow_version_id
-            WHERE event.rowid>?1 AND event.type IN ({types})
-            ORDER BY event.rowid LIMIT {PAGE}"
+            ORDER BY event.rowid",
+        readable = outside_skipped_ranges_sql("event")
     )
 });
 
@@ -230,13 +247,40 @@ impl Filter {
     }
 }
 
+// A whole page can be unreadable. Continue from the last scanned position even then.
+struct EventPage {
+    through: i64,
+    scanned: usize,
+    events: Vec<Event>,
+}
+
 impl TriggerServices {
-    async fn events(&self, cursor: i64) -> Result<Vec<Event>, PortError> {
+    async fn events(&self, cursor: i64) -> Result<EventPage, PortError> {
+        let damaged = Arc::clone(&self.read_damaged_from_sequence);
         self.pool
             .read(ReadLength::Short, move |connection| {
-                let mut statement = connection.prepare_cached(PAGE_SQL.as_str())?;
-                let page = statement
-                    .query_map([cursor], |row| {
+                let mut positions = connection.prepare_cached(PAGE_SQL.as_str())?;
+                let mut rows = positions.query([cursor])?;
+                let mut page = EventPage {
+                    through: cursor,
+                    scanned: 0,
+                    events: Vec::new(),
+                };
+                let mut eligible = Vec::new();
+                while let Some(row) = rows.next()? {
+                    page.through = row.get(0)?;
+                    page.scanned += 1;
+                    let session = text_column(row, 1, |text| SessionId::new(&text))?;
+                    if row.get::<_, i64>(2)? < session_read_bound(&*damaged, &session, None) {
+                        eligible.push(page.through);
+                    }
+                }
+                if eligible.is_empty() {
+                    return Ok(page);
+                }
+                page.events = connection
+                    .prepare_cached(EVENTS_SQL.as_str())?
+                    .query_map([serde_json::to_string(&eligible)?], |row| {
                         Ok(Event {
                             row: row.get(0)?,
                             kind: text_column(row, 1, closed_word)?,
@@ -264,11 +308,12 @@ impl Armed {
         services: &TriggerServices,
         filter: &Filter,
     ) -> Result<bool, PortError> {
-        let events = services.events(self.definition.cursor).await?;
-        let full = events.len() == PAGE;
-        let mut cursor = self.definition.cursor;
+        let EventPage {
+            through: cursor,
+            scanned,
+            events,
+        } = services.events(self.definition.cursor).await?;
         for event in events {
-            cursor = event.row;
             let Some(fire) = filter.occurrence(self.definition.id, event) else {
                 continue;
             };
@@ -287,7 +332,7 @@ impl Armed {
                 .await?;
             self.definition.cursor = cursor;
         }
-        Ok(full)
+        Ok(scanned == PAGE)
     }
 }
 

@@ -47,7 +47,7 @@ The writer creates the schema in an empty database. It takes the write lock with
 ```sql
 -- Owner: Plan-001 | Extended by: Plan-004 (event taxonomy), Plan-025 (received-row provenance marker), Plan-012 (projection cursors)
 CREATE TABLE session_events (
-  rowid                  INTEGER PRIMARY KEY,        -- declared, so a VACUUM keeps the search index's keys
+  rowid                  INTEGER PRIMARY KEY AUTOINCREMENT, -- search keys survive VACUUM and purge cannot reuse an event trigger's position
   id                     TEXT NOT NULL UNIQUE,       -- ULID or UUID
   session_id             TEXT NOT NULL,              -- real session ULID/UUID, or a reserved daemon-scope sentinel for daemon-scope events (no FK; see Spec-005 §Daemon-Scope Event Binding)
   sequence               INTEGER NOT NULL,           -- monotonic per session
@@ -74,6 +74,7 @@ CREATE TABLE session_events (
   patch_file_index       INTEGER,                    -- on a stored part of a tool completion's patched files, which is no event of its own, the file's place in the completion's list; NULL on every event
   patch_text_offset      INTEGER,                    -- on a stored part of a file's text, the UTF-8 offset in the text of its first byte; NULL on every other row
   workflow_run_id        TEXT,                       -- the workflow run an event is its own event of, set by the append from the typed event; NULL on every other event (run_id is an agent's run)
+  historical             INTEGER NOT NULL DEFAULT 0 CHECK (historical IN (0, 1)), -- copied by fork or repair, so no new trigger or result delivery
   UNIQUE(session_id, sequence)
 ) STRICT;
 

@@ -33,11 +33,33 @@ use crate::database_file::store_folder;
 // The default name SQLite's recovery uses for its table of unplaced rows.
 const LOST_AND_FOUND_NAME: &str = "lost_and_found";
 
-// The stored columns of an event, every one but none SQLite computes, in the append's order.
-const STORED_EVENT_COLUMNS: &str = "id, session_id, sequence, occurred_at, monotonic_ns, category,
-  type, actor, payload, correlation_id, causation_id, version, content_payload, run_id,
-  run_version, turn_number, join_key, joins_sequence, target_run_id, tool_call_id,
-  patch_file_index, patch_text_offset, workflow_run_id";
+// The columns that identify an unchanged event. New positions and provenance belong
+// to the repaired file, not the backup.
+const STORED_EVENT_COLUMNS: &[&str] = &[
+    "id",
+    "session_id",
+    "sequence",
+    "occurred_at",
+    "monotonic_ns",
+    "category",
+    "type",
+    "actor",
+    "payload",
+    "correlation_id",
+    "causation_id",
+    "version",
+    "content_payload",
+    "run_id",
+    "run_version",
+    "turn_number",
+    "join_key",
+    "joins_sequence",
+    "target_run_id",
+    "tool_call_id",
+    "patch_file_index",
+    "patch_text_offset",
+    "workflow_run_id",
+];
 
 const SNAPSHOT_COLUMNS: &str = "id, session_id, as_of_sequence, state_blob, created_at";
 
@@ -233,13 +255,15 @@ async fn take_richer_sessions_from_backup(
     }
 }
 
-// Each session whose readable events the backup holds more of than the fresh file, kept for the
-// step's statements, and then the backup's events, snapshots and recovery checkpoints of each in
-// place of the fresh file's, the events in sequence order so their rowids keep the log's order in
-// the session. A snapshot names the event it reflects, so it goes and comes with its events, and a
-// checkpoint names its sequence as a snapshot does. Ends by writing how many sessions came from
-// the backup.
+// Keep matching events in place. Their rowids are trigger positions, and deleting
+// one would also delete its pending delivery. Only new or differing rows are copied.
 fn take_richer_sessions_sql() -> String {
+    let columns = STORED_EVENT_COLUMNS.join(", ");
+    let matches = STORED_EVENT_COLUMNS
+        .iter()
+        .map(|column| format!("stored.{column} IS saved.{column}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
     format!(
         "CREATE TEMP TABLE richer_sessions AS
   SELECT backup_counts.session_id AS session_id
@@ -254,12 +278,25 @@ DELETE FROM main.session_snapshots
   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
 DELETE FROM main.recovery_checkpoints
   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
-DELETE FROM main.session_events
-  WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
-INSERT INTO main.session_events ({STORED_EVENT_COLUMNS})
-  SELECT {STORED_EVENT_COLUMNS} FROM backup.session_events
-   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions)
-   ORDER BY session_id, sequence;
+DELETE FROM main.session_events AS stored
+  WHERE stored.session_id IN (SELECT session_id FROM temp.richer_sessions)
+    AND NOT EXISTS (
+      SELECT 1 FROM backup.session_events saved
+       WHERE {matches} AND stored.historical = saved.historical);
+DELETE FROM main.session_delivery_notes
+  WHERE workflow_event_id IS NOT NULL
+    AND session_id IN (SELECT session_id FROM temp.richer_sessions)
+    AND NOT EXISTS (
+      SELECT 1 FROM main.session_events stored
+       WHERE stored.id = session_delivery_notes.workflow_event_id
+         AND stored.session_id = session_delivery_notes.session_id AND stored.historical = 0);
+INSERT INTO main.session_events ({columns}, historical)
+  SELECT {columns}, 1 FROM backup.session_events saved
+   WHERE saved.session_id IN (SELECT session_id FROM temp.richer_sessions)
+     AND NOT EXISTS (
+       SELECT 1 FROM main.session_events stored
+        WHERE stored.id = saved.id AND stored.session_id = saved.session_id)
+   ORDER BY saved.session_id, saved.sequence;
 INSERT INTO main.session_snapshots ({SNAPSHOT_COLUMNS})
   SELECT {SNAPSHOT_COLUMNS} FROM backup.session_snapshots
    WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);

@@ -132,6 +132,7 @@ pub(crate) fn prepare_workflows(
     let event_log = Arc::clone(&start.database.event_log);
     let authorizer = Arc::clone(&start.authorizer);
     let followers = Arc::clone(&start.database.followers);
+    let read_damaged_from_sequence = Arc::clone(&start.database.read_damaged_from_sequence);
     let scheduler = Arc::clone(&start.scheduler);
     let data_folder = start.data_folder.clone();
     let payloads = Arc::new(WorkflowPayloads::new(
@@ -230,6 +231,7 @@ pub(crate) fn prepare_workflows(
         session.questions.waits().register(answers)?;
         let (triggers, trigger_task) = WorkflowTriggers::launch(
             TriggerServices {
+                read_damaged_from_sequence,
                 spawner,
                 session_hooks,
                 engine: Arc::clone(&engine),

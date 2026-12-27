@@ -166,9 +166,9 @@ CREATE TABLE session_delivery_notes (
 
 CREATE INDEX idx_session_delivery_notes ON session_delivery_notes(session_id, sequence);
 
--- Enqueue only an original post. A copy names its source through causation_id.
+-- Only a new original post queues a delivery. Repair preserves pending notes separately.
 CREATE TRIGGER trg_workflow_result_delivery AFTER INSERT ON {SESSION_EVENTS_TABLE}
-WHEN NEW.type = '{results}' AND NEW.causation_id IS NULL
+WHEN NEW.type = '{results}' AND NEW.causation_id IS NULL AND NEW.historical = 0
 BEGIN
   INSERT INTO session_delivery_notes (session_id, workflow_event_id)
   VALUES (NEW.session_id, NEW.id);

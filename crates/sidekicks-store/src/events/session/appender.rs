@@ -56,6 +56,7 @@ pub trait AppendedPayload {
 /// envelope stores, serialized from the checked event, and the runs the event belongs to.
 #[derive(Clone, Debug)]
 pub struct SessionEventDraft {
+    historical: bool,
     session_id: SessionId,
     actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     correlation_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
@@ -96,6 +97,8 @@ pub enum SessionEventDraftError {
 /// only, so they always agree.
 #[derive(Clone, Debug)]
 pub struct UnsequencedEventEnvelope {
+    /// Storage provenance for consumers that may act on a new event.
+    pub(crate) historical: bool,
     /// The event's id.
     pub id: FreeFormText<EVENT_FIELD_MAX_LEN>,
     /// When the event occurred; stored in UTC to the millisecond.
@@ -301,14 +304,25 @@ impl SessionEventDraft {
         Self::checked(session_id, None, event)
     }
 
-    /// Validates the copied event while retaining its original author.
-    pub fn checked(
+    /// Copies a prior event with its author, without making it a fresh occurrence.
+    pub fn copied(
+        session_id: SessionId,
+        actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+        event: &SessionEvent,
+    ) -> Result<Self, SessionEventDraftError> {
+        let mut draft = Self::checked(session_id, actor, event)?;
+        draft.historical = true;
+        Ok(draft)
+    }
+
+    fn checked(
         session_id: SessionId,
         actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
         event: &SessionEvent,
     ) -> Result<Self, SessionEventDraftError> {
         event.validate()?;
         Ok(Self {
+            historical: false,
             session_id,
             actor,
             correlation_id: None,
@@ -378,6 +392,7 @@ impl UnsequencedEventEnvelope {
         version: EventEnvelopeVersion,
     ) -> Self {
         let SessionEventDraft {
+            historical,
             session_id,
             actor,
             correlation_id: draft_correlation_id,
@@ -392,6 +407,7 @@ impl UnsequencedEventEnvelope {
             id: FreeFormText::new(mint_uuid_v7().to_string()).expect("a minted UUID is an id"),
             occurred_at,
             actor,
+            historical,
             correlation_id: correlation_id.or(draft_correlation_id),
             causation_id,
             version,
@@ -473,6 +489,7 @@ impl UnsequencedEventEnvelope {
                         .expect("a minted UUID is an id"),
                     occurred_at: self.occurred_at.clone(),
                     actor: self.actor.clone(),
+                    historical: self.historical,
                     correlation_id: self.correlation_id.clone(),
                     causation_id: self.causation_id.clone(),
                     version: self.version.clone(),
