@@ -2,12 +2,15 @@
 //! row, whether its create never finished, where it runs, the states of a session that has ended,
 //! closed or being purged, and a write kept only while its session has a row.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::session::methods::{
+    SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
+};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -16,8 +19,104 @@ pub use sidekicks_store::database::schema::session_directory::{
 };
 pub use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::statement::{StatementResult, WriteStatement};
+use sidekicks_store::database::statement::{StatementResult, WriteStatement, json_list_value};
+use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
+use sidekicks_workspace::project::records::session_project_sql;
+
+/// Composer sends and directory reads use the stored first message, including attachment previews.
+pub static DISPLAY_TITLE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "coalesce(name, first_message_preview, CASE WHEN shape = '{}' THEN '{UNTITLED_CHAT_NAME}'
+                  ELSE '{UNTITLED_PROJECT_NAME}' END)",
+        <&str>::from(SessionShape::Chat)
+    )
+});
+
+/// Distinguish title collisions against the same snapshot that selected the target.
+pub struct SessionLabels<'a>(HashMap<&'a str, Option<&'a str>>);
+
+impl<'a> FromIterator<(&'a str, &'a str)> for SessionLabels<'a> {
+    fn from_iter<T: IntoIterator<Item = (&'a str, &'a str)>>(entries: T) -> Self {
+        let mut titles = HashMap::new();
+        for (id, title) in entries {
+            let only = titles.entry(title).or_insert(Some(id));
+            if *only != Some(id) {
+                *only = None;
+            }
+        }
+        Self(titles)
+    }
+}
+
+impl SessionLabels<'_> {
+    /// A newly created session or offline destination may not be in the original listing.
+    pub fn label(&self, target: (&str, &str)) -> String {
+        self.label_with_id(target, target.0)
+    }
+
+    /// A peer may have a different address for the same identity.
+    pub fn label_with_id(&self, (id, title): (&str, &str), display_id: &str) -> String {
+        if self.0.get(title).is_some_and(|only| *only != Some(id)) {
+            format!("{title} · {display_id}")
+        } else {
+            title.to_owned()
+        }
+    }
+}
+
+/// The list hides provisional workflow chats. A project must still be attached.
+pub(super) fn listed_session(
+    shape: SessionShape,
+    has_project: bool,
+    workflow: bool,
+    unfinished: bool,
+) -> bool {
+    match shape {
+        SessionShape::Chat => !(workflow && unfinished),
+        SessionShape::Project => has_project,
+    }
+}
+
+/// Read just the hosted senders and sessions that could disambiguate their titles,
+/// under the same visibility rules as the live directory. Keep snapshots when a
+/// sender is gone. Fails when the directory cannot be read.
+pub(crate) fn listed_titles(
+    reader: &Connection,
+    senders: &HashSet<&str>,
+    snapshots: &HashSet<&str>,
+) -> rusqlite::Result<HashMap<String, String>> {
+    if senders.is_empty() {
+        return Ok(HashMap::new());
+    }
+    static READ: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT s.id, {title}, s.shape, {project} IS NOT NULL,
+                s.workflow_definition_id IS NOT NULL, {unfinished}
+           FROM sessions AS s
+          WHERE {title} IN (
+            SELECT {title} FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+            UNION SELECT value FROM json_each(?2))",
+            title = *DISPLAY_TITLE,
+            project = session_project_sql("s.id"),
+            unfinished = unfinished_create_sql("s.id", "s.state"),
+        )
+    });
+    let mut statement = reader.prepare_cached(&READ)?;
+    let mut rows = statement.query([json_list_value(senders), json_list_value(snapshots)])?;
+    let mut titles = HashMap::new();
+    while let Some(row) = rows.next()? {
+        if listed_session(
+            text_column(row, 2, closed_word)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ) {
+            titles.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    Ok(titles)
+}
 
 /// The states of a session that has ended, closed or being purged, as a SQL list of quoted words
 /// for a `state IN (…)` condition: such a session takes no message, ask or rule.

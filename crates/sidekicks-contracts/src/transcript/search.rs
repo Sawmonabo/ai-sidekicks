@@ -48,6 +48,7 @@ ts_constants! {
         SessionEventType::UserMessageSent,
         SessionEventType::AgentMessageSent,
         SessionEventType::AgentToolCallInvoked,
+        SessionEventType::SessionToolUpdated,
         SessionEventType::AgentToolCallCompleted,
         SessionEventType::AgentToolCallFailed,
         SessionEventType::AgentCommandEnded,

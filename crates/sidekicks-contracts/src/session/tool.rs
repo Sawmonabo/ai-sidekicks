@@ -20,15 +20,12 @@ pub enum SessionToolUpdate {
     Message(Box<SessionMessageUpdatedPayload>),
 }
 
-/// One listed session, including any search preview. Nested reads select the
-/// original lines but show only the corresponding entry in the visible body.
+/// One original line and its exact visible text in a list or search.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionOutputItem {
-    /// First one-based line in the original result.
-    pub first_line: SafeInt<0>,
-    /// Last included line in the original result.
-    pub last_line: SafeInt<0>,
+    /// One-based line in the original result.
+    pub line: SafeInt<0>,
     /// First UTF-8 byte in the visible body.
     pub start: SafeInt<0>,
     /// Exclusive end in the visible body.

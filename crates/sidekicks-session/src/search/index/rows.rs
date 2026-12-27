@@ -39,6 +39,7 @@ use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
     index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
 };
+use crate::transcript::incoming;
 use crate::transcript::tool::{self, Display, ToolText};
 
 mod pages;
@@ -311,6 +312,7 @@ pub(crate) struct IndexRowReader<'connection> {
     find_descriptor: Option<&'connection ProviderDescriptorLookup>,
     numbers: LocalNumberFormat,
     live_children: HashMap<u64, u64>,
+    sender_labels: HashMap<u64, String>,
     /// Only session Find may recheck a hit against its printed result.
     pub(in crate::search) is_transcript_search: bool,
     read_bound: i64,
@@ -327,6 +329,7 @@ impl<'connection> IndexRowReader<'connection> {
             find_descriptor,
             numbers: LocalNumberFormat::of_locale(None),
             live_children: HashMap::new(),
+            sender_labels: HashMap::new(),
             is_transcript_search: false,
             read_bound: MAX_SAFE_SIGNED_INTEGER,
         }
@@ -357,14 +360,16 @@ impl<'connection> IndexRowReader<'connection> {
         keys.collect()
     }
 
-    /// Resolve account names and child counts in the same snapshot as the transcript hits.
+    /// Resolve names and child counts in the same snapshot as the transcript hits.
     pub(crate) fn with_transcript_text(
         mut self,
         numbers: LocalNumberFormat,
         live_children: HashMap<u64, u64>,
+        sender_labels: HashMap<u64, String>,
     ) -> Self {
         self.numbers = numbers;
         self.live_children = live_children;
+        self.sender_labels = sender_labels;
         self.is_transcript_search = true;
         self
     }
@@ -526,7 +531,10 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                 THEN {task_answer} END
      WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
        AND {readable} AND {is_row}
-       AND CASE WHEN event.type IN ({output_types}) THEN {opening} IS NULL ELSE TRUE END
+       AND CASE WHEN event.type IN ({output_types}) THEN {opening} IS NULL
+                WHEN event.type = '{session_tool}' THEN CASE WHEN json_valid(event.payload)
+                                                             THEN {delivery} END
+                ELSE TRUE END
        {chosen}",
             key = index_key_sql("event.rowid", IndexRowKind::Event),
             event_text = EVENT_TEXT_SQL.as_str(),
@@ -536,6 +544,7 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
             output = tool::display_sql("event", Display::Output, "@read_bound"),
             output_body = stored_body_place_sql("output"),
             session_tool = SessionEventType::SessionToolUpdated.as_str(),
+            delivery = *incoming::DELIVERY_SQL,
             task_answer = tool::display_sql("event", Display::Answer, "@read_bound"),
             task_body = stored_body_place_sql("task"),
             failed = SessionEventType::AgentToolCallFailed.as_str(),
@@ -655,6 +664,16 @@ fn whole_source_row_of(
     {
         None | Some(SessionEventType::UserMessageSent | SessionEventType::AgentMessageSent) => {
             false
+        }
+        Some(SessionEventType::SessionToolUpdated) => {
+            text = incoming::find_text(
+                reader.reader,
+                event_payload(&text)?,
+                row.get(4)?,
+                reader.sender_labels.get(&key).map(String::as_str),
+                &reader.numbers,
+            )?;
+            true
         }
         Some(SessionEventType::AgentToolCallInvoked) => {
             match event_payload(&text)? {

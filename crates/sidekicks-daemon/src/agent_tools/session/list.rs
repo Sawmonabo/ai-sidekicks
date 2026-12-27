@@ -10,6 +10,7 @@ use rusqlite::named_params;
 use sidekicks_agent::tools::session::list::{
     EMPTY, SessionListArguments, SessionListLine, SessionListState,
 };
+use sidekicks_agent::tools::session::search::SearchSection;
 use sidekicks_contracts::attention::AttentionTrigger;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::name_fold::fold_name;
@@ -131,53 +132,64 @@ pub(crate) async fn list_sessions(
     }
     let lines = listed
         .iter()
-        .map(|line| (line.to_string(), Some((line, None))))
-        .chain(unread_lines.map(|words| (words, None)))
+        .map(|line| (line.to_string(), SearchSection::Session(line)))
+        .chain(unread_lines.map(|words| (words, SearchSection::Metadata)))
         .collect();
     Ok(show_sessions(row, lines))
 }
 
-/// Original text and the session it describes, if any, with its optional best match.
-pub(super) type Section<'a> = (String, Option<(&'a SessionListLine, Option<&'a str>)>);
-
-/// Pair each visible session with its original lines before adding the count or
-/// folding previews into a single entry. Metadata only advances the line number.
+/// Pair each visible line with the original before adding the count or folding
+/// previews into the same entry. Metadata only advances the line number.
 pub(super) fn show_sessions(
     row: Option<&mut SessionToolUpdatedPayload>,
-    sections: Vec<Section<'_>>,
+    sections: Vec<(String, SearchSection<'_>)>,
 ) -> String {
     if let Some(row) = row {
         let mut counts = HashMap::new();
+        let mut sessions = 0;
         for (_, entry) in &sections {
-            if let Some((line, _)) = entry {
+            if let SearchSection::Session(line) = entry {
                 *counts.entry(&line.name).or_insert(0usize) += 1;
+                sessions += 1;
             }
         }
         let mut body = String::new();
         let mut items = Vec::new();
         let mut first = 1;
         for (words, entry) in &sections {
-            let last = first + words.matches('\n').count();
-            if let Some((line, detail)) = entry {
-                if !body.is_empty() {
-                    body.push('\n');
+            let start = match entry {
+                SearchSection::Session(line) => {
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    let start = body.len();
+                    body.push_str(&line.transcript_line(counts[&line.name] > 1));
+                    start
                 }
-                let start = body.len();
-                body.push_str(&line.transcript_line(counts[&line.name] > 1));
-                if let Some(words) = detail {
+                SearchSection::Detail(detail) => {
                     body.push_str(" · ");
-                    body.push_str(words);
+                    let start = body.len();
+                    body.push_str(detail);
+                    start
                 }
+                SearchSection::Metadata => {
+                    first += words.matches('\n').count() + 1;
+                    continue;
+                }
+            };
+            // Routing ids and indentation change the width, never the line breaks.
+            let mut offset = start;
+            for visible in body[start..].split('\n') {
                 items.push(SessionOutputItem {
-                    first_line: SafeInt::from_usize(first),
-                    last_line: SafeInt::from_usize(last),
-                    start: SafeInt::from_usize(start),
-                    end: SafeInt::from_usize(body.len()),
+                    line: SafeInt::from_usize(first),
+                    start: SafeInt::from_usize(offset),
+                    end: SafeInt::from_usize(offset + visible.len()),
                 });
+                first += 1;
+                offset += visible.len() + 1;
             }
-            first = last + 1;
         }
-        row.result = Some(match items.len() {
+        row.result = Some(match sessions {
             1 => "1 session".to_owned(),
             n => format!("{n} sessions"),
         });

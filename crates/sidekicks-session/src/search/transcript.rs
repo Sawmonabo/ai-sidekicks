@@ -44,6 +44,7 @@ use crate::search::index::columns::index_key_of;
 use crate::search::index::rows::IndexRowReader;
 use crate::search::query::parse_find_query;
 use crate::search::rowid_floors::RowidFloorLog;
+use crate::transcript::incoming;
 
 const SESSION_KEY_SQL: &str = "SELECT rowid FROM sessions WHERE id = ?";
 
@@ -234,13 +235,19 @@ fn with_current_text<'read>(
         .number_locale
         .as_ref()
         .and_then(|tag| tag.as_str().parse().ok());
+    let counts = locale.is_some() && request.query.as_str().contains(char::is_numeric);
+    let senders = incoming::current_labels(reader, &request.session_id, read_bound, counts)?
+        .into_iter()
+        .map(|(rowid, label)| (index_key_of(rowid, IndexRowKind::Event), label))
+        .collect::<HashMap<_, _>>();
+    changing.extend(senders.keys().copied());
     {
         let mut statement = reader.prepare_cached(&CURRENT_TEXT_KEYS_SQL)?;
         let current = statement.query_map(
             named_params! {
                 "@session_id": request.session_id.text().as_str(),
                 "@read_bound": read_bound,
-                "@counts": locale.is_some() && request.query.as_str().contains(char::is_numeric),
+                "@counts": counts,
             },
             |row| {
                 let key = index_key_of(unsigned_integer_column(row, 0)?, IndexRowKind::Event);
@@ -257,7 +264,7 @@ fn with_current_text<'read>(
     }
     let rows = IndexRowReader::new(reader, Some(find_descriptor))
         .before(read_bound)
-        .with_transcript_text(LocalNumberFormat::of_locale(locale.as_ref()), live);
+        .with_transcript_text(LocalNumberFormat::of_locale(locale.as_ref()), live, senders);
     changing.extend(rows.cut_rows(&request.session_id)?);
     if !changing.is_empty() {
         keys.retain(|key| !changing.contains(key));

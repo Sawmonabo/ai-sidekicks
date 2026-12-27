@@ -452,10 +452,17 @@ impl SessionReading<'_> {
                         RowContent::Available(text) => Some(text),
                         _ => None,
                     };
-                    let session_tool = match self
-                        .visible_session_tool(parts.id, parts.event_type, parts.payload, inline)
-                        .await?
+                    // The turn describes an omitted output only by its size. A subsequent
+                    // explicit output read owns the contents, including list entries.
+                    let projection = if inline.is_some()
+                        || parts.event_type == SessionEventType::AgentToolCallInvoked.as_str()
                     {
+                        self.visible_session_tool(parts.id, parts.event_type, parts.payload, inline)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let session_tool = match projection {
                         Some(
                             NestedToolText::Display(text)
                             | NestedToolText::Answer {

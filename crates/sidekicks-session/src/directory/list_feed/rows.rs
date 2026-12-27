@@ -28,7 +28,7 @@ use sidekicks_workspace::git::worktree::occupancy::session_worktree_sql;
 use sidekicks_workspace::git::worktree::reads::tree_name_of;
 use sidekicks_workspace::project::records::session_project_sql;
 
-use crate::directory::lookups::unfinished_create_sql;
+use crate::directory::lookups::{listed_session, unfinished_create_sql};
 use crate::directory::run_activity::session_activity_sql;
 use crate::messaging::exchanges::exchange_name;
 use crate::plan_holds::PlanHolds;
@@ -188,12 +188,14 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
             latest_event_id: text_column(row, peer + 4, FreeFormText::new)?,
         }),
     };
+    let listed = listed_session(
+        shape,
+        !matches!(row.get_ref(12)?, rusqlite::types::ValueRef::Null),
+        workflow_definition_id.is_some(),
+        is_create_unfinished.is_some(),
+    );
     let entry = match shape {
-        SessionShape::Chat
-            if workflow_definition_id.is_some() && is_create_unfinished.is_some() =>
-        {
-            None
-        }
+        _ if !listed => None,
         SessionShape::Chat => Some(SessionListEntry::Chat(SessionListChatEntry {
             place,
             workflow_definition_id,

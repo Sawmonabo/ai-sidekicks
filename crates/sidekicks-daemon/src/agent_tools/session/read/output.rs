@@ -263,7 +263,6 @@ impl SessionReading<'_> {
             Some(NestedToolText::Display(text)) => text.lines().collect::<HashSet<_>>(),
             _ => HashSet::new(),
         };
-        let mut shown_item = None;
         let mut length = 0;
         let mut goes_on_at: Option<LineCursor> = None;
         // Takes one numbered line, or the page of a line that holds the search, answering whether
@@ -304,16 +303,13 @@ impl SessionReading<'_> {
                         }
                     }
                     Some(NestedToolText::Items { body, items, .. }) => {
-                        let index =
-                            items.partition_point(|item| item.last_line.get() < line.number);
-                        if shown_item != Some(index)
+                        if let Ok(index) =
+                            items.binary_search_by_key(&line.number, |item| item.line.get())
                             && let Some(item) = items.get(index)
-                            && item.first_line.get() <= line.number
                             && let Ok(start) = usize::try_from(item.start.get())
                             && let Ok(end) = usize::try_from(item.end.get())
                             && let Some(visible) = body.get(start..end)
                         {
-                            shown_item = Some(index);
                             append_visible(display, &label, visible);
                         }
                     }

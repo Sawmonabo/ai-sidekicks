@@ -11,7 +11,7 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, OptionalExtension as _, named_params};
+use rusqlite::{Connection, named_params};
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -29,7 +29,6 @@ use sidekicks_contracts::transcript::row::{
 };
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::count_bound;
-use sidekicks_store::database::stored_column::json_object_column;
 use sidekicks_store::events::content::codec::stored_body_place_sql;
 use sidekicks_store::events::session::read::{
     MalformedStoredEventError, MalformedStoredEventFault, SessionEventReads, readable_event_sql,
@@ -267,51 +266,13 @@ fn row_payload(
         }
         return Ok(payload);
     }
-    // A paused receiver kept the words in its earlier queue event. That event may
-    // be outside this window. Resolve only the same endpoint's readable prior body.
-    if event.event_type.as_str() != SessionEventType::SessionToolUpdated.as_str()
-        || payload.contains_key("content")
-        || !matches!(
-            payload.get("state").and_then(Value::as_str),
-            Some("queued" | "delivered" | "replied")
-        )
-        || payload.get("targetSessionId").and_then(Value::as_str)
-            != Some(event.session_id.text().as_str())
-    {
-        return Ok(payload);
-    }
-    static MESSAGE_BODY: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            "SELECT original.payload FROM session_events AS original
-         WHERE original.session_id = @session AND original.type = @type
-           AND original.correlation_id = @message AND {}
-           AND json_extract(original.payload, '$.messageId') = @message
-           AND json_extract(original.payload, '$.sourceSessionId') = @source
-           AND json_extract(original.payload, '$.targetSessionId') = @session
-           AND json_type(original.payload, '$.content') IS NOT NULL
-         ORDER BY original.sequence LIMIT 1",
-            readable_event_sql("original")
-        )
-    });
-    let original = reader
-        .prepare_cached(&MESSAGE_BODY)?
-        .query_row(
-            named_params! {
-                "@session": event.session_id.text().as_str(),
-                "@type": event.event_type.as_str(),
-                "@read_bound": i64::from(event.sequence),
-                "@message": payload.get("messageId").and_then(Value::as_str),
-                "@source": payload.get("sourceSessionId").and_then(Value::as_str),
-            },
-            |row| json_object_column(row, 0),
-        )
-        .optional()?;
-    if let Some(mut original) = original {
-        for member in ["content", "attachments"] {
-            if let Some(value) = original.remove(member) {
-                payload.insert(member.to_owned(), value);
-            }
-        }
+    if event.event_type.as_str() == SessionEventType::SessionToolUpdated.as_str() {
+        super::incoming::restore(
+            reader,
+            event.session_id.text().as_str(),
+            i64::from(event.sequence),
+            &mut payload,
+        )?;
     }
     Ok(payload)
 }

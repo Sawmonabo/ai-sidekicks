@@ -26,6 +26,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, SessionDirectoryLookup};
+use sidekicks_session::directory::lookups::DISPLAY_TITLE;
 use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding_on};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{
@@ -42,7 +43,7 @@ use sidekicks_workspace::wsl::distribution_place;
 mod identity;
 mod ownership;
 pub(crate) mod reported;
-pub(crate) mod title;
+mod title;
 pub(crate) use identity::resolve_session_reference;
 use identity::{Conversation, ConversationHome, join_conversations};
 
@@ -63,7 +64,7 @@ static HOSTED_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
           WHERE hosted.state <> '{}'
           ORDER BY hosted.rowid",
         session_project_sql("hosted.id"),
-        *title::DISPLAY_TITLE,
+        *DISPLAY_TITLE,
         <&'static str>::from(SessionState::PurgeRequested),
     )
 });

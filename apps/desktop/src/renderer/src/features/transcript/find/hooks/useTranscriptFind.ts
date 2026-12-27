@@ -10,6 +10,9 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { CHILD_RUN_LIFECYCLE_EVENTS } from "#renderer/services/daemon/child-run-links.js";
 import { readSearch } from "#renderer/services/daemon/session/search.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { lastSessionListing } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -28,7 +31,6 @@ const SEARCH_CHANGES = [
   ...TRANSCRIPT_SEARCH_EVENTS,
   ...CHILD_RUN_LIFECYCLE_EVENTS,
   "agent.toolCall.backgrounded",
-  "session.tool.updated",
 ] as const;
 const EMPTY: FindWalk = { before: 0, total: 0 };
 const NO_ROWS: readonly ProjectedTranscriptRow[] = [];
@@ -78,6 +80,17 @@ export function useTranscriptFind(inputs: {
   const search = isOpen ? query : "";
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge), search.trim() !== "");
+  // A sender can be renamed outside this session. Ignore unrelated activity updates.
+  const titles = useMemo(
+    () =>
+      structuralKey(
+        lastSessionListing(directory)?.sessions.flatMap((entry) => [
+          entry.sessionId,
+          sessionDisplayTitleOf(entry).text,
+        ]) ?? [],
+      ),
+    [directory],
+  );
   const findMatchList = useMemo(
     () => new FindMatchList({ directory, clockLocale }),
     [directory, clockLocale],
@@ -102,21 +115,26 @@ export function useTranscriptFind(inputs: {
   const walk = answer?.scope === scope ? answer.walk : EMPTY;
   const selected = walk.selected;
 
-  // A child feed has only its own rows. In the session the index owns a kind even while loaded.
+  // The index owns visible deliveries even while loaded. A temporary queue,
+  // webhook or unpaired update remains part of this window's own reading.
   const held = useMemo(
     () =>
       search.trim() === ""
         ? NO_ROWS
         : indexed
-          ? rows.filter(
-              (row) =>
-                !indexedRows.has(row.type) &&
-                (systemMessageByRowId.has(row.id) ||
-                  (row.type === "session.tool.updated" &&
-                    (row.sessionTool?.waiting ||
-                      (row.sessionTool?.message &&
-                        row.sessionTool.message.sourceSessionId !== row.sessionId)))),
-            )
+          ? rows.filter((row) => {
+              if (row.type !== "session.tool.updated")
+                return !indexedRows.has(row.type) && systemMessageByRowId.has(row.id);
+              const { waiting, message } = row.sessionTool ?? {};
+              return Boolean(
+                waiting ||
+                (message &&
+                  message.sourceSessionId !== row.sessionId &&
+                  (message.senderOrigin === "webhook" ||
+                    message.toolCallId !== undefined ||
+                    message.targetSessionId !== row.sessionId)),
+              );
+            })
           : rows,
     [search, indexed, indexedRows, rows, systemMessageByRowId],
   );
@@ -202,6 +220,11 @@ export function useTranscriptFind(inputs: {
     [clock, needsIndex, read],
   );
   const refresh = useCallback(() => requestRead("user-request"), [requestRead]);
+  const previousTitles = useRef(titles);
+  useEffect(() => {
+    if (previousTitles.current !== titles) requestRead("terminal-event");
+    previousTitles.current = titles;
+  }, [titles, requestRead]);
   useEffect(() => {
     if (recount.current) requestRead("terminal-event");
   }, [answer, refusal, requestRead]);

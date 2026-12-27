@@ -8,8 +8,8 @@ use std::sync::Arc;
 use rusqlite::params;
 use sidekicks_agent::tools::session::PageCursor;
 use sidekicks_agent::tools::session::search::{
-    GroupHits, HitPreview, NO_MATCHES, NO_PROJECT, ProjectHitEntry, ProjectHits, SessionHit,
-    SessionSearchArguments, SessionSearchResults, cursor_unknown, relation_words,
+    GroupHits, HitPreview, NO_MATCHES, NO_PROJECT, ProjectHitEntry, ProjectHits, SearchSection,
+    SessionHit, SessionSearchArguments, SessionSearchResults, cursor_unknown, relation_words,
 };
 use sidekicks_contracts::jsonrpc::page::fits_one_page;
 use sidekicks_contracts::name_fold::fold_name;
@@ -414,18 +414,8 @@ fn render(
     };
     let sections = warnings
         .into_iter()
-        .map(|words| (words, None))
-        .chain(results.sections().into_iter().map(|(words, hit)| {
-            let entry = hit.map(|session| {
-                let detail = session
-                    .hit
-                    .as_ref()
-                    .map(|hit| hit.preview.as_str())
-                    .or(session.reason.as_deref());
-                (&session.line, detail)
-            });
-            (words, entry)
-        }))
+        .map(|words| (words, SearchSection::Metadata))
+        .chain(results.sections())
         .collect();
     let words = super::list::show_sessions(row, sections);
     fits_one_page(&words, &()).map_err(|_budget| {

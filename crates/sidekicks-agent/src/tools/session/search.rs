@@ -82,6 +82,16 @@ pub struct SessionHit {
     pub reason: Option<String>,
 }
 
+/// The part of an original line that the transcript can show.
+pub enum SearchSection<'a> {
+    /// A session with routing details kept out of the visible line.
+    Session(&'a SessionListLine),
+    /// A hit preview or relationship belonging to the previous session.
+    Detail(&'a str),
+    /// A project, group or cursor, shown only to the caller.
+    Metadata,
+}
+
 /// Why a session is related to the one a search names, from their strongest link: its `kind`,
 /// whether the named session is the link's source, and on a `messaged` link how many messages
 /// the two traded.
@@ -116,49 +126,56 @@ pub fn cursor_unknown(cursor: &str) -> String {
 }
 
 impl SessionHit {
-    /// The session and its details form one selectable item.
-    fn lines(&self, indent: usize) -> String {
-        let mut lines = Vec::new();
+    /// Keep a preview and a relationship separately selectable even when both exist.
+    fn sections<'a>(&'a self, indent: usize, lines: &mut Vec<(String, SearchSection<'a>)>) {
         let detail = indent + 2;
-        lines.push(format!("{:indent$}{}", "", self.line));
+        lines.push((
+            format!("{:indent$}{}", "", self.line),
+            SearchSection::Session(&self.line),
+        ));
         if let Some(hit) = &self.hit {
-            lines.push(format!(
-                "{:detail$}hit {}: {}",
-                "",
-                hit.id.as_str(),
-                hit.preview.as_str()
+            lines.push((
+                format!(
+                    "{:detail$}hit {}: {}",
+                    "",
+                    hit.id.as_str(),
+                    hit.preview.as_str()
+                ),
+                SearchSection::Detail(hit.preview.as_str()),
             ));
         }
         if let Some(reason) = &self.reason {
-            lines.push(format!("{:detail$}related: {reason}", ""));
+            lines.push((
+                format!("{:detail$}related: {reason}", ""),
+                SearchSection::Detail(reason),
+            ));
         }
-        lines.join("\n")
     }
 }
 
 impl SessionSearchResults {
     /// Preserve the session behind each result as the model's grouped text is rendered.
     /// Project names, group headers and the continuation have no session of their own.
-    pub fn sections(&self) -> Vec<(String, Option<&SessionHit>)> {
+    pub fn sections(&self) -> Vec<(String, SearchSection<'_>)> {
         let mut lines = Vec::new();
         for project in &self.projects {
-            lines.push((project.name.clone(), None));
+            lines.push((project.name.clone(), SearchSection::Metadata));
             for entry in &project.entries {
                 match entry {
                     ProjectHitEntry::Group(group) => {
-                        lines.push((format!("  {}", group.name), None));
+                        lines.push((format!("  {}", group.name), SearchSection::Metadata));
                         for session in &group.sessions {
-                            lines.push((session.lines(4), Some(session)));
+                            session.sections(4, &mut lines);
                         }
                     }
                     ProjectHitEntry::Session(session) => {
-                        lines.push((session.lines(2), Some(session.as_ref())))
+                        session.sections(2, &mut lines);
                     }
                 }
             }
         }
         if let Some(next_cursor) = &self.next_cursor {
-            lines.push((more_trailer(next_cursor), None));
+            lines.push((more_trailer(next_cursor), SearchSection::Metadata));
         }
         lines
     }

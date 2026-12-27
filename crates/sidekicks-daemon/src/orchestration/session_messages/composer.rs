@@ -18,6 +18,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageSender, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::directory::lookups::DISPLAY_TITLE;
 use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_session::messaging::receipts::{self, Destination};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -25,7 +26,6 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use super::SessionMessageService;
 use super::send::{SessionMessageSend, SessionSendAnswer, SessionSendError};
 use super::states::SendContext;
-use crate::orchestration::session_directory::title::DISPLAY_TITLE;
 
 impl SessionMessageService {
     /// Under the submission hold, match both endpoints and the exact request before reading

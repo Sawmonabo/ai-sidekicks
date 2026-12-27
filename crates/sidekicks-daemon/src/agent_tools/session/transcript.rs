@@ -1,15 +1,13 @@
 //! The visible part of an approved session tool. Provider tool events keep their native ids,
 //! allowing the transcript to update the existing row when the answer arrives.
 
-use std::collections::HashMap;
-
 use sidekicks_agent::tools::session::{self, ask, send, start, update};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::tool_call_action::tool_word;
-use sidekicks_session::directory::lookups::session_exists_statement;
+use sidekicks_session::directory::lookups::{SessionLabels, session_exists_statement};
 use sidekicks_session::transcript::tool::session_subject;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
@@ -180,37 +178,11 @@ impl<'a> Selected<'a, 'a> {
     }
 }
 
-/// Distinguish title collisions against the same snapshot that selected the target.
-pub(super) struct SessionLabels<'a>(HashMap<&'a str, Option<&'a str>>);
-
 impl SessionDirectoryListing {
     /// Index the identities behind titles in this lookup.
     pub(super) fn labels<'a>(&'a self, reports: &'a Reports) -> SessionLabels<'a> {
-        let mut titles = HashMap::new();
         let local = self.entries.iter().map(Selected::Local);
         let remote = reports.sessions.iter().map(Selected::Peer);
-        for (id, title) in local.chain(remote).map(Selected::title) {
-            let only = titles.entry(title).or_insert(Some(id));
-            if *only != Some(id) {
-                *only = None;
-            }
-        }
-        SessionLabels(titles)
-    }
-}
-
-impl SessionLabels<'_> {
-    /// A newly created session or offline destination may not be in the original listing.
-    pub(super) fn label(&self, target: (&str, &str)) -> String {
-        self.label_with_id(target, target.0)
-    }
-
-    /// A peer may have a different address for the same identity.
-    pub(super) fn label_with_id(&self, (id, title): (&str, &str), display_id: &str) -> String {
-        if self.0.get(title).is_some_and(|only| *only != Some(id)) {
-            format!("{title} · {display_id}")
-        } else {
-            title.to_owned()
-        }
+        local.chain(remote).map(Selected::title).collect()
     }
 }
