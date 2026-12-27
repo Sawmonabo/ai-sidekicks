@@ -144,11 +144,18 @@ impl RemoteControl {
         let grant = transport.grant;
         network.mark_unchanged();
         let mut peers = grant.peers();
+        let Ok(machine) = destination.machine_id() else {
+            return (destination.peer.id().clone(), false);
+        };
         let target = Target::Machine(&destination);
         let displaced = tokio::select! {
             biased;
             _ = peers.wait_for(|current| !destination.peer.authorized(current)) => {
                 destination.refused(RefusalCode::MachinePermissionDenied);
+                false
+            }
+            () = grant.until_disabled(machine) => {
+                destination.refused(RefusalCode::MachineRemoteControlOff);
                 false
             }
             () = destination.until_released() => false,

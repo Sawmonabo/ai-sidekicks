@@ -91,6 +91,8 @@ Each `MachineConnectionState` replaces the preceding state. `connecting` include
 
 Account and device actions, local host callbacks, notification settlement, connection and service lifecycle controls stay local. Only authenticated machine channels may carry internal `session.peer.*` methods. They are unavailable to desktop routing and web callers.
 
+The local service follows `preview.portShare.subscribe` once for a selected machine, even while its views are in the background. Desktop readers share that list. The service replaces any received `localPort` with the localhost number it has reserved on this computer, starting at the shared port and advancing to the next free number on conflict. It omits `localPort` when it cannot listen, including on a read-only connection. Other hosts omit the field. Only the service opens `preview.portTunnel.*` calls for the desktop. Ending the last selection, removing the share or losing permission closes the corresponding listeners and forwards.
+
 ### Local device actions
 
 `controlPlane.call` uses the signed-in account on this computer. The service supplies the DPoP proof for each request. Only a local caller can select one of these actions. No signing key or account token reaches the window or CLI.

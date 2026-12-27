@@ -1,7 +1,7 @@
 //! The loopback TCP listener on macOS and Linux that keeps its port from one start to the next.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use tokio::net::{TcpListener, TcpSocket};
 
@@ -46,9 +46,29 @@ fn listen(port: u16, passes_closing_connections: bool) -> io::Result<TcpListener
     } else {
         None
     };
-    let socket = TcpSocket::new_v4()?;
+    bind(
+        TcpSocket::new_v4()?,
+        (Ipv4Addr::LOCALHOST, port).into(),
+        passes_closing_connections,
+    )
+}
+
+/// Reserve the IPv6 loopback address exclusively at the same number as IPv4.
+pub(crate) fn bind_ipv6_loopback(port: u16) -> io::Result<TcpListener> {
+    bind(
+        TcpSocket::new_v6()?,
+        (Ipv6Addr::LOCALHOST, port).into(),
+        false,
+    )
+}
+
+fn bind(
+    socket: TcpSocket,
+    address: SocketAddr,
+    passes_closing_connections: bool,
+) -> io::Result<TcpListener> {
     socket.set_reuseaddr(passes_closing_connections)?;
-    socket.bind((Ipv4Addr::LOCALHOST, port).into())?;
+    socket.bind(address)?;
     if !passes_closing_connections {
         socket.set_reuseaddr(true)?;
     }

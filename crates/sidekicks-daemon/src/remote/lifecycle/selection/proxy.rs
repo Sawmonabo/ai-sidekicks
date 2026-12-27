@@ -15,6 +15,7 @@ use sidekicks_contracts::preview::methods::{
 };
 use sidekicks_contracts::preview::page_host::PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS;
 use sidekicks_contracts::preview::page_host::PreviewSaveRead;
+use sidekicks_contracts::preview::port::PreviewPortShareSubscribe;
 use sidekicks_contracts::session::peer::SESSION_PEER_METHOD_DESCRIPTORS;
 use sidekicks_ipc::registry::{
     DispatchError, EncodedFeed, EncodedValue, HandlerContext, Reply, Request, read_params,
@@ -39,6 +40,7 @@ fn eligible(method: &str) -> bool {
         Some("account" | "connection" | "controlPlane" | "device" | "relay" | "channel")
     ) && !method.starts_with("$/")
         && !method.starts_with("machine.connection.")
+        && !method.starts_with("preview.portTunnel.")
         && !matches!(
             method,
             "provider.hook.call"
@@ -77,6 +79,14 @@ pub(super) fn dispatch(
         return ready(Err(DispatchError::Canceled)).boxed();
     }
     let generation = status.generation;
+    if method == PreviewPortShareSubscribe::DESCRIPTOR.method {
+        let opened = view
+            .ports
+            .upgrade()
+            .ok_or(DispatchError::Canceled)
+            .and_then(|ports| ports.subscribe(view, generation, request));
+        return ready(opened).boxed();
+    }
     if method == PreviewSaveRead::DESCRIPTOR.method {
         return saves::read(Arc::clone(view), generation, request, context.cancellation).boxed();
     }

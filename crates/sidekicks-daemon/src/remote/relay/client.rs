@@ -134,7 +134,8 @@ impl Destination {
         )
     }
 
-    pub(super) fn machine_id(&self) -> Result<&MachineId, HandlerError> {
+    /// The enrolled computer this client may reach.
+    pub(in crate::remote) fn machine_id(&self) -> Result<&MachineId, HandlerError> {
         match self.peer.id() {
             PeerId::Machine { machine_id } => Ok(machine_id),
             PeerId::Device { .. } => Err(HandlerError::Internal(Box::new(

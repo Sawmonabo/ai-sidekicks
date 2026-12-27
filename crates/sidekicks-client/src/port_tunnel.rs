@@ -15,9 +15,10 @@ use futures::StreamExt as _;
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::preview::port::{
     PORT_TUNNEL_CHUNK, PORT_TUNNEL_GRACE_SECONDS, PortTunnelId, PreviewPortRequest,
-    PreviewPortTunnelClose, PreviewPortTunnelFrame, PreviewPortTunnelOffset, PreviewPortTunnelOpen,
-    PreviewPortTunnelOpened, PreviewPortTunnelRequest, PreviewPortTunnelResume,
-    PreviewPortTunnelWrite, PreviewPortTunnelWriteRequest,
+    PreviewPortShareListFrame, PreviewPortTunnelClose, PreviewPortTunnelFrame,
+    PreviewPortTunnelOffset, PreviewPortTunnelOpen, PreviewPortTunnelOpened,
+    PreviewPortTunnelRequest, PreviewPortTunnelResume, PreviewPortTunnelWrite,
+    PreviewPortTunnelWriteRequest,
 };
 use sidekicks_contracts::wire::attachment;
 use sidekicks_contracts::wire::integer::{Port, SafeInt};
@@ -77,29 +78,36 @@ struct Download<W> {
 /// Forward an accepted socket using this signed-in machine's client for one destination.
 /// Returns after both halves finish or fails on refusal, socket error, cancellation or loss
 /// beyond the grace period. A cancellation also asks the current responder to close.
-pub async fn forward<S>(
-    client: &JsonRpcClient,
+pub fn forward<S>(
+    client: JsonRpcClient,
+    listed: &Subscription<PreviewPortShareListFrame>,
     port: Port,
     socket: S,
-    stop: &CancellationToken,
-) -> Result<(), TunnelError>
+    stop: CancellationToken,
+) -> impl Future<Output = Result<(), TunnelError>> + use<S>
 where
     S: AsyncRead + AsyncWrite,
 {
-    let (opened, output) = stop
-        .run_until_cancelled(async {
-            client
-                .subscribe::<PreviewPortTunnelOpen>(&PreviewPortRequest { port })
-                .await
-        })
-        .await
-        .ok_or(ClientError::Canceled)??;
-    let tunnel = Tunnel {
-        client,
-        id: opened.tunnel_id,
-        received: AtomicU64::new(0),
-    };
-    tunnel.forward(socket, opened, output, stop).await
+    // Only the link that confirmed the share can accept a new opening. A
+    // previously acknowledged tunnel can still resume on a replacement link.
+    let opening = (!stop.is_cancelled()).then(|| {
+        client.issue_subscription::<PreviewPortTunnelOpen>(
+            &PreviewPortRequest { port },
+            Some(listed.link()),
+        )
+    });
+    async move {
+        let (opened, output) = stop
+            .run_until_cancelled(opening.ok_or(ClientError::Canceled)?)
+            .await
+            .ok_or(ClientError::Canceled)??;
+        let tunnel = Tunnel {
+            client: &client,
+            id: opened.tunnel_id,
+            received: AtomicU64::new(0),
+        };
+        tunnel.forward(socket, opened, output, &stop).await
+    }
 }
 
 impl Tunnel<'_> {
@@ -153,6 +161,8 @@ impl Tunnel<'_> {
                 Some(done) => {
                     // Keep the subscription attached until close, even on a local failure.
                     // When both fail, report the cause that led us to close.
+                    drop(upload);
+                    drop(download);
                     return done.and(self.close(&link).await);
                 }
             }

@@ -728,7 +728,9 @@ where
     }
 }
 
-fn mint_subscription_id() -> SubscriptionId {
+/// Assign a fresh lane identity to one locally served subscription, including
+/// a selected-machine feed shared by multiple desktop views.
+pub fn mint_subscription_id() -> SubscriptionId {
     #[expect(
         clippy::disallowed_methods,
         reason = "a subscription id is an ephemeral token no row or event stores"

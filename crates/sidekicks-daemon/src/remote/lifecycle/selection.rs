@@ -2,19 +2,17 @@
 //! handle and cancels its dependent work without affecting other views.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_browser::saves::Staging;
 use sidekicks_contracts::channel::PeerId;
-use sidekicks_contracts::device::DeviceListSnapshot;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::machine::connection::{
     MachineConnectionReconnect, MachineConnectionState, MachineConnectionSubscribe,
 };
-use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::preview::page_host::PreviewSaveRead;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -32,6 +30,7 @@ use super::{RemoteControl, not_signed_in};
 use crate::hosted_account::RemoteGrant;
 use crate::remote::relay::client::{ConnectionStatus, RemoteClient, State};
 
+mod ports;
 mod proxy;
 mod saves;
 
@@ -39,6 +38,7 @@ type Key = (TransportId, SubscriptionId);
 type Views = Arc<Mutex<HashMap<Key, Arc<View>>>>;
 
 struct View {
+    ports: Weak<ports::Ports>,
     staging: Staging,
     saves: saves::Files,
     grant: RemoteGrant,
@@ -50,6 +50,8 @@ struct Status {
     views: Views,
     key: Key,
     view: Arc<View>,
+    // Pending work can retain View, but only a live desktop owns listeners.
+    _ports: Arc<ports::Ports>,
     changes: watch::Receiver<ConnectionStatus>,
     ended: bool,
 }
@@ -80,7 +82,7 @@ pub(super) fn register(
                 if grant.identity.account != request.account
                     || !grant.active_machines().is_some_and(|list| {
                         list.statement_head.as_ref() == Some(&request.statement_head)
-                            && enabled(&list, &request.machine_id)
+                            && RemoteGrant::enabled(&list, &request.machine_id)
                     })
                 {
                     return Err(denied(RefusalCode::MachinePermissionDenied));
@@ -99,18 +101,32 @@ pub(super) fn register(
                 let mut changes = client.status.clone();
                 changes.mark_changed();
                 let key = (context.transport_id, id);
-                let view = Arc::new(View {
-                    staging,
-                    saves: saves::Files::default(),
-                    stop: grant.stop.child_token(),
-                    grant,
-                    client,
-                });
-                lock(&views).insert(key, Arc::clone(&view));
+                let (view, ports) = {
+                    let mut active = lock(&views);
+                    let ports = match active
+                        .values()
+                        .find(|other| Arc::ptr_eq(&client, &other.client))
+                        .and_then(|other| other.ports.upgrade())
+                    {
+                        Some(ports) => ports,
+                        None => ports::Ports::start(&client, &grant)?,
+                    };
+                    let view = Arc::new(View {
+                        ports: Arc::downgrade(&ports),
+                        staging,
+                        saves: saves::Files::default(),
+                        stop: grant.stop.child_token(),
+                        grant,
+                        client,
+                    });
+                    active.insert(key, Arc::clone(&view));
+                    (view, ports)
+                };
                 let feed: Box<dyn Feed<Emission = MachineConnectionState>> = Box::new(Status {
                     views,
                     key,
                     view,
+                    _ports: ports,
                     changes,
                     ended: false,
                 });
@@ -161,12 +177,6 @@ fn lookup(views: &Views, key: Key) -> Result<Arc<View>, HandlerError> {
     Ok(view)
 }
 
-fn enabled(list: &DeviceListSnapshot, id: &MachineId) -> bool {
-    list.machines
-        .iter()
-        .any(|machine| &machine.machine_id == id && machine.remote_control)
-}
-
 fn denied(code: RefusalCode) -> HandlerError {
     DomainError::new("This machine selection is unavailable", code).into()
 }
@@ -185,7 +195,7 @@ impl View {
         if !self
             .grant
             .active_machines()
-            .is_some_and(|list| enabled(&list, machine_id))
+            .is_some_and(|list| RemoteGrant::enabled(&list, machine_id))
         {
             return Some(RefusalCode::MachineRemoteControlOff);
         }

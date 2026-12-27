@@ -302,7 +302,7 @@ pub use linux::windowless_app::launch_app_windowless;
 pub use linux::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
 #[cfg(target_os = "linux")]
 pub use linux::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
-pub use listening_socket::ListeningSocket;
+pub use listening_socket::{ListeningSocket, bind_localhost};
 pub use machine_name::MachineNameError;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use macos::SHELL_FOLDER_PROBES;

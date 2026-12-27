@@ -8,6 +8,7 @@ use sidekicks_contracts::device::{
     DeviceListHeldReason, DeviceListReading, DeviceListSnapshot, DeviceListUnreadReason,
     MachineKeyReplacement,
 };
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
 use sidekicks_ipc::stream::feed::Feed;
@@ -66,15 +67,32 @@ impl RemoteGrant {
             return None;
         }
         match &reading.state {
-            State::Read { list, .. }
-                if list.machines.iter().any(|machine| {
-                    machine.machine_id == self.identity.machine_id && machine.remote_control
-                }) =>
-            {
+            State::Read { list, .. } if Self::enabled(list, &self.identity.machine_id) => {
                 Some(Arc::clone(list))
             }
             _ => None,
         }
+    }
+
+    /// Whether this machine still accepts remote connections at this verified snapshot.
+    pub(crate) fn enabled(list: &DeviceListSnapshot, id: &MachineId) -> bool {
+        list.machines
+            .iter()
+            .any(|machine| &machine.machine_id == id && machine.remote_control)
+    }
+
+    /// The grant's key can remain trusted when the other computer turns access off.
+    /// A transient outage retains the last verified snapshot and never infers removal.
+    pub(crate) async fn until_disabled(&self, target: &MachineId) {
+        let Some(mut readings) = lock(&self.list).upgrade().map(|values| values.subscribe()) else {
+            return;
+        };
+        let _closed = readings
+            .wait_for(|reading| {
+                reading.displaced
+                    || matches!(&reading.state, State::Read { list, .. } if !Self::enabled(list, target))
+            })
+            .await;
     }
 
     /// Whether this signed-in computer's connection is parked at the current key.

@@ -391,7 +391,8 @@ impl JsonRpcClient {
         self.issue_subscription::<M>(params, Some(link.shared()))
     }
 
-    fn issue_subscription<M: SubscriptionMethod + 'static>(
+    /// Register a typed subscription, optionally pinned to a live stream's responder.
+    pub(crate) fn issue_subscription<M: SubscriptionMethod + 'static>(
         &self,
         params: &M::Params,
         link: Option<&Arc<LinkShared>>,

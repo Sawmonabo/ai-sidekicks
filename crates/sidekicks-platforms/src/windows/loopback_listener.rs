@@ -30,6 +30,11 @@ pub fn bind_loopback_listener(
     listen((Ipv4Addr::LOCALHOST, port).into())
 }
 
+/// Reserve the IPv6 loopback address exclusively at the same number as IPv4.
+pub(crate) fn bind_ipv6_loopback(port: u16) -> io::Result<TcpListener> {
+    listen((Ipv6Addr::LOCALHOST, port).into())
+}
+
 fn listen(address: SocketAddr) -> io::Result<TcpListener> {
     if address.port() != 0 {
         let wildcard = if address.is_ipv4() {
