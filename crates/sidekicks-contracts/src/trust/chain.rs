@@ -348,6 +348,7 @@ impl<'a> ChainWalk<'a> {
             .map_err(ChainBreak::Signature)?;
         }
         self.add_key_bytes(machine_key_bytes(identity_key))?;
+        self.add_key_bytes(channel_key_bytes(channel_key))?;
         self.machines.insert(
             machine_id,
             MachineEntry {
@@ -444,6 +445,7 @@ impl<'a> ChainWalk<'a> {
                     self.ended_keys.push(EndedKey::Machine(entry.identity_key));
                 }
                 self.add_key_bytes(machine_key_bytes(identity_key))?;
+                self.add_key_bytes(channel_key_bytes(channel_key))?;
                 self.machines.insert(
                     machine_id,
                     MachineEntry {
@@ -496,6 +498,7 @@ impl<'a> ChainWalk<'a> {
                     return Err(ChainBreak::KeyReused);
                 }
                 self.add_key_bytes(device_key_bytes(identity_key))?;
+                self.add_key_bytes(channel_key_bytes(channel_key))?;
                 self.devices.insert(
                     device_id,
                     DeviceEntry {
@@ -664,6 +667,12 @@ impl<'a> ChainWalk<'a> {
 fn machine_key_bytes(key: &MachineIdentityKey) -> &[u8] {
     match key {
         MachineIdentityKey::Ed25519 { public_key } => public_key.as_bytes(),
+    }
+}
+
+fn channel_key_bytes(key: &ChannelPublicKey) -> &[u8] {
+    match key {
+        ChannelPublicKey::X25519 { public_key } => public_key.as_bytes(),
     }
 }
 

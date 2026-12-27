@@ -81,7 +81,7 @@ impl TestChain {
     }
 }
 
-fn machine_added(machine_id: &str, key: &SigningKey) -> Value {
+fn machine_added(machine_id: &str, key: &SigningKey, channel_byte: u8) -> Value {
     json!({
         "kind": "machine.added",
         "machineId": machine_id,
@@ -91,7 +91,7 @@ fn machine_added(machine_id: &str, key: &SigningKey) -> Value {
         },
         "channelKey": {
             "algorithm": "x25519",
-            "publicKey": STANDARD_BASE64.encode([1_u8; 32]),
+            "publicKey": STANDARD_BASE64.encode([channel_byte; 32]),
         },
         "name": "Studio",
     })
@@ -105,7 +105,7 @@ fn machine_renamed(machine_id: &str, name: &str) -> Value {
 fn opened_chain(first: &SigningKey) -> TestChain {
     let mut chain = TestChain::default();
     chain.push(
-        machine_added("machine-1", first),
+        machine_added("machine-1", first, 1),
         &[TestSigner::Machine("machine-1", first)],
     );
     chain.push(
@@ -129,12 +129,15 @@ fn replaced_chain(
     signer: TestSigner<'_>,
 ) -> TestChain {
     let mut chain = opened_chain(first);
-    chain.push(machine_added("machine-2", old_key), &[TestSigner::Passkey]);
+    chain.push(
+        machine_added("machine-2", old_key, 2),
+        &[TestSigner::Passkey],
+    );
     chain.push(
         machine_renamed("machine-2", "Kitchen"),
         &[TestSigner::Machine("machine-2", old_key)],
     );
-    chain.push(machine_added("machine-2", new_key), &[signer]);
+    chain.push(machine_added("machine-2", new_key, 3), &[signer]);
     chain
 }
 
@@ -153,7 +156,10 @@ fn a_chain_trusts_what_an_ended_key_added_before_and_refuses_what_it_signs_after
     let new_key = SigningKey::from_bytes(&[3; 32]);
 
     let mut chain = opened_chain(&first);
-    chain.push(machine_added("machine-2", &old_key), &[TestSigner::Passkey]);
+    chain.push(
+        machine_added("machine-2", &old_key, 2),
+        &[TestSigner::Passkey],
+    );
     chain.push(
         json!({ "kind": "account.passkey.removed", "passkeyId": PASSKEY_ID }),
         &[TestSigner::Machine("machine-1", &first)],
@@ -221,7 +227,7 @@ fn a_chain_trusts_what_an_ended_key_added_before_and_refuses_what_it_signs_after
     // A removed machine's key comes back under another id.
     let mut chain = opened_chain(&first);
     chain.push(
-        machine_added("machine-2", &old_key),
+        machine_added("machine-2", &old_key, 2),
         &[TestSigner::Machine("machine-1", &first)],
     );
     chain.push(
@@ -229,7 +235,7 @@ fn a_chain_trusts_what_an_ended_key_added_before_and_refuses_what_it_signs_after
         &[TestSigner::Machine("machine-1", &first)],
     );
     chain.push(
-        machine_added("machine-3", &old_key),
+        machine_added("machine-3", &old_key, 3),
         &[TestSigner::Machine("machine-1", &first)],
     );
     assert!(matches!(
@@ -259,7 +265,7 @@ fn a_broken_link_a_second_opening_or_a_bad_signature_refuses_the_whole_chain(
     let forger = SigningKey::from_bytes(&[9; 32]);
     let mut chain = TestChain::default();
     chain.push(
-        machine_added("machine-1", &first),
+        machine_added("machine-1", &first, 1),
         &[TestSigner::Machine("machine-1", &first)],
     );
     let sound_link = json!(statement_hash(&chain.statements[0]).as_str());
@@ -269,7 +275,7 @@ fn a_broken_link_a_second_opening_or_a_bad_signature_refuses_the_whole_chain(
         ChainFault::Signature => (sound_link, &forger),
     };
     chain.push_linked(
-        machine_added("machine-2", &second),
+        machine_added("machine-2", &second, 2),
         link,
         &[TestSigner::Machine("machine-1", signer)],
     );
