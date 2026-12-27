@@ -4,7 +4,8 @@
 // and under it `Edit` on a message, `Remove` and, while a turn runs, `Send now`; once its delivery
 // failed it keeps its look and reads `Not delivered · Retry · Edit` on one line, only
 // `Not delivered` in red, without `Edit` on a compaction, which carries no words, and its reason
-// under it. A refused act reads `Couldn't <act>` under the row. A send the service has not
+// under it. An uncertain delivery warns before Retry, including on focus. A refused act reads
+// `Couldn't <act>` under the row. A send the service has not
 // answered yet has no item to act on, so it carries none of them.
 
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
@@ -226,8 +227,8 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   }
   const queued = item?.state === RETRYABLE_STATE ? item : undefined;
   const isPending = queued !== undefined && queue.pendingItemIds.has(queued.id);
-  const { heading, reason } = deliveryFailure(queued?.notDeliveredReason);
-  const reasons = failed?.reasons ?? (reason === undefined ? [] : [reason]);
+  const { heading, reason, mayDuplicate } = deliveryFailure(queued?.notDeliveredReason);
+  const reasons = failed?.reasons ?? (mayDuplicate || reason === undefined ? [] : [reason]);
   const retry =
     failed?.retry ??
     (() => {
@@ -253,7 +254,13 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     <>
       <p className="meridian-waiting-row__notice">
         <span className="meridian-waiting-row__not-delivered">{heading}</span> ·{" "}
-        <TryAgainButton word="Retry" disabled={locked || isPending || offline} onPress={retry} />
+        {mayDuplicate && <span className="meridian-waiting-row__warning">{reason} · </span>}
+        <TryAgainButton
+          word="Retry"
+          {...(mayDuplicate && { description: reason })}
+          disabled={locked || isPending || offline}
+          onPress={retry}
+        />
         {edit === undefined ? null : (
           <>
             {" · "}

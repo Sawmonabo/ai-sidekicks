@@ -36,6 +36,13 @@
   color: var(--meridian-red-text);
 }
 
+/* A duplicate warning must remain readable before Retry, even on a narrow row. */
+.meridian-waiting-row__warning {
+  color: var(--meridian-text-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* Why it was not delivered, in the secondary ink on one line, a longer reason cut with `…` and
    whole in its hover label. */
 .meridian-waiting-row__reason {

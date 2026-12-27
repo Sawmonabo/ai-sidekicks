@@ -105,16 +105,20 @@ export class WaitingRowsChannel {
 }
 
 /** The row and its announcement must agree on whether retry could repeat a message. */
-export function deliveryFailure(reason: QueueItemNotDeliveredReason | undefined): {
-  readonly heading: string;
-  readonly reason: string | undefined;
-} {
+export function deliveryFailure(reason: QueueItemNotDeliveredReason | undefined):
+  | { readonly heading: string; readonly mayDuplicate: true; readonly reason: string }
+  | {
+      readonly heading: string;
+      readonly mayDuplicate: false;
+      readonly reason: string | undefined;
+    } {
   if (
     reason?.kind === "failed" &&
     (reason.cause === "providerRecordUnreadable" || reason.cause === "notReturned")
   ) {
     return {
       heading: "Delivery unconfirmed",
+      mayDuplicate: true,
       reason: ["Retry may send a duplicate", reason.providerFailureDetail]
         .filter(Boolean)
         .join(" · "),
@@ -122,6 +126,7 @@ export function deliveryFailure(reason: QueueItemNotDeliveredReason | undefined)
   }
   return {
     heading: NOT_DELIVERED_WORDS,
+    mayDuplicate: false,
     reason: reason === undefined ? undefined : notDeliveredReasonLine(reason),
   };
 }
