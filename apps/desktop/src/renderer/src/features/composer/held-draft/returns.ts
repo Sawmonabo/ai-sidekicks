@@ -33,13 +33,13 @@ export class DraftReturns {
   }
 
   public get unanswered(): readonly UnansweredSend[] {
-    return this.#ranges.flatMap(({ part }) => part.unanswered ?? []);
+    return this.#ranges.flatMap(({ part }) => part?.unanswered ?? []);
   }
 
   /** An unresolved send may already have taken the staged file. */
   public mayHaveSent(artifactId: string): boolean {
     return this.#ranges.some(
-      ({ part, extras }) => part.unanswered && extras.attachments?.some((id) => id === artifactId),
+      ({ part, extras }) => part?.unanswered && extras.attachments?.some((id) => id === artifactId),
     );
   }
 
@@ -50,7 +50,7 @@ export class DraftReturns {
     childHandle?: string,
   ): UnansweredSend | undefined {
     const [range, other] = this.#ranges;
-    if (!range || other || range.start !== 0) return undefined;
+    if (!range?.part || other || range.isEdited || range.start !== 0) return undefined;
     if (range.part.sent && range.extras !== range.part.sent.extras) return undefined;
     const send = range.part.unanswered;
     if (!send || send.request.sessionId !== sessionId) return undefined;
@@ -66,7 +66,7 @@ export class DraftReturns {
   }
 
   public clear(): void {
-    for (const { part } of this.#ranges) part.unanswered?.forget();
+    for (const { part } of this.#ranges) part?.unanswered?.forget();
     this.#ranges = [];
     this.#text = "";
     this.#before = {};
@@ -106,9 +106,7 @@ export class DraftReturns {
     if (this.isEmpty) return;
     this.#before = mergeExtras(held, this.#before, previous);
     const offset = text.length - this.#text.length;
-    for (const range of this.#ranges) {
-      if (range.start !== undefined) range.start += offset;
-    }
+    for (const range of this.#ranges) shiftRange(range, offset);
     this.#text = text;
   }
 
@@ -121,27 +119,25 @@ export class DraftReturns {
     const before = this.#text;
     if (this.isEmpty || (text === before && replaced?.start === replaced?.end)) return current;
     const { start: left, end: changedEnd } = changedRange(before, text, replaced);
+    const offset = text.length - before.length;
     const dropped: SessionDraftExtras[] = [];
     this.#ranges = this.#ranges.filter((range) => {
-      const { start, part } = range;
-      if (start === undefined) return true;
-      if (!part.words) {
-        range.start = Math.min(start, text.length);
+      const { start, end } = range;
+      if (start === end) {
+        if (start > text.length) shiftRange(range, text.length - start);
         return true;
       }
-      const end = start + part.words.length;
       if (end <= left && (end === text.length || text[end] === "\n")) return true;
-      if (start >= changedEnd) {
-        range.start = start + text.length - before.length;
-        if (range.start === 0 || text[range.start - 1] === "\n") return true;
-      }
-      if (range.extras.attachments?.length) {
-        range.start = undefined;
+      if (start >= changedEnd && (start + offset === 0 || text[start + offset - 1] === "\n")) {
+        shiftRange(range, offset);
         return true;
       }
-      if (left <= start && changedEnd >= end) dropped.push(range.extras);
-      part.unanswered?.forget();
-      return false;
+      // An edit ends replay and text withdrawal. Keep choices with the surviving words
+      // until those words and the last attached file are gone.
+      range.isEdited = true;
+      range.start = start < left ? start : Math.max(start, changedEnd) + offset;
+      range.end = Math.max(range.start, end > changedEnd ? end + offset : Math.min(left, end));
+      return retainRange(range, dropped);
     });
     this.#text = text;
     return this.#afterEdit(current, dropped);
@@ -157,10 +153,7 @@ export class DraftReturns {
       const kept = previous.filter((id) => attached.has(id));
       if (kept.length === previous.length) return true;
       range.extras = kept.length ? { ...rest, attachments: kept } : rest;
-      if (kept.length || (range.start !== undefined && range.part.words)) return true;
-      dropped.push(range.extras);
-      range.part.unanswered?.forget();
-      return false;
+      return retainRange(range, dropped);
     });
     return this.#afterEdit(current, dropped);
   }
@@ -187,17 +180,28 @@ export class DraftReturns {
       skillPickKey,
     );
     for (const [key, form] of part.sent?.callFormByPick ?? []) this.#calls.set(key, form);
-    const last = this.#ranges.findLast(
-      ({ start, part }) => start !== undefined && part.words.length > 0,
-    );
-    const end = last?.start === undefined ? 0 : last.start + last.part.words.length;
+    const last = this.#ranges.findLast((range) => !range.isEdited && range.start < range.end);
+    const end = last?.end ?? 0;
     const start = end === 0 ? 0 : end + 1;
     this.#text = !part.words
       ? current
       : end === 0
         ? wordsAheadOf(part.words, current)
         : current.slice(0, end) + "\n" + part.words + current.slice(end);
-    this.#ranges.push({ part, start: part.words ? start : end, extras: sent ?? {} });
+    if (part.words) {
+      for (const range of this.#ranges) {
+        if (range.start >= start && range.start < range.end)
+          shiftRange(range, this.#text.length - current.length);
+      }
+    }
+    const position = part.words ? start : end;
+    this.#ranges.push({
+      part,
+      start: position,
+      end: position + part.words.length,
+      isEdited: false,
+      extras: sent ?? {},
+    });
     return {
       text: this.#text,
       start,
@@ -215,15 +219,13 @@ export class DraftReturns {
     const range = this.#ranges.find((entry) => entry.part === part);
     if (!range) return undefined;
     this.#ranges = this.#ranges.filter((entry) => entry !== range);
-    if (part.words && range.start !== undefined) {
-      let start = range.start;
-      let end = start + part.words.length;
+    if (part.words && !range.isEdited) {
+      let { start, end } = range;
       if (end < this.#text.length) end++;
       else if (start > 0) start--;
       this.#text = this.#text.slice(0, start) + this.#text.slice(end);
       for (const entry of this.#ranges) {
-        if (entry.start !== undefined && entry.start > start)
-          entry.start = Math.max(start, entry.start - (end - start));
+        if (entry.start > start) shiftRange(entry, start - Math.min(entry.start, end));
       }
     }
     const draft = { text: this.#text, extras: this.#withoutPresses(current, [range.extras]) };
@@ -257,7 +259,6 @@ export class DraftReturns {
       const { outputSpeedForTurn: _speed, workspaceId: _workspace, ...kept } = current;
       return { ...kept, ...this.#settings(current) };
     }
-    if (this.isEmpty) return current;
     return this.#withoutPresses(current, dropped);
   }
 
@@ -289,9 +290,27 @@ export class DraftReturns {
 }
 
 interface ReturnedRange {
-  readonly part: DraftHandBack;
-  start: number | undefined;
+  part: DraftHandBack | undefined;
+  start: number;
+  end: number;
+  isEdited: boolean;
   extras: SessionDraftExtras;
+}
+
+function shiftRange(range: ReturnedRange, offset: number): void {
+  range.start += offset;
+  range.end += offset;
+}
+
+function retainRange(range: ReturnedRange, dropped: SessionDraftExtras[]): boolean {
+  if (range.extras.attachments?.length || (!range.isEdited && range.start < range.end)) return true;
+  // Any remaining choices can follow an edit without keeping a receipt alive.
+  range.part?.unanswered?.forget();
+  range.part = undefined;
+  if (!Object.keys(range.extras).length) return false;
+  if (range.start < range.end) return true;
+  dropped.push(range.extras);
+  return false;
 }
 
 /** A range applies only to the change it describes. A programmatic replacement or a missed
