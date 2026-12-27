@@ -146,7 +146,7 @@ pub const WORKTREE_SERVICE_STATEMENT_CAPACITY: usize = 7 + UNRELEASED_RUNS_STATE
 pub(crate) enum RetiredSetup {
     /// Every selected checkout entry and Git's staged and committed state.
     Digest(String),
-    /// The original contents could not be established at retirement.
+    /// The original contents could not be covered by a checkout digest at retirement.
     Unverified,
 }
 
@@ -609,7 +609,7 @@ impl WorktreeService {
         Ok(None)
     }
 
-    // The digest of what the tree holds, `None` when its folder is gone.
+    // No digest when the tree is gone or its record holds submodule data.
     async fn read_risk_digest(
         &self,
         row: &WorktreeRow,
@@ -623,7 +623,9 @@ impl WorktreeService {
         {
             return Ok(None);
         }
-        Ok(Some(setup_digest(&self.deps.git, place, folder).await?))
+        setup_digest(&self.deps.git, place, folder)
+            .await
+            .map_err(Into::into)
     }
 
     // The write found no unretired row: retired is terminal and no path deletes a row, so the row

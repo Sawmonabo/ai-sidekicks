@@ -1,15 +1,9 @@
-//! Putting a kept copy back where its tree lived. A put-back takes its folder's name by making that
-//! folder empty, and git's record by git's own name rule and counter, locking the record at once so
-//! no prune takes it half written; then it has the caller mark the kept copy's row with what it is
-//! doing, so one a crash cut short is undone from that mark; the names a crash before the mark
-//! leaves are the cleanup's to remove. A new branch is made next, git refusing a name another
-//! branch took; a folder or branch name taken this way moves to the next number.
-//! Restore Git's record and objects before releasing the tree's name. Keep
-//! the index under Git's lock while refreshing it against an unpublished
-//! cross-volume copy. After placement the record's lock goes unless the
-//! tree was locked, and everything written is
-//! flushed to disk before the caller records the tree. Nothing here runs `git worktree add`,
-//! `unlock`, `prune` or `repair`.
+//! Reserve the checkout and its original Git record when free, checking nested links before
+//! locking the record against pruning. The caller marks the kept copy for crash recovery.
+//! Cleanup handles names reserved before that mark. Retry occupied branch and checkout names
+//! with the next number. Restore Git's record and objects before releasing the checkout name.
+//! Refresh an unpublished cross-volume copy under the index lock. After placement, keep only
+//! an original lock and flush every write before the caller records the tree.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -144,6 +138,8 @@ pub(crate) struct PutBackAtFreeNameInput<'a> {
     pub(crate) kept_folder: &'a Path,
     /// Where the tree lived, the folder it goes back to when free.
     pub(crate) original_path: &'a Path,
+    /// The record selected when this checkout was kept, including any Git suffix.
+    pub(crate) original_record: &'a Path,
     /// The kept tree's branch, which a new branch's name is numbered from.
     pub(crate) branch: &'a str,
     /// The repository's main checkout.
@@ -336,6 +332,7 @@ pub(crate) async fn put_worktree_back_at_free_name(
             tools,
             PutBackInput {
                 kept_folder: input.kept_folder,
+                original_record: input.original_record,
                 target_folder: &target_folder,
                 target_number: if is_folder_renamed { ordinal } else { 0 },
                 canonical_root: input.canonical_root,
@@ -426,6 +423,7 @@ async fn is_branch_taken(
 // One put-back at one folder and branch name.
 struct PutBackInput<'a> {
     kept_folder: &'a Path,
+    original_record: &'a Path,
     target_folder: &'a Path,
     target_number: u32,
     canonical_root: &'a Path,
@@ -540,6 +538,7 @@ async fn put_worktree_back(
     let record = match take_record_folder(
         repository,
         input.target_folder,
+        input.original_record,
         &store_settings.refs,
         &mut reservation,
     )

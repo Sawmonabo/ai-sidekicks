@@ -179,6 +179,7 @@ async fn an_interrupted_put_back_is_undone_at_the_next_pass() {
         PutBackAtFreeNameInput {
             kept_folder,
             original_path: Path::new(kept.original_path.as_str()),
+            original_record: Path::new(kept.record_folder.as_str()),
             branch: kept.branch.as_str(),
             canonical_root: &fixture.repository,
             common_folder: &common_folder,
@@ -305,7 +306,7 @@ async fn a_cleanup_removes_the_names_a_put_back_cut_short_before_its_mark_left()
     let records = HeldFolder::open_stored(&records_folder, &records_folder)
         .expect("the Git records folder is held");
     reservation
-        .take_record(Arc::new(records), &record, 0)
+        .take_record(Arc::new(records), &record, Some(0))
         .await
         .expect("the crash left the record");
     reservation
@@ -396,6 +397,7 @@ async fn a_put_back_that_finds_its_name_taken_leaves_the_other_put_back_s_hold()
         PutBackAtFreeNameInput {
             kept_folder: Path::new(kept.kept_path.as_str()),
             original_path,
+            original_record: Path::new(kept.record_folder.as_str()),
             branch: kept.branch.as_str(),
             canonical_root: &fixture.repository,
             common_folder: &common_folder,

@@ -51,7 +51,8 @@ pub(in super::super) struct NameClaims {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 struct RecordClaim {
     folder: EntryStamp,
-    number: u64,
+    // None identifies the original record in the kept row, never a caller-supplied path.
+    number: Option<u64>,
     lock: Option<ClaimedLock>,
 }
 
@@ -147,13 +148,27 @@ impl Reservation {
         })
     }
 
+    /// A previously numbered record may now have a lower number free. Give the
+    /// original name priority only in the same repository at the same checkout.
+    pub(super) fn preferred_record<'a>(
+        &self,
+        original: &'a Path,
+        parent: &Path,
+    ) -> Option<&'a str> {
+        if self.copy.names?.target_number != 0 || original.parent()? != parent {
+            return None;
+        }
+        let name = original.file_name()?.to_str()?;
+        (sanitize_record_name(name) == name).then_some(name)
+    }
+
     /// Takes the free Git record under the repository hold. Fails if occupied,
     /// or if the directory or its reservation cannot be written.
     pub(in super::super) async fn take_record(
         &mut self,
         owner: Arc<HeldFolder>,
         path: &Path,
-        number: u64,
+        number: Option<u64>,
     ) -> io::Result<()> {
         let path = path.to_path_buf();
         let kept = self.kept.clone();
@@ -626,11 +641,18 @@ pub(crate) async fn remove_unmarked_names(
             .record
             .parent()
             .ok_or_else(|| at(target.record)(changed()))?;
-        let name = checkout
-            .file_name()
-            .ok_or_else(|| at(&checkout)(changed()))?;
-        let base = sanitize_record_name(&name.to_string_lossy());
-        let record = parent.join(numbered_record_name(&base, claim.number));
+        let record = if let Some(number) = claim.number {
+            let name = checkout
+                .file_name()
+                .ok_or_else(|| at(&checkout)(changed()))?;
+            let base = sanitize_record_name(&name.to_string_lossy());
+            parent.join(numbered_record_name(&base, number))
+        } else {
+            let name = reservation
+                .preferred_record(target.record, parent)
+                .ok_or_else(|| at(target.record)(changed()))?;
+            parent.join(name)
+        };
         if tools.names_in_use.is_held(&record) {
             return Ok(false);
         }

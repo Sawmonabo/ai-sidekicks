@@ -270,6 +270,7 @@ pub(crate) async fn place_kept_tree(
     })?;
     let kept_folder = Path::new(kept.kept_path.as_str());
     let original_path = Path::new(kept.original_path.as_str());
+    let original_record = Path::new(kept.record_folder.as_str());
     let choice = choose_put_back_branch(
         tools,
         PutBackBranchInput {
@@ -278,7 +279,7 @@ pub(crate) async fn place_kept_tree(
             is_on_branch: kept.is_on_branch,
             head_commit: &kept.head_commit,
             kept_folder,
-            record_folder: Path::new(kept.record_folder.as_str()),
+            record_folder: original_record,
             original_path,
             canonical_root,
             common_folder,
@@ -292,6 +293,7 @@ pub(crate) async fn place_kept_tree(
         PutBackAtFreeNameInput {
             kept_folder,
             original_path,
+            original_record,
             branch: kept.branch.as_str(),
             canonical_root,
             common_folder,

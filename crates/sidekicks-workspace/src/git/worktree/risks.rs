@@ -106,13 +106,13 @@ pub(crate) async fn read_removal_risks(
     })
 }
 
-/// Snapshot the failed setup on its owning filesystem. Only the digest
-/// crosses a distribution boundary. Fail if any entry cannot be verified.
+/// Snapshot the failed setup on its owning filesystem. A record holding
+/// submodule data cannot be cleared by a checkout digest. Fail on a read error.
 pub(super) async fn setup_digest(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
-) -> Result<String, RemovalRiskReadError> {
+) -> Result<Option<String>, RemovalRiskReadError> {
     if let Some(distribution) = distribution_place(place) {
         return copies::request(git, distribution, Task::SetupDigest(folder.into()))
             .await
@@ -128,13 +128,17 @@ pub(super) async fn setup_digest(
 
 /// Bind the checkout bytes to Git's raw staged names, modes, stages and
 /// object IDs, including split indexes and conflict resolution history.
-/// Stream large indexes. A failed Git read never authorizes deletion.
+/// Stream large indexes. A failed Git read never authorizes deletion. Return
+/// no digest when the linked record has its own submodule stores.
 pub(super) async fn selected_digest(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
     checkout: [u8; 32],
-) -> Result<String, RemovalRiskReadError> {
+) -> Result<Option<String>, RemovalRiskReadError> {
+    if linked_modules(git, folder, RiskRead::Retired).await? {
+        return Ok(None);
+    }
     let unpushed = read_unpushed_commit_count(git, place, folder).await?;
     let head = git
         .run(
@@ -160,7 +164,7 @@ pub(super) async fn selected_digest(
         .await?;
         digest.update(entries.finalize());
     }
-    Ok(base16ct::lower::encode_string(&digest.finalize()))
+    Ok(Some(base16ct::lower::encode_string(&digest.finalize())))
 }
 
 /// A retired tree must stay clean even after the file watch has stopped.
@@ -235,18 +239,7 @@ pub(super) async fn local_file_risks(
     if matches!(read, RiskRead::Retired) && !status.stdout.is_empty() {
         return Ok(files);
     }
-    // A deinitialized submodule can leave its only local commits in this record.
-    // The main checkout's shared modules directory survives a worktree removal.
-    let record = read_linked_tree_record(git, None, folder)
-        .await
-        .map_err(|error| GitError::Read(io::Error::other(error)))?;
-    if let Some(record) = record {
-        files.has_submodule_data = read_within_ceiling(&record, has_modules)
-            .await
-            .map_err(GitError::Read)?;
-    } else if matches!(read, RiskRead::Retired) {
-        return Err(malformed("the retired worktree has no linked record"));
-    }
+    files.has_submodule_data = linked_modules(git, folder, read).await?;
     let call = GitCall::read(background_read(
         folder,
         &["ls-files", "--stage", "-v", "-z"],
@@ -299,6 +292,23 @@ pub(super) async fn local_file_risks(
     };
     let ((), files) = tokio::try_join!(listing, compare)?;
     Ok(files)
+}
+
+// Run on the owning disk. A deinitialized submodule can leave its only local
+// commits in this record. The main checkout's shared stores survive removal.
+async fn linked_modules(git: &GitRunner, folder: &Path, read: RiskRead) -> Result<bool, GitError> {
+    let record = read_linked_tree_record(git, None, folder)
+        .await
+        .map_err(|error| GitError::Read(io::Error::other(error)))?;
+    match record {
+        Some(record) => read_within_ceiling(&record, has_modules)
+            .await
+            .map_err(GitError::Read),
+        None if matches!(read, RiskRead::Retired) => {
+            Err(malformed("the retired worktree has no linked record"))
+        }
+        None => Ok(false),
+    }
 }
 
 /// Only a linked record's own submodule stores are removed with that tree.

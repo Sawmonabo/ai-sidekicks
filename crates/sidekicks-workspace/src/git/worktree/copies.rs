@@ -195,7 +195,10 @@ pub(crate) async fn request<T: DeserializeOwned>(
     place: &WslPlace,
     task: Task,
 ) -> io::Result<T> {
-    let checks_files = matches!(task, Task::FileRisks(..));
+    let checks_files = matches!(
+        task,
+        Task::FileRisks(..) | Task::Clean(..) | Task::SetupDigest(..)
+    );
     let request = Request(Work::Copies(task));
     if checks_files {
         // The guest runs Git against its own live index. Leave room for the

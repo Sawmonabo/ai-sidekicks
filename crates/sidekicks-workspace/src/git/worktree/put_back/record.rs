@@ -376,12 +376,12 @@ pub(super) fn numbered_record_name(base: &str, number: u64) -> String {
     }
 }
 
-// The record folder a put-back writes, by git's own naming: the tree folder's name sanitized as
-// git sanitizes it, with the first free number after it when another record, or the refs a
-// repository keeps apart, already has it; chosen and made under the repository's records hold.
+// Try the original record, then Git's numbered checkout names under the records hold.
+// Neither the record nor its separate refs may already be occupied.
 pub(super) async fn take_record_folder(
     repository: Repository,
     target_folder: &Path,
+    original_record: &Path,
     refs: &RefStore,
     reservation: &mut Reservation,
 ) -> Result<TakenRecord, PutBackFailure> {
@@ -447,10 +447,20 @@ pub(super) async fn take_record_folder(
     )
     .map_err(record_failure(&records_folder))?;
     // Each number is a new name and only finitely many are taken, so the counter ends.
+    let preferred = reservation.preferred_record(original_record, &records_folder);
+    let mut first = preferred;
     let mut ordinal = 0_u64;
     loop {
-        let candidate = numbered_record_name(&name, ordinal);
-        ordinal += 1;
+        let (candidate, number) = if let Some(original) = first.take() {
+            (original.to_owned(), None)
+        } else {
+            let candidate = numbered_record_name(&name, ordinal);
+            ordinal += 1;
+            if preferred == Some(candidate.as_str()) {
+                continue;
+            }
+            (candidate, Some(ordinal - 1))
+        };
         if let Some(payload) = payload {
             let refs_folder = payload.tree_refs_folder(&candidate);
             if tokio::fs::try_exists(&refs_folder)
@@ -462,7 +472,7 @@ pub(super) async fn take_record_folder(
         }
         let record_folder = records_folder.join(&candidate);
         match reservation
-            .take_record(Arc::clone(&records), &record_folder, ordinal - 1)
+            .take_record(Arc::clone(&records), &record_folder, number)
             .await
         {
             Ok(()) => {

@@ -417,7 +417,7 @@ impl WorktreeService {
         let (keep, digest) = match &retired.retired_setup {
             Some(RetiredSetup::Unverified) => (true, None),
             Some(RetiredSetup::Digest(expected)) => (
-                setup_digest(&self.deps.git, place, folder).await? != *expected,
+                setup_digest(&self.deps.git, place, folder).await?.as_ref() != Some(expected),
                 Some(expected.clone()),
             ),
             None => (has_new_work(&self.deps.git, place, folder).await?, None),
@@ -639,7 +639,9 @@ pub(crate) async fn remove_record_and_folder(
     .await
     .map_err(|error| WorktreeCleanupError::Removal(error.into()))?;
     let keep = match digest {
-        Some(expected) => selected_digest(git, place, folder, checkout.digest()).await? != expected,
+        Some(expected) => {
+            selected_digest(git, place, folder, checkout.digest()).await? != Some(expected)
+        }
         None => has_new_work(git, place, folder).await?,
     };
     if keep {

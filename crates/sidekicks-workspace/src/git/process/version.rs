@@ -1,7 +1,7 @@
 //! The record of what was read of the daemon's git build (its release, whether it has its built-in
 //! file watch, and the stat data of the program and of the git it runs), kept once per runner and
-//! read again only before a refusal and only when that stat data changed, and the first git
-//! release of each feature a capture, its packing or a read of an index calls.
+//! checked before a refusal or when suppressing hooks, and the first git release of each
+//! feature a capture, its packing or a read of an index calls.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -123,9 +123,9 @@ pub(crate) struct GitBuild {
 
 impl GitRunner {
     /// The release of the git program for a project at `place`, which [`GitVersion::has`] checks
-    /// a feature against: the one kept from the last read, read again first only when it lacks
-    /// `needed` and the program's stat data changed since or cannot be read, so an upgrade counts
-    /// at the next call and an unchanged git spawns nothing. Fails as [`run`](Self::run) does, and
+    /// a feature against. Check for a changed build before refusing a feature and before
+    /// relying on the event switch to suppress hooks. A change or an unreadable program
+    /// requires a fresh read. Fails as [`run`](Self::run) does, and
     /// with `UnreadableVersion` when git names no version this code can read, so no feature is
     /// ever taken to be there.
     pub(crate) async fn version(
@@ -149,22 +149,18 @@ impl GitRunner {
         needed: GitFeature,
     ) -> Result<GitVersion, GitError> {
         let mut record = executable.build_record.lock().await;
-        let kept = if let Some(kept) = record.as_ref() {
-            kept.clone()
-        } else {
-            let read = Box::pin(self.read_build(executable)).await?;
-            *record = Some(read.clone());
-            read
-        };
-        if kept.version.has(needed) {
-            return Ok(kept.version);
-        }
-        let facts = read_program_facts(&executable.path, &kept.installed_program).await;
-        // A stat that fails tells nothing, so it never stands for an unchanged program.
-        let is_unchanged = matches!(facts, (Some(_), Some(_)))
-            && facts == (kept.program_facts, kept.installed_program_facts);
-        if is_unchanged {
-            return Ok(kept.version);
+        if let Some(kept) = record.as_ref() {
+            // A downgrade to 2.54 silently changes an event switch into a name switch.
+            if needed != GitFeature::HookEventSwitch && kept.version.has(needed) {
+                return Ok(kept.version);
+            }
+            let facts = read_program_facts(&executable.path, &kept.installed_program).await;
+            // A stat that fails tells nothing, so it never stands for an unchanged program.
+            if matches!(facts, (Some(_), Some(_)))
+                && facts == (kept.program_facts, kept.installed_program_facts)
+            {
+                return Ok(kept.version);
+            }
         }
         // A failed read keeps nothing, so the next call reads again.
         *record = None;
