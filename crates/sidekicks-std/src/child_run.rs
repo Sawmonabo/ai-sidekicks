@@ -8,10 +8,10 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use sidekicks_platforms::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, Spawner, is_native_spawn_refusal,
-    start_child_tree,
 };
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -30,10 +30,22 @@ pub enum ChildRunError {
     TimedOut,
 }
 
+// Both read paths can outlive their requester while queued or preparing
+// the command. Do the last check immediately before the native spawn.
+fn check_start(cancel: &CancellationToken, until: Instant) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if Instant::now() >= until {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
 /// Runs the command `build` makes to its end and answers what it printed and how it exited,
 /// whatever the exit status, which the caller reads. `build` runs on the spawner thread, which
 /// starts the child leading a tree of its own with the standard streams `build` set; `input`, when
-/// given, is written to its standard input. The child must exit within `deadline`, each output
+/// given, is written to its standard input. Queueing, launch and exit share `deadline`, each output
 /// stream held to `output_bound` bytes. On any failure the answer comes at once and the whole tree
 /// is ended after: on a task `tree_ends` tracks, so a shutdown can wait for it, or by its drop,
 /// which ends it on a blocking thread, when `None`. So no process holds the caller past the
@@ -46,15 +58,30 @@ pub async fn run_child_to_end(
     output_bound: usize,
     tree_ends: Option<&TaskTracker>,
 ) -> Result<ChildTreeOutput, ChildRunError> {
-    let daemon_pid = std::process::id();
-    let mut child = spawner
-        .run(move || start_child_tree(build()?, daemon_pid))
+    let until = Instant::now() + deadline;
+    let cancel = CancellationToken::new();
+    let _withdraw = cancel.clone().drop_guard();
+    let start = spawner.run(move || {
+        check_start(&cancel, until)?;
+        ChildTree::start_with(build()?, std::process::id(), |native| {
+            check_start(&cancel, until)?;
+            native.spawn()
+        })
+    });
+    let mut child = timeout_at(until, start)
         .await
+        .map_err(|_| ChildRunError::TimedOut)?
         .map_err(ChildRunError::Start)?
-        .map_err(ChildRunError::Start)?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= until {
+                ChildRunError::TimedOut
+            } else {
+                ChildRunError::Start(error)
+            }
+        })?;
     // Boxed, so a caller's future, which may hold this one deep in its own, stays small.
     let waited = Box::pin(child.wait_with_output(input, output_bound));
-    let failure = match tokio::time::timeout(deadline, waited).await {
+    let failure = match timeout_at(until, waited).await {
         Ok(Ok(output)) => return Ok(output),
         Ok(Err(error)) => ChildRunError::Output(error),
         Err(_elapsed) => ChildRunError::TimedOut,
@@ -136,7 +163,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
     let cancel = CancellationToken::new();
     let _withdraw = cancel.clone().drop_guard();
     let queued = cancel.clone();
-    let until = tokio::time::Instant::now() + deadline;
+    let until = Instant::now() + deadline;
     let owner = tokio::spawn(async move {
         let (verify, at_spawn) = match check {
             ChildCheck::AtSpawn(check) => (None, Some(check)),
@@ -149,12 +176,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
                     if let Some(check) = at_spawn {
                         check()?;
                     }
-                    if queued.is_cancelled() {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    if tokio::time::Instant::now() >= until {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
+                    check_start(&queued, until)?;
                     cleanup.0 = Some((resource, unconfirmed));
                     native.spawn().inspect_err(|error| {
                         if is_native_spawn_refusal(error) {
@@ -211,7 +233,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
             resource,
         ))
     });
-    tokio::time::timeout_at(until, owner)
+    timeout_at(until, owner)
         .await
         .map_err(|_| io::ErrorKind::TimedOut)??
 }

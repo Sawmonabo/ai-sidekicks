@@ -225,8 +225,6 @@ async fn inspect_output(
     let worker = spawner.clone();
     let queued = Arc::clone(program);
     let native = descriptor.command.native_program;
-    let cancel = CancellationToken::new();
-    let _withdraw = cancel.clone().drop_guard();
     let output = run_child_to_end(
         spawner,
         move || {
@@ -234,9 +232,6 @@ async fn inspect_output(
                 queued.launch(&CommandScope::at_launch(&worker)?, &mut environment, native)?;
             let command = resolved_command(&start, arguments, environment, None);
             queued.verify(&worker, native)?;
-            if cancel.is_cancelled() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
             Ok(command)
         },
         None,
