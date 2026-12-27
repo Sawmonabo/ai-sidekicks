@@ -386,10 +386,10 @@ definition_record! {
         )]
         #[schemars(with = "ToolName")]
         pub copy_name: Option<ToolName>,
-        /// The driver interpreting native tool rules, including in imported definitions.
+        /// The provider supplying native model defaults and tool rules, including in copies.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
         #[schemars(with = "ProviderId")]
-        pub native_tool_provider: Option<ProviderId>,
+        pub native_provider: Option<ProviderId>,
         /// Which files it came from.
         pub origin: AgentDefinitionOrigin,
         /// The provider whose own agent files hold it, exactly when `origin` is `provider`.

@@ -280,7 +280,7 @@ impl DefinitionRegistry {
             bindings: fields.bindings,
             instructions: fields.instructions,
             goal: fields.goal,
-            native_tool_provider: fields.native.map(|native| native.access.provider_name),
+            native_provider: fields.native.map(|native| native.access.provider_name),
             tool_allowlist: fields.tool_allowlist,
             turn_cap: fields.turn_cap,
             hooks: fields.hooks,

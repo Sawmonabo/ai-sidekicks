@@ -16,7 +16,7 @@ import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 export function nativeProviderOf(
   entry: AgentDefinitionListEntry | undefined,
 ): ProviderId | undefined {
-  return entry?.origin === "plugin" ? entry.bindings.default.providerName : entry?.originProvider;
+  return entry?.nativeProvider ?? entry?.originProvider;
 }
 
 /** A native file may omit the model. Only that provider can supply its default at launch. */
@@ -66,7 +66,7 @@ export function matchesDefinition(
     const index = callbackLabels.get(providerName);
     return [
       {
-        callbacks: entry.nativeToolProvider === providerName ? index?.native : index?.portable,
+        callbacks: entry.nativeProvider === providerName ? index?.native : index?.portable,
         builtins: providers.find((section) => section.provider === providerName)?.builtInTools,
       },
     ];

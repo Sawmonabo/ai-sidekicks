@@ -20,6 +20,7 @@ import {
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CallbackTools } from "../../definitions/callback-tools/components/CallbackTools.js";
+import { nativeProviderOf } from "../../library/view.js";
 import type { DefinitionDraft } from "../draft.js";
 
 /** The provider's defaults and an explicit empty allowlist have different meanings at spawn. */
@@ -128,7 +129,7 @@ function ToolChoices(
   const cause = catalog?.failedRoots.some((root) => root.cause === "noAccess")
     ? " · No access"
     : "";
-  const nativeProvider = props.saved?.nativeToolProvider ?? props.saved?.originProvider;
+  const nativeProvider = nativeProviderOf(props.saved);
   const context = useMemo<AgentToolContext>(
     () => ({
       providers: props.bindings.flatMap((binding) =>
@@ -213,7 +214,7 @@ function ToolChoices(
           <span className="meridian-agent-warning">
             {callbacks.choices === undefined || incomplete
               ? "Saved tools not checked yet"
-              : props.saved?.nativeToolProvider !== undefined
+              : props.saved?.nativeProvider !== undefined
                 ? "Other saved rules"
                 : "No longer listed · still saved"}
           </span>

@@ -7,7 +7,8 @@ use std::path::Path;
 use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
 use sidekicks_contracts::agent::definition::{
-    AgentDefinitionId, AgentId, AgentNativeRole, AgentResolvedConfiguration, ToolName,
+    AgentDefinitionId, AgentId, AgentNativeAccess, AgentNativeRole, AgentResolvedConfiguration,
+    ToolName,
 };
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -184,35 +185,40 @@ pub(super) async fn read_available(
 
 // Provider files and plugin entries keep their original names. A portable
 // copy can acquire a suffix where its packed name belongs to another role.
-fn capture_native_role(
+fn capture_native_settings(
     providers: &ProviderRegistry,
     stored: &super::store::StoredDefinition,
-) -> Result<Option<AgentNativeRole>, AgentResolutionError> {
+) -> Result<(Option<AgentNativeRole>, Option<AgentNativeAccess>), AgentResolutionError> {
     let Some(native) = &stored.fields.native else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let provider = &native.access.provider_name;
     let Ok(driver) = providers.lookup(provider) else {
-        return Ok(None);
+        return Ok((None, Some(native.access.clone())));
     };
+    // A provider may supply a default model but use portable tool names.
+    let access = driver
+        .native_callback_selector()
+        .map(|_| native.access.clone());
     let name = if stored.place.origin.native_to(provider) {
         super::pack::native_name(&stored.place.origin, stored.fields.name.as_str())
     } else {
         let Some(name) = providers.session_packs.port().and_then(|library| {
             library.published_role_name(provider, stored.definition_id, &stored.updated_at)
         }) else {
-            return Ok(None);
+            return Ok((None, access));
         };
         name
     };
-    driver
+    let role = driver
         .native_role(
             name,
             &stored.fields.description,
             native,
             stored.source_revision.as_deref(),
         )
-        .map_err(AgentResolutionError::Provider)
+        .map_err(AgentResolutionError::Provider)?;
+    Ok((role, access))
 }
 
 /// The snapshot and any location required by the saved definition.
@@ -278,13 +284,17 @@ pub async fn resolve_agent(
                 .or_else(native_place)
         });
     let project_id = saved.as_ref().and_then(|stored| stored.place.project_id);
+    let (native_role, native_access) = match &saved {
+        Some(stored) => capture_native_settings(providers, stored)?,
+        None => (None, None),
+    };
     let (name, resolved_configuration) = match saved {
         Some(stored) => (
             stored.fields.name.clone(),
             Some(AgentResolvedConfiguration {
                 resolved_from_definition_id: Some(stored.definition_id),
-                native_role: capture_native_role(providers, &stored)?,
-                native_access: stored.fields.native.map(|native| native.access),
+                native_role,
+                native_access,
                 resolved_binding: binding.clone(),
                 accent_hue: stored.fields.accent_hue,
                 tool_allowlist: stored.fields.tool_allowlist,

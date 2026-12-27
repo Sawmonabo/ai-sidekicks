@@ -29,7 +29,6 @@ import { DefinitionFields } from "./components/DefinitionFields.js";
 import { ProviderBindings } from "./components/ProviderBindings.js";
 import { TryIt } from "./components/TryIt.js";
 import {
-  copyDefinition,
   definitionNames,
   definitionWrite,
   editedFields,
@@ -64,7 +63,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
       : {
           saved: undefined,
           base: openDefinition(undefined, onlyProvider),
-          draft: copyDefinition(source, source.copyName),
+          draft: { ...openDefinition(source, undefined), name: source.copyName },
         },
   );
   const saved = edit?.saved ?? listed;
@@ -324,7 +323,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
               <ProviderBindings
                 reading={providers}
                 bindings={draft.bindings}
-                nativeProvider={nativeProviderOf(saved)}
+                nativeProvider={nativeProviderOf(saved ?? source)}
                 onChange={
                   readOnly || providerFailure || !hasServiceAnswered
                     ? undefined

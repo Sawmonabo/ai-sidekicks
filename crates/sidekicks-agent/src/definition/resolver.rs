@@ -45,10 +45,10 @@ pub(super) async fn resolve_binding(
             },
         ));
     };
-    let provider_file = definition.is_some_and(|row| row.place.origin.native_to(&provider_name));
+    let native = definition.and_then(|row| row.fields.native_for(&provider_name));
     let requested_model = request.model_id.or_else(|| {
         saved
-            .filter(|binding| !provider_file || binding.model_id.as_str() != INHERIT_MODEL)
+            .filter(|binding| native.is_none() || binding.model_id.as_str() != INHERIT_MODEL)
             .map(|binding| binding.model_id.clone())
     });
     if definition_id.is_some() && requested_model.is_none() && saved.is_none() {

@@ -406,11 +406,7 @@ pub(crate) async fn native_agents(
         {
             continue;
         }
-        let native = definition
-            .fields
-            .native
-            .clone()
-            .filter(|options| options.access.provider_name == *provider);
+        let native = definition.fields.native_for(provider).cloned();
         let servers = if native
             .as_ref()
             .is_some_and(|fields| fields.has_inline_servers)
@@ -429,10 +425,9 @@ pub(crate) async fn native_agents(
                 .map(|names| names.iter().cloned().map(HelperServer::Named).collect())
         };
         let model = (binding.model_id.as_str() != INHERIT_MODEL
-            || (!inherits && native.is_none())
             || native
                 .as_ref()
-                .is_some_and(|options| options.explicit_inherit))
+                .is_none_or(|options| options.explicit_inherit))
         .then(|| binding.model_id.clone());
         let effort = binding.effort.clone();
         let fields = definition.fields;

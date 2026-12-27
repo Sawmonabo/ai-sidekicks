@@ -1,6 +1,5 @@
 import { incompleteHandler } from "./handlers.js";
 import { definitionSelection } from "../definitions/selection.js";
-import { explicitModelOf } from "../library/view.js";
 import type {
   AgentDefinitionListEntry,
   AgentListedProviderBinding,
@@ -94,20 +93,6 @@ export function definitionNames(
   return names;
 }
 
-/** Duplicating a plugin's or provider's definition creates an independent editable copy. */
-export function copyDefinition(entry: AgentDefinitionListEntry, name: string): DefinitionDraft {
-  const draft = openDefinition(entry, undefined);
-  return {
-    ...draft,
-    name,
-    bindings: draft.bindings.map((binding) =>
-      binding !== null && explicitModelOf(entry, binding) === undefined
-        ? { ...binding, modelId: "" }
-        : binding,
-    ),
-  };
-}
-
 /** One entry per edited field, shared by the unsaved count, leave question and save patch. */
 export function editedFields(base: DefinitionDraft, draft: DefinitionDraft): string[] {
   return (Object.keys(LABELS) as (keyof DefinitionDraft)[])
@@ -162,7 +147,7 @@ export function definitionWrite(
     return {
       create: {
         ...configuration,
-        ...(source?.nativeToolProvider === undefined
+        ...(source?.nativeProvider === undefined
           ? {}
           : { copyNativeFrom: definitionSelection(source) }),
         ...(projectId === undefined ? { scope: "global" } : { scope: "project", projectId }),

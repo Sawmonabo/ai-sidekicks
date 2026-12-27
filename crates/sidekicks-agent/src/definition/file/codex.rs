@@ -7,9 +7,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::agent::definition::{ProviderLoadError, ToolName};
+use sidekicks_contracts::agent::definition::{AgentNativeAccess, ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_provider::driver::native_helpers::AgentRoleFile;
+use sidekicks_provider::driver::native_helpers::{AgentRoleFile, NativeAgentOptions};
 use toml_edit::{DocumentMut, Item, Value};
 
 use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure};
@@ -24,7 +24,18 @@ pub fn read_codex_role_file(
     let read: AgentRoleFile<ToolName, String> = toml_edit::de::from_str(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
     AgentFileRecord {
-        native: None,
+        // A copy can still defer its model to the role's provider.
+        native: Some(NativeAgentOptions {
+            access: AgentNativeAccess {
+                provider_name: provider.clone(),
+                disallowed_tools: None,
+                max_turns: None,
+            },
+            behavior: Default::default(),
+            explicit_inherit: false,
+            servers: None,
+            has_inline_servers: false,
+        }),
         name: read.name.unwrap_or_else(|| file_name.clone()),
         description: read.description,
         icon: None,

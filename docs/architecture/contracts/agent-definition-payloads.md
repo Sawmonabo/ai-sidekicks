@@ -238,7 +238,7 @@ type AgentResolvedConfiguration = {
 // own field and neither excluding another.
 type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
   copyName?: string; // suggested editable name for a live row in a list or watch, absent on mutation receipts
-  nativeToolProvider?: ProviderId; // interprets native rules, including on imported and duplicated files
+  nativeProvider?: ProviderId; // supplies native model defaults and tool rules, including on imported and duplicated files
   bindings: {
     default: AgentListedProviderBinding;
     overrides: AgentListedProviderBinding[];
@@ -294,7 +294,7 @@ interface AgentDefinitionListResponse {
 // The daemon saves the file under the scope's `.ai-sidekicks/agents/` and the row in one operation.
 interface AgentDefinitionCreateRequest {
   name: string;
-  // Duplicate retains this revision's native options, exclusions and named server references.
+  // Duplicate retains this revision's provider for Default, native options, exclusions and named server references.
   // Inline server configurations stay in the original file. An omitted toolAllowlist keeps
   // the selected revision's exact rules. An explicit list or null applies the editor's change.
   copyNativeFrom?: AgentDefinitionSelection;

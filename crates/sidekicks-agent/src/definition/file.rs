@@ -16,6 +16,7 @@ use sidekicks_contracts::agent::definition::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText, NulFreeText, TextError};
+use sidekicks_provider::driver::native_helpers::NativeAgentOptions;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_std::yaml::FrontMatterEditError;
 
@@ -32,7 +33,7 @@ pub(super) const NEW_AGENT_FILE_MODE: u32 = 0o644;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentFileRecord {
     /// Native launch behavior and access rules, without any inline credentials.
-    pub native: Option<sidekicks_provider::driver::native_helpers::NativeAgentOptions>,
+    pub native: Option<NativeAgentOptions>,
     /// The name.
     pub name: ToolName,
     /// The description.
@@ -58,6 +59,13 @@ pub struct AgentFileRecord {
 }
 
 impl AgentFileRecord {
+    /// A copied role keeps its native model and options only on its own provider.
+    pub(super) fn native_for(&self, provider: &ProviderId) -> Option<&NativeAgentOptions> {
+        self.native
+            .as_ref()
+            .filter(|options| &options.access.provider_name == provider)
+    }
+
     // External documents pass through the same text rules as editor requests before
     // a scan can submit them to the shared SQLite transaction.
     fn checked_text(mut self) -> Result<Self, TextError> {
