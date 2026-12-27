@@ -768,9 +768,13 @@ impl CapabilityProbeExchange for ClaudeProbeExchange<'_> {
                         .and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok())
                         .unwrap_or(Value::Null),
                 })),
-                Err(ClaudeSessionError::ControlRequestRefused { provider_error, .. }) => {
-                    Ok(json!({"subtype": "error", "error": provider_error}))
-                }
+                Err(ClaudeSessionError::ControlRequestRefused {
+                    provider_error,
+                    provider_error_code,
+                    ..
+                }) => Ok(json!({
+                    "subtype": "error", "error": provider_error, "error_code": provider_error_code
+                })),
                 Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
             }
         }

@@ -209,10 +209,11 @@ impl PendingControlRequest {
             Ok(ClaudeControlOutcome::Malformed) => {
                 Err(self.unanswered(ClaudeUnansweredCause::MalformedReply))
             }
-            Ok(ClaudeControlOutcome::Refused { error }) => {
+            Ok(ClaudeControlOutcome::Refused { error, error_code }) => {
                 Err(ClaudeSessionError::ControlRequestRefused {
                     subtype: self.subtype,
                     provider_error: error,
+                    provider_error_code: error_code,
                 })
             }
             Err(_closed) => Err(self.unanswered(ClaudeUnansweredCause::ProcessExited)),

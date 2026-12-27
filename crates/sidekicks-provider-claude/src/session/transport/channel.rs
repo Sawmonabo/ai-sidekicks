@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_platforms::PinnedProcess;
+use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::control::{
@@ -111,15 +112,35 @@ pub(crate) async fn set_claude_model(
         .await
     {
         Ok(_) => Ok(()),
-        Err(error) if error.unsupported_control().is_some() => Err(error),
-        Err(ClaudeSessionError::ControlRequestRefused {
-            subtype: ClaudeControlSubtype::SetModel,
-            provider_error,
-        }) => Err(ClaudeSessionError::ModelNotOffered {
-            agent_id,
-            model: model.to_owned(),
-            provider_error,
-        }),
-        Err(error) => Err(error),
+        Err(error) => {
+            // A failed check (including a transient account or network error) says
+            // nothing about the model. Only the provider's model verdicts do.
+            let ClaudeSessionError::ControlRequestRefused {
+                subtype: ClaudeControlSubtype::SetModel,
+                provider_error,
+                provider_error_code: Some(code),
+            } = &error
+            else {
+                return Err(error);
+            };
+            if !matches!(
+                code.as_str(),
+                "not_found"
+                    | "catalog_unknown"
+                    | "restricted_by_org"
+                    | "unavailable_for_account"
+                    | "not_offered"
+                    | "alias_1m_disabled"
+                    | "alias_1m_unsupported"
+            ) {
+                return Err(error);
+            }
+            let words = provider_error.clone();
+            Err(ClaudeSessionError::ModelNotOffered {
+                agent_id,
+                model: model.to_owned(),
+                cause: ProviderFailureWords::over(&words, error),
+            })
+        }
     }
 }

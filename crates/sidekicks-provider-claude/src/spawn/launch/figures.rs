@@ -249,6 +249,7 @@ async fn read_reply_reserve(
             Err(ClaudeSessionError::ControlRequestRefused {
                 subtype,
                 provider_error,
+                ..
             }) => {
                 return Ok(ClaudeReplyReserveReads::Refused {
                     detail: format!("{}: {provider_error}", subtype.as_str()),

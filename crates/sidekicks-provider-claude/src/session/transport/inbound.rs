@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::value::RawValue;
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, bound_diagnostic_token,
     emit_driver_diagnostic,
@@ -268,10 +269,12 @@ pub(crate) enum ClaudeControlOutcome {
     Success(ClaudeControlAnswer),
     /// The response names our request but does not report a recognized outcome.
     Malformed,
-    /// A refusal. The registry can name a missing control in its reply to that exact request.
+    /// A refusal. Only the exact code can establish that the control is unsupported.
     Refused {
         /// Claude Code's words.
         error: String,
+        /// The native reason when supplied.
+        error_code: Option<String>,
     },
 }
 
@@ -322,6 +325,8 @@ struct ControlResponseBody {
     response: Option<Box<RawValue>>,
     #[serde(default)]
     error: Option<Box<RawValue>>,
+    #[serde(default)]
+    error_code: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "read_lenient")]
     pending_user_dialog_requests: Option<LenientList<PendingRequest>>,
 }
@@ -443,18 +448,31 @@ impl ClaudeControlFrameReader {
             .error
             .map(|raw| serde_json::from_str::<String>(raw.get()));
         let outcome = match (body.subtype.as_deref(), error) {
-            (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused { error },
-            (Some("success"), None) => ClaudeControlOutcome::Success(ClaudeControlAnswer {
-                response: body.response,
-                permission_reports: None,
-                pending_user_dialog_requests: body.pending_user_dialog_requests.map(|pending| {
-                    pending
-                        .0
-                        .into_iter()
-                        .filter_map(|entry| entry.request_id)
-                        .collect()
-                }),
-            }),
+            (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused {
+                error: read_provider_words(&error)
+                    .map_or_default(|words| words.as_str().to_owned()),
+                error_code: body
+                    .error_code
+                    .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                    .filter(|code| {
+                        !code.is_empty() && bound_diagnostic_token(code) == code.as_str()
+                    }),
+            },
+            (Some("success"), None) if body.error_code.is_none() => {
+                ClaudeControlOutcome::Success(ClaudeControlAnswer {
+                    response: body.response,
+                    permission_reports: None,
+                    pending_user_dialog_requests: body.pending_user_dialog_requests.map(
+                        |pending| {
+                            pending
+                                .0
+                                .into_iter()
+                                .filter_map(|entry| entry.request_id)
+                                .collect()
+                        },
+                    ),
+                })
+            }
             _ => {
                 emit_driver_diagnostic(&self.record(
                     DriverDiagnosticKind::ControlFrameMalformed,

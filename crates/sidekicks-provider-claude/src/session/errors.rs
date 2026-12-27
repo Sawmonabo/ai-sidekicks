@@ -20,13 +20,13 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::driver::error_causes::{
     ProviderAxis, ProviderAxisInvalid, ProviderFailureWords, RequestUnanswered,
-    incompatible_handshake, provider_failure_refusal,
+    incompatible_handshake, provider_failure_refusal, read_provider_failure_words,
 };
-use sidekicks_provider::driver::registry::provider_capability_unsupported;
+use sidekicks_provider::driver::registry::provider_capability_refused;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
-use crate::capability_probe::rejects_subtype;
+use crate::capability_probe::UNSUPPORTED_REQUEST;
 use crate::session::transport::control::ClaudeControlSubtype;
 
 /// Why the driver cannot carry out a session or run operation.
@@ -127,6 +127,8 @@ pub(crate) enum ClaudeSessionError {
         subtype: ClaudeControlSubtype,
         /// Claude Code's words.
         provider_error: String,
+        /// Native control error code, independent of its display text.
+        provider_error_code: Option<String>,
     },
     /// The required command sandbox could not be started before initialize.
     #[error("Claude Code could not start its sandbox: {}", .reason.as_str())]
@@ -137,16 +139,16 @@ pub(crate) enum ClaudeSessionError {
         #[source]
         cause: Box<dyn Error + Send + Sync>,
     },
-    /// Claude Code refused the session's model at the start's `set_model`: its build does not
-    /// offer it.
-    #[error("Claude Code does not offer the model {model}: {provider_error}")]
+    /// Claude Code explicitly refused this model at startup or on a live change.
+    #[error("Claude Code refused the model {model}")]
     ModelNotOffered {
         /// The session's lead, whose binding names the model.
         agent_id: AgentId,
         /// The model as the session asked for it.
         model: String,
-        /// Claude Code's words.
-        provider_error: String,
+        /// The original refusal, including its native code and bounded words.
+        #[source]
+        cause: Box<dyn Error + Send + Sync>,
     },
     /// A process already holds the session's slot.
     #[error("a Claude session already holds this session's slot ({holder_state:?})")]
@@ -209,9 +211,10 @@ impl ClaudeSessionError {
     pub(crate) fn unsupported_control(&self) -> Option<ClaudeControlSubtype> {
         if let Self::ControlRequestRefused {
             subtype,
-            provider_error,
+            provider_error_code,
+            ..
         } = self
-            && rejects_subtype(provider_error, subtype.as_str())
+            && provider_error_code.as_deref() == Some(UNSUPPORTED_REQUEST)
         {
             return Some(*subtype);
         }
@@ -320,28 +323,35 @@ impl From<ClaudeSessionError> for DriverError {
             ClaudeSessionError::ControlRequestRefused {
                 subtype,
                 provider_error,
+                ..
             } => {
+                let words = provider_error.clone();
                 match error.unsupported_control() {
                     Some(ClaudeControlSubtype::Initialize) => {
                         return incompatible_handshake(&DESCRIPTOR, error);
                     }
                     Some(control) => {
                         if let Some(flag) = control_capability(control) {
+                            let failure = ProviderFailureWords::over(&words, error);
                             return Self::from(
-                                provider_capability_unsupported(&provider, flag).with_source(error),
+                                provider_capability_refused(
+                                    &provider,
+                                    flag,
+                                    read_provider_failure_words(&*failure),
+                                )
+                                .with_source(failure),
                             );
                         }
                         return Self::from(provider_failure_refusal(
                             &provider,
                             PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE,
                             RefusalCode::ProviderCapabilityUnsupported,
-                            None,
+                            Some(&words),
                             error,
                         ));
                     }
                     None => {}
                 }
-                let words = provider_error.clone();
                 let message = if *subtype == ClaudeControlSubtype::BackgroundTasks {
                     "Claude Code refused the move to the background"
                 } else if control_capability(*subtype).is_some() {
@@ -366,6 +376,7 @@ impl From<ClaudeSessionError> for DriverError {
                 agent_id: *agent_id,
                 axis: ProviderAxis::ModelId,
                 value: Value::String(model.clone()),
+                cause: Some(Box::new(error)),
             }),
             ClaudeSessionError::SessionAlreadyLive { .. } => Self::Internal(Box::new(error)),
         }

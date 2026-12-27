@@ -262,6 +262,7 @@ impl ClaudeProcessChannel for ScriptedChannel {
                 Some(ScriptedAnswer::Refused) => Err(ClaudeSessionError::ControlRequestRefused {
                     subtype: control_subtype,
                     provider_error: "refused".to_owned(),
+                    provider_error_code: None,
                 }),
                 Some(ScriptedAnswer::Deadline) => Err(ClaudeSessionError::Unanswered {
                     subtype: control_subtype,

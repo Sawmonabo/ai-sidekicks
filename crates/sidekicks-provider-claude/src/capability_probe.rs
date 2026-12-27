@@ -1,5 +1,5 @@
 //! Claude Code's capability probe rules. Its one zero-turn channel is the control-request registry,
-//! which answers an unknown subtype with `Unsupported control request subtype: <name>`.
+//! which answers an unknown subtype with the code `unsupported_request`.
 
 use serde_json::Value;
 use sidekicks_provider::assert_admissible_detection;
@@ -16,8 +16,8 @@ use crate::session::transport::control::ClaudeControlSubtype;
 /// The control request whose reply reports the fast-mode state before any turn.
 const FAST_MODE_PROBE_NAME: &str = ClaudeControlSubtype::Initialize.as_str();
 
-/// How the registry starts its refusal of a subtype it does not know.
-const UNSUPPORTED_SUBTYPE_PREFIX: &str = "Unsupported control request subtype:";
+/// The registry's code for a subtype the recipient does not implement.
+pub(crate) const UNSUPPORTED_REQUEST: &str = "unsupported_request";
 
 /// Claude Code's rules for the capability read.
 pub(super) const CAPABILITY_PROBE_RULES: CapabilityProbeRules = CapabilityProbeRules {
@@ -74,7 +74,7 @@ const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
 assert_admissible_detection!(detection_of, CAPABILITY_PROBE_RULES.prohibited_names);
 
 // A control response settles as `{subtype: "success", response}` or `{subtype: "error", error}`.
-// The refusal must name this probe. The fast-mode probe also needs a reported state.
+// The request id already identifies this probe. Only a typed refusal proves a missing name.
 fn classify_reply(reply: &Value, probe_name: &str) -> ProbeAnswer {
     let Some(reply) = reply.as_object() else {
         return ProbeAnswer::Unrecognized;
@@ -92,20 +92,12 @@ fn classify_reply(reply: &Value, probe_name: &str) -> ProbeAnswer {
                 ProbeAnswer::Unrecognized
             }
         }
-        // An error without a string reason cannot be told from a refusal of the name.
-        Some("error") => match reply.get("error").and_then(Value::as_str) {
-            Some(error) if rejects_subtype(error, probe_name) => ProbeAnswer::UnknownName,
-            Some(_) => ProbeAnswer::Accepted,
-            None => ProbeAnswer::Unrecognized,
-        },
+        Some("error")
+            if reply.get("error_code").and_then(Value::as_str) == Some(UNSUPPORTED_REQUEST) =>
+        {
+            ProbeAnswer::UnknownName
+        }
+        Some("error") if reply.get("error").is_some_and(Value::is_string) => ProbeAnswer::Accepted,
         Some(_) | None => ProbeAnswer::Unrecognized,
     }
-}
-
-/// Only the registry's refusal of this exact request proves the control is unavailable.
-pub(crate) fn rejects_subtype(error: &str, subtype: &str) -> bool {
-    error
-        .strip_prefix(UNSUPPORTED_SUBTYPE_PREFIX)
-        .map(str::trim)
-        == Some(subtype)
 }

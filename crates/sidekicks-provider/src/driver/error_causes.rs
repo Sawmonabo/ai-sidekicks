@@ -79,6 +79,9 @@ pub struct ProviderAxisInvalid {
     pub axis: ProviderAxis,
     /// The value as the request set it.
     pub value: Value,
+    /// A native refusal keeps the provider's words and original error in the chain.
+    #[source]
+    pub cause: Option<Box<dyn Error + Send + Sync>>,
 }
 
 /// The request members that set a provider axis, named as the request names them.
@@ -430,6 +433,7 @@ impl ProviderAxisInvalid {
             agent_id,
             axis: ProviderAxis::ProviderName,
             value: json!(provider.as_str()),
+            cause: None,
         }
     }
 
@@ -451,6 +455,7 @@ impl ProviderAxisInvalid {
                     agent_id,
                     axis: ProviderAxis::Options,
                     value: json!(setting),
+                    cause: None,
                 });
             }
         }
@@ -490,6 +495,7 @@ impl ProviderAxisInvalid {
             agent_id,
             axis: ProviderAxis::OutputSpeed,
             value: json!(speed),
+            cause: None,
         }
     }
 
@@ -507,6 +513,7 @@ impl ProviderAxisInvalid {
             agent_id,
             axis: ProviderAxis::LargerWindow,
             value: json!(window),
+            cause: None,
         })
     }
 
@@ -524,6 +531,7 @@ impl ProviderAxisInvalid {
             agent_id,
             axis: ProviderAxis::ModelId,
             value: json!(model_id),
+            cause: None,
         })
     }
 }

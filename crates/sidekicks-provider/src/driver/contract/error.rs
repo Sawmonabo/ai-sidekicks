@@ -20,6 +20,7 @@ use crate::capability::probe::CapabilityProbeError;
 use crate::driver::contract::sign_in::{NoPersonServerEntry, ProviderSignInFailure};
 use crate::driver::error_causes::{
     ExecutableUnresolvable, ModelCatalogUnreadable, ProviderAxisInvalid, RequestUnanswered,
+    read_provider_failure_words,
 };
 use crate::driver::run_control::{DriverRunRefusal, SteerTurnEndedError};
 use crate::port::permission_ask::ProviderRuleNotKeptError;
@@ -217,7 +218,9 @@ impl DriverError {
             Self::ModelCatalogUnreadable(unreadable) => {
                 Self::from(model_catalog_refusal(unreadable).with_source(underneath()))
             }
-            Self::ProviderAxisInvalid(invalid) => Self::from(provider_axis_refusal(invalid)),
+            Self::ProviderAxisInvalid(invalid) => {
+                Self::from(provider_axis_refusal(invalid).with_source(underneath()))
+            }
             Self::SteerTurnEnded(_)
             | Self::RunRefused(_)
             | Self::RuleNotKept(_)
@@ -272,15 +275,19 @@ fn model_catalog_refusal(unreadable: &ModelCatalogUnreadable) -> DomainError {
 // The refusal of a provider axis the provider does not offer, naming the agent, the axis and the
 // value.
 fn provider_axis_refusal(invalid: &ProviderAxisInvalid) -> DomainError {
+    let mut detail = json!({
+        "agentId": invalid.agent_id,
+        "axis": <&str>::from(invalid.axis),
+        "value": invalid.value,
+    });
+    if let Some(words) = read_provider_failure_words(invalid) {
+        detail["providerFailureDetail"] = json!(words.as_str());
+    }
     DomainError::new(
         "The provider does not offer this value now",
         RefusalCode::AgentProviderAxisInvalid,
     )
-    .with_detail(json!({
-        "agentId": invalid.agent_id,
-        "axis": <&str>::from(invalid.axis),
-        "value": invalid.value,
-    }))
+    .with_detail(detail)
 }
 
 impl From<DomainError> for DriverError {
@@ -358,7 +365,7 @@ impl From<DriverError> for HandlerError {
                 Self::Refused(model_catalog_refusal(&unreadable).with_source(*unreadable))
             }
             DriverError::ProviderAxisInvalid(invalid) => {
-                Self::Refused(provider_axis_refusal(&invalid))
+                Self::Refused(provider_axis_refusal(&invalid).with_optional_source(invalid.cause))
             }
             // Only the copied id is bound, so the error itself is still whole here.
             DriverError::SessionTurnInFlight { session_id } => Self::Refused(
