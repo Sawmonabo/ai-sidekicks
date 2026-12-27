@@ -33,7 +33,7 @@ impl HostedSignIn {
         cancellation: &CancellationToken,
     ) -> Result<ControlPlaneCallResponse, HandlerError> {
         self.require_local(origin)?;
-        if let Request::MachineRemoteControlUpdate(change) = &request {
+        if let Request::MachineRemoteControlUpdate { input: change } = &request {
             // This computer's own switch also has a durable local half. Only
             // its settings writer can change it, even for a local caller.
             if change.enabled {
@@ -78,28 +78,30 @@ impl HostedSignIn {
 impl SignedCalls {
     async fn forward(&self, request: Request) -> Result<ControlPlaneCallResponse, HandlerError> {
         match request {
-            Request::DeviceLinkStart(input) => self.send_for_window::<DeviceLinkStart>(input).await,
-            Request::DeviceLinkRedeem(input) => {
+            Request::DeviceLinkStart { input } => {
+                self.send_for_window::<DeviceLinkStart>(input).await
+            }
+            Request::DeviceLinkRedeem { input } => {
                 self.send_for_window::<DeviceLinkRedeem>(input).await
             }
-            Request::DeviceLinkConfirm(input) => {
+            Request::DeviceLinkConfirm { input } => {
                 self.send_for_window::<DeviceLinkConfirm>(input).await
             }
-            Request::DeviceLinkCancel(input) => {
+            Request::DeviceLinkCancel { input } => {
                 self.send_for_window::<DeviceLinkCancel>(input).await
             }
-            Request::DeviceRename(input) => self.send_for_window::<DeviceRename>(input).await,
-            Request::DeviceRevoke(input) => self.send_for_window::<DeviceRevoke>(input).await,
-            Request::DeviceForget(input) => self.send_for_window::<DeviceForget>(input).await,
-            Request::DeviceStatementList(input) => {
+            Request::DeviceRename { input } => self.send_for_window::<DeviceRename>(input).await,
+            Request::DeviceRevoke { input } => self.send_for_window::<DeviceRevoke>(input).await,
+            Request::DeviceForget { input } => self.send_for_window::<DeviceForget>(input).await,
+            Request::DeviceStatementList { input } => {
                 self.send_for_window::<DeviceStatementList>(input).await
             }
-            Request::DevicePushAddressUpdate(input) => {
+            Request::DevicePushAddressUpdate { input } => {
                 self.send_for_window::<DevicePushAddressUpdate>(input).await
             }
-            Request::MachineRename(input) => self.send_for_window::<MachineRename>(input).await,
-            Request::MachineRemove(input) => self.send_for_window::<MachineRemove>(input).await,
-            Request::MachineRemoteControlUpdate(input) => {
+            Request::MachineRename { input } => self.send_for_window::<MachineRename>(input).await,
+            Request::MachineRemove { input } => self.send_for_window::<MachineRemove>(input).await,
+            Request::MachineRemoteControlUpdate { input } => {
                 self.send_for_window::<MachineRemoteControlUpdate>(input)
                     .await
             }

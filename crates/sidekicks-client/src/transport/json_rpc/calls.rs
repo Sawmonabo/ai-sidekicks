@@ -19,13 +19,14 @@ use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::jsonrpc::streaming::{
     SubscriptionCancel, SubscriptionCancelRequest, SubscriptionId,
 };
-use sidekicks_contracts::method::Method as _;
+use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method as _};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::attachment::AttachmentError;
 use sidekicks_std::mutex_lock::{get_mut, lock};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use super::{RawReply, RawRequest, typed_request};
+use super::{Destination, RawReply, RawRequest, typed_request};
 use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError};
 use crate::terminal_write::ShellQueues;
 use crate::transport::daemon_requests::DaemonRequestAnswers;
@@ -69,8 +70,11 @@ struct Call {
     /// A keyed call's request, kept so a dropped link's call can be sent again under a new id;
     /// dropped once the caller went away.
     resend: Option<RawRequest>,
-    /// Whether a dropped link already put it back to be sent again, so the next drop settles it.
-    is_resent: bool,
+    /// The first loss, retained so an expired replay fails as that loss. No second replay.
+    first_loss: Option<LinkFault>,
+    /// A channel can stay live at the relay without proving that the machine can answer.
+    /// Bound only a resend, never the wait for an answer on a live link.
+    replay_until: Option<Instant>,
     /// The encoded message, until it is sent.
     message: Option<Bytes>,
     /// The id it is sent under.
@@ -96,6 +100,8 @@ enum LinkStatus {
 #[derive(Default)]
 struct ClientState {
     link: LinkStatus,
+    destination: Option<Destination>,
+    next_generation: u64,
     /// Held calls and resend keys belong to the first device this client reached.
     device_id: Option<DeviceId>,
     calls: HashMap<CallKey, Call>,
@@ -114,12 +120,18 @@ struct ClientState {
 #[derive(Default)]
 pub(crate) struct ClientShared {
     next_id: AtomicU64,
-    next_generation: AtomicU64,
     state: Mutex<ClientState>,
     /// The shells' write queues, one per shell, which every pane typing over this client shares.
     pub(crate) shell_queues: ShellQueues,
     /// The caller's answers to the requests the daemon sends, by method.
     pub(crate) daemon_requests: DaemonRequestAnswers,
+}
+
+impl Call {
+    fn replay_expired(&self) -> bool {
+        self.replay_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
 }
 
 impl Answer {
@@ -167,8 +179,18 @@ impl ClientState {
             .get_mut(&key)
             .expect("a call being sent is in the table");
         let message = if let Some(message) = call.message.take() {
+            if call.resend.is_some() && matches!(self.destination, Some(Destination::Channel(_))) {
+                call.replay_until = Some(Instant::now() + KEYED_CALL_RESEND_WINDOW);
+            }
             message
         } else {
+            // Time spent reconnecting or waiting for a slot also counts.
+            if call.replay_expired() {
+                let cause = call.first_loss.take().expect("only a lost call is resent");
+                let failed = self.calls.remove(&key).expect("the call is in the table");
+                failed.answer.fail(ClientError::link_down(cause));
+                return;
+            }
             let request = call
                 .resend
                 .clone()
@@ -229,7 +251,7 @@ impl ClientState {
 
     /// Remove this generation's calls in flight. Hold eligible keyed calls for
     /// one resend in ID order, ahead of all held calls. Fail the rest.
-    fn take_link_calls(&mut self, generation: u64) -> Vec<Call> {
+    fn take_link_calls(&mut self, generation: u64, fault: &LinkFault) -> Vec<Call> {
         let in_flight: Vec<CallKey> = self
             .calls
             .iter()
@@ -244,9 +266,13 @@ impl ClientState {
                 .get_mut(&key)
                 .expect("a call in flight is in the table");
             self.answers.remove(&call.id);
-            if call.resend.is_some() && !call.is_cancel_sent && !call.is_resent {
+            if call.resend.is_some()
+                && !call.is_cancel_sent
+                && call.first_loss.is_none()
+                && !call.replay_expired()
+            {
                 call.phase = Phase::Held;
-                call.is_resent = true;
+                call.first_loss = Some(fault.clone());
                 resent.push((call.id, key));
             } else if let Some(call) = self.calls.remove(&key) {
                 failed.push(call);
@@ -275,9 +301,16 @@ impl ClientState {
 }
 
 impl ClientShared {
-    /// A number for a new link, never reused.
-    pub(crate) fn next_generation(&self) -> u64 {
-        self.next_generation.fetch_add(1, Ordering::Relaxed)
+    /// Allocate a link only to the original destination. In particular, never present a
+    /// local token to a channel or send held calls to another machine or a replacement key.
+    pub(super) fn next_generation(&self, destination: &Destination) -> Result<u64, ClientError> {
+        let mut state = self.lock();
+        if state.destination.get_or_insert_with(|| destination.clone()) != destination {
+            return Err(ClientError::not_connected(LinkFault::DeviceChanged));
+        }
+        let generation = state.next_generation;
+        state.next_generation = generation.wrapping_add(1);
+        Ok(generation)
     }
 
     /// Registers a call now, so calls go out in the order they were made: it is sent on the open
@@ -306,7 +339,8 @@ impl ClientShared {
             method,
             takes_slot,
             resend,
-            is_resent: false,
+            first_loss: None,
+            replay_until: None,
             message: Some(message),
             id,
             phase: Phase::Held,
@@ -520,7 +554,7 @@ impl ClientShared {
             return;
         };
         let generation = link.generation();
-        let mut failed = state.take_link_calls(generation);
+        let mut failed = state.take_link_calls(generation, &fault);
         if matches!(
             &state.link,
             LinkStatus::Open(open) | LinkStatus::Restart(open) if open.generation() == generation
@@ -588,7 +622,7 @@ impl ClientShared {
         let state = &mut *guard;
         for key in std::mem::take(&mut state.held) {
             if let Some(call) = state.calls.remove(&key) {
-                let failure = if call.is_resent {
+                let failure = if call.first_loss.is_some() {
                     ClientError::link_down(cause.clone())
                 } else {
                     ClientError::not_connected(cause.clone())

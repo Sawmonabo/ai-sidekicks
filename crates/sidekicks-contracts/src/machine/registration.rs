@@ -192,7 +192,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineCertificateChallengeUpdateRequest>(),
     ],
     constants: &[],
-    method_tables: &[],
+    method_tables: &[&MACHINE_METHOD_DESCRIPTORS],
 };
 
 #[cfg(test)]

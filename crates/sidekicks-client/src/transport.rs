@@ -1,5 +1,5 @@
-//! The client's transport: the daemon's local socket, one connection's reader and writer over the
-//! frame codec, the JSON-RPC client that owns the calls and the subscription streams it hands out.
+//! Local sockets and authenticated channels share the same lane reader and writer, JSON-RPC
+//! calls and subscription streams. Switching carriers below a channel preserves the link.
 
 pub mod daemon_requests;
 pub mod json_rpc;

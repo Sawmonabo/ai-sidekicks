@@ -17,6 +17,13 @@ import {
   type AccountSignInMethodTypes,
 } from "@ai-sidekicks/contracts/account/sign-in";
 import {
+  CONTROL_PLANE_METHOD_DESCRIPTORS,
+  type ControlPlaneMethodDescriptors,
+  type ControlPlaneMethodTypes,
+  type DeviceControlPlaneMethodTypes,
+} from "@ai-sidekicks/contracts/device";
+import type { MachineMethodTypes } from "@ai-sidekicks/contracts/machine/registration";
+import {
   AGENT_METHOD_DESCRIPTORS,
   type AgentMethodDescriptors,
   type AgentMethodTypes,
@@ -323,6 +330,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   Omit<AttentionMethodDescriptors, "attention.banner.settle"> &
   CallbackToolMethodDescriptors &
   CloudMethodDescriptors &
+  ControlPlaneMethodDescriptors &
   TurnMethodDescriptors &
   CommandMethodDescriptors &
   DaemonConfigMethodDescriptors &
@@ -384,6 +392,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   Omit<AttentionMethodTypes, "attention.banner.settle"> &
   CallbackToolMethodTypes &
   CloudMethodTypes &
+  ControlPlaneMethodTypes &
   TurnMethodTypes &
   CommandMethodTypes &
   DaemonConfigMethodTypes &
@@ -464,6 +473,13 @@ export type DaemonParams<MethodName extends RegisteredDaemonMethod> =
 export type DaemonResult<MethodName extends RegisteredDaemonMethod> =
   WindowMethodTypes[MethodName]["result"];
 
+/**
+ * The outer method returns the selected procedure's result. Its request alone
+ * selects the permitted names; neither hosted table is callable by the window.
+ */
+export type ControlPlaneResult<Procedure extends DaemonParams<"controlPlane.call">["procedure"]> =
+  (DeviceControlPlaneMethodTypes & MachineMethodTypes)[Procedure]["result"];
+
 /** Each callable method's generated descriptor: its name, its kind and whether it mutates. */
 export type DaemonMethodBindings = {
   readonly [MethodName in RegisteredDaemonMethod]: {
@@ -513,6 +529,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...WINDOW_ATTENTION_METHOD_DESCRIPTORS,
     ...CALLBACK_TOOL_METHOD_DESCRIPTORS,
     ...CLOUD_METHOD_DESCRIPTORS,
+    ...CONTROL_PLANE_METHOD_DESCRIPTORS,
     ...TURN_METHOD_DESCRIPTORS,
     ...COMMAND_METHOD_DESCRIPTORS,
     ...DAEMON_CONFIG_METHOD_DESCRIPTORS,

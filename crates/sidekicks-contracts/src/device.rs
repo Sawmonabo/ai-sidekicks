@@ -575,11 +575,15 @@ macro_rules! forwarded_calls {
 
         /// A local request. Validate the selected procedure's own input before signing.
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-        #[serde(tag = "procedure", content = "input", deny_unknown_fields)]
+        #[serde(tag = "procedure", deny_unknown_fields)]
         pub enum ControlPlaneCallRequest {$(
             #[doc = $name]
             #[serde(rename = $name)]
-            $method(#[garde(dive)] <$method as Method>::Params),
+            $method {
+                /// The procedure's own request.
+                #[garde(dive)]
+                input: <$method as Method>::Params,
+            },
         )+}
     };
 }

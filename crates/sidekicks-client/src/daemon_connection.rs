@@ -842,7 +842,7 @@ async fn open_link_with_token<C: DaemonConnector>(
         } else {
             None
         };
-        let (answer, link) = opening.accept(answer, restart_only)?;
+        let link = opening.accept(&answer, restart_only)?;
         match answer {
             HandshakeAnswer::Initialized(response) => {
                 let verified_launch = if let Some((mut pending, mut current)) = launch {
@@ -872,7 +872,7 @@ async fn open_link_with_token<C: DaemonConnector>(
 }
 
 /// The handshake: this build's version, every version it speaks, and the session token, if any.
-fn initialize_request(token: Option<&NegotiationText>) -> ConnectionInitializeRequest {
+pub(crate) fn initialize_request(token: Option<&NegotiationText>) -> ConnectionInitializeRequest {
     let versions = SUPPORTED_PROTOCOL_VERSIONS
         .iter()
         .map(|version| {

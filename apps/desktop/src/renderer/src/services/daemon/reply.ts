@@ -20,6 +20,7 @@ import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 
 import {
   canAbandonDaemonCall,
+  type ControlPlaneResult,
   type DaemonParams,
   type DaemonResult,
   type RegisteredDaemonMethod,
@@ -127,6 +128,13 @@ export function answerLost(reply: DaemonReply<unknown>): boolean {
   );
 }
 
+/** A forwarded call answers with the result of its own procedure. */
+export function callDaemon<Procedure extends DaemonParams<"controlPlane.call">["procedure"]>(
+  bridge: PlatformBridge,
+  method: "controlPlane.call",
+  request: DaemonParams<"controlPlane.call"> & { readonly procedure: Procedure },
+  options?: DaemonCallOptions,
+): Promise<DaemonReply<ControlPlaneResult<Procedure>>>;
 /**
  * Call one daemon method and answer with its reply or a refusal; never throws. `method` is a
  * member of the closed call set, and `request` and the served value take their types from the
@@ -135,6 +143,12 @@ export function answerLost(reply: DaemonReply<unknown>): boolean {
  * The port cancels abandoned reads. The caller also stops waiting on a bridge that has yet to
  * answer, and skips the projection if a reply and an abort cross.
  */
+export function callDaemon<MethodName extends RegisteredDaemonMethod>(
+  bridge: PlatformBridge,
+  method: MethodName,
+  request: DaemonParams<MethodName>,
+  options?: DaemonCallOptions,
+): Promise<DaemonReply<DaemonResult<MethodName>>>;
 export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
   bridge: PlatformBridge,
   method: MethodName,

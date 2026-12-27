@@ -9,28 +9,51 @@ use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::{Sink, Stream};
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use sidekicks_contracts::jsonrpc::framing::FramingError;
+use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec};
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CONNECTION_INITIALIZE_METHOD, ConnectionInitializeRequest, ConnectionInitializeResponse,
     DaemonHandshake,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method::{Method, MethodDescriptor, SubscriptionMethod};
 use sidekicks_contracts::wire::attachment;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
 use self::calls::{Answer, CallKey, ClientShared};
 use super::daemon_requests::{DaemonRequest, DaemonRequestAnswer};
 use super::link::{self, Link, LinkShared};
 use super::subscription::{Subscription, read_raw_value, read_typed_value};
+use crate::daemon_connection::{HANDSHAKE_DEADLINE, initialize_request};
 use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError};
 use crate::terminal_write::ShellQueues;
 
 pub(crate) mod calls;
+
+/// The destination proven by the channel handshake. The service's initialization response
+/// names the caller, so it cannot identify the machine that should receive held calls.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChannelEndpoint {
+    /// The authenticated machine's identity in the caller's trust chain.
+    pub machine_id: MachineId,
+    /// The public channel key certified for that machine.
+    pub channel_key: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Destination {
+    Local,
+    Channel(ChannelEndpoint),
+}
 
 /// A request as sent: the method's contract, its params' JSON, and the params' attachments.
 #[derive(Clone, Debug)]
@@ -122,7 +145,41 @@ impl JsonRpcClient {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (answer, opening) = self.initialize_link(stream, initialize).await?;
-        opening.accept(answer, false)
+        let link = opening.accept(&answer, false)?;
+        Ok((answer, link))
+    }
+
+    /// Open a link on an already authenticated channel. Take `endpoint` from the handshake
+    /// and keep this client for that destination within the current grant. A changed target,
+    /// a refused or unanswered initialization or a lost channel fails before any replay.
+    ///
+    /// Carrier changes keep these same frame halves alive. On actual loss, the channel owner
+    /// reconnects within the client's reopen window or abandons the client. Consumers drain
+    /// their old subscriptions and reopen from the last cursor or byte offset they applied.
+    pub async fn open_channel<R, W>(
+        &self,
+        endpoint: &ChannelEndpoint,
+        incoming: R,
+        outgoing: W,
+    ) -> Result<(ConnectionInitializeResponse, Link), ClientError>
+    where
+        R: Stream<Item = Result<Frame, FramingError>> + Send + Unpin + 'static,
+        W: Sink<Frame, Error = FramingError> + Send + Unpin + 'static,
+    {
+        let request = initialize_request(None);
+        let destination = Destination::Channel(endpoint.clone());
+        let handshake = self.initialize_frames(&destination, incoming, outgoing, &request);
+        let (answer, opening) = timeout(HANDSHAKE_DEADLINE, handshake)
+            .await
+            .map_err(|_elapsed| ClientError::not_connected(LinkFault::Silent))??;
+        let link = opening.accept(&answer, false)?;
+        match answer {
+            HandshakeAnswer::Initialized(response) => Ok((response, link)),
+            HandshakeAnswer::Repairing(refusal) => {
+                link.close(LinkFault::Closed);
+                Err(ClientError::Remote(refusal))
+            }
+        }
     }
 
     /// Runs the handshake without releasing held calls. A failed handshake or dropped
@@ -135,10 +192,32 @@ impl JsonRpcClient {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        let (reader, writer) = tokio::io::split(stream);
+        self.initialize_frames(
+            &Destination::Local,
+            FramedRead::new(reader, FrameCodec),
+            FramedWrite::new(writer, FrameCodec),
+            initialize,
+        )
+        .await
+    }
+
+    async fn initialize_frames<R, W>(
+        &self,
+        destination: &Destination,
+        incoming: R,
+        outgoing: W,
+        initialize: &ConnectionInitializeRequest,
+    ) -> Result<(HandshakeAnswer, OpeningLink<'_>), ClientError>
+    where
+        R: Stream<Item = Result<Frame, FramingError>> + Send + Unpin + 'static,
+        W: Sink<Frame, Error = FramingError> + Send + Unpin + 'static,
+    {
         let link = link::start(
             Arc::downgrade(&self.shared),
-            self.shared.next_generation(),
-            stream,
+            self.shared.next_generation(destination)?,
+            incoming,
+            outgoing,
         );
         let opening = OpeningLink {
             client: &self.shared,
@@ -454,18 +533,15 @@ impl OpeningLink<'_> {
     /// device or lost socket fails before any held call goes out.
     pub(crate) fn accept(
         mut self,
-        answer: HandshakeAnswer,
+        answer: &HandshakeAnswer,
         restart_only: bool,
-    ) -> Result<(HandshakeAnswer, Link), ClientError> {
-        if let HandshakeAnswer::Initialized(response) = &answer {
+    ) -> Result<Link, ClientError> {
+        if let HandshakeAnswer::Initialized(response) = answer {
             self.client
                 .install(&self.link, Some(&response.device_id), restart_only)?;
         }
         self.is_open = true;
-        Ok((
-            answer,
-            Link::new(Arc::clone(&self.link), Arc::clone(self.client)),
-        ))
+        Ok(Link::new(Arc::clone(&self.link), Arc::clone(self.client)))
     }
 }
 

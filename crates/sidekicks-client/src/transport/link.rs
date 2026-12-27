@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use bytes::Bytes;
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde_json::value::RawValue;
-use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
+use sidekicks_contracts::jsonrpc::framing::frame::{Frame, LaneId};
 use sidekicks_contracts::jsonrpc::framing::incoming::{IncomingLanes, IncomingMessage, LaneCredit};
 use sidekicks_contracts::jsonrpc::framing::outgoing::OutgoingLanes;
 use sidekicks_contracts::jsonrpc::framing::{FramingError, MAX_CHUNK_BYTES};
@@ -18,10 +18,8 @@ use sidekicks_contracts::jsonrpc::streaming::{
     SUBSCRIPTION_END_METHOD, SUBSCRIPTION_NOTIFY_METHOD, SubscriptionId,
 };
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
 use super::daemon_requests::DaemonRequest;
@@ -73,28 +71,28 @@ struct LinkState {
 /// Fires the link's socket-closed signal once both tasks have dropped their half.
 struct SocketHalves(CancellationToken);
 
-/// Starts a link over `stream` for `client`: its reader and writer run on their own tasks, which
-/// hold the client weakly, so dropping the client's last handle ends the link and closes the
-/// socket.
-pub(crate) fn start<S>(client: Weak<ClientShared>, generation: u64, stream: S) -> Arc<LinkShared>
+/// The same two lane tasks serve local sockets and authenticated channels. A successful
+/// send means the carrier accepted the frame. The tasks hold the client weakly, so dropping
+/// the last handle ends the link and releases both halves even during a blocked send.
+pub(crate) fn start<R, W>(
+    client: Weak<ClientShared>,
+    generation: u64,
+    incoming: R,
+    outgoing: W,
+) -> Arc<LinkShared>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    R: Stream<Item = Result<Frame, FramingError>> + Send + Unpin + 'static,
+    W: Sink<Frame, Error = FramingError> + Send + Unpin + 'static,
 {
     let link = Arc::new(LinkShared::new(generation));
-    let (read_half, write_half) = tokio::io::split(stream);
     let halves = Arc::new(SocketHalves(link.socket_closed.clone()));
     tokio::spawn(read_frames(
         Weak::clone(&client),
         Arc::clone(&link),
-        FramedRead::new(read_half, FrameCodec),
+        incoming,
         Arc::clone(&halves),
     ));
-    tokio::spawn(write_frames(
-        client,
-        Arc::clone(&link),
-        FramedWrite::new(write_half, FrameCodec),
-        halves,
-    ));
+    tokio::spawn(write_frames(client, Arc::clone(&link), outgoing, halves));
     link
 }
 
@@ -352,10 +350,10 @@ fn link_fault(error: FramingError) -> LinkFault {
 async fn read_frames<R>(
     client: Weak<ClientShared>,
     link: Arc<LinkShared>,
-    mut frames: FramedRead<R, FrameCodec>,
+    mut frames: R,
     halves: Arc<SocketHalves>,
 ) where
-    R: AsyncRead + Unpin,
+    R: Stream<Item = Result<Frame, FramingError>> + Unpin,
 {
     let fault = loop {
         let next = tokio::select! {
@@ -383,10 +381,10 @@ async fn read_frames<R>(
 async fn write_frames<W>(
     client: Weak<ClientShared>,
     link: Arc<LinkShared>,
-    mut frames: FramedWrite<W, FrameCodec>,
+    mut frames: W,
     halves: Arc<SocketHalves>,
 ) where
-    W: AsyncWrite + Unpin,
+    W: Sink<Frame, Error = FramingError> + Unpin,
 {
     let fault = loop {
         let next = link.lock().next_frame();

@@ -17,6 +17,10 @@ type Subscription<Name extends DaemonStreamMethod> = Name;
 export const ACCOUNT_SIGN_IN_STREAM: Subscription<"account.signIn.subscribe"> =
   "account.signIn.subscribe";
 
+/** The signed-in account's device list, ending after one reading when access is off. */
+export const CONTROL_PLANE_STREAM: Subscription<"controlPlane.subscribe"> =
+  "controlPlane.subscribe";
+
 /** The two retention periods, on opening and after a change. */
 export const RETENTION_STREAM: Subscription<"daemon.retention.subscribe"> =
   "daemon.retention.subscribe";
@@ -189,6 +193,7 @@ export const MACHINE_SETTINGS_STREAM: Extract<
 /** One daemon subscription the app opens, each a subscription of the generated method tables. */
 export type DaemonStream =
   | typeof ACCOUNT_SIGN_IN_STREAM
+  | typeof CONTROL_PLANE_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
   | typeof PREVIEW_PAGE_STREAM
