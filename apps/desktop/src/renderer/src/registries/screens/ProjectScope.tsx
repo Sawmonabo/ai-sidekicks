@@ -96,13 +96,19 @@ export function ProjectScope(props: {
       {projects.status === "failed" && (
         <CatalogFailure
           words="Couldn't load projects"
-          retry={() => projectLists.reread(projectFeed)}
+          retry={
+            projects.retryStanding === "spent" ? () => projectLists.reread(projectFeed) : undefined
+          }
         />
       )}
       {sessionId !== undefined && sessions.status === "failed" && (
         <CatalogFailure
           words={sessions.refusal.detail}
-          retry={() => sessionDirectoryFeeds.reread(sessionFeed)}
+          retry={
+            sessions.retryStanding === "spent"
+              ? () => sessionDirectoryFeeds.reread(sessionFeed)
+              : undefined
+          }
         />
       )}
       <span className="meridian-project-scope-note">{props.description}</span>

@@ -42,13 +42,14 @@ import "./AgentEditor.css";
 /** Follow the live list until the first edit. Hold dirty text through a refresh or lost feed. */
 export function AgentEditor(props: EditorProps): React.JSX.Element {
   const { frameStore, reading, definitionId, source } = props;
+  const { hasServiceAnswered } = props.context;
   const { state } = reading;
   const folded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const bridge = usePlatformBridge();
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const providerFailure = useDraftProviderFailure();
-  const providers = useBindingCatalog(props.context.hasServiceAnswered);
+  const providers = useBindingCatalog(hasServiceAnswered);
   const onlyProvider =
     providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
   const entries = state.status === "served" ? state.definitions : undefined;
@@ -84,7 +85,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const leaving = leave !== undefined;
   const dirty = changes.length !== 0;
   const canSave =
-    props.context.hasServiceAnswered &&
+    hasServiceAnswered &&
     !providerFailure &&
     !busy &&
     !unavailable &&
@@ -220,7 +221,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           <button
             type="button"
             className="meridian-action-button meridian-action-button--compact meridian-action-button--raised meridian-action-button--destructive"
-            disabled={!props.context.hasServiceAnswered || busy || stale || deleting}
+            disabled={!hasServiceAnswered || busy || stale || deleting}
             onClick={() => setDeleteEntry(saved)}
           >
             Delete
@@ -229,6 +230,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
       </CatalogHeader>
       {leaving && (
         <LeaveQuestion
+          hasServiceAnswered={hasServiceAnswered}
           held={!canSave}
           busy={busy}
           changes={changes}
@@ -240,7 +242,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
         </LeaveQuestion>
       )}
-      {deleting && (
+      {hasServiceAnswered && deleting && (
         <DeleteQuestion
           entry={deleteEntry}
           current={current}
@@ -303,7 +305,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
               {saved !== undefined && (
                 <>
                   <code>{definitionPath(saved)}</code>
-                  <ProjectVisibility exceptions={saved.projectVisibility} />
+                  {hasServiceAnswered && <ProjectVisibility exceptions={saved.projectVisibility} />}
                 </>
               )}
               {conflict && (
@@ -312,6 +314,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 </span>
               )}
               <DefinitionFields
+                hasServiceAnswered={hasServiceAnswered}
                 draft={draft}
                 frameStore={frameStore}
                 isNew={definitionId === undefined}
@@ -323,7 +326,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 bindings={draft.bindings}
                 nativeProvider={nativeProviderOf(saved)}
                 onChange={
-                  readOnly || providerFailure || !props.context.hasServiceAnswered
+                  readOnly || providerFailure || !hasServiceAnswered
                     ? undefined
                     : (bindings) => change({ bindings })
                 }

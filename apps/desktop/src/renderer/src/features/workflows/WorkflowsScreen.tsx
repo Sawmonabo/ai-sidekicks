@@ -28,16 +28,12 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
-import { isScreenBehindList, type WindowStore } from "#renderer/store/window/store.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
 import { RunsStrip } from "./components/RunsStrip.js";
 import { GoneSessionStepBackContext } from "./gone-session-step-back.js";
 import { useGoneSessionStepBack } from "./hooks/useGoneSessionStepBack.js";
-import {
-  WorkflowCommandsVisibleContext,
-  WorkflowCommandTargetsContext,
-  type WorkflowCommandTargets,
-} from "./command-target.js";
+import { WorkflowCommandTargetsContext, type WorkflowCommandTargets } from "./command-target.js";
 import { useWorkflowsScreen } from "./hooks/useWorkflowsScreen.js";
 import { RunPage } from "./runs/page/RunPage.js";
 import { RunsTab } from "./runs/RunsTab.js";
@@ -327,9 +323,6 @@ function WorkflowsDestination(props: {
   readonly children?: React.ReactNode;
 }): React.JSX.Element {
   const folded = useWindowStore(props.frameStore, (state) => state.isFrameFolded);
-  const behindList = useWindowStore(props.frameStore, isScreenBehindList);
-  const builderHidden =
-    behindList && props.route.kind === "workflows" && props.route.tab === "builder";
   const detail =
     folded &&
     (workflowsRunId(props.route) !== undefined ||
@@ -411,9 +404,7 @@ function WorkflowsDestination(props: {
       )}
       <GoneSessionStepBackContext.Provider value={stepBack}>
         <HeldStartContext.Provider value={props.followHeldStart}>
-          <WorkflowCommandsVisibleContext value={!builderHidden}>
-            <AnswerFrame value={props.frameStore}>{props.children}</AnswerFrame>
-          </WorkflowCommandsVisibleContext>
+          <AnswerFrame value={props.frameStore}>{props.children}</AnswerFrame>
         </HeldStartContext.Provider>
       </GoneSessionStepBackContext.Provider>
     </div>

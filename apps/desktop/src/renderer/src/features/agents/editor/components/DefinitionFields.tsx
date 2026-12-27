@@ -1,3 +1,4 @@
+import { Activity } from "react";
 import { AGENT_ACCENT_HUES, type AgentMemoryScope } from "@ai-sidekicks/contracts/agent/definition";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -23,6 +24,7 @@ const ICONS = [["agent", "Sidekick"], ...CATALOG_ICONS] as const;
 
 /** The definition's provider-independent fields, values alone when a plugin owns the file. */
 export function DefinitionFields(props: {
+  readonly hasServiceAnswered: boolean;
   readonly draft: DefinitionDraft;
   readonly change: ((patch: Partial<DefinitionDraft>) => void) | undefined;
   readonly isNew: boolean;
@@ -70,7 +72,7 @@ export function DefinitionFields(props: {
   return (
     <>
       {textField("Name", "name")}
-      {props.isNew && change !== undefined && (
+      {props.hasServiceAnswered && props.isNew && change !== undefined && (
         <ProjectScope
           label="Global or project"
           description="Global · On this computer · Project · In the repository"
@@ -143,23 +145,25 @@ export function DefinitionFields(props: {
         )}
       </div>
       <div className="meridian-agent-stack">
-        <MarkdownField
-          heading={<strong>Instructions</strong>}
-          text={draft.instructions}
-          clock={clock}
-          codeSpanReader={codeSpanReader}
-        >
-          {change && (
-            <TextBox
-              aria-label="Instructions"
-              className="meridian-form__input meridian-agent-text"
-              rows={5}
-              maxRows={24}
-              value={draft.instructions}
-              onChange={(event) => change({ instructions: event.currentTarget.value })}
-            />
-          )}
-        </MarkdownField>
+        <Activity mode={props.hasServiceAnswered ? "visible" : "hidden"}>
+          <MarkdownField
+            heading={<strong>Instructions</strong>}
+            text={draft.instructions}
+            clock={clock}
+            codeSpanReader={codeSpanReader}
+          >
+            {change && (
+              <TextBox
+                aria-label="Instructions"
+                className="meridian-form__input meridian-agent-text"
+                rows={5}
+                maxRows={24}
+                value={draft.instructions}
+                onChange={(event) => change({ instructions: event.currentTarget.value })}
+              />
+            )}
+          </MarkdownField>
+        </Activity>
         <span className="meridian-agent-note">≈ {quantity(count, "token")}</span>
       </div>
       {textField("Goal", "goal")}
@@ -170,6 +174,7 @@ export function DefinitionFields(props: {
         </span>
       </div>
       <ToolAllowlist
+        hasServiceAnswered={props.hasServiceAnswered}
         value={draft.toolAllowlist}
         onChange={change === undefined ? undefined : (toolAllowlist) => change({ toolAllowlist })}
       />

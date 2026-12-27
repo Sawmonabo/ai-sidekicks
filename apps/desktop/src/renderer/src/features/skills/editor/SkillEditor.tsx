@@ -99,6 +99,7 @@ export function SkillEditor({
       />
       {editor.isLeaving && (
         <LeaveQuestion
+          hasServiceAnswered={hasServiceAnswered}
           changes={changes}
           onAnswer={editor.answer}
           held={saveHeld}
@@ -218,7 +219,7 @@ export function SkillEditor({
                 <SkillIcon icon={draft.icon} onPick={(icon) => change({ ...draft, icon })} />
               )}
             </div>
-            {skill === undefined && (
+            {hasServiceAnswered && skill === undefined && (
               <ProjectScope
                 label="Where"
                 description="Global skills stay on this computer · Project skills travel with the repository"
@@ -268,6 +269,7 @@ export function SkillEditor({
                 </div>
               ) : (
                 <FileBody
+                  hasServiceAnswered={hasServiceAnswered}
                   key={structuralKey([
                     draft.base?.folderRevision ?? "",
                     file.originalPath ?? file.path,
@@ -279,16 +281,18 @@ export function SkillEditor({
                 />
               )}
             </div>
-            <SkillAvailability
-              skill={skill}
-              {...(editor.isDirty ? { draft } : {})}
-              isPending={providersUnavailable}
-              scansVisible={!providersUnavailable && !editor.isStale && !unavailable}
-              name={draft.name}
-              availability={editor.availability}
-              forms={preview.forms}
-              onToggle={editor.setAvailability}
-            />
+            {hasServiceAnswered && (
+              <SkillAvailability
+                skill={skill}
+                {...(editor.isDirty ? { draft } : {})}
+                isPending={providersUnavailable}
+                scansVisible={!providersUnavailable && !editor.isStale && !unavailable}
+                name={draft.name}
+                availability={editor.availability}
+                forms={preview.forms}
+                onToggle={editor.setAvailability}
+              />
+            )}
             {!isReadOnly && (
               <span className="meridian-skills-note">
                 {skill?.origin === "provider"

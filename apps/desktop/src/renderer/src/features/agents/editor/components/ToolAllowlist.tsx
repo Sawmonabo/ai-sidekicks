@@ -20,6 +20,7 @@ import { CallbackTools } from "../../definitions/callback-tools/components/Callb
 
 /** The provider's defaults and an explicit empty allowlist have different meanings at spawn. */
 export function ToolAllowlist(props: {
+  readonly hasServiceAnswered: boolean;
   readonly value: string[] | null;
   readonly onChange: ((names: string[] | null) => void) | undefined;
 }): React.JSX.Element {
@@ -77,7 +78,7 @@ export function ToolAllowlist(props: {
           </button>
         </div>
       )}
-      {exact && (
+      {props.hasServiceAnswered && exact && (
         <ToolChoices selected={selected} onToggle={onChange === undefined ? undefined : toggle} />
       )}
       {exact && selected.length === 0 && (

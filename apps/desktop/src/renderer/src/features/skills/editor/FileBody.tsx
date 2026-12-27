@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { Activity, useCallback, useState } from "react";
 import type { SkillId } from "@ai-sidekicks/contracts/skill";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -14,6 +14,7 @@ import type { DraftFile } from "./draft.js";
 
 /** Read the selected file by its original path, never treating a partial result as editable. */
 export function FileBody(props: {
+  readonly hasServiceAnswered: boolean;
   readonly skillId: SkillId | undefined;
   readonly file: DraftFile;
   readonly isReadOnly: boolean;
@@ -24,7 +25,7 @@ export function FileBody(props: {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const codeSpanReader = useCodeSpanReader();
-  const [heldText] = useState(file.edit?.initial);
+  const [heldText, setHeldText] = useState(file.edit?.initial);
   const read = useCallback(
     (signal: AbortSignal) => {
       if (skillId === undefined || originalPath === undefined) {
@@ -45,7 +46,12 @@ export function FileBody(props: {
     [bridge, originalPath, skillId],
   );
   const { reply, retry } = useDaemonRead(
-    file.readable && originalPath !== undefined && heldText === undefined ? read : undefined,
+    props.hasServiceAnswered &&
+      file.readable &&
+      originalPath !== undefined &&
+      heldText === undefined
+      ? read
+      : undefined,
   );
   const isCode = /\.(sh|bash|zsh|yaml|yml|json|js|ts|py|rb|toml|sql)$/i.test(path);
   const isMarkdown = /\.(md|markdown)$/i.test(path);
@@ -91,14 +97,20 @@ export function FileBody(props: {
       value={text}
       readOnly={isReadOnly || isPartial}
       spellCheck={false}
-      onChange={(event) => onEdit(initial, event.currentTarget.value)}
+      onChange={(event) => {
+        // A restart releases the file read. Keep the same baseline even after undoing the edit.
+        if (heldText === undefined) setHeldText(initial);
+        onEdit(initial, event.currentTarget.value);
+      }}
     />
   );
   if (isMarkdown && !isPartial) {
     return (
-      <MarkdownField heading={heading} text={text} clock={clock} codeSpanReader={codeSpanReader}>
-        {isReadOnly ? undefined : source}
-      </MarkdownField>
+      <Activity mode={props.hasServiceAnswered ? "visible" : "hidden"}>
+        <MarkdownField heading={heading} text={text} clock={clock} codeSpanReader={codeSpanReader}>
+          {isReadOnly ? undefined : source}
+        </MarkdownField>
+      </Activity>
     );
   }
   return (

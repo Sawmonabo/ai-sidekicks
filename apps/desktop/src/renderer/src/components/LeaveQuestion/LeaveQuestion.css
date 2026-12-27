@@ -1,3 +1,8 @@
+.meridian-leave-question__overlay {
+  /* Both the backdrop and the dialog must sit above the window's boot cover. */
+  z-index: 2;
+}
+
 .meridian-leave-question {
   display: flex;
   flex-direction: column;
