@@ -17,6 +17,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { temporaryInput, type DraftStore } from "#renderer/store/drafts.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
+import { readSendReceipts } from "../draft-line/send/dispatch.js";
 import { ComposerHeldDraft, type HeldDraftReading } from "../held-draft/holder.js";
 
 /** The holder of one session's held draft, and what it holds now. */
@@ -41,7 +42,7 @@ export function sessionComposition(
 ): SessionComposition {
   return sessionStore.heldValues.valueOf(COMPOSITION, () => {
     const sessionId = readSessionId(sessionStore.sessionId);
-    const heldDraft = new ComposerHeldDraft({
+    const heldDraft: ComposerHeldDraft = new ComposerHeldDraft({
       draftStore,
       draftKey: composerDraftKey(sessionStore.sessionId),
       ...(sessionId === undefined
@@ -50,8 +51,26 @@ export function sessionComposition(
             saving: {
               clock,
               follow: (take) => followSessionDraft(bridge, sessionId, take),
-              save: (draft, expectedRevision) =>
-                callDaemon(bridge, "session.draft.update", { sessionId, draft, expectedRevision }),
+              save: async (draft, expectedRevision, unanswered) => {
+                // A reopened draft has no local press history. Never persist a confirmed
+                // message as fresh input while reconnecting or closing the window.
+                if (unanswered.length > 0) {
+                  const receipts = await readSendReceipts(bridge, unanswered);
+                  if (receipts.status === "refused") return receipts;
+                  if (receipts.value.size > 0) {
+                    sessionStore.sentMessages.confirm(receipts.value);
+                    return undefined;
+                  }
+                  // A second press or a draft stream update may have changed ownership.
+                  if (!heldDraft.matches({ content: draft.text, ...draft.extras }))
+                    return undefined;
+                }
+                return callDaemon(bridge, "session.draft.update", {
+                  sessionId,
+                  draft,
+                  expectedRevision,
+                });
+              },
             },
           }),
     });

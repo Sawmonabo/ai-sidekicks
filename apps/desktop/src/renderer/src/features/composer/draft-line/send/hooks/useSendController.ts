@@ -34,9 +34,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
-import { reportedMessages } from "#renderer/store/session/sent-messages.js";
-import { selectTranscript } from "#renderer/store/session/selectors.js";
-import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
+import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { composerDraftKey } from "../../draft-key.js";
 import { blockedGoalCommand } from "#renderer/features/composer/command-list/goal.js";
@@ -49,6 +47,7 @@ import { composerRefusal, DAEMON_REFUSAL_ORIGIN } from "../refusals.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
 import { carriesNothing, ComposerSendRouter, type ComposerSendExtras } from "../router.js";
 import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
+import { readSendReceipts } from "../dispatch.js";
 import {
   answerRequest,
   useQuestionForMessage,
@@ -357,7 +356,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     }
     // The saved line may combine several unanswered presses and newer text. Reconcile the
     // original keys before a retry can submit any of that line a second time.
-    if (heldDraft.hasUnanswered) {
+    const unanswered = heldDraft.unanswered;
+    if (unanswered.length > 0) {
       const claim = operationLatch.claim(bridge, visitOperationKey(draftKey, visit, "send"));
       if (claim === undefined) {
         return;
@@ -369,9 +369,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       const identity = issueSettlementIdentity("send");
       publishStatus("sending");
       try {
-        const reply = await callDaemon(bridge, "agent.queueItem.list", {
-          sessionId: heldIdAsWireId(sessionStore.sessionId),
-        });
+        const reply = await readSendReceipts(bridge, unanswered);
         if (!claim.isCurrent || !isCurrent(identity)) {
           return;
         }
@@ -384,9 +382,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           heldDraft.snapshot().extras === picks &&
           pending === staging?.snapshot().pending &&
           sessionStore.composerRequests.editSnapshot() === editing;
-        sessionStore.sentMessages.confirm(
-          reportedMessages(selectTranscript(sessionStore.snapshot()), reply.value.items),
-        );
+        sessionStore.sentMessages.confirm(reply.value);
         if (!unchanged || isBlocked() || staging?.picking !== undefined) {
           return;
         }

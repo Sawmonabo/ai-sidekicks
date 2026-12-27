@@ -67,7 +67,7 @@ pub(crate) struct SessionMessageService {
     pub(crate) appender: Arc<SessionEventAppender>,
     /// Refreshes both sessions' previews after a message changes.
     pub(crate) list_feed: Arc<SessionListFeed>,
-    /// Serialize a native request through creation and admission, never through a local wait.
+    /// Serialize sends and their receipt checks through admission, never through a local wait.
     pub(crate) submissions: KeyedLock<sidekicks_contracts::run::queue::QueueItemId>,
     /// Orders handoffs, pause changes and queue drains for the same sessions.
     pub(crate) deliveries: KeyedLock<SessionId>,

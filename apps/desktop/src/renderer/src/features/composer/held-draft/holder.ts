@@ -31,8 +31,11 @@ import {
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
 import {
+  hasBlock,
   mergeDrafts,
   orderedAttachments,
+  returnedPicks,
+  returnedWords,
   skillPickKey,
   sameDraft,
   withPickedMentions,
@@ -54,11 +57,12 @@ export interface DraftSaving {
   readonly clock: Clock;
   /** The regular session stream also covers a late save with no composer mounted. */
   readonly follow?: (take: (frame: SessionDraftFrame) => void) => () => void;
-  /** Save `draft` over `expectedRevision`; answers the daemon's reply, never rejects. */
+  /** A receipt that withdrew part of the draft returns undefined to save the remainder. */
   readonly save: (
     draft: SessionDraft,
     expectedRevision: number,
-  ) => Promise<DaemonReply<SessionDraftUpdateResponse>>;
+    unanswered: readonly UnansweredSend[],
+  ) => Promise<DaemonReply<SessionDraftUpdateResponse> | undefined>;
 }
 
 /** What a holder is built over; without `saving` it follows the held draft and saves nothing. */
@@ -89,7 +93,13 @@ export class ComposerHeldDraft {
   /** The draft as the daemon last held it to this holder's knowledge. */
   #synced: SessionDraft = EMPTY_DRAFT;
   /** The draft a save in flight carries, which its echo on the stream must not merge. */
-  #inFlight: { readonly draft: SessionDraft; readonly watchers: SaveWatcher[] } | undefined;
+  #inFlight:
+    | Readonly<{
+        draft: SessionDraft;
+        watchers: SaveWatcher[];
+        unanswered: readonly UnansweredSend[];
+      }>
+    | undefined;
   #saveAgain = false;
   #awaitingRevision: ExtendedRefusal | undefined;
   #streamLost = false;
@@ -145,7 +155,9 @@ export class ComposerHeldDraft {
     }
     const own = this.#current();
     const hasUnsavedTyping = !sameDraft(own, this.#synced);
-    const landed = hasUnsavedTyping ? mergeDrafts(held, own, this.#synced) : held;
+    const landed = hasUnsavedTyping
+      ? mergeDrafts(held, own, this.#synced, returnedWords(this.#returned))
+      : held;
     this.#synced = held;
     this.#draftStore.write(this.#draftKey, landed.text);
     const available = new Map(
@@ -215,9 +227,9 @@ export class ComposerHeldDraft {
   /** Also check the last change while another window was saving. */
   public get hasUnsavedChanges(): boolean {
     if (this.#discarded || this.#mayRefill) return false;
-    return Boolean(
-      this.#inFlight || this.#awaitingRevision || !sameDraft(this.#current(), this.#synced),
-    );
+    if (this.#inFlight || this.#awaitingRevision) return true;
+    if (this.#reportedElsewhere || this.#reading.saveRefusal) return true;
+    return !sameDraft(this.#current(), this.#synced);
   }
 
   /** A dormant saved line can be evicted from the window cache and refilled on return. */
@@ -359,11 +371,7 @@ export class ComposerHeldDraft {
     this.#armPause();
   }
 
-  /**
-   * Drop from what rides with the words what a send carried, and save the draft without it. What
-   * was picked or staged after the send left stays for the next message. Answers what was taken,
-   * which `restoreMessage` puts back.
-   */
+  /** Keep newer picks and files. Return what this press took so a refusal can restore it. */
   public clearSent(sent: SessionDraftExtras): SentDraftExtras {
     this.#forgetReturns();
     const { extras, files } = this.#reading;
@@ -404,9 +412,9 @@ export class ComposerHeldDraft {
     };
   }
 
-  /** A fresh queue reading must account for any uncertain presses before sending this draft. */
-  public get hasUnanswered(): boolean {
-    return this.#returned.some((part) => part.unanswered !== undefined);
+  /** Only presses still represented in this draft can affect its next save or send. */
+  public get unanswered(): readonly UnansweredSend[] {
+    return this.#returned.flatMap((part) => part.unanswered ?? []);
   }
 
   /** Only an untouched return of one unanswered press can replay that press's exact request. */
@@ -459,31 +467,21 @@ export class ComposerHeldDraft {
     const typed = this.#typedSinceReturns();
     const { extras, files } = this.#reading;
     const { sent } = handBack;
-    const previousFiles = new Set(
+    const attachments = returnedPicks(
       this.#returned.flatMap((part) => part.sent?.extras.attachments ?? []),
+      sent?.extras.attachments,
+      extras.attachments,
+      (id) => id,
     );
-    const previousSkills = new Set(
-      this.#returned.flatMap((part) => part.sent?.extras.skills?.map(skillPickKey) ?? []),
+    const skills = returnedPicks(
+      this.#returned.flatMap((part) => part.sent?.extras.skills ?? []),
+      sent?.extras.skills,
+      extras.skills,
+      skillPickKey,
     );
-    const attachments = [
-      ...new Set([
-        ...(extras.attachments ?? []).filter((id) => previousFiles.has(id)),
-        ...(sent?.extras.attachments ?? []),
-        ...(extras.attachments ?? []),
-      ]),
-    ];
     const available = new Map(
       [...(sent?.files ?? []), ...files].map((file) => [file.artifactId, file]),
     );
-    const skills = [
-      ...new Map(
-        [
-          ...(extras.skills ?? []).filter((pick) => previousSkills.has(skillPickKey(pick))),
-          ...(sent?.extras.skills ?? []),
-          ...(extras.skills ?? []),
-        ].map((pick) => [skillPickKey(pick), pick]),
-      ).values(),
-    ];
     const outputSpeedForTurn = extras.outputSpeedForTurn ?? sent?.extras.outputSpeedForTurn;
     const workspaceId = extras.workspaceId ?? sent?.extras.workspaceId;
     for (const [key, callForm] of sent?.callFormByPick ?? []) {
@@ -503,7 +501,7 @@ export class ComposerHeldDraft {
     const caret = handBack.caret;
     if (caret && this.#returnedEntry) {
       // A later failed press sits after earlier returns and before anything typed since.
-      const start = this.#returnedWords().length - handBack.words.length;
+      const start = returnedWords(this.#returned).length - handBack.words.length;
       this.#pendingCaret = {
         selectionStart: start + Math.min(caret.selectionStart, handBack.words.length),
         selectionEnd: start + Math.min(caret.selectionEnd, handBack.words.length),
@@ -541,17 +539,21 @@ export class ComposerHeldDraft {
     this.#hold();
     this.#cancelPause(saving);
     const draft = this.#current();
-    if (this.#inFlight) {
-      // Leaving a view and quitting can ask about the same edit in one turn. A refused
-      // save must reach both callers without a second write or a second failure line.
-      this.#saveAgain = !sameDraft(this.#inFlight.draft, draft);
+    const unanswered = this.unanswered;
+    const pending = this.#inFlight;
+    if (pending) {
+      // Share a save and its refusal only when the same presses still own these words.
+      this.#saveAgain =
+        !sameDraft(pending.draft, draft) ||
+        pending.unanswered.length !== unanswered.length ||
+        unanswered.some((send, index) => pending.unanswered[index] !== send);
       if (!this.#saveAgain) {
-        this.#inFlight.watchers.push(...this.#saveWatchers);
+        pending.watchers.push(...this.#saveWatchers);
         this.#saveWatchers = [];
       }
       return;
     }
-    if (sameDraft(draft, this.#synced)) {
+    if (unanswered.length === 0 && sameDraft(draft, this.#synced)) {
       this.#publishRefusal(undefined);
       this.#answerSaveWatchers(this.#saveWatchers, undefined);
       this.#releaseIdle();
@@ -560,14 +562,20 @@ export class ComposerHeldDraft {
     const expectedRevision = this.#revision;
     const watchers = this.#saveWatchers;
     this.#saveWatchers = [];
-    this.#inFlight = { draft, watchers };
-    void saving.save(draft, expectedRevision).then((reply) => {
+    this.#inFlight = { draft, watchers, unanswered };
+    void saving.save(draft, expectedRevision, unanswered).then((reply) => {
       this.#inFlight = undefined;
       if (this.#discarded) {
         this.#answerSaveWatchers(watchers, SESSION_GONE);
         return;
       }
-      this.#settle(draft, expectedRevision, reply, watchers);
+      if (reply === undefined) {
+        this.#saveAgain = false;
+        this.#saveWatchers = [...watchers, ...this.#saveWatchers];
+        this.saveNow();
+      } else {
+        this.#settle(draft, expectedRevision, reply, watchers);
+      }
       this.#releaseIdle();
     });
   }
@@ -629,7 +637,7 @@ export class ComposerHeldDraft {
       return;
     this.#stopFollowing?.();
     this.#stopFollowing = undefined;
-    if (sameDraft(this.#current(), this.#synced)) {
+    if (!this.hasUnsavedChanges) {
       this.#mayRefill = this.#synced.text.length > 0;
       this.#draftStore.markSaved(this.#draftKey);
       this.#release();
@@ -643,23 +651,16 @@ export class ComposerHeldDraft {
     this.#releaseLine = undefined;
   }
 
-  #returnedWords(): string {
-    return this.#returned
-      .map((part) => part.words)
-      .filter(Boolean)
-      .join("\n");
-  }
-
   #typedSinceReturns(): string {
     const text = this.#draftStore.read(this.#draftKey)?.text ?? "";
-    const prefix = this.#returnedWords();
+    const prefix = returnedWords(this.#returned);
     return prefix.length === 0 ? text : text.slice(prefix.length + 1);
   }
 
   #writeReturns(typed: string): void {
     this.#isRestoring = true;
     try {
-      this.#draftStore.write(this.#draftKey, wordsAheadOf(this.#returnedWords(), typed));
+      this.#draftStore.write(this.#draftKey, wordsAheadOf(returnedWords(this.#returned), typed));
       this.#returnedEntry = this.#draftStore.read(this.#draftKey);
     } finally {
       this.#isRestoring = false;
@@ -670,7 +671,7 @@ export class ComposerHeldDraft {
     const entry = this.#draftStore.read(this.#draftKey);
     if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
     if (this.#returned.length === 0 || entry === this.#returnedEntry) return;
-    const prefix = this.#returnedWords();
+    const prefix = returnedWords(this.#returned);
     if (prefix.length > 0 && entry?.text !== prefix && !entry?.text.startsWith(`${prefix}\n`)) {
       this.#forgetReturns();
     }
@@ -892,8 +893,4 @@ interface SaveWatcher {
   readonly owner: DraftHandBack["saveFailureOwner"];
   readonly reviewWords: string | undefined;
   readonly resolve: (refusal: ExtendedRefusal | undefined) => void;
-}
-
-function hasBlock(text: string, words: string): boolean {
-  return `\n${text}\n`.includes(`\n${words}\n`);
 }

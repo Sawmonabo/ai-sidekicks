@@ -12,6 +12,7 @@ use sidekicks_contracts::session::methods::{
     SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -28,11 +29,47 @@ use super::send::{SessionMessageSend, SessionSendAnswer, SessionSendError};
 use super::states::SendContext;
 
 impl SessionMessageService {
-    /// Send the whole draft or refuse it with the cause so the composer can restore it.
+    /// Under the submission hold, match both endpoints and the exact request before reading
+    /// the outcome. Missing evidence for a committed submission cannot authorize a new send.
+    pub(crate) async fn composed_receipt(
+        &self,
+        request: &AgentQueueItemCreateRequest,
+        target: SessionId,
+        queue_item_id: QueueItemId,
+        digest: &str,
+    ) -> Result<Option<(WireInstant, SessionMessageSent)>, HandlerError> {
+        let sender = request.session_id;
+        let Some(saved) = self
+            .local_submission(queue_item_id, sender, digest)
+            .await
+            .map_err(send_error)?
+        else {
+            return Ok(None);
+        };
+        if saved.target != Some(target) || !saved.admitted {
+            return Err(refused(
+                "This message ID already belongs to another delivery.".into(),
+            ));
+        }
+        self.receipt(
+            queue_item_id,
+            &SessionMessageSender::Person(sender),
+            &SessionMessageTarget::Hosted(target),
+            MessageSource::Hosted(sender),
+        )
+        .await
+        .map_err(send_error)?
+        .and_then(|prior| prior.recorded)
+        .map(Some)
+        .ok_or_else(|| refused("The original delivery could not be confirmed.".into()))
+    }
+
+    /// Send under the submission hold or refuse with the cause so the composer can restore it.
     pub(crate) async fn send_composed(
         &self,
         request: AgentQueueItemCreateRequest,
         target: SessionId,
+        queue_item_id: QueueItemId,
         device_id: DeviceId,
         queue: &RunQueue,
     ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
@@ -42,27 +79,12 @@ impl SessionMessageService {
                 "Retry the turn in its original session.".to_owned(),
             ));
         }
-        let queue_item_id = QueueItemId::new(request.client_idempotency_key.as_str())
-            .expect("a client UUID is a queue item id");
-        let from = SessionMessageSender::Person(sender);
-        let to = SessionMessageTarget::Hosted(target);
-        let _submission = self.submissions.acquire(queue_item_id).await;
         let digest = RunQueue::addressed_digest(&request, &device_id);
         let prior = self
-            .local_submission(queue_item_id, sender, digest.as_str())
-            .await
-            .map_err(send_error)?;
+            .composed_receipt(&request, target, queue_item_id, digest.as_str())
+            .await?;
         let (created_at, result) = if let Some(saved) = prior {
-            if saved.target != Some(target) || !saved.admitted {
-                return Err(refused(
-                    "This message ID already belongs to another delivery.".into(),
-                ));
-            }
-            self.receipt(queue_item_id, &from, &to, MessageSource::Hosted(sender))
-                .await
-                .map_err(send_error)?
-                .and_then(|prior| prior.recorded)
-                .ok_or_else(|| refused("The original delivery could not be confirmed.".into()))?
+            saved
         } else {
             queue.refuse_unchangeable(sender).await?;
             if sender == target {

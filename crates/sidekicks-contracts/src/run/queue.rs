@@ -1,6 +1,6 @@
 //! The message queue: every message the person sends waits here until the agent takes it at its
-//! next step. The lead has one queue and each child its own; every queue verb but the send takes
-//! `childHandle` to reach a child's queue, whose messages arrive through `agent.childRun.steer`.
+//! next step. The lead has one queue and each child its own. List, cancel, reorder and subscribe
+//! take `childHandle` to reach a child's queue, whose messages arrive through `agent.childRun.steer`.
 //! Also the `agent.queueItem.*` event payloads and the frame `agent.queueItem.subscribe` sends.
 
 use schemars::{JsonSchema, Schema};
@@ -778,6 +778,8 @@ queue_item_by_state! {
 pub struct AgentQueueItemCancelRequest {
     /// The item.
     pub queue_item_id: QueueItemId,
+    /// Edit an undelivered message by saving its contents in the session draft upon removal.
+    pub return_to_draft: bool,
     /// The child whose queue holds it; absent for the lead's.
     #[serde(
         default,

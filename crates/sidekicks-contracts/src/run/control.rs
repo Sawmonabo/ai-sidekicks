@@ -41,7 +41,7 @@ use crate::run::queue::summary::{
 };
 use crate::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCancelResponse, AgentQueueItemCreateRequest,
-    AgentQueueItemCreateResponse, AgentQueueItemReorderRequest,
+    AgentQueueItemCreateResponse, AgentQueueItemReorderRequest, QueueItemId,
 };
 use crate::run::state::RunState;
 use crate::session::controls::events::RunSafetyBufferingUpdatedPayload;
@@ -554,6 +554,17 @@ pub struct AgentRunSubscribeRequest {
     pub after_cursor: Option<EventCursor>,
 }
 
+/// The original queue or addressed delivery id, absent only when no send was accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentQueueItemReceiptResponse {
+    /// A failed read or a mismatched request refuses the query instead of reporting absence.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<QueueItemId>")]
+    pub queue_item_id: Option<QueueItemId>,
+}
+
 methods! {
     /// The run-control methods: the queue, interventions, pause and resume, the state stream, a
     /// child's own controls, the recovery question and the provider's choices a run waits on.
@@ -583,6 +594,13 @@ methods! {
                 SessionWorktreeBranchGone,
             ],
         },
+        /// Checks the original send without submitting it or reading the current queue.
+        AgentQueueItemReceipt = query "agent.queueItem.receipt" {
+            mutating: false,
+            params: AgentQueueItemCreateRequest,
+            result: AgentQueueItemReceiptResponse,
+            refusals: [AgentQueueItemNotFound, SessionChangeRefused],
+        },
         /// Reads a queue in the daemon's order.
         AgentQueueItemList = query "agent.queueItem.list" {
             mutating: false,
@@ -590,7 +608,7 @@ methods! {
             result: AgentQueueItemListResponse,
             refusals: [SessionNotFound, AgentChildRunNotFound, AgentChildRunControlRefused],
         },
-        /// Removes a waiting message, or a lead item that reads not delivered.
+        /// Removes a message, optionally returning a failed delivery to its draft atomically.
         AgentQueueItemCancel = mutation "agent.queueItem.cancel" {
             mutating: true,
             params: AgentQueueItemCancelRequest,
@@ -801,6 +819,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalHistory>(),
         Definition::read::<AgentRunRecoveryStepsAddedPayload>(),
         Definition::read::<AgentRunSubscribeRequest>(),
+        Definition::read::<AgentQueueItemReceiptResponse>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&RUN_CONTROL_METHOD_DESCRIPTORS],

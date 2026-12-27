@@ -3,6 +3,7 @@
 import { useEffect, type ReactElement } from "react";
 import { act, render } from "@testing-library/react";
 import type {
+  AgentQueueItemCancelRequest,
   AgentQueueItemCreateRequest,
   AgentQueueItemReorderRequest,
   QueueItemId,
@@ -74,13 +75,13 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
   deliverFrame: (frame: RunQueueStreamFrame) => void;
   tailedSessionIds: readonly string[];
   listedSessionIds: readonly string[];
-  canceledItemIds: readonly string[];
+  cancellations: readonly AgentQueueItemCancelRequest[];
   retryRequests: readonly AgentQueueItemCreateRequest[];
   reorderRequests: readonly AgentQueueItemReorderRequest[];
 } {
   const tailedSessionIds: string[] = [];
   const listedSessionIds: string[] = [];
-  const canceledItemIds: string[] = [];
+  const cancellations: AgentQueueItemCancelRequest[] = [];
   const retryRequests: AgentQueueItemCreateRequest[] = [];
   const reorderRequests: AgentQueueItemReorderRequest[] = [];
   const tails = new Set<(frame: RunQueueStreamFrame) => void>();
@@ -105,8 +106,8 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
           tails.delete(onFrame);
         };
       },
-      cancel: async (queueItemId) => {
-        canceledItemIds.push(queueItemId);
+      cancel: async (request) => {
+        cancellations.push(request);
       },
       retry: async (request) => {
         retryRequests.push(request);
@@ -127,7 +128,7 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
     deliverFrame,
     tailedSessionIds,
     listedSessionIds,
-    canceledItemIds,
+    cancellations,
     retryRequests,
     reorderRequests,
   };
@@ -155,11 +156,11 @@ export function QueueFeedProbe(props: {
 export async function openFeed(snapshot: readonly QueueItemSummary[] = []): Promise<{
   deliver: (item: QueueItemSummary) => void;
   latest: () => QueueFeed;
-  canceledItemIds: readonly string[];
+  cancellations: readonly AgentQueueItemCancelRequest[];
   retryRequests: readonly AgentQueueItemCreateRequest[];
   reorderRequests: readonly AgentQueueItemReorderRequest[];
 }> {
-  const { bridge, clock, queueCalls, deliver, canceledItemIds, retryRequests, reorderRequests } =
+  const { bridge, clock, queueCalls, deliver, cancellations, retryRequests, reorderRequests } =
     queueFeedBridge(snapshot);
   let held: QueueFeed | undefined;
   render(
@@ -184,7 +185,7 @@ export async function openFeed(snapshot: readonly QueueItemSummary[] = []): Prom
       }
       return held;
     },
-    canceledItemIds,
+    cancellations,
     retryRequests,
     reorderRequests,
   };

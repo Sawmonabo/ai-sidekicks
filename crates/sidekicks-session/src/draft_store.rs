@@ -71,7 +71,8 @@ static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
     1, @updatedAt)
   ON CONFLICT (session_id) DO UPDATE SET
     revision = session_drafts.revision + 1,
-    text = CASE WHEN session_drafts.text = '' THEN excluded.text
+    text = CASE WHEN excluded.text = '' THEN session_drafts.text
+                WHEN session_drafts.text = '' THEN excluded.text
                 ELSE excluded.text || char(10) || session_drafts.text END,
     extras = CASE WHEN excluded.extras IS NULL THEN session_drafts.extras
                   ELSE json_patch(

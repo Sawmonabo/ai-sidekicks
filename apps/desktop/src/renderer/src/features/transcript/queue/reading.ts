@@ -7,6 +7,7 @@
 
 import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
 import type {
+  AgentQueueItemCancelRequest,
   AgentQueueItemCreateRequest,
   AgentQueueItemCreateResponse,
   AgentQueueItemReorderRequest,
@@ -70,8 +71,8 @@ export interface QueueCalls {
   /** A session may hold a draft that needs a newly admitted item before the stream advances. */
   readonly onItem?: (item: QueueItemSummary) => void;
   readonly tail: QueueTailCall;
-  /** Cancels one waiting item before it is admitted. */
-  readonly cancel: (queueItemId: string) => Promise<void>;
+  /** Cancel in one write with the requested draft return. */
+  readonly cancel: (request: AgentQueueItemCancelRequest) => Promise<void>;
   readonly retry: QueueRetryCall;
   readonly reorder: QueueReorderCall;
 }
@@ -92,8 +93,11 @@ export interface QueueFeed extends WireReadState {
   readonly pendingItemIds: ReadonlySet<string>;
   /** Run a composer action only if no other action on this item has started. */
   readonly actOnItem: (queueItemId: string, action: () => Promise<void>) => Promise<void>;
-  /** Only the winning cancel can put the canceled message back in the draft. */
-  readonly cancelItem: (queueItemId: string, onCanceled?: () => Promise<void>) => Promise<void>;
+  /** Edit returns the failed message to its session draft. Remove leaves the draft alone. */
+  readonly cancelItem: (
+    queueItemId: string,
+    options?: Pick<AgentQueueItemCancelRequest, "returnToDraft">,
+  ) => Promise<void>;
   /** Sends one not-delivered item again; a second ask while one is in flight does nothing. */
   readonly retryItem: (queueItemId: string) => Promise<void>;
   /**
@@ -180,11 +184,13 @@ export class SessionQueueReading implements ReadTriggerTarget {
     }
   };
 
-  readonly #cancelItem: QueueFeed["cancelItem"] = (queueItemId, onCanceled) =>
-    this.#actOnItem(queueItemId, async () => {
-      await this.#calls.cancel(queueItemId);
-      await onCanceled?.();
-    });
+  readonly #cancelItem: QueueFeed["cancelItem"] = (queueItemId, options) =>
+    this.#actOnItem(queueItemId, () =>
+      this.#calls.cancel({
+        queueItemId: heldIdAsWireId(queueItemId),
+        returnToDraft: options?.returnToDraft ?? false,
+      }),
+    );
 
   readonly #retryItem: QueueFeed["retryItem"] = (queueItemId) =>
     this.#actOnItem(queueItemId, () => this.#retry(queueItemId));

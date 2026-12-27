@@ -9,7 +9,12 @@ import type {
   AgentQueueItemCreateResponse,
 } from "@ai-sidekicks/contracts/run/queue";
 
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import {
+  callDaemon,
+  unwrapDaemonReply,
+  type DaemonReply,
+} from "#renderer/services/daemon/reply.js";
+import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ComposerMessageOutcome } from "./resolutions.js";
 
@@ -29,6 +34,22 @@ export async function dispatchQueuedMessage(
 ): Promise<ComposerMessageOutcome> {
   const created = await calls.queueCreate(request);
   return { status: "sent", queueItemId: created.queueItemId };
+}
+
+/** Check each original press, including addressed messages, without replaying any of them. */
+export async function readSendReceipts(
+  bridge: PlatformBridge,
+  unanswered: readonly UnansweredSend[],
+): Promise<DaemonReply<ReadonlyMap<string, string>>> {
+  const confirmed = new Map<string, string>();
+  for (const { request } of unanswered) {
+    const reply = await callDaemon(bridge, "agent.queueItem.receipt", request);
+    if (reply.status === "refused") return reply;
+    if (reply.value.queueItemId !== null) {
+      confirmed.set(request.clientIdempotencyKey, reply.value.queueItemId);
+    }
+  }
+  return { status: "served", value: confirmed };
 }
 
 /** The send call over the daemon; a refused send rejects with the daemon's refusal. */

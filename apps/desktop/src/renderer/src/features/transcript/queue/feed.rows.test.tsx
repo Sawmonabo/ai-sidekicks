@@ -48,30 +48,33 @@ import {
 
 describe("a queued item is canceled once", () => {
   it("deduplicates one row without blocking another and releases the cancel on settlement", async () => {
-    const { latest, canceledItemIds } = await openFeed([
-      queueRow(QUEUE_ITEM_A, "queued", AT, 0),
+    const { latest, cancellations } = await openFeed([
+      queueRow(QUEUE_ITEM_A, "notDelivered", AT, 0),
       queueRow(QUEUE_ITEM_B, "queued", AT, 1),
     ]);
-    let handBacks = 0;
-    const handBack = async () => {
-      handBacks += 1;
-    };
+    const handBack = { returnToDraft: true };
     let firstCancel: Promise<void> | undefined;
     act(() => {
       firstCancel = latest().cancelItem(QUEUE_ITEM_A, handBack);
       void latest().cancelItem(QUEUE_ITEM_A, handBack);
       void latest().cancelItem(QUEUE_ITEM_B);
     });
-    expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B]);
+    expect(cancellations).toStrictEqual([
+      { queueItemId: QUEUE_ITEM_A, returnToDraft: true },
+      { queueItemId: QUEUE_ITEM_B, returnToDraft: false },
+    ]);
 
     await act(async () => {
       await firstCancel;
     });
-    expect(handBacks).toBe(1);
     await act(async () => {
       await latest().cancelItem(QUEUE_ITEM_A);
     });
-    expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B, QUEUE_ITEM_A]);
+    expect(cancellations.map(({ queueItemId }) => queueItemId)).toStrictEqual([
+      QUEUE_ITEM_A,
+      QUEUE_ITEM_B,
+      QUEUE_ITEM_A,
+    ]);
   });
 });
 
@@ -80,13 +83,13 @@ describe("a not-delivered item is retried once", () => {
   // new message beside the failed one, which stays not delivered.
   it("replaces the row's message in its own words, keyed by its id, for two presses", async () => {
     const failed = queueRow(QUEUE_ITEM_ID, "notDelivered", "2026-09-02T09:00:00.000Z");
-    const { latest, retryRequests, canceledItemIds } = await openFeed([failed]);
+    const { latest, retryRequests, cancellations } = await openFeed([failed]);
     act(() => {
       void latest().retryItem(QUEUE_ITEM_ID);
       void latest().retryItem(QUEUE_ITEM_ID);
       void latest().cancelItem(QUEUE_ITEM_ID);
     });
-    expect(canceledItemIds).toStrictEqual([]);
+    expect(cancellations).toStrictEqual([]);
     expect(retryRequests).toStrictEqual([
       {
         sessionId: SESSION_ID,

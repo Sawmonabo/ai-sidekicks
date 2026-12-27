@@ -139,12 +139,9 @@ export function queueCallsThroughDaemon(
       });
       return () => release();
     },
-    cancel: async (queueItemId) => {
+    cancel: async (request) => {
       unwrapDaemonReply(
-        await callDaemon(bridge, "agent.queueItem.cancel", {
-          ...queue,
-          queueItemId: heldIdAsWireId(queueItemId),
-        }),
+        await callDaemon(bridge, "agent.queueItem.cancel", { ...request, ...queue }),
       );
     },
     retry: async (request) =>

@@ -458,10 +458,7 @@ impl RunQueue {
         } else {
             MessageSource::Person
         };
-        let key = SendKey::new(
-            request.client_idempotency_key.clone(),
-            SendRequest::Message(&request, &device_id, source),
-        );
+        let key = SendKey::message(&request, &device_id, source);
         if let Some(edit) = staged_edit {
             self.writer
                 .write(vec![bind_resend_statement(

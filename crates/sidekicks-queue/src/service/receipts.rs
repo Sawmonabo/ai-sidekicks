@@ -6,7 +6,7 @@ use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::orchestration::AgentRunCreateRequest;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::children::AgentChildRunSteerRequest;
-use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, PlanMessage};
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, PlanMessage, QueueItemId};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -86,6 +86,18 @@ pub(crate) struct SendKey {
 }
 
 impl SendKey {
+    /// Both admission and receipt lookup identify the original message before expansion.
+    pub(super) fn message(
+        request: &AgentQueueItemCreateRequest,
+        device: &DeviceId,
+        source: MessageSource,
+    ) -> Self {
+        Self::new(
+            request.client_idempotency_key.clone(),
+            SendRequest::Message(request, device, source),
+        )
+    }
+
     /// Identify the original action without persisting a second copy of the message.
     pub(super) fn new(id: ClientUuid, request: SendRequest<'_>) -> Self {
         Self {
@@ -139,8 +151,8 @@ impl SendKey {
                         key.digest.as_ref(),
                     )?
                 {
-                    let id = sidekicks_contracts::run::queue::QueueItemId::new(key.id.as_str())
-                        .expect("a client UUID is a queue id");
+                    let id =
+                        QueueItemId::new(key.id.as_str()).expect("a client UUID is a queue id");
                     return Err(queue_item_not_found(id).into());
                 }
                 return Ok(None);
@@ -158,6 +170,19 @@ impl SendKey {
 }
 
 impl super::RunQueue {
+    /// Look up a person's lead send in any state, refusing a different request or device.
+    pub async fn message_receipt(
+        &self,
+        request: &AgentQueueItemCreateRequest,
+        device: &DeviceId,
+    ) -> Result<Option<QueueItemId>, QueueError> {
+        let key = SendKey::message(request, device, MessageSource::Person);
+        Ok(key
+            .read(&self.pool, request.session_id)
+            .await?
+            .map(|item| item.id))
+    }
+
     /// Bind an addressed submission to the same unexpanded request and device as a lead send.
     pub fn addressed_digest(request: &AgentQueueItemCreateRequest, device: &DeviceId) -> Sha256Hex {
         SendRequest::Message(request, device, MessageSource::Person).digest()

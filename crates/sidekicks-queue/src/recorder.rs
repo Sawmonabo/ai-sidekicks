@@ -573,20 +573,18 @@ impl QueueRecorder {
         Ok(())
     }
 
-    /// Cancels `item`, which reads not delivered, with its event in one write, so no retry sends
-    /// it again. Fails as [`QueueRecordError`] says, refused when the item no longer reads not
-    /// delivered; nothing is written then.
+    /// Cancel an undelivered item and commit any draft return with its event. A late admission
+    /// or failed draft write prevents both changes.
     pub(crate) async fn record_undelivered_cancel(
         &self,
         item: &QueueItemRecord,
         now: &WireInstant,
+        returned: Option<WriteStatement>,
     ) -> Result<(), QueueRecordError> {
         let draft = SessionEventDraft::of_session(item.session_id, &canceled_event(item))?;
-        self.append_all(
-            vec![draft],
-            vec![cancel_undelivered_statement(&item.id, now)],
-        )
-        .await?;
+        let mut statements = vec![cancel_undelivered_statement(&item.id, now)];
+        statements.extend(returned);
+        self.append_all(vec![draft], statements).await?;
         self.raise_queues(std::slice::from_ref(item), false);
         Ok(())
     }

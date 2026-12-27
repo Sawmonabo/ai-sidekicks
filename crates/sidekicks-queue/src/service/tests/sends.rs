@@ -812,6 +812,7 @@ impl Fixture {
             WAIT,
             self.queue.cancel(AgentQueueItemCancelRequest {
                 queue_item_id: item_id,
+                return_to_draft: false,
                 child_handle: None,
             }),
         )

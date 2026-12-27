@@ -11,8 +11,9 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::queue_store::{
-    QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
+    QueueItemOutcome, QueueItemReader, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
 };
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -64,10 +65,21 @@ impl RunQueue {
             state: AgentQueueItemCanceledState::Value,
         };
         match item.state {
+            RecordedQueueItemState::Queued if request.return_to_draft => {
+                return Err(queue_item_not_found(item_id).into());
+            }
             RecordedQueueItemState::Queued => {}
             // An item read not delivered is canceled with its hand kept.
             RecordedQueueItemState::NotDelivered { .. } => {
-                return match self.cancel_undelivered(&item).await? {
+                let returned = if request.return_to_draft {
+                    Some(
+                        item.person_message()
+                            .ok_or_else(|| queue_item_not_found(item_id))?,
+                    )
+                } else {
+                    None
+                };
+                return match self.cancel_undelivered(&item, returned).await? {
                     CancelOutcome::Canceled => Ok(canceled),
                     CancelOutcome::Taken => {
                         Err(unreturned_refusal(item.id, UnreturnedReason::Taken).into())
@@ -142,9 +154,12 @@ impl RunQueue {
     pub(super) async fn cancel_undelivered(
         &self,
         item: &QueueItemRecord,
+        returned: Option<&QueueMessageBody>,
     ) -> Result<CancelOutcome, QueueError> {
         let now = WireInstant::now();
-        let write = self.recorder.record_undelivered_cancel(item, &now);
+        let draft = returned
+            .and_then(|message| returned_messages_statement(&item.session_id, &[message], &now));
+        let write = self.recorder.record_undelivered_cancel(item, &now, draft);
         let Some(result) = self
             .delivery
             .change_undelivered(item.session_id, item.id, write)
@@ -163,9 +178,12 @@ impl RunQueue {
             .map(|current| current.state)
         {
             Some(RecordedQueueItemState::Admitted) => Ok(CancelOutcome::Taken),
-            Some(RecordedQueueItemState::Canceled) => Ok(CancelOutcome::Canceled),
+            Some(RecordedQueueItemState::Canceled) if returned.is_none() => {
+                Ok(CancelOutcome::Canceled)
+            }
             Some(
-                RecordedQueueItemState::Queued
+                RecordedQueueItemState::Canceled
+                | RecordedQueueItemState::Queued
                 | RecordedQueueItemState::NotDelivered { .. }
                 | RecordedQueueItemState::Superseded
                 | RecordedQueueItemState::HandedBack { .. },

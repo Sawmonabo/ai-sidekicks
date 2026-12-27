@@ -16,11 +16,13 @@ use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, S
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
     AgentChildRunSteer, AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList,
-    AgentQueueItemReorder, AgentQueueItemSubscribe,
+    AgentQueueItemReceipt, AgentQueueItemReceiptResponse, AgentQueueItemReorder,
+    AgentQueueItemSubscribe,
 };
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
 };
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, QueueItemId};
 use sidekicks_contracts::session::event_cursor::decode_event_cursor;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_ipc::registry::{
@@ -29,6 +31,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
 use sidekicks_provider::driver::attachments::{AttachmentReadError, AttachmentResolver};
+use sidekicks_provider::driver::session_messages::SessionMessageSent;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::changes::{
     QueueChange, QueueChangeCursor, QueueChangeReadError, QueueChangeSignals, QueueKey,
@@ -92,7 +95,7 @@ struct QueueRecord {
     change_count: watch::Receiver<u64>,
 }
 
-/// Registers `agent.queueItem.create`, `.list`, `.cancel`, `.reorder` and `.subscribe` over
+/// Registers `agent.queueItem.create`, `.receipt`, `.list`, `.cancel`, `.reorder` and `.subscribe` over
 /// `methods`. Fails the start when one is already registered.
 pub(crate) fn register_run_queue(
     registry: &mut MethodRegistryBuilder,
@@ -109,17 +112,54 @@ pub(crate) fn register_run_queue(
     })?;
     let queue = Arc::clone(&methods.queue);
     let messages = Arc::clone(&methods.messages);
-    registry.register::<AgentQueueItemCreate, _>(move |request, context: HandlerContext| {
+    registry.register_ordered::<AgentQueueItemCreate, _, _, _>(
+        move |context, request| {
+            let queue = Arc::clone(&queue);
+            let messages = Arc::clone(&messages);
+            let device_id = context.calling_device(AgentQueueItemCreate::DESCRIPTOR.method)?;
+            let request = request.clone();
+            let mut send = async move {
+                let id = submission_id(&request);
+                let _submission = messages.submissions.acquire(id).await;
+                tokio::task::yield_now().await;
+                if let Some(target) = request.to {
+                    return messages
+                        .send_composed(request, target, id, device_id, &queue)
+                        .await;
+                }
+                Ok(queue.create(request, device_id).await?)
+            }
+            .boxed();
+            // Join the key's FIFO at dispatch, before the gateway can admit a receipt read.
+            // The yield keeps the actual work on the mutation task, which runs to completion
+            // even after disconnection. Polling again there replaces this poll's no-op waker.
+            let started = tokio::task::unconstrained(send.as_mut()).now_or_never();
+            Ok(started.map_or(send, |answer| futures::future::ready(answer).boxed()))
+        },
+        std::convert::identity,
+    )?;
+    let queue = Arc::clone(&methods.queue);
+    let messages = Arc::clone(&methods.messages);
+    registry.register::<AgentQueueItemReceipt, _>(move |request, context: HandlerContext| {
         let queue = Arc::clone(&queue);
         let messages = Arc::clone(&messages);
         async move {
-            let device_id = context.calling_device(AgentQueueItemCreate::DESCRIPTOR.method)?;
-            if let Some(target) = request.to {
-                return messages
-                    .send_composed(request, target, device_id, &queue)
-                    .await;
-            }
-            Ok(queue.create(request, device_id).await?)
+            let device = context.calling_device(AgentQueueItemReceipt::DESCRIPTOR.method)?;
+            let id = submission_id(&request);
+            let _submission = messages.submissions.acquire(id).await;
+            let queue_item_id = if let Some(target) = request.to {
+                let digest = RunQueue::addressed_digest(&request, &device);
+                let prior = messages
+                    .composed_receipt(&request, target, id, digest.as_str())
+                    .await?;
+                match prior {
+                    Some((_, SessionMessageSent::Sent | SessionMessageSent::Queued)) => Some(id),
+                    Some((_, SessionMessageSent::Refused { .. })) | None => None,
+                }
+            } else {
+                queue.message_receipt(&request, &device).await?
+            };
+            Ok(AgentQueueItemReceiptResponse { queue_item_id })
         }
         .boxed()
     })?;
@@ -187,6 +227,11 @@ pub(crate) fn register_run_queue(
             .boxed()
         },
     )
+}
+
+fn submission_id(request: &AgentQueueItemCreateRequest) -> QueueItemId {
+    QueueItemId::new(request.client_idempotency_key.as_str())
+        .expect("a client UUID is a queue item id")
 }
 
 impl QueueRecord {

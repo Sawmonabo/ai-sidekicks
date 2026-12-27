@@ -15,7 +15,7 @@ import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.j
 import { MoveMenuPopup } from "#renderer/components/OverlayPopups/MoveMenuPopup.js";
 import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
-import { handBackOf, isHandOffSeed } from "../item-words.js";
+import { isHandOffSeed } from "../item-words.js";
 import { MessageFiles } from "./MessageFiles.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -204,7 +204,7 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   const locked = useConversationLock() !== undefined;
   const { rowKey } = props;
   const { item } = props.waitingRow;
-  const { queue, composerRequests, refusal, runAct } = props.waitingRows;
+  const { queue, refusal, runAct } = props.waitingRows;
   const failed = props.waitingRow.sent?.failedCopy;
   const offline = props.waitingRows.isServiceUnreachable;
   if (offline && failed === undefined && item?.state !== RETRYABLE_STATE) {
@@ -241,13 +241,9 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     (queued?.kind !== "message"
       ? undefined
       : () => {
-          const sent = props.waitingRows.sessionStore.sentMessages;
-          const handBack = handBackOf(queued, sent.pressFor(queued));
+          // The draft stream delivers the committed return, even if this view leaves first.
           runAct(rowKey, "Edit", "queue-cancel", () =>
-            queue.cancelItem(queued.id, async () => {
-              sent.takePress(queued);
-              await composerRequests.returnToDraft(handBack);
-            }),
+            queue.cancelItem(queued.id, { returnToDraft: true }),
           );
         });
   return (

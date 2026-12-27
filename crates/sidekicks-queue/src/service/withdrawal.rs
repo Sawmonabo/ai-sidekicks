@@ -53,7 +53,9 @@ impl RunQueue {
         };
         let withdrawal = match item.state {
             RecordedQueueItemState::Queued => self.withdraw_queued(&hold, item).await?,
-            RecordedQueueItemState::NotDelivered { .. } => self.cancel_undelivered(&item).await?,
+            RecordedQueueItemState::NotDelivered { .. } => {
+                self.cancel_undelivered(&item, None).await?
+            }
             RecordedQueueItemState::Admitted => CancelOutcome::Taken,
             RecordedQueueItemState::Canceled | RecordedQueueItemState::HandedBack { .. } => {
                 CancelOutcome::Canceled

@@ -80,7 +80,7 @@ async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
                 .expect("the late admission lands");
             let taken = fixture
                 .queue
-                .cancel_undelivered(&not_delivered)
+                .cancel_undelivered(&not_delivered, None)
                 .await
                 .expect("a refused cancel re-reads as taken");
             assert!(matches!(taken, CancelOutcome::Taken));
@@ -104,6 +104,7 @@ async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
                     .queue
                     .cancel(AgentQueueItemCancelRequest {
                         queue_item_id: item_id,
+                        return_to_draft: false,
                         child_handle: None,
                     })
                     .await
@@ -113,6 +114,7 @@ async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
                 .queue
                 .cancel(AgentQueueItemCancelRequest {
                     queue_item_id: item_id,
+                    return_to_draft: false,
                     child_handle,
                 })
                 .await
