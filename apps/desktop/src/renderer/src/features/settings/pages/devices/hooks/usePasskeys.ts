@@ -25,7 +25,8 @@ export function usePasskeys(
   head: string | null | undefined,
   changed: (() => void) | undefined,
 ) {
-  const bridge = usePlatformBridge();
+  const selected = usePlatformBridge();
+  const bridge = selected.desktop?.local ?? selected;
   const clock = useClock();
   const subject = structuralKey([account.expectedRelayOrigin, account.expectedUserId]);
   const { read, state } = useWindowTriggeredRead(

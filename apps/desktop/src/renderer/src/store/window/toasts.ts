@@ -1,3 +1,4 @@
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { createStore } from "zustand/vanilla";
 import type { ToastContent } from "#renderer/components/Toast/Toast.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
@@ -6,6 +7,7 @@ import { toReadableStore, type ReadableStore } from "../readable-store.js";
 
 /** Each app source has one current event, even when all windows are closed. */
 export type AppToastSource =
+  | `approval:${string}`
   | `provider-update:${string}`
   | "window-layout"
   | "keyboard-map"
@@ -33,7 +35,8 @@ export class ToastQueue {
     const current = stack.find((item) => "source" in item && item.source === event.source);
     if (current && "source" in current) {
       const replayed = current.revision === event.revision;
-      if (replayed && sameContent(current, event)) return;
+      if (replayed && current.target?.name === event.target?.name && sameContent(current, event))
+        return;
       const updated = { ...event, id: current.id };
       if (replayed && sameWords(current, updated) && this.#announced.has(current)) {
         this.#announced.add(updated);
@@ -49,7 +52,8 @@ export class ToastQueue {
 
   /** Remove a condition once its source reports that it has ended. */
   public withdraw(source: AppToastSource): void {
-    if (source.startsWith("provider-update:")) this.#dismissed.delete(source);
+    if (source.startsWith("provider-update:") || source.startsWith("approval:"))
+      this.#dismissed.delete(source);
     this.#remove((item) => "source" in item && item.source === source);
   }
 
@@ -145,6 +149,11 @@ export class ToastQueue {
 interface AppToast extends ToastContent {
   readonly source: AppToastSource;
   readonly revision: string | number;
+  readonly target?: {
+    readonly machineId: MachineId;
+    readonly sessionId: string;
+    readonly name: string;
+  };
   readonly shownOnPage?: (route: AppRoute) => boolean;
   readonly onDisplayed?: () => void;
 }

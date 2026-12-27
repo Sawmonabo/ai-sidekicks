@@ -1,4 +1,5 @@
-import { useId } from "react";
+import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { useContext, useId } from "react";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
 import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
 import { useWorkflowAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
@@ -46,14 +47,21 @@ export interface StepBlockerProps {
  */
 export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
   const { step } = props;
+  const wait = useContext(AnswerAccess)?.approvalWait;
   const { press, elsewhere } = useWorkflowAnswer(
     step.workflowRunId + "/" + stepKeyText(step),
     step.status === "waiting" &&
-      (step.waitCause === "approval" ||
+      ((step.waitCause === "approval" && !wait) ||
         step.waitCause === "form" ||
         (step.waitCause === "reply" && step.question !== undefined)),
     step.resolution?.deviceId,
   );
+  if (wait && !props.answer && step.status === "waiting" && step.waitCause === "approval")
+    return (
+      <p className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
+        {wait}
+      </p>
+    );
   const content = (
     <AnsweringCard value={press}>
       <StepContent {...props} />

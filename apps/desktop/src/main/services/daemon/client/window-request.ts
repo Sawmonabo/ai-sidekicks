@@ -24,6 +24,8 @@ export function readWindowRequest(message: unknown): ClientHelperWindowRequest |
     return undefined;
   }
   switch (message["kind"]) {
+    case "machine.reconnect":
+      return { kind: "machine.reconnect" };
     case "call":
       return isId(message["callId"]) && isRequestBody(message)
         ? (message as ClientHelperWindowRequest)

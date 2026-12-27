@@ -18,7 +18,7 @@ export function useCardReading<T>(
     frame?.readable.subscribe ?? idle,
     () => frame?.getState().mainProcessState.remote,
   );
-  const machine = useMachineName(frame ? bridge.web : undefined);
+  const machine = useMachineName(frame ? bridge : undefined);
   const state = read?.state;
   const batch = state?.kind === "loaded" ? state.value : undefined;
   const [held, keep] = useState<{ read: typeof read; batch: CardBatch<T> }>();
@@ -28,9 +28,9 @@ export function useCardReading<T>(
   const connection = bridge.transportReconnect.connection;
   return useMemo<CardReading<T>>(() => {
     function unavailable(status: typeof remote, link: symbol): string | undefined {
-      if (!frame || (!status && !bridge.web)) return undefined;
+      if (!frame || (!status && !bridge.remote)) return undefined;
       const checking = `Checking with ${machine}…`;
-      if (!status || (bridge.web && status.machineId !== bridge.web.machine.machineId))
+      if (!status || (bridge.remote && status.machineId !== bridge.remote.machineId))
         return checking;
       if (status.state !== "connected")
         return remoteConnectionWords(status.state, machine, "answer");
@@ -39,6 +39,11 @@ export function useCardReading<T>(
     const notice = parent?.notice ?? unavailable(remote, connection);
     const access: CardAccess = {
       notice,
+      ...(bridge.desktop &&
+        remote?.state === "machineBehind" &&
+        remote.machineId === bridge.remote?.machineId && {
+          approvalWait: `Waiting for approval on ${machine}`,
+        }),
       current: () =>
         notice === undefined &&
         read !== undefined &&

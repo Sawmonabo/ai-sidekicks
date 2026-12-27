@@ -48,7 +48,7 @@ import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
 import { SessionListNothing } from "./SessionListNothing.js";
 import { SessionListRefusal } from "./SessionListRefusal.js";
 import { SessionRowGroup } from "./SessionRowGroup.js";
-import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { SelectedMachine } from "#renderer/components/MachineSwitch/MachineSwitch.js";
 import "./SessionList.css";
 
 const NO_PROJECTS: readonly ProjectListEntry[] = [];
@@ -336,13 +336,7 @@ export function SessionList(
         rows.onKeyDown(event);
       }}
     >
-      {bridge.web ? (
-        <MachineSwitch
-          directory={bridge.web.account}
-          machineId={bridge.web.machine.machineId}
-          select={bridge.web.select}
-        />
-      ) : null}
+      <SelectedMachine bridge={bridge} />
       <div className="meridian-session-list__tools">
         <div className="meridian-session-list__search">
           <Glyph name="search" />

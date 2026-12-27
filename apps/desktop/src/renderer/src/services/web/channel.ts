@@ -1,24 +1,11 @@
 import { DEVICE_METHOD_DESCRIPTORS, type DeviceMethodTypes } from "@ai-sidekicks/contracts/device";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import {
-  MACHINE_EDITOR_METHOD_DESCRIPTORS,
-  type MachineEditorListResponse,
-} from "@ai-sidekicks/contracts/machine/editor";
+import { remoteSettings, remoteEditors } from "../platform/remote.js";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
-import {
-  MACHINE_SETTINGS_METHOD_DESCRIPTORS,
-  type MachineSettingsReading,
-  type MachineSettingsUpdateResponse,
-} from "@ai-sidekicks/contracts/machine/settings";
 import {
   PRESENCE_METHOD_DESCRIPTORS,
   type PresenceHeartbeatSendRequest,
 } from "@ai-sidekicks/contracts/presence";
-import {
-  SESSION_METHOD_DESCRIPTORS,
-  validateSessionExistsResponse,
-} from "@ai-sidekicks/contracts/session/methods";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalOutputSubscribeRequest } from "@ai-sidekicks/contracts/terminal";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import {
@@ -84,45 +71,14 @@ export class WebMachine {
         return Promise.resolve();
       },
     };
-    const methods = MACHINE_SETTINGS_METHOD_DESCRIPTORS;
-    this.machineSettings = {
-      read: async () =>
-        (await this.#link.call<MachineSettingsReading>(methods["machine.settings.read"], {})).value,
-      write: async (change) =>
-        (
-          await this.#link.call<MachineSettingsUpdateResponse>(methods["machine.settings.update"], {
-            change,
-          })
-        ).value.settings,
-      subscribe: (handler, onEnded) =>
-        this.#subscribe(
-          methods["machine.settings.subscribe"],
-          {},
-          (value) => handler(value as MachineSettingsReading),
-          onEnded,
-        ),
-    };
+    this.machineSettings = remoteSettings(
+      this.#link.call.bind(this.#link),
+      (descriptor, deliver, onEnded) => this.#subscribe(descriptor, {}, deliver, onEnded),
+    );
   }
 
-  /** Resolve an address without retrieving the session's draft or history. */
-  public async holdsSession(sessionId: SessionId, signal: AbortSignal): Promise<boolean> {
-    const response = await this.#link.call<unknown>(
-      SESSION_METHOD_DESCRIPTORS["session.exists"],
-      { sessionId },
-      signal,
-    );
-    if (!validateSessionExistsResponse(response.value))
-      throw new Error("Invalid session lookup result");
-    return response.value.exists;
-  }
-
-  /** The catalog as read by the selected computer's desktop host. */
-  public async listEditors(): Promise<MachineEditorListResponse["editors"]> {
-    const response = await this.#link.call<MachineEditorListResponse>(
-      MACHINE_EDITOR_METHOD_DESCRIPTORS["machine.editor.list"],
-      {},
-    );
-    return response.value.editors;
+  public listEditors(): ReturnType<typeof remoteEditors> {
+    return remoteEditors(this.#link.call.bind(this.#link));
   }
 
   public async sendPresence(params: PresenceHeartbeatSendRequest): Promise<void> {

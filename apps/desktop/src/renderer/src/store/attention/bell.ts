@@ -7,6 +7,8 @@ import { AttentionSummary, type AttentionReading } from "./summary.js";
 export interface BellSource {
   readonly machineId: MachineId;
   readonly name?: string;
+  /** A current desktop handshake says this source needs a newer service. */
+  readonly machineBehind?: boolean;
 }
 
 export interface MachineReading {

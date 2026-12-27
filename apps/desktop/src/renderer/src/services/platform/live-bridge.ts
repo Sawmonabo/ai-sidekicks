@@ -11,6 +11,7 @@ import { FIXTURE_LAUNCH_GLOBAL, type FixtureLaunch } from "#shared/fixture-launc
 import type { PreloadApi } from "#shared/preload-api.js";
 import type { PlatformBridge } from "./bridge.js";
 import { ClockLocale } from "./clock-locale.js";
+import { DesktopDirectory } from "./desktop/directory.js";
 import { createDaemonPortWire } from "./daemon-port-client.js";
 import { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 import { TransportReconnectSignal } from "../transport/reconnect.js";
@@ -35,7 +36,7 @@ export function readFixtureLaunch(): FixtureLaunch | undefined {
 
 /** Wraps the installed preload bridge as the window's platform bridge. */
 export function createLiveBridge(preloadApi: PreloadApi): PlatformBridge {
-  return {
+  const local: PlatformBridge = {
     ...preloadApi,
     // Each window holds its own port to the client helper.
     daemon: createDaemonPortWire(preloadApi.daemon, window),
@@ -48,6 +49,7 @@ export function createLiveBridge(preloadApi: PreloadApi): PlatformBridge {
     pendingClipboardCopies: new PendingClipboardCopies(),
     source: "live",
   };
+  return new DesktopDirectory(local, preloadApi).local;
 }
 
 /**

@@ -70,7 +70,12 @@ function Connected(props: DevicesPageProps): ReactNode {
           onTryAgain={retry}
         />
       ) : (
-        <List {...props} reading={reading} refresh={retry} />
+        <List
+          {...props}
+          portOwner={bridge.remote?.machineId ?? props.here}
+          reading={reading}
+          refresh={retry}
+        />
       )}
     </>
   );
@@ -107,7 +112,7 @@ function Reconnect({ asOf }: { readonly asOf: string | undefined }): ReactNode {
         onClick={() =>
           web
             ? web.machine.reconnect()
-            : edit.submit(() => callDaemon(bridge, "relay.reconnect", {}))
+            : edit.submit(() => callDaemon(bridge.desktop?.local ?? bridge, "relay.reconnect", {}))
         }
       >
         Connect here
@@ -126,14 +131,16 @@ function Reconnect({ asOf }: { readonly asOf: string | undefined }): ReactNode {
 function List({
   reading,
   refresh,
+  portOwner,
   ...page
 }: DevicesPageProps & {
+  readonly portOwner?: string | undefined;
   readonly reading: Exclude<DeviceListReading, { type: "unread" }>;
   readonly refresh: () => void;
 }): ReactNode {
   const { clock, locale } = page;
   const { machines, devices, statementHead } = reading.list;
-  const local = machines.find((entry) => entry.machineId === page.here);
+  const selected = machines.find((entry) => entry.machineId === portOwner);
   const now = useRelativeTimesNow(
     clock,
     [...machines, ...devices].flatMap(({ lastSeenAt }) =>
@@ -224,10 +231,10 @@ function List({
         )}
       </section>
       {page.renderPasskeys(statementHead, changed)}
-      {local && (
+      {selected && (
         <SharedPorts
-          key={local.machineId}
-          machine={local.name}
+          key={selected.machineId}
+          machine={selected.name}
           ports={page.ports}
           anchor={page.anchor}
         />

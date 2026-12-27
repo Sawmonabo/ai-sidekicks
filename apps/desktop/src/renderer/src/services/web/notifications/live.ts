@@ -4,12 +4,8 @@
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { attentionTarget, isWaiting } from "#shared/attention.js";
 import type { WebMachine } from "../channel.js";
-import { attentionFeedFor } from "#renderer/services/daemon/attention.js";
-import {
-  attentionProjections,
-  withAttentionRetry,
-  type AttentionReading,
-} from "#renderer/store/attention/summary.js";
+import { followProjection } from "#renderer/services/daemon/attention.js";
+import type { AttentionReading } from "#renderer/store/attention/summary.js";
 import type { WebAccount } from "../account.js";
 import { isAppVisible } from "../bridge/presence.js";
 import { closeResolved, setCount, show } from "./display.js";
@@ -34,18 +30,11 @@ export interface AttentionObserver {
 }
 
 export function followAttention(host: LiveHost, bridge: WebMachine): AttentionObserver {
-  const feed = attentionFeedFor(bridge);
   const live = new LiveBanners(host);
-  const changed = (): void => {
-    const current = attentionProjections.stateOf(feed);
-    if (current.phase === "read") {
-      if (!current.isCurrent()) return;
-      live.receive(current);
-    }
-    host.project(withAttentionRetry(feed, current));
-  };
-  const detach = attentionProjections.watch(feed, changed);
-  changed();
+  const detach = followProjection(bridge, (current) => {
+    if (current.phase === "read") live.receive(current);
+    host.project(current);
+  });
   return {
     ready: () => live.ready(),
     detach: () => {

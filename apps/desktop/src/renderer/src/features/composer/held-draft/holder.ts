@@ -1,11 +1,7 @@
-// One session's draft as the daemon holds it, beside the words the window's draft store holds for
-// the line. A held draft at a newer revision lands in the line: whole where nothing typed here is
-// unsaved, merged with that typing where something is (`merge.ts`), and a draft at a revision this
-// composer already took, or the empty draft of revision 0, writes nothing. The words and what rides
-// with them are saved to the daemon one second after typing pauses, at once when asked (the session
-// is left, the window closes, Send cleared the draft), one save at a time; a save the daemon
-// refuses as stale waits for the newer draft, merges it and saves again. Nothing is kept anywhere
-// but the window's memory and the daemon.
+// Merge newer service drafts with unsaved local edits. A duplicate revision or the empty
+// initial draft changes nothing. Save one revision at a time after typing pauses, immediately
+// on send, leave or close. A stale save waits for the newer draft before merging and retrying.
+// Only this window's memory and the original service hold the draft.
 
 import {
   SESSION_DRAFT_REVISION_STALE_CODE,
@@ -214,6 +210,14 @@ export class ComposerHeldDraft {
     this.#forgetReturns();
     this.#release();
     this.#answerSaveWatchers(this.#saveWatchers, SESSION_GONE);
+  }
+
+  /** Also check the last change while another window was saving. */
+  public get hasUnsavedChanges(): boolean {
+    if (this.#discarded || this.#mayRefill) return false;
+    return Boolean(
+      this.#inFlight || this.#awaitingRevision || !sameDraft(this.#current(), this.#synced),
+    );
   }
 
   /** A dormant saved line can be evicted from the window cache and refilled on return. */
@@ -592,8 +596,7 @@ export class ComposerHeldDraft {
     if (this.#saving?.follow && !this.#stopFollowing) {
       this.#withdrawSave ??= pendingSaves.register(
         () => this.#saveForClose(),
-        () =>
-          !this.#inFlight && !this.#awaitingRevision && sameDraft(this.#current(), this.#synced),
+        () => !this.hasUnsavedChanges,
       );
       this.#streamLost = false;
       this.#stopFollowing = this.#saving.follow(this.take);
@@ -628,7 +631,7 @@ export class ComposerHeldDraft {
     this.#stopFollowing = undefined;
     if (sameDraft(this.#current(), this.#synced)) {
       this.#mayRefill = this.#synced.text.length > 0;
-      if (import.meta.env.DEV) this.#draftStore.markSaved(this.#draftKey);
+      this.#draftStore.markSaved(this.#draftKey);
       this.#release();
     }
   }

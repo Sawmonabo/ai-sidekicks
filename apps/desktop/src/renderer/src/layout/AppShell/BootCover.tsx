@@ -9,7 +9,7 @@ import "./BootCover.css";
 
 import { useState, type ReactNode } from "react";
 
-import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { SelectedMachine } from "#renderer/components/MachineSwitch/MachineSwitch.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -45,8 +45,8 @@ export interface BootCoverProps {
   /** Asks main to start the service again with a full set of attempts: the card's `Retry`. */
   readonly requestStart: DaemonStartCall;
   readonly requestRestart?: ((waitId: string) => Promise<void>) | undefined;
-  readonly browser?: {
-    readonly web: NonNullable<PlatformBridge["web"]>;
+  readonly connection?: {
+    readonly bridge: PlatformBridge;
     readonly remote: MainProcessState["remote"];
   };
 }
@@ -63,14 +63,14 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
       data-not-answering={cover.content.kind === "notAnswering" ? "" : undefined}
       inert={cover.isFading}
       aria-busy={
-        props.browser ? props.browser.remote === undefined : cover.content.kind === "working"
+        props.connection ? props.connection.remote === undefined : cover.content.kind === "working"
       }
       onTransitionEnd={cover.onTransitionEnd}
       onTransitionCancel={cover.onTransitionEnd}
     >
       <LiveAnnouncerProvider clock={clock}>
-        {props.browser ? (
-          <BrowserConnection {...props.browser} />
+        {props.connection ? (
+          <RemoteConnection {...props.connection} />
         ) : (
           <>
             {/* The first working line stands; the card, a failure, is said even when drawn first. */}
@@ -101,12 +101,12 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
 }
 
 /** Keep the machine switch reachable before the first answer, even after a lost connection. */
-function BrowserConnection({
-  web,
+function RemoteConnection({
+  bridge,
   remote,
-}: NonNullable<BootCoverProps["browser"]>): React.JSX.Element {
-  const { account, machine } = web;
-  const name = useMachineName(web);
+}: NonNullable<BootCoverProps["connection"]>): React.JSX.Element {
+  const retry = useDaemonStartAction(bridge.daemon.requestStart);
+  const name = useMachineName(bridge);
   const state = remote?.state;
   const waiting =
     state === "offline" ||
@@ -116,17 +116,21 @@ function BrowserConnection({
   const words = waiting ? remoteConnectionWords(state, name, "opening") : `Connecting to ${name}…`;
   return (
     <>
-      <MachineSwitch directory={account} machineId={machine.machineId} select={web.select} />
+      <SelectedMachine bridge={bridge} />
       {waiting ? null : <WorkingIndicator />}
       <div className="meridian-boot-cover__card-line">
         <AnnouncedLine element="span" words={words} politeness="polite">
           {words}
         </AnnouncedLine>{" "}
-        {waiting ? (
+        {waiting && !remote?.retrying ? (
           <button
             type="button"
             className="meridian-clickable-word"
-            onClick={() => machine.reconnect()}
+            onClick={() => {
+              void retry().catch((failure: unknown) =>
+                recordRejectedRequest("layout/AppShell", "reconnect-failed", failure),
+              );
+            }}
           >
             {state === "displaced" ? "Connect here" : "Retry"}
           </button>

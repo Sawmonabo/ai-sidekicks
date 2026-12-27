@@ -158,6 +158,10 @@ class ResolvedPlatformBridge {
   public install(): () => void {
     const composed = this.#composed;
     if (composed === undefined) {
+      if (!this.#suppliedBridge && this.#resolution.status === "ready") {
+        const directory = this.#resolution.bridge.desktop?.directory;
+        if (directory) return directory.start();
+      }
       return () => undefined;
     }
     const removeHandles = composed.installHandles();

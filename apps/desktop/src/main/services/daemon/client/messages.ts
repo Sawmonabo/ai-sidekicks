@@ -3,6 +3,7 @@
 // and state, the service's ending and its process identity, which only main asks for, a window's
 // port, and the file-path asks main answers for a window's call.
 
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type {
   DaemonEndingOutcome,
   DaemonEndingRequest,
@@ -199,7 +200,11 @@ export type MainToClientHelperMessage =
    * request waits for a connect.
    */
   | { readonly kind: "link.close" }
-  | { readonly kind: "window.port"; readonly windowId: number }
+  | {
+      readonly kind: "window.port";
+      readonly windowId: number;
+      readonly selection?: MachineConnectionSubscribeRequest;
+    }
   | {
       readonly kind: "filePaths.swapped";
       readonly askId: number;

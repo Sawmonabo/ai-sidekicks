@@ -61,10 +61,10 @@ export function sessionComposition(
         : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
             crypto.randomUUID(),
           );
-    if (import.meta.env.DEV) {
-      temporaryInput(sessionStore.heldValues).hasChanges = () =>
-        sessionId === undefined ? hasDraft(heldDraft, staging) : hasPendingFiles(staging);
-    }
+    temporaryInput(sessionStore.heldValues).hasChanges = () =>
+      sessionId === undefined
+        ? hasDraft(heldDraft, staging)
+        : heldDraft.hasUnsavedChanges || hasPendingFiles(staging);
     sessionStore.composerRequests.holdDraft({
       restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
       hasAttachment: (id) => heldDraft.hasAttachment(id),

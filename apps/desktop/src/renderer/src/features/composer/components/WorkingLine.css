@@ -70,6 +70,8 @@
   color: var(--meridian-text-faint);
 }
 
+.meridian-working-line--approval,
+.meridian-working-line--approval .meridian-composer-elapsed,
 .meridian-composer-run-controls [aria-pressed="true"] {
   color: var(--meridian-amber-text);
 }

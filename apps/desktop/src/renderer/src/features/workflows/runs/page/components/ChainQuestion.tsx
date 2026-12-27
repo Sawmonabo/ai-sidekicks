@@ -1,4 +1,5 @@
 import { useContext, useState } from "react";
+import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
 import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
 import {
@@ -52,9 +53,10 @@ export function ChainQuestion(
 ): React.JSX.Element {
   const [receipt, setReceipt] = useState<AnsweredChainQuestion>();
   const answered = props.question.state === "answered" ? props.question : receipt;
+  const wait = useContext(AnswerAccess)?.approvalWait;
   const { press, elsewhere } = useWorkflowAnswer(
     props.chainRoot.runId,
-    answered === undefined,
+    answered === undefined && !wait,
     answered?.deviceId,
   );
   if (answered !== undefined) {
@@ -65,6 +67,12 @@ export function ChainQuestion(
     );
     return elsewhere ? <AnsweredOn deviceId={elsewhere}>{content}</AnsweredOn> : content;
   }
+  if (wait)
+    return (
+      <p className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
+        {wait}
+      </p>
+    );
   const prompt: ChainPrompt = {
     chainRoot: props.chainRoot,
     bridge: props.bridge,

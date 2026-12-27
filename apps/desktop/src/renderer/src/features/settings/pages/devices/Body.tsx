@@ -27,9 +27,9 @@ import type { Clock } from "#renderer/lib/clock.js";
 import type { DevicesPageProps } from "#renderer/registries/devices.js";
 import { Passkeys, WebPasskeys } from "./Passkeys.js";
 
-/** Browsers follow their own account even during a computer reconnect. */
+/** Account administration stays on the receiving device across a target disconnect. */
 export function Body({ mainProcessState, bridge }: SettingsPageContext): ReactNode {
-  return bridge.web || mainProcessState.connection.kind === "connected" ? (
+  return bridge.web || bridge.desktop || mainProcessState.connection.kind === "connected" ? (
     <Account bridge={bridge} mainProcessState={mainProcessState} />
   ) : null;
 }
@@ -100,7 +100,12 @@ function Account({
             {state.relayOrigin !== null && (
               <SignedIn
                 bridge={bridge}
-                here={bridge.web?.machine.machineId ?? mainProcessState.deviceId}
+                here={
+                  bridge.web?.machine.machineId ??
+                  (bridge.desktop
+                    ? bridge.desktop.directory.snapshot().localId
+                    : mainProcessState.deviceId)
+                }
                 browserDisplaced={
                   bridge.web !== undefined &&
                   mainProcessState.remote?.machineId === bridge.web.machine.machineId &&

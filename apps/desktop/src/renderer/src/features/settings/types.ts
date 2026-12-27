@@ -33,8 +33,8 @@ export interface SettingsControl {
  */
 export interface SettingsPageContext {
   readonly bridge: PlatformBridge;
-  /** The name in the signed directory, only on a browser visiting a machine. */
-  readonly webMachineName?: string | undefined;
+  /** The name in the signed directory, only when visiting another machine. */
+  readonly remoteMachineName?: string | undefined;
   /** Follow a link to the session or workflow holding an update. */
   readonly navigation: RouteNavigation;
   /** Renderer-local page navigation — the deep-link grammar's other half. */

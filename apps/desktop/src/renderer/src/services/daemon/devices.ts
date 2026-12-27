@@ -17,7 +17,10 @@ export type DeviceSource = PlatformBridge | WebAccount;
 
 /** The Devices page and attribution follow the same account. SharedFeed forgets its
  * reading on last release. A different sign-in or transport gets a fresh list. */
-export const deviceAccountFor: typeof accountFeed = new BridgeFeeds(accountFeed).feedFor;
+export function deviceAccountFor(bridge: PlatformBridge): ReturnType<typeof accountFeed> {
+  return accounts.feedFor(bridge.desktop?.local ?? bridge);
+}
+const accounts = new BridgeFeeds(accountFeed);
 
 /** Desktop delegates to its service. The browser only uses its own signed account. */
 export function callDevice<M extends Selection["procedure"]>(
@@ -25,7 +28,8 @@ export function callDevice<M extends Selection["procedure"]>(
   request: Selection & { readonly procedure: M },
 ): Promise<DaemonReply<ControlPlaneResult<M>>> {
   if ("daemon" in source) {
-    if (!source.web) return callDaemon<M>(source, "controlPlane.call", request);
+    if (!source.web)
+      return callDaemon<M>(source.desktop?.local ?? source, "controlPlane.call", request);
     source = source.web.account;
   }
   const { settings } = source;

@@ -46,6 +46,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import type { PaletteRunControl } from "../run/controls/gating.js";
 import type { ProviderWarning } from "../provider-notices.js";
+import { useApprovalWait } from "../approval/components/PendingApprovals.js";
 import { RunningCommandList } from "./RunningCommandList.js";
 import "./WorkingLine.css";
 
@@ -123,7 +124,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
     );
   }, [bridge, sessionId, wireRun, active]);
   const remote = props.remote;
-  const machine = useMachineName(remote ? bridge.web : undefined);
+  const machine = useMachineName(remote ? bridge : undefined);
   const readOnly =
     remote?.state === "machineBehind" || remote?.state === "clientBehind"
       ? remoteConnectionWords(remote.state, machine)
@@ -140,6 +141,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
     if (!available) setOpen(undefined);
   }, [available]);
 
+  const approval = useApprovalWait(isChild ? runId : undefined, state === "waitingForApproval");
   const paused = state === "paused" || state === "pausing";
   const stopped = paused || (state !== undefined && !active);
   const pendingCommand =
@@ -163,10 +165,26 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       <ConnectionLine
         bridge={bridge}
         start={active && !stopped ? start : undefined}
-        canRetry={props.connectionStage === "notAnswering"}
+        canRetry={remote ? !remote.retrying : props.connectionStage === "notAnswering"}
         remote={remote}
         machine={machine}
       />
+    );
+  }
+  if (approval) {
+    const since =
+      (active && !starting ? start : undefined) ??
+      (approval.at && parseInstant(approval.at).epochMilliseconds);
+    return (
+      <AnnouncedLine
+        element="div"
+        className="meridian-working-line meridian-working-line--approval"
+        words={approval.words}
+        politeness="polite"
+      >
+        <span>{approval.words}</span>
+        {typeof since === "number" && <Elapsed start={since} stopped={false} />}
+      </AnnouncedLine>
     );
   }
   if (props.confirmation) return props.confirmation;

@@ -232,7 +232,11 @@ export class WebHost {
     const files = createWebFiles();
     const bridge: PlatformBridge = {
       source: "web",
+      remote: { machineId, view: view.signal },
       machines: {
+        select: (id) => {
+          if (!view.signal.aborted) this.select(id);
+        },
         current: machineId,
         bell: this.#machines,
         openOn: (id, route) => {
@@ -248,10 +252,6 @@ export class WebHost {
       web: {
         account: this.#account,
         machine,
-        view: view.signal,
-        select: (id) => {
-          if (!view.signal.aborted) this.select(id);
-        },
         guardSwitch: (guard) => {
           if (view.signal.aborted) return () => undefined;
           this.#guard = guard;

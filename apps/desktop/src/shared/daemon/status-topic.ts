@@ -12,6 +12,11 @@ import type {
   DaemonCannotStop,
   DaemonStopStep,
 } from "@ai-sidekicks/contracts/daemon/service-status";
+import {
+  NEGOTIATION_REASON_FLOOR_EXCEEDED,
+  NEGOTIATION_REASON_CEILING_EXCEEDED,
+  type ConnectionInitializeResponse,
+} from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 
 /**
@@ -106,7 +111,7 @@ export type ServiceCannotStop =
  * default: rendering `startedByApp: false` before anything said so would claim a fact never read.
  */
 export interface MainProcessState {
-  /** For a browser, the selected machine and the outcome of its last negotiation. */
+  /** The selected machine and the outcome of its last negotiation. */
   readonly remote?: {
     readonly machineId: MachineId;
     readonly retrying: boolean;
@@ -131,3 +136,37 @@ export interface MainProcessState {
   /** Only after a `Stop` that did not happen, until the next start or link. */
   readonly cannotStop: ServiceCannotStop | undefined;
 }
+
+/** A reason outside the agreed protocol range cannot establish a connection. */
+export function remoteCompatibility(
+  response: ConnectionInitializeResponse,
+): RemoteState | undefined {
+  if (response.compatible) return "connected";
+  if (response.reason === NEGOTIATION_REASON_FLOOR_EXCEEDED) return "clientBehind";
+  if (response.reason === NEGOTIATION_REASON_CEILING_EXCEEDED) return "machineBehind";
+  return undefined;
+}
+
+/** A selected computer has no local supervisor. Only initialization identifies its caller. */
+export function remoteStatus(
+  machineId: MachineId,
+  deviceId: string | undefined,
+  state?: RemoteState,
+  retrying = false,
+): MainProcessState {
+  return {
+    connection:
+      deviceId !== undefined
+        ? { kind: "connected" }
+        : state === undefined
+          ? { kind: "connecting" }
+          : { kind: "unknown", lastError: undefined },
+    ...(state === undefined ? {} : { remote: { machineId, state, retrying } }),
+    deviceId,
+    startedByApp: undefined,
+    whileSignedOut: undefined,
+    cannotStart: undefined,
+    cannotStop: undefined,
+  };
+}
+export type RemoteState = NonNullable<MainProcessState["remote"]>["state"];

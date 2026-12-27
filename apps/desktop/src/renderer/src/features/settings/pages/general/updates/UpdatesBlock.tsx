@@ -55,7 +55,9 @@ export interface UpdatesBlockProps {
   readonly onReadAgain: () => void;
   /** The updater's controls the block's presses call. */
   readonly updater: UpdaterCalls;
-  /** The shared machine settings for the app and provider update switches. */
+  /** App updates belong to this install even while browsing another computer. */
+  readonly install: Pick<UpdatesBlockProps, "preferences" | "isPastLoadingDelay">;
+  /** Provider updates belong to the selected machine. */
   readonly preferences: Pick<
     MachineSettingsBinding,
     "snapshot" | "settings" | "isPending" | "refusalFor" | "choose" | "retry" | "readAgain"
@@ -91,7 +93,7 @@ export function UpdatesBlock(
 }
 
 function InstallUpdates(props: UpdatesBlockProps): ReactNode {
-  const { reading, updater, preferences } = props;
+  const { reading, updater, install } = props;
   const clock = useClock();
   const clockLocale = useClockLocale();
   // The state the first read lands on stands; a later change of state is said.
@@ -198,10 +200,10 @@ function InstallUpdates(props: UpdatesBlockProps): ReactNode {
       )}
 
       <MachineSettingSwitchRow
-        preferences={preferences}
+        preferences={install.preferences}
         member="updatesAutomatic"
         control={GENERAL_CONTROLS.checkForUpdatesAutomatically}
-        isPastLoadingDelay={props.isPastLoadingDelay}
+        isPastLoadingDelay={install.isPastLoadingDelay}
       />
     </>
   );

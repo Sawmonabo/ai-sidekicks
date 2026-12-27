@@ -50,13 +50,14 @@ import {
 } from "@ai-sidekicks/contracts/presence";
 
 import {
+  REMOTE_MACHINE_METHODS,
   WINDOW_METHOD_DESCRIPTORS,
   type WindowMethodDescriptor,
   type WindowMethodTypes,
 } from "#shared/daemon/method-bindings.js";
 
 /** Who sends a request: main over the parentPort, or a window over the port main handed it. */
-export type ClientHelperChannelKind = "main" | "window";
+export type ClientHelperChannelKind = "main" | "window" | "remote";
 
 /**
  * The params, result and emission types of every method main calls or opens, by its wire name:
@@ -97,7 +98,11 @@ const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.fr
 /** Each channel's list. */
 const ALLOWED_METHODS_BY_CHANNEL: Readonly<
   Record<ClientHelperChannelKind, Readonly<Record<string, WindowMethodDescriptor>>>
-> = Object.freeze({ main: MAIN_METHODS, window: WINDOW_METHODS });
+> = Object.freeze({
+  main: MAIN_METHODS,
+  window: WINDOW_METHODS,
+  remote: { ...WINDOW_METHODS, ...REMOTE_MACHINE_METHODS },
+});
 
 /**
  * Why a request for `method` from `channel` may not go to the addon, in the wire's error shape, or
@@ -111,7 +116,7 @@ export function requestRefusal(
   params?: unknown,
 ): JsonRpcError | undefined {
   if (
-    channel === "window" &&
+    channel !== "main" &&
     method === "attention.subscribe" &&
     typeof params === "object" &&
     params !== null &&

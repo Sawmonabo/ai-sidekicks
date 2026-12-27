@@ -15,12 +15,15 @@ import { KEYED_CALL_RESEND_WINDOW_MS } from "@ai-sidekicks/contracts/jsonrpc/mes
 import {
   HANDSHAKE_DEADLINE_MS,
   LINK_REOPEN_WINDOW_MS,
-  NEGOTIATION_REASON_FLOOR_EXCEEDED,
-  NEGOTIATION_REASON_CEILING_EXCEEDED,
 } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
-import type { MainProcessState } from "#shared/daemon/status-topic.js";
+import {
+  remoteCompatibility,
+  remoteStatus,
+  type MainProcessState,
+  type RemoteState,
+} from "#shared/daemon/status-topic.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -153,19 +156,12 @@ export class MachineLink {
   }
 
   #reading(state?: RemoteState, retrying = false): MainProcessState {
-    return {
-      connection: this.#current
-        ? { kind: "connected" }
-        : state === undefined
-          ? { kind: "connecting" }
-          : { kind: "unknown", lastError: undefined },
-      ...(state === undefined ? {} : { remote: { machineId: this.#machineId, state, retrying } }),
-      deviceId: this.#current ? this.#account.deviceId : undefined,
-      startedByApp: undefined,
-      whileSignedOut: undefined,
-      cannotStart: undefined,
-      cannotStop: undefined,
-    };
+    return remoteStatus(
+      this.#machineId,
+      this.#current ? this.#account.deviceId : undefined,
+      state,
+      retrying,
+    );
   }
 
   #publish(state: RemoteState, retrying = false): void {
@@ -325,12 +321,8 @@ export class MachineLink {
     void connection.initialized
       .then(async (response) => {
         if (signal.aborted) return;
-        let state: RemoteState = "connected";
-        if (!response.compatible) {
-          if (response.reason === NEGOTIATION_REASON_FLOOR_EXCEEDED) state = "clientBehind";
-          else if (response.reason === NEGOTIATION_REASON_CEILING_EXCEEDED) state = "machineBehind";
-          else throw new ChannelError();
-        }
+        const state = remoteCompatibility(response);
+        if (!state) throw new ChannelError();
         if (response.compatible) await this.#followStatements(connection, pin, signal, attempt);
         if (signal.aborted || !this.#account.current(pin)) return;
         this.#clock.cancel(deadline);
@@ -397,8 +389,6 @@ export class MachineLink {
     await advance();
   }
 }
-
-type RemoteState = NonNullable<MainProcessState["remote"]>["state"];
 
 function terminal(error: unknown): boolean {
   return (

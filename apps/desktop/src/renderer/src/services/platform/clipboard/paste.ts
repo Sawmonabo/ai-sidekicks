@@ -14,10 +14,7 @@ export async function pasteInWindow(
   const copies = bridge.pendingClipboardCopies;
   if (!copies.isPending) {
     if (bridge.window.paste) await bridge.window.paste(windowId);
-    else if (
-      !("readClipboardText" in bridge.native) ||
-      !deliverHeldPaste(field, { text: await bridge.native.readClipboardText() })
-    )
+    else if (!deliverHeldPaste(field, { text: await bridge.native.readClipboardText() }))
       throw new Error("The clipboard could not be pasted.");
     return;
   }

@@ -9,6 +9,9 @@
 // Everything below reads the window it is in from `OwnerWindowProvider`, and runs its frame work
 // on that window's own paint through `WindowClockProvider`.
 
+import { Dialog } from "@base-ui/react/dialog";
+import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
+import type { SwitchQuestion } from "./hooks/useMachineSwitch.js";
 import { createPortal, flushSync } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
@@ -82,6 +85,7 @@ export interface AppStores {
 
 /** What the app hands one window. */
 export interface AppWindowProps {
+  readonly switchQuestion?: SwitchQuestion | undefined;
   readonly openWindow: OpenWindow;
   readonly windows: WindowStores;
   /** This window's frame store, which the app keeps so its commands can act on it. */
@@ -123,7 +127,11 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
   const cover = useBootCover(frameStore, hasServiceAnswered);
   const remote = useWindowStore(frameStore, (state) => state.mainProcessState.remote);
   return (
-    <div className="meridian-window" data-caption={props.bridge.app.drawsWindowTitle}>
+    <div
+      className="meridian-window"
+      inert={props.switchQuestion !== undefined && props.switchQuestion.owner !== frameStore}
+      data-caption={props.bridge.app.drawsWindowTitle}
+    >
       <AttentionProvider
         canRead={hasServiceAnswered}
         attentionFeed={attentionFeedFor(props.bridge)}
@@ -134,14 +142,17 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
           <FolderPickerProvider bridge={props.bridge}>
             <WindowContents {...props} />
           </FolderPickerProvider>
+          {props.switchQuestion?.owner === frameStore && (
+            <DiscardOnSwitch question={props.switchQuestion} />
+          )}
         </ModalClaimsContext>
       </AttentionProvider>
       {cover === undefined ? null : (
         <BootCover
           cover={cover}
           requestStart={props.bridge.daemon.requestStart}
-          {...(props.bridge.web
-            ? { browser: { web: props.bridge.web, remote } }
+          {...(props.bridge.remote
+            ? { connection: { bridge: props.bridge, remote } }
             : {
                 requestRestart: props.bridge.daemon.requestRestart,
                 recovery: <OfflineRestore frameStore={frameStore} />,
@@ -149,6 +160,36 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
         />
       )}
     </div>
+  );
+}
+
+/** The active question covers only input that the original service has not saved. */
+function DiscardOnSwitch({ question }: { readonly question: SwitchQuestion }): React.JSX.Element {
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) question.answer(false);
+      }}
+    >
+      <OverlayDialogPopup className="meridian-dialog" backdropClassName="meridian-dialog__backdrop">
+        <Dialog.Title className="meridian-dialog__title">Discard unsaved edits?</Dialog.Title>
+        <Dialog.Description className="meridian-dialog__description">
+          Switching computers will discard unsaved edits in all windows. Saved drafts stay on their
+          computer.
+        </Dialog.Description>
+        <div className="meridian-dialog__actions">
+          <Dialog.Close className="meridian-action-button">Stay</Dialog.Close>
+          <button
+            className="meridian-action-button meridian-action-button--raised"
+            type="button"
+            onClick={() => question.answer(true)}
+          >
+            Discard and switch
+          </button>
+        </div>
+      </OverlayDialogPopup>
+    </Dialog.Root>
   );
 }
 

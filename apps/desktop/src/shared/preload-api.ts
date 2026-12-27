@@ -31,6 +31,7 @@ import type {
   DaemonDataEraseResponse,
   DaemonDataExportStartResponse,
 } from "@ai-sidekicks/contracts/daemon/data";
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type { EditorEntry } from "@ai-sidekicks/contracts/machine/editor";
 import type {
   MachineSettings,
@@ -369,9 +370,7 @@ export interface CapturedPage {
  *
  * @consumedBy the Preview pane's page host in main
  */
-export type BrowserPaneEvent =
-  | { readonly kind: "downloadRefused"; readonly fileName: string }
-  | { readonly kind: "pageCrashed" };
+export type BrowserPaneEvent = { readonly kind: "pageCrashed" };
 
 /** What `daemon.subscribe` opens: one of the daemon's subscriptions, or main's status topic. */
 export type DaemonWireTopic = DaemonStreamMethod | DaemonStatusTopic;
@@ -528,10 +527,10 @@ export interface DaemonPreload extends ServiceControls {
   cancelBackupRead(requestId: string): Promise<void>;
   /**
    * Ask for a new channel to the client helper. The page's end arrives as a window message whose
-   * data is `DAEMON_PORT_MESSAGE`, carrying the port; main hands the other end to the helper, or
-   * holds it until the helper is running again.
+   * data is `DAEMON_PORT_MESSAGE` for local work or the selected request's id. Only a local
+   * port can wait in main for a replacement helper.
    */
-  openPort(): void;
+  openPort(target?: { selection: MachineConnectionSubscribeRequest; requestId: string }): void;
   /** Main's `daemon.status` topic: the current state first, then each new one; it never ends. */
   subscribeStatus(handler: (state: MainProcessState) => void): Unsubscribe;
 }
@@ -581,6 +580,8 @@ export interface PreloadApi {
     listEditors(): Promise<EditorEntry[]>;
     /** The operating system's notification permission for this app. */
     getNotificationPermission(): Promise<NotificationPermission>;
+    /** Read plain text during an explicit Paste in the console. */
+    readClipboardText(): Promise<string>;
     /**
      * Put the text, with its formatted flavor where one is given, on the clipboard in one write:
      * the system clipboard, or, named `"selection"`, the selection one a middle-click pastes,
@@ -804,6 +805,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       listEditors: () => stubThrow("native.listEditors"),
       getNotificationPermission: () => stubThrow("native.getNotificationPermission"),
       copyToClipboard: () => stubThrow("native.copyToClipboard"),
+      readClipboardText: () => stubThrow("native.readClipboardText"),
       takeClipboardSnapshot: () => stubThrow("native.takeClipboardSnapshot"),
       sendClipboardPiece: () => stubThrow("native.sendClipboardPiece"),
       dropClipboardPieces: () => stubThrow("native.dropClipboardPieces"),

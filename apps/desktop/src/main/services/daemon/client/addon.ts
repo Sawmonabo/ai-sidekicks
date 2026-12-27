@@ -23,7 +23,8 @@ export type ClientHelperDaemonClient = Pick<
   | "cancelStream"
   | "openShellInput"
   | "close"
->;
+> &
+  Partial<Pick<DaemonClient, "selectMachine" | "reconnect">>;
 
 /**
  * A connect's answer from the addon: the client and the daemon's handshake answer, or the error

@@ -268,7 +268,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
         "sandbox",
         "shared shell",
       ],
-      note: bridge.web
+      note: bridge.remote
         ? "Manage provider commands, accounts and approvals."
         : "Manage provider commands, accounts and approvals. Sign-ins stay on this computer.",
       body: () => import("./providers/body.js"),
@@ -293,7 +293,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
     {
       pageId: "projects",
       keywords: ["repositories", "clone", "worktree", "environment variables", "branch names"],
-      note: bridge.web
+      note: bridge.remote
         ? "Where repositories go, attached projects, worktree setup and environment variables."
         : "Where cloned repositories go, every project attached to this computer, what happens " +
           "after a worktree is made, and the environment rows every process starts with.",
@@ -306,7 +306,7 @@ export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRe
       // loaded.
       pageId: "browser",
       keywords: ["web", "site data", "cookies", "storage", "clear"],
-      note: bridge.web
+      note: bridge.remote
         ? "What the browser inside the app remembers, and whether sidekicks can drive it."
         : "What the browser inside the app remembers, and whether sidekicks can drive it. One set " +
           "of site data for this computer.",

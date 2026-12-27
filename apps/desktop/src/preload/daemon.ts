@@ -47,11 +47,15 @@ export function createDaemonPreload(
   page: PagePortTarget,
 ): DaemonPreload {
   return {
-    openPort: () => {
+    openPort: (target) => {
       const channel = new MessageChannel();
-      ipc.postMessage(OPEN_DAEMON_PORT_CHANNEL, null, [channel.port1]);
+      ipc.postMessage(OPEN_DAEMON_PORT_CHANNEL, target === undefined ? null : target.selection, [
+        channel.port1,
+      ]);
       // Posted to the page's own window, which alone can receive it.
-      page.postMessage(DAEMON_PORT_MESSAGE, "*", [channel.port2]);
+      page.postMessage(target === undefined ? DAEMON_PORT_MESSAGE : target.requestId, "*", [
+        channel.port2,
+      ]);
     },
     subscribeStatus: (handler) =>
       subscriptions.open(DAEMON_STATUS_TOPIC, {}, handler as (value: unknown) => void, undefined),

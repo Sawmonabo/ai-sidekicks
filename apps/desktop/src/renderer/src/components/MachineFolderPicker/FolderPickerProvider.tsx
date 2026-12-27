@@ -20,15 +20,16 @@ export function FolderPickerProvider({
   const cancel = useCallback((owner: string) => {
     if (current.current?.owner === owner) current.current.finish(null);
   }, []);
-  const web = bridge.web;
-  if (!web) return <>{children}</>;
+  const remote = bridge.remote;
+  if (!remote) return <>{children}</>;
   const chooser: FolderChooser = {
     request,
     cancel,
     begin(owner, purpose) {
-      const { account, machine, view } = web;
-      const links = account.links(machine.machineId);
-      if (view.aborted || !links)
+      const { machineId, view } = remote;
+      const account = bridge.web?.account;
+      const links = account?.links(machineId);
+      if (view.aborted || (account && !links))
         return Promise.reject(new Error("This computer is no longer available."));
       current.current?.finish(null);
       return new Promise((resolve) => {
@@ -41,7 +42,9 @@ export function FolderPickerProvider({
             view.removeEventListener("abort", close);
             current.current = undefined;
             setRequest(undefined);
-            resolve(!view.aborted && account.current(links) ? folder : null);
+            resolve(
+              !view.aborted && (!account || (links && account.current(links))) ? folder : null,
+            );
           },
         };
         current.current = next;

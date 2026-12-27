@@ -172,6 +172,7 @@ function UpdatesBlockOnReading(props: {
       onReadAgain={readAgain}
       runningVersion="1.3.0"
       updater={props.updater}
+      install={{ preferences: props.preferences, isPastLoadingDelay }}
       preferences={props.preferences}
       isPastLoadingDelay={isPastLoadingDelay}
     />

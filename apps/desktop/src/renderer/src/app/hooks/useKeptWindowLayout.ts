@@ -30,6 +30,7 @@ import {
 } from "#renderer/store/window/layout/kept.js";
 import { SAFE_START_ATTRIBUTE } from "#shared/window/safe-start.js";
 import { prepareWindowDocument } from "../window/document.js";
+import type { DesktopSelection } from "../window/machines.js";
 import type { WindowStores } from "../window/stores.js";
 
 /** What the windows' opening offers the person: the safe start's way back to the kept windows. */
@@ -48,6 +49,7 @@ export interface KeptWindowLayout {
 
 /** What the windows are opened through and kept in. */
 export interface KeptWindowLayoutOptions {
+  readonly selection?: DesktopSelection | undefined;
   readonly sizesReady: boolean;
   readonly openWindows: OpenWindows;
   readonly bridge: PlatformBridge;
@@ -59,12 +61,26 @@ export interface KeptWindowLayoutOptions {
 
 /** Open the app's windows once, keep their layout from then on, and close them all on unmount. */
 export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindowLayout {
-  const { openWindows, bridge, uiStateStore, windowStores, consoleDocument, sizesReady } = options;
+  const {
+    openWindows,
+    bridge,
+    selection,
+    uiStateStore,
+    windowStores,
+    consoleDocument,
+    sizesReady,
+  } = options;
   // Read once: main marks the console document it serves, and the mark does not change.
   const [isSafeStart] = useState(() =>
     consoleDocument.documentElement.hasAttribute(SAFE_START_ATTRIBUTE),
   );
-  const [launchHash] = useState(() => (isSafeStart ? "" : consoleDocument.location.hash));
+  const [launch] = useState(() =>
+    isSafeStart || selection?.generation ? "" : consoleDocument.location.hash,
+  );
+  const [launchRoute] = useState(() => parseRoute(launch));
+  const address = selection && launchRoute.kind === "session" ? launchRoute : undefined;
+  const launchHash = address ? "" : launch;
+  const pendingAddress = useRef(address);
   const restoredIds = useRef<Set<string> | undefined>(undefined);
   // A layout of detached panes alone still needs a console until one can actually open.
   const provisional = useRef<WindowStore | undefined>(undefined);
@@ -105,6 +121,9 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     [bridge, launchHash, openWindows, uiStateStore, windowStores],
   );
 
+  // All native windows have stopped following their original stores when this cleanup runs.
+  useEffect(() => () => selection?.release(openWindows), [openWindows, selection]);
+
   useEffect(() => {
     if (!sizesReady) return undefined;
     let isOpening = true;
@@ -117,6 +136,12 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         stopPreparing();
         openWindows.closeAll();
       };
+    }
+    if (selection?.generation) {
+      if (!openWindows.list().length)
+        openAt(openWindows, windowUsedLast, selection.route, "address");
+      if (!isSafeStart) setLayoutKept(uiStateStore);
+      return stopPreparing;
     }
     const consoleLocation = consoleDocument.location;
     restoredIds.current = new Set();
@@ -152,9 +177,10 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       restoredIds.current = undefined;
       retries.cancel();
       stopPreparing();
-      openWindows.closeAll();
+      if (!selection) openWindows.closeAll();
     };
   }, [
+    selection,
     openWindows,
     bridge,
     sizesReady,
@@ -173,13 +199,12 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     sizesReady && (bridge.web !== undefined || isLayoutKept || isSafeStart || didRestoreFail);
   useEffect(() => {
     if (!layoutReady) return undefined;
-    const unsubscribe = bridge.window.subscribeToNavigationRequest((request) => {
+    const navigate = (route: AppRoute): void => {
       const destination = windowStores.lastConsole();
       if (!destination) {
-        openAt(openWindows, bridge.window.lastUsedWindowId, navigationRoute(request), "address");
+        openAt(openWindows, bridge.window.lastUsedWindowId, route, "address");
         return;
       }
-      const route = navigationRoute(request);
       destination.store.navigate(route, {
         afterCommit: () => {
           const recipient = windowStores.destinationFor(route) ?? destination;
@@ -188,12 +213,26 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
             openWindows.open(recipient.openWindow.windowId);
         },
       });
-    });
+    };
+    const requestRoute = (route: AppRoute): void => {
+      if (selection && route.kind === "session")
+        selection.openAddress(route, () => navigate(route));
+      else if (selection && bridge.remote) {
+        if (selection.localId) selection.openOn(selection.localId, route);
+        else windowStores.lastConsole()?.store.showFailure("Couldn’t find this computer.");
+      } else navigate(route);
+    };
+    const requested = pendingAddress.current;
+    pendingAddress.current = undefined;
+    if (requested) requestRoute(requested);
+    const unsubscribe = bridge.window.subscribeToNavigationRequest((request) =>
+      requestRoute(navigationRoute(request)),
+    );
     void bridge.window.markLayoutReady?.().catch((failure: unknown) => {
       recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "layout-ready-failed", failure);
     });
     return unsubscribe;
-  }, [bridge, layoutReady, openWindows, windowStores]);
+  }, [bridge, layoutReady, openWindows, windowStores, selection]);
 
   // The kept layout follows the open windows and their addresses, dropping a closed window only
   // while another stays open, so the last window closed comes back on the next start.

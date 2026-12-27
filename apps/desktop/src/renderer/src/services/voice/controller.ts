@@ -454,7 +454,7 @@ export class VoiceController {
 /** The one voice owner shared by the session and composer on this bridge. */
 export const voices: KeyBoundHolder<PlatformBridge, VoiceController> = new KeyBoundHolder(
   (bridge) => new VoiceController(bridge),
-  (bridge) => bridge.web?.view,
+  (bridge) => bridge.remote?.view,
 );
 
 function sameBinding(left: VoiceBinding | undefined, right: VoiceBinding | undefined): boolean {

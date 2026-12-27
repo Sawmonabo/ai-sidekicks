@@ -70,8 +70,16 @@ export function useHashRouteBinding(
         if (target.kind === "session") {
           // Leave the current address in place while the owner answers.
           // A positive answer still goes through the ordinary leave guard.
-          if (web && shown.kind !== "not-found")
-            replaceBrowserAddress(ownerWindow, formatRoute(shown));
+          if (shown.kind !== "not-found") {
+            const current = formatRoute(shown);
+            if (web) replaceBrowserAddress(ownerWindow, current);
+            else
+              ownerWindow.history.replaceState(
+                null,
+                "",
+                new URL(current, ownerWindow.location.href).href,
+              );
+          }
           machines.openAddress(target, () => frameStore.adoptHash(hash));
           return;
         }

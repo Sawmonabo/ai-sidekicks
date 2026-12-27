@@ -90,12 +90,10 @@ export async function runGoalCommand(
 export function goalEditorFor(session: SessionStore): GoalEditor {
   return session.heldValues.valueOf(EDITOR, () => {
     const editor = new GoalEditor();
-    if (import.meta.env.DEV) {
-      temporaryInput(session.heldValues).hasGoalEdit = () => {
-        const edit = editor.snapshot();
-        return edit?.kind === "draft" && (edit.busy || edit.text !== edit.draft.goal.text);
-      };
-    }
+    temporaryInput(session.heldValues).hasGoalEdit = () => {
+      const edit = editor.snapshot();
+      return edit?.kind === "draft" && (edit.busy || edit.text !== edit.draft.goal.text);
+    };
     return editor;
   });
 }

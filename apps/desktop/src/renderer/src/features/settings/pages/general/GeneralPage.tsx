@@ -15,7 +15,10 @@ import {
   type PreferenceChoiceOption,
 } from "../../components/PreferenceChoiceRow.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
-import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import {
+  type MachineSettingsBinding,
+  useMachineSettings,
+} from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
 import type { SettingsPageContext } from "../../types.js";
 import { CommitTextModelRow } from "./commit-text/CommitTextModelRow.js";
@@ -35,11 +38,52 @@ import { UpdatesBlock } from "./updates/UpdatesBlock.js";
  * text Generate writes.
  */
 export function GeneralPage(props: { readonly context: SettingsPageContext }): ReactNode {
-  const { bridge, updateReading } = props.context;
-  const { app } = bridge;
+  const { bridge } = props.context;
   const preferences = useMachineSettings(bridge);
+  const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
+  const machine = { preferences, isPastLoadingDelay };
+  return bridge.desktop && bridge.remote ? (
+    <Visiting context={props.context} machine={machine} device={bridge.desktop.local} />
+  ) : (
+    <GeneralContent context={props.context} machine={machine} install={machine} />
+  );
+}
+
+interface SettingRows {
+  readonly preferences: MachineSettingsBinding;
+  readonly isPastLoadingDelay: boolean;
+}
+
+/** A remote desktop needs both services. A browser already holds its own device choices. */
+function Visiting(props: {
+  readonly context: SettingsPageContext;
+  readonly machine: SettingRows;
+  readonly device: SettingsPageContext["bridge"];
+}): ReactNode {
+  const preferences = useMachineSettings(props.device);
+  const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
+  return (
+    <GeneralContent
+      context={props.context}
+      machine={props.machine}
+      install={{ preferences, isPastLoadingDelay }}
+    />
+  );
+}
+
+function GeneralContent({
+  context,
+  machine,
+  install,
+}: {
+  readonly context: SettingsPageContext;
+  readonly machine: SettingRows;
+  readonly install: SettingRows;
+}): ReactNode {
+  const { bridge, updateReading } = context;
+  const { app, update } = bridge.desktop?.local ?? bridge;
+  const { preferences, isPastLoadingDelay } = machine;
   const clock = useClock();
-  const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
   const { settings } = preferences;
   const modelList = useProviderModelList(bridge, clock, settings.commitTextModel);
   const keepAwakeControl = keepAwakeControlOn(bridge);
@@ -62,13 +106,23 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
           <WireFigure value={app.locale} />
         </SettingsFact>
       </dl>
-      {bridge.update && updateReading ? (
+      {update && updateReading ? (
         <UpdatesBlock
-          navigation={props.context.navigation}
+          navigation={
+            bridge.desktop && bridge.remote
+              ? {
+                  navigate(route) {
+                    const id = bridge.desktop?.directory.snapshot().localId;
+                    if (id) bridge.machines?.openOn(id, route);
+                  },
+                }
+              : context.navigation
+          }
           reading={updateReading.reading}
           onReadAgain={updateReading.readAgain}
           runningVersion={app.version}
-          updater={bridge.update}
+          updater={update}
+          install={install}
           preferences={preferences}
           isPastLoadingDelay={isPastLoadingDelay}
         />
@@ -77,11 +131,11 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
       )}
       <section className="meridian-settings-page__block">
         <MachineSettingSwitchRow
-          preferences={preferences}
+          preferences={install.preferences}
           member="keepCrashReports"
           control={crashReports}
           descriptionLines={descriptionLinesOf(crashReports)}
-          isPastLoadingDelay={isPastLoadingDelay}
+          isPastLoadingDelay={install.isPastLoadingDelay}
         />
       </section>
       <section className="meridian-settings-page__block">

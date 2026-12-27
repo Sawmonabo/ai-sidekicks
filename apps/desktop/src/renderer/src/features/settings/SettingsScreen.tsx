@@ -101,9 +101,14 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   }, [frameStore]);
 
   const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const selectedName = useMachineName(context.bridge.web);
-  const webMachineName = context.bridge.web ? selectedName : undefined;
-  const search = useSettingsSearch(pages, context, openSearchHit, webMachineName);
+  const selectedName = useMachineName(context.bridge);
+  const remoteMachineName = context.bridge.remote ? selectedName : undefined;
+  const search = useSettingsSearch(
+    pages,
+    context,
+    openSearchHit,
+    context.bridge.web ? remoteMachineName : undefined,
+  );
   useBrowserBack(
     "list",
     search.isSearching
@@ -141,8 +146,11 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const mainProcessState = useMainProcessState(frameStore);
 
   const pageContext: SettingsPageContext = {
-    bridge: context.bridge,
-    webMachineName,
+    bridge:
+      pageId === "notifications" || pageId === "appearance" || pageId === "devices"
+        ? (context.bridge.desktop?.local ?? context.bridge)
+        : context.bridge,
+    remoteMachineName,
     navigation: frameStore,
     openPage,
     selection: settingsSelection(pageRoute),

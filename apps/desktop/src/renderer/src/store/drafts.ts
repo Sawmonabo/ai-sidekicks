@@ -5,6 +5,7 @@ import { HeldValueKey, HeldValues } from "./session/held-values.js";
 
 /** Input beyond the line itself, such as files still being copied into a draft. */
 interface TemporaryInput {
+  isSending?: () => boolean;
   hasChanges?: () => boolean;
   hasGoalEdit?: () => boolean;
   hasApprovalInput?: () => boolean;
@@ -47,7 +48,7 @@ export class DraftStore {
   >();
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
   readonly #retained = new Map<string, () => void>();
-  readonly #savedLines = import.meta.env.DEV ? new WeakSet<DraftEntry>() : undefined;
+  readonly #savedLines = new WeakSet<DraftEntry>();
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
 
@@ -85,14 +86,21 @@ export class DraftStore {
   /** Only the exact line released after a successful save can be refilled from the daemon. */
   public markSaved(draftKey: string): void {
     const entry = this.read(draftKey);
-    if (entry) this.#savedLines?.add(entry);
+    if (entry) this.#savedLines.add(entry);
+  }
+
+  /** A first press can precede the creation of the session it will belong to. */
+  public get isSending(): boolean {
+    for (const { values } of this.#draftsByKey.values()) {
+      if (values && temporaryInput(values).isSending?.()) return true;
+    }
+    return false;
   }
 
   /** Session holders flush their retained lines. First messages and child steers live only here. */
   public hasTemporaryInput(): boolean {
-    if (!import.meta.env.DEV) return false;
     for (const [key, { entry, values }] of this.#draftsByKey) {
-      if (entry && !this.#retained.has(key) && !this.#savedLines?.has(entry)) return true;
+      if (entry && !this.#retained.has(key) && !this.#savedLines.has(entry)) return true;
       if (values && hasTemporaryChanges(values)) return true;
     }
     return false;

@@ -59,6 +59,7 @@ interface ApprovalReading extends ApprovalCommandInput {
   readonly detached: boolean;
   readonly terminal: TerminalChoice | undefined;
   readonly count: number;
+  readonly waiting: readonly ApprovalProjectionRow[];
   readonly composer: React.RefObject<ComposerAnswer | null>;
   readonly draftFor: (id: string) => ApprovalDraft;
   readonly takeArrival: (id: string) => boolean;
@@ -120,7 +121,7 @@ export function ApprovalProvider(props: {
         : NO_APPROVALS,
     [answers, projection, state, settled],
   );
-  const first = pending[0];
+  const first = access.approvalWait ? undefined : pending[0];
   const composer = useRef<ComposerAnswer>(null);
   const revealAfterOpen = useRef<string | undefined>(undefined);
   const currentRun = first?.holder.kind === "run" ? first.holder.runId : undefined;
@@ -168,7 +169,8 @@ export function ApprovalProvider(props: {
     access,
     terminal,
     detached: detachedChild !== undefined,
-    pending: visible ? pending.slice(0, 1) : NO_APPROVALS,
+    pending: visible && first ? [first] : NO_APPROVALS,
+    waiting: access.approvalWait ? pending : NO_APPROVALS,
     count: pending.length,
     composer,
     takeArrival: answers.takeArrival,
@@ -206,6 +208,21 @@ export function ApprovalProvider(props: {
       </ComposerAnswers>
     </Approvals>
   );
+}
+
+/** A child shows only its own wait. The session also hosts workflow and child approvals. */
+export function useApprovalWait(
+  childRunId: string | undefined,
+  waitingForApproval: boolean,
+): { words: string; at: string | undefined } | undefined {
+  const reading = useContext(Approvals);
+  const words = reading?.access.approvalWait;
+  if (!reading || !words) return undefined;
+  const row = reading.waiting.find(
+    ({ holder }) =>
+      childRunId === undefined || (holder.kind === "run" && holder.runId === childRunId),
+  );
+  return row || waitingForApproval ? { words, at: row?.createdAt } : undefined;
 }
 
 /** Another approval card takes the place of the last workflow receipt. */

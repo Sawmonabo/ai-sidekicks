@@ -36,6 +36,8 @@ import { entityProjectorRegistry } from "#renderer/registries/entity-projectors/
 import { paneRegistry } from "#renderer/registries/panes/registry.js";
 import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { renderBlockCopy } from "#renderer/features/transcript/index.js";
+import type { DesktopSelection } from "./window/machines.js";
+import { hasTemporaryInput, useMachineSwitch } from "./hooks/useMachineSwitch.js";
 import { useAppCommands } from "./hooks/useAppCommands.js";
 import { useAppearance } from "./hooks/useAppearance.js";
 import { useScreenReaderMode } from "./hooks/useScreenReaderMode.js";
@@ -57,6 +59,7 @@ import { AppWindow, type AppStores } from "./AppWindow.js";
 
 /** What the bootstrap hands the app once the bridge has resolved. */
 export interface AppWindowsProps {
+  readonly selection?: DesktopSelection;
   readonly bridge: PlatformBridge;
   /** The call that reads one session's base state, handed to the session registry. */
   readonly readSession: SessionBaseStateReader;
@@ -109,7 +112,8 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   const sessionStoreRegistry = useSessionStoreRegistry(entityProjectorRegistry, props.readSession);
   // A staged update still belongs to the app while all of its windows are closed.
   const clock = useBridgeClock();
-  const updateReading = useUpdateReading(bridge.update, clock);
+  const device = bridge.desktop?.local ?? bridge;
+  const updateReading = useUpdateReading(device.update, clock);
 
   const appStores: AppStores = {
     updateReading,
@@ -139,7 +143,8 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   // Each window's frame store, kept here so the app's commands act on the window used last.
   const { windowStores, windows, hasServiceAnswered } = useWindowStores(openWindows, bridge);
   const { value: machineSettings } = useMachineSettingsStore(bridge, hasServiceAnswered);
-  useScreenReaderMode(machineSettings, openWindows);
+  const { value: deviceSettings } = useMachineSettingsStore(device, hasServiceAnswered);
+  useScreenReaderMode(deviceSettings, openWindows);
   // The provider list is read once the service answers, and the windows stay under their boot
   // cover until it settles, so no screen draws a provider's name before the list holds it. A list
   // that could not be read lifts the cover too: each screen naming a provider then says it failed.
@@ -168,16 +173,20 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     lastSettingsPage,
   });
 
-  useEffect(
-    () =>
-      bridge.web?.guardSwitch((commit) => {
-        const owner = windowStores.lastConsole()?.store;
-        if (owner) owner.leaveGuard.leave(DEFAULT_ROUTE, commit);
-        else commit();
-      }),
-    [bridge, windowStores],
+  const switchQuestion = useMachineSwitch(
+    bridge,
+    props.selection,
+    openWindows,
+    windowStores,
+    draftStore,
+    sessionStoreRegistry,
   );
+  useEffect(() => {
+    if (switchQuestion && !windows.some(({ store }) => switchQuestion.owner === store))
+      switchQuestion.answer(false);
+  }, [switchQuestion, windows]);
   const layout = useKeptWindowLayout({
+    selection: props.selection,
     sizesReady,
     openWindows,
     bridge,
@@ -205,10 +214,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
               windowStores
                 .list()
                 .some(({ store }) => !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) ||
-              draftStore.hasTemporaryInput() ||
-              sessionStoreRegistry.openSessionIds.some((id) =>
-                sessionStoreRegistry.peek(id)?.hasTemporaryInput(),
-              )
+              hasTemporaryInput(draftStore, sessionStoreRegistry)
             )
               throw new Error("The desktop has unsaved input.");
           }
@@ -242,6 +248,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
                   openWindow={openWindow}
                   windows={windowStores}
                   frameStore={store}
+                  switchQuestion={switchQuestion}
                   bridge={bridge}
                   appStores={appStores}
                   appearance={appearance}

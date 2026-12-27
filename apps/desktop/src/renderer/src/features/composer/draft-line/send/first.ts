@@ -40,10 +40,10 @@ export function firstComposition(view: DraftView): FirstComposition | undefined 
     const heldDraft = new ComposerHeldDraft({ draftStore, draftKey: draftId });
     const staging = new ComposerStaging(undefined, heldDraft, () => crypto.randomUUID());
     const messages = new SentMessages();
-    if (import.meta.env.DEV) {
-      temporaryInput(values).hasChanges = () =>
-        hasDraft(heldDraft, staging) || messages.snapshot().some((row) => row.kind === "sent");
-    }
+    const input = temporaryInput(values);
+    input.isSending = () => messages.isSending;
+    input.hasChanges = () =>
+      hasDraft(heldDraft, staging) || messages.snapshot().some((row) => row.kind === "sent");
     return { heldDraft, staging, messages };
   });
 }

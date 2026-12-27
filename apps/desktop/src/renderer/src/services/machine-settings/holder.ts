@@ -1,19 +1,33 @@
-// Who owns this window's machine-settings store, and for how long.
-//
-// The store is the window's, not a page's: several pages read these keys. Module scope is
-// window scope.
-
+// A desktop can read the device's own choices and the selected computer's settings at once.
+// Keep one subscription to each, even when multiple windows wrap the local bridge.
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { MachineSettingsStore } from "./store.js";
 
-/**
- * This window's preference store, keyed by bridge and minted over its `machineSettings`. At most
- * one store is live. A different bridge or the end of the selected machine view disposes it.
- */
+function createStore(bridge: PlatformBridge): MachineSettingsStore {
+  return new MachineSettingsStore(bridge.machineSettings, bridge.transportReconnect);
+}
+
+class SettingsHolder extends KeyBoundHolder<PlatformBridge, MachineSettingsStore> {
+  readonly #selected = new KeyBoundHolder(createStore, (bridge) => bridge.remote?.view);
+
+  constructor() {
+    super(createStore);
+  }
+
+  override valueIfCurrent(bridge: PlatformBridge): MachineSettingsStore | undefined {
+    return bridge.remote
+      ? this.#selected.valueIfCurrent(bridge)
+      : super.valueIfCurrent(bridge.desktop?.local ?? bridge);
+  }
+
+  override acquireIfLive(bridge: PlatformBridge): MachineSettingsStore | undefined {
+    return bridge.remote
+      ? this.#selected.acquireIfLive(bridge)
+      : super.acquireIfLive(bridge.desktop?.local ?? bridge);
+  }
+}
+
+/** Settings owned by this device survive browsing a linked computer and coming back. */
 export const machineSettingsHolder: KeyBoundHolder<PlatformBridge, MachineSettingsStore> =
-  new KeyBoundHolder(
-    (bridge: PlatformBridge) =>
-      new MachineSettingsStore(bridge.machineSettings, bridge.transportReconnect),
-    (bridge) => bridge.web?.view,
-  );
+  new SettingsHolder();

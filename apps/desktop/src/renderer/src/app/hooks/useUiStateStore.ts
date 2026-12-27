@@ -30,7 +30,7 @@ export function useUiStateStore(): UiStateStore {
     bridge,
     undefined,
     () =>
-      bridge.web
+      bridge.remote
         ? new UiStateStore({ adapter: new MemoryPersistenceAdapter(), clock })
         : UiStateStore.opening({ clock }),
     UI_STATE_STORE_DISPOSAL,

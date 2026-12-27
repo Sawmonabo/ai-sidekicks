@@ -33,7 +33,7 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
 
   const descriptor = props.pages.descriptorFor(pageId);
   const label = SETTINGS_PAGE_LABELS[pageId];
-  const machine = context.webMachineName;
+  const machine = context.remoteMachineName;
 
   useSettingsControlLanding(bodyRef, isSearchHit ? headingRef : undefined);
 

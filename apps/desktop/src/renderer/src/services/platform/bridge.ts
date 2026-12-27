@@ -9,6 +9,7 @@ import type { WebMachine } from "../web/channel.js";
 import type { WebFiles } from "../web/files.js";
 import type { WebNotifications } from "../web/notifications.js";
 import type { TransportReconnectSignal } from "../transport/reconnect.js";
+import type { DesktopDirectory } from "./desktop/directory.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 
@@ -17,7 +18,8 @@ export type PlatformBridgeSource = "live" | "fixture" | "web";
 
 /** A known notification target already names its computer. A pasted address does not. */
 export interface MachineNavigation {
-  readonly current: MachineId;
+  readonly current: MachineId | undefined;
+  select(id: MachineId): void;
   readonly bell: MachineBell;
   openOn(id: MachineId, route: AppRoute): void;
   openAddress(route: Extract<AppRoute, { kind: "session" }>, here: () => void): void;
@@ -27,11 +29,12 @@ export interface MachineNavigation {
 /** The bridge a window holds: the host's capabilities and the signals every host answers. */
 export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "keyboardMap"> {
   readonly machines?: MachineNavigation;
+  /** The lifetime of this authorized target. No local host uses a remote file path. */
+  readonly remote?: { readonly machineId: MachineId; readonly view: AbortSignal };
+  readonly desktop?: { readonly local: PlatformBridge; readonly directory: DesktopDirectory };
   readonly web?: {
     readonly account: WebAccount;
     readonly machine: WebMachine;
-    readonly view: AbortSignal;
-    select(id: MachineId): void;
     guardSwitch(guard: (commit: () => void) => void): () => void;
   };
   readonly files?: WebFiles;
@@ -82,11 +85,14 @@ type ClipboardPieces = Pick<
 
 type HostNative = Shared<
   Omit<PreloadApi["native"], keyof ClipboardPieces>,
-  "openExternal" | "getNotificationPermission" | "copyToClipboard" | "listEditors"
+  | "openExternal"
+  | "getNotificationPermission"
+  | "copyToClipboard"
+  | "readClipboardText"
+  | "listEditors"
 > & { saveFile?: WebFiles["saveFile"] } & (
     | ClipboardPieces
     | {
-        readClipboardText(): Promise<string>;
         copyContent(content: ClipboardContent): Promise<void>;
       }
   );

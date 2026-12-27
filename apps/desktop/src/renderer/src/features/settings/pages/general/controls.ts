@@ -91,7 +91,7 @@ export function updateControlFor(reading: UpdateReading): SettingsControl | unde
 export function keepAwakeControlOn(bridge: PlatformBridge): SettingsControl {
   return {
     id: "keep-awake",
-    label: bridge.web
+    label: bridge.remote
       ? "Keep the machine awake while a sidekick is working"
       : `Keep this ${bridge.app.hostWords.device} awake while a sidekick is working`,
     hint: "Closing the lid still puts it to sleep.",
@@ -118,7 +118,9 @@ export function generalControlListOn(bridge: PlatformBridge): readonly SettingsC
     GENERAL_CONTROLS.platform,
     ...(bridge.app.arch === undefined ? [] : [GENERAL_CONTROLS.architecture]),
     GENERAL_CONTROLS.language,
-    ...(bridge.update ? [GENERAL_CONTROLS.checkForUpdatesAutomatically] : []),
+    ...((bridge.desktop?.local ?? bridge).update
+      ? [GENERAL_CONTROLS.checkForUpdatesAutomatically]
+      : []),
     GENERAL_CONTROLS.automaticallyUpdateProviderClis,
     crashReportsControl(bridge),
     GENERAL_CONTROLS.startOnLastModel,

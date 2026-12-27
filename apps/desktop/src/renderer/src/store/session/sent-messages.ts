@@ -135,6 +135,14 @@ export class SentMessages {
     return send;
   }
 
+  /** A press still being delivered has no editable hand-back to discard. */
+  public get isSending(): boolean {
+    return this.snapshot().some(
+      (row) =>
+        row.kind === "sent" && !row.failedCopy && !row.isReported && row.queueItemId === undefined,
+    );
+  }
+
   /** Whether there is a lost reply to match against a fresh queue or transcript. */
   public get hasUnanswered(): boolean {
     return this.#unanswered.size > 0;

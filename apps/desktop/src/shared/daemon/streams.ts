@@ -35,6 +35,9 @@ export const DATA_EXPORT_STREAM: Subscription<"daemon.dataExport.subscribe"> =
 
 /** The open Preview pages and the active tab in a session. */
 export const PREVIEW_PAGE_STREAM: Subscription<"preview.page.subscribe"> = "preview.page.subscribe";
+/** The picture and device actions for one remote Preview or site sign-in page. */
+export const PREVIEW_SCREENCAST_STREAM: Subscription<"preview.screencast.subscribe"> =
+  "preview.screencast.subscribe";
 /** The development servers a session can open in Preview. */
 export const PREVIEW_SERVER_STREAM: Subscription<"preview.devServer.subscribe"> =
   "preview.devServer.subscribe";
@@ -202,6 +205,7 @@ export type DaemonStream =
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
   | typeof PREVIEW_PAGE_STREAM
+  | typeof PREVIEW_SCREENCAST_STREAM
   | typeof PREVIEW_SERVER_STREAM
   | typeof SESSION_EVENT_STREAM
   | typeof RUN_STATE_EVENT_STREAM

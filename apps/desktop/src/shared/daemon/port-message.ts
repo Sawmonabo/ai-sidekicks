@@ -4,6 +4,7 @@
 // the text the daemon sent, parsed once by whoever reads it, and bytes cross as `Uint8Array`
 // straight to the window that asked, never through main.
 
+import type { MainProcessState } from "./status-topic.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 
@@ -107,6 +108,7 @@ export type ClientHelperShellInput =
 export type ClientHelperWindowRequest =
   | ClientHelperRequest
   | ClientHelperShellInput
+  | { readonly kind: "machine.reconnect" }
   | { readonly kind: "shell.close"; readonly outputSubscriptionId: SubscriptionId };
 
 /**
@@ -115,6 +117,7 @@ export type ClientHelperWindowRequest =
  */
 export type ClientHelperWindowAnswer =
   | ClientHelperAnswer
+  | { readonly kind: "machine.status"; readonly status: MainProcessState }
   | {
       readonly kind: "shell.writeAnswered";
       /** The output subscription of the pane whose write it answers. */

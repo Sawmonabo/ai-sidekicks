@@ -7,10 +7,12 @@
 // `DAEMON_METHOD_BINDINGS` holds the queries and mutations, and `DaemonStreamMethod` names the
 // subscriptions, which have no reply to bind and which `streams.ts` names. What only main sends is
 // not here: the daemon's stop and restart, which go through main's supervisor; the app's
-// diagnostics, which main redacts and rate-limits; the machine's settings, which main relays to
+// diagnostics, which main redacts and rate-limits; the local settings, which main relays to
 // each window; the presence heartbeat, which main sends for the app; and a write to a shell, which
 // a window's pane types through the client's one queue for that shell.
 
+import { MACHINE_SETTINGS_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/machine/settings";
+import { MACHINE_EDITOR_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/machine/editor";
 import {
   PREVIEW_PORT_METHOD_DESCRIPTORS,
   type PreviewPortMethodDescriptors,
@@ -313,11 +315,6 @@ import {
 // Main alone chooses an export destination and supervises the erase.
 type WindowDataMethods = "daemon.dataExport.subscribe" | "daemon.dataExport.cancel";
 
-type PageMethods = Extract<
-  keyof PreviewMethodTypes,
-  `preview.page.${string}` | `preview.mark.${string}` | "preview.devServer.subscribe"
->;
-
 // Only main posts a banner and can settle it.
 const { "attention.banner.settle": _settleBanner, ...WINDOW_ATTENTION_METHOD_DESCRIPTORS } =
   ATTENTION_METHOD_DESCRIPTORS;
@@ -333,7 +330,7 @@ type PortShareMethod = Extract<keyof PreviewPortMethodTypes, `preview.portShare.
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
   BrowserMethodDescriptors &
-  Pick<PreviewMethodDescriptors, PageMethods> &
+  PreviewMethodDescriptors &
   Pick<AccountSignInMethodDescriptors, WindowSignInMethods> &
   AgentMethodDescriptors &
   Pick<
@@ -397,7 +394,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
 /** The params, result and emission types of every method a window reaches, by its wire name. */
 export type WindowMethodTypes = DaemonBackupMethodTypes &
   BrowserMethodTypes &
-  Pick<PreviewMethodTypes, PageMethods> &
+  PreviewMethodTypes &
   Pick<AccountSignInMethodTypes, WindowSignInMethods> &
   AgentMethodTypes &
   Pick<
@@ -525,14 +522,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
   Object.freeze({
     ...DAEMON_BACKUP_METHOD_DESCRIPTORS,
     ...BROWSER_METHOD_DESCRIPTORS,
-    ...Object.fromEntries(
-      Object.entries(PREVIEW_METHOD_DESCRIPTORS).filter(
-        ([method]) =>
-          method.startsWith("preview.page.") ||
-          method.startsWith("preview.mark.") ||
-          method === "preview.devServer.subscribe",
-      ),
-    ),
+    ...PREVIEW_METHOD_DESCRIPTORS,
     "account.passkey.list": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.list"],
     "account.passkey.remove": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.remove"],
     "account.signIn": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn"],
@@ -604,6 +594,13 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS,
   });
 
+/** Only a remote port reads the target's machine settings and installed editors. */
+export const REMOTE_MACHINE_METHODS: Readonly<Record<string, WindowMethodDescriptor>> =
+  Object.freeze({
+    ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,
+    ...MACHINE_EDITOR_METHOD_DESCRIPTORS,
+  });
+
 /** The method-to-descriptor table of every query and mutation a window calls, frozen. */
 export const DAEMON_METHOD_BINDINGS: DaemonMethodBindings =
   bindCallableMethods(WINDOW_METHOD_DESCRIPTORS);
@@ -622,7 +619,7 @@ export function daemonMethodBindingFor(
 
 /** Text generation, for example, uses a mutation procedure but makes no durable change. */
 export function canAbandonDaemonCall(method: string): boolean {
-  return daemonMethodBindingFor(method)?.mutating === false;
+  return (daemonMethodBindingFor(method) ?? REMOTE_MACHINE_METHODS[method])?.mutating === false;
 }
 
 // The merged tables arrive as an argument, so the subscriptions dropped from them are not kept in a

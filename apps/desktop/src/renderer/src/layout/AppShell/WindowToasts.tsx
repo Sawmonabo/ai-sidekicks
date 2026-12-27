@@ -4,6 +4,7 @@ import { Toast } from "#renderer/components/Toast/Toast.js";
 import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { routeSessionId, sessionRoute } from "#renderer/routing/readers.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
@@ -22,6 +23,7 @@ export function WindowToasts({
   readonly isCovered: boolean;
 }): React.JSX.Element | null {
   const clock = useClock();
+  const { machines } = usePlatformBridge();
   const { directory } = useAttention();
   const { toasts } = frameStore;
   const stack = useStore(toasts.readable);
@@ -39,27 +41,43 @@ export function WindowToasts({
   return (
     <ToastStack isCovered={isCovered || modal}>
       {visible.reverse().map((toast) => {
-        const sessionId = "owner" in toast ? toast.sessionId : undefined;
-        const row =
-          sessionId !== undefined && (behindList || routeSessionId(route) !== sessionId)
-            ? listedSessionOf(directory, sessionId)
-            : undefined;
-        const session = row && {
-          name: formatWireString(sessionDisplayTitleOf(row).text),
-          onOpen: canOpenSession(row)
-            ? (committed: () => void) =>
-                frameStore.navigate(sessionRoute(row.sessionId, undefined), {
-                  afterCommit: (destination) => {
-                    committed();
-                    toasts.dismiss(toast);
-                    queueMicrotask(() => {
-                      if (destination.activeSessionId === row.sessionId)
-                        destination.focusSelectedView();
-                    });
-                  },
-                })
-            : undefined,
-        };
+        const target = "source" in toast ? toast.target : undefined;
+        const elsewhere = target !== undefined && target.machineId !== machines?.current;
+        const sessionId = "owner" in toast ? toast.sessionId : target?.sessionId;
+        const otherSession =
+          sessionId !== undefined &&
+          (elsewhere || behindList || routeSessionId(route) !== sessionId);
+        const row = otherSession && !elsewhere ? listedSessionOf(directory, sessionId) : undefined;
+        const session =
+          target && otherSession && machines && !row
+            ? {
+                name: target.name,
+                onOpen: () => {
+                  if (!toasts.readable.getState().includes(toast)) return;
+                  const destination = sessionRoute(target.sessionId, undefined);
+                  if (elsewhere) machines.openOn(target.machineId, destination);
+                  else
+                    frameStore.navigate(destination, { afterCommit: () => toasts.dismiss(toast) });
+                },
+              }
+            : row && {
+                name: formatWireString(sessionDisplayTitleOf(row).text),
+                onOpen: canOpenSession(row)
+                  ? (committed: () => void) => {
+                      if (!toasts.readable.getState().includes(toast)) return;
+                      frameStore.navigate(sessionRoute(row.sessionId, undefined), {
+                        afterCommit: (destination) => {
+                          committed();
+                          toasts.dismiss(toast);
+                          queueMicrotask(() => {
+                            if (destination.activeSessionId === row.sessionId)
+                              destination.focusSelectedView();
+                          });
+                        },
+                      });
+                    }
+                  : undefined,
+              };
         return (
           <Toast
             key={toast.id}

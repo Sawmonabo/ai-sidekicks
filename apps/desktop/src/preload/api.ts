@@ -115,6 +115,9 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
       copyToClipboard: async (content, clipboard): Promise<void> => {
         await ipcRenderer.invoke(BRIDGE_CHANNELS.copyToClipboard, { content, clipboard });
       },
+      readClipboardText: async () => {
+        return (await ipcRenderer.invoke(BRIDGE_CHANNELS.readClipboardText)) as string;
+      },
       takeClipboardSnapshot: async (copyId, clipboard): Promise<ClipboardSnapshot> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.takeClipboardSnapshot, {
           copyId,

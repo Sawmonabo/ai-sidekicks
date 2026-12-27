@@ -5,6 +5,8 @@ import { PushDrivenRead, type PushDrivenReadOptions } from "#renderer/store/read
 /** Every answer, including a shortcut or a deferred submit, checks the displayed reading. */
 export interface CardAccess {
   readonly notice: string | undefined;
+  /** Desktop can follow this older computer, but only the computer can answer its approvals. */
+  readonly approvalWait?: string;
   readonly current: () => boolean;
 }
 

@@ -37,7 +37,7 @@ export function useDeviceList(remoteControl: boolean | undefined) {
 /** A local-only session never dials the account in order to label a row. */
 export function useDeviceName(deviceId: string | undefined): string | undefined {
   const bridge = usePlatformBridge();
-  const settings = useMachineSettingsStore(bridge, false);
+  const settings = useMachineSettingsStore(bridge.desktop?.local ?? bridge, false);
   const readEnabled = () =>
     bridge.web !== undefined || settings.value?.snapshot().reading?.settings.remoteControl === true;
   const enabled = useSyncExternalStore(settings.subscribe, readEnabled, readEnabled);

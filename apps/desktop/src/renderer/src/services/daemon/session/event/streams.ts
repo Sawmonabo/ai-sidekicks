@@ -20,6 +20,7 @@ import {
   ATTENTION_STREAM,
   CLOUD_TASK_STREAM,
   PREVIEW_PAGE_STREAM,
+  PREVIEW_SCREENCAST_STREAM,
   PREVIEW_SERVER_STREAM,
   BACKUP_NOTICE_STREAM,
   MCP_NOTICE_STREAM,
@@ -304,6 +305,7 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "composer-offers",
     } satisfies SessionEventStream),
     [PREVIEW_PAGE_STREAM]: Object.freeze({ scope: "preview" } satisfies SessionEventStream),
+    [PREVIEW_SCREENCAST_STREAM]: Object.freeze({ scope: "preview" } satisfies SessionEventStream),
     [PREVIEW_SERVER_STREAM]: Object.freeze({ scope: "preview" } satisfies SessionEventStream),
     [CLOUD_TASK_STREAM]: Object.freeze({
       scope: "cloud-tasks",

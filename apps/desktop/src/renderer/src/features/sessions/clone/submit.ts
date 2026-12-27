@@ -62,7 +62,7 @@ export class UnsettledClone {
     }
     const parentFolder =
       preview.status === "served"
-        ? bridge.web
+        ? bridge.remote
           ? preview.value.folder
           : preview.fileRefs?.[preview.value.folder]
         : undefined;

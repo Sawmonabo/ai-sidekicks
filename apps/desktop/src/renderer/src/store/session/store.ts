@@ -169,14 +169,19 @@ export class SessionStore {
     return child;
   }
 
+  public get isSending(): boolean {
+    return (
+      this.sentMessages.isSending || [...this.#children.values()].some((child) => child.isSending)
+    );
+  }
+
   /** A promoted or edited row belongs to this document until its own queue receipt arrives. */
   public hasTemporaryInput(): boolean {
-    if (!import.meta.env.DEV) return false;
     return (
       this.sentMessages.hasUnanswered ||
       this.sentMessages
         .snapshot()
-        .some((row) => row.kind === "sent" && row.queueItemId === undefined) ||
+        .some((row) => row.kind === "sent" && !row.isReported && row.queueItemId === undefined) ||
       this.composerRequests.editSnapshot()?.hasChanges() ||
       hasTemporaryChanges(this.heldValues, () => this.composerRequests.hasDraft()) ||
       [...this.#children.values()].some((child) => child.hasTemporaryInput())

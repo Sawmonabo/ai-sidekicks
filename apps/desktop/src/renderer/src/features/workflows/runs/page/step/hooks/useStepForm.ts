@@ -94,7 +94,7 @@ export function useStepForm(
       const form = reply.value;
       const folders = new Map<string, FolderSelection>();
       for (const { field, path } of form.draft?.paths ?? []) {
-        if (bridge.web) {
+        if (bridge.remote) {
           folders.set(field, { path, name: lastPathSegment(path) || path });
           continue;
         }
@@ -260,7 +260,7 @@ export function useStepForm(
   useEffect(() => {
     if (held === undefined) return;
     const active =
-      (!bridge.web || held === bridge.transportReconnect.connection) && !submission.notice;
+      (!bridge.remote || held === bridge.transportReconnect.connection) && !submission.notice;
     if (active && checks.state !== "ready" && checks.state !== "failed") return;
     hold(undefined);
     if (active && checks.state === "ready") {

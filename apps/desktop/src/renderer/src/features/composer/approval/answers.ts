@@ -140,7 +140,7 @@ class ApprovalAnswers {
 
   public constructor(session: SessionStore | undefined) {
     this.#session = session;
-    if (import.meta.env.DEV && session) {
+    if (session) {
       temporaryInput(session.heldValues).hasApprovalInput = () => {
         for (const [id, draft] of this.#drafts) {
           const { editedAction, declineReason } = draft.read();

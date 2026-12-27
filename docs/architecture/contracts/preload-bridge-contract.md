@@ -34,8 +34,10 @@ type PaneRect = {
 interface PlatformBridge {
   // daemon RPC over the Spec-006 JSON-RPC contract, and the supervisor main runs beside it
   daemon: {
-    // one daemon method, carried over the client helper's port and forwarded on the helper's own
-    // connection, which presented the session token or, on macOS, was admitted by its signature
+    // The local port uses the authenticated service connection. A selected computer gets its own
+    // port bound to the account, machine and verified statement head. The local service owns the
+    // remote channel. Its loss ends that port. A fresh selection can reopen it after reconnect.
+    // Local file tokens and main's supervision controls stay on the local connection.
     call<M extends DaemonMethod>(method: M, params: DaemonParams<M>): Promise<DaemonResult<M>>;
     // one daemon subscription and its request; the `daemon.status` topic, opened with `{}`, carries
     // the connection state and the version range. `onEnded` hears, once, a subscription that ended
@@ -107,7 +109,8 @@ interface PlatformBridge {
     getNotificationPermission(): Promise<NotificationPermission>;
     // one clipboard write: a plain line, or the text with a formatted flavor beside it (main's `clipboard.write`)
     copyToClipboard(content: { text: string; html?: string }): Promise<void>;
-    // the clipboard's plain text, read only inside a person's own `Paste` press into a page on another machine (main's `clipboard.readText`)
+    // The visible window checks user activation for Paste before the console asks main for plain
+    // text. Only the console's top frame has this capability. The page receives the edit.
     readClipboardText(): Promise<string>;
     // a file a page in Preview on another machine saved for this device, from its press or key or
     // through a handle its picker gave, saved as this host saves a file and taken part by part as

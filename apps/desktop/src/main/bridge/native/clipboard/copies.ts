@@ -73,6 +73,11 @@ export class ClipboardCopies {
     );
   }
 
+  /** Only the trusted console can request a Paste from this device. */
+  public readClipboardText(): Promise<string> {
+    return this.#system.host.readText();
+  }
+
   /** Reserve this clipboard for the sender before reading it or accepting the first piece. */
   public async takeClipboardSnapshot(
     request: unknown,

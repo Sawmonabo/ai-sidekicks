@@ -1,7 +1,7 @@
 // One connection per permitted target. Selecting a computer attaches a
 // window to its existing wire. It never replaces a background connection.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
-import { validateSessionId } from "@ai-sidekicks/contracts/session/id";
+import { locateSession } from "../../platform/remote.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import {
   combinedBell,
@@ -70,40 +70,10 @@ export class LinkedMachines implements MachineBell {
 
   /** Wait only for initial handshakes. A parked or lost peer is not a reason
    * to start a new connection, or to ask the selected machine for its data. */
-  async locate(id: string, signal: AbortSignal): Promise<MachineId | undefined> {
-    if (!validateSessionId(id)) return;
-    const found = Promise.withResolvers<Entry | undefined>();
-    const scope = new AbortController();
-    const active = AbortSignal.any([signal, scope.signal]);
-    const answers = Array.from(this.#entries.values(), async (entry) => {
-      const { machine } = entry;
-      await entry.opened;
-      if (active.aborted || !entry.connected) return;
-      const generation = machine.transportReconnect.connection;
-      const held = await machine.holdsSession(id, active);
-      if (generation !== machine.transportReconnect.connection)
-        throw new Error("Connection changed during lookup");
-      if (held) found.resolve(entry);
-    });
-    // A positive answer need not wait for a slower machine. Only the
-    // absence of any positive answer depends on every lookup finishing.
-    void Promise.allSettled(answers).then((results) => {
-      if (results.some((result) => result.status === "rejected"))
-        found.reject(new Error("Session lookup failed"));
-      else found.resolve(undefined);
-    });
-    const winner = await found.promise;
-    scope.abort();
-    signal.throwIfAborted();
-    if (!winner) return;
-    const { machine } = winner;
-    if (
-      winner.connected &&
-      this.get(machine.machineId) === machine &&
-      this.#account.links(machine.machineId)
-    )
-      return machine.machineId;
-    throw new Error("Session owner disconnected");
+  locate(id: string, signal: AbortSignal): Promise<MachineId | undefined> {
+    return locateSession(this.#entries.values(), id, signal, (target) =>
+      this.#account.links(target) ? this.#entries.get(target) : undefined,
+    );
   }
 
   close(): void {

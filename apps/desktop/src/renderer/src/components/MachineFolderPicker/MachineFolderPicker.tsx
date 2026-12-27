@@ -32,7 +32,7 @@ export function MachineFolderPicker({
   readonly request: FolderRequest;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
-  const name = useMachineName(bridge.web);
+  const name = useMachineName(bridge);
   const clock = useBridgeClock();
   const [location, setLocation] = useState<MachineFolderListRequest>({});
   const [previous, setPrevious] = useState<MachineFolderListRequest>();

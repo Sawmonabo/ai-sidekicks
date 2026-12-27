@@ -1,7 +1,7 @@
 // The page's daemon wire over its port to the client helper. A call or a stream waits while no port
 // is held, and the first one asks the preload for a port. When the port closes, as it does when the
 // helper exits, every call still waiting fails once and every open stream ends as failed, and a new
-// port is asked for at once: main hands it to the helper it starts again. The stream owners reopen
+// local port is asked for at once. A remote port waits for a fresh selection. Stream owners reopen
 // what they held from the cursors they kept; only main's `daemon.status` topic, which rides IPC,
 // says whether the service can be reached. Bytes cross beside the JSON: each `Uint8Array` in the
 // params is sent as a `{"$bytes": n}` member and its bytes, and a reply's or a value's bytes come
@@ -12,6 +12,7 @@
 // `closed`; a port that closes tells each input still open `closed`, newest first, before the
 // streams end, since nothing more comes from that helper.
 
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type {
   SubscribeAcknowledgmentResponse,
   SubscriptionId,
@@ -22,6 +23,7 @@ import { DAEMON_PORT_MESSAGE } from "#shared/bridge-channels.js";
 import { requestUnsendable, type DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import {
   canAbandonDaemonCall,
+  type WindowMethodDescriptor,
   type DaemonParams,
   type DaemonResult,
   type RegisteredDaemonMethod,
@@ -30,7 +32,12 @@ import type {
   ClientHelperWindowAnswer,
   ClientHelperWindowRequest,
 } from "#shared/daemon/port-message.js";
-import { DAEMON_STATUS_TOPIC, NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import {
+  DAEMON_STATUS_TOPIC,
+  NOT_ANSWERING_MESSAGE,
+  remoteStatus,
+  type MainProcessState,
+} from "#shared/daemon/status-topic.js";
 import type {
   DaemonPreload,
   DaemonWire,
@@ -60,11 +67,23 @@ export interface DaemonPortWindow {
       readonly data: unknown;
       readonly ports: readonly DaemonPort[];
     }) => void,
+    options?: { signal: AbortSignal },
   ): void;
+}
+
+/** Each remote port stays bound to this machine, including when the helper restarts. */
+export interface PortTarget {
+  readonly selection: MachineConnectionSubscribeRequest;
+  readonly lifetime: AbortSignal;
+  report(status: MainProcessState): void;
 }
 
 /** The calls and streams one window holds over its port to the client helper. */
 export class DaemonPortClient {
+  readonly #target: PortTarget | undefined;
+  #request: string | undefined;
+  #selection: MachineConnectionSubscribeRequest | undefined;
+  #opening: MachineConnectionSubscribeRequest | undefined;
   readonly #preload: Pick<DaemonPreload, "openPort">;
   #port: DaemonPort | undefined;
   #isPortAsked = false;
@@ -76,14 +95,54 @@ export class DaemonPortClient {
   readonly #shellAnswers = new Map<SubscriptionId, (answer: ShellWriteAnswer) => void>();
   #nextId = 0;
 
-  public constructor(preload: Pick<DaemonPreload, "openPort">, page: DaemonPortWindow) {
+  public constructor(
+    preload: Pick<DaemonPreload, "openPort">,
+    page: DaemonPortWindow,
+    target?: PortTarget,
+  ) {
     this.#preload = preload;
-    page.addEventListener("message", (event) => {
-      const port = event.ports[0];
-      if (event.source === page && event.data === DAEMON_PORT_MESSAGE && port !== undefined) {
-        this.#adopt(port);
-      }
-    });
+    this.#target = target;
+    page.addEventListener(
+      "message",
+      (event) => {
+        const port = event.ports[0];
+        if (
+          event.source === page &&
+          event.data === (target ? this.#request : DAEMON_PORT_MESSAGE) &&
+          port !== undefined &&
+          this.#isPortAsked
+        ) {
+          this.#adopt(port);
+        }
+      },
+      target ? { signal: target.lifetime } : undefined,
+    );
+    if (target) {
+      target.lifetime.addEventListener(
+        "abort",
+        () => {
+          this.#isPortAsked = false;
+          this.#port?.close?.();
+          this.#closed(this.#port);
+        },
+        { once: true },
+      );
+      this.follow(target.selection);
+    }
+  }
+
+  /** Reopen after loss only when a fresh verified device list admits the target. */
+  public follow(selection: MachineConnectionSubscribeRequest): void {
+    if (!this.#target || this.#target.lifetime.aborted) return;
+    this.#selection = selection;
+    if (!this.#askForPort())
+      this.#target.report(remoteStatus(selection.machineId, undefined, "unreachable"));
+  }
+
+  /** An explicit retry belongs only to the current selected service. */
+  public reconnect(): void {
+    if (this.#port) this.#send({ kind: "machine.reconnect" });
+    else if (this.#selection) this.follow(this.#selection);
   }
 
   /**
@@ -96,33 +155,16 @@ export class DaemonPortClient {
     params: DaemonParams<M>,
     signal?: AbortSignal,
   ): Promise<ServedDaemonCall<DaemonResult<M>>> {
-    const read = signal && canAbandonDaemonCall(method) ? signal : undefined;
-    if (isReadAbandoned(read)) return Promise.reject(abandonedRead());
-    const attachments: Uint8Array[] = [];
-    const body = withBytesTaken(params, attachments);
-    const callId = this.#nextId++;
-    const { promise, resolve, reject } = Promise.withResolvers<ServedDaemonCall<unknown>>();
-    const cancel = (): void => {
-      const pending = this.#takeCall(callId);
-      if (!pending) return;
-      pending.reject(abandonedRead());
-      // A queued call has no port. Never queue its cancel or forward it to a new helper.
-      try {
-        pending.port?.postMessage({ kind: "call.cancel", callId });
-      } catch {
-        // A port closing at the same time releases its own calls in the helper.
-      }
-    };
-    this.#calls.set(callId, {
-      resolve,
-      reject,
-      release: () => read?.removeEventListener("abort", cancel),
-    });
-    read?.addEventListener("abort", cancel, { once: true });
-    if (isReadAbandoned(read)) cancel();
-    else this.#send({ kind: "call", callId, method, params: body, attachments });
-    // The window and the service share the generated result type for this method.
-    return promise as Promise<ServedDaemonCall<DaemonResult<M>>>;
+    return this.#call(method, params, signal);
+  }
+
+  /** Host services consumed by a linked computer use the same request owner. */
+  public remoteCall<Value>(
+    descriptor: WindowMethodDescriptor,
+    params: unknown,
+  ): Promise<ServedDaemonCall<Value>> {
+    if (!this.#target) throw requestUnsendable();
+    return this.#call(descriptor.method, params);
   }
 
   /**
@@ -183,6 +225,40 @@ export class DaemonPortClient {
     };
   }
 
+  #call<Value>(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ): Promise<ServedDaemonCall<Value>> {
+    const read = signal && canAbandonDaemonCall(method) ? signal : undefined;
+    if (isReadAbandoned(read)) return Promise.reject(abandonedRead());
+    const attachments: Uint8Array[] = [];
+    const body = withBytesTaken(params, attachments);
+    const callId = this.#nextId++;
+    const { promise, resolve, reject } = Promise.withResolvers<ServedDaemonCall<unknown>>();
+    const cancel = (): void => {
+      const pending = this.#takeCall(callId);
+      if (!pending) return;
+      pending.reject(abandonedRead());
+      // A queued call has no port. Never queue its cancel or forward it to a new helper.
+      try {
+        pending.port?.postMessage({ kind: "call.cancel", callId });
+      } catch {
+        // A port closing at the same time releases its own calls in the helper.
+      }
+    };
+    this.#calls.set(callId, {
+      resolve,
+      reject,
+      release: () => read?.removeEventListener("abort", cancel),
+    });
+    read?.addEventListener("abort", cancel, { once: true });
+    if (isReadAbandoned(read)) cancel();
+    else this.#send({ kind: "call", callId, method, params: body, attachments });
+    // The window and the service share the generated result type for this method.
+    return promise as Promise<ServedDaemonCall<Value>>;
+  }
+
   #send(request: ClientHelperWindowRequest): void {
     if (this.#port !== undefined) {
       this.#post(this.#port, request);
@@ -195,7 +271,7 @@ export class DaemonPortClient {
           ? request.streamId
           : this.#nextId++;
     this.#waiting.set(id, request);
-    if (this.#askForPort()) return;
+    if (this.#isPortAsked || (!this.#target && this.#askForPort())) return;
     this.#waiting.delete(id);
     const failure = new Error(NOT_ANSWERING_MESSAGE);
     if (request.kind === "call") {
@@ -222,10 +298,16 @@ export class DaemonPortClient {
   }
 
   #askForPort(): boolean {
+    if (this.#target?.lifetime.aborted) return false;
     if (this.#isPortAsked || this.#port) return true;
     this.#isPortAsked = true;
     try {
-      this.#preload.openPort();
+      if (this.#target) {
+        if (!this.#selection) throw requestUnsendable();
+        this.#request = crypto.randomUUID();
+        this.#opening = this.#selection;
+        this.#preload.openPort({ selection: this.#selection, requestId: this.#request });
+      } else this.#preload.openPort();
       return true;
     } catch {
       this.#isPortAsked = false;
@@ -256,6 +338,15 @@ export class DaemonPortClient {
 
   #receive(answer: ClientHelperWindowAnswer): void {
     switch (answer.kind) {
+      case "machine.status":
+        if (
+          answer.status.remote === undefined ||
+          answer.status.remote.machineId === this.#target?.selection.machineId
+        ) {
+          if (answer.status.connection.kind === "connected") this.#opening = undefined;
+          this.#target?.report(answer.status);
+        }
+        return;
       case "call.served": {
         const pending = this.#takeCall(answer.callId);
         if (!pending) return;
@@ -327,13 +418,22 @@ export class DaemonPortClient {
    * streams end, so a stream's end closes no input that would wait for the next helper, and a new
    * port is asked for.
    */
-  #closed(port: DaemonPort): void {
+  #closed(port: DaemonPort | undefined): void {
     if (this.#port !== port) {
       return;
     }
     this.#port = undefined;
-    port.onclose = null;
-    port.onmessage = null;
+    if (port) {
+      port.onclose = null;
+      port.onmessage = null;
+    }
+    const changed =
+      this.#opening &&
+      this.#selection &&
+      this.#opening.statementHead !== this.#selection.statementHead;
+    this.#opening = undefined;
+    if (this.#target)
+      this.#target.report(remoteStatus(this.#target.selection.machineId, undefined, "unreachable"));
     this.#waiting.clear();
     for (const callId of this.#calls.keys()) {
       this.#takeCall(callId)?.reject(new Error(NOT_ANSWERING_MESSAGE));
@@ -350,7 +450,7 @@ export class DaemonPortClient {
     for (const stream of streams) {
       stream.onEnded?.({ reason: "failed", message: NOT_ANSWERING_MESSAGE });
     }
-    this.#askForPort();
+    if (!this.#target || changed) this.#askForPort();
   }
 }
 

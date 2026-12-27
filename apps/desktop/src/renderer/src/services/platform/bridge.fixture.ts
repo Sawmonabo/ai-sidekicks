@@ -121,6 +121,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       listEditors: () =>
         Promise.resolve(editorEntriesOf((editorId) => INSTALLED_EDITOR_IDS.includes(editorId))),
       getNotificationPermission: () => refuseAbsentCapability("native.getNotificationPermission"),
+      readClipboardText: () => refuseAbsentCapability("native.readClipboardText"),
       copyToClipboard: async (_content, clipboard) => {
         // Nothing reads the result back, and a refusal would make every "copy id" affordance
         // untestable; a write takes the system clipboard from any late copy that held it.

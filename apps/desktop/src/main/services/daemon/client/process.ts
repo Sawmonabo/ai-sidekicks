@@ -12,6 +12,7 @@ import type {
   DaemonEndingRequest,
   LoginAgentAction,
 } from "@ai-sidekicks/client-sdk";
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
@@ -418,9 +419,13 @@ export class ClientHelperProcess implements MainDaemonClient {
 
   /**
    * Hand `window`'s port to the helper, or hold it until the next fork. A window that asks again
-   * replaces the port it held.
+   * replaces the port it held. A selected computer always requires a live service.
    */
-  public adoptWindowPort(window: FilePathRefOwner, port: ClientHelperPortTransfer): void {
+  public adoptWindowPort(
+    window: FilePathRefOwner,
+    port: ClientHelperPortTransfer,
+    selection?: MachineConnectionSubscribeRequest,
+  ): void {
     if (this.#isDisposed || window.isDestroyed()) {
       port.close();
       return;
@@ -434,11 +439,22 @@ export class ClientHelperProcess implements MainDaemonClient {
       });
     }
     if (this.#helper === undefined) {
+      if (selection) {
+        port.close();
+        return;
+      }
       this.#heldPorts.get(window.id)?.close();
       this.#heldPorts.set(window.id, port);
       return;
     }
-    this.#helper.postMessage({ kind: "window.port", windowId: window.id }, [port]);
+    this.#helper.postMessage(
+      {
+        kind: "window.port",
+        windowId: window.id,
+        ...(selection === undefined ? {} : { selection }),
+      },
+      [port],
+    );
   }
 
   public call<Method extends keyof MainMethodTypes>(

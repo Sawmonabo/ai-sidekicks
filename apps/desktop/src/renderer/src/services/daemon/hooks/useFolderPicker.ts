@@ -26,7 +26,7 @@ export function useFolderPicker(bridge: PlatformBridge, purpose: FolderPurpose =
   const cancel = chooser?.cancel;
   useLayoutEffect(() => () => cancel?.(owner), [cancel, owner]);
   async function choose(): Promise<FolderSelection | null> {
-    if (!bridge.web) return desktopFolder(bridge);
+    if (!bridge.remote) return desktopFolder(bridge);
     if (!chooser) throw new Error("The folder chooser is unavailable.");
     return chooser.begin(owner, purpose);
   }

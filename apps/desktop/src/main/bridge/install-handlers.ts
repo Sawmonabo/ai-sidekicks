@@ -4,6 +4,7 @@
 // other frame is refused before its request is read; this is a backstop, as only a navigation the
 // policy failed to stop could put another origin in a window.
 
+import { validateMachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in";
@@ -203,7 +204,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
   });
   // The page's end of a new channel to the client helper, sent when it opens and again whenever
   // its last one closed; a frame not the app's own gets nothing.
-  ipcMain.on(OPEN_DAEMON_PORT_CHANNEL, (event) => {
+  ipcMain.on(OPEN_DAEMON_PORT_CHANNEL, (event, target: unknown = null) => {
     const port = event.ports[0];
     if (port === undefined) {
       return;
@@ -212,7 +213,10 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       port.close();
       return;
     }
-    helperProcess.adoptWindowPort(event.sender, port);
+    if (target === null) helperProcess.adoptWindowPort(event.sender, port);
+    else if (validateMachineConnectionSubscribeRequest(target))
+      helperProcess.adoptWindowPort(event.sender, port, target);
+    else port.close();
   });
   // A synchronous channel answers through `returnValue` and must always set it, or the page
   // waits forever, so a refused frame and a failed opening get an answer rather than a throw.
@@ -436,6 +440,11 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       readNotificationPermission(getNotificationStatus),
     [BRIDGE_CHANNELS.copyToClipboard]: (event, request) =>
       clipboardCopies.copyToClipboard(request, event.sender),
+    [BRIDGE_CHANNELS.readClipboardText]: (event) => {
+      if (event.senderFrame !== event.sender.mainFrame)
+        throw new Error("Only the console can paste.");
+      return clipboardCopies.readClipboardText();
+    },
     [BRIDGE_CHANNELS.takeClipboardSnapshot]: (event, request) =>
       clipboardCopies.takeClipboardSnapshot(request, event.sender),
     [BRIDGE_CHANNELS.sendClipboardPiece]: (event, request) => {
