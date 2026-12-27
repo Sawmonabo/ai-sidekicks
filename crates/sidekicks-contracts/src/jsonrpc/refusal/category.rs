@@ -4,6 +4,30 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
+use super::RefusalCode;
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+
+ts_constants! {
+    /// Each refusal code's category, keyed by the code, so a client that refuses on the daemon's
+    /// behalf answers the category the daemon would.
+    REFUSAL_CODE_CATEGORIES = RefusalCode::ALL
+        .iter()
+        .map(|code| (code.as_str(), code.known_category().as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+}
+
+/// The TypeScript module that owns the refusal union.
+pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
+    path: RefusalCode::TYPESCRIPT_MODULE_PATH,
+    doc: "Every refusal code a daemon method or a control plane route answers with.",
+    definitions: &[
+        Definition::read::<KnownRefusalCategory>(),
+        Definition::read::<RefusalCategory>(),
+    ],
+    constants: TS_CONSTANTS,
+    method_tables: &[],
+};
+
 /// What a client can do about a refusal, sent as `data.category` beside its code so a client that
 /// meets a code newer than itself still acts on it: one of the categories this build knows, or the
 /// text of one a newer build sends, so a newer daemon's refusal is still read as a refusal.

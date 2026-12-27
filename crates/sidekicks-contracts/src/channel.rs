@@ -12,6 +12,8 @@ use crate::wire::integer::SafeInt;
 use crate::wire::list::{ListKey, UniqueList};
 use crate::wire::text::pattern_text;
 
+pub mod direct_path;
+
 ts_constants! {
     /// The channel frame format this build speaks.
     pub const CHANNEL_VERSION: u64 = 1;

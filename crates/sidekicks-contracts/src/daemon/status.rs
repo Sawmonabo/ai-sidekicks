@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::account::sign_in::AccountSignOutCause;
+use crate::channel::direct_path::ChannelPath;
 use crate::daemon::recovery::DaemonRecoveryStatus;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
@@ -155,8 +156,16 @@ pub struct DaemonMemoryReading {
 pub struct DaemonRelayDevice {
     /// The device's name.
     pub name: StatusText,
-    /// Whether it is connected.
+    /// Whether the device is connected to the relay.
     pub connected: bool,
+    /// The active channel's path, absent only when the device holds no channel.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChannelPath")]
+    pub path: Option<ChannelPath>,
     /// How long ago the last frame went out; absent when none has.
     #[serde(
         default,

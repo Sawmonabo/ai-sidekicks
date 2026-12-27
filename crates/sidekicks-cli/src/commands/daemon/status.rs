@@ -16,6 +16,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use sidekicks_client::daemon_connection::DaemonConnection;
 use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::json_rpc::RawRequest;
+use sidekicks_contracts::channel::direct_path::ChannelPath;
 use sidekicks_contracts::daemon::recovery::{
     DaemonRecoverySession, DaemonRecoverySessionState, DaemonRecoveryState, DaemonRecoveryStatus,
 };
@@ -522,8 +523,7 @@ fn describe_relay(relay: &DaemonRelayStatus) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// One linked device: `iPhone · connected · out 0.4 s · in 0.2 s · reconnects 1 · rejected 0`,
-/// each frame's age only once a frame went that way.
+/// A direct channel can keep carrying frames while the relay is disconnected.
 fn describe_relay_device(device: &DaemonRelayDevice) -> String {
     let mut parts = vec![
         device.name.as_str().to_owned(),
@@ -534,6 +534,14 @@ fn describe_relay_device(device: &DaemonRelayDevice) -> String {
         }
         .to_owned(),
     ];
+    if let Some(path) = device.path {
+        let carrier = match path {
+            ChannelPath::DirectLocalNetwork => "direct (local network)",
+            ChannelPath::DirectInternet => "direct (internet)",
+            ChannelPath::Relay => "relay",
+        };
+        parts.push(carrier.to_owned());
+    }
     if let Some(age) = device.last_frame_out_age_ms {
         parts.push(format!("out {}", describe_duration(age.get())));
     }

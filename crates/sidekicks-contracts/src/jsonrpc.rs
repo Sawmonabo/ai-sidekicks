@@ -21,6 +21,6 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &message::TYPESCRIPT_MODULE,
     &negotiation::TYPESCRIPT_MODULE,
     &page::TYPESCRIPT_MODULE,
-    &refusal::TYPESCRIPT_MODULE,
+    &refusal::category::TYPESCRIPT_MODULE,
     &streaming::TYPESCRIPT_MODULE,
 ];

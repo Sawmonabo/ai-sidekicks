@@ -192,6 +192,8 @@ interface RelayNegotiationResponse {
 // Refused `channel.directPath.offerInvalid` (invalidArgument) for an offer the machine cannot
 // read, and `channel.directPath.alreadyDirect` (failedPrecondition) for a fresh offer while the
 // connection rides the direct carrier, where a device restarts ICE instead.
+// Offers, answers and candidate lines are nonblank and cannot contain NUL.
+// Each SDP can hold 65,536 code points. Each candidate can hold 4,096 code points.
 interface ChannelDirectPathSubscribeRequest {
   offer: string; // the offer's SDP
 }

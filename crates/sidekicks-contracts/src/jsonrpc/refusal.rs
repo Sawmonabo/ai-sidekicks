@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use self::declaration::refusal_codes;
 use crate::jsonrpc::error_code::JsonRpcErrorCode;
 use crate::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
-use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 
 pub mod category;
 mod declaration;
@@ -176,6 +175,10 @@ refusal_codes! {
     /// forged, which no receiver can tell apart), on either carrier; the channel closes and the
     /// next connection runs a fresh handshake.
     ChannelDecryptionFailed = "channel.decryptionFailed" (Aborted);
+    /// A fresh offer cannot replace a direct carrier in use. The device can restart ICE.
+    ChannelDirectPathAlreadyDirect = "channel.directPath.alreadyDirect" (FailedPrecondition);
+    /// The machine cannot read the device's offer.
+    ChannelDirectPathOfferInvalid = "channel.directPath.offerInvalid" (InvalidArgument);
     /// The machine runs none of the channel profiles the device offered, on either carrier, so it
     /// closes the connection with this code.
     ChannelNoCommonProfile = "channel.noCommonProfile" (Unimplemented);
@@ -296,6 +299,9 @@ refusal_codes! {
     MachineKeyChanged = "machine.keyChanged" (AlreadyExists, 409);
     /// The caller's verified principal does not own the machine named by `machineId`.
     MachinePermissionDenied = "machine.permissionDenied" (PermissionDenied, 403);
+    /// Only a person at the machine can turn on Remote Control.
+    MachineRemoteControlOnlyAtThisComputer =
+        "machine.remoteControl.onlyAtThisComputer" (PermissionDenied, 403);
     /// The machine's wake helper could not be installed. Wake stays off.
     MachineWakeHelperInstallFailed = "machine.wakeHelper.installFailed" (FailedPrecondition, 409);
     /// Wake is off but a booking may remain or the helper could not be removed.
@@ -877,24 +883,3 @@ refusal_codes! {
     /// the tree whole to its kept place but could not remove the original completely.
     WorktreeRetireIncomplete = "worktree.retireIncomplete" (FailedPrecondition, 409);
 }
-
-ts_constants! {
-    /// Each refusal code's category, keyed by the code, so a client that refuses on the daemon's
-    /// behalf answers the category the daemon would.
-    REFUSAL_CODE_CATEGORIES = RefusalCode::ALL
-        .iter()
-        .map(|code| (code.as_str(), code.known_category().as_str()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-}
-
-/// The TypeScript module that owns the refusal union.
-pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
-    path: RefusalCode::TYPESCRIPT_MODULE_PATH,
-    doc: "Every refusal code a daemon method or a control plane route answers with.",
-    definitions: &[
-        Definition::read::<KnownRefusalCategory>(),
-        Definition::read::<RefusalCategory>(),
-    ],
-    constants: TS_CONSTANTS,
-    method_tables: &[],
-};

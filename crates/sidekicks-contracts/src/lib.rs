@@ -85,6 +85,7 @@ const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &browser::TYPESCRIPT_MODULE,
     &callback_tool::TYPESCRIPT_MODULE,
     &channel::TYPESCRIPT_MODULE,
+    &channel::direct_path::TYPESCRIPT_MODULE,
     &cloud::TYPESCRIPT_MODULE,
     &color::TYPESCRIPT_MODULE,
     &command::TYPESCRIPT_MODULE,
