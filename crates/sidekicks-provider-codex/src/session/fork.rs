@@ -43,7 +43,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::ThreadHooks;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::update_codex_session_mode;
+use crate::session::controls::update_codex_turn_defaults;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
 use crate::session::establishment::adoption::registration::{Opening, Reservation};
@@ -509,12 +509,13 @@ async fn read_codex_fork(
         assert_active_permission_profile(&forked.reply, &asked, THREAD_FORK_METHOD)?;
     }
     let profile_fallback = read_codex_profile_fallback(connection, &forked.reply, settings).await?;
+    let fallback_level = profile_fallback
+        .as_ref()
+        .and_then(|fallback| fallback.level);
     // The run's grant is already fixed. A manual reviewer is the only change
     // that can be admitted without a new grant for an independent conversation.
     if settings.agent.is_some()
-        && let Some(actual) = profile_fallback
-            .as_ref()
-            .and_then(|fallback| fallback.level)
+        && let Some(actual) = fallback_level
         && !(settings.level == PermissionLevel::Reviewed && actual == PermissionLevel::Ask)
     {
         return Err(CodexError::Driver(
@@ -522,16 +523,12 @@ async fn read_codex_fork(
         ));
     }
     // A fork starts in the session's mode before the session moves onto it.
-    update_codex_session_mode(
+    update_codex_turn_defaults(
         connection,
         &forked.thread_id,
-        record.session_mode,
-        &settings.model,
-        settings.mode_effort(None),
-        profile_fallback
-            .as_ref()
-            .and_then(|fallback| fallback.level)
-            .unwrap_or(settings.level),
+        Some(settings.collaboration_mode(record.session_mode, None)),
+        Some(fallback_level.unwrap_or(settings.level)),
+        None,
     )
     .await?;
     let turns = read_codex_turns(connection, &forked.thread_id).await?;

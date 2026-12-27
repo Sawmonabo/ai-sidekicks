@@ -13,7 +13,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::native_helpers::IdleHelperMessage;
@@ -43,9 +43,7 @@ use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::CodexSessionSlots;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::{
-    CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
-};
+use crate::thread::settings::{CodexThreadSettingsUpdateParams, compose_codex_level_config};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 mod approval;
@@ -125,28 +123,6 @@ impl IdleConversation {
         })
         .await?
     }
-}
-
-/// Moves the conversation `thread_id` to `mode` from its next turn, as Codex's own collaboration
-/// mode on `model` at `reasoning_effort`, with the mode's built-in instructions; the level and its
-/// profile stay as they are. Fails as the request fails.
-pub(crate) async fn update_codex_session_mode(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    mode: SessionMode,
-    model: &str,
-    reasoning_effort: Option<&str>,
-    level: PermissionLevel,
-) -> Result<(), CodexError> {
-    let collaboration = compose_codex_collaboration_mode(mode, model.to_owned(), reasoning_effort);
-    update_codex_turn_defaults(
-        connection,
-        thread_id,
-        Some(collaboration),
-        Some(level),
-        None,
-    )
-    .await
 }
 
 /// Apply only the defaults the next operation needs. Native reviews inherit
@@ -261,18 +237,19 @@ impl CodexSessionRecord {
             }
         }
         if !self.service.is_coming_back() {
-            let model = selected.map_or(&self.thread_settings.model, |choice| &choice.model);
             let connection = self.service.connection()?;
             let _payer = self
                 .service
                 .hold_payer(&self.provider_account_id, &connection)?;
-            update_codex_session_mode(
+            update_codex_turn_defaults(
                 &connection,
                 &self.thread_id,
-                params.mode,
-                model,
-                self.thread_settings.mode_effort(selected),
-                level,
+                Some(
+                    self.thread_settings
+                        .collaboration_mode(params.mode, selected),
+                ),
+                Some(level),
+                None,
             )
             .await
             .map_err(|error| {
@@ -563,17 +540,13 @@ async fn move_codex_level_in_place(
     let is_coming_back = record.service.is_coming_back();
     if !is_coming_back && !params.is_provider_reported {
         let destination = review_destination(params).and_then(PermissionCheck::selected_settings);
-        let next = destination.filter(|choice| {
-            choice.model != record.thread_settings.model
-                || choice.effort != record.thread_settings.effort
-        });
-        let collaboration_mode = next.map(|choice| {
-            compose_codex_collaboration_mode(
-                record.session_mode,
-                choice.model.clone(),
-                record.thread_settings.mode_effort(Some(choice)),
-            )
-        });
+        let collaboration_mode = destination
+            .filter(|choice| record.thread_settings.changes_mode_settings(choice))
+            .map(|choice| {
+                record
+                    .thread_settings
+                    .collaboration_mode(record.session_mode, Some(choice))
+            });
         let connection = record.service.connection()?;
         let _payer = record
             .service

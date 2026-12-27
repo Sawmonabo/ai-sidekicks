@@ -54,9 +54,7 @@ use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::memory::{MemoryPolicy, other_home_restriction};
 use crate::session::starting_level::CodexSessionConfig;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::{
-    CodexServiceTierChange, CodexThreadSettings, compose_codex_collaboration_mode,
-};
+use crate::thread::settings::{CodexServiceTierChange, CodexThreadSettings};
 use crate::thread::view::read_thread_reasoning_effort;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -381,13 +379,7 @@ impl CodexSessionRecord {
         )
         .await
         .map_err(CodexError::Driver)?;
-        let mode = restore.then(|| {
-            compose_codex_collaboration_mode(
-                self.session_mode,
-                settings.model.clone(),
-                settings.mode_effort(None),
-            )
-        });
+        let mode = restore.then(|| settings.collaboration_mode(self.session_mode, None));
         call.check()?;
         update_codex_turn_defaults(
             call.connection,

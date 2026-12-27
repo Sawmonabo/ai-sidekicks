@@ -22,7 +22,6 @@ use crate::service::command::changed_command_home;
 use crate::session::controls::update_codex_turn_defaults;
 use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::compose_codex_collaboration_mode;
 use crate::thread::view::request_thread_reading;
 use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
 use crate::usage_limit_signal::banner::UsageBanner;
@@ -332,7 +331,7 @@ impl Decision<'_> {
             return Ok(());
         }
         notice.card = Some(banner.card(current, true));
-        let effort = self.record.thread_settings.mode_effort(None);
+        let effort = self.record.thread_settings.mode_effort();
         let selected = self.destination(&candidates, banner.reserve, effort).await;
         let Ok(Some((temporary, display_name))) = selected else {
             self.save(notice, None).await?;
@@ -405,11 +404,10 @@ impl Decision<'_> {
             .as_ref()
             .expect("a pending notice has a destination");
         let target = selection(destination(route));
-        let mode = compose_codex_collaboration_mode(
-            self.record.session_mode,
-            target.model.clone(),
-            self.record.thread_settings.mode_effort(Some(&target)),
-        );
+        let mode = self
+            .record
+            .thread_settings
+            .collaboration_mode(self.record.session_mode, Some(&target));
         // Omit the permission, service tier and profile fields. This move owns only model
         // and effort, and keeps the active collaboration mode.
         match update_codex_turn_defaults(

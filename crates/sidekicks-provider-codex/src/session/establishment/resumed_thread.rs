@@ -31,7 +31,7 @@ use crate::permission_level::{CodexProfileFolders, compose_codex_level_settings}
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::ThreadHooks;
-use crate::session::controls::update_codex_session_mode;
+use crate::session::controls::update_codex_turn_defaults;
 use crate::session::errors::CodexError;
 use crate::session::fork::CodexRecoveryFork;
 use crate::session::history::{
@@ -607,17 +607,18 @@ pub(super) async fn prepare_adoption(
         )
     } else {
         let _payer = call.hold()?;
-        update_codex_session_mode(
+        update_codex_turn_defaults(
             connection,
             &record.thread_id,
-            record.session_mode,
-            &settings.model,
-            settings.mode_effort(None),
-            resumed
-                .profile_fallback
-                .as_ref()
-                .and_then(|fallback| fallback.level)
-                .unwrap_or(settings.level),
+            Some(settings.collaboration_mode(record.session_mode, None)),
+            Some(
+                resumed
+                    .profile_fallback
+                    .as_ref()
+                    .and_then(|fallback| fallback.level)
+                    .unwrap_or(settings.level),
+            ),
+            None,
         )
         .await?;
         None

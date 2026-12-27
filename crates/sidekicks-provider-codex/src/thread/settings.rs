@@ -432,27 +432,6 @@ pub(crate) fn compose_codex_level_config(
     config
 }
 
-/// Codex's collaboration mode for Build or Plan on `model` at `reasoning_effort`, with the mode's
-/// built-in instructions. It takes precedence over a request's own model and effort, so both are
-/// carried; an empty effort is left out.
-pub(crate) fn compose_codex_collaboration_mode(
-    mode: SessionMode,
-    model: String,
-    reasoning_effort: Option<&str>,
-) -> CollaborationMode {
-    CollaborationMode {
-        mode: match mode {
-            SessionMode::Build => ModeKind::Default,
-            SessionMode::Plan => ModeKind::Plan,
-        },
-        settings: Settings {
-            developer_instructions: None,
-            model,
-            reasoning_effort: reasoning_effort.and_then(|effort| effort.parse().ok()),
-        },
-    }
-}
-
 impl CodexThreadSettings {
     /// Only pending conversation settings can supply authority for a new
     /// hook read. Installed settings no longer hold a login.
@@ -490,7 +469,7 @@ impl CodexThreadSettings {
 
     /// Keep the model, effort and window together through the next resume or fork.
     pub(crate) fn select_model(&mut self, selected: &SelectedModel) {
-        if selected.model != self.model || selected.effort != self.effort {
+        if self.changes_mode_settings(selected) {
             self.applied_effort = None;
         }
         let window = selected.larger_window.map(|size| size.get());
@@ -507,18 +486,41 @@ impl CodexThreadSettings {
         self.effort.as_ref().or(self.applied_effort.as_ref())
     }
 
-    /// A mode replaces model and effort together. Keep a native reading only
-    /// while that same model and request are selected.
-    pub(crate) fn mode_effort<'a>(
-        &'a self,
-        destination: Option<&'a SelectedModel>,
-    ) -> Option<&'a str> {
-        if let Some(selected) = destination
-            && (selected.model != self.model || selected.effort != self.effort)
-        {
-            return resolve_effort(selected.effort.as_ref(), self.personal_effort.as_ref());
-        }
+    /// Only the same model and request can retain the last native effort reading.
+    pub(crate) fn changes_mode_settings(&self, selected: &SelectedModel) -> bool {
+        selected.model != self.model || selected.effort != self.effort
+    }
+
+    /// The current effort to carry into an allowance move or a mode update.
+    pub(crate) fn mode_effort(&self) -> Option<&str> {
         resolve_effort(self.thread_effort(), self.personal_effort.as_ref())
+    }
+
+    /// Codex applies the mode's model and effort together and ahead of turn overrides.
+    /// A new destination can inherit the personal setting but never another model's reading.
+    pub(crate) fn collaboration_mode(
+        &self,
+        mode: SessionMode,
+        destination: Option<&SelectedModel>,
+    ) -> CollaborationMode {
+        let (model, effort) = match destination {
+            Some(selected) if self.changes_mode_settings(selected) => (
+                &selected.model,
+                resolve_effort(selected.effort.as_ref(), self.personal_effort.as_ref()),
+            ),
+            _ => (&self.model, self.mode_effort()),
+        };
+        CollaborationMode {
+            mode: match mode {
+                SessionMode::Build => ModeKind::Default,
+                SessionMode::Plan => ModeKind::Plan,
+            },
+            settings: Settings {
+                developer_instructions: None,
+                model: model.clone(),
+                reasoning_effort: effort.and_then(|value| value.parse().ok()),
+            },
+        }
     }
 
     /// An internal copy must restore the same implicit level in its mode update,
@@ -770,8 +772,8 @@ mod tests {
     use sidekicks_provider::driver::session_control::RequestedEffort;
 
     use super::{
-        CodexThreadSettings, compose_codex_collaboration_mode, compose_codex_thread_fork_params,
-        compose_codex_thread_resume_params, compose_codex_thread_start_params,
+        CodexThreadSettings, compose_codex_thread_fork_params, compose_codex_thread_resume_params,
+        compose_codex_thread_start_params,
     };
     use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
     use crate::lifecycle::naming::REASONING_EFFORT_KEY;
@@ -859,11 +861,7 @@ mod tests {
             ..test_thread_settings()
         };
 
-        let mode = compose_codex_collaboration_mode(
-            SessionMode::Build,
-            settings.model.clone(),
-            settings.mode_effort(None),
-        );
+        let mode = settings.collaboration_mode(SessionMode::Build, None);
 
         let wire = serde_json::to_value(&mode).expect("a mode serializes");
         // Codex reads an absent effort as it reads `null`: the model's own default.

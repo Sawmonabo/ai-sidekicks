@@ -35,7 +35,7 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::{IdleApproval, update_codex_session_mode};
+use crate::session::controls::{IdleApproval, update_codex_turn_defaults};
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
@@ -44,9 +44,7 @@ use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::no_live_session_refusal;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
-use crate::thread::settings::{
-    CodexTurnStartParams, compose_codex_collaboration_mode, compose_codex_relay_environments,
-};
+use crate::thread::settings::{CodexTurnStartParams, compose_codex_relay_environments};
 use crate::thread::view::read_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
@@ -545,13 +543,12 @@ async fn apply_turn_settings(
         effort: effort.cloned(),
         larger_window: settings.model_context_window.and_then(SafeInt::new),
     };
-    update_codex_session_mode(
+    update_codex_turn_defaults(
         connection,
         &record.thread_id,
-        record.session_mode,
-        &selected.model,
-        settings.mode_effort(Some(&selected)),
-        level,
+        Some(settings.collaboration_mode(record.session_mode, Some(&selected))),
+        Some(level),
+        None,
     )
     .await?;
     record.accept_selection(&selected);
@@ -596,11 +593,11 @@ pub(crate) async fn compose_run_turn(
         input: compose_codex_message_input(&turn.messages),
         approvals_reviewer: Some(compose_codex_approvals_reviewer(record.effective_level()).into()),
         // Every turn names its mode: Codex's own plan mode in Plan, its default in Build.
-        collaboration_mode: Some(compose_codex_collaboration_mode(
-            record.session_mode,
-            model.clone(),
-            record.thread_settings.mode_effort(None),
-        )),
+        collaboration_mode: Some(
+            record
+                .thread_settings
+                .collaboration_mode(record.session_mode, None),
+        ),
         model: turn.model,
         client_user_message_id: turn.client_message_ids.first().cloned(),
         turn_trigger: None,
