@@ -23,6 +23,7 @@ use sidekicks_session::run::held_tool_calls::{read_held_task, read_task_end};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
+use tokio::sync::oneshot;
 
 use super::{
     AgentToolError, BackgroundTasks, Caller, ToolResult, record_stop, same_agent, unknown,
@@ -112,16 +113,36 @@ impl BackgroundTasks {
         };
         let digest = question_digest(id, task.session_id, &original)?;
         let route = serde_json::to_string(&original).map_err(AgentToolError::failed)?;
-        self.messages
-            .writer
-            .write(vec![receipts::claim(
-                id,
-                task.session_id,
-                &digest,
-                receipts::Destination::Question(&route),
-            )])
+        let session = task.session_id;
+        let claim = receipts::claim(
+            id,
+            session,
+            &digest,
+            receipts::Destination::Question(&route),
+        );
+        // The host can drop its executor while the writer still owns the request.
+        // Only a live handoff acknowledges the commit. A withdrawn caller drops
+        // that acknowledgement, including after the writer sent its result.
+        let (done, committed) = oneshot::channel();
+        let (take, taken) = oneshot::channel();
+        let tasks = self.clone();
+        tokio::spawn(async move {
+            let result = tasks.messages.writer.write(vec![claim]).await.map(drop);
+            let saved = result.is_ok();
+            let _caller = done.send(result);
+            if saved
+                && taken.await.is_err()
+                && let Err(error) = tasks.retire_question(session, id).await
+            {
+                tracing::error!(%id, %error, "could not retire a withdrawn background question");
+            }
+        });
+        committed
             .await
+            .map_err(AgentToolError::failed)?
             .map_err(AgentToolError::failed)?;
+        // No suspension between this acknowledgement and starting the worker.
+        let _accepted = take.send(());
         Ok(())
     }
 
