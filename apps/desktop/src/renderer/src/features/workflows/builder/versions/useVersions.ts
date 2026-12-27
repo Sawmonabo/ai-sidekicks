@@ -1,5 +1,6 @@
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { WorkflowVersionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type {
@@ -61,19 +62,20 @@ export function useVersions(
   const [open, setOpen] = useState(location.version !== undefined);
   const [chosen, setChosen] = useState(location.version?.versionId);
   const [node, setNode] = useState<string>();
-  const list = useVersionList(bridge, open ? saved?.workflowVersionId : undefined);
-  const versions = useMemo(
-    () => (list.state.kind === "loaded" ? list.state.value.versions.toReversed() : []),
-    [list.state],
-  );
+  const historyKey = open ? saved?.workflowVersionId : undefined;
+  const list = useVersionList(bridge, historyKey);
+  const history = useLastVersionRead(bridge, historyKey, list);
+  const versions = useMemo(() => history?.versions.toReversed() ?? [], [history]);
   const current = versions[0];
   const active =
     chosen === undefined ? current : versions.find((row) => row.workflowVersionId === chosen);
-  const diff = useWorkflowQuery(
-    bridge,
+  const comparisonKey =
     active === undefined || current === undefined || active === current
       ? undefined
-      : `${active.workflowVersionId}/${current.workflowVersionId}`,
+      : `${active.workflowVersionId}/${current.workflowVersionId}`;
+  const diff = useWorkflowQuery(
+    bridge,
+    comparisonKey,
     async (signal) => {
       if (active === undefined || current === undefined || saved === undefined)
         throw new Error("Choose a version first.");
@@ -103,7 +105,7 @@ export function useVersions(
     },
     { shouldRetryFailedReads: true },
   );
-  const drawing = diff.state.kind === "loaded" ? diff.state.value : undefined;
+  const drawing = useLastVersionRead(bridge, comparisonKey, diff);
   return {
     open,
     show: () => setOpen(true),
@@ -133,4 +135,18 @@ export function useVersions(
         ? undefined
         : `v${formatCount(drawing.source.versionNumber)} → v${formatCount(drawing.current)}`,
   };
+}
+
+// Keep the same canvas and Restore question on a refused refresh. Only fresh
+// answers to both queries can authorize an action.
+function useLastVersionRead<T>(
+  bridge: PlatformBridge,
+  key: string | undefined,
+  { state }: WorkflowQuery<T>,
+): T | undefined {
+  const { value, publish } = useSubjectScopedState<T | undefined>(bridge, key, () => undefined);
+  useLayoutEffect(() => {
+    if (state.kind === "loaded") publish(state.value);
+  }, [state, publish]);
+  return state.kind === "loaded" ? state.value : value;
 }

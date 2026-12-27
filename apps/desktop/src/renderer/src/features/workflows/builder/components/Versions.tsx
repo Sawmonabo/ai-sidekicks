@@ -55,15 +55,7 @@ export function Versions(props: VersionProps): React.JSX.Element {
             <p>This workflow has never been saved, so it has no versions yet.</p>
           ) : list.state.kind === "not-loaded" ? (
             <LoadingNotice title="Loading…" clock={clock} />
-          ) : list.state.kind === "failed" ? (
-            <InlineRefusal
-              isQuiet
-              code={list.state.refusal.code}
-              detail="Couldn't load versions"
-              attempt={list.state.refusal}
-              onTryAgain={list.state.retryStanding === "spent" ? list.retry : undefined}
-            />
-          ) : (
+          ) : list.state.kind === "loaded" ? (
             versions.versions.map((row) => {
               const author = row.savedBy;
               const line = summary(row.changesFromPrevious);
@@ -88,27 +80,20 @@ export function Versions(props: VersionProps): React.JSX.Element {
                 </button>
               );
             })
-          )}
+          ) : null}
         </div>
         {active !== undefined &&
           active !== top &&
+          list.state.kind === "loaded" &&
           (diff.state.kind === "not-loaded" ? (
             <LoadingNotice title="Loading…" clock={clock} />
-          ) : diff.state.kind === "failed" ? (
-            <InlineRefusal
-              isQuiet
-              code={diff.state.refusal.code}
-              detail="Couldn't compare versions"
-              attempt={diff.state.refusal}
-              onTryAgain={diff.state.retryStanding === "spent" ? diff.retry : undefined}
-            />
-          ) : (
+          ) : diff.state.kind === "loaded" ? (
             <AnnouncedLine
               element="span"
               politeness="polite"
               words={`Comparing v${formatCount(active.versionNumber)} with v${formatCount(diff.state.value.current)} on the canvas`}
             />
-          ))}
+          ) : null)}
         {list.state.kind === "loaded" && active === undefined && (
           <p>This version isn’t in the workflow’s history.</p>
         )}
@@ -127,22 +112,43 @@ interface VersionProps {
 }
 
 function VersionActions({ location, editing, versions, close }: VersionProps): React.JSX.Element {
-  const { active, comparison } = versions;
+  const { active, comparison, list, diff } = versions;
   const { saved } = editing;
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{ words: string }>();
   const [confirming, setConfirming] = useState(false);
   const stale =
     saved !== undefined &&
     versions.versions[0] !== undefined &&
     versions.versions[0].workflowVersionId !== saved.workflowVersionId;
   const blocked =
-    stale || editing.saving || editing.unfinished.size > 0 || comparison === undefined;
+    stale ||
+    editing.saving ||
+    editing.unfinished.size > 0 ||
+    comparison === undefined ||
+    list.state.kind !== "loaded" ||
+    diff.state.kind !== "loaded";
+  const failed = list.state.kind === "failed" ? list : diff;
+  const messages = (
+    <>
+      {failed.state.kind === "failed" && (
+        <InlineRefusal
+          isQuiet
+          code={failed.state.refusal.code}
+          detail={failed === list ? "Couldn't load versions" : "Couldn't compare versions"}
+          attempt={failed.state.refusal}
+          onTryAgain={failed.state.retryStanding === "spent" ? failed.retry : undefined}
+        />
+      )}
+      {failure !== undefined && (
+        <AnnouncedLine element="p" words={failure.words} attempt={failure} politeness="assertive" />
+      )}
+    </>
+  );
   async function restore(): Promise<void> {
     if (blocked || comparison === undefined) return;
-    setFailure(undefined);
     const refused = await editing.restore(comparison.source);
     if (refused === undefined) close();
-    else setFailure(refused);
+    else setFailure({ words: refused });
   }
   const button = (
     <ActionButton
@@ -157,9 +163,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
   );
   return (
     <>
-      {!confirming && failure !== undefined && (
-        <AnnouncedLine element="p" words={failure} politeness="assertive" />
-      )}
+      {!confirming && messages}
       {stale ? (
         <p>Reopen the workflow to restore against the latest version.</p>
       ) : (
@@ -168,7 +172,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
       )}
       <div className="meridian-workflow-line">
         <ActionButton
-          disabled={active === undefined || saved === undefined}
+          disabled={active === undefined || saved === undefined || list.state.kind !== "loaded"}
           onClick={() => {
             if (active !== undefined && saved !== undefined)
               location.showRuns({
@@ -180,12 +184,14 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
         >
           Show runs
         </ActionButton>
-        {editing.unsaved !== undefined && comparison !== undefined ? (
+        {editing.unsaved !== undefined &&
+        active !== undefined &&
+        active !== versions.versions[0] ? (
           <WorkflowPopover
             primary
             disabled={blocked}
             label="Restore"
-            title={`Replace this draft with version ${formatCount(comparison.source.versionNumber)}?`}
+            title={`Replace this draft with version ${formatCount(active.versionNumber)}?`}
             open={confirming}
             onOpenChange={(open) => {
               if (editing.saving) return;
@@ -193,9 +199,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
               if (!open) setFailure(undefined);
             }}
           >
-            {failure !== undefined && (
-              <AnnouncedLine element="p" words={failure} politeness="assertive" />
-            )}
+            {messages}
             <div className="meridian-workflow-line">
               <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
               {button}
