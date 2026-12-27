@@ -86,7 +86,13 @@ impl Bridge {
             http_ready: watch::Sender::new(false),
             spawner: spawner.clone(),
             overview,
-            tools: tools::Tools::new(reads, tools.providers, tools.host, tools.offered),
+            tools: tools::Tools::new(
+                spawner.clone(),
+                reads,
+                tools.providers,
+                tools.host,
+                tools.offered,
+            ),
         }))
     }
 

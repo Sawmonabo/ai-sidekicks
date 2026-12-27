@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use secrecy::SecretString;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::credential_home::{ensure_agent_memory_link, is_account_home};
@@ -174,7 +175,7 @@ struct LaunchSettingsSources {
 // The processes started and not yet exited, and the deadline of the daemon's stop once it began.
 #[derive(Default)]
 struct LiveProcesses {
-    processes: Vec<Weak<ClaudeCodeProcess>>,
+    processes: Vec<(Option<WslPlace>, Weak<ClaudeCodeProcess>)>,
     stop_deadline: Option<Instant>,
 }
 
@@ -279,6 +280,7 @@ impl ClaudeProcessLauncher {
                 .await
                 .map_err(ClaudeLaunchError::SealedToken)?;
         }
+        let place = launch.guest.as_ref().map(|guest| guest.place.clone());
         let process = Arc::new(
             ClaudeCodeProcess::start(
                 &self.spawner,
@@ -295,8 +297,8 @@ impl ClaudeProcessLauncher {
         let stop_deadline = {
             let mut live = self.lock();
             live.processes
-                .retain(|kept| kept.upgrade().is_some_and(|kept| !kept.is_closed()));
-            live.processes.push(Arc::downgrade(&process));
+                .retain(|(_, kept)| kept.upgrade().is_some_and(|kept| !kept.is_closed()));
+            live.processes.push((place, Arc::downgrade(&process)));
             live.stop_deadline
         };
         // A stop that ran while the process was starting has already gone past it.
@@ -318,7 +320,7 @@ impl ClaudeProcessLauncher {
             live.stop_deadline = Some(deadline);
             live.processes
                 .drain(..)
-                .filter_map(|kept| kept.upgrade())
+                .filter_map(|(_, kept)| kept.upgrade())
                 .collect()
         };
         futures::future::join_all(
@@ -330,11 +332,12 @@ impl ClaudeProcessLauncher {
     }
 
     /// The operating system's ids of the processes started and not yet exited.
-    pub(crate) fn live_process_ids(&self) -> HashSet<u32> {
+    pub(crate) fn live_process_ids(&self, place: Option<&WslPlace>) -> HashSet<u32> {
         self.lock()
             .processes
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter(|(owner, _)| owner.as_ref() == place)
+            .filter_map(|(_, kept)| kept.upgrade())
             .filter(|process| !process.is_closed())
             .map(|process| process.identity().process_id)
             .collect()

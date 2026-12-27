@@ -12,14 +12,14 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::{
     LocalSocketAddress, PathRules, ProcessRecord, local_socket_address, pin_process_for_inspection,
 };
-use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::resolver::credential_home_folders;
@@ -27,11 +27,14 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::conversation_reference;
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
 
 use crate::DESCRIPTOR;
+use crate::inbox::distribution::GuestTerminal;
 use crate::lifecycle::internal;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::claude_config_folder;
@@ -49,7 +52,7 @@ pub(crate) static HOST_SESSION_ID: LazyLock<Regex> =
 
 /// One running Claude Code session as its registry file names it; each field is `None` where the
 /// file left it out, gave it another type, or could not be read at all.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ClaudeLiveSession {
     /// The session's id, `sessionId`.
     pub(crate) session_id: Option<String>,
@@ -67,7 +70,11 @@ pub(crate) struct ClaudeLiveSession {
 }
 
 /// The process that owned a registry entry before preparing the exchange.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct TerminalSession {
+    /// A guest stream must be opened by the host against this same selected login.
+    #[serde(skip)]
+    pub(crate) guest: Option<GuestTerminal>,
     /// The provider's live session record.
     pub(crate) session: ClaudeLiveSession,
     /// Its identity, to compare with the connected peer on each write.
@@ -76,10 +83,11 @@ pub(crate) struct TerminalSession {
 
 /// Only a unique entry in the original home can receive a message or idle request.
 pub(crate) async fn terminal_session(
-    folders: &[PathBuf],
+    folder: &Path,
+    place: Option<&WslPlace>,
     reference: &str,
 ) -> io::Result<Option<TerminalSession>> {
-    let mut matches = read_live_sessions(folders)
+    let mut matches = read_live_sessions(&[folder.to_owned()])
         .await
         .into_iter()
         .filter(|session| {
@@ -87,7 +95,7 @@ pub(crate) async fn terminal_session(
                 return false;
             };
             session.session_id.as_deref().is_some_and(|id| {
-                conversation_reference(&DESCRIPTOR.provider_id(), None, home, id)
+                conversation_reference(&DESCRIPTOR.provider_id(), place, home, id)
                     .text()
                     .as_str()
                     == reference
@@ -100,9 +108,11 @@ pub(crate) async fn terminal_session(
         let Some(pin) = pin_process_for_inspection(session.process_id)? else {
             return Ok(None);
         };
-        Ok(pin
-            .record()?
-            .map(|process| TerminalSession { session, process }))
+        Ok(pin.record()?.map(|process| TerminalSession {
+            session,
+            process,
+            guest: None,
+        }))
     })
     .await
     .map_err(io::Error::from)
@@ -128,14 +138,30 @@ pub(crate) enum ClaudeRegistryHome {
     Person(PathBuf),
     /// A Claude account's home, with its credential store.
     Account(ProviderAccountFolders),
+    /// An existing personal or registered profile in a running distribution.
+    Distribution {
+        /// The verified distribution login and original launch scope.
+        guest: Arc<GuestHome>,
+        /// The configuration folder in the provider's own spelling.
+        folder: PathBuf,
+    },
 }
 
 impl ClaudeRegistryHome {
+    /// The namespace for both the registry and its process ids.
+    pub(crate) fn place(&self) -> Option<&WslPlace> {
+        match self {
+            Self::Distribution { guest, .. } => Some(&guest.place),
+            Self::Person(_) | Self::Account(_) => None,
+        }
+    }
+
     /// The config folder the registry sits in.
     pub(crate) fn config_folder(&self) -> &Path {
         match self {
             Self::Person(folder) => folder,
             Self::Account(folders) => &folders.configuration_folder,
+            Self::Distribution { folder, .. } => folder,
         }
     }
 }
@@ -183,7 +209,7 @@ pub(crate) async fn personal_registry_folder(
         return Ok(None);
     };
     if !folder.is_absolute()
-        || is_managed_profile(&sources.data_folder, &folder)
+        || UpdateSource::is_managed_native_profile(&sources.data_folder, &folder)
             .await
             .map_err(internal)?
     {

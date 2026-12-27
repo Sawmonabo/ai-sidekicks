@@ -13,15 +13,18 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, Spawner, connect_socket,
-    current_user_id,
+    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, ProcessRecord, Spawner,
+    connect_socket, current_user_id,
 };
+use sidekicks_provider::wsl::GuestRoots;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
 use uuid::Uuid;
 
 use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket_name};
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
+use crate::live_sessions::terminal_session;
+use crate::session::conversation_file::{find_claude_conversation_file, peer_replies};
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
     LazyLock::new(Mutex::default);
@@ -37,6 +40,42 @@ pub(super) enum Operation {
     Process,
     Connect(PathBuf),
     WriteAnswer(PathBuf),
+    Terminal {
+        roots: Box<GuestRoots>,
+        operation: TerminalOperation,
+    },
+}
+
+/// Operations on a terminal in the selected login's process and file namespace.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TerminalOperation {
+    /// Select the unique live registry owner of the scoped reference.
+    Receiver {
+        /// Configuration folder in Linux spelling.
+        folder: PathBuf,
+        /// Distribution included in the session reference.
+        place: WslPlace,
+        /// The daemon's scoped reference.
+        reference: String,
+    },
+    /// Write to the exact process selected before preparing the exchange.
+    Write {
+        /// The provider's own socket path.
+        address: PathBuf,
+        /// Process identity including start and boot.
+        expected: ProcessRecord,
+    },
+    /// Read the specific turn requested, or the latest when not specified.
+    Turn {
+        /// The terminal's selected configuration home.
+        folder: PathBuf,
+        /// Provider's own conversation id.
+        session: String,
+        /// Turn from the delivery receipt, when known.
+        turn: Option<String>,
+    },
+    /// Observe a reply where the transcript lives.
+    Transcript(peer_replies::distribution::Request),
 }
 
 struct Registration(Uuid);
@@ -78,6 +117,44 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                 let _registered = Registration(key);
                 stream.reply(&(key, address)).await?;
                 wait_for_release(&mut stream).await
+            }
+            Operation::Terminal { roots, operation } => {
+                roots.checked(spawner).await?;
+                match operation {
+                    TerminalOperation::Receiver {
+                        folder,
+                        place,
+                        reference,
+                    } => {
+                        let session = terminal_session(&folder, Some(&place), &reference).await?;
+                        stream.reply(&session).await
+                    }
+                    TerminalOperation::Write { address, expected } => {
+                        if !is_peer_socket(&address) {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        let _hold = wsl::hold_guest_request();
+                        let mut connection =
+                            super::deliver::connect_terminal(&address, expected).await?;
+                        stream.reply(&()).await?;
+                        let line = stream.read_bytes_reply().await?;
+                        connection.write_all(&line).await?;
+                        connection.shutdown().await?;
+                        stream.reply(&()).await
+                    }
+                    TerminalOperation::Turn {
+                        folder,
+                        session,
+                        turn,
+                    } => {
+                        let file = find_claude_conversation_file(&folder, &session)
+                            .await?
+                            .ok_or(io::ErrorKind::NotFound)?;
+                        let end = peer_replies::read_terminal_turn(&file, turn.as_deref()).await?;
+                        stream.reply(&end).await
+                    }
+                    TerminalOperation::Transcript(request) => request.serve(stream).await,
+                }
             }
             Operation::Process => {
                 let socket = ProcessSocket(fresh_process_socket(&folder()?)?);

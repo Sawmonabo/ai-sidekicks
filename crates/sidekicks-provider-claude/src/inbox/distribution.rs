@@ -14,12 +14,13 @@ use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, Spawner, connect_socket,
+    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, ProcessRecord, Spawner,
+    connect_socket,
 };
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::installation::read_place_readings;
 use sidekicks_provider::port::session_inbox_address::BoundInboxes;
-use sidekicks_provider::wsl::Request;
+use sidekicks_provider::wsl::{GuestHome, Request};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -30,10 +31,77 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::binding::Binding;
-use super::guest::Operation;
+use super::deliver::ClaudeInboxDeliveryError;
+use super::guest::{Operation, TerminalOperation};
 use super::listener::{ClaudeSessionInboxes, record_inbox_failure};
 use crate::DESCRIPTOR;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
+
+/// The same verified login and configuration roots for every terminal operation.
+#[derive(Clone)]
+pub(crate) struct GuestTerminal {
+    /// Selection made against an already running installation.
+    pub(crate) home: Arc<GuestHome>,
+    /// Host that owns the guest channel.
+    pub(crate) spawner: Spawner,
+}
+
+impl GuestTerminal {
+    /// Retain the selected roots even when a later operation needs a fresh stream.
+    pub(crate) async fn open(&self, operation: TerminalOperation) -> io::Result<WslStream> {
+        open(
+            &self.spawner,
+            &self.home.place,
+            Operation::Terminal {
+                roots: Box::new(self.home.roots()),
+                operation,
+            },
+        )
+        .await
+    }
+
+    /// Finish a bounded lookup before using any file or socket from it.
+    pub(crate) async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: TerminalOperation,
+    ) -> io::Result<T> {
+        tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, async {
+            self.open(operation).await?.read_reply().await
+        })
+        .await?
+    }
+
+    /// The guest compares the connected process before accepting any message bytes.
+    pub(super) async fn write_frame(
+        &self,
+        address: &Path,
+        expected: &ProcessRecord,
+        line: &[u8],
+    ) -> Result<(), ClaudeInboxDeliveryError> {
+        let mut stream = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, async {
+            let mut stream = self
+                .open(TerminalOperation::Write {
+                    address: address.to_owned(),
+                    expected: expected.clone(),
+                })
+                .await?;
+            stream.read_reply::<()>().await?;
+            Ok::<_, io::Error>(stream)
+        })
+        .await
+        .map_err(io::Error::from)??;
+        // After submission, losing the final acknowledgement cannot prove refusal.
+        let confirmation = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, async {
+            stream.reply_bytes(line).await?;
+            stream.read_reply::<()>().await
+        })
+        .await
+        .map_err(io::Error::from);
+        confirmation
+            .flatten()
+            .map_err(ClaudeInboxDeliveryError::Unconfirmed)
+    }
+}
 
 /// One peer connection on the local machine or inside a distribution.
 pub(super) type Connection = Either<LocalSocketStream, WslStream>;

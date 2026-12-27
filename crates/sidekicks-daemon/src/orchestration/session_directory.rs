@@ -692,6 +692,7 @@ mod tests {
                 async move {
                     Ok(vec![StandaloneTerminalSession {
                         reference: standalone_id,
+                        distribution: None,
                         process_id: None,
                         id: "s-typed".to_owned(),
                         name: None,

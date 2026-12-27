@@ -15,7 +15,10 @@ use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::FileAppendWatch;
+use sidekicks_platforms::wsl::WslSender;
 use sidekicks_provider::driver::session_messages::{TerminalTurn, conversation_reference};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
@@ -25,14 +28,17 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::file_watch::{
     FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
 };
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::either::Either;
 
 use self::fold::{AwaitedMessage, take_transcript_lines};
+use crate::inbox::distribution::GuestTerminal;
 use crate::live_sessions::ClaudeLiveSession;
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::conversation_file::lines::ConversationLines;
 
+pub(crate) mod distribution;
 mod fold;
 
 pub(crate) use fold::read_terminal_turn;
@@ -59,8 +65,9 @@ struct AwaitedReplies {
 }
 
 // One transcript: the config folder it is kept under, and its session's id, which names it.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct TranscriptKey {
+    place: Option<WslPlace>,
     config_folder: PathBuf,
     session_id: String,
 }
@@ -68,6 +75,7 @@ struct TranscriptKey {
 // The messages awaited in one transcript with their ids, in the order they were awaited, and the
 // way to ask its watch to drain, dropped with the last message, which ends the watch.
 struct AwaitedTranscript {
+    guest: Option<GuestTerminal>,
     messages: Vec<(String, AwaitedMessage)>,
     drains: Option<mpsc::Sender<oneshot::Sender<()>>>,
 }
@@ -163,6 +171,7 @@ impl ClaudePeerReplies {
     pub(crate) async fn await_reply(
         self: &Arc<Self>,
         receiver: &ClaudeLiveSession,
+        guest: Option<&GuestTerminal>,
         message_id: String,
         notice_id: String,
     ) -> io::Result<ClaudePeerReplyWait> {
@@ -183,18 +192,28 @@ impl ClaudePeerReplies {
                 )
             })?
             .to_path_buf();
-        let (start_offset, source) =
-            if let Some(file) = find_claude_conversation_file(&config_folder, &session_id).await? {
-                (
-                    tokio::fs::metadata(&file).await?.len(),
-                    TranscriptSource::File(file),
-                )
-            } else {
-                (0, TranscriptSource::Folder(config_folder.join("projects")))
-            };
         let key = TranscriptKey {
+            place: guest.map(|guest| guest.home.place.clone()),
             config_folder,
             session_id,
+        };
+        let (start_offset, source) = if let Some(guest) = guest {
+            let offset = distribution::measure(guest, &key.config_folder, &key.session_id)
+                .await?
+                .unwrap_or(0);
+            (offset, Either::Right(guest.clone()))
+        } else if let Some(file) =
+            find_claude_conversation_file(&key.config_folder, &key.session_id).await?
+        {
+            (
+                tokio::fs::metadata(&file).await?.len(),
+                Either::Left(TranscriptSource::File(file)),
+            )
+        } else {
+            (
+                0,
+                Either::Left(TranscriptSource::Folder(key.config_folder.join("projects"))),
+            )
         };
         let mut awaited = lock(&self.awaited);
         let transcript =
@@ -202,9 +221,13 @@ impl ClaudePeerReplies {
                 .transcripts
                 .entry(key.clone())
                 .or_insert_with(|| AwaitedTranscript {
+                    guest: guest.cloned(),
                     messages: Vec::new(),
                     drains: None,
                 });
+        if transcript.guest.as_ref().map(|guest| &guest.home) != guest.map(|guest| &guest.home) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         transcript
             .messages
             .push((message_id.clone(), AwaitedMessage::new(start_offset)));
@@ -248,25 +271,26 @@ impl ClaudePeerReplies {
         let found = {
             let awaited = lock(&self.awaited);
             awaited.notices.get(orig_msg_id).map(|(key, message_id)| {
-                let drains = awaited
-                    .transcripts
-                    .get(key)
-                    .and_then(|transcript| transcript.drains.clone());
-                (key.clone(), message_id.clone(), drains)
+                let transcript = awaited.transcripts.get(key);
+                let drains = transcript.and_then(|transcript| transcript.drains.clone());
+                let guest = transcript.and_then(|transcript| transcript.guest.clone());
+                (key.clone(), message_id.clone(), drains, guest)
             })
         };
-        let Some((key, message_id, drains)) = found else {
+        let Some((key, message_id, drains, guest)) = found else {
             return false;
         };
-        if !drain_watch(drains).await {
-            self.read_once(&key, &message_id).await;
-        }
+        let complete =
+            drain_watch(drains).await || self.read_once(&key, &message_id, guest.as_ref()).await;
         let settled = {
             let mut awaited = lock(&self.awaited);
             awaited.notices.remove(orig_msg_id);
             remove_message(&mut awaited, &key, &message_id)
         };
-        self.publish(&key, settled.and_then(|message| message.settle(message_id)));
+        // Losing the guest after a write cannot establish that the message went undelivered.
+        if complete {
+            self.publish(&key, settled.and_then(|message| message.settle(message_id)));
+        }
         // Dropped once the notice settled it, so it forgets nothing still awaited.
         let kept = lock(&self.kept).remove(orig_msg_id);
         drop(kept);
@@ -275,20 +299,30 @@ impl ClaudePeerReplies {
 
     // Reads the transcript once from the message's start offset into the message, for a message
     // no watch follows; a failed read is logged, and what it read before failing stands.
-    async fn read_once(&self, key: &TranscriptKey, message_id: &str) {
+    async fn read_once(
+        &self,
+        key: &TranscriptKey,
+        message_id: &str,
+        guest: Option<&GuestTerminal>,
+    ) -> bool {
         let start_offset = self.with_message(key, message_id, |message| {
             message.reread();
             message.start_offset
         });
         let Some(start_offset) = start_offset else {
-            return;
+            return false;
         };
-        if let Err(error) = self.read_transcript(key, message_id, start_offset).await {
+        if let Err(error) = self
+            .read_transcript(key, message_id, start_offset, guest)
+            .await
+        {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "a terminal session's transcript could not be read at its idle notice",
             );
+            return false;
         }
+        true
     }
 
     // Folds the transcript from `start_offset` into the message, chunk by chunk; a transcript not
@@ -298,21 +332,39 @@ impl ClaudePeerReplies {
         key: &TranscriptKey,
         message_id: &str,
         start_offset: u64,
+        guest: Option<&GuestTerminal>,
     ) -> io::Result<()> {
-        let Some(file) = find_claude_conversation_file(&key.config_folder, &key.session_id).await?
-        else {
-            return Ok(());
+        let (mut reader, source) = if let Some(guest) = guest {
+            (
+                Either::Right(distribution::read(guest, key, start_offset).await?),
+                key.config_folder.clone(),
+            )
+        } else {
+            let Some(file) =
+                find_claude_conversation_file(&key.config_folder, &key.session_id).await?
+            else {
+                return Ok(());
+            };
+            (Either::Left(open_at(&file, start_offset).await?), file)
         };
-        let mut reader = tokio::fs::File::open(&file).await?;
-        reader.seek(SeekFrom::Start(start_offset)).await?;
-        let mut lines = ConversationLines::new(&file, start_offset);
+        let mut lines = ConversationLines::new(&source, start_offset);
         let mut buffer = vec![0_u8; NOTICE_READ_LIMIT];
         loop {
-            let count = reader.read(&mut buffer).await?;
-            if count == 0 {
+            let part;
+            let chunk = match &mut reader {
+                Either::Left(reader) => {
+                    let count = reader.read(&mut buffer).await?;
+                    &buffer[..count]
+                }
+                Either::Right(stream) => {
+                    part = stream.read_bytes_reply().await?;
+                    part.as_ref()
+                }
+            };
+            if chunk.is_empty() {
                 return Ok(());
             }
-            let read = take_transcript_lines(&mut lines, &buffer[..count], start_offset);
+            let read = take_transcript_lines(&mut lines, chunk, start_offset);
             let delivered = self.with_message(key, message_id, |message| {
                 read.iter()
                     .filter_map(|line| message.fold(message_id, line))
@@ -379,7 +431,7 @@ impl ClaudePeerReplies {
                     let provider = crate::DESCRIPTOR.provider_id();
                     let reference = conversation_reference(
                         &provider,
-                        None,
+                        key.place.as_ref(),
                         &key.config_folder,
                         &key.session_id,
                     );
@@ -427,6 +479,12 @@ fn remove_message(
     message
 }
 
+async fn open_at(file: &Path, start: u64) -> io::Result<tokio::fs::File> {
+    let mut reader = tokio::fs::File::open(file).await?;
+    reader.seek(SeekFrom::Start(start)).await?;
+    Ok(reader)
+}
+
 // Asks the transcript's watch to fold everything appended so far; `false` where no watch runs or
 // it ended before answering.
 async fn drain_watch(drains: Option<mpsc::Sender<oneshot::Sender<()>>>) -> bool {
@@ -442,11 +500,26 @@ async fn drain_watch(drains: Option<mpsc::Sender<oneshot::Sender<()>>>) -> bool 
 async fn watch_transcript(
     replies: Weak<ClaudePeerReplies>,
     key: TranscriptKey,
-    source: TranscriptSource,
+    source: Either<TranscriptSource, GuestTerminal>,
     start: u64,
     mut drain_requests: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
-    if let Err(error) = follow_transcript(&replies, &key, source, start, &mut drain_requests).await
+    let result = match source {
+        Either::Right(guest) => {
+            distribution::follow(&guest, &replies, &key, start, &mut drain_requests).await
+        }
+        Either::Left(source) => {
+            follow_local(
+                &key,
+                source,
+                start,
+                &mut drain_requests,
+                Either::Left(replies),
+            )
+            .await
+        }
+    };
+    if let Err(error) = result
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(
@@ -462,12 +535,12 @@ async fn watch_transcript(
 // where it is not there yet, and at each drain asked folds everything appended so far before
 // answering. Ends once no message is awaited in it; fails as a folder or the file cannot be
 // watched or read.
-async fn follow_transcript(
-    replies: &Weak<ClaudePeerReplies>,
+async fn follow_local(
     key: &TranscriptKey,
     source: TranscriptSource,
     start: u64,
     drain_requests: &mut mpsc::Receiver<oneshot::Sender<()>>,
+    mut destination: Either<Weak<ClaudePeerReplies>, WslSender>,
 ) -> io::Result<()> {
     let (file, mut pending) = match source {
         TranscriptSource::File(file) => (file, None),
@@ -481,6 +554,16 @@ async fn follow_transcript(
     };
     let mut watch = FileAppendWatch::watch_from(&file, start).await?;
     let mut lines = ConversationLines::new(&file, start);
+    let mut push = async |chunk: &[u8]| match &mut destination {
+        Either::Left(replies) => {
+            Ok::<_, io::Error>(chunk.is_empty() || fold_chunk(replies, key, &mut lines, chunk))
+        }
+        Either::Right(output) => {
+            output.reply(&chunk.len()).await?;
+            output.write_all(chunk).await?;
+            Ok(true)
+        }
+    };
     loop {
         let drained = if let Some(drained) = pending.take() {
             drained
@@ -491,7 +574,7 @@ async fn follow_transcript(
                     None => return Ok(()),
                 },
                 appended = watch.next_appended() => {
-                    if !fold_chunk(replies, key, &mut lines, &appended?) {
+                    if !push(&appended?).await? {
                         return Ok(());
                     }
                     continue;
@@ -500,11 +583,12 @@ async fn follow_transcript(
         };
         loop {
             let chunk = watch.drain().await?;
+            // The empty chunk marks a completed drain, also on a guest stream.
+            if !push(&chunk).await? {
+                return Ok(());
+            }
             if chunk.is_empty() {
                 break;
-            }
-            if !fold_chunk(replies, key, &mut lines, &chunk) {
-                return Ok(());
             }
         }
         // A notice that stopped waiting needs no answer.

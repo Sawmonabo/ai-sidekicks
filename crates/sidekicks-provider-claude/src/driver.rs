@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
-use futures::{FutureExt, TryFutureExt};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -98,7 +98,6 @@ use crate::attachments::CLAUDE_PICTURE_REFUSAL;
 use crate::inbox::deliver::deliver_claude_session_message;
 use crate::inbox::held_wait::compose_claude_wait_text;
 use crate::lifecycle::ClaudeDriver;
-use crate::live_sessions::{config_folders, read_driver_registry_homes};
 use crate::mcp::config::compose_claude_mcp_entry;
 use crate::mcp::{read_claude_mcp_servers, reread_claude_live_mcp_statuses};
 use crate::session::establishment::context::{CLAUDE_ADVISOR_ROW_ID, read_claude_row_choice};
@@ -788,10 +787,7 @@ impl ProviderDriver for ClaudeDriver {
         async move {
             let parts = self.parts()?;
             let inboxes = &parts.establishment.task_services.inboxes;
-            let folders = read_driver_registry_homes(&self.sources)
-                .map_ok(|homes| config_folders(&homes))
-                .boxed();
-            deliver_claude_session_message(inboxes, &parts.run_start, folders, &delivery).await
+            deliver_claude_session_message(inboxes, &parts.run_start, self, &delivery).await
         }
         .boxed()
     }

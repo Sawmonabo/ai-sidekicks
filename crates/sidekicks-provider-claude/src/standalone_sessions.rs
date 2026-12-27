@@ -9,6 +9,7 @@
 //! one read at a time, so at most one list process runs, at about 0.08 s and 98 MB at its peak,
 //! each ended past 10 s and none left running.
 
+mod distribution;
 mod queries;
 
 use std::collections::HashSet;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::error::Category;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -32,13 +34,14 @@ use sidekicks_provider::spawn_environment::remove_environment_names;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::{ClaudeDriver, internal};
-use crate::live_sessions::{
-    ClaudeRegistryHome, personal_registry_folder, read_driver_registry_homes,
-};
+use crate::live_sessions::{ClaudeRegistryHome, personal_registry_folder};
+use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
-use crate::spawn::environment::compose_claude_scratch_folder;
+use crate::spawn::environment::{
+    ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
+};
 use crate::spawn::launch::ClaudeProcessLauncher;
-use crate::spawn::launch::installed_build::resolve_claude_build;
+use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::one_shot_command::{
     ClaudeCommandInput, ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
 };
@@ -48,8 +51,8 @@ impl ClaudeDriver {
     pub(crate) async fn list_standalone_terminal_sessions(
         &self,
     ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
-        let homes = read_driver_registry_homes(&self.sources).await?;
         let _one_read = self.standalone_list.lock().await;
+        let homes = distribution::terminal_homes(&self.sources).await?;
         read_standalone_sessions(&self.sources, &homes, &self.launcher).await
     }
 }
@@ -134,7 +137,8 @@ pub(crate) async fn read_standalone_sessions(
         sessions.extend(keep_standalone(
             rows,
             home.config_folder(),
-            &launcher.live_process_ids(),
+            home.place(),
+            &launcher.live_process_ids(home.place()),
         ));
     }
     Ok(sessions)
@@ -166,6 +170,23 @@ async fn registry_environment<'home>(
             }
             Ok((environment, None))
         }
+        ClaudeRegistryHome::Distribution { guest, folder } => {
+            if let Some(account) = &guest.account {
+                let folders = ClaudeAccountFolders::from(account);
+                Ok((
+                    sources.read_environment(
+                        Some(guest),
+                        ClaudeProcessHome::Account { folders: &folders },
+                    )?,
+                    Some(folder),
+                ))
+            } else {
+                Ok((
+                    sources.read_environment(Some(guest), ClaudeProcessHome::Plugins { folder })?,
+                    None,
+                ))
+            }
+        }
         ClaudeRegistryHome::Account(folders) => {
             let folder = folders.configuration_folder.as_path();
             Ok((
@@ -187,7 +208,9 @@ async fn run_claude_agents(
         .await
         .map_err(ClaudeAgentsListError::Build)?;
     // The terminal question goes through the shared launcher, which hands over its own home.
-    if let Some(folder) = account_home {
+    if let Some(folder) = account_home
+        && home.place().is_none()
+    {
         sources
             .own_setup
             .hand_over_for(folder, None)
@@ -197,22 +220,39 @@ async fn run_claude_agents(
     }
     if let Some(background_work) = &DESCRIPTOR.background_work {
         let off_switch = background_work.off_switch.0;
-        let is_persons_own = PathRules::NATIVE
-            .environment_value(&sources.base_environment.snapshot(), off_switch)
-            .is_some();
-        if !is_persons_own {
-            remove_environment_names(&mut environment, &[off_switch], PathRules::NATIVE);
+        let native = sources.base_environment.snapshot();
+        let (rules, login) = match home {
+            ClaudeRegistryHome::Distribution { guest, .. } => {
+                (PathRules::Posix, guest.environment.as_slice())
+            }
+            _ => (PathRules::NATIVE, &*native),
+        };
+        if rules.environment_value(login, off_switch).is_none() {
+            remove_environment_names(&mut environment, &[off_switch], rules);
         }
     }
-    let executable =
-        resolve_claude_build(&sources.command_search, &sources.home_folder, environment)
+    let (executable, working_folder) = if let ClaudeRegistryHome::Distribution { guest, .. } = home
+    {
+        let executable = resolve_guest_build(&sources.spawner, guest, &environment)
             .await
             .map_err(ClaudeAgentsListError::Build)?;
-    let working_folder =
-        compose_claude_scratch_folder(&sources.provider_scratch_folder, home.config_folder());
-    tokio::fs::create_dir_all(&working_folder)
-        .await
-        .map_err(ClaudeAgentsListError::ScratchFolder)?;
+        let working_folder = Request::ControlFolder
+            .send::<PathBuf>(&sources.spawner, guest)
+            .await
+            .map_err(ClaudeAgentsListError::Build)?;
+        (executable, working_folder)
+    } else {
+        let executable =
+            resolve_claude_build(&sources.command_search, &sources.home_folder, environment)
+                .await
+                .map_err(ClaudeAgentsListError::Build)?;
+        let working_folder =
+            compose_claude_scratch_folder(&sources.provider_scratch_folder, home.config_folder());
+        tokio::fs::create_dir_all(&working_folder)
+            .await
+            .map_err(ClaudeAgentsListError::ScratchFolder)?;
+        (executable, working_folder)
+    };
     let (ended, reply) = run_claude_one_shot_reply(
         &sources.spawner,
         &executable,
@@ -272,6 +312,7 @@ fn parse_agents_list(
 fn keep_standalone(
     rows: Vec<ClaudeAgentsListRow>,
     home: &Path,
+    place: Option<&WslPlace>,
     started_processes: &HashSet<u32>,
 ) -> Vec<StandaloneTerminalSession> {
     rows.into_iter()
@@ -285,7 +326,8 @@ fn keep_standalone(
                 return None;
             }
             Some(StandaloneTerminalSession {
-                reference: conversation_reference(&DESCRIPTOR.provider_id(), None, home, &id),
+                reference: conversation_reference(&DESCRIPTOR.provider_id(), place, home, &id),
+                distribution: place.cloned(),
                 process_id,
                 id,
                 name: row.name,
@@ -341,7 +383,7 @@ mod tests {
         let rows = parse_agents_list(reply.as_bytes(), String::new()).expect("the reply is a list");
 
         let home = PathBuf::from("/config");
-        let listed = keep_standalone(rows, &home, &HashSet::from([4102, 4103]));
+        let listed = keep_standalone(rows, &home, None, &HashSet::from([4102, 4103]));
 
         assert_eq!(
             listed,
@@ -353,6 +395,7 @@ mod tests {
                         &home,
                         "s-typed"
                     ),
+                    distribution: None,
                     process_id: Some(4101),
                     id: "s-typed".to_owned(),
                     name: Some("tax".to_owned()),
@@ -368,6 +411,7 @@ mod tests {
                         &home,
                         "s-new"
                     ),
+                    distribution: None,
                     process_id: Some(4104),
                     id: "s-new".to_owned(),
                     name: None,

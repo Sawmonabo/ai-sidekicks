@@ -28,7 +28,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::{ParentProcess, read_parent_process};
+use sidekicks_platforms::{ParentProcess, ProcessRecord, Spawner, read_parent_process};
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
 use sidekicks_provider::callback_tools::spawn_binding::{
@@ -113,6 +113,7 @@ struct Pending {
 
 /// The daemon's shared tool host and its bounded terminal registrations.
 pub(super) struct Tools {
+    spawner: Spawner,
     reads: Arc<DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
     host: Arc<CallbackToolHost>,
@@ -124,12 +125,14 @@ pub(super) struct Tools {
 impl Tools {
     /// Uses the same listing and executor as a hosted conversation.
     pub(super) fn new(
+        spawner: Spawner,
         reads: Arc<DatabaseReadPool>,
         providers: Arc<ProviderRegistry>,
         host: Arc<CallbackToolHost>,
         offered: &'static [AgentTool],
     ) -> Self {
         Self {
+            spawner,
             reads,
             providers,
             host,
@@ -148,11 +151,6 @@ impl Tools {
         owner: &Caller,
         provider: &ProviderId,
     ) -> Result<(SessionId, SessionId), Failure> {
-        // Standalone listings describe processes in the daemon's native namespace.
-        if owner.place.is_some() {
-            return Err(Failure::forbidden());
-        }
-        let caller = owner.process.clone();
         let sessions = self
             .providers
             .lookup(provider)
@@ -160,33 +158,28 @@ impl Tools {
             .list_standalone_terminal_sessions()
             .await
             .map_err(internal)?;
-        run_on_blocking_thread(move || {
-            let Some(mut process) = caller.pin()? else {
-                return Ok(None);
-            };
-            // Bound the walk even if a platform reports a cycle.
-            for _ in 0..64 {
-                let mut matches = sessions
-                    .iter()
-                    .filter(|session| session.process_id == Some(process.id()));
-                if let Some(session) = matches.next() {
-                    if matches.next().is_some() || process.record()?.is_none() {
-                        return Ok(None);
-                    }
-                    return Ok(SessionId::new(&session.id)
-                        .ok()
-                        .map(|native| (native, session.reference)));
-                }
-                let ParentProcess::Pinned(parent) = read_parent_process(&process)? else {
-                    return Ok(None);
-                };
-                process = parent;
+        let entries = sessions
+            .iter()
+            .filter(|session| session.distribution == owner.place);
+        let pids: Vec<u32> = entries
+            .clone()
+            .filter_map(|entry| entry.process_id)
+            .collect();
+        let pid = match &owner.place {
+            Some(place) => {
+                super::wsl::terminal_process(&self.spawner, place, &owner.process, &pids).await
             }
-            Ok(None)
-        })
-        .await
+            None => terminal_process(owner.process.clone(), pids).await,
+        }
         .map_err(internal)?
-        .ok_or_else(Failure::forbidden)
+        .ok_or_else(Failure::forbidden)?;
+        let mut matches = entries.filter(|session| session.process_id == Some(pid));
+        let session = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(Failure::forbidden)?;
+        let native = SessionId::new(&session.id).map_err(|_| Failure::forbidden())?;
+        Ok((native, session.reference))
     }
 
     /// Issues a process-bound entry without replacing a hosted session's registry.
@@ -345,6 +338,32 @@ impl Tools {
         drop(call.expiry);
         entry.answer(request.pending, call.task, call.permit).await
     }
+}
+
+/// Run in the caller's process namespace. Stop at the nearest listed process,
+/// even when its registry names more than one session.
+pub(super) async fn terminal_process(
+    caller: ProcessRecord,
+    pids: Vec<u32>,
+) -> std::io::Result<Option<u32>> {
+    run_on_blocking_thread(move || {
+        let Some(mut process) = caller.pin()? else {
+            return Ok(None);
+        };
+        // Bound the walk even if a platform reports a cycle.
+        for _ in 0..64 {
+            if pids.contains(&process.id()) {
+                return Ok(process.record()?.map(|_| process.id()));
+            }
+            let ParentProcess::Pinned(parent) = read_parent_process(&process)? else {
+                return Ok(None);
+            };
+            process = parent;
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(std::io::Error::from)
 }
 
 impl Entry {

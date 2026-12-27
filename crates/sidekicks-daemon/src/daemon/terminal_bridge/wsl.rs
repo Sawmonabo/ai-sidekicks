@@ -48,6 +48,8 @@ pub(crate) enum Request {
     Ensure,
     /// Check one local caller and relay its connection to the host.
     Accept,
+    /// Resolve a registered tool caller in this distribution's process namespace.
+    TerminalProcess,
 }
 
 impl Operation for Request {
@@ -93,6 +95,10 @@ impl GuestBridge {
     /// Checks the process locally before forwarding a single connection to the daemon.
     pub(crate) async fn serve(&self, arguments: Value, mut stream: WslStream) -> io::Result<()> {
         let request = serde_json::from_value(arguments)?;
+        if matches!(request, Request::TerminalProcess) && self.endpoint.get().is_none() {
+            // A replacement bridge never authenticated the old socket caller.
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         if self.endpoint.get().is_none_or(|endpoint| {
             matches!(request, Request::Ensure) && endpoint.socket.get().is_none()
         }) {
@@ -104,6 +110,11 @@ impl GuestBridge {
         }
         match request {
             Request::Ensure => stream.reply(&()).await,
+            Request::TerminalProcess => {
+                let (caller, pids) = stream.read_reply().await?;
+                let process = super::tools::terminal_process(caller, pids).await?;
+                stream.reply(&process).await
+            }
             Request::Accept => {
                 let endpoint = self.endpoint.get().expect("the endpoint has initialized");
                 endpoint.relay(stream).await
@@ -241,6 +252,20 @@ impl Endpoint {
         }
         Ok(())
     }
+}
+
+/// Verify the socket caller against this running distribution's own provider list.
+pub(super) async fn terminal_process(
+    spawner: &Spawner,
+    place: &WslPlace,
+    caller: &ProcessRecord,
+    pids: &[u32],
+) -> io::Result<Option<u32>> {
+    let Some(mut stream) = wsl::observe(spawner, place, &Request::TerminalProcess).await? else {
+        return Ok(None);
+    };
+    stream.reply(&(caller, pids)).await?;
+    stream.read_reply().await
 }
 
 /// Only a locally authenticated CLI can ask to start the distribution on demand.

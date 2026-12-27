@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::{
     ObservedProviderOptions, ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings,
@@ -361,6 +361,8 @@ pub struct SharedTerminalSession {
 pub struct StandaloneTerminalSession {
     /// The reference bound to the provider's home and execution place.
     pub reference: SessionId,
+    /// The process namespace which owns the terminal, absent on the native host.
+    pub distribution: Option<WslPlace>,
     /// The native process named by the provider, where it reports one.
     pub process_id: Option<u32>,
     /// The provider's id for the session.

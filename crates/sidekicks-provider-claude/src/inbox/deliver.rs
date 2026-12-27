@@ -11,12 +11,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_platforms::{connect_socket, read_peer_process};
+use sidekicks_platforms::{LocalSocketStream, ProcessRecord, connect_socket, read_peer_process};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
@@ -32,7 +31,8 @@ use crate::inbox::forward::SOCKET_ADDRESS_PREFIX;
 use crate::inbox::held_wait::compose_claude_wait_end_text;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::inbox::receipts::{ELEMENT_CLOSING, ELEMENT_OPENING, HOP_CHAIN_SEPARATOR};
-use crate::live_sessions::{TerminalSession, terminal_session};
+use crate::lifecycle::ClaudeDriver;
+use crate::live_sessions::TerminalSession;
 use crate::run::start::{ClaudeDaemonTurnOpening, ClaudeRunStart};
 use crate::session::conversation_file::peer_replies::{ClaudePeerReplies, ClaudePeerReplyWait};
 use crate::session::permissions::hold_claude_permission_sends;
@@ -102,26 +102,25 @@ pub(crate) enum ClaudeInboxDeliveryError {
     ReplyUnawaited(#[source] io::Error),
     /// The inbox refused the connection or the write, in the system's words.
     #[error("{0}")]
-    Refused(#[source] io::Error),
+    Refused(#[from] io::Error),
+    /// The completed frame may already have reached the receiver.
+    #[error("The message may have reached the session, but its delivery could not be confirmed.")]
+    Unconfirmed(#[source] io::Error),
 }
 
 /// Delivers `delivery`, another session's message, into a Claude Code session from the daemon's
 /// inbox: a hosted session's to its own inbox, after the relaunch its process owes
 /// where it is due, a terminal session's to the socket its registry file names, found in the
-/// registry folders `registry_folders` reads, its reply kept awaited until its idle notice.
+/// registry the driver verifies, its reply kept awaited until its idle notice.
 /// Answers `Refused` with the no-session words where a terminal receiver is gone and with the
 /// system's words where its inbox refused the frame. Fails as the
 /// relaunch or the registry folders' read fails, and as the reply's wait fails.
 pub(crate) async fn deliver_claude_session_message(
     inboxes: &Arc<ClaudeSessionInboxes>,
     start: &ClaudeRunStart,
-    registry_folders: BoxFuture<'_, Result<Vec<PathBuf>, DriverError>>,
+    driver: &ClaudeDriver,
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
-    let daemon_inbox = inboxes
-        .bind_daemon_inbox()
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let (body, sender_level, hop_chain) = match &delivery.kind {
         SessionMessageKind::Message {
             body,
@@ -165,6 +164,10 @@ pub(crate) async fn deliver_claude_session_message(
     let peer_replies = inboxes.peer_replies();
     let written = match &delivery.target {
         SessionMessageTarget::Hosted(session_id) => {
+            let daemon_inbox = inboxes
+                .bind_daemon_inbox()
+                .await
+                .map_err(crate::lifecycle::internal)?;
             let inbox = match inboxes.bind_native(*session_id).await {
                 Ok(address) => address,
                 Err(error) => {
@@ -207,11 +210,12 @@ pub(crate) async fn deliver_claude_session_message(
                 .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))
         }
         SessionMessageTarget::Terminal(provider_session_id) => {
-            match terminal_session(&registry_folders.await?, provider_session_id)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?
-            {
+            match driver.terminal_receiver(provider_session_id).await? {
                 Some(session) => {
+                    let daemon_inbox = inboxes
+                        .receipt_address(session.guest.as_ref().map(|guest| &guest.home.place))
+                        .await
+                        .map_err(crate::lifecycle::internal)?;
                     let receiver = ClaudeInboxReceiver::Terminal(&session);
                     deliver_claude_peer_message(
                         daemon_inbox.as_str(),
@@ -282,9 +286,7 @@ pub(crate) async fn deliver_claude_peer_message(
                     io::ErrorKind::PermissionDenied.into(),
                 ));
             }
-            write_frame(&receiver, &frame)
-                .await
-                .map_err(ClaudeInboxDeliveryError::Refused)?;
+            write_frame(&receiver, &frame).await?;
             Ok(ClaudeInboxSent { reply_wait: None })
         }
         ClaudeInboxReceiver::Terminal(session) => {
@@ -295,14 +297,13 @@ pub(crate) async fn deliver_claude_peer_message(
             let reply_wait = peer_replies
                 .await_reply(
                     &session.session,
+                    session.guest.as_ref(),
                     message.message_id.to_string(),
                     notice_id.to_string(),
                 )
                 .await
                 .map_err(ClaudeInboxDeliveryError::ReplyUnawaited)?;
-            write_frame(&receiver, &frame)
-                .await
-                .map_err(ClaudeInboxDeliveryError::Refused)?;
+            write_frame(&receiver, &frame).await?;
             // The message is in, so the delivery stands; only the wait for its reply is lost.
             if let Err(error) = request_idle_notice(
                 session,
@@ -332,7 +333,7 @@ pub(crate) async fn request_idle_notice(
     daemon_inbox: &str,
     notice_id: &str,
     level: PermissionLevel,
-) -> io::Result<()> {
+) -> Result<(), ClaudeInboxDeliveryError> {
     let request = json!({
         "msgV": FRAME_VERSION,
         "type": "control",
@@ -433,7 +434,7 @@ fn sender_mode(level: PermissionLevel) -> &'static str {
 pub(crate) async fn write_frame(
     receiver: &ClaudeInboxReceiver<'_>,
     frame: &Value,
-) -> io::Result<()> {
+) -> Result<(), ClaudeInboxDeliveryError> {
     let mut line = serde_json::to_vec(frame).expect("a frame serializes");
     line.push(b'\n');
     let mut connection = match receiver {
@@ -443,21 +444,11 @@ pub(crate) async fn write_frame(
                 .session
                 .socket
                 .as_deref()
-                .ok_or(io::ErrorKind::NotFound)?;
-            let expected = session.process.clone();
-            let stream = connect_socket(socket).await?;
-            run_on_blocking_thread(move || {
-                let peer = read_peer_process(&stream)?.ok_or(io::ErrorKind::NotConnected)?;
-                if peer
-                    .record()?
-                    .is_none_or(|current| !current.same_process(&expected))
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Ok::<_, io::Error>(stream)
-            })
-            .await
-            .map_err(io::Error::from)?
+                .ok_or(ClaudeInboxDeliveryError::Gone)?;
+            if let Some(guest) = &session.guest {
+                return guest.write_frame(socket, &session.process, &line).await;
+            }
+            connect_terminal(socket, session.process.clone()).await?
         }
     };
     // A full socket may wake after a new permission report. Check until
@@ -476,8 +467,31 @@ pub(crate) async fn write_frame(
     })
     .await?;
     if sent == 0 {
-        return Err(io::ErrorKind::WriteZero.into());
+        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
     }
     connection.write_all(&line[sent..]).await?;
-    connection.shutdown().await
+    connection
+        .shutdown()
+        .await
+        .map_err(ClaudeInboxDeliveryError::Unconfirmed)
+}
+
+/// Verify the connected peer before writing a single byte, on the socket's own machine.
+pub(super) async fn connect_terminal(
+    socket: &Path,
+    expected: ProcessRecord,
+) -> io::Result<LocalSocketStream> {
+    let stream = connect_socket(socket).await?;
+    run_on_blocking_thread(move || {
+        let peer = read_peer_process(&stream)?.ok_or(io::ErrorKind::NotConnected)?;
+        if peer
+            .record()?
+            .is_none_or(|current| !current.same_process(&expected))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok::<_, io::Error>(stream)
+    })
+    .await
+    .map_err(io::Error::from)
 }

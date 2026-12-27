@@ -242,7 +242,8 @@ impl ClaudeSessionInboxes {
         }
     }
 
-    async fn receipt_address(
+    /// The return address in the same namespace as the receiver.
+    pub(crate) async fn receipt_address(
         self: &Arc<Self>,
         guest: Option<&WslPlace>,
     ) -> io::Result<FilesystemPath> {

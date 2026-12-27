@@ -395,7 +395,8 @@ pub(super) struct HeldLaunchFolders {
 
 impl GuestRoots {
     /// Returns the active roots only if they still name this selected home.
-    pub(crate) async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
+    /// Fails when the selected folders, mount, or account no longer match.
+    pub async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
         let folders = guest_folders(spawner)?;
         let selected = folders.clone();
         tokio::task::spawn_blocking(move || self.verify(&selected)).await??;
@@ -645,7 +646,7 @@ impl GuestHome {
     }
 
     /// The original guest roots to verify after a reconnect.
-    pub(crate) fn roots(&self) -> GuestRoots {
+    pub fn roots(&self) -> GuestRoots {
         GuestRoots {
             data: self.data.clone(),
             mounted_data: self.mounted_data.clone(),
