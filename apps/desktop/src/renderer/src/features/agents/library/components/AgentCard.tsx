@@ -48,6 +48,7 @@ export function AgentCard(props: {
       ? `${binding.unsupportedProviderName} · not supported here`
       : providerNameOf(providers, binding.providerName);
   async function reattach(): Promise<void> {
+    if (!bridge.native.showOpenDialog) return;
     const selected = definitionSelection(entry);
     props.onBusy(true);
     setFailure(undefined);
@@ -201,16 +202,18 @@ export function AgentCard(props: {
         (props.selected === undefined || entry.orphaned) && (
           <div className="meridian-agent-inline meridian-agent-card-actions">
             {entry.orphaned ? (
-              <button
-                type="button"
-                disabled={busy}
-                className="meridian-link-button"
-                onClick={() => {
-                  void reattach();
-                }}
-              >
-                Reattach…
-              </button>
+              bridge.native.showOpenDialog && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="meridian-link-button"
+                  onClick={() => {
+                    void reattach();
+                  }}
+                >
+                  Reattach…
+                </button>
+              )
             ) : (
               <>
                 {props.onDuplicate !== undefined && (

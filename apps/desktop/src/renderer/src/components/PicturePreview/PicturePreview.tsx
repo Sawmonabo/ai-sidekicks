@@ -181,7 +181,7 @@ function DiagramImage({
 type PicturePreviewProps =
   | {
       readonly name: string;
-      readonly bytes: Uint8Array;
+      readonly bytes: Uint8Array | Blob;
       readonly before?: Uint8Array | undefined;
       readonly naturalSize?: ArtifactPictureSize | undefined;
       readonly pageCount?: number | undefined;

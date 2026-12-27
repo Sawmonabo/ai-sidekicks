@@ -1,5 +1,5 @@
 // The composer's file staging: files dropped or pasted over the composer, or picked with Attach,
-// reach the daemon as main's tokens for their paths, and the daemon copies and holds them with the
+// reach the daemon as main's tokens or as streamed uploads, and it holds them with the
 // session. A dropped file's token is main's; a pasted picture is written to a file first. A
 // folder picked in Review enters the draft as a mention. Outside folders cannot be staged.
 
@@ -66,7 +66,7 @@ export function useComposerStaging(
           .map(({ file }) => ({
             name: file.name,
             sizeBytes: file.size,
-            ref: () => tokenFor(bridge, file, source),
+            ref: bridge.files ? file : () => tokenFor(bridge, file, source),
           })),
         chosen
           .filter((each) => each.isFolder)
@@ -119,16 +119,28 @@ export function useComposerStaging(
     }
     // The native picker hands keyboard focus back to the control that had it on entry.
     if (region.current) draftLineIn(region.current)?.focus({ preventScroll: true });
-    staging.choose(
-      async () => (await bridge.native.showOpenDialog({ purpose: "attachFiles" })).refs,
-    );
+    staging.choose(async () => {
+      if (bridge.files) {
+        const files = await bridge.files.pick();
+        return files.map((file) => ({ name: file.name, ref: file, sizeBytes: file.size }));
+      }
+      if (!bridge.native.showOpenDialog) throw new Error("Couldn't pick files.");
+      return (await bridge.native.showOpenDialog({ purpose: "attachFiles" })).refs;
+    });
   }, [bridge, staging, region]);
   return staging === undefined ? undefined : { staging, snapshot, isDraggingFiles, pickFiles };
 }
 
 /** The two staging calls over the daemon for one session. */
 export function stagingCallsOver(bridge: PlatformBridge, sessionId: SessionId): StagingCalls {
+  const files = bridge.files;
   return {
+    ...(files
+      ? {
+          upload: (file: File, id: string, signal: AbortSignal) =>
+            files.upload(bridge, sessionId, file, id, signal),
+        }
+      : {}),
     add: async ([first, ...rest]) =>
       await callDaemon(bridge, "session.attachment.add", { sessionId, items: [first, ...rest] }),
     remove: async (target) =>
@@ -142,9 +154,12 @@ async function tokenFor(
   file: File,
   source: FileSource,
 ): Promise<FilePathRef> {
-  return source === "paste" && file.type.startsWith("image/")
-    ? await bridge.native.savePastedImage(await file.arrayBuffer())
-    : await bridge.native.getDroppedFileRef(file);
+  if (source === "paste" && file.type.startsWith("image/")) {
+    if (!bridge.native.savePastedImage) throw new Error("Couldn't paste this picture.");
+    return await bridge.native.savePastedImage(await file.arrayBuffer());
+  }
+  if (!bridge.native.getDroppedFileRef) throw new Error("Couldn't use this file.");
+  return await bridge.native.getDroppedFileRef(file);
 }
 
 function subscribeToNothing(): () => void {

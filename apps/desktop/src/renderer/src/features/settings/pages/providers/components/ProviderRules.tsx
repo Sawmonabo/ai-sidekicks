@@ -205,7 +205,6 @@ function Notices({
   readonly retry: () => void;
   readonly shown?: Rules["ignored"];
 }): ReactNode {
-  const bridge = usePlatformBridge();
   const clock = useClock();
   if (reply === undefined) {
     return (
@@ -228,7 +227,7 @@ function Notices({
           : `${section.name} · ${placedPath(row.file, row.place)}`}
         {" · "}
         {providerSentences(row.message)}
-        {ref !== undefined && <OpenSettingsFile onOpen={() => bridge.native.openInEditor(ref)} />}
+        {ref !== undefined && <OpenSettingsFile file={ref} />}
       </div>
     );
   });

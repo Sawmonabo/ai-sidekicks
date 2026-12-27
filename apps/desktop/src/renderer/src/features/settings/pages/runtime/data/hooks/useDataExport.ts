@@ -58,7 +58,7 @@ class DataExport {
 
   public async start(clock: Clock): Promise<void> {
     const previous = this.#snapshot;
-    if (previous.pending || this.#close) return;
+    if (previous.pending || this.#close || !this.#bridge.native.exportData) return;
     this.#publish({ pending: "choosing" });
     let job: StartedDataExport;
     try {
@@ -107,7 +107,8 @@ class DataExport {
 
   public async reveal(): Promise<void> {
     const { job, progress } = this.#snapshot;
-    if (!job || progress?.state !== "completed") return;
+    if (!job || progress?.state !== "completed" || !this.#bridge.native.revealInFileExplorer)
+      return;
     this.#publish({ job, progress });
     try {
       await this.#bridge.native.revealInFileExplorer(job.ref);

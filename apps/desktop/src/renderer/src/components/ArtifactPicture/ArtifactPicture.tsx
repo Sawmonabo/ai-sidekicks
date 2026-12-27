@@ -7,14 +7,16 @@ export function ArtifactPicture({
   alt,
   className,
 }: {
-  readonly bytes: Uint8Array;
+  readonly bytes: Uint8Array | Blob;
   readonly alt: string;
   readonly className: string;
 }): React.JSX.Element {
   const [address, setAddress] = useState<string>();
   const [failed, setFailed] = useState<string>();
   useEffect(() => {
-    const next = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
+    const next = URL.createObjectURL(
+      bytes instanceof Blob ? bytes : new Blob([new Uint8Array(bytes)]),
+    );
     setAddress(next);
     return () => URL.revokeObjectURL(next);
   }, [bytes]);

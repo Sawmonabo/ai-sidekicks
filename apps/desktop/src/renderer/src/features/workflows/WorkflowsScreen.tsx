@@ -155,9 +155,11 @@ function AnsweredWorkflowsScreen(props: {
       </HoverLabel>
       <OverlayMenuPopup className="meridian-workflow-popup meridian-workflows-actions">
         <Menu.Item onClick={() => edit()}>New workflow</Menu.Item>
-        <Menu.Item disabled={files.busy} onClick={files.importWorkflow}>
-          Import…
-        </Menu.Item>
+        {files.importWorkflow && (
+          <Menu.Item disabled={files.busy} onClick={files.importWorkflow}>
+            Import…
+          </Menu.Item>
+        )}
         {ask !== undefined && <Menu.Item onClick={ask}>Ask a sidekick to build one</Menu.Item>}
       </OverlayMenuPopup>
     </Menu.Root>

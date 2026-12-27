@@ -53,6 +53,7 @@ export function WorkflowEditor(props: {
   const { location, start } = props;
   const folded = useWindowStore(location.frameStore, (state) => state.isFrameFolded);
   const { sources, files, openRun } = location;
+  const { exportWorkflow } = files;
   const locale = useClockLocale();
   const editing = useEditing(start, location);
   const { document, saved, change, unsaved, selected, save, canSave } = editing;
@@ -382,21 +383,25 @@ export function WorkflowEditor(props: {
                   );
                 }}
               />
-              <ToolbarAction
-                label="Export…"
-                glyph="arrow-up"
-                act={
-                  saved === undefined || files.busy
-                    ? undefined
-                    : () => files.exportWorkflow(saved.id, saved.name, saved.versionNumber)
-                }
-              />
-              <ToolbarAction
-                label="Import…"
-                glyph="arrow-up"
-                inverted
-                act={files.busy ? undefined : files.importWorkflow}
-              />
+              {exportWorkflow && (
+                <ToolbarAction
+                  label="Export…"
+                  glyph="arrow-up"
+                  act={
+                    saved === undefined || files.busy
+                      ? undefined
+                      : () => exportWorkflow(saved.id, saved.name, saved.versionNumber)
+                  }
+                />
+              )}
+              {files.importWorkflow && (
+                <ToolbarAction
+                  label="Import…"
+                  glyph="arrow-up"
+                  inverted
+                  act={files.busy ? undefined : files.importWorkflow}
+                />
+              )}
             </div>
             <div className="meridian-workflow-tools">
               <ToolbarAction label="Undo" glyph="undo" act={editing.undo} />

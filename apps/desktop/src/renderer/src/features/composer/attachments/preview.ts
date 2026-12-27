@@ -10,6 +10,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { SESSION_ATTACHMENT_PREVIEW_STREAM } from "#shared/daemon/streams.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { stagingRefusalWords, type PendingCopy } from "./staging.js";
+import type { BrowserPick } from "#renderer/services/web/files.js";
 
 /** Read just this pick, abandoning its private spool as soon as the quick look closes. */
 export async function readPick(
@@ -33,10 +34,19 @@ export async function readPick(
   if (source.status === "resource") return failure("Resource still copying");
   const { ref } = source;
   if (signal?.aborted) return failure("Preview closed");
+  if (typeof ref !== "string") {
+    if (!bridge.files) return failure("Couldn't read the selected file");
+    try {
+      const value = await bridge.files.preview(ref, offset, signal);
+      return { status: "served", value };
+    } catch {
+      return failure("Couldn't read the selected file");
+    }
+  }
   let release: (() => void) | undefined;
   try {
     return await new Promise<DaemonReply<Preview>>((resolve) => {
-      let preview: Preview | undefined;
+      let preview: NativePreview | undefined;
       let received = 0;
       const abort = (): void => resolve(failure("Preview closed"));
       const stop = bridge.daemon.subscribe(
@@ -89,7 +99,9 @@ export async function readPick(
   }
 }
 
-interface Preview extends Omit<SessionAttachmentPreviewChunk, "bytes"> {
+type Preview = NativePreview | BrowserPick;
+
+interface NativePreview extends Omit<SessionAttachmentPreviewChunk, "bytes"> {
   readonly ref: FilePathRef;
   readonly bytes: Uint8Array<ArrayBuffer>;
 }

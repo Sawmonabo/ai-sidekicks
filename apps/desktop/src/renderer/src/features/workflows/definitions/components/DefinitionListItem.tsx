@@ -41,6 +41,7 @@ export function DefinitionListItem(props: {
   readonly refresh: () => void;
 }): React.JSX.Element {
   const { definition, bridge, edit, refresh, now } = props;
+  const { exportWorkflow } = props.files;
   const { id, name, schedule, lastRun, runCount } = definition;
   const [focused, setFocused] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -175,14 +176,16 @@ export function DefinitionListItem(props: {
             {duplicate.state.kind === "refused" && (
               <WorkflowRefusal action="duplicate this workflow" refusal={duplicate.state.refusal} />
             )}
-            <ActionButton
-              disabled={props.files.busy}
-              onClick={() => {
-                props.files.exportWorkflow(id, name);
-              }}
-            >
-              Export…
-            </ActionButton>
+            {exportWorkflow && (
+              <ActionButton
+                disabled={props.files.busy}
+                onClick={() => {
+                  exportWorkflow(id, name);
+                }}
+              >
+                Export…
+              </ActionButton>
+            )}
             <WorkflowPopover label="Delete" title={`Delete ${name}?`}>
               <p>
                 This cannot be undone. {formatCount(runCount)}{" "}

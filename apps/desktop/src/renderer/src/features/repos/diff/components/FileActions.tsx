@@ -38,7 +38,8 @@ export function FileActions({
   >(scope, undefined, () => undefined);
 
   async function open(action: "editor" | "reveal"): Promise<void> {
-    if (state === "busy") return;
+    if (state === "busy" || !bridge.native.openInEditor || !bridge.native.revealInFileExplorer)
+      return;
     const press = scope.openRound();
     if (!press.isCurrent) return;
     publish("busy");
@@ -65,30 +66,32 @@ export function FileActions({
 
   return (
     <>
-      {(fileRef !== undefined || editor !== undefined) && (
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          data-hold-menu=""
-          aria-disabled={state === "busy"}
-          aria-description={`Context menu · ${bridge.app.hostWords.reveal}`}
-          aria-keyshortcuts="Shift+F10"
-          onClick={() => void open("editor")}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            if (state === "busy") return;
-            event.currentTarget.focus({ preventScroll: true });
-            setAnchor(contextMenuAnchor(event));
-          }}
-          onKeyDown={(event) => {
-            if (state === "busy" || !opensContextMenu(event)) return;
-            event.preventDefault();
-            setAnchor(event.currentTarget);
-          }}
-        >
-          Open in editor
-        </button>
-      )}
+      {bridge.native.openInEditor &&
+        bridge.native.revealInFileExplorer &&
+        (fileRef !== undefined || editor !== undefined) && (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            data-hold-menu=""
+            aria-disabled={state === "busy"}
+            aria-description={`Context menu · ${bridge.app.hostWords.reveal}`}
+            aria-keyshortcuts="Shift+F10"
+            onClick={() => void open("editor")}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              if (state === "busy") return;
+              event.currentTarget.focus({ preventScroll: true });
+              setAnchor(contextMenuAnchor(event));
+            }}
+            onKeyDown={(event) => {
+              if (state === "busy" || !opensContextMenu(event)) return;
+              event.preventDefault();
+              setAnchor(event.currentTarget);
+            }}
+          >
+            Open in editor
+          </button>
+        )}
       {anchor && (
         <Menu.Root
           open

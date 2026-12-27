@@ -22,7 +22,7 @@ export function SourcePath({
   const [failure, setFailure] = useState<string>();
   const file = fileRefs?.[path];
   async function open(): Promise<void> {
-    if (file === undefined) return;
+    if (file === undefined || !native.openInEditor) return;
     setBusy(true);
     setFailure(undefined);
     try {
@@ -38,16 +38,18 @@ export function SourcePath({
   return (
     <div className="meridian-inspection__source">
       <WireFigure value={path} truncate />
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={busy || file === undefined}
-        aria-label={"Open " + path}
-        onClick={() => void open()}
-      >
-        Open
-      </button>
-      {file === undefined || failure !== undefined ? (
+      {native.openInEditor && (
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          disabled={busy || file === undefined}
+          aria-label={"Open " + path}
+          onClick={() => void open()}
+        >
+          Open
+        </button>
+      )}
+      {native.openInEditor && (file === undefined || failure !== undefined) ? (
         <AnnouncedLine
           element="div"
           politeness="assertive"

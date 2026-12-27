@@ -28,9 +28,18 @@ export function PickedFileReader({
   const preview = reply?.status === "served" ? reply.value : undefined;
   const cover: PictureCover = (boxes, isOpen) =>
     staging.cover(async () => {
-      if (!preview) throw new Error("Couldn't read the selected file");
+      if (!preview?.digest) throw new Error("Couldn't read the selected file");
+      if (typeof preview.ref !== "string") {
+        if (!bridge.files) throw new Error("Couldn't cover picture");
+        const covered = await bridge.files.cover(preview.ref, preview.digest, boxes);
+        const next = staging.replacePick(file, covered, covered.size);
+        if (isOpen()) replace(next);
+        return;
+      }
       const result = await readPick(bridge, file, undefined, { digest: preview.digest, boxes });
       if (result.status === "refused") throw new Error(result.refusal.detail);
+      if (!bridge.native.savePastedImage || typeof result.value.ref !== "string")
+        throw new Error("Couldn't cover picture");
       const { bytes } = result.value;
       const ref = await bridge.native.savePastedImage(bytes.buffer, preview.ref);
       const next = staging.replacePick(file, ref, bytes.length);
@@ -58,10 +67,10 @@ export function PickedFileReader({
         <PicturePreview
           key={file.clientStagingId}
           name={file.name}
-          bytes={preview.bytes}
+          bytes={typeof preview.ref === "string" ? preview.bytes : preview.ref}
           naturalSize={preview.naturalSize}
           pageCount={preview.pageCount}
-          cover={pdf ? undefined : cover}
+          cover={pdf || !preview.digest ? undefined : cover}
         />
       ) : (
         <span>{file.name}</span>

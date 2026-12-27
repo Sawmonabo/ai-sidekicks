@@ -7,7 +7,6 @@ import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
@@ -117,7 +116,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             <SignInAgain accountId={systemMessage.signInAccount} />
           )}
           {systemMessage.file === undefined ? null : (
-            <SettingsFileAction file={systemMessage.file} />
+            <OpenSettingsFile file={systemMessage.file.ref} line={systemMessage.file.line} />
           )}
           {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
             <FolderRecovery
@@ -222,15 +221,6 @@ function HandOverBrief(props: {
       ) : null}
     </>
   );
-}
-
-function SettingsFileAction({
-  file,
-}: {
-  readonly file: NonNullable<SystemMessageReading["file"]>;
-}): React.JSX.Element {
-  const bridge = usePlatformBridge();
-  return <OpenSettingsFile onOpen={() => bridge.native.openInEditor(file.ref, file.line)} />;
 }
 
 function OpenFreshSession({ sessionId }: { readonly sessionId: string }): React.JSX.Element {

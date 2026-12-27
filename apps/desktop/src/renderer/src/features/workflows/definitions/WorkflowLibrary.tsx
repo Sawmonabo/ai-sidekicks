@@ -136,9 +136,11 @@ export function WorkflowLibrary(props: {
           </ActionButton>
         ))}
         <span className="meridian-workflow-spacer" />
-        <ActionButton disabled={files.busy} onClick={files.importWorkflow}>
-          Import…
-        </ActionButton>
+        {files.importWorkflow && (
+          <ActionButton disabled={files.busy} onClick={files.importWorkflow}>
+            Import…
+          </ActionButton>
+        )}
         {create}
       </div>
       {shown.length === 0 ? (

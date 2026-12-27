@@ -1,5 +1,4 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
-import type { SessionAttachmentPreviewChunk } from "@ai-sidekicks/contracts/session/draft";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
@@ -25,7 +24,7 @@ export function PickedFilePane({
   readonly file: PendingCopy;
   readonly close: () => void;
   readonly restoreFocus: () => void;
-  readonly first: SessionAttachmentPreviewChunk;
+  readonly first: { readonly bytes: Uint8Array; readonly sizeBytes: number };
 }): React.JSX.Element {
   const clock = useClock();
   const [page, setPage] = useState(0);

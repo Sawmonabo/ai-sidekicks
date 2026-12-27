@@ -24,9 +24,9 @@ import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { ComposerHeldDraft } from "../held-draft/holder.js";
 
-/** One file offered for staging: main's token for its path, and the name and size a line draws. */
+/** One file offered for staging, backed by a native path token or the browser's own pick. */
 export interface OfferedFile {
-  readonly ref: FilePathRef | (() => Promise<FilePathRef>);
+  readonly ref: FilePathRef | File | (() => Promise<FilePathRef>);
   readonly name: string;
   readonly sizeBytes: number;
 }
@@ -45,6 +45,8 @@ export interface PendingCopy {
   readonly source: () => Promise<PreparedFile>;
   readonly copy?: Promise<readonly CopyResult[]>;
   readonly cancel?: () => void;
+  /** Resend only the unanswered add after the whole file has crossed the channel. */
+  readonly upload?: Extract<StagingItem, { kind: "upload" }>;
   /** A retry shares the selected resource's order with its other failed contents. */
   readonly part?: SessionResourcePart;
   readonly siblings?: (ArtifactId | undefined)[];
@@ -97,8 +99,9 @@ export interface ComposerStagingSnapshot {
   readonly pickerRefusal: ExtendedRefusal | undefined;
 }
 
-/** The two daemon calls staging makes, each answering a checked reply and never rejecting. */
+/** The session's staging calls and, on a browser, the transfer to that same session. */
 export interface StagingCalls {
+  readonly upload?: (file: File, id: string, signal: AbortSignal) => Promise<DaemonReply<string>>;
   readonly add: (
     items: readonly [StagingItem, ...StagingItem[]],
   ) => Promise<DaemonReply<SessionAttachmentAddResponse>>;
@@ -108,6 +111,7 @@ export interface StagingCalls {
 /** Only local file paths need main's token. Resource addresses stay on the server. */
 export type StagingItem =
   | ResourceItem
+  | Extract<SessionAttachmentItem, { kind: "upload" }>
   | (Extract<SessionAttachmentItem, { kind: "file" }> & { path: FilePathRef });
 
 type RemovalTarget = {
@@ -248,7 +252,7 @@ export class ComposerStaging {
   }
 
   /**
-   * Stage one pick in one call: `files` go to the daemon and `unoffered` are named at once with
+   * Stage one pick: `files` go to the daemon and `unoffered` are named at once with
    * their causes. The refusal lines and the count an earlier pick left give way.
    */
   public stage(files: readonly OfferedFile[], unoffered: readonly UnofferedFile[] = []): void {
@@ -331,7 +335,7 @@ export class ComposerStaging {
   }
 
   /** Replace a pick in place. A retry of this copy must keep the same token and display name. */
-  public replacePick(pick: PendingCopy, ref: FilePathRef, sizeBytes: number): PendingCopy {
+  public replacePick(pick: PendingCopy, ref: FilePathRef | File, sizeBytes: number): PendingCopy {
     const replacement = {
       ...this.#pick({ ref, name: pick.name, sizeBytes }),
       fileName: pick.name,
@@ -530,9 +534,20 @@ export class ComposerStaging {
     const files = [...controllers.keys()];
     const results = new Map<string, CopyResult[]>();
     const prepared = await Promise.all(files.map((file) => file.source()));
-    const items: StagingItem[] = [];
-    const offered: PendingCopy[] = [];
-    files.forEach((file, index) => {
+    const batch = new Map<PendingCopy, StagingItem>();
+    const send = async (): Promise<void> => {
+      const active = [...batch].filter(([file]) => !controllers.get(file)!.signal.aborted);
+      batch.clear();
+      const [first, ...rest] = active.map(([, item]) => item);
+      if (first === undefined) return;
+      const reply = await calls.add([first, ...rest]);
+      const offered = active.flatMap(([file, item]) => {
+        if (controllers.get(file)!.signal.aborted) return [];
+        return [item.kind === "upload" ? { ...file, upload: item } : file];
+      });
+      this.#record(reply, offered, results);
+    };
+    for (const [index, file] of files.entries()) {
       const source = prepared[index]!;
       const { clientStagingId, name } = file;
       const { signal } = controllers.get(file)!;
@@ -541,40 +556,79 @@ export class ComposerStaging {
       } else if (source.status === "refused") {
         results.set(clientStagingId, [this.#failed(file, source.cause, source.file)]);
       } else {
+        let item: StagingItem;
         if (source.status === "resource") {
-          items.push({
+          item = {
             kind: "mcpResource",
             clientStagingId,
             serverName: source.serverName,
             uri: source.uri,
             ...(source.origin ? { origin: source.origin } : {}),
             ...(file.part ? { part: file.part } : {}),
-          });
-        } else {
-          items.push({
+          };
+        } else if (typeof source.ref === "string") {
+          item = {
             kind: "file",
             clientStagingId,
             path: source.ref,
             ...(file.fileName === undefined ? {} : { fileName: file.fileName }),
-          });
+          };
+        } else {
+          // Finish one upload before opening the next so even a large selection
+          // takes one reservation and preserves order with the native batch.
+          await send();
+          if (!calls.upload) {
+            results.set(clientStagingId, [this.#missing(file)]);
+            continue;
+          }
+          if (file.upload) item = file.upload;
+          else {
+            const received = await calls.upload(source.ref, clientStagingId, signal);
+            if (received.status === "refused") {
+              results.set(
+                clientStagingId,
+                signal.aborted
+                  ? []
+                  : [this.#failed(file, refusalOf(received.refusal), undefined, true)],
+              );
+              continue;
+            }
+            item = {
+              kind: "upload",
+              clientStagingId,
+              fileName: file.name,
+              ingestId: received.value,
+            };
+          }
+          if (signal.aborted) {
+            this.#withdraw({ kind: "pending", clientStagingId }, name);
+            results.set(clientStagingId, []);
+            continue;
+          }
         }
         signal.addEventListener(
           "abort",
           () => this.#withdraw({ kind: "pending", clientStagingId }, name),
           { once: true },
         );
-        offered.push(file);
+        batch.set(file, item);
         results.set(clientStagingId, []);
+        if (item.kind === "upload") await send();
       }
-    });
-    const [first, ...rest] = items;
-    if (first === undefined) return results;
-    const reply = await calls.add([first, ...rest]);
-    const active = offered.filter((file) => !controllers.get(file)!.signal.aborted);
+    }
+    await send();
+    return results;
+  }
+
+  #record(
+    reply: DaemonReply<SessionAttachmentAddResponse>,
+    active: readonly PendingCopy[],
+    results: Map<string, CopyResult[]>,
+  ): void {
     if (reply.status === "refused") {
       for (const pick of active)
         results.set(pick.clientStagingId, [this.#failed(pick, refusalOf(reply.refusal))]);
-      return results;
+      return;
     }
     const { staged, refused, attachments } = reply.value;
     const summaries = new Map(attachments.map((file) => [file.artifactId, file]));
@@ -616,7 +670,6 @@ export class ComposerStaging {
             siblings[pick.part?.index ?? index] = result.file.artifactId;
         });
     }
-    return results;
   }
 
   #missing(pick: PendingCopy): Extract<CopyResult, { status: "failed" }> {
@@ -645,6 +698,7 @@ export class ComposerStaging {
             name,
             sizeBytes,
             source,
+            ...(!wasAnswered && pick.upload ? { upload: pick.upload } : {}),
             ...(part ? { part } : {}),
             ...(siblings ? { siblings } : {}),
             ...(pick.fileName === undefined ? {} : { fileName: pick.fileName }),
@@ -742,7 +796,7 @@ function isCopyFailure(cause: SessionAttachmentRefusalCause): boolean {
 
 type PreparedFile =
   | ({ readonly status: "resource" } & Pick<ResourceItem, "uri" | "serverName" | "origin">)
-  | { readonly status: "ready"; readonly ref: FilePathRef }
+  | { readonly status: "ready"; readonly ref: FilePathRef | File }
   | { readonly status: "refused"; readonly cause: StagingRefusalCause; readonly file: OfferedFile };
 
 // A failed token request must wait for Retry before it calls main again.

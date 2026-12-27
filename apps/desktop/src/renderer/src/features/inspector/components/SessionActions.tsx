@@ -52,13 +52,12 @@ export function SessionActions({
       frameStore.paneOpenRequests.showTerminal(sessionId, reply.value.terminalId);
     });
   }
-  async function open(reveal: boolean): Promise<void> {
+  async function open(action: (folder: FilePathRef) => Promise<unknown>): Promise<void> {
     if (!folder) return;
     setOpening("folder");
     setFailure(undefined);
     try {
-      if (reveal) await bridge.native.revealInFileExplorer(folder);
-      else await bridge.native.openInEditor(folder);
+      await action(folder);
     } catch (error) {
       setFailure(
         refusedActWords("open folder", coerceToRefusal(error, "inspector", "folder-not-opened")),
@@ -67,19 +66,22 @@ export function SessionActions({
       setOpening(undefined);
     }
   }
+  const { openInEditor, revealInFileExplorer } = bridge.native;
   return (
     <section aria-label="Actions">
       <h3>Actions</h3>
       {attach ?? (
         <>
-          <button
-            className="meridian-clickable-word"
-            type="button"
-            disabled={busy || !folder}
-            onClick={() => void open(false)}
-          >
-            Open in editor
-          </button>
+          {openInEditor && (
+            <button
+              className="meridian-clickable-word"
+              type="button"
+              disabled={busy || !folder}
+              onClick={() => void open(openInEditor)}
+            >
+              Open in editor
+            </button>
+          )}
           <button
             className="meridian-clickable-word"
             type="button"
@@ -99,14 +101,16 @@ export function SessionActions({
               Continue in Claude Code
             </button>
           )}
-          <button
-            className="meridian-clickable-word"
-            type="button"
-            disabled={busy || !folder}
-            onClick={() => void open(true)}
-          >
-            {bridge.app.hostWords.reveal}
-          </button>
+          {revealInFileExplorer && (
+            <button
+              className="meridian-clickable-word"
+              type="button"
+              disabled={busy || !folder}
+              onClick={() => void open(revealInFileExplorer)}
+            >
+              {bridge.app.hostWords.reveal}
+            </button>
+          )}
           {failure ? <AnnouncedLine element="div" politeness="assertive" words={failure} /> : null}
         </>
       )}
