@@ -8,6 +8,7 @@ import type { Emitter } from "#renderer/lib/emitter.js";
 import type { LiveCommand } from "#renderer/lib/running-command.js";
 import type { SessionChildRunLinksRead } from "./child-run-links.js";
 import type { ProjectedTranscriptRow } from "./entities/vocabulary.js";
+import type { SessionToolStatuses } from "./tool-call-status.js";
 
 /** A request to show this command in the indicated conversation. */
 export interface ShowCommand {
@@ -17,6 +18,7 @@ export interface ShowCommand {
 
 /** A session's current rows and the controls shared by the composer and the transcript. */
 export interface RunningCommandsReading {
+  readonly statuses: Pick<SessionToolStatuses, "read" | "subscribe">;
   readonly rows: readonly LiveCommand[];
   readonly show: Emitter<ShowCommand>;
   readonly helperFailure: (child: ChildRunLink) => string | undefined;

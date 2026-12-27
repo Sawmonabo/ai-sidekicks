@@ -258,6 +258,7 @@ impl ToolCallStatusPublisher for RecordingPorts {
     fn publish_tool_call_status(
         &self,
         _session_id: SessionId,
+        _run_id: RunId,
         tool_call_id: ToolCallId,
         status: FreeFormText<TOOL_CALL_STATUS_MAX_LEN>,
     ) {
@@ -267,7 +268,12 @@ impl ToolCallStatusPublisher for RecordingPorts {
         });
     }
 
-    fn clear_tool_call_status(&self, _session_id: SessionId, tool_call_id: ToolCallId) {
+    fn clear_tool_call_status(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+        tool_call_id: ToolCallId,
+    ) {
         lock(&self.calls).push(PortCall::ToolCallStatus {
             tool_call_id: tool_call_id.as_str().to_owned(),
             status: None,

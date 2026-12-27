@@ -44,6 +44,7 @@ import {
   RUN_QUEUE_EVENT_STREAM,
   RUN_STATE_EVENT_STREAM,
   RUNNING_COMMAND_STREAM,
+  TOOL_CALL_STATUS_STREAM,
   TURN_TASK_STREAM,
   TURN_USAGE_STREAM,
   SESSION_CONTEXT_STREAM,
@@ -296,6 +297,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [TURN_TASK_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
     [TURN_USAGE_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
     [RUNNING_COMMAND_STREAM]: Object.freeze({
+      scope: "composer-offers",
+    } satisfies SessionEventStream),
+    [TOOL_CALL_STATUS_STREAM]: Object.freeze({
       scope: "composer-offers",
     } satisfies SessionEventStream),
     [SESSION_PROVIDER_COMMAND_STREAM]: Object.freeze({

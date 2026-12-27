@@ -12,6 +12,7 @@ use lru::LruCache;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::lenient_json::{LenientElement, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
@@ -230,12 +231,14 @@ impl ClaudeToolServerTasks {
             || self.stopping.contains_key(task_id)
     }
 
-    /// Progress is keyed by session and call id. A second live task makes that key ambiguous.
-    pub(super) fn holds_other_call(&self, id: &str, task_id: Option<&str>) -> bool {
+    /// A second live task with the same id in this run makes progress ambiguous.
+    pub(super) fn holds_other_call(&self, run_id: RunId, id: &str, task_id: Option<&str>) -> bool {
+        let same_key =
+            |call: &ClaudeHeldCall| call.tool_use_id == id && call.opened.run().run_id == run_id;
         self.held.iter().any(|(task, call)| {
-            Some(task.as_str()) != task_id && call.tool_use_id == id
+            Some(task.as_str()) != task_id && same_key(call)
         }) || self.stopping.values().any(|stopping| {
-            matches!(stopping, ClaudeStoppingCall::Running { call, .. } if call.tool_use_id == id)
+            matches!(stopping, ClaudeStoppingCall::Running { call, .. } if same_key(call))
         })
     }
 
@@ -608,7 +611,7 @@ impl ClaudeToolServerTasks {
         &mut self,
         frame: &ClaudeTaskFrame,
         restored: &mut ClaudeRestoredCalls,
-    ) -> Option<(String, String)> {
+    ) -> Option<(RunId, String, String)> {
         if !self.observe_task_run(frame) {
             return None;
         }
@@ -616,10 +619,11 @@ impl ClaudeToolServerTasks {
         let held = self.held.get(task_id)?;
         restored.confirm(task_id);
         let summary = frame.summary()?;
-        if self.holds_other_call(&held.tool_use_id, Some(task_id)) {
+        let run_id = held.opened.run().run_id;
+        if self.holds_other_call(run_id, &held.tool_use_id, Some(task_id)) {
             return None;
         }
-        Some((held.tool_use_id.clone(), summary.to_owned()))
+        Some((run_id, held.tool_use_id.clone(), summary.to_owned()))
     }
 
     /// Forgets every held, settled and stopping call: the session's process is gone.

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::tool_call_status::{TOOL_CALL_STATUS_MAX_LEN, ToolCallStatusUpdate};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -26,6 +27,9 @@ use super::{OpenSessions, ReadingFollowError, is_session_ended};
 
 // A provider can report several times a second, and the line needs at most one update a second.
 const STATUS_SEND_INTERVAL: Duration = Duration::from_secs(1);
+
+// A helper and its lead can use the same provider id concurrently.
+type CallKey = (RunId, ToolCallId);
 
 type ToolCallStatus = FreeFormText<TOOL_CALL_STATUS_MAX_LEN>;
 
@@ -53,8 +57,8 @@ struct StatusesBySession {
 // One session's lines and subscribers; kept while it holds either.
 struct SessionStatuses {
     stamp: u64,
-    by_call: HashMap<ToolCallId, HeldStatus>,
-    outlets: KeyedLatestValueOutlets<ToolCallId, ToolCallStatusUpdate>,
+    by_call: HashMap<CallKey, HeldStatus>,
+    outlets: KeyedLatestValueOutlets<CallKey, ToolCallStatusUpdate>,
 }
 
 // One call's newest line, when a line was last sent, and the send held back to the second's end.
@@ -100,7 +104,7 @@ impl ToolCallStatuses {
     pub async fn follow(
         &self,
         session_id: SessionId,
-        outlet: KeyedLatestValueOutlet<ToolCallId, ToolCallStatusUpdate>,
+        outlet: KeyedLatestValueOutlet<CallKey, ToolCallStatusUpdate>,
     ) -> Result<impl FnOnce() + Send + use<>, ReadingFollowError> {
         let is_ended = self
             .pool
@@ -124,28 +128,30 @@ impl ToolCallStatusPublisher for ToolCallStatuses {
     fn publish_tool_call_status(
         &self,
         session_id: SessionId,
+        run_id: RunId,
         tool_call_id: ToolCallId,
         status: ToolCallStatus,
     ) {
         self.open_sessions.publish_if_open(session_id, || {
-            self.held.publish(session_id, tool_call_id, status);
+            self.held
+                .publish(session_id, (run_id, tool_call_id), status);
         });
     }
 
-    fn clear_tool_call_status(&self, session_id: SessionId, tool_call_id: ToolCallId) {
-        self.held.clear(session_id, &tool_call_id);
+    fn clear_tool_call_status(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        tool_call_id: ToolCallId,
+    ) {
+        self.held.clear(session_id, &(run_id, tool_call_id));
     }
 }
 
 impl HeldStatuses {
     // Holds `status` as the call's newest line: sent at once when the call sent none in the last
     // second, otherwise sent by one send armed for that second's end.
-    fn publish(
-        self: &Arc<Self>,
-        session_id: SessionId,
-        tool_call_id: ToolCallId,
-        status: ToolCallStatus,
-    ) {
+    fn publish(self: &Arc<Self>, session_id: SessionId, key: CallKey, status: ToolCallStatus) {
         let now = Instant::now();
         let mut sessions = self.lock();
         let StatusesBySession {
@@ -155,12 +161,10 @@ impl HeldStatuses {
         let session = by_session
             .entry(session_id)
             .or_insert_with(|| SessionStatuses::new(take_stamp(next_stamp)));
-        let Some(held) = session.by_call.get_mut(&tool_call_id) else {
-            session
-                .outlets
-                .send(&tool_call_id, &update(&tool_call_id, Some(&status)));
+        let Some(held) = session.by_call.get_mut(&key) else {
+            session.outlets.send(&key, &update(&key, Some(&status)));
             session.by_call.insert(
-                tool_call_id,
+                key,
                 HeldStatus {
                     newest: status,
                     last_sent: now,
@@ -177,14 +181,14 @@ impl HeldStatuses {
             held.last_sent = now;
             session
                 .outlets
-                .send(&tool_call_id, &update(&tool_call_id, Some(&held.newest)));
+                .send(&key, &update(&key, Some(&held.newest)));
         } else if held.held_back_send.is_none() {
             let stamp = take_stamp(next_stamp);
             let statuses = Arc::downgrade(self);
             let task = self.runtime.spawn(async move {
                 tokio::time::sleep_until(send_at).await;
                 if let Some(statuses) = statuses.upgrade() {
-                    statuses.send_held_back(session_id, &tool_call_id, stamp);
+                    statuses.send_held_back(session_id, &key, stamp);
                 }
             });
             held.held_back_send = Some(HeldBackSend {
@@ -196,12 +200,12 @@ impl HeldStatuses {
 
     // Sends the call's newest line, when the held-back send armed with `stamp` is still the one
     // its call holds; a cleared call or a send replaced since sends nothing.
-    fn send_held_back(&self, session_id: SessionId, tool_call_id: &ToolCallId, stamp: u64) {
+    fn send_held_back(&self, session_id: SessionId, key: &CallKey, stamp: u64) {
         let mut sessions = self.lock();
         let Some(session) = sessions.by_session.get_mut(&session_id) else {
             return;
         };
-        let Some(held) = session.by_call.get_mut(tool_call_id) else {
+        let Some(held) = session.by_call.get_mut(key) else {
             return;
         };
         if held
@@ -216,25 +220,21 @@ impl HeldStatuses {
             drop(send.task.detach());
         }
         held.last_sent = Instant::now();
-        session
-            .outlets
-            .send(tool_call_id, &update(tool_call_id, Some(&held.newest)));
+        session.outlets.send(key, &update(key, Some(&held.newest)));
     }
 
     // Removes the call's line, which aborts its held-back send, and sends its clear at once; a
     // call holding no line changes nothing.
-    fn clear(&self, session_id: SessionId, tool_call_id: &ToolCallId) {
+    fn clear(&self, session_id: SessionId, key: &CallKey) {
         let released = {
             let mut sessions = self.lock();
             let Some(session) = sessions.by_session.get_mut(&session_id) else {
                 return;
             };
-            let Some(held) = session.by_call.remove(tool_call_id) else {
+            let Some(held) = session.by_call.remove(key) else {
                 return;
             };
-            session
-                .outlets
-                .send(tool_call_id, &update(tool_call_id, None));
+            session.outlets.send(key, &update(key, None));
             let emptied = session
                 .is_empty()
                 .then(|| sessions.by_session.remove(&session_id));
@@ -248,7 +248,7 @@ impl HeldStatuses {
     fn attach(
         &self,
         session_id: SessionId,
-        outlet: KeyedLatestValueOutlet<ToolCallId, ToolCallStatusUpdate>,
+        outlet: KeyedLatestValueOutlet<CallKey, ToolCallStatusUpdate>,
     ) -> (u64, LatestValueOutletId) {
         let mut sessions = self.lock();
         let StatusesBySession {
@@ -258,11 +258,10 @@ impl HeldStatuses {
         let session = by_session
             .entry(session_id)
             .or_insert_with(|| SessionStatuses::new(take_stamp(next_stamp)));
-        for (tool_call_id, held) in &session.by_call {
-            outlet.send(
-                tool_call_id.clone(),
-                update(tool_call_id, Some(&held.newest)),
-            );
+        for (key, held) in &session.by_call {
+            let mut replay = update(key, Some(&held.newest));
+            replay.is_replay = true;
+            outlet.send(key.clone(), replay);
         }
         (session.stamp, session.outlets.attach(outlet))
     }
@@ -319,9 +318,11 @@ fn take_stamp(next_stamp: &mut u64) -> u64 {
     stamp
 }
 
-fn update(tool_call_id: &ToolCallId, status: Option<&ToolCallStatus>) -> ToolCallStatusUpdate {
+fn update(key: &CallKey, status: Option<&ToolCallStatus>) -> ToolCallStatusUpdate {
     ToolCallStatusUpdate {
-        tool_call_id: tool_call_id.clone(),
+        run_id: key.0,
+        tool_call_id: key.1.clone(),
+        is_replay: false,
         status: status.cloned(),
     }
 }
@@ -331,7 +332,9 @@ mod tests {
     use sidekicks_ipc::registry::HandlerError;
     use sidekicks_ipc::stream::latest_value::KeyedLatestValueFeed;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+    use sidekicks_store::database::writer::test_file::{
+        TestDatabase, test_run_id, test_session_id,
+    };
     use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
     use tokio::time::timeout;
 
@@ -339,7 +342,7 @@ mod tests {
     use crate::questions::schema::schema_parts;
     use crate::readings::READINGS_STATEMENT_CAPACITY;
 
-    type StatusFeed = KeyedLatestValueFeed<ToolCallId, ToolCallStatusUpdate, BoxedDetach>;
+    type StatusFeed = KeyedLatestValueFeed<CallKey, ToolCallStatusUpdate, BoxedDetach>;
     type BoxedDetach = Box<dyn FnOnce() + Send>;
 
     struct Fixture {
@@ -403,9 +406,11 @@ mod tests {
         FreeFormText::new(text.to_owned()).expect("a short line")
     }
 
-    fn sent(id: &str, text: Option<&str>) -> ToolCallStatusUpdate {
+    fn sent(run_id: RunId, id: &str, text: Option<&str>) -> ToolCallStatusUpdate {
         ToolCallStatusUpdate {
+            run_id,
             tool_call_id: call(id),
+            is_replay: false,
             status: text.map(line),
         }
     }
@@ -417,25 +422,26 @@ mod tests {
     async fn a_send_armed_before_a_clear_never_sends_a_line_published_after_it() {
         let fixture = fixture().await;
         let (statuses, session_id) = (&fixture.statuses, fixture.session_id);
+        let run_id = test_run_id();
         let mut feed = open_feed(statuses, session_id).await;
         let start = Instant::now();
-        statuses.publish_tool_call_status(session_id, call("k1"), line("a"));
-        assert_eq!(read(&mut feed).await, sent("k1", Some("a")));
+        statuses.publish_tool_call_status(session_id, run_id, call("k1"), line("a"));
+        assert_eq!(read(&mut feed).await, sent(run_id, "k1", Some("a")));
 
         tokio::time::advance(Duration::from_millis(500)).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("b"));
+        statuses.publish_tool_call_status(session_id, run_id, call("k1"), line("b"));
         tokio::time::advance(Duration::from_millis(100)).await;
-        statuses.clear_tool_call_status(session_id, call("k1"));
-        assert_eq!(read(&mut feed).await, sent("k1", None));
+        statuses.clear_tool_call_status(session_id, run_id, call("k1"));
+        assert_eq!(read(&mut feed).await, sent(run_id, "k1", None));
 
         tokio::time::advance(Duration::from_millis(100)).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("c"));
-        assert_eq!(read(&mut feed).await, sent("k1", Some("c")));
+        statuses.publish_tool_call_status(session_id, run_id, call("k1"), line("c"));
+        assert_eq!(read(&mut feed).await, sent(run_id, "k1", Some("c")));
         assert_eq!(Instant::now(), start + Duration::from_millis(700));
 
         tokio::time::advance(Duration::from_millis(100)).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("d"));
-        assert_eq!(read(&mut feed).await, sent("k1", Some("d")));
+        statuses.publish_tool_call_status(session_id, run_id, call("k1"), line("d"));
+        assert_eq!(read(&mut feed).await, sent(run_id, "k1", Some("d")));
         assert_eq!(Instant::now(), start + Duration::from_millis(1_700));
     }
 }

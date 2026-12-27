@@ -354,6 +354,8 @@ fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorDa
 pub(crate) struct CallStatus {
     /// The owning session.
     pub(crate) session_id: SessionId,
+    /// The original lead or helper run that opened this row.
+    pub(crate) run_id: RunId,
     /// The row receiving notices for this call.
     pub(crate) tool_call_id: ToolCallId,
     /// The session's live status channel.
@@ -393,9 +395,18 @@ impl CallStatus {
             return;
         };
         if let Some(text) = line.and_then(|text| FreeFormText::new(text).ok()) {
-            publisher.publish_tool_call_status(self.session_id, self.tool_call_id.clone(), text);
+            publisher.publish_tool_call_status(
+                self.session_id,
+                self.run_id,
+                self.tool_call_id.clone(),
+                text,
+            );
         } else {
-            publisher.clear_tool_call_status(self.session_id, self.tool_call_id.clone());
+            publisher.clear_tool_call_status(
+                self.session_id,
+                self.run_id,
+                self.tool_call_id.clone(),
+            );
         }
     }
 
@@ -463,8 +474,6 @@ pub(crate) struct AgentDispatch {
     pub(crate) standing: McpStandingConnection,
     /// The row that shows progress, including after a restart.
     pub(crate) status: CallStatus,
-    /// The calling run.
-    pub(crate) run_id: RunId,
     /// Keeps the original transport open until the call ends, even after a provider fork.
     pub(crate) server: Option<(Arc<ConfiguredServer>, Arc<McpServerConnection>)>,
 }
@@ -482,7 +491,7 @@ impl AgentDispatch {
         let stop = CancellationToken::new();
         let tool_call_id = self.status.tool_call_id.clone();
         let tool = request.name.into_owned();
-        let identity = serde_json::to_vec(&(self.run_id, &server, &tool_call_id))
+        let identity = serde_json::to_vec(&(self.status.run_id, &server, &tool_call_id))
             .expect("tool identities are JSON");
         // A retried provider row and its message must derive the same UUID across restarts.
         let mut bytes = [0; 16];
@@ -493,7 +502,7 @@ impl AgentDispatch {
         let receipt_id = self
             .dispatch
             .receipts
-            .accept_and_claim(&command_id, self.run_id, &stop)
+            .accept_and_claim(&command_id, self.status.run_id, &stop)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let claimed = ClaimedAgentCall {
@@ -522,7 +531,7 @@ impl AgentDispatch {
                 tool_name: tool,
             },
             arguments: request.arguments,
-            run_id: self.run_id,
+            run_id: self.status.run_id,
         };
         calls
             .hold(self.execution(receipt, stop, Execution::Call(call)))
@@ -564,7 +573,7 @@ impl AgentDispatch {
     ) -> AgentCall {
         let session_id = self.status.session_id;
         let tool_call_id = self.status.tool_call_id.clone();
-        let run_id = self.run_id;
+        let run_id = self.status.run_id;
         let result = receipt.clone();
         let cancel = stop.clone();
         let guard = ForegroundWait {

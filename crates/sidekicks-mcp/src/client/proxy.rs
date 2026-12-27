@@ -16,6 +16,7 @@ use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
@@ -163,10 +164,12 @@ impl ProxyServices {
     pub(super) fn call_status(
         &self,
         session_id: SessionId,
+        run_id: RunId,
         tool_call_id: ToolCallId,
     ) -> CallStatus {
         CallStatus {
             session_id,
+            run_id,
             tool_call_id,
             publisher: self.statuses.port().cloned(),
             progress: None,
@@ -856,14 +859,15 @@ impl FrontedConnection for ConfiguredServer {
             if !caller.standing.is_current() {
                 return Err(closed());
             }
-            let mut status = self.services.call_status(self.key.0, tool_call_id);
+            let mut status = self
+                .services
+                .call_status(self.key.0, caller.run_id, tool_call_id);
             status.progress = Some(progress);
             AgentDispatch {
                 dispatch: Arc::clone(&self.services.dispatch),
                 client: Arc::clone(&self.services.client),
                 standing: self.standing.clone(),
                 status,
-                run_id: caller.run_id,
                 server: Some((Arc::clone(&self), connection)),
             }
             .start(

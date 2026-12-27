@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::provider::tool_call::ToolCallId;
+use crate::run::id::RunId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::text::FreeFormText;
@@ -32,10 +33,13 @@ pub struct AgentToolCallStatusSubscribeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ToolCallStatusUpdate {
+    /// The original run, including a helper's own child run when it made the call.
+    pub run_id: RunId,
     /// The tool call.
     pub tool_call_id: ToolCallId,
-    /// The call's newest status line, or `null` once the call closed, after which the key sends
-    /// nothing more.
+    /// True for a held line replayed to a new subscriber.
+    pub is_replay: bool,
+    /// The call's newest status line, or `null` to clear it.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<FreeFormText<TOOL_CALL_STATUS_MAX_LEN>>")]
     pub status: Option<FreeFormText<TOOL_CALL_STATUS_MAX_LEN>>,

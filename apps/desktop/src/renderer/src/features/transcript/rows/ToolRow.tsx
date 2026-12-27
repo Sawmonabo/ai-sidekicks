@@ -4,6 +4,7 @@ import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import type { LiveCommand } from "#renderer/lib/running-command.js";
@@ -15,7 +16,11 @@ import {
   type InlineCardPropsByKind,
 } from "#renderer/registries/inline-cards/registry.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
+import {
+  opensCommand,
+  RunningCommandsContext,
+  type RunningCommandsReading,
+} from "#renderer/store/session/commands.js";
 import { withoutResidualEscapesInPieces } from "./ansi/escape-sequences.js";
 import { AnsiOutput } from "./ansi/AnsiOutput.js";
 import { AnsiOutputPreparation } from "./ansi/preparation.js";
@@ -54,6 +59,7 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
 function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const { row, liveText } = props;
   const heading = toolRowHeadingOf(row, props.isChanging);
+  const statuses = useContext(RunningCommandsContext)?.statuses;
   const { word, file, argument, failed, exit, outcome } = heading;
   const workspace = useContext(WorkspaceFiles);
   const toggles = useContext(RowToggleContext);
@@ -150,7 +156,15 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       onToggle={hasDetails ? props.onDensityToggle : undefined}
       {...invocation}
       patches={changes}
-      result={reason ?? body}
+      result={
+        statuses && heading.startedAt !== undefined ? (
+          <ToolProgress row={row} statuses={statuses}>
+            {reason ?? body}
+          </ToolProgress>
+        ) : (
+          (reason ?? body)
+        )
+      }
     >
       {hasReason ? body : null}
       {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
@@ -168,6 +182,30 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     row.id,
   );
   return <>{patches ?? renderChanges(null)}</>;
+}
+
+// Reuse the normal waiting line until progress arrives and after it clears.
+function ToolProgress({
+  row,
+  statuses,
+  children,
+}: Pick<ToolRowProps, "row"> & {
+  readonly statuses: RunningCommandsReading["statuses"];
+  readonly children: React.ReactNode;
+}): React.ReactNode {
+  const line = useSyncExternalStore(statuses.subscribe, () => statuses.read(row));
+  useAnnounceWhenChanged(line?.status ?? null, "polite", {
+    isReadSettlement: true,
+    isStanding: line?.isReplay,
+  });
+  if (!line?.status) return children;
+  return (
+    <div className="meridian-transcript-tool__reason">
+      <span className="meridian-transcript-tool__summary" data-complete>
+        {line.status}
+      </span>
+    </div>
+  );
 }
 
 // An invocation identical to its heading still needs the whole line if the heading clips it.

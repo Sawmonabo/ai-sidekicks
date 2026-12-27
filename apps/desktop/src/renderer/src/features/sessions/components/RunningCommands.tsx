@@ -24,6 +24,7 @@ import {
 } from "#renderer/services/daemon/child-run-links.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { followRunningCommands } from "#renderer/services/daemon/running-commands.js";
+import { followToolCallStatuses } from "#renderer/services/daemon/tool-call-status.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -37,6 +38,7 @@ import {
   type ShowCommand,
 } from "#renderer/store/session/commands.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { SessionToolStatuses } from "#renderer/store/session/tool-call-status.js";
 
 /** A session and its detached Sidekicks pane share the stream, tails and pending controls. */
 export function RunningCommands(props: {
@@ -123,6 +125,7 @@ class SessionCommands {
   readonly #session: SessionStore;
   readonly #sessionId: SessionId;
   readonly #clock: Clock;
+  readonly #statuses: SessionToolStatuses;
   readonly #show = new Emitter<ShowCommand>("show running command");
   readonly #changes = new Emitter<void>("running commands");
   readonly #attempts = new GenerationLatch();
@@ -162,6 +165,7 @@ class SessionCommands {
     this.#session = session;
     this.#sessionId = sessionId;
     this.#clock = clock;
+    this.#statuses = new SessionToolStatuses(sessionId);
   }
 
   public read(source: object): CommandsInView {
@@ -183,6 +187,7 @@ class SessionCommands {
       failures.set(id, move);
     }
     const view: CommandsInView = {
+      statuses: this.#statuses,
       rows,
       announcements,
       show: this.#show,
@@ -209,6 +214,12 @@ class SessionCommands {
     });
     lease.read.start();
     this.#views = new WeakMap();
+    const stopStatuses = followToolCallStatuses(
+      this.#bridge,
+      this.#sessionId,
+      this.#clock,
+      this.#statuses.publish,
+    );
     const stop = followRunningCommands(this.#bridge, this.#sessionId, (frame) => {
       if (frame.kind === "output") {
         this.#entries
@@ -238,6 +249,8 @@ class SessionCommands {
     });
     return () => {
       stop();
+      stopStatuses();
+      this.#statuses.publish(undefined);
       retireHelpers();
       lease.release();
       this.#links = undefined;

@@ -234,8 +234,7 @@ async fn sweep_receipt(
             client: Arc::clone(client),
             dispatch: Arc::clone(dispatch),
             standing,
-            run_id,
-            status: proxy.call_status(session_id, call.tool_call_id.clone()),
+            status: proxy.call_status(session_id, run_id, call.tool_call_id.clone()),
             server: None,
         };
         resumed.resume(receipt, proxy.calls.as_ref()).await;

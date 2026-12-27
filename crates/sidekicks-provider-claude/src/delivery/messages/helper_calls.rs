@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::value::RawValue;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::tool_call_arguments::{KeptToolCallArguments, ToolCallArgumentStore};
 
@@ -75,13 +76,6 @@ impl HelperOpenings {
             Self::Unbound(calls) => calls.get(id).is_some_and(|call| call.is_mcp),
         }
     }
-
-    fn contains(&self, id: &str) -> bool {
-        match self {
-            Self::Bound(calls) => calls.contains_key(id),
-            Self::Unbound(calls) => calls.contains_key(id),
-        }
-    }
 }
 
 impl ClaudeHelperToolCalls {
@@ -118,10 +112,14 @@ impl ClaudeHelperToolCalls {
         self.open.values().any(|calls| calls.has_mcp_opening(id))
     }
 
-    /// The status feed needs an unambiguous id across all tools.
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.open.values().any(|calls| calls.contains(id))
-            || self.held.values().any(|call| call.call_id == id)
+    /// Only another opening on this same helper run can share a status line.
+    pub(crate) fn contains(&self, run_id: RunId, id: &str) -> bool {
+        self.open.values().any(|calls| match calls {
+            HelperOpenings::Bound(open) => {
+                open.get(id).is_some_and(|call| call.run().run_id == run_id)
+            }
+            HelperOpenings::Unbound(_) => false,
+        })
     }
 
     /// An unbound task keeps its owner across retries even when a frame omits the parent.

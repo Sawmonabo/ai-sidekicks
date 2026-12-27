@@ -30,17 +30,16 @@ impl ClaudeDeliveryStream {
         wire: &str,
     ) {
         for row in rows {
-            // The status feed has no run key. Withdraw a prior task's line before a new
-            // opening with that same wire id becomes visible.
+            // Withdraw a prior task's line before a reused id in this run becomes visible.
             if let ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(call)) = &row.event.row
                 && let Some(id) = call.tool_call_id.as_ref()
                 && let Some(statuses) = self.dependencies.tool_call_statuses.port()
                 && session
                     .lock()
                     .tool_server_tasks
-                    .holds_other_call(id.as_str(), None)
+                    .holds_other_call(call.run_id, id.as_str(), None)
             {
-                statuses.clear_tool_call_status(session.session_id, id.clone());
+                statuses.clear_tool_call_status(session.session_id, call.run_id, id.clone());
             }
             let released = session.lock().buffer.admit(row, Instant::now());
             self.send_rows(session, released, Some(wire)).await;

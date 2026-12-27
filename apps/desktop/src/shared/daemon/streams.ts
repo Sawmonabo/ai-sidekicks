@@ -188,6 +188,10 @@ export const TURN_TASK_STREAM: Subscription<"agent.turn.task.subscribe"> =
 export const RUNNING_COMMAND_STREAM: Subscription<"agent.command.subscribe"> =
   "agent.command.subscribe";
 
+/** The latest status of each running tool call in a session. */
+export const TOOL_CALL_STATUS_STREAM: Subscription<"agent.toolCall.status.subscribe"> =
+  "agent.toolCall.status.subscribe";
+
 /**
  * The subscription name for the machine's settings file: the file, then each written change. Main
  * opens it on its own channel and relays it to each window under the same name.
@@ -248,4 +252,5 @@ export type DaemonStream =
   | typeof TURN_USAGE_STREAM
   | typeof TURN_TASK_STREAM
   | typeof RUNNING_COMMAND_STREAM
+  | typeof TOOL_CALL_STATUS_STREAM
   | typeof MACHINE_SETTINGS_STREAM;

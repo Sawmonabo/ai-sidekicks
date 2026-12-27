@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sidekicks_contracts::event::envelope::EventOccurredAt;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN;
@@ -28,7 +29,7 @@ use crate::delivery::mcp_tasks::ClaudeHeldCallEnd;
 use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
 };
-use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
+use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery, ClaudeStreamSession};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::frame_routing::ClaudeMeteredReading;
@@ -49,6 +50,15 @@ pub(super) use self::exit_settle::ClaudeExitHolds;
 #[derive(Debug, thiserror::Error)]
 #[error("Claude Code reported usage while no run of the session could carry it")]
 struct ClaudeUsageUnheld;
+
+// A held task must not write or clear a fresh opening's status.
+fn has_open_call(readings: &ClaudeStreamSession, run_id: RunId, id: &str) -> bool {
+    readings
+        .open_tool_calls
+        .get(id)
+        .is_some_and(|call| call.run().run_id == run_id)
+        || readings.helper_tool_calls.contains(run_id, id)
+}
 
 impl ClaudeDeliveryStream {
     /// Takes one task frame of `kind`, `frame_kind` on the wire, read once off `text`: a helper's
@@ -167,10 +177,9 @@ impl ClaudeDeliveryStream {
                     readings.helper_tool_calls.observe_task_run(&task);
                     let progress = held
                         .observe_update(&task, &mut readings.restored_calls)
-                        .filter(|(id, _)| {
+                        .filter(|(run_id, id, _)| {
                             *kind == ClaudeWireFrameKind::SystemTaskProgress
-                                && !readings.open_tool_calls.contains_key(id)
-                                && !readings.helper_tool_calls.contains(id)
+                                && !has_open_call(readings, *run_id, id)
                         });
                     (Vec::new(), progress, None)
                 }
@@ -197,7 +206,7 @@ impl ClaudeDeliveryStream {
                 });
         self.close_held_calls(session, ends, frame_kind).await;
         record_claude_traces(&self.dependencies.tool_traces, trace).await;
-        if let (Some((tool_use_id, summary)), Some(statuses)) =
+        if let (Some((run_id, tool_use_id, summary)), Some(statuses)) =
             (progress, self.dependencies.tool_call_statuses.port())
         {
             if let (Ok(tool_call_id), Ok(status)) = (
@@ -206,7 +215,7 @@ impl ClaudeDeliveryStream {
                     cut_to_code_points(&summary, TOOL_CALL_STATUS_MAX_LEN).to_owned(),
                 ),
             ) {
-                statuses.publish_tool_call_status(session.session_id, tool_call_id, status);
+                statuses.publish_tool_call_status(session.session_id, run_id, tool_call_id, status);
             } else {
                 tracing::warn!(
                     session_id = %session.session_id,
@@ -397,18 +406,18 @@ impl ClaudeDeliveryStream {
             text,
             ..
         } = end;
+        let run_id = opened.run().run_id;
         if let (Some(statuses), Ok(tool_call_id)) = (
             self.dependencies.tool_call_statuses.port(),
             ToolCallId::new(tool_use_id.clone()),
         ) && session.is_none_or(|session| {
             let readings = session.lock();
-            !readings.open_tool_calls.contains_key(&tool_use_id)
-                && !readings.helper_tool_calls.contains(&tool_use_id)
+            !has_open_call(&readings, run_id, &tool_use_id)
                 && !readings
                     .tool_server_tasks
-                    .holds_other_call(&tool_use_id, None)
+                    .holds_other_call(run_id, &tool_use_id, None)
         }) {
-            statuses.clear_tool_call_status(session_id, tool_call_id);
+            statuses.clear_tool_call_status(session_id, run_id, tool_call_id);
         }
         let binding_id = opened.run().binding_id.clone();
         let Some(row) = close_opened_call(

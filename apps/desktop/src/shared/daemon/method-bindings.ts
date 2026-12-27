@@ -78,6 +78,11 @@ import {
   type CommandMethodTypes,
 } from "@ai-sidekicks/contracts/command";
 import {
+  TOOL_CALL_STATUS_METHOD_DESCRIPTORS,
+  type ToolCallStatusMethodDescriptors,
+  type ToolCallStatusMethodTypes,
+} from "@ai-sidekicks/contracts/tool-call-status";
+import {
   DAEMON_CONFIG_METHOD_DESCRIPTORS,
   type DaemonConfigMethodDescriptors,
   type DaemonConfigMethodTypes,
@@ -346,6 +351,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   Pick<RelayMethodDescriptors, "relay.reconnect"> &
   TurnMethodDescriptors &
   CommandMethodDescriptors &
+  ToolCallStatusMethodDescriptors &
   DaemonConfigMethodDescriptors &
   Pick<DaemonDataMethodDescriptors, WindowDataMethods> &
   DaemonRetentionMethodDescriptors &
@@ -410,6 +416,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   Pick<RelayMethodTypes, "relay.reconnect"> &
   TurnMethodTypes &
   CommandMethodTypes &
+  ToolCallStatusMethodTypes &
   DaemonConfigMethodTypes &
   Pick<DaemonDataMethodTypes, WindowDataMethods> &
   DaemonRetentionMethodTypes &
@@ -546,6 +553,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     "preview.portShare.remove": PREVIEW_PORT_METHOD_DESCRIPTORS["preview.portShare.remove"],
     ...TURN_METHOD_DESCRIPTORS,
     ...COMMAND_METHOD_DESCRIPTORS,
+    ...TOOL_CALL_STATUS_METHOD_DESCRIPTORS,
     ...DAEMON_CONFIG_METHOD_DESCRIPTORS,
     "daemon.dataExport.subscribe": DAEMON_DATA_METHOD_DESCRIPTORS["daemon.dataExport.subscribe"],
     "daemon.dataExport.cancel": DAEMON_DATA_METHOD_DESCRIPTORS["daemon.dataExport.cancel"],
