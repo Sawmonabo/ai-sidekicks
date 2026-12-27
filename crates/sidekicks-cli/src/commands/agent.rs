@@ -14,8 +14,8 @@ use sidekicks_contracts::agent::definition::refusal::{
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_platforms::wsl::GuestCli;
 
-use super::CommandClient;
 use super::input::read_request;
+use super::{CommandClient, write_line};
 use crate::command_context::CommandContext;
 use crate::confirmation::ConfirmationArgs;
 use crate::connected_command::{MissingGateway, run_connected};
@@ -97,8 +97,7 @@ pub(crate) fn run_agent_command<Output: Write, ErrorOutput: Write>(
     )
     .map_err(describe_refusal)?;
     if let Some(result) = result {
-        writeln!(context.stdout, "{result}")?;
-        context.stdout.flush()?;
+        write_line(&mut context.stdout, &result)?;
     }
     Ok(ExitCode::Success)
 }

@@ -17,7 +17,7 @@ use sidekicks_platforms::wsl::GuestCli;
 
 use self::login::login;
 use self::show::{current_state, show};
-use super::{CommandClient, one_line};
+use super::{CommandClient, one_line, write_line};
 use crate::command_context::CommandContext;
 use crate::commands::daemon::start::start_if_needed;
 use crate::confirmation::{ConfirmationArgs, confirm};
@@ -146,8 +146,7 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
             ExitCode::TemporaryFailure
         });
     };
-    writeln!(context.stdout, "{line}")?;
-    context.stdout.flush()?;
+    write_line(&mut context.stdout, &line)?;
     Ok(ExitCode::Success)
 }
 

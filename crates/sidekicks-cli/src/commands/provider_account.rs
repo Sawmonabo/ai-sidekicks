@@ -23,7 +23,7 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::GuestCli;
 
-use super::{CommandClient, OnOff, one_line};
+use super::{CommandClient, OnOff, one_line, write_line};
 use crate::command_context::CommandContext;
 use crate::confirmation::ConfirmationArgs;
 use crate::connected_command::{MissingGateway, run_connected};
@@ -238,8 +238,7 @@ pub(crate) fn run_provider_command<Output: Write, ErrorOutput: Write>(
     )
     .map_err(describe_refusal)?;
     if let Some(line) = result {
-        writeln!(context.stdout, "{line}")?;
-        context.stdout.flush()?;
+        write_line(&mut context.stdout, &line)?;
     }
     Ok(exit)
 }

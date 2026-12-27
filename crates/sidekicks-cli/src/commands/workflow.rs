@@ -12,7 +12,7 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::wsl::GuestCli;
 
-use super::{CommandClient, one_line};
+use super::{CommandClient, one_line, write_line};
 use crate::command_context::CommandContext;
 use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
@@ -148,7 +148,6 @@ pub(crate) fn run_workflow_command<Output: Write, ErrorOutput: Write>(
             workflows.execute(&args.command).await
         },
     )?;
-    writeln!(context.stdout, "{result}")?;
-    context.stdout.flush()?;
+    write_line(&mut context.stdout, &result)?;
     Ok(ExitCode::Success)
 }
