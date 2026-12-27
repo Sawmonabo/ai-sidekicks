@@ -225,6 +225,7 @@ pub(crate) struct Events {
     tools: Mutex<BTreeMap<String, Vec<watch::Sender<Registration>>>>,
     document: watch::Sender<MainFrame>,
     replies: broadcast::Sender<(String, Value)>,
+    drag: broadcast::Sender<Value>,
     console: Mutex<VecDeque<(String, String)>>,
     requests: Mutex<VecDeque<Request>>,
     dialog: Opening,
@@ -258,6 +259,7 @@ impl Events {
             })
             .0,
             replies: broadcast::channel(8).0,
+            drag: broadcast::channel(1).0,
             console: Mutex::default(),
             requests: Mutex::default(),
             dialog: Mutex::default(),
@@ -343,6 +345,9 @@ impl Events {
             }
             "WebMCP.toolResponded" => {
                 drop(self.replies.send((session.to_owned(), params)));
+            }
+            "Input.dragIntercepted" if session == self.session => {
+                drop(self.drag.send(params));
             }
             "Page.javascriptDialogOpening" => {
                 *lock(&self.dialog) = Some(Registration::open(session, params))
@@ -519,6 +524,11 @@ impl Events {
         if changed && let Some(session) = self.observers.get() {
             (session.changed)();
         }
+    }
+
+    /// Only the movement that enabled drag interception listens for this payload.
+    pub(super) fn intercepted_drag(&self) -> broadcast::Receiver<Value> {
+        self.drag.subscribe()
     }
 
     pub(super) fn document(&self) -> Document {

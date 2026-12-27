@@ -1,6 +1,7 @@
 //! Resolve a snapshot reference in its original frame or an unambiguous selector in the main
 //! document. Only `browser_evaluate` runs a supplied function, in the page's own JavaScript world.
 
+mod drag;
 mod target;
 
 use std::fmt::Write as _;
@@ -556,49 +557,16 @@ pub(super) async fn perform(
                 .flatten()
                 .map(|(mime, value)| json!({"mimeType":mime,"data":value}))
                 .collect::<Vec<_>>();
-            let event = |phase: &str| {
-                json!({"type":phase, "x":point["x"], "y":point["y"],
-                "data":{"items":items,"files":paths,"dragOperationsMask":1}})
-            };
-            let (mut cancel, _) = Cleanup::with_release(
-                page,
-                &page.session,
-                "Input.dispatchDragEvent",
-                event("dragEnter"),
-                json!({"type":"dragCancel","x":point["x"],"y":point["y"],
-                    "data":{"items":[],"dragOperationsMask":0}}),
-                admission,
-            )
-            .await?;
-            let result = async {
-                page.commands(Some(admission))
-                    .send("Input.dispatchDragEvent", event("dragOver"))
-                    .await?;
-                cancel.end(event("drop"), Some(admission)).await
-            }
-            .await;
-            cancel.finish().await?;
-            result?;
+            let data = json!({"items":items,"files":paths,"dragOperationsMask":1});
+            drag::drop_at(page, admission, point, &data, None).await?;
             "drop()".to_owned()
         }
         "browser_drag" => {
             let end = field(args, "endTarget")?;
             let destination = Element::resolve(page, end, admission).await?;
-            let hit = element.point(page, Action::Click).await?;
-            element.move_mouse(page, &hit.data, false, 0).await?;
-            let mut release = element.press(page, &hit.data, "left", 1, 0).await?;
-            hit.finish(page, admission).await?;
-            let result = async {
-                let hit = destination.point(page, Action::Drag).await?;
-                let to = hit.data;
-                destination.move_mouse(page, &to, true, 0).await?;
-                release.parameters = Some(mouse_event(&to, "mouseReleased", "left", 1, 0));
-                destination.move_mouse(page, &to, true, 0).await
-            }
-            .await;
-            release.finish().await?;
-            result?;
-            format!("dragTo(page.locator({}))", quoted(end))
+            let end_locator = page.commands(Some(admission)).locator(end).await?;
+            element.drag_to(page, &destination).await?;
+            format!("dragTo(page.{end_locator})")
         }
         _ => return Err(format!("No such browser tool: {name}.").into()),
     };
