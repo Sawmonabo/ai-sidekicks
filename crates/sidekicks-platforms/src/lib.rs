@@ -89,7 +89,8 @@
               items read (`statusForLegacyURL`), and the pipe child's start (macOS's descriptor \
               move above its placements, Windows' `CreateProcessW` with its handle list and its \
               pipes' security attributes), macOS's listening-socket records and working-folder \
-              read (`proc_pidfdinfo`, `proc_pidinfo`) are C interfaces too"
+              read (`proc_pidfdinfo`, `proc_pidinfo`), and Windows' private terminal input \
+              (`ReadConsoleW`, `FlushConsoleInputBuffer`) are C interfaces too"
 )]
 
 mod address_opening;
@@ -448,6 +449,8 @@ pub use posix::file_system::{
     remove_link, remove_regular_file, remove_tree, rename_replacing, rename_without_replacing,
 };
 #[cfg(unix)]
+pub use posix::hidden_input::HiddenInput;
+#[cfg(unix)]
 pub use posix::login_shell::{
     PRIVATE_HOME_VARIABLES, isolated_service_environment, login_shell, name_as_login_shell,
 };
@@ -700,7 +703,7 @@ pub use windows::command_wait::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
-    blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command,
+    HiddenInput, blocking_terminal_master, end_as_child_ended, end_by_stop_signal, exec_command,
     handle_wrapper_signals, name_program, run_foreground_job, signal_command_group,
     start_in_own_group, stop_signal_number, wait_for_exit,
 };

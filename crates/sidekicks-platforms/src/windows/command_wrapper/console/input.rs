@@ -23,32 +23,13 @@ pub(super) fn copy_console_input(
     let mut text = String::with_capacity(READ_UNITS * 3);
     let mut carried = 0;
     while !stop.load(Ordering::Acquire) {
-        let target = &mut units[carried..];
-        let length = u32::try_from(target.len()).expect("the console read buffer fits a u32");
-        let mut count = 0_u32;
-        // SAFETY: the borrowed input handle is live and the read writes only the given buffer.
-        // No control record is supplied, so an outer Ctrl+Z reaches the inner console.
-        if unsafe {
-            ReadConsoleW(
-                handle,
-                target.as_mut_ptr().cast(),
-                length,
-                &raw mut count,
-                ptr::null(),
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            return if is_canceled(&error, stop) {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        let total = carried + count as usize;
+        let count = match read_console(handle, &mut units[carried..]) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if is_canceled(&error, stop) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let total = carried + count;
         let last = units[total - 1];
         carried = usize::from((0xd800..=0xdbff).contains(&last));
         text.clear();
@@ -63,4 +44,25 @@ pub(super) fn copy_console_input(
         units[0] = last;
     }
     Ok(())
+}
+
+/// Read up to one buffer of UTF-16, propagating console errors including cancellation.
+pub(super) fn read_console(handle: RawHandle, target: &mut [u16]) -> io::Result<usize> {
+    let length = u32::try_from(target.len()).expect("the console read buffer fits a u32");
+    let mut count = 0_u32;
+    // SAFETY: the borrowed input handle is live and the read writes only the given buffer.
+    // No control record is supplied, so an outer Ctrl+Z reaches the inner console.
+    if unsafe {
+        ReadConsoleW(
+            handle,
+            target.as_mut_ptr().cast(),
+            length,
+            &raw mut count,
+            ptr::null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(count as usize)
 }

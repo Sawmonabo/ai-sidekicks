@@ -13,8 +13,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use super::{CommandClient, CommandFailure, on_off, one_line};
 use crate::local::LocalClock;
 
-const DISPLACED: &str = "This computer is connected somewhere else too, so other devices cannot reach it. \
-     Run sidekicks relay reconnect to connect here.";
+const DISPLACED: &str = "This computer is connected somewhere else too, so other devices cannot \
+    reach it. Run sidekicks relay reconnect to connect here.";
 
 /// Consume the first complete reading. The service owns both its ongoing account
 /// subscription and the one-shot read when Remote Control is off.

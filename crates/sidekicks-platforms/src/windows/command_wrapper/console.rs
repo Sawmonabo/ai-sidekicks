@@ -38,6 +38,7 @@ use crate::windows::process_containment::{job_has_active_processes, set_job_limi
 
 use super::launch;
 
+pub(super) mod hidden_input;
 mod input;
 
 // On a real console, read the visible dimensions. Only redirected streams use this size.
@@ -160,7 +161,7 @@ pub(crate) fn run_command_console(
     let on_activity = Arc::new(on_activity);
     let output_activity = Arc::clone(&on_activity);
     let thread = CopyThread::spawn("command output", move |stop| {
-        copy_output(output, stop, &tracked_writes, output_activity.as_ref())
+        copy_output(output, &stop, &tracked_writes, output_activity.as_ref())
     })?;
     let mut output = OutputCopy { thread, writes };
     let result = relay(
@@ -170,7 +171,7 @@ pub(crate) fn run_command_console(
         &mut console,
         || {
             CopyThread::spawn("command input", move |stop| {
-                copy_input(&relay_input, stop, on_activity.as_ref())
+                copy_input(&relay_input, &stop, on_activity.as_ref())
             })
         },
         &mut output,
@@ -445,13 +446,13 @@ fn drain_and_close(console: PseudoConsole, mut output: CopyThread) -> io::Result
 impl CopyThread {
     fn spawn(
         name: &str,
-        copy: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+        copy: impl FnOnce(Arc<AtomicBool>) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name(name.into())
-            .spawn(move || copy(&thread_stop))?;
+            .spawn(move || copy(thread_stop))?;
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -698,8 +699,9 @@ impl ConsoleMode {
     }
 
     fn restore_inner(&mut self) -> io::Result<()> {
-        if let Some(saved) = self.saved.take() {
+        if let Some(saved) = self.saved {
             set_mode(self.handle, saved)?;
+            self.saved = None;
         }
         Ok(())
     }

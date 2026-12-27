@@ -3,6 +3,7 @@
 mod console;
 pub(super) mod launch;
 
+pub use console::hidden_input::HiddenInput;
 pub(crate) use console::{capture_command_console, enable_shell_marks, run_command_console};
 
 use std::ffi::OsStr;
