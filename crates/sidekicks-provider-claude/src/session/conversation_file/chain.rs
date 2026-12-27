@@ -299,7 +299,7 @@ impl ChainLinks {
             branch.push(row);
         }
         branch.reverse();
-        let mut rows = with_siblings(branch, self.rows, self.order);
+        let (mut rows, hidden_results) = with_siblings(branch, self.rows, self.order);
         if let Some(id) = cut {
             let index = rows
                 .iter()
@@ -329,6 +329,7 @@ impl ChainLinks {
             .collect();
         Ok(ActiveChain {
             rows,
+            hidden_results,
             positions,
             bytes: self.bytes,
             hash: self.hash.finalize(),
@@ -342,7 +343,11 @@ fn with_siblings(
     branch: Vec<Row>,
     mut others: HashMap<String, Row>,
     order: Vec<String>,
-) -> Vec<Row> {
+) -> (Vec<Row>, HashSet<String>) {
+    enum Answer {
+        Branch,
+        Sibling,
+    }
     let scope = |row: &Row, id: &str| (row.generation, row.writer.clone(), id.to_owned());
     let mut responses = HashMap::new();
     for (index, row) in branch.iter().enumerate() {
@@ -352,7 +357,8 @@ fn with_siblings(
     }
     let mut calls = HashMap::new();
     let mut assistants = HashMap::new();
-    let mut answered = HashSet::new();
+    let mut answered = HashMap::new();
+    let mut hidden_results = HashSet::new();
     let mut register = |index: usize, row: &Row| {
         if row.response.is_some() {
             assistants.insert(scope(row, &row.id), index);
@@ -360,13 +366,17 @@ fn with_siblings(
         for id in &row.calls {
             calls
                 .entry(scope(row, id))
-                .and_modify(|owner: &mut Option<usize>| *owner = None)
-                .or_insert(Some(index));
+                .and_modify(|owner: &mut Option<(usize, String)>| *owner = None)
+                .or_insert_with(|| Some((index, row.id.clone())));
         }
     };
     for (index, row) in branch.iter().enumerate() {
         register(index, row);
-        answered.extend(row.results.iter().map(|id| scope(row, id)));
+        answered.extend(
+            row.results
+                .iter()
+                .map(|id| (scope(row, id), Answer::Branch)),
+        );
     }
     let mut added = HashMap::<usize, Vec<Row>>::new();
     for id in &order {
@@ -387,12 +397,26 @@ fn with_siblings(
         let Some(row) = others.remove(&id) else {
             continue;
         };
-        if row.results.is_empty()
-            || row
-                .results
-                .iter()
-                .any(|id| answered.contains(&scope(&row, id)))
+        if row.results.is_empty() {
+            continue;
+        }
+        if row
+            .results
+            .iter()
+            .any(|id| answered.contains_key(&scope(&row, id)))
         {
+            // Display skips the whole row on any overlap. For replay a direct
+            // branch answer wins, but every other block can contradict a
+            // sibling chosen before or after this row.
+            for id in &row.results {
+                let key = scope(&row, id);
+                if !matches!(answered.get(&key), Some(Answer::Branch))
+                    && let Some(Some((_, opening))) = calls.get(&key)
+                    && row.source.as_ref().is_none_or(|source| source == opening)
+                {
+                    hidden_results.insert(id.clone());
+                }
+            }
             continue;
         }
         let owner = row
@@ -401,12 +425,19 @@ fn with_siblings(
             .chain(row.parent.iter())
             .find_map(|id| assistants.get(&scope(&row, id)).copied())
             .or_else(|| {
-                row.results
-                    .iter()
-                    .find_map(|id| calls.get(&scope(&row, id)).copied().flatten())
+                row.results.iter().find_map(|id| {
+                    calls
+                        .get(&scope(&row, id))?
+                        .as_ref()
+                        .map(|(index, _)| *index)
+                })
             });
         if let Some(index) = owner {
-            answered.extend(row.results.iter().map(|id| scope(&row, id)));
+            answered.extend(
+                row.results
+                    .iter()
+                    .map(|id| (scope(&row, id), Answer::Sibling)),
+            );
             added.entry(index).or_default().push(row);
         }
     }
@@ -417,12 +448,13 @@ fn with_siblings(
             rows.extend(extra);
         }
     }
-    rows
+    (rows, hidden_results)
 }
 
 /// Entry IDs in provider order. No message body is retained in this index.
 pub(super) struct ActiveChain {
     pub(super) rows: Vec<Row>,
+    hidden_results: HashSet<String>,
     positions: HashMap<String, usize>,
     pub(super) bytes: u64,
     pub(super) hash: blake3::Hash,
@@ -555,6 +587,9 @@ impl ActiveChain {
     // A result in a sibling or compacted branch must still belong to this
     // one invocation. Repeated ids cannot prove which answer was returned.
     pub(super) fn result_row(&self, call: &str) -> Option<&str> {
+        if self.hidden_results.contains(call) {
+            return None;
+        }
         let mut opened = None;
         let mut answered = None;
         for row in &self.rows {
