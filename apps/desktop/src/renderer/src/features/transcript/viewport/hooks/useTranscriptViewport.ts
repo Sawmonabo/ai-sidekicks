@@ -33,6 +33,7 @@ import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type TranscriptWindowReading } from "#renderer/lib/transcript-window-diagnostics.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 import { type AnimationFrameScheduler } from "../../animation-frame-scheduler.js";
+import { isReplyBodyEvent } from "../../rows/kind.js";
 import { type RowHeightKind } from "../../rows/height-kind.js";
 import { ViewportController, type ViewportControllerOptions } from "../controller.js";
 import { type MessageReadBack } from "../landing.js";
@@ -294,7 +295,7 @@ export function useTranscriptViewport(
             continue;
           if (
             event.kind === USER_MESSAGE_EVENT_TYPE ||
-            (event.kind === "agent.message.sent" && (event.piece?.rowId ?? event.id) === event.id)
+            (isReplyBodyEvent(event.kind) && (event.piece?.rowId ?? event.id) === event.id)
           ) {
             messages += 1;
           }

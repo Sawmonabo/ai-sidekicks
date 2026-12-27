@@ -30,10 +30,8 @@ import { useFlowBodyPlacement } from "./hooks/useFlowBodyPlacement.js";
 import { useFirstDrawReport } from "./hooks/useFirstDrawReport.js";
 import { useFootnoteDefinitionRegistration } from "./hooks/useFootnoteDefinitionRegistration.js";
 import { useMarkdownBodyBlocks } from "./hooks/useMarkdownBodyBlocks.js";
-import {
-  useMarkdownRenderContexts,
-  type MarkdownRenderContexts,
-} from "./hooks/useMarkdownRenderContexts.js";
+import { useMarkdownRenderContexts } from "./hooks/useMarkdownRenderContexts.js";
+import { useArrivingProse } from "./hooks/useArrivingProse.js";
 import { SettledBlock } from "./SettledBlock.js";
 import { VolatileBlock } from "./VolatileBlock.js";
 import { WindowedMarkdown } from "./WindowedMarkdown.js";
@@ -95,6 +93,7 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
     props.isUserMessage === true,
     props.fileMentions,
   );
+  const contextAt = useArrivingProse(blocks, props.publishedText, props.isComplete, contexts);
   useFirstDrawReport(blocks.settledCount > 0 || (blocks.tailNodes?.length ?? 0) > 0);
 
   const body = isWindowed ? (
@@ -102,7 +101,7 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
       key={blocks.generation}
       blocks={blocks}
       bodyTextLength={props.publishedText.length}
-      contexts={contexts}
+      contextAt={contextAt}
       viewport={viewport}
       rowKey={props.sourceId}
     />
@@ -110,7 +109,7 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
     <WholeMarkdown
       blocks={blocks}
       bodyTextLength={props.publishedText.length}
-      contexts={contexts}
+      contextAt={contextAt}
       viewport={viewport}
       rowKey={props.sourceId}
     />
@@ -132,11 +131,11 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
 function WholeMarkdown(props: {
   readonly blocks: MarkdownBodyBlocksSnapshot;
   readonly bodyTextLength: number;
-  readonly contexts: MarkdownRenderContexts;
+  readonly contextAt: (index: number) => MarkdownRenderContext;
   readonly viewport: TranscriptBodyViewport | undefined;
   readonly rowKey: string;
 }): React.JSX.Element {
-  const { blocks, contexts } = props;
+  const { blocks, contextAt } = props;
   const flowTableBody = useFlowBodyPlacement(
     props.viewport,
     props.rowKey,
@@ -149,13 +148,13 @@ function WholeMarkdown(props: {
         <MarkdownBlockIndexContext key={blocks.records.reactKeyAt(index)} value={index}>
           <SettledBlock
             nodes={blocks.readBlockTree(index).root.children}
-            context={contexts.settled}
+            context={contextAt(index)}
           />
         </MarkdownBlockIndexContext>
       ))}
       {blocks.volatileTail === "" ? null : (
         <MarkdownBlockIndexContext value={blocks.settledCount}>
-          <VolatileBlock nodes={blocks.tailNodes} context={contexts.volatile} />
+          <VolatileBlock nodes={blocks.tailNodes} context={contextAt(blocks.settledCount)} />
         </MarkdownBlockIndexContext>
       )}
     </div>

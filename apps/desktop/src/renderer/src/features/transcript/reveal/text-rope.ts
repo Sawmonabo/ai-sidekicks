@@ -4,8 +4,55 @@
 // a growing string. `append` is the single text writer; `advance`, `releasePending` and `rebase`
 // are the only cursor writers.
 
+import type { Clock } from "#renderer/lib/clock.js";
 import { PackedText } from "#renderer/lib/text/packed.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
+import { MOTION_DURATIONS_MS } from "#renderer/styles/motion.js";
+
+/** Characters released together by the word gate, in UTF-16 source positions. */
+export interface WordArrival {
+  readonly start: number;
+  readonly end: number;
+  readonly at: number;
+}
+
+/** Keep offsets alone for one fade. The two passes of a single frame can release adjacent words. */
+export class WordArrivals {
+  #recent: WordArrival[] = [];
+  #clock: Clock | undefined;
+
+  /** Cancel fading after a retraction or an immediate release. */
+  public clear(): void {
+    this.#recent = [];
+    this.#clock = undefined;
+  }
+
+  /** Record the latest release and discard any finished fades. */
+  public note(start: number, end: number, clock: Clock): void {
+    this.#clock = clock;
+    const at = Math.floor(clock.now());
+    this.#recent = this.#activeAt(at);
+    const last = this.#recent.at(-1);
+    if (last?.at === at && last.end === start) {
+      this.#recent.pop();
+      this.#recent.push({ start: last.start, end, at });
+    } else {
+      this.#recent.push({ start, end, at });
+    }
+  }
+
+  /** Ranges still arriving when the row draws. */
+  public active(): readonly WordArrival[] {
+    const now = this.#clock?.now();
+    return now === undefined ? [] : this.#activeAt(now);
+  }
+
+  #activeAt(now: number): WordArrival[] {
+    return this.#recent.filter(
+      (item) => now >= item.at && now - item.at < MOTION_DURATIONS_MS["motion-quick"],
+    );
+  }
+}
 
 /**
  * One lane's text and a cursor that only a rebase moves back. The rope is also the lane's
@@ -19,6 +66,9 @@ export class RevealTextRope implements PublishedText {
   readonly #ownsSource: boolean;
   /** The rewrites that cut revealed text, newest last: what `keepsPrefix` answers from. */
   readonly #retractions: Retraction[] = [];
+
+  /** Only the visible ranges survive a handoff from a live lane to the stored reply. */
+  public readonly arrivals = new WordArrivals();
 
   #revealedLength = 0;
   #revision = 0;
@@ -44,11 +94,13 @@ export class RevealTextRope implements PublishedText {
    * Move the cursor forward by at most `characterBudget` and return how far it went. Never
    * backwards. The code-point boundary is enforced here, where the budget is spent.
    */
-  public advance(characterBudget: number): number {
+  public advance(characterBudget: number, arrival?: Clock): number {
     const budget = this.#snappedToCodePointBoundary(
       Math.max(0, Math.min(characterBudget, this.pendingCharacterCount)),
     );
     if (budget > 0) {
+      if (arrival) this.arrivals.note(this.#revealedLength, this.#revealedLength + budget, arrival);
+      else this.arrivals.clear();
       this.#revealedLength += budget;
       this.#revision += 1;
     }
@@ -74,6 +126,7 @@ export class RevealTextRope implements PublishedText {
     this.append(source.slice(agreedLength));
     this.#revealedLength += this.#snappedToCodePointBoundary(0, true);
     if (agreedLength < revealedBefore) {
+      this.arrivals.clear();
       this.#recordRetraction(agreedLength);
     } else if (this.#revealedLength !== revealedBefore) {
       this.#revision += 1;

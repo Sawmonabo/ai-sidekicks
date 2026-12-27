@@ -5,6 +5,19 @@
   min-width: 0;
 }
 
+@keyframes meridian-arriving-prose {
+  from {
+    opacity: 0.4;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.meridian-markdown__arriving {
+  animation: meridian-arriving-prose var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
 .meridian-markdown__source {
   white-space: pre-wrap;
 }

@@ -5,7 +5,7 @@
 
 import { useMemo } from "react";
 
-import { type MarkdownRenderContexts } from "./hooks/useMarkdownRenderContexts.js";
+import type { MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
 import { useBlockWindow } from "./hooks/useBlockWindow.js";
 import { type MarkdownBodyBlocksSnapshot } from "../markdown/body-blocks/snapshot.js";
 import { type TranscriptBodyViewport } from "#renderer/components/TranscriptBodyViewport/context.js";
@@ -26,7 +26,7 @@ export interface WindowedMarkdownProps {
   readonly blocks: MarkdownBodyBlocksSnapshot;
   /** The length of the body's text, in characters, which its blocks' offsets count within. */
   readonly bodyTextLength: number;
-  readonly contexts: MarkdownRenderContexts;
+  readonly contextAt: (index: number) => MarkdownRenderContext;
   /** The viewport the body is drawn in; held for the body's life. */
   readonly viewport: TranscriptBodyViewport;
   /** The row the body belongs to; held for the body's life. */
@@ -35,7 +35,7 @@ export interface WindowedMarkdownProps {
 
 /** A long body, drawn block by block where the reader can see it. */
 export function WindowedMarkdown(props: WindowedMarkdownProps): React.JSX.Element {
-  const { blocks, contexts } = props;
+  const { blocks, contextAt } = props;
   const { viewport } = props;
   const blockWindow = useBlockWindow(blocks, props.bodyTextLength, viewport, props.rowKey);
   const placement = blockWindow.layout;
@@ -61,10 +61,10 @@ export function WindowedMarkdown(props: WindowedMarkdownProps): React.JSX.Elemen
                 {row.index < blocks.settledCount ? (
                   <SettledBlock
                     nodes={blocks.readBlockTree(row.index).root.children}
-                    context={contexts.settled}
+                    context={contextAt(row.index)}
                   />
                 ) : (
-                  <VolatileBlock nodes={blocks.tailNodes} context={contexts.volatile} />
+                  <VolatileBlock nodes={blocks.tailNodes} context={contextAt(row.index)} />
                 )}
               </MarkdownBlockIndexContext>
             </div>

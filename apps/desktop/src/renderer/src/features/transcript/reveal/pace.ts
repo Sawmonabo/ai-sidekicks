@@ -164,7 +164,7 @@ export class WordPace {
     this.#charged = 0;
     if (taken > 0) this.#firstWordPending = false;
     if (!this.#firstWordPending) this.#credit = Math.max(0, this.#credit - Math.max(taken, 1));
-    const revealed = rope.advance(end);
+    const revealed = rope.advance(end, this.reply.wholeWords ? clock : undefined);
     if (rope.isSettled) {
       this.#credit = this.#firstWordPending ? 1 : 0;
       this.#pendingSince = undefined;

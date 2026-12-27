@@ -44,6 +44,8 @@ export interface MarkdownRenderContext {
    * Code accepts complete lines before its final one settles.
    */
   readonly isSettled: boolean;
+  /** Draw plain prose at an exact source offset when words are still arriving. */
+  readonly renderArrival?: (text: string, start: number) => React.ReactNode;
   /** A thought keeps its inline typography without making addresses interactive. */
   readonly isReasoning?: boolean;
   /** Resolves only pictures stored by the session. */
@@ -106,10 +108,15 @@ function renderNode(
   switch (node.type) {
     case "text": {
       const scripts = node.data?.scripts;
-      const prose =
-        scripts &&
-        ((text: string, start: number) =>
-          renderChildren(scriptRuns(text, scripts, start), { ...context, isLinkLabel: true }));
+      const from = node.position?.start.offset;
+      const paint = context.renderArrival;
+      // An escape or a decoded entity can change the length. Never guess its source offsets.
+      const prose = scripts
+        ? (text: string, start: number) =>
+            renderChildren(scriptRuns(text, scripts, start), { ...context, isLinkLabel: true })
+        : paint && from !== undefined && node.position?.end.offset === from + node.value.length
+          ? (text: string, start: number) => paint(text, from + start)
+          : undefined;
       return context.isLinkLabel || context.isReasoning
         ? prose
           ? prose(node.value, 0)
