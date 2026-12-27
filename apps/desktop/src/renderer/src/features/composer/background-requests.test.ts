@@ -206,6 +206,7 @@ function pressInLine(
 
 /** One command the provider offers to move beside one it does not, and no helper. */
 const COMMANDS_ONLY: LeadForeground = {
+  leadRunId: LEAD_RUN_ID,
   commands: [commandRunning("cmd-tests", true), commandRunning("cmd-build", false)],
   children: [],
   canMoveHelpers: true,
@@ -242,6 +243,7 @@ describe("Ctrl+B — move to background", () => {
 
     const press = pressInLine(
       {
+        leadRunId: LEAD_RUN_ID,
         commands: [commandRunning("cmd-build", false)],
         children: [helper(LEAD_RUN_ID, "toolu_explore", "running", false), ...LINKS_NOT_WAITED_ON],
         canMoveHelpers: true,
@@ -319,12 +321,13 @@ describe("Ctrl+B — move to background", () => {
 
   it("sends nothing where no running command and no helper of the lead is in the foreground", () => {
     // Mutation: dropping the provider's helper flag sends the foreground helper; dropping the
-    // child-run filter on commands sends the child's command.
+    // lead run check on commands sends the child's command.
     const send = vi.fn();
 
     moveToBackground(
       SESSION_ID,
       {
+        leadRunId: LEAD_RUN_ID,
         commands: [
           commandRunning("cmd-build", false),
           commandRunning("cmd-childs", true, CHILD_RUN_ID),
@@ -337,6 +340,7 @@ describe("Ctrl+B — move to background", () => {
     moveToBackground(
       SESSION_ID,
       {
+        leadRunId: LEAD_RUN_ID,
         commands: [],
         children: [helper(LEAD_RUN_ID, "toolu_explore", "running", false)],
         canMoveHelpers: false,

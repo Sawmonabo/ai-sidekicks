@@ -18,6 +18,8 @@ import { isRunSettled } from "#renderer/lib/run-state.js";
 
 /** What the lead's turn may wait on in the foreground, as the composer last read it. */
 export interface LeadForeground {
+  /** The live run addressed by this session’s lead. */
+  readonly leadRunId: string | undefined;
   /** The session's running commands. */
   readonly commands: readonly RunningCommand[];
   /** An empty tree confirms no child runs. A failed or pending read leaves ownership unknown. */
@@ -89,15 +91,13 @@ type HelperLink = Extract<ChildRunLink, { kind: "providerChild" }>;
 /**
  * The lead's movable commands, then its own helpers still live and not in the background. A
  * command or helper inside a child run is that child's, and a helper under another helper is
- * waited on by that helper. Wait for the tree before attributing any command to the lead.
+ * waited on by that helper. A tree can lag a new child, so match commands to the lead's live run.
  */
 function findForegroundTargets(
   foreground: LeadForeground,
 ): readonly AgentCommandBackgroundTarget[] {
-  if (foreground.children === undefined) return [];
-  const childRunIds = new Set(foreground.children.map((link) => link.childRunId));
   const commands = foreground.commands
-    .filter((command) => command.canMoveToBackground && !childRunIds.has(command.runId))
+    .filter((command) => command.canMoveToBackground && command.runId === foreground.leadRunId)
     .map(
       (command): AgentCommandBackgroundTarget => ({
         kind: "command",
@@ -105,9 +105,10 @@ function findForegroundTargets(
         outputId: command.outputId,
       }),
     );
-  if (!foreground.canMoveHelpers) {
+  if (!foreground.canMoveHelpers || foreground.children === undefined) {
     return commands;
   }
+  const childRunIds = new Set(foreground.children.map((link) => link.childRunId));
   const helpers = foreground.children
     .filter(
       (link): link is HelperLink =>

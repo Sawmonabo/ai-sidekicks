@@ -1,5 +1,5 @@
 // The focused composer binds Ctrl+B to the latest command set and the session's shared tree.
-// Read the tree at the press too, so a failed refresh cannot turn a child command into a lead's.
+// Read the lead and the tree again at the press.
 
 import { useContext, useLayoutEffect } from "react";
 
@@ -15,6 +15,8 @@ import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProv
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { readComposerTarget } from "../target.js";
+import { useComposerAddress } from "./useComposerAddress.js";
 import {
   canMoveToBackground,
   moveToBackground,
@@ -27,6 +29,7 @@ import {
 export function useMoveToBackground(bridge: PlatformBridge, sessionStore: SessionStore): void {
   const { isCommandTarget } = useSessionViews();
   const commands = useContext(RunningCommandsContext);
+  const address = useComposerAddress(sessionStore);
   const sessionId = sessionStore.sessionId;
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId);
   useLayoutEffect(() => {
@@ -34,9 +37,10 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
     const links = commands?.links;
     if (!isCommandTarget || !wireSessionId || !commands || !links) return;
     const rows = commands.rows.map((row) => row.command);
-    const read = (): LeadForeground => {
+    const read = (target = address): LeadForeground => {
       const state = links.state;
       return {
+        leadRunId: target.kind === "run" ? target.targetRunId : undefined,
         commands: rows,
         children: state.kind === "loaded" ? state.value.children : undefined,
         canMoveHelpers,
@@ -45,7 +49,7 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
     const publish = () => publishCanMoveToBackground(canMoveToBackground(read()));
     const stopWatching = links.onChange(publish);
     const stopListening = subscribeToBackgroundRequests(() => {
-      const foreground = read();
+      const foreground = read(readComposerTarget(sessionStore));
       moveToBackground(wireSessionId, foreground, ({ target }) => {
         if (target.kind === "command") {
           commands.rows.find((row) => row.command.outputId === target.outputId)?.move();
@@ -66,7 +70,7 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
       stopListening();
       publishCanMoveToBackground(false);
     };
-  }, [isCommandTarget, sessionId, commands, canMoveHelpers]);
+  }, [isCommandTarget, sessionStore, sessionId, commands, canMoveHelpers, address]);
 }
 
 /** Whether this session's provider can move its own running helpers. */
