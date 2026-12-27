@@ -38,7 +38,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::appender::SessionEventAppender;
-use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::actions::{ActionError, Checkout, Plan, Settlement};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::HostingError;
@@ -47,6 +48,7 @@ use tokio::sync::watch;
 
 mod requests;
 mod review;
+mod settlements;
 
 const RECENT_ACTIONS: usize = 32;
 
@@ -56,6 +58,7 @@ struct Actions {
     appender: Arc<SessionEventAppender>,
     recent: Mutex<VecDeque<Progress>>,
     requests: requests::Readers,
+    _hosting: FollowerAttachment,
 }
 
 struct Progress {
@@ -73,16 +76,17 @@ pub(crate) fn register(
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
     notes: Arc<SessionReviewNoteStore>,
-    followers: Arc<SessionEventFollowers>,
+    (followers, damage): (&Arc<SessionEventFollowers>, &Arc<DamagedFromSequenceReader>),
 ) -> Result<(), RegistrationError> {
-    let service = Arc::new(Actions {
+    let service = Arc::new_cyclic(|weak| Actions {
+        _hosting: settlements::follow(followers, weak.clone(), Arc::clone(damage)),
         git,
         reads,
         appender,
         recent: Mutex::default(),
         requests: requests::Readers::default(),
     });
-    requests::register(builder, &service, followers)?;
+    requests::register(builder, &service, Arc::clone(followers))?;
     review::register(builder, &service, notes)?;
     let actions = Arc::clone(&service);
     builder.register::<GitBranchContextRead, _>(

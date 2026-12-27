@@ -9,8 +9,11 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::git::hosting::GitHostKind;
 use sidekicks_contracts::git::local::GitSettledPayload;
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
 use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::schema::SESSION_EVENTS_TABLE;
@@ -42,6 +45,30 @@ impl Settlement {
             payload,
             correlation: None,
         }
+    }
+
+    /// Both a direct Ship command and a verified tool result use the host's
+    /// canonical URL, so a replay cannot append a second opened row.
+    pub fn opened(
+        session: SessionId,
+        mount: RepoMountId,
+        host_kind: GitHostKind,
+        request_number: ChangeRequestNumber,
+        request_url: HostingAddress,
+        run_id: Option<RunId>,
+    ) -> Self {
+        let url = request_url.0.as_str().to_owned();
+        Self::direct(
+            session,
+            GitSettledPayload::PullRequestOpened {
+                session_id: session,
+                host_kind,
+                request_number,
+                request_url,
+                run_id,
+            },
+        )
+        .identified(mount, &["request", &url])
     }
 
     /// Correlate by the repository and actual update. A branch alone is shared by many acts.

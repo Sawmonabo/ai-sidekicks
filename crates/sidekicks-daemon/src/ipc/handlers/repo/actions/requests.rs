@@ -2,14 +2,12 @@
 //! through their own send gate. No reader task, timer or command outlives the last subscriber.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use lru::LruCache;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestFrame, ChangeRequestReadDepth, ChangeRequestState,
@@ -28,7 +26,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::jitter::{draw_jitter_sample, spread_either_way};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_workspace::git::actions::{ActionError, Checkout};
-use sidekicks_workspace::git::process::hosting::{HostingError, SummaryCache, changes_request};
+use sidekicks_workspace::git::process::hosting::{HostingError, SummaryCache};
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::{Instant, sleep_until};
@@ -354,30 +352,13 @@ fn follow(
     session: SessionId,
     wake: Arc<Notify>,
 ) -> FollowerAttachment {
-    // A completion carries only the call id. Retain just ids of active hosting commands.
-    let calls = Mutex::new(LruCache::new(
-        NonZeroUsize::new(128).expect("positive bound"),
-    ));
     followers.follow_all(move |event| {
         if event.envelope.session_id() != session {
             return Ok(());
         }
         let payload = event.envelope.payload();
         let kind = event.envelope.event_type();
-        let call = payload
-            .get("toolCallId")
-            .and_then(serde_json::Value::as_str);
-        if kind == SessionEventType::AgentToolCallInvoked {
-            if let Some(id) = call
-                && let Some(command) = payload
-                    .get("action")
-                    .and_then(|value| value.get("subject"))
-                    .and_then(serde_json::Value::as_str)
-                && changes_request(command)
-            {
-                lock(&calls).put(id.to_owned(), ());
-            }
-        } else if matches!(
+        if matches!(
             kind,
             SessionEventType::WorkspacePrepared
                 | SessionEventType::SessionBranchChanged
@@ -386,12 +367,12 @@ fn follow(
                 | SessionEventType::WorktreeBound
                 | SessionEventType::RepoMountHealthChanged
         ) || (kind == SessionEventType::GitSettled
-            && (payload.get("runId").is_some()
-                || payload.get("cause").and_then(serde_json::Value::as_str) == Some("pushed")))
-            || (matches!(
-                kind,
-                SessionEventType::AgentToolCallCompleted | SessionEventType::AgentToolCallFailed
-            ) && call.is_some_and(|id| lock(&calls).pop(id).is_some()))
+            && match payload.get("cause").and_then(serde_json::Value::as_str) {
+                Some("pushed") => true,
+                Some("committed") => event.envelope.run().is_some(),
+                // Hosting commands invalidate both depths together through Readers.
+                _ => false,
+            })
         {
             wake.notify_one();
         }

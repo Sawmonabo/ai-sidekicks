@@ -334,7 +334,7 @@ pub(crate) async fn register_method_inputs(
         Arc::clone(&reads),
         Arc::clone(&session.appender),
         Arc::clone(&repo.review_notes),
-        Arc::clone(&database.followers),
+        (&database.followers, &read_damaged_from_sequence),
     )?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         removal_rows: Some(Arc::clone(&session.approvals.asks) as _),

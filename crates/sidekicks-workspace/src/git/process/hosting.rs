@@ -18,7 +18,7 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::ReviewNote;
 use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::find_executables;
-use sidekicks_platforms::wsl::{self, Operation, WslStream};
+use sidekicks_platforms::wsl::{Operation, WslStream};
 use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -205,16 +205,43 @@ async fn run(
     }
 }
 
-/// Recognizes a hosting write in the command a driver reported for a tool call.
-pub fn changes_request(command: &str) -> bool {
-    [
-        "gh pr create",
-        "glab mr create",
-        "gh pr review",
-        "glab mr approve",
-    ]
-    .iter()
-    .any(|operation| command.contains(operation))
+/// A direct create has to agree with the host and its output before it can
+/// name a request. Any other possible change can only invalidate a read.
+#[derive(Clone, Copy)]
+pub enum HostingWrite {
+    /// A single create command reported by the driver.
+    Create(GitHostKind),
+    /// A review or a command that also runs other operations.
+    Refresh,
+}
+
+/// Recognize hosting writes from a driver-reported command. A compound command
+/// may print somebody else's URL. Never use its output as proof of creation.
+pub fn hosting_write(command: &str) -> Option<HostingWrite> {
+    let command = command.trim();
+    for (name, kind) in [
+        ("gh pr create", GitHostKind::Github),
+        ("glab mr create", GitHostKind::Gitlab),
+    ] {
+        if let Some(rest) = command.strip_prefix(name)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            && !rest.contains([';', '|', '&', '\n', '`', '>', '<'])
+            && !rest.contains("$(")
+            && !rest
+                .split_ascii_whitespace()
+                .map(|word| word.split_once('=').map_or(word, |(key, _)| key))
+                .any(|word| matches!(word, "--dry-run" | "--web" | "-w" | "--help" | "-h"))
+        {
+            return Some(HostingWrite::Create(kind));
+        }
+        if command.contains(name) {
+            return Some(HostingWrite::Refresh);
+        }
+    }
+    ["gh pr review", "glab mr approve"]
+        .iter()
+        .any(|operation| command.contains(operation))
+        .then_some(HostingWrite::Refresh)
 }
 
 fn request_order(
@@ -244,7 +271,7 @@ impl Request {
 
     async fn send(&self, git: &GitRunner, place: Option<&Place>) -> Result<Output, HostingError> {
         if let Some(Place::Wsl(place)) = place {
-            return Ok(wsl::request(git.spawner(), place, self).await?);
+            return Ok(git.guest_read(place, self).await?);
         }
         local_run(git, self).await
     }

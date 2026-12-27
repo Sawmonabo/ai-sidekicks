@@ -379,7 +379,7 @@ impl GitRunner {
     /// Restrict every Git operation on this runner to already connected distributions.
     /// Local commands and other clones keep their existing behavior.
     #[must_use]
-    pub(crate) fn running_guests_only(mut self) -> Self {
+    pub fn running_guests_only(mut self) -> Self {
         self.launch_policy = LaunchPolicy::RunningOnly;
         self
     }

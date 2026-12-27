@@ -327,13 +327,14 @@ impl Plan {
             Kind::Create(_) => {
                 let host = checkout.hosting().await?;
                 let created = host.created(branch.as_str(), &output.text).await?;
-                GitSettledPayload::PullRequestOpened {
+                return Ok(Some(Settlement::opened(
                     session_id,
-                    host_kind: host.kind(),
-                    request_number: created.number,
-                    request_url: created.url,
-                    run_id: None,
-                }
+                    checkout.mount,
+                    host.kind(),
+                    created.number,
+                    created.url,
+                    None,
+                )));
             }
         };
         Ok(Some(Settlement::direct(session_id, event)))
