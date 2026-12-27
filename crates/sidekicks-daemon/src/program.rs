@@ -97,6 +97,9 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
             run_isolated_offline_mode(&instance, tail)
         });
     }
+    if let Some(exit) = run_offline_mode(&arguments, None) {
+        return exit;
+    }
     let words: Vec<String> = arguments
         .iter()
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -135,13 +138,6 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [INGEST_MODE, step, length] => run_ingest_worker(step, length),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
-        [first, second] | [first, second, _] if [*first, *second] == DATABASE_BACKUPS_MODE => {
-            run_backup_listing(arguments.get(2).map(Path::new), None)
-        }
-        [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {
-            restore_from_folder(&arguments[2..], None)
-        }
-        [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(None),
         [first, second, destination] if [*first, *second] == SECRETS_MOVE_MODE => {
             run_secrets_move_mode(destination, false)
         }
@@ -211,26 +207,26 @@ fn run_isolated_offline_mode(instance: &DaemonInstance, arguments: &[OsString]) 
         ));
         return ExitCode::FAILURE;
     }
-    match arguments {
-        [first, second] if first == DATA_ERASE_MODE[0] && second == DATA_ERASE_MODE[1] => {
-            run_data_erase_mode(Some(home))
+    run_offline_mode(arguments, Some(home)).unwrap_or_else(|| {
+        write_error_line(
+            "an isolated home is supported for offline erase, backup listing and restore",
+        );
+        ExitCode::FAILURE
+    })
+}
+
+// Only the two mode words are text. Backup and restore paths stay in the native encoding.
+fn run_offline_mode(arguments: &[OsString], home: Option<&Path>) -> Option<ExitCode> {
+    let [first, second, tail @ ..] = arguments else {
+        return None;
+    };
+    match [first.to_str()?, second.to_str()?] {
+        DATA_ERASE_MODE if tail.is_empty() => Some(run_data_erase_mode(home)),
+        DATABASE_BACKUPS_MODE if tail.len() <= 1 => {
+            Some(run_backup_listing(tail.first().map(Path::new), home))
         }
-        [first, second] | [first, second, _]
-            if first == DATABASE_BACKUPS_MODE[0] && second == DATABASE_BACKUPS_MODE[1] =>
-        {
-            run_backup_listing(arguments.get(2).map(Path::new), Some(home))
-        }
-        [first, second, rest @ ..]
-            if first == DATABASE_RESTORE_MODE[0] && second == DATABASE_RESTORE_MODE[1] =>
-        {
-            restore_from_folder(rest, Some(home))
-        }
-        _ => {
-            write_error_line(
-                "an isolated home is supported for offline erase, backup listing and restore",
-            );
-            ExitCode::FAILURE
-        }
+        DATABASE_RESTORE_MODE => Some(restore_from_folder(tail, home)),
+        _ => None,
     }
 }
 

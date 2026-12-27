@@ -36,43 +36,31 @@ pub(crate) fn register_config_methods(
     deps: ConfigMethodsDeps,
 ) -> Result<(), RegistrationError> {
     let deps = Arc::new(deps);
-    let reading = Arc::clone(&deps);
     let capability = Arc::new(tokio::sync::OnceCell::new());
-    let read_capability = Arc::clone(&capability);
-    registry.register::<DaemonConfigRead, _>(
-        move |_: EmptyPayload, _context: HandlerContext| {
-            let deps = Arc::clone(&reading);
-            let capability = Arc::clone(&read_capability);
-            async move {
-                let enforceable = capability
-                    .get_or_init(|| tool_memory_cap_enforceable(&deps.spawner))
-                    .await;
-                Ok(daemon_config_of(
-                    &deps,
-                    &deps.configuration.current(),
-                    *enforceable,
-                ))
-            }
-            .boxed()
-        },
-    )?;
-    registry.register::<DaemonConfigUpdate, _>(
-        move |request: DaemonConfigUpdateRequest, _context: HandlerContext| {
-            let deps = Arc::clone(&deps);
-            let capability = Arc::clone(&capability);
-            async move {
-                let enforceable = capability
-                    .get_or_init(|| tool_memory_cap_enforceable(&deps.spawner))
-                    .await;
-                let configuration = deps
-                    .configuration
-                    .update(ConfigurationChange::Setting(&request))
-                    .await?;
-                Ok(daemon_config_of(&deps, &configuration, *enforceable))
-            }
-            .boxed()
-        },
-    )
+    let answer = move |change: Option<DaemonConfigUpdateRequest>| {
+        let deps = Arc::clone(&deps);
+        let capability = Arc::clone(&capability);
+        async move {
+            let enforceable = capability
+                .get_or_init(|| tool_memory_cap_enforceable(&deps.spawner))
+                .await;
+            let configuration = match change {
+                None => deps.configuration.current(),
+                Some(request) => {
+                    deps.configuration
+                        .update(ConfigurationChange::Setting(request))
+                        .await?
+                }
+            };
+            Ok::<_, HandlerError>(daemon_config_of(&deps, &configuration, *enforceable))
+        }
+        .boxed()
+    };
+    let read = answer.clone();
+    registry
+        .register::<DaemonConfigRead, _>(move |_: EmptyPayload, _: HandlerContext| read(None))?;
+    registry
+        .register::<DaemonConfigUpdate, _>(move |request, _: HandlerContext| answer(Some(request)))
 }
 
 impl From<ConfigurationError> for HandlerError {

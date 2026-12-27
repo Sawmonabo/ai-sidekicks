@@ -71,10 +71,10 @@ pub(crate) struct DaemonConfiguration {
 }
 
 /// One value an update changes: a configuration setting or a retention bound.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ConfigurationChange<'change> {
+#[derive(Debug)]
+pub(crate) enum ConfigurationChange {
     /// A setting from `daemon.config.update`.
-    Setting(&'change DaemonConfigUpdateRequest),
+    Setting(DaemonConfigUpdateRequest),
     /// A bound from `daemon.retention.update`.
     Bound(DaemonRetentionUpdateRequest),
 }
@@ -110,11 +110,7 @@ impl ConfigurationStore {
         writer: Arc<DatabaseWriter>,
         reads: Arc<DatabaseReadPool>,
     ) -> Result<Self, ConfigurationError> {
-        let configuration = reads
-            .read(ReadLength::Short, |connection| {
-                read_configuration(connection)
-            })
-            .await?;
+        let configuration = reads.read(ReadLength::Short, read_configuration).await?;
         Ok(Self {
             writer,
             reads,
@@ -137,10 +133,11 @@ impl ConfigurationStore {
     /// published. Fails when the write is not kept; nothing is published then.
     pub(crate) async fn update(
         &self,
-        change: ConfigurationChange<'_>,
+        change: ConfigurationChange,
     ) -> Result<DaemonConfiguration, ConfigurationError> {
-        let (column, value) = column_value_of(change);
         let _update = self.update_lock.lock().await;
+        let mut configuration = self.current();
+        let (column, value) = apply_change(&mut configuration, change);
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Owned(format!(
@@ -150,9 +147,8 @@ impl ConfigurationStore {
                 expected_row_count: Some(1),
             }])
             .await?;
-        self.current
-            .send_modify(|configuration| apply_change(configuration, change));
-        Ok(self.current())
+        self.current.send_replace(configuration.clone());
+        Ok(configuration)
     }
 }
 
@@ -250,8 +246,11 @@ where
     }
 }
 
-// The column a change writes and the value it writes there.
-fn column_value_of(change: ConfigurationChange<'_>) -> (&'static str, Value) {
+// Prepare the next watch value and its single column write together, before publishing either.
+fn apply_change(
+    configuration: &mut DaemonConfiguration,
+    change: ConfigurationChange,
+) -> (&'static str, Value) {
     fn integer(value: u64) -> Value {
         Value::Integer(i64::try_from(value).expect("a safe integer fits an i64"))
     }
@@ -260,93 +259,70 @@ fn column_value_of(change: ConfigurationChange<'_>) -> (&'static str, Value) {
     }
     match change {
         ConfigurationChange::Bound(DaemonRetentionUpdateRequest::KeepDiagnosticLogsDays(days)) => {
+            configuration.retention.keep_diagnostic_logs_days = days;
             ("keep_diagnostic_logs_days", integer(days.get()))
         }
         ConfigurationChange::Bound(DaemonRetentionUpdateRequest::KeepSessionsDays(days)) => {
+            configuration.retention.keep_sessions_days = days;
             ("keep_sessions_days", integer(days.get()))
         }
         ConfigurationChange::Setting(setting) => match setting {
             DaemonConfigUpdateRequest::WorkflowListenerPort(port) => {
-                ("workflow_listener_port", integer(u64::from(port.get())))
-            }
-            DaemonConfigUpdateRequest::RunTimeLimitMinutes(minutes) => (
-                "run_time_limit_minutes",
-                optional(minutes.map(|minutes| u64::from(minutes.get()))),
-            ),
-            DaemonConfigUpdateRequest::WorkflowChainAskAfterRuns(runs) => (
-                "workflow_chain_ask_after_runs",
-                optional(runs.map(|runs| u64::from(runs.get()))),
-            ),
-            DaemonConfigUpdateRequest::MaxStepsPerTurn(steps) => {
-                ("max_steps_per_turn", optional(steps.map(SafeInt::get)))
-            }
-            DaemonConfigUpdateRequest::SpendLimitUsdMicros(limit) => (
-                "spend_limit_usd_micros",
-                optional(limit.map(|limit| limit.0.get())),
-            ),
-            DaemonConfigUpdateRequest::TokensPerRun(tokens) => (
-                "tokens_per_run",
-                optional(tokens.map(|tokens| tokens.0.get())),
-            ),
-            DaemonConfigUpdateRequest::ToolMemoryCapBytes(bytes) => {
-                ("tool_memory_cap_bytes", optional(bytes.map(SafeInt::get)))
-            }
-            DaemonConfigUpdateRequest::PackageCacheLimitBytes(bytes) => (
-                "package_cache_limit_bytes",
-                optional(bytes.map(SafeInt::get)),
-            ),
-            DaemonConfigUpdateRequest::RecordTraces(is_on) => {
-                ("record_traces", Value::Integer(i64::from(*is_on)))
-            }
-            DaemonConfigUpdateRequest::RecordProviderMessages(is_on) => (
-                "record_provider_messages",
-                Value::Integer(i64::from(*is_on)),
-            ),
-        },
-    }
-}
-
-// The configuration with `change` made, as its committed write left the row.
-fn apply_change(configuration: &mut DaemonConfiguration, change: ConfigurationChange<'_>) {
-    match change {
-        ConfigurationChange::Bound(DaemonRetentionUpdateRequest::KeepDiagnosticLogsDays(days)) => {
-            configuration.retention.keep_diagnostic_logs_days = days;
-        }
-        ConfigurationChange::Bound(DaemonRetentionUpdateRequest::KeepSessionsDays(days)) => {
-            configuration.retention.keep_sessions_days = days;
-        }
-        ConfigurationChange::Setting(setting) => match setting {
-            DaemonConfigUpdateRequest::WorkflowListenerPort(port) => {
-                configuration.workflow_listener_port = *port;
+                configuration.workflow_listener_port = port;
                 configuration.workflow_listener_revision =
                     configuration.workflow_listener_revision.wrapping_add(1);
+                ("workflow_listener_port", integer(u64::from(port.get())))
             }
             DaemonConfigUpdateRequest::RunTimeLimitMinutes(minutes) => {
-                configuration.run_time_limit_minutes = *minutes;
+                configuration.run_time_limit_minutes = minutes;
+                (
+                    "run_time_limit_minutes",
+                    optional(minutes.map(|minutes| u64::from(minutes.get()))),
+                )
             }
             DaemonConfigUpdateRequest::WorkflowChainAskAfterRuns(runs) => {
-                configuration.workflow_chain_ask_after_runs = *runs;
+                configuration.workflow_chain_ask_after_runs = runs;
+                (
+                    "workflow_chain_ask_after_runs",
+                    optional(runs.map(|runs| u64::from(runs.get()))),
+                )
             }
             DaemonConfigUpdateRequest::MaxStepsPerTurn(steps) => {
-                configuration.max_steps_per_turn = *steps;
+                configuration.max_steps_per_turn = steps;
+                ("max_steps_per_turn", optional(steps.map(SafeInt::get)))
             }
             DaemonConfigUpdateRequest::SpendLimitUsdMicros(limit) => {
-                configuration.spend_limit_usd_micros = *limit;
+                configuration.spend_limit_usd_micros = limit;
+                (
+                    "spend_limit_usd_micros",
+                    optional(limit.map(|limit| limit.0.get())),
+                )
             }
             DaemonConfigUpdateRequest::TokensPerRun(tokens) => {
-                configuration.tokens_per_run = *tokens;
+                configuration.tokens_per_run = tokens;
+                (
+                    "tokens_per_run",
+                    optional(tokens.map(|tokens| tokens.0.get())),
+                )
             }
             DaemonConfigUpdateRequest::ToolMemoryCapBytes(bytes) => {
-                configuration.tool_memory_cap_bytes = *bytes;
+                configuration.tool_memory_cap_bytes = bytes;
+                ("tool_memory_cap_bytes", optional(bytes.map(SafeInt::get)))
             }
             DaemonConfigUpdateRequest::PackageCacheLimitBytes(bytes) => {
-                configuration.package_cache_limit_bytes = *bytes;
+                configuration.package_cache_limit_bytes = bytes;
+                (
+                    "package_cache_limit_bytes",
+                    optional(bytes.map(SafeInt::get)),
+                )
             }
             DaemonConfigUpdateRequest::RecordTraces(is_on) => {
-                configuration.record_traces = *is_on;
+                configuration.record_traces = is_on;
+                ("record_traces", Value::Integer(i64::from(is_on)))
             }
             DaemonConfigUpdateRequest::RecordProviderMessages(is_on) => {
-                configuration.record_provider_messages = *is_on;
+                configuration.record_provider_messages = is_on;
+                ("record_provider_messages", Value::Integer(i64::from(is_on)))
             }
         },
     }
@@ -390,7 +366,7 @@ mod tests {
             .expect("the configuration store opens");
         configuration
             .update(ConfigurationChange::Setting(
-                &DaemonConfigUpdateRequest::TokensPerRun(Some(tokens(500_000))),
+                DaemonConfigUpdateRequest::TokensPerRun(Some(tokens(500_000))),
             ))
             .await
             .expect("the configuration's limit is kept");
