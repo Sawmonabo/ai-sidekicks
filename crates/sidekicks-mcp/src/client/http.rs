@@ -38,7 +38,9 @@ use reqwest::header::{
     WWW_AUTHENTICATE,
 };
 use reqwest::{Method, StatusCode};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage, ServerResult,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::{BoxedSseResponse, ExponentialBackoff};
 use rmcp::transport::common::http_header::{
@@ -56,6 +58,7 @@ use sidekicks_std::outbound_http::{
     BEARER_AUTHORIZATION_SCHEME, CappedBodyError, SseEventSizeLimiter, read_auth_param,
     read_capped_body,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::client::connection::{
     McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
@@ -153,6 +156,7 @@ pub(super) struct McpHttpClient {
     http: reqwest::Client,
     authorizer: Arc<dyn McpRequestAuthorizer>,
     raw: RawReplyCopy,
+    closing: CancellationToken,
     /// The streams cut past the size bound after an event id, whose resumes are refused: one
     /// entry per such cut on the connection, kept for its life.
     cut_streams: Arc<Mutex<HashSet<CutStream>>>,
@@ -217,6 +221,7 @@ impl McpServerConnection {
             http: scope.http.clone(),
             authorizer,
             raw: raw.clone(),
+            closing: start.closing.clone(),
             cut_streams: Arc::default(),
             dpop_nonce: Arc::default(),
         };
@@ -233,6 +238,30 @@ impl McpServerConnection {
 }
 
 impl McpHttpClient {
+    // rmcp consumes a replacement handshake inside its HTTP worker. Use its own reader
+    // for both JSON and SSE, then check the raw capabilities before returning the reply.
+    async fn check_initialize(
+        &self,
+        raw: &RawReplyCopy,
+        response: StreamableHttpPostResponse,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<McpHttpError>> {
+        let (message, session) = response.expect_initialized::<McpHttpError>().await?;
+        if matches!(message, ServerJsonRpcMessage::Error(_)) {
+            return Ok(StreamableHttpPostResponse::Json(message, session));
+        }
+        if let ServerJsonRpcMessage::Response(reply) = &message
+            && let ServerResult::InitializeResult(info) = &reply.result
+            && let Some(tasks) = raw.initialized_tasks(&info.protocol_version)
+            && self.raw.accept_http_initialize(&tasks)
+        {
+            return Ok(StreamableHttpPostResponse::Json(message, session));
+        }
+        self.closing.cancel();
+        Err(StreamableHttpError::UnexpectedServerResponse(
+            Cow::Borrowed("the tool server's handshake does not match the connection"),
+        ))
+    }
+
     /// Sends a request of `method` to `uri` with the transport's and the authorizer's headers,
     /// `finish` adding its own; keeps the `DPoP` nonce the response carries, and sends the request
     /// once more when the server answers it with a 401 asking for that nonce, or with another 401
@@ -310,11 +339,12 @@ impl McpHttpClient {
     fn events(
         &self,
         response: reqwest::Response,
+        raw: &RawReplyCopy,
         max_event_size: usize,
         session_id: Option<Arc<str>>,
         mut last_event_id: Option<String>,
     ) -> BoxedSseResponse {
-        let raw = self.raw.clone();
+        let raw = raw.clone();
         let cut_streams = Arc::clone(&self.cut_streams);
         let session_id = session_id.map(|session_id| session_id.as_ref().to_owned());
         let bytes = BoundedEventBytes {
@@ -391,6 +421,11 @@ impl StreamableHttpClient for McpHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        if self.closing.is_cancelled() {
+            return Err(StreamableHttpError::TransportChannelClosed);
+        }
+        let initialize = RawReplyCopy::for_initialize(&message);
+        let raw = initialize.as_ref().unwrap_or(&self.raw);
         declare_legacy_tasks(&mut message);
         let is_session_attached = session_id.is_some();
         let session_id_sent = session_id.clone();
@@ -451,7 +486,7 @@ impl StreamableHttpClient for McpHttpClient {
                 matches!(reply, ServerJsonRpcMessage::Error(_))
                     && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             }) {
-                self.raw.keep_text(&text);
+                raw.keep_text(&text);
                 return Ok(StreamableHttpPostResponse::Json(error, new_session_id));
             }
             if let Some(error) = status_error {
@@ -461,11 +496,12 @@ impl StreamableHttpClient for McpHttpClient {
                 format!("HTTP {status}"),
             )));
         }
-        match content_type.as_deref() {
+        let response = match content_type.as_deref() {
             Some(kind) if kind.starts_with(EVENT_STREAM_MIME_TYPE) => {
-                Ok(StreamableHttpPostResponse::Sse(
+                StreamableHttpPostResponse::Sse(
                     self.events(
                         response,
+                        raw,
                         max_sse_event_size,
                         new_session_id
                             .as_deref()
@@ -474,26 +510,32 @@ impl StreamableHttpClient for McpHttpClient {
                         None,
                     ),
                     new_session_id,
-                ))
+                )
             }
             Some(kind) if kind.starts_with(JSON_MIME_TYPE) => {
                 let body = read_capped_body(response, max_sse_event_size)
                     .await
                     .map_err(body_error)?;
                 let text = decode_inbound_json(&body);
-                self.raw.keep_text(&text);
+                raw.keep_text(&text);
                 match read_message(&text) {
-                    Some(reply) => Ok(StreamableHttpPostResponse::Json(reply, new_session_id)),
-                    None if !is_reply_awaited => Ok(StreamableHttpPostResponse::Accepted),
-                    None => Err(StreamableHttpError::UnexpectedServerResponse(
-                        Cow::Borrowed("the tool server's reply is no JSON-RPC message"),
-                    )),
+                    Some(reply) => StreamableHttpPostResponse::Json(reply, new_session_id),
+                    None if !is_reply_awaited => StreamableHttpPostResponse::Accepted,
+                    None => {
+                        return Err(StreamableHttpError::UnexpectedServerResponse(
+                            Cow::Borrowed("the tool server's reply is no JSON-RPC message"),
+                        ));
+                    }
                 }
             }
-            Some(_) | None if status.is_success() && !is_reply_awaited => {
-                Ok(StreamableHttpPostResponse::Accepted)
+            Some(_) | None if !is_reply_awaited => StreamableHttpPostResponse::Accepted,
+            Some(_) | None => {
+                return Err(StreamableHttpError::UnexpectedContentType(content_type));
             }
-            Some(_) | None => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+        };
+        match initialize {
+            Some(raw) => self.check_initialize(&raw, response).await,
+            None => Ok(response),
         }
     }
 
@@ -590,7 +632,13 @@ impl StreamableHttpClient for McpHttpClient {
         {
             return Err(StreamableHttpError::UnexpectedContentType(content_type));
         }
-        Ok(self.events(response, max_sse_event_size, session_id, last_event_id))
+        Ok(self.events(
+            response,
+            &self.raw,
+            max_sse_event_size,
+            session_id,
+            last_event_id,
+        ))
     }
 }
 

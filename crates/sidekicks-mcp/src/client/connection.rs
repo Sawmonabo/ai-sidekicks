@@ -25,7 +25,7 @@ use rmcp::model::{
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, MaybeSendFuture, NotificationContext,
-    RequestContext, RunningService, ServiceError, serve_client_with_lifecycle,
+    RequestContext, RunningService, ServiceError, serve_client_with_lifecycle_and_ct,
 };
 use rmcp::{ClientHandler, RoleClient};
 use serde::Deserialize as _;
@@ -52,9 +52,7 @@ use crate::client::calls::CallsInFlight;
 use crate::client::idle_window::ToolCallActivity;
 use crate::client::prompts::PromptWatchers;
 use crate::client::proxy::RouteLifetime;
-use crate::client::raw_copy::{
-    DetachedRequests, INITIALIZE_METHOD, RawCopyTransport, RawReplyCopy,
-};
+use crate::client::raw_copy::{DetachedRequests, RawCopyTransport, RawReplyCopy};
 use crate::client::requests::{McpRequestError, PageCursors, RequestWait, ServerRequests};
 use crate::client::stdio::{McpServerSandbox, StdioProcess};
 use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
@@ -161,6 +159,31 @@ pub(super) struct McpConnectionStart {
     tool_timeout: McpToolTimeout,
     process: Option<StdioProcess>,
     endpoint: Option<McpServerEndpoint>,
+    /// Shared with the service so the HTTP worker can retire a changed connection.
+    pub(super) closing: CancellationToken,
+}
+
+/// The handshake facts a transparent HTTP session renewal must preserve.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct InitializedTasks {
+    version: ProtocolVersion,
+    can_call: bool,
+    can_cancel: bool,
+}
+
+impl InitializedTasks {
+    pub(super) fn read(version: &ProtocolVersion, reply: &Value) -> Self {
+        let tasks = reply.pointer("/result/capabilities/tasks");
+        Self {
+            version: version.clone(),
+            can_call: tasks
+                .and_then(|tasks| tasks.pointer("/requests/tools/call"))
+                .is_some_and(Value::is_object),
+            can_cancel: tasks
+                .and_then(|tasks| tasks.get("cancel"))
+                .is_some_and(Value::is_object),
+        }
+    }
 }
 
 /// One open connection to a tool server.
@@ -252,6 +275,7 @@ impl McpConnectionStart {
         let startup_timeout = startup_timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
         Self {
             startup_timeout,
+            closing: CancellationToken::new(),
             // Tokio handles durations beyond the platform's representable clock range.
             startup_deadline: tokio::time::sleep(startup_timeout).deadline(),
             tool_timeout,
@@ -341,7 +365,7 @@ impl McpServerConnection {
         let tool_revision = Arc::new(AtomicU64::new(1));
         let calls = Arc::new(CallsInFlight::default());
         let activity = Arc::new(ToolCallActivity::new());
-        let closing = CancellationToken::new();
+        let closing = start.closing.clone();
         let detached = DetachedRequests::default();
         let handler = McpClientHandler {
             scope: scope.clone(),
@@ -351,7 +375,7 @@ impl McpServerConnection {
             closing: closing.clone(),
             detached: Arc::clone(&detached),
         };
-        let lifecycle = serve_client_with_lifecycle(
+        let lifecycle = serve_client_with_lifecycle_and_ct(
             handler,
             RawCopyTransport {
                 inner: transport,
@@ -362,6 +386,7 @@ impl McpServerConnection {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
                 legacy_version: Some(ProtocolVersion::V_2025_11_25),
             },
+            closing.clone(),
         );
         let service = match start.wait_for(lifecycle).await {
             Ok(Ok(service)) => service,
@@ -371,34 +396,23 @@ impl McpServerConnection {
             }
             Err(error) => return Err(start.end_failed_start(error).await),
         };
-        let initialize = raw.take_reply_to(INITIALIZE_METHOD);
-        let legacy = initialize
+        let info = service.peer().peer_info();
+        let initialized = info
             .as_ref()
-            .and_then(|reply| reply.pointer("/result/capabilities/tasks"));
-        let task_generation = match service.peer().peer_info() {
-            Some(info)
+            .and_then(|info| raw.initialized_tasks(&info.protocol_version));
+        let (task_generation, can_cancel_tasks) = match (info.as_ref(), initialized) {
+            (Some(info), None)
                 if info.protocol_version == ProtocolVersion::V_2026_07_28
-                    && initialize.is_none()
                     && info.capabilities.supports_tasks() =>
             {
-                Some(McpTaskGeneration::V2)
+                (Some(McpTaskGeneration::V2), true)
             }
-            Some(info)
-                if info.protocol_version == ProtocolVersion::V_2025_11_25
-                    && legacy
-                        .and_then(|tasks| tasks.pointer("/requests/tools/call"))
-                        .is_some_and(Value::is_object) =>
+            (Some(_), Some(tasks))
+                if tasks.version == ProtocolVersion::V_2025_11_25 && tasks.can_call =>
             {
-                Some(McpTaskGeneration::V1)
+                (Some(McpTaskGeneration::V1), tasks.can_cancel)
             }
-            _ => None,
-        };
-        let can_cancel_tasks = match task_generation {
-            Some(McpTaskGeneration::V2) => true,
-            Some(McpTaskGeneration::V1) => legacy
-                .and_then(|tasks| tasks.get("cancel"))
-                .is_some_and(Value::is_object),
-            None => false,
+            _ => (None, false),
         };
         let mut connection = Self {
             requests: ServerRequests {
@@ -425,7 +439,7 @@ impl McpServerConnection {
                 .await
                 .and_then(|result| result.map_err(McpConnectionError::Tools))
         {
-            connection.service.cancellation_token().cancel();
+            connection.closing.cancel();
             return Err(start.end_failed_start(error).await);
         }
         connection.endpoint = start.endpoint;
@@ -438,7 +452,6 @@ impl McpServerConnection {
     /// process is ended as [`StdioProcess::close`] says. Never fails.
     pub(crate) async fn close(&self) {
         self.closing.cancel();
-        self.service.cancellation_token().cancel();
         if let Some(process) = &self.process {
             process.close().await;
         }

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use futures::future::Either;
@@ -30,15 +30,17 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::OUTPUT_CHUNK_BYTES;
 use tokio::io::{AsyncRead, ReadBuf};
 
+use crate::client::connection::InitializedTasks;
+
 /// The method of the one request rmcp sends itself whose reply the client reads raw.
-pub(super) const INITIALIZE_METHOD: &str = "initialize";
+const INITIALIZE_METHOD: &str = "initialize";
 
 /// The replies the client reads raw, shared by a connection's transport and its calls.
 #[derive(Clone, Default)]
 pub(super) struct RawReplyCopy {
     replies: Arc<Mutex<RawReplies>>,
-    /// The HTTP worker needs the typed initialize request to establish its session.
-    has_http_worker: bool,
+    /// The HTTP worker may renew its session without another connection opening.
+    http_initialize: Option<Arc<OnceLock<InitializedTasks>>>,
 }
 
 #[derive(Default)]
@@ -81,9 +83,31 @@ impl RawReplyCopy {
     /// HTTP serializes the fallback handshake after its worker recognizes the request.
     pub(super) fn for_http() -> Self {
         Self {
-            has_http_worker: true,
+            http_initialize: Some(Arc::default()),
             ..Self::default()
         }
+    }
+
+    /// The worker reuses the initialize id. Only this POST may answer it, even if a
+    /// stream for the previous session is still active.
+    pub(super) fn for_initialize(message: &ClientJsonRpcMessage) -> Option<Self> {
+        let ClientJsonRpcMessage::Request(request) = message else {
+            return None;
+        };
+        if !matches!(request.request, ClientRequest::InitializeRequest(_)) {
+            return None;
+        }
+        let copy = Self::default();
+        copy.note_sent(message);
+        Some(copy)
+    }
+
+    /// Pin the original handshake and compare every replacement before rmcp can replay work.
+    pub(super) fn accept_http_initialize(&self, tasks: &InitializedTasks) -> bool {
+        let Some(original) = &self.http_initialize else {
+            return false;
+        };
+        original.get_or_init(|| tasks.clone()) == tasks
     }
 
     fn note_sent(&self, message: &ClientJsonRpcMessage) {
@@ -101,7 +125,9 @@ impl RawReplyCopy {
         };
         let method = if let ClientRequest::CustomRequest(custom) = &request.request {
             custom.method.as_str()
-        } else if matches!(request.request, ClientRequest::InitializeRequest(_)) {
+        } else if self.http_initialize.is_none()
+            && matches!(request.request, ClientRequest::InitializeRequest(_))
+        {
             INITIALIZE_METHOD
         } else if matches!(request.request, ClientRequest::CallToolRequest(_)) {
             "tools/call"
@@ -147,15 +173,19 @@ impl RawReplyCopy {
         replies.kept.remove(id).map(|(_, message)| message)
     }
 
-    /// The kept reply to the one request sent under `method`, taken out of the copy.
-    pub(super) fn take_reply_to(&self, method: &str) -> Option<Value> {
+    /// HTTP already checked the handshake. Stdio has just one initialize response.
+    pub(super) fn initialized_tasks(&self, version: &ProtocolVersion) -> Option<InitializedTasks> {
+        if let Some(original) = &self.http_initialize {
+            return original.get().cloned();
+        }
         let mut replies = lock(&self.replies);
         let id = replies
             .kept
             .iter()
-            .find(|(_, (kept_method, _))| kept_method == method)
+            .find(|(_, (kept_method, _))| kept_method == INITIALIZE_METHOD)
             .map(|(id, _)| id.clone())?;
-        replies.kept.remove(&id).map(|(_, message)| message)
+        let (_, reply) = replies.kept.remove(&id)?;
+        Some(InitializedTasks::read(version, &reply))
     }
 }
 
@@ -206,7 +236,7 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for RawCopyTransport<T> {
             return Either::Left(std::future::ready(Ok(())));
         }
         self.raw.note_sent(&item);
-        if !self.raw.has_http_worker {
+        if self.raw.http_initialize.is_none() {
             declare_legacy_tasks(&mut item);
         }
         Either::Right(self.inner.send(item))
