@@ -37,7 +37,7 @@ export interface LiveStepFollow {
  * How much of the canvas is left empty around the whole graph when it is fitted, as a fraction:
  * keeps the first and last node clear of the canvas's edge.
  */
-const RUN_GRAPH_FIT_PADDING = 0.12;
+export const RUN_GRAPH_FIT_PADDING = 0.12;
 
 /** The zoom the graph opens at when it opens placed on the live step: the nodes at their size. */
 const OPEN_ON_LIVE_STEP_ZOOM = 1;

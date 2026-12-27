@@ -430,7 +430,6 @@ export function WorkflowEditor(props: {
           run={comparing ? undefined : overlay?.run}
           runDocument={comparing ? undefined : overlay?.document}
           dirty={comparing ? undefined : overlay?.dirty}
-          sources={sources}
           startRun={
             control !== undefined || !runnable || panel !== undefined ? undefined : startRun
           }

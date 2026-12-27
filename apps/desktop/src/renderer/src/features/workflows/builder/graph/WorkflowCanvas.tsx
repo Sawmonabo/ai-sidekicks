@@ -2,9 +2,7 @@ import { useEditorKeys } from "../hooks/useEditorKeys.js";
 import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
-  ControlButton,
   getViewportForBounds,
-  Controls,
   MarkerType,
   MiniMap,
   Panel,
@@ -25,27 +23,24 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { GraphControls } from "../../canvas/GraphControls.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import { toolLabels } from "#renderer/lib/tool-labels.js";
-import { widestCompactCount } from "#renderer/lib/wire/figures.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { readWorkflowSelection } from "#renderer/services/workflow-input.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { tokenReference } from "#renderer/styles/tokens.js";
-import { kindOf } from "../../canvas/kinds.js";
+import { useRunTimesNow } from "../../hooks/useRunTimesNow.js";
 import { WORKFLOW_CANVAS_MEASURES } from "../../canvas/measures.js";
-import { deriveNodeBoxSize } from "../../canvas/node-box.js";
+import { StepBoxes } from "./step-box.js";
 import { ActionButton } from "../../components/ActionButton.js";
-import type { WorkflowReadSources } from "../../reading.js";
 import { useInViewMarks } from "../../runs/hooks/useInViewMarks.js";
-import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-views.js";
+import { flowingEdgeIds, runNodeReader } from "../../runs/page/graph/node-views.js";
 import type { PartialExecution } from "../../hooks/useWorkflowStart.js";
-import { nodeKindWords } from "../../words.js";
 import { workflowNodes } from "../../canvas/nodes.js";
 import { mcpToolLabels } from "../parameters.js";
 import type { VersionComparison } from "../versions/useVersions.js";
@@ -59,6 +54,8 @@ import {
   wireEdge,
   type Placement,
 } from "./connection.js";
+import { Connect } from "./Connect.js";
+import { Move } from "./Move.js";
 import { LinkEdge, type CanvasLink } from "./LinkEdge.js";
 import { KindLabel, Palette, KIND_DRAG_TYPE } from "./Palette.js";
 import { GRID, pasteSelection, selectionOf } from "./selection.js";
@@ -73,7 +70,6 @@ interface CanvasProps {
   readonly run: WorkflowRunReadResponse | undefined;
   readonly runDocument: WorkflowDocument | undefined;
   readonly dirty: ReadonlySet<WorkflowNodeId> | undefined;
-  readonly sources: WorkflowReadSources;
   readonly startRun: ((execution: PartialExecution) => void) | undefined;
 }
 type Box = StepBox | CanvasNote;
@@ -90,7 +86,6 @@ export function WorkflowCanvas({
   run,
   runDocument,
   dirty,
-  sources,
   startRun,
   askSave,
 }: CanvasProps): React.JSX.Element {
@@ -109,19 +104,39 @@ export function WorkflowCanvas({
   const root = useRef<HTMLDivElement>(null);
   const mark = useInViewMarks();
   const cards = useDrawOverlayScrollbar<HTMLDivElement>();
+  const actions = useDrawOverlayScrollbar<HTMLDivElement>();
   const flow = useReactFlow<Box, CanvasLink>();
   const locale = useClockLocale();
-  const countFigure = useMemo(() => widestCompactCount(), []);
   const nodes = workflowNodes(document);
-  const status =
-    run === undefined ? [] : runGraphNodeViews(nodes, run.steps, sources.clock.now(), locale);
-  const views = new Map(status.map((view) => [view.node.id, view]));
-  const flowing =
-    runDocument === undefined || run === undefined
-      ? new Set<string>()
-      : flowingEdgeIds(runDocument, run.steps);
-  const previousEdges = new Map(runDocument?.edges.map((edge) => [edge.id, edge]));
-  const counts = new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount]));
+  const steps = run?.steps;
+  const nowMs = useRunTimesNow({
+    drawn: [steps],
+    isTicking: false,
+    namesDays: steps?.some((step) => step.resumeAt !== undefined) === true,
+    isPartOfDayShown: false,
+  });
+  const readRun = useMemo(
+    () =>
+      runDocument === undefined || steps === undefined
+        ? undefined
+        : runNodeReader(runDocument, steps, nowMs, locale),
+    [runDocument, steps, nowMs, locale],
+  );
+  const flowing = useMemo(
+    () =>
+      runDocument === undefined || steps === undefined
+        ? new Set<string>()
+        : flowingEdgeIds(runDocument, steps),
+    [runDocument, steps],
+  );
+  const previousEdges = useMemo(
+    () => new Map(runDocument?.edges.map((edge) => [edge.id, edge])),
+    [runDocument],
+  );
+  const counts = useMemo(
+    () => new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount])),
+    [run?.edgeItemCounts],
+  );
   const catalog = editing.callbackTools.state;
   const callbackTools = useMemo(
     () => toolLabels(catalog.kind === "loaded" ? catalog.value : []),
@@ -138,6 +153,12 @@ export function WorkflowCanvas({
     }
     return labels;
   }, [inventory]);
+  const selectedLink =
+    editable && selection.size === 0 && links.size === 1
+      ? document.edges.find((edge) => links.has(edge.id))
+      : undefined;
+  const source =
+    selectedLink === undefined ? selected : nodes.find((node) => node.id === selectedLink.source);
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
   const unresolvedPackages = useMemo(
     () => new Set(editing.saved?.packageWarnings.map((warning) => warning.nodeId)),
@@ -147,60 +168,42 @@ export function WorkflowCanvas({
     () => new Set(editing.issues.flatMap((issue) => issue.nodeIds)),
     [editing.issues],
   );
-  const boxes: Box[] = nodes.map((node) => {
-    const versionMark = comparison?.pairs.get(node.id)?.mark;
-    const kind = kindOf(kinds, node);
-    const handles = graph.nodeHandles[node.id];
-    const view = views.get(node.id);
-    const stale = dirty?.has(node.id) === true && view !== undefined && view.status !== "pending";
-    const size = deriveNodeBoxSize({
-      kindWords: kind?.displayName ?? nodeKindWords(node.kind),
-      countFigure,
-      handles,
-      hasExtraLine: view?.errorLine !== undefined || view?.resumeFigure !== undefined,
-    });
-    return {
-      id: node.id,
-      type: "step",
-      ...size,
-      measured: size,
+  const rename = useLatestRef<NonNullable<StepBox["data"]["rename"]>>((node, name) => {
+    if (!editable || !nodes.includes(node)) return;
+    change(replaceNode(document, { ...node, name }), `Renamed ${node.name} to ${name}`);
+  });
+  const agents = editing.agents;
+  const stepBoxes = useMemo(
+    () =>
+      new StepBoxes(
+        kinds,
+        {
+          agents,
+          callbackTools,
+          servers,
+          ...(editable
+            ? {
+                rename: (node: StepBox["data"]["node"], name: string) => rename.current(node, name),
+              }
+            : {}),
+        },
+        readRun,
+      ),
+    [agents, callbackTools, servers, kinds, editable, rename, readRun],
+  );
+  const boxes: Box[] = nodes.map((node) =>
+    stepBoxes.read(node, {
+      handles: graph.nodeHandles[node.id],
+      stale: dirty?.has(node.id) === true,
+      selected: comparison === undefined ? selection.has(node.id) : comparison.selected === node.id,
+      versionMark: comparison?.pairs.get(node.id)?.mark,
       dragging: moving.has(node.id),
       position: moving.get(node.id) ?? layout?.nodes[node.id] ?? { x: 0, y: 0 },
-      selected: comparison === undefined ? selection.has(node.id) : comparison.selected === node.id,
-      ...(versionMark === undefined
-        ? {}
-        : { className: `meridian-workflow-version-${versionMark.toLowerCase()}` }),
-      ariaLabel: [
-        view?.accessibleName ?? node.name,
-        stale && "Stale",
-        versionMark,
-        editable && invalid.has(node.id) && "Needs attention",
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      data: {
-        node,
-        kind,
-        handles,
-        invalid: editable && invalid.has(node.id),
-        packagesNotLocked: editable && unresolvedPackages.has(node.id),
-        agents: editing.agents,
-        callbackTools,
-        servers,
-        view,
-        stale,
-        pinned: document.pinData?.[node.id] !== undefined,
-        ...(versionMark === undefined ? {} : { versionMark }),
-        ...(editable
-          ? {
-              rename: (name: string) => {
-                change(replaceNode(document, { ...node, name }), `Renamed ${node.name} to ${name}`);
-              },
-            }
-          : {}),
-      },
-    };
-  });
+      invalid: editable && invalid.has(node.id),
+      packagesNotLocked: editable && unresolvedPackages.has(node.id),
+      pinned: document.pinData?.[node.id] !== undefined,
+    }),
+  );
   for (const note of layout?.notes ?? [])
     boxes.push({
       id: note.id,
@@ -294,9 +297,17 @@ export function WorkflowCanvas({
       }),
     );
   });
+  const inspectedPosition = inspectedId === undefined ? undefined : layout?.nodes[inspectedId];
   useLayoutEffect(() => {
     if (inspectedId !== undefined && viewportInitialized) reveal(inspectedId);
-  }, [inspectedId, viewportInitialized, canvasWidth, canvasHeight]);
+  }, [
+    inspectedId,
+    inspectedPosition?.x,
+    inspectedPosition?.y,
+    viewportInitialized,
+    canvasWidth,
+    canvasHeight,
+  ]);
   const edges: CanvasLink[] = [];
   for (const edge of document.edges) {
     const { input, output } = connectionPorts(graph, edge);
@@ -396,16 +407,17 @@ export function WorkflowCanvas({
       report(error instanceof Error ? error.message : "Couldn’t add this node.");
     }
   }
-  function connect(link: Connection, replace?: string): void {
+  function connect(link: Connection, replace?: string): boolean {
     const edge = wireEdge(link, replace ?? newConnection.current ?? crypto.randomUUID());
     newConnection.current = undefined;
     const issue = connectionIssue(graph, edge);
     setReason(issue);
-    if (issue !== undefined) return;
+    if (issue !== undefined) return false;
     change(
       { ...document, edges: [...document.edges.filter((row) => row.id !== replace), edge] },
       "Connected nodes",
     );
+    return true;
   }
   function paste(source: string | WorkflowDraftDocument): void {
     try {
@@ -428,6 +440,14 @@ export function WorkflowCanvas({
     }
     const notes = layout?.notes?.map((note) => ({ ...note, ...positions.get(note.id) })) ?? [];
     change({ ...document, layout: { ...layout, nodes: points, notes } });
+  }
+  function nudge(ids: ReadonlySet<string>, x: number, y: number): void {
+    const positions = new Map<string, WorkflowCanvasPoint>();
+    for (const box of boxes) {
+      if (ids.has(box.id))
+        positions.set(box.id, { x: box.position.x + GRID * x, y: box.position.y + GRID * y });
+    }
+    if (positions.size > 0) move(positions);
   }
   function onNodesChange(changes: NodeChange<Box>[]): void {
     if (!editable) return;
@@ -491,11 +511,7 @@ export function WorkflowCanvas({
     const id = focused.getAttribute("data-id");
     const box = boxes.find((box) => box.id === id);
     if (box === undefined) return undefined;
-    return () => {
-      move(
-        new Map([[box.id, { x: box.position.x + GRID * act.x, y: box.position.y + GRID * act.y }]]),
-      );
-    };
+    return () => nudge(new Set([box.id]), act.x, act.y);
   });
   return (
     <>
@@ -656,13 +672,11 @@ export function WorkflowCanvas({
             colorMode="light"
           >
             <Background gap={GRID / 2} />
-            <Controls showInteractive={false} fitViewOptions={FIT_OPTIONS}>
-              {editable && (
-                <HoverLabel text="Add a note" textRole="name" side="right">
-                  <ControlButton
-                    type="button"
-                    className="meridian-workflow-add-note"
-                    onClick={() => {
+            <GraphControls
+              fit={FIT_OPTIONS}
+              addNote={
+                editable
+                  ? () => {
                       const id = crypto.randomUUID();
                       const note = {
                         id,
@@ -683,80 +697,103 @@ export function WorkflowCanvas({
                         "Added a note",
                       );
                       select([id]);
-                    }}
-                  >
-                    <Glyph name="artifact" />
-                  </ControlButton>
-                </HoverLabel>
-              )}
-            </Controls>
+                    }
+                  : undefined
+              }
+            />
             {boxes.length > 0 && <MiniMap pannable zoomable />}
-            {selected !== undefined && (
+            {editable && (selection.size > 0 || selectedLink !== undefined) && (
               <Panel position="top-center" className="meridian-workflow-selection">
-                <div className="meridian-workflow-line">
-                  {!editing.isSelectionToolOnly && (
-                    <>
-                      <ActionButton
-                        tone="raised"
-                        disabled={startRun === undefined}
-                        onClick={() => {
-                          startRun?.({
-                            scope: "node",
-                            nodeId: selected.id,
-                            ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
-                          });
-                        }}
-                      >
-                        Run this node
-                      </ActionButton>
-                      <ActionButton
-                        tone="raised"
-                        disabled={startRun === undefined}
-                        onClick={() => {
-                          startRun?.({
-                            scope: "fromHere",
-                            nodeId: selected.id,
-                            ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
-                          });
-                        }}
-                      >
-                        Run from here
-                      </ActionButton>
-                    </>
-                  )}
-                  {trigger?.id !== selected.id && (
-                    <ActionButton
-                      tone="raised"
-                      onClick={() => {
-                        paste(selectionOf(document, new Set([selected.id])));
+                <div ref={actions} className="meridian-workflow-line nowheel">
+                  {selection.size > 0 && <Move nudge={(x, y) => nudge(selection, x, y)} />}
+                  {source !== undefined && (
+                    <Connect
+                      key={selectedLink?.id ?? source.id}
+                      source={source}
+                      {...(selectedLink ? { replace: selectedLink } : {})}
+                      nodes={nodes}
+                      graph={graph}
+                      connect={connect}
+                      add={(connection) => {
+                        setReason(undefined);
+                        setPlacement({ point: center(), connection });
                       }}
-                    >
-                      Duplicate
-                    </ActionButton>
+                    />
                   )}
-                  {!editing.inspectorOpen && (
+                  {selected === undefined ? (
+                    <ActionButton tone="raised" onClick={editing.deleteSelection}>
+                      Delete
+                    </ActionButton>
+                  ) : (
                     <>
-                      <ActionButton
-                        tone="raised"
-                        onClick={() => {
-                          change(
-                            replaceNode(document, { ...selected, disabled: !selected.disabled }),
-                          );
-                        }}
-                      >
-                        {selected.disabled ? "Enable" : "Disable"}
-                      </ActionButton>
-                      <ActionButton
-                        tone="raised"
-                        onClick={() => {
-                          editing.setInspectorOpen(true);
-                        }}
-                      >
-                        Open inspector
-                      </ActionButton>
-                      <ActionButton tone="raised" onClick={editing.deleteSelection}>
-                        Delete
-                      </ActionButton>
+                      {!editing.isSelectionToolOnly && (
+                        <>
+                          <ActionButton
+                            tone="raised"
+                            disabled={startRun === undefined}
+                            onClick={() => {
+                              startRun?.({
+                                scope: "node",
+                                nodeId: selected.id,
+                                ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
+                              });
+                            }}
+                          >
+                            Run this node
+                          </ActionButton>
+                          <ActionButton
+                            tone="raised"
+                            disabled={startRun === undefined}
+                            onClick={() => {
+                              startRun?.({
+                                scope: "fromHere",
+                                nodeId: selected.id,
+                                ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
+                              });
+                            }}
+                          >
+                            Run from here
+                          </ActionButton>
+                        </>
+                      )}
+                      {trigger?.id !== selected.id && (
+                        <ActionButton
+                          tone="raised"
+                          onClick={() => {
+                            paste(selectionOf(document, new Set([selected.id])));
+                          }}
+                        >
+                          Duplicate
+                        </ActionButton>
+                      )}
+                      {!editing.inspectorOpen && (
+                        <>
+                          <ActionButton
+                            tone="raised"
+                            onClick={() => {
+                              change(
+                                replaceNode(document, {
+                                  ...selected,
+                                  disabled: !selected.disabled,
+                                }),
+                              );
+                            }}
+                          >
+                            {selected.disabled ? "Enable" : "Disable"}
+                          </ActionButton>
+                          <ActionButton
+                            tone="raised"
+                            onClick={() => {
+                              editing.setInspectorOpen(true);
+                            }}
+                          >
+                            Open inspector
+                          </ActionButton>
+                          <ActionButton tone="raised" onClick={editing.deleteSelection}>
+                            Delete
+                          </ActionButton>
+                        </>
+                      )}
                     </>
                   )}
                 </div>

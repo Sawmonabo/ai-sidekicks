@@ -1,3 +1,4 @@
+import { ATTACHED_TOOL } from "../../graph/node-views.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
@@ -11,6 +12,7 @@ import {
 
 /** The inspected execution's state and a choice of passes and attempts when the node ran again. */
 export function StepExecution(props: {
+  readonly attached: boolean;
   readonly picked: NodePass | undefined;
   readonly passes: readonly NodePass[];
   readonly onSelectExecution: (index: number) => void;
@@ -19,7 +21,11 @@ export function StepExecution(props: {
   const step = picked?.step;
   return (
     <>
-      {step === undefined ? <Chip label="Not reached" /> : <StepStateChip step={step} />}
+      {step === undefined ? (
+        <Chip label={props.attached ? ATTACHED_TOOL : "Not reached"} />
+      ) : (
+        <StepStateChip step={step} />
+      )}
       {passes.length > 1 && picked !== undefined ? (
         <select
           className="meridian-workflow-step__execution"

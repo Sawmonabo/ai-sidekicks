@@ -213,34 +213,19 @@
   max-inline-size: calc(100% - 2 * var(--meridian-space-4));
 }
 .meridian-workflow-selection .meridian-workflow-line {
-  justify-content: center;
+  padding: var(--meridian-space-1);
+  flex-wrap: nowrap;
+  justify-content: safe center;
+  overflow-x: auto;
 }
-.meridian-workflow-drawing :is(.react-flow__controls, .react-flow__minimap) {
+.meridian-workflow-selection .meridian-action-button {
+  flex: none;
+}
+.meridian-workflow-drawing .react-flow__minimap {
   overflow: hidden;
   background: var(--meridian-surface-raised);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
-}
-.meridian-workflow-drawing .react-flow__controls-button {
-  inline-size: var(--meridian-space-6);
-  block-size: var(--meridian-space-6);
-  padding: var(--meridian-space-1);
-  background: transparent;
-  color: var(--meridian-text-muted);
-  border: 0;
-  cursor: pointer;
-  outline-offset: calc(-1 * var(--meridian-space-1));
-}
-.meridian-workflow-drawing .react-flow__controls-button:hover:enabled {
-  background: var(--meridian-surface-sunken);
-  color: var(--meridian-text);
-}
-.meridian-workflow-drawing .react-flow__controls-button:disabled {
-  color: var(--meridian-text-faint);
-  cursor: default;
-}
-.meridian-workflow-drawing .meridian-workflow-add-note svg {
-  fill: none;
 }
 .meridian-workflow-drawing .react-flow__attribution a {
   color: var(--meridian-text-muted);
@@ -265,15 +250,19 @@
   z-index: 1;
 }
 .meridian-workflow-midpoint button {
+  display: inline-grid;
+  place-items: center;
   background: var(--meridian-surface-raised);
   border-radius: var(--meridian-radius-sm);
   color: var(--meridian-text);
   cursor: pointer;
   border: 1px solid var(--meridian-edge-strong);
 }
-.meridian-workflow-midpoint:not(:is(:hover, :focus-within, [data-selected="true"]))
-  button:last-child {
-  opacity: 0;
+@media (pointer: fine) {
+  .meridian-workflow-midpoint:not(:is(:hover, :focus-within, [data-selected="true"]))
+    button:last-child {
+    opacity: 0;
+  }
 }
 .meridian-workflow-node {
   position: relative;

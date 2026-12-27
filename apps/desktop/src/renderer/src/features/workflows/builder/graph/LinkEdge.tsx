@@ -6,6 +6,8 @@ import {
   type EdgeProps,
 } from "@xyflow/react";
 import type { WorkflowCanvasPoint } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { ItemCount } from "../../canvas/ItemCount.js";
 
 /** A link's midpoint can open the palette and insert one intervening node. */
@@ -52,18 +54,21 @@ export function LinkEdge(props: EdgeProps<CanvasLink>): React.JSX.Element {
             data-selected={props.selected}
           >
             {data.count !== undefined && <ItemCount count={data.count} />}
-            <button
-              type="button"
-              aria-label="Insert node"
-              onClick={() => {
-                data.split({ x, y });
-              }}
-            >
-              +
-            </button>
-            <button type="button" aria-label="Delete connection" onClick={data.remove}>
-              ×
-            </button>
+            <HoverLabel text="Insert node" textRole="name">
+              <button
+                type="button"
+                onClick={() => {
+                  data.split({ x, y });
+                }}
+              >
+                <Glyph name="plus" />
+              </button>
+            </HoverLabel>
+            <HoverLabel text="Delete connection" textRole="name">
+              <button type="button" onClick={data.remove}>
+                <Glyph name="trash" />
+              </button>
+            </HoverLabel>
           </div>
         </EdgeLabelRenderer>
       )}

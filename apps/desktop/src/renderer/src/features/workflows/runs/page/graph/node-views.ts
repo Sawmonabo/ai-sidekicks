@@ -8,6 +8,7 @@ import type {
   WorkflowDocument,
   WorkflowNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { attachedToolIds } from "#renderer/features/workflows/canvas/nodes.js";
 import { parseWorkflowHandle } from "@ai-sidekicks/contracts/workflow/definition/handle-parsing";
 import type {
   WorkflowStepStatus,
@@ -28,8 +29,8 @@ import {
 /** One node as the run draws it: its own document fields and the state of its latest step. */
 export interface RunGraphNodeView {
   readonly node: WorkflowNode;
-  /** The latest step's status; a node with no step yet is `pending`, which reads `Idle`. */
-  readonly status: WorkflowStepStatus;
+  /** An attached tool outside the main flow has no pending execution. */
+  readonly status: WorkflowStepStatus | "attached";
   /** What a waiting step waits on; absent on every other state. */
   readonly waitCause: WorkflowWaitCause | undefined;
   /** True only on a step waiting on a person, the one state whose ring is amber. */
@@ -56,18 +57,22 @@ export interface RunGraphNodeView {
   readonly accessibleName: string;
 }
 
+/** An attached tool can be called by another step without running independently. */
+export const ATTACHED_TOOL = "Attached tool";
+
 /** The words a node's resume instant follows, on the box and in its accessible name. */
 export const RUN_GRAPH_RESUME_WORDS = "Resumes at";
 
 /** Each node shows its latest execution, even while the builder is editing its name. */
-export function runGraphNodeViews(
-  nodes: readonly WorkflowNode[],
+export function runNodeReader(
+  document: WorkflowDocument,
   steps: readonly WorkflowStep[],
   nowMs: number,
   locale: string,
-): readonly RunGraphNodeView[] {
+): (node: WorkflowNode) => RunGraphNodeView {
   const latest = latestStepByNode(steps);
-  return nodes.map((node) => nodeView(node, latest.get(node.id), nowMs, locale));
+  const attached = attachedToolIds(document.trigger.id, document.edges);
+  return (node) => nodeView(node, latest.get(node.id), attached.has(node.id), nowMs, locale);
 }
 
 /**
@@ -106,17 +111,20 @@ export function latestStepByNode(steps: readonly WorkflowStep[]): Map<string, Wo
 function nodeView(
   node: WorkflowNode,
   step: WorkflowStep | undefined,
+  attached: boolean,
   nowMs: number,
   locale: string,
 ): RunGraphNodeView {
-  const status = step?.status ?? "pending";
+  const status = step?.status ?? (attached ? "attached" : "pending");
   const waitCause = status === "waiting" ? step?.waitCause : undefined;
   const resumeStamp = status === "waiting" ? step?.resumeAt : undefined;
   const resumeFigure = resumeStamp === undefined ? undefined : { at: resumeStamp, nowMs, locale };
   const stateWords =
-    waitCause === undefined
-      ? STEP_STATUS_WORDS[status]
-      : `${STEP_STATUS_WORDS[status]} on ${WAIT_CAUSE_WORDS[waitCause]}`;
+    status === "attached"
+      ? ATTACHED_TOOL
+      : waitCause === undefined
+        ? STEP_STATUS_WORDS[status]
+        : `${STEP_STATUS_WORDS[status]} on ${WAIT_CAUSE_WORDS[waitCause]}`;
   const isDisabled = node.disabled === true;
   const attemptWords =
     step === undefined || step.attempt === 1

@@ -1,0 +1,12 @@
+.meridian-graph-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-graph-controls .meridian-action-button {
+  justify-content: center;
+  inline-size: var(--meridian-space-6);
+  block-size: var(--meridian-space-6);
+  padding: var(--meridian-space-1);
+}

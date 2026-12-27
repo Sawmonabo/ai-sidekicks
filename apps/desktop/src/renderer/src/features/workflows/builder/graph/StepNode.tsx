@@ -40,7 +40,7 @@ export type StepBox = Node<
     readonly pinned: boolean;
     readonly packagesNotLocked: boolean;
     readonly versionMark?: string;
-    readonly rename?: (name: string) => void;
+    readonly rename?: (node: WorkflowTriggerNode, name: string) => void;
   },
   "step"
 >;
@@ -55,10 +55,9 @@ export function StepNode({
   const { node, kind, handles, view } = data;
   const [name, setName] = useState<string>();
   const update = useUpdateNodeInternals();
-  const key = JSON.stringify(handles);
   useEffect(() => {
     update(id);
-  }, [update, id, key]);
+  }, [update, id, handles]);
   const { agents, callbackTools, servers } = data;
   const summary = useMemo(
     () => stepSummary({ node, kind, agents, callbackTools, servers }),
@@ -109,7 +108,7 @@ export function StepNode({
               setName(event.target.value);
             }}
             onBlur={() => {
-              if (name.trim() !== "") data.rename?.(name);
+              if (name.trim() !== "") data.rename?.(node, name);
               setName(undefined);
             }}
             onKeyDown={(event) => {

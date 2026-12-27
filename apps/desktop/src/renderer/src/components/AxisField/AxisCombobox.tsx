@@ -5,6 +5,7 @@
 
 import "./AxisField.css";
 
+import { useId } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 
 import { OverlayComboboxPopup } from "../OverlayPopups/OverlayComboboxPopup.js";
@@ -19,6 +20,8 @@ export interface AxisComboboxProps {
   readonly labelOf?: (value: string) => string;
   /** An option can include identifying details beyond its searchable name. */
   readonly renderOption?: (value: string) => React.ReactNode;
+  /** Keep the option’s identifying details in the trigger after the popup closes. */
+  readonly showSelectedOption?: boolean;
   /** Keep an unavailable value and its reason in the list, including a saved selection. */
   readonly disabledReason?: (value: string) => string | undefined;
   readonly value: string | undefined;
@@ -33,11 +36,16 @@ export interface AxisComboboxProps {
 
 /** A provider axis as a combobox; renders nothing when the vocabulary is absent or empty. */
 export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null {
+  const selectionId = useId();
   const { options } = props;
   if (options === undefined || options.length === 0) {
     return null;
   }
   const labelOf = props.labelOf ?? ((value: string) => value);
+  const selected =
+    props.showSelectedOption && props.value !== undefined
+      ? props.renderOption?.(props.value)
+      : undefined;
   return (
     <div className="meridian-axis-field meridian-form__field">
       <span className="meridian-form__label">
@@ -69,8 +77,11 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
         <Combobox.Trigger
           className="meridian-axis-field__trigger meridian-form__input"
           aria-label={props.label}
+          aria-describedby={selected == null ? undefined : selectionId}
         >
-          <Combobox.Value />
+          <Combobox.Value>
+            {selected == null ? undefined : <span id={selectionId}>{selected}</span>}
+          </Combobox.Value>
         </Combobox.Trigger>
         {/* The primitive's anchored part keeps this list in the window's airspace; a field
             mounting its own portal would be painted over by the Preview pane's native view. */}

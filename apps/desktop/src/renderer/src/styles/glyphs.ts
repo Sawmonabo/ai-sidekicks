@@ -101,6 +101,7 @@ export const GLYPH_NAMES = [
   "expand",
   "more",
   "plus",
+  "minus",
   "arrow-up",
   "undo",
   "redo",

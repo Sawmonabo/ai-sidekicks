@@ -1,7 +1,7 @@
 import type { FieldSample } from "../fields.js";
 import { clearMissingAgents } from "../agents.js";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
-import { workflowNodes } from "../../canvas/nodes.js";
+import { attachedToolIds, workflowNodes } from "../../canvas/nodes.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
@@ -39,11 +39,11 @@ import {
   blankWorkflow,
   findingIssue,
   graphInput,
-  isToolOnly,
   removeSelection,
   unsavedWords,
   validationIssues,
   withLayout,
+  WorkflowHandles,
   type WorkflowIssue,
 } from "../document.js";
 import { canPinNode } from "../../runs/page/step/pin.js";
@@ -198,7 +198,11 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     [bridge, clock],
   );
   const promoted = useRef<string | undefined>(undefined);
-  const graph = useMemo(() => graphInput(draft, start.kinds), [draft, start.kinds]);
+  const handles = useMemo(() => new WorkflowHandles(), []);
+  const graph = useMemo(
+    () => graphInput(draft, start.kinds, handles),
+    [draft, start.kinds, handles],
+  );
   const document = useMemo(() => {
     const tags = saved?.document.tags;
     const tagged = tags === undefined ? draft : { ...draft, tags };
@@ -215,10 +219,16 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     selection.nodes.size === 1 && selection.edges.size === 0
       ? workflowNodes(document).find((node) => selection.nodes.has(node.id))
       : undefined;
-  const isSelectionToolOnly = useMemo(
-    () => selected !== undefined && isToolOnly(graph, selected.id),
-    [graph, selected],
+  const attached = useMemo(
+    () => attachedToolIds(graph.trigger?.id, graph.edges),
+    [graph.trigger?.id, graph.edges],
   );
+  const ports = selected === undefined ? undefined : graph.nodeHandles[selected.id];
+  // A tool with no inputs cannot be run even before it is connected.
+  const isSelectionToolOnly =
+    selected !== undefined &&
+    (attached.has(selected.id) ||
+      (ports?.inputs.length === 0 && ports.outputs.some((output) => output.type === "tool")));
   const issues = useMemo(
     () => [...validationIssues(graph, document, start.kinds, catalog), ...agentIssues],
     [graph, document, start.kinds, catalog, agentIssues],

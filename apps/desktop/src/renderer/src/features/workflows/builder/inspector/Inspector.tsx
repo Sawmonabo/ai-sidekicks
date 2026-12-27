@@ -56,9 +56,9 @@ export function Inspector(props: Inspection): React.JSX.Element {
   const tabs = toolOnly ? EDITOR_TABS : TABS;
   const [execution, setExecution] = useState<{ runId: string; index: number }>();
   const index = execution?.runId === run?.workflowRunId ? execution?.index : undefined;
-  const { passes, picked } = useMemo(
-    () => nodeExecution(run?.steps ?? [], node.id, index),
-    [run?.steps, node.id, index],
+  const { passes, picked, attached } = useMemo(
+    () => nodeExecution(run?.steps ?? [], node.id, index, props.runDocument),
+    [run?.steps, node.id, index, props.runDocument],
   );
   const step = picked?.step;
   const latest = passes.at(-1)?.step;
@@ -147,9 +147,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
           ×
         </ActionButton>
       </div>
-      {step?.permissionLevel !== undefined && (
-        <StepPermission step={step} document={props.runDocument} />
-      )}
+      {step?.permissionLevel !== undefined && <StepPermission step={step} />}
       <input
         aria-label="Node name"
         {...inspectorInput(editing, `${path}/name`, node.name, (name) => {
@@ -176,6 +174,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
           <>
             <div className="meridian-workflow-line">
               <StepExecution
+                attached={attached}
                 picked={picked}
                 passes={passes}
                 onSelectExecution={(index) => {

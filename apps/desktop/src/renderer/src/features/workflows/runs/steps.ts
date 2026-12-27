@@ -2,6 +2,8 @@
 // node a step belongs to, and whether a wait needs a person. The header, the step panel, the
 // status chip and the graph all ask, so each rule is written once here.
 
+import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { attachedToolIds } from "../canvas/nodes.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type {
   WorkflowStepStatus,
@@ -71,10 +73,19 @@ export function nodeExecution(
   steps: readonly WorkflowStep[],
   nodeId: string,
   index: number | undefined,
-): { readonly passes: readonly NodePass[]; readonly picked: NodePass | undefined } {
+  document: WorkflowDocument | undefined,
+): {
+  readonly passes: readonly NodePass[];
+  readonly picked: NodePass | undefined;
+  readonly attached: boolean;
+} {
   const passes = nodePasses(steps, nodeId);
   const picked = passes.find((entry) => entry.step.executionIndex === index) ?? passes.at(-1);
-  return { passes, picked };
+  const attached =
+    picked === undefined &&
+    document !== undefined &&
+    attachedToolIds(document.trigger.id, document.edges).has(nodeId);
+  return { passes, picked, attached };
 }
 
 /** A pass or attempt as the execution picker names it: `Run 2 · attempt 3`. */

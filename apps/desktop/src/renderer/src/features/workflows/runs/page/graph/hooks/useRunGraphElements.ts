@@ -16,7 +16,7 @@ import {
   type RunGraphFlowNode,
 } from "../elements.js";
 import { placeRunGraphNodes } from "../layout.js";
-import { flowingEdgeIds, runGraphNodeViews } from "../node-views.js";
+import { flowingEdgeIds, runNodeReader } from "../node-views.js";
 import { currentStep } from "#renderer/features/workflows/runs/steps.js";
 import { workflowNodes } from "#renderer/features/workflows/canvas/nodes.js";
 import { kindOf } from "#renderer/features/workflows/canvas/kinds.js";
@@ -65,8 +65,8 @@ export function useRunGraphElements(
     [document, edgeItemCounts, steps],
   );
   const views = useMemo(
-    () => runGraphNodeViews(orderedNodes, steps, nowMs, clockLocale),
-    [orderedNodes, steps, nowMs, clockLocale],
+    () => orderedNodes.map(runNodeReader(document, steps, nowMs, clockLocale)),
+    [orderedNodes, document, steps, nowMs, clockLocale],
   );
   // Every box and gap keeps room for the widest compact count, so no count ever moves a node.
   const countFigure = useMemo(() => widestCompactCount(), []);

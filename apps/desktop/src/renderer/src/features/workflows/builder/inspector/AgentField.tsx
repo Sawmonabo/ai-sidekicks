@@ -1,14 +1,20 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { ProviderLeadReadRequest } from "@ai-sidekicks/contracts/provider/driver/methods";
 import type { WorkflowLeafParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
-import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
+import { AgentIdentity, AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { AxisCombobox } from "#renderer/components/AxisField/AxisCombobox.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
+import {
+  availableLevels,
+  LEVEL_WORDS,
+  nearestAvailableLevel,
+} from "#renderer/components/LeadControls/levels.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { BILLING_MODE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import {
   modelForBinding,
@@ -21,8 +27,8 @@ import { createDriverCatalogRead } from "#renderer/services/provider-models/cata
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { definitionLoadError } from "#renderer/store/agents/definitions.js";
+import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { reviewedUnavailableWords } from "../../words.js";
 import { agentChoice } from "../agents.js";
 import type { Inspection } from "./context.js";
 
@@ -156,6 +162,26 @@ export function AgentField(props: {
       },
     };
   }
+  const origins = useMemo(() => {
+    const labels = new Map<string, string>();
+    const first = new Map<string, string>();
+    for (const definition of agents?.values() ?? []) {
+      const origin = catalogOrigin(definition, sections);
+      const key = JSON.stringify([definition.name, origin]);
+      const previous = first.get(key);
+      if (previous === undefined) {
+        first.set(key, definition.definitionId);
+        labels.set(definition.definitionId, origin);
+      } else {
+        // Two projects can supply identically named sidekicks from the same source.
+        const firstDefinition = agents?.get(previous);
+        if (firstDefinition !== undefined)
+          labels.set(previous, `${origin} · ${firstDefinition.sourcePath}`);
+        labels.set(definition.definitionId, `${origin} · ${definition.sourcePath}`);
+      }
+    }
+    return labels;
+  }, [agents, sections]);
   const choice = general ? "" : selected?.definitionId;
   const options = [...(field.required === true ? [] : [""]), ...(agents?.keys() ?? [])];
   const ready = general || (selected !== undefined && !loadError?.sourceUnavailable);
@@ -168,6 +194,7 @@ export function AgentField(props: {
       </legend>
       <AxisCombobox
         label="Run as"
+        showSelectedOption
         options={options}
         disabledReason={(id) => {
           const row = agents?.get(id);
@@ -177,12 +204,17 @@ export function AgentField(props: {
         value={choice}
         labelOf={(id) => (id === "" ? "General" : (agents?.get(id)?.name ?? "Missing sidekick"))}
         renderOption={(id) => {
+          if (id === "")
+            return (
+              <span className="meridian-agent-identity">
+                <AgentMark definition={undefined} />
+                General
+              </span>
+            );
           const definition = agents?.get(id);
-          return (
-            <span className="meridian-agent-identity">
-              <AgentMark definition={definition} />
-              {definition?.name ?? "General"}
-            </span>
+          const origin = origins.get(id);
+          return definition === undefined || origin === undefined ? undefined : (
+            <AgentIdentity definition={definition} origin={origin} />
           );
         }}
         onValueChange={(id) => {
@@ -325,7 +357,7 @@ export function AgentField(props: {
             payer !== undefined && (
               <ReviewedAvailability
                 inspection={props.inspection}
-                name={section.name}
+                payer={payer}
                 request={{
                   provider,
                   providerAccountId: payer.accountId,
@@ -357,22 +389,17 @@ type NullableAxis = "effort" | "providerAccountId" | "outputSpeed";
 function ReviewedAvailability(props: {
   readonly inspection: Inspection;
   readonly request: ProviderLeadReadRequest;
-  readonly name: string;
+  readonly payer: ListedProviderAccount;
 }): React.JSX.Element | null {
   const { bridge, clock } = props.inspection.location.sources;
-  const { state, read } = useWindowTriggeredRead(
+  const { state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
-    JSON.stringify(props.request),
+    JSON.stringify([props.request, props.payer.credentialGeneration, props.payer.healthState]),
     () => createLeadRead(bridge, clock, props.request),
   );
-  if (state.kind === "failed")
-    return (
-      <p role="alert">
-        {refusedActWords("check the available permission levels", state.refusal)}
-        <TryAgainButton onPress={() => read.refresh("user-request")} />
-      </p>
-    );
-  if (state.kind !== "loaded" || state.value.modes.includes("reviewed")) return null;
-  return <small>{reviewedUnavailableWords(props.name)}. This step will use Ask.</small>;
+  // An unanswered capability read retries on its own. Admission still checks at execution.
+  if (state.kind !== "loaded") return null;
+  const level = nearestAvailableLevel("reviewed", availableLevels(state.value));
+  return level === undefined ? null : <small>Permission level · {LEVEL_WORDS[level]}</small>;
 }

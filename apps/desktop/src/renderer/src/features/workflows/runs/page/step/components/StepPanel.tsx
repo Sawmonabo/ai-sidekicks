@@ -1,6 +1,6 @@
 import { StepExecution } from "./StepExecution.js";
 import { Tabs } from "@base-ui/react/tabs";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
@@ -101,11 +101,15 @@ export interface StepPanelProps {
  * and the acts on it: `Retry from this step`, the run's Keep mark,
  * `Pin this output as builder test data` and, on a failed step, `Fix in a fresh session`. It opens
  * on Output, or on Error where the step failed. A node the run never reached reads `Not reached`
- * on its chip, and its acts keep their place, refusing in words.
+ * on its chip. Attached tools have run actions only, since they have no step of their own.
  */
 export function StepPanel(props: StepPanelProps): React.JSX.Element {
   const { run, nodeId } = props;
-  const { passes, picked } = nodeExecution(run.steps, nodeId, props.selectedExecution);
+  const pinned = props.documents?.versions.get(run.workflowVersionId);
+  const { passes, picked, attached } = useMemo(
+    () => nodeExecution(run.steps, nodeId, props.selectedExecution, pinned),
+    [run.steps, nodeId, props.selectedExecution, pinned],
+  );
   const name = props.nodeName(nodeId);
   const panelScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
   return (
@@ -114,6 +118,7 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
         <header className="meridian-workflow-step__head">
           <h3 className="meridian-workflow-step__name">{name}</h3>
           <StepExecution
+            attached={attached}
             picked={picked}
             passes={passes}
             onSelectExecution={props.onSelectExecution}
@@ -123,7 +128,7 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
           </ActionButton>
         </header>
         {picked === undefined ? (
-          <StepActs {...props} step={undefined} document={undefined} />
+          <StepActs {...props} attached={attached} step={undefined} document={undefined} />
         ) : (
           <StepBody
             {...props}
@@ -171,7 +176,7 @@ function StepBody(
       {step.status === "stopped" ? (
         <p className="meridian-workflow-step__note">{restartLabel(kind)}</p>
       ) : null}
-      {step.permissionLevel !== undefined && <StepPermission step={step} document={document} />}
+      {step.permissionLevel !== undefined && <StepPermission step={step} />}
       {sources.map((source, index) => (
         <p key={index} className="meridian-workflow-step__note">
           <FigureSentence parts={source} />
@@ -266,6 +271,7 @@ function StepBody(
  */
 function StepActs(
   props: StepPanelProps & {
+    readonly attached?: boolean;
     readonly step: WorkflowStep | undefined;
     readonly document: WorkflowDocument | undefined;
   },
@@ -302,7 +308,9 @@ function StepActs(
   const fixSessionId = run.fixSessionId;
   return (
     <div className="meridian-workflow-step__acts" ref={goneFixSessionLine.controlRef}>
-      <RetryStep run={run} step={step} bridge={bridge} onOpenRun={props.onOpenRun} />
+      {!props.attached && (
+        <RetryStep run={run} step={step} bridge={bridge} onOpenRun={props.onOpenRun} />
+      )}
       <span className="meridian-workflow-run__control">
         <label className="meridian-workflow-run__keep">
           <input
@@ -319,24 +327,26 @@ function StepActs(
           <WorkflowRefusal action="change Keep" refusal={keep.state.refusal} />
         ) : null}
       </span>
-      <RunControl
-        label="Pin this output as builder test data"
-        availability={
-          step === undefined
-            ? PIN_NOT_REACHED
-            : pinAvailability(
-                props.document,
-                step,
-                checks.state === "ready" ? props.kinds : undefined,
-              )
-        }
-        act={pin.state}
-        onPress={() => {
-          if (step !== undefined) {
-            pin.take(step);
+      {!props.attached && (
+        <RunControl
+          label="Pin this output as builder test data"
+          availability={
+            step === undefined
+              ? PIN_NOT_REACHED
+              : pinAvailability(
+                  props.document,
+                  step,
+                  checks.state === "ready" ? props.kinds : undefined,
+                )
           }
-        }}
-      />
+          act={pin.state}
+          onPress={() => {
+            if (step !== undefined) {
+              pin.take(step);
+            }
+          }}
+        />
+      )}
       <ActionButton onClick={() => props.onCopyRun(run)}>
         Copy this run into the builder
       </ActionButton>

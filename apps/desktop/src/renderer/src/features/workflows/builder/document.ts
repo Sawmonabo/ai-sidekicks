@@ -43,6 +43,31 @@ export interface BoundDocument {
   readonly fields: ReadonlyMap<WorkflowNodeId, readonly WorkflowExpressionField[]>;
 }
 
+/** Share derived ports across draft edits only while the node and catalog entry are unchanged.
+ * Each graph still owns its dictionary so a comparison can pair old and current ports.
+ */
+export class WorkflowHandles {
+  readonly #nodes = new WeakMap<
+    WorkflowTriggerNode,
+    {
+      spec: WorkflowNodeKindSpec;
+      handles: ReturnType<typeof deriveWorkflowHandles>;
+    }
+  >();
+
+  /** Read a node's ports for this exact kind and revision. */
+  read(
+    spec: WorkflowNodeKindSpec,
+    node: WorkflowTriggerNode,
+  ): ReturnType<typeof deriveWorkflowHandles> {
+    const reading = this.#nodes.get(node);
+    if (reading?.spec === spec) return reading.handles;
+    const handles = deriveWorkflowHandles(spec, node);
+    this.#nodes.set(node, { spec, handles });
+    return handles;
+  }
+}
+
 /** Bind imported expressions and lay out unplaced nodes, preserving authored positions. */
 export function withLayout(
   source: WorkflowDraftDocument,
@@ -161,41 +186,16 @@ export function freeNodeName(name: string, used: ReadonlySet<string>): string {
 export function graphInput(
   document: WorkflowDraftDocument,
   kinds: readonly WorkflowNodeKindSpec[],
+  handles = new WorkflowHandles(),
 ): WorkflowGraphCheckInput {
   const { trigger, nodes, edges } = document;
   const nodeHandles: WorkflowGraphCheckInput["nodeHandles"] = Object.fromEntries(
     workflowNodes(document).flatMap((node) => {
       const spec = kindOf(kinds, node);
-      return spec === undefined ? [] : [[node.id, deriveWorkflowHandles(spec, node)] as const];
+      return spec === undefined ? [] : [[node.id, handles.read(spec, node)] as const];
     }),
   );
   return { ...(trigger === undefined ? {} : { trigger }), nodes, edges, nodeHandles };
-}
-
-/** An attached tool has a step of its own only if a main path leads to it from the trigger. */
-export function isToolOnly(graph: WorkflowGraphCheckInput, id: WorkflowNodeId): boolean {
-  const handles = graph.nodeHandles[id];
-  if (!handles?.outputs.some((output) => output.type === "tool")) return false;
-  if (handles.inputs.length === 0) return true;
-  const attached = graph.edges.some(
-    (edge) =>
-      edge.source === id &&
-      handles.outputs.some((output) => output.type === "tool" && output.id === edge.sourceHandle),
-  );
-  if (!attached) return false;
-  const incoming = Map.groupBy(graph.edges, (edge) => edge.target);
-  const ancestors = new Set([id]);
-  for (const node of ancestors) {
-    if (node === graph.trigger?.id) return false;
-    for (const edge of incoming.get(node) ?? []) {
-      if (
-        parseWorkflowHandle(edge.sourceHandle).type === "main" &&
-        parseWorkflowHandle(edge.targetHandle).type === "main"
-      )
-        ancestors.add(edge.source);
-    }
-  }
-  return true;
 }
 
 const ISSUE_WORDS: Partial<Record<WorkflowDefinitionFinding["rule"], string>> = {

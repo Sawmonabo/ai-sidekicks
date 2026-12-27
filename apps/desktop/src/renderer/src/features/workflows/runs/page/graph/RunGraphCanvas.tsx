@@ -23,7 +23,8 @@ import { tokenReference } from "#renderer/styles/tokens.js";
 import { WORKFLOW_CANVAS_MEASURES } from "#renderer/features/workflows/canvas/measures.js";
 import { RUN_GRAPH_NODE_TYPE } from "./elements.js";
 import { RunGraphNode } from "./RunGraphNode.js";
-import { useLiveStepFollow } from "./hooks/useLiveStepFollow.js";
+import { GraphControls } from "#renderer/features/workflows/canvas/GraphControls.js";
+import { RUN_GRAPH_FIT_PADDING, useLiveStepFollow } from "./hooks/useLiveStepFollow.js";
 import { useRunGraphKeyboard } from "./hooks/useRunGraphKeyboard.js";
 import { useRunGraphElements } from "./hooks/useRunGraphElements.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
@@ -140,6 +141,7 @@ function RunGraphFlow(props: RunGraphCanvasProps): React.JSX.Element {
         // rules must never match; `light` keeps that true if the library's default changes.
         colorMode="light"
       >
+        <GraphControls fit={{ padding: RUN_GRAPH_FIT_PADDING }} onMove={follow.stopFollowing} />
         {follow.canReturnToLiveStep ? (
           <Panel position="top-right">
             <ActionButton

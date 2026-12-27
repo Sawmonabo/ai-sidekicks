@@ -125,6 +125,7 @@ import ExpandFace from "~icons/tabler/arrows-diagonal";
 import MoreFace from "~icons/signature/more";
 // Two lines.
 import PlusFace from "~icons/tabler/plus";
+import MinusFace from "~icons/tabler/minus";
 // A shaft and an open head, all straight lines.
 import ArrowUpFace from "~icons/tabler/arrow-up";
 import UndoFace from "~icons/tabler/arrow-back-up";
@@ -193,6 +194,7 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   expand: ExpandFace,
   more: MoreFace,
   plus: PlusFace,
+  minus: MinusFace,
   "arrow-up": ArrowUpFace,
   undo: UndoFace,
   redo: RedoFace,
