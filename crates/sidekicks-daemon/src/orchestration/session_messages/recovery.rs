@@ -240,23 +240,8 @@ impl SessionMessageService {
                     .await?
             }
         };
-        let reading = match receipt {
-            SessionMessageReceipt::Delivered { turn_record } => SessionMessageReading::Delivered {
-                message_id,
-                turn_record: turn_record.filter(|_| message),
-            },
-            SessionMessageReceipt::OpeningUnconfirmed { turn_record } if message => {
-                SessionMessageReading::OpeningUnconfirmed {
-                    message_id,
-                    turn_record,
-                }
-            }
-            SessionMessageReceipt::OpeningUnconfirmed { .. } => SessionMessageReading::Delivered {
-                message_id,
-                turn_record: None,
-            },
-            SessionMessageReceipt::Absent => SessionMessageReading::NotDelivered { message_id },
-            SessionMessageReceipt::Unconfirmed => return Ok(()),
+        let Some(reading) = receipt.reading(message_id, message) else {
+            return Ok(());
         };
         let Some(change) = self.states.read(&reading, Some(send)) else {
             return Ok(());
@@ -326,7 +311,9 @@ impl SessionMessageService {
             let Some(reference) = context.selected_conversation else {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             };
-            return Ok(driver.terminal_message_receipt(reference, id).await?);
+            return Ok(driver
+                .terminal_message_receipt(reference, id, message)
+                .await?);
         }
         // A first prompt may have had no conversation yet. Its own
         // checkpoint must then identify it before we can trust a match.

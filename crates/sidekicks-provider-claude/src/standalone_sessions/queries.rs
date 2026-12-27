@@ -211,6 +211,7 @@ impl TerminalSessionQueries for ClaudeDriver {
         &self,
         reference: SessionId,
         message: QueueItemId,
+        _prompt: bool,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         async move {
             let Some(target) = self.terminal_entry(&reference.to_string(), None).await? else {

@@ -444,7 +444,11 @@ impl ClaudeDriver {
             .await;
         }
         // Once the slot is gone no new arrival can reach this provider.
-        parts.establishment.task_services.inboxes.settle(session_id);
+        parts
+            .establishment
+            .task_services
+            .inboxes
+            .forget_session(session_id);
         parts
             .establishment
             .task_services

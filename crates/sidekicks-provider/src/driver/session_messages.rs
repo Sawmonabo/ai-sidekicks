@@ -237,6 +237,36 @@ pub enum SessionMessageReceipt {
     Unconfirmed,
 }
 
+impl SessionMessageReceipt {
+    /// An ordinary prompt may need to wait for its opening turn. A result
+    /// or wake is complete as soon as the provider confirms its id.
+    pub fn reading(
+        self,
+        message_id: String,
+        prompt: bool,
+    ) -> Option<crate::port::session_message_reading_publisher::SessionMessageReading> {
+        use crate::port::session_message_reading_publisher::SessionMessageReading;
+        Some(match self {
+            Self::Delivered { turn_record } => SessionMessageReading::Delivered {
+                message_id,
+                turn_record: turn_record.filter(|_| prompt),
+            },
+            Self::OpeningUnconfirmed { turn_record } if prompt => {
+                SessionMessageReading::OpeningUnconfirmed {
+                    message_id,
+                    turn_record,
+                }
+            }
+            Self::OpeningUnconfirmed { .. } => SessionMessageReading::Delivered {
+                message_id,
+                turn_record: None,
+            },
+            Self::Absent => SessionMessageReading::NotDelivered { message_id },
+            Self::Unconfirmed => return None,
+        })
+    }
+}
+
 /// A terminal answer can outlive its listing. Preserve the native thread alongside
 /// its turn, and verify both against the original target before reading after restart.
 #[derive(Serialize, Deserialize)]
@@ -395,6 +425,7 @@ pub trait TerminalSessionQueries {
         &self,
         reference: SessionId,
         message: QueueItemId,
+        prompt: bool,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>>;
 
     /// Resolve a read position within one qualified conversation. The native
@@ -432,6 +463,7 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
         &self,
         _reference: SessionId,
         _message: QueueItemId,
+        _prompt: bool,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         unreachable!("terminal receipts need a terminal session")
     }

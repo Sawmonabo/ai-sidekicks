@@ -45,7 +45,7 @@ use crate::session::detached_conversation::{
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
 use crate::session::establishment::settings::read_terminal_denies;
-use crate::session::history::{read_codex_newest_turn, terminal_receipt};
+use crate::session::history::read_codex_newest_turn;
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
@@ -127,14 +127,21 @@ impl TerminalSessionQueries for CodexDriver {
         &self,
         reference: SessionId,
         message: QueueItemId,
+        prompt: bool,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         async move {
             let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
-            let connection = service.connection()?;
-            Ok(
-                terminal_receipt(&connection, &thread, reference, &message.to_string(), None)
-                    .await?,
-            )
+            Ok(super::receipts::TerminalReceipt {
+                registry: Arc::clone(&self.registry),
+                service,
+                thread,
+                message: message.to_string(),
+                prompt,
+                known: None,
+                readings: Arc::clone(&self.ports.session_message_readings),
+            }
+            .read()
+            .await)
         }
         .boxed()
     }

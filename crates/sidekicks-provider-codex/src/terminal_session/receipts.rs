@@ -1,0 +1,145 @@
+//! A missing terminal echo gets one history read per conversation or service change.
+//! Keep only the route and the original client id while waiting for evidence.
+
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use tokio_util::task::TaskTracker;
+
+use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
+use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
+
+use super::{CodexTerminalTurnEnd, TerminalReadings, publish_terminal_reading, publish_turn_end};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::supervisor::CodexService;
+use crate::service::supervisor::away::CodexServiceRest;
+use crate::session::history::terminal_receipt;
+
+#[derive(Clone)]
+pub(super) struct TerminalReceipt {
+    pub(super) registry: Arc<CodexServiceRegistry>,
+    pub(super) service: Arc<CodexService>,
+    pub(super) thread: String,
+    pub(super) message: String,
+    pub(super) prompt: bool,
+    pub(super) known: Option<(String, bool)>,
+    pub(super) readings: TerminalReadings,
+}
+
+impl TerminalReceipt {
+    // Listen first so a reconnect or end during a read cannot be missed.
+    pub(super) async fn read(&self) -> SessionMessageReceipt {
+        let mut availability = self.service.watch_availability();
+        let mut changes = self
+            .service
+            .terminal_conversations()
+            .listen_status_changes();
+        let first = self.inspect().await;
+        let mut observed = match &first {
+            SessionMessageReceipt::OpeningUnconfirmed { turn_record } if self.prompt => {
+                Some(turn_record.clone())
+            }
+            SessionMessageReceipt::Unconfirmed => None,
+            _ => return first,
+        };
+        let mut watch = self.clone();
+        self.service.dependencies().tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = availability.changed() => {}
+                    () = changes.next_of(&watch.thread) => {}
+                }
+                match availability.rest().await {
+                    CodexServiceRest::Up => {}
+                    // A timeout from our own read must never schedule another read.
+                    CodexServiceRest::Unanswered(_) => continue,
+                    CodexServiceRest::ShutDown => return,
+                    CodexServiceRest::Down => {
+                        let Some(next) = watch
+                            .registry
+                            .home_service(&watch.service.home().codex_home)
+                        else {
+                            return;
+                        };
+                        if Arc::ptr_eq(&next, &watch.service)
+                            || next.conversation_reference(&watch.thread)
+                                != watch.service.conversation_reference(&watch.thread)
+                        {
+                            return;
+                        }
+                        watch.service = next;
+                        availability = watch.service.watch_availability();
+                        changes = watch
+                            .service
+                            .terminal_conversations()
+                            .listen_status_changes();
+                    }
+                }
+                let receipt = watch.inspect().await;
+                match &receipt {
+                    SessionMessageReceipt::Unconfirmed => continue,
+                    SessionMessageReceipt::Absent if observed.is_some() => continue,
+                    SessionMessageReceipt::OpeningUnconfirmed { turn_record } if watch.prompt => {
+                        if observed.is_none() {
+                            observed = Some(turn_record.clone());
+                            watch.publish(receipt, None, &watch.service.dependencies().tasks);
+                        }
+                    }
+                    _ => {
+                        watch.publish(receipt, None, &watch.service.dependencies().tasks);
+                        return;
+                    }
+                }
+            }
+        });
+        first
+    }
+
+    async fn inspect(&self) -> SessionMessageReceipt {
+        let result = async {
+            let connection = self.service.connection()?;
+            terminal_receipt(
+                &connection,
+                &self.thread,
+                self.service.conversation_reference(&self.thread),
+                &self.message,
+                self.known.as_ref().map(|(id, opens)| (id.as_str(), *opens)),
+            )
+            .await
+        }
+        .await;
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%error, thread_id = %self.thread, "could not verify a terminal message");
+            SessionMessageReceipt::Unconfirmed
+        })
+    }
+
+    pub(super) fn publish(
+        &self,
+        receipt: SessionMessageReceipt,
+        ended: Option<oneshot::Receiver<CodexTerminalTurnEnd>>,
+        tasks: &TaskTracker,
+    ) {
+        let Some(reading) = receipt.reading(self.message.clone(), self.prompt) else {
+            return;
+        };
+        let turn = match &reading {
+            SessionMessageReading::Delivered {
+                turn_record: Some(record),
+                ..
+            } => serde_json::from_str::<TerminalTurn>(record).ok(),
+            _ => None,
+        };
+        publish_terminal_reading(&self.readings, reading);
+        if let Some(turn) = turn {
+            tasks.spawn(publish_turn_end(
+                Arc::clone(&self.registry),
+                Arc::clone(&self.service),
+                self.thread.clone(),
+                turn.turn,
+                self.message.clone(),
+                ended,
+                Arc::clone(&self.readings),
+            ));
+        }
+    }
+}

@@ -420,9 +420,6 @@ impl ClaudeDeliveryStream {
         if let Some(publisher) = publisher {
             peer_turn.finish(lead.run_id, &end.outcome, frame, publisher.as_ref());
         }
-        self.dependencies
-            .hosted
-            .settle(session.session_id, Some(lead.run_id), publisher);
         // Under another cut or an interrupt of the daemon's no cut of this turn is sent now, so its
         // failure, delivered should that cut not land or that interrupt not reach Claude Code,
         // says the conversation still holds it; an interrupt Claude Code answers has it cut.

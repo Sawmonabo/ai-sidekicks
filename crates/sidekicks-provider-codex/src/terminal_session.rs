@@ -32,6 +32,7 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod conversations;
 pub(super) mod exchanges;
 mod queries;
+mod receipts;
 pub(super) mod seat;
 
 /// How long a terminal joined to the service tries to reconnect once the service is away, Codex's
@@ -297,80 +298,34 @@ async fn deliver_and_publish(
             }
             Err(CodexTerminalExchangeError::Codex(error)) => return Err(error.into()),
         };
-    let turn = if echoed {
-        known.filter(|_| prompt && ended.is_some())
-    } else {
-        // A broken seat or a missing notification is not a refusal. Read the
-        // original conversation once and keep inconclusive evidence pending.
-        let receipt = async {
-            let connection = service.connection()?;
-            crate::session::history::terminal_receipt(
-                &connection,
-                thread_id,
-                reference,
-                &message_id,
-                known.as_deref().map(|id| (id, ended.is_some())),
-            )
-            .await
-        }
-        .await;
-        match receipt {
-            Ok(SessionMessageReceipt::Absent) => {
-                publish_terminal_reading(
-                    readings,
-                    SessionMessageReading::NotDelivered { message_id },
-                );
-                return Ok(SessionMessageSent::Sent);
-            }
-            Ok(SessionMessageReceipt::Unconfirmed) => return Ok(SessionMessageSent::Sent),
-            Err(error) => {
-                tracing::warn!(%error, thread_id, "could not verify a terminal message");
-                return Ok(SessionMessageSent::Sent);
-            }
-            Ok(SessionMessageReceipt::OpeningUnconfirmed { turn_record }) if prompt => {
-                publish_terminal_reading(
-                    readings,
-                    SessionMessageReading::OpeningUnconfirmed {
-                        message_id,
-                        turn_record,
-                    },
-                );
-                return Ok(SessionMessageSent::Sent);
-            }
-            Ok(SessionMessageReceipt::Delivered {
-                turn_record: Some(record),
-            }) if prompt => {
-                let Ok(record) = serde_json::from_str::<TerminalTurn>(&record) else {
-                    return Ok(SessionMessageSent::Sent);
-                };
-                Some(record.turn)
-            }
-            Ok(
-                SessionMessageReceipt::Delivered { .. }
-                | SessionMessageReceipt::OpeningUnconfirmed { .. },
-            ) => None,
-        }
+    let delivery = receipts::TerminalReceipt {
+        registry: Arc::clone(registry),
+        service: Arc::clone(service),
+        thread: thread_id.to_owned(),
+        message: message_id,
+        prompt,
+        known: known.map(|id| (id, ended.is_some())),
+        readings: Arc::clone(readings),
     };
-    publish_terminal_reading(
-        readings,
-        SessionMessageReading::Delivered {
-            message_id: message_id.clone(),
-            turn_record: turn.as_ref().map(|turn| {
-                TerminalTurn::record(crate::DESCRIPTOR.provider_id(), reference, thread_id, turn)
-            }),
-        },
-    );
-    if let Some(turn_id) = turn {
-        tasks.spawn(publish_turn_end(
-            Arc::clone(registry),
-            Arc::clone(service),
-            thread_id.to_owned(),
-            turn_id,
-            message_id,
-            ended,
-            Arc::clone(readings),
-        ));
-    }
+    let receipt = if echoed {
+        SessionMessageReceipt::Delivered {
+            turn_record: delivery
+                .known
+                .as_ref()
+                .filter(|(_, opens)| *opens && prompt)
+                .map(|(turn, _)| {
+                    TerminalTurn::record(
+                        crate::DESCRIPTOR.provider_id(),
+                        reference,
+                        thread_id,
+                        turn,
+                    )
+                }),
+        }
+    } else {
+        delivery.read().await
+    };
+    delivery.publish(receipt, ended, tasks);
     Ok(SessionMessageSent::Sent)
 }
 

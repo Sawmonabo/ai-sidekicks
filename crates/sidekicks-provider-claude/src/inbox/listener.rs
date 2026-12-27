@@ -264,10 +264,9 @@ impl ClaudeSessionInboxes {
         &self.peer_replies
     }
 
-    /// Settle pending messages when this provider leaves, keeping the hosted address live.
-    pub(crate) fn settle(&self, session_id: SessionId) {
-        self.hosted
-            .settle(session_id, None, self.session_message_readings.port());
+    /// Release live observers without treating the process exit as a refusal.
+    pub(crate) fn forget_session(&self, session_id: SessionId) {
+        self.hosted.forget_session(session_id);
     }
 
     /// Stops listening on every inbox, the daemon's own included, for the driver's shutdown.
@@ -737,15 +736,7 @@ async fn pass_answers(
                 ClaudeInboxReceipt::IdleNotice { orig_msg_id, .. } => {
                     peer_replies.take_idle_notice(orig_msg_id).await
                 }
-                ClaudeInboxReceipt::MessageStatus {
-                    orig_msg_id,
-                    status,
-                    ..
-                } => {
-                    hosted.hold(orig_msg_id, status == "held");
-                    false
-                }
-                ClaudeInboxReceipt::FarReply(_) => false,
+                ClaudeInboxReceipt::MessageStatus { .. } | ClaudeInboxReceipt::FarReply(_) => false,
             };
             if !is_awaited_notice && let Some(publisher) = readings.port() {
                 for reading in session_message_readings(receipt) {

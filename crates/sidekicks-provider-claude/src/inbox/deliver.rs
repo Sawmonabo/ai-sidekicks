@@ -228,7 +228,7 @@ pub(crate) async fn deliver_claude_session_message(
                 }
                 _ => None,
             };
-            inboxes.hosted.sending(*session_id, run_id, delivery);
+            inboxes.hosted.sending(*session_id, delivery);
             // Webhooks require an idle admission even on a live process. The daemon
             // owns the only copy waiting behind an active turn.
             let Some(live) = start

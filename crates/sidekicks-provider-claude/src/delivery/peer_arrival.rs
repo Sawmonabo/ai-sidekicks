@@ -127,9 +127,7 @@ pub(crate) struct ClaudeHostedMessages {
 
 struct Sent {
     session_id: SessionId,
-    run_id: Option<RunId>,
     delivery: SessionMessageDelivery,
-    held: bool,
 }
 
 /// A turn's arrivals before its run opens, and the answer owed to its opening messages.
@@ -144,31 +142,14 @@ pub(crate) struct ClaudePeerTurn {
 
 impl ClaudeHostedMessages {
     /// Remembers a message before the receiver can echo it, keeping merged members distinct.
-    pub(crate) fn sending(
-        &self,
-        session_id: SessionId,
-        run_id: Option<RunId>,
-        delivery: &SessionMessageDelivery,
-    ) {
+    pub(crate) fn sending(&self, session_id: SessionId, delivery: &SessionMessageDelivery) {
         lock(&self.pending).insert(
             delivery.message_id.to_string(),
             Sent {
                 session_id,
-                run_id,
                 delivery: delivery.clone(),
-                held: false,
             },
         );
-    }
-
-    /// A held message awaits the person's decision through the end of the current turn.
-    pub(crate) fn hold(&self, id: &str, held: bool) {
-        if let Some(sent) = lock(&self.pending).get_mut(id) {
-            if sent.held && !held {
-                sent.run_id = None;
-            }
-            sent.held = held;
-        }
     }
 
     /// Forgets the frame a hand-off or a policy refused.
@@ -181,26 +162,11 @@ impl ClaudeHostedMessages {
         take_for(&mut lock(&self.pending), session_id, id).is_some()
     }
 
-    /// Publishes the messages with no record at the end of the turn or at session close.
-    pub(crate) fn settle(
-        &self,
-        session_id: SessionId,
-        run: Option<RunId>,
-        publisher: Option<&Arc<dyn SessionMessageReadingPublisher>>,
-    ) {
-        let missed: Vec<_> = lock(&self.pending)
-            .extract_if(|_, sent| {
-                sent.session_id == session_id
-                    && (run.is_none()
-                        || (!sent.held && (sent.run_id.is_none() || sent.run_id == run)))
-            })
-            .map(|(id, _)| id)
-            .collect();
-        if let Some(publisher) = publisher {
-            for message_id in missed {
-                publisher.publish(SessionMessageReading::NotDelivered { message_id });
-            }
-        }
+    /// A turn can finish before its inbox forwards a complete frame. Only
+    /// the receipt or echo can settle it. On close leave the durable claim
+    /// with the daemon for a check of the original conversation.
+    pub(crate) fn forget_session(&self, session_id: SessionId) {
+        lock(&self.pending).retain(|_, sent| sent.session_id != session_id);
     }
 
     /// Each frame names the last message by uuid and the first by sender id.
