@@ -51,7 +51,7 @@ const INSERT_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
    output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_key, speed,
    processing_region, cache_write_extended_tokens, web_search_requests, thread_speed, subagent_id,
    observed_credential_generation, daemon_started_at, billing_thread_id, billing_turn_id,
-   billing_account_plan, billing_uses_plan, total_tokens)
+   billing_account_plan, billing_uses_plan, total_tokens, pricing_model_id, is_held)
 SELECT @turn_id, account.account_id, account.provider, @occurred_at, @session_id, @run_id, @model_id,
   @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @reasoning_tokens,
   @request_key, @speed, @processing_region, @cache_write_extended_tokens, @web_search_requests,
@@ -65,23 +65,28 @@ SELECT @turn_id, account.account_id, account.provider, @occurred_at, @session_id
   CASE WHEN @billing_thread IS NOT NULL THEN
     CASE WHEN opener.usage_row_id IS NULL THEN account.observed_account_plan
          ELSE opener.billing_account_plan END
-  END, @billing_uses_plan, @total_tokens
+  END, @billing_uses_plan, @total_tokens, pending.pricing_model_id, COALESCE(pending.is_held, 0)
 FROM provider_accounts AS account
 LEFT JOIN usage_sightings AS opener ON opener.usage_row_id = @turn_id
+LEFT JOIN usage_rebuild_pricing AS pending ON @daemon_started_at IS NULL
+  AND pending.turn_id = @turn_id AND pending.account_id = account.account_id
+  AND pending.session_id = @session_id AND pending.model_id = @model_id
 WHERE account.account_id = @account_id";
 
-// A sessionless request enters repricing immediately unless a plan awaits a turn charge.
+// A sessionless request enters repricing unless already priced or awaiting a plan charge.
 const INSERT_SESSIONLESS_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
   (turn_id, account_id, provider, occurred_at, model_id, input_tokens, output_tokens,
    cache_read_tokens, cache_write_tokens, reasoning_tokens, speed, processing_region,
    web_search_requests, observed_credential_generation, daemon_started_at, is_held,
-   billing_thread_id, billing_turn_id, billing_account_plan, billing_uses_plan, total_tokens)
+   billing_thread_id, billing_turn_id, billing_account_plan, billing_uses_plan, total_tokens,
+   pricing_model_id, cost_usd_micros, cost_source)
 SELECT @turn_id, account_id, provider, @occurred_at, @model_id, @input_tokens, @output_tokens,
   @cache_read_tokens, @cache_write_tokens, @reasoning_tokens, @speed, @processing_region,
   @web_search_requests, COALESCE(@generation, credential_generation), @daemon_started_at,
-  @billing_thread IS NULL OR @billing_uses_plan IS 0, @billing_thread, @billing_turn,
+  @cost_usd_micros IS NULL AND (@billing_thread IS NULL OR @billing_uses_plan IS 0),
+  @billing_thread, @billing_turn,
   CASE WHEN @billing_thread IS NOT NULL THEN observed_account_plan END,
-  @billing_uses_plan, @total_tokens
+  @billing_uses_plan, @total_tokens, @pricing_model_id, @cost_usd_micros, @cost_source
 FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 0";
 
 // As a turn no session owns above, written only where its sighting is not passed over.
@@ -103,6 +108,20 @@ const SET_USAGE_TURN_COST_SQL: &str = "UPDATE provider_account_usage_turns
 const SET_SESSIONLESS_USAGE_TURN_COST_SQL: &str = "UPDATE provider_account_usage_turns
    SET cost_usd_micros = @cost_usd_micros, cost_source = @cost_source
  WHERE turn_id = @turn_id AND session_id IS NULL AND cost_usd_micros IS NULL";
+
+// A result's pricing name arrives after its token event. Move pending names in
+// the clear transaction and consume each in its replay page. After interruption
+// a second clear keeps both unread names and those already restored.
+const KEEP_PENDING_PRICING_SQL: &str = "
+  INSERT INTO usage_rebuild_pricing
+    (turn_id, account_id, session_id, model_id, pricing_model_id, is_held)
+  SELECT usage.turn_id, usage.account_id, usage.session_id, usage.model_id,
+         usage.pricing_model_id, usage.is_held
+    FROM provider_account_usage_turns AS usage
+    JOIN session_events AS event ON event.id = usage.turn_id AND event.session_id = usage.session_id
+   WHERE usage.session_id = ? AND usage.cost_usd_micros IS NULL
+     AND usage.model_id IS NOT NULL AND usage.pricing_model_id IS NOT NULL
+  ON CONFLICT(turn_id) DO NOTHING";
 
 // Only the session's own rows: a turn no session owns has no session and survives.
 const CLEAR_USAGE_TURNS_SQL: &str = "DELETE FROM provider_account_usage_turns WHERE session_id = ?";
@@ -155,8 +174,8 @@ pub fn mint_sessionless_turn_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
     FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is a usage row id")
 }
 
-/// Writes an account's sessionless request, holding it for list pricing unless it expects
-/// a turn price. Use the original credential generation when the caller held it for
+/// Writes an account's sessionless request, holding it for list pricing unless priced
+/// or awaiting a turn price. Use the original credential generation when the caller held it for
 /// the request. A repeated sighting or removed account writes no row.
 #[expect(
     clippy::too_many_arguments,
@@ -184,6 +203,17 @@ pub fn sessionless_usage_turn_statement(
         }),
         text_binding("@occurred_at", occurred_at.as_str()),
         model_binding(spend.model_id.as_ref()),
+        nullable_text_binding(
+            "@pricing_model_id",
+            spend.pricing_model_id.as_ref().map(FreeFormText::as_str),
+        ),
+        count_binding("@cost_usd_micros", spend.reported_cost.map(|cost| cost.0)),
+        nullable_text_binding(
+            "@cost_source",
+            spend
+                .reported_cost
+                .map(|_| UsageCostSource::ProviderReported.into()),
+        ),
         count_binding("@input_tokens", spend.input_tokens),
         count_binding("@output_tokens", spend.output_tokens),
         count_binding("@cache_read_tokens", spend.cache_read_tokens),
@@ -241,13 +271,16 @@ impl SessionProjection for UsageTurnsProjection {
     }
 
     fn clear_statements(&self, session_id: &SessionId) -> Vec<WriteStatement> {
-        vec![WriteStatement {
-            sql: Cow::Borrowed(CLEAR_USAGE_TURNS_SQL),
-            bindings: StatementBindings::Positional(vec![Value::Text(
-                session_id.text().as_str().to_owned(),
-            )]),
-            expected_row_count: None,
-        }]
+        [KEEP_PENDING_PRICING_SQL, CLEAR_USAGE_TURNS_SQL]
+            .into_iter()
+            .map(|sql| WriteStatement {
+                sql: Cow::Borrowed(sql),
+                bindings: StatementBindings::Positional(vec![Value::Text(
+                    session_id.text().as_str().to_owned(),
+                )]),
+                expected_row_count: None,
+            })
+            .collect()
     }
 
     fn fold(&self, _session_id: &SessionId) -> Box<dyn SessionProjectionFold> {
@@ -270,6 +303,13 @@ impl SessionProjectionFold for UsageTurnsProjection {
                 recorded,
                 None,
             ));
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed("DELETE FROM usage_rebuild_pricing WHERE turn_id = ?"),
+                bindings: StatementBindings::Positional(vec![Value::Text(
+                    envelope.id.as_str().to_owned(),
+                )]),
+                expected_row_count: None,
+            });
         } else if let SessionEvent::UsageCostUpdated(cost) = event {
             statements.extend(usage_cost_statements(cost));
         }

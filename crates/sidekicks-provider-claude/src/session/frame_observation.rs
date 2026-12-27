@@ -29,7 +29,6 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use uuid::Uuid;
 
-use crate::capabilities::without_larger_window_mark;
 use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeListedTask};
 use crate::event_normalizer::{
     ClaudeHelperOutcome, ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal,
@@ -750,13 +749,12 @@ fn read_token_counts(usage: &ClaudeTokenUsage) -> Option<UsageAxisCounts> {
     (counts != UsageAxisCounts::default()).then_some(counts)
 }
 
-// What prices a message's request: its model without the larger-window mark, its speed as given,
+// What prices a message's request: its exact model and speed,
 // its region where it names one other than `global` or `not_available`, and its longer-lifetime
 // cache write and web searches so far. A text that does not fit its type reads as absent.
 fn read_request_facts(model: Option<&str>, usage: &ClaudeTokenUsage) -> ClaudeMessageRequestFacts {
     ClaudeMessageRequestFacts {
-        model_id: model
-            .and_then(|model| FreeFormText::new(without_larger_window_mark(model).to_owned()).ok()),
+        model_id: model.and_then(|model| FreeFormText::new(model.to_owned()).ok()),
         speed: usage.speed.clone().and_then(BoundedText::new),
         processing_region: usage
             .inference_geo
@@ -773,8 +771,7 @@ fn read_request_facts(model: Option<&str>, usage: &ClaudeTokenUsage) -> ClaudeMe
     }
 }
 
-// One model's counts and cost, at the model as the stream reads its messages' model, without the
-// larger-window mark; `None` for a model id that does not fit.
+// Use the exact model key to match streamed usage, even when two keys share one price.
 fn read_model_cost(
     model: &str,
     entry: ClaudeModelUsageEntry,
@@ -788,7 +785,7 @@ fn read_model_cost(
         .filter(|id| !id.trim().is_empty())
         .find_map(|id| FreeFormText::new(id.to_owned()).ok());
     Some(ClaudeModelCost {
-        model_id: FreeFormText::new(without_larger_window_mark(model).to_owned()).ok()?,
+        model_id: FreeFormText::new(model.to_owned()).ok()?,
         pricing_model_id,
         counts: UsageAxisCounts {
             input: read_count(entry.input_tokens.as_deref()),

@@ -24,6 +24,7 @@ use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN, ProviderSignInArm,
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -608,6 +609,10 @@ pub trait ProviderMemoryImportLegs: Send + Sync {
 pub struct WindowTurnSpend {
     /// The model the request ran on, as the provider names it.
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The provider's exact price lookup model, when supplied.
+    pub pricing_model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The provider's own figure for this spend alone, when supplied and valid.
+    pub reported_cost: Option<UsdMicros>,
     /// The speed tier it ran at, in the provider's word; `None` at the standard rates.
     pub speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// The input tokens, with the cache's read and written tokens taken out.

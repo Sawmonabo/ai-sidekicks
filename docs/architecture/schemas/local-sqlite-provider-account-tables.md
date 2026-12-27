@@ -247,7 +247,7 @@ CREATE TABLE provider_account_usage_turns (
   billing_account_plan  TEXT,     -- plan observed when the reading was written
   billing_uses_plan     INTEGER CHECK (billing_uses_plan IN (0, 1)),  -- 1 for plan, 0 for key, NULL when unknown or inapplicable
   total_tokens          INTEGER,  -- provider total used to check complete token coverage
-  pricing_model_id TEXT,  -- distinct provider lookup id saved when a row enters list pricing. NULL uses model_id. Account totals always group by model_id
+  pricing_model_id TEXT,  -- provider lookup id. NULL selects the provider's fallback rates for model_id. Account totals always group by model_id
   request_key     TEXT,  -- the provider's id of the request the turn belongs to, shared by every row of that request: Claude Code's `message.id`, and on a turn's confirming row the turn's last message's. NULL where the provider names none, and then the row is its own request. A request seen again after a restart is looked up by this key
   speed           TEXT,  -- the speed tier the request ran at, in the provider's word, kept as given; NULL where it gave none, which prices at the standard rates
   processing_region TEXT,  -- the region the request was processed in, in the driver's region word; NULL where it ran in no named region (Claude Code's `inference_geo` `global`, null or absent), which takes no region multiplier
@@ -284,6 +284,17 @@ CREATE INDEX idx_provider_account_usage_turns_session_time
 -- Start reads distinct unpriced keys. The repricing task pages through each key in request order.
 CREATE INDEX idx_provider_account_usage_turns_unpriced
   ON provider_account_usage_turns(cost_usd_micros, provider, account_id, model_id, speed, processing_region, pricing_model_id, request_key, turn_id);
+
+-- Token events precede the provider's pricing identity. A rebuild moves pending
+-- identities here when it clears the rows and consumes each in its replay page.
+CREATE TABLE usage_rebuild_pricing (
+  turn_id          TEXT PRIMARY KEY REFERENCES session_events(id) ON DELETE CASCADE,
+  account_id       TEXT NOT NULL REFERENCES provider_accounts(account_id) ON DELETE CASCADE,
+  session_id       TEXT NOT NULL,
+  model_id         TEXT NOT NULL,
+  pricing_model_id TEXT NOT NULL,
+  is_held          INTEGER NOT NULL CHECK(is_held IN (0, 1))
+) STRICT;
 ```
 
 A later sighting can identify an earlier export’s turn. A provider charge attaches to one reading of the original payer. The other readings retain their tokens without an invented dollar split. A turn paid by multiple accounts uses individual request prices where the pricing rule allows them. An Ent26 reading requires native dollars. The cost and source are written together once. A provider’s separate usage history remains beside this projection.

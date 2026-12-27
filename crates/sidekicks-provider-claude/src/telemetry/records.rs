@@ -15,7 +15,6 @@ use sidekicks_provider::pricing::receiver::records::{
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
 use crate::DESCRIPTOR;
-use crate::capabilities::without_larger_window_mark;
 
 /// The name a refusal gives the export it read.
 pub(crate) const CLAUDE_EXPORT: &str = "Claude Code's export";
@@ -69,7 +68,7 @@ pub(crate) struct ClaudeExportedRequest {
     pub(crate) session_id: String,
     /// The API's id of the request, which its record and its span share.
     pub(crate) request_id: String,
-    /// The model it ran on, without the larger-window mark.
+    /// The model it ran on, including any larger-window mark.
     pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
     /// Its speed word, `None` for the standard rates.
     pub(crate) speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
@@ -260,7 +259,7 @@ fn read_request(
             reason: "it names no request",
         })?;
     let model_id = read_text(attributes, MODEL_KEY)?
-        .and_then(|model| FreeFormText::new(without_larger_window_mark(model).to_owned()).ok())
+        .and_then(|model| FreeFormText::new(model.to_owned()).ok())
         .ok_or(RecordRefusal {
             field: MODEL_KEY,
             reason: "it names no model the reader can hold",

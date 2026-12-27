@@ -3,6 +3,7 @@
 //! that keeps no conversation. It starts the account's closed usage windows, and on a pasted token,
 //! whose scope has no limits read, its `rate_limit_event` is the account's reading.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -20,7 +21,9 @@ use sidekicks_provider::driver::contract::account::{
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
-use sidekicks_provider::usage_delta_accountant::compose_window_turn_spend;
+use sidekicks_provider::usage_delta_accountant::{
+    UsageAxisCounts, compose_window_turn_spend, reported_cost,
+};
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +32,7 @@ use crate::account::ClaudeAccountLegs;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::pricing::stated_figure;
 use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
@@ -37,6 +41,7 @@ use crate::session::process::{
 use crate::session::state::CLAUDE_THREAD_FRAME_ROUTER_CONFIG;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudePermissionMode;
+use crate::session::transport::declarations::ClaudeModelCost;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::arguments::{NO_BUILT_IN_TOOLS, NO_MCP_TOOLS};
 use crate::spawn::launch::ClaudeLaunchError;
@@ -93,26 +98,66 @@ struct MessageFallback<'a>(&'a SmallestTurn);
 impl Drop for MessageFallback<'_> {
     fn drop(&mut self) {
         if self.0.receipt.answer().is_none() {
-            self.0.confirm_messages();
+            self.0.confirm_spend(&[], UsageAxisCounts::default());
         }
     }
 }
 
 impl SmallestTurn {
-    fn confirm_messages(&self) {
+    // A result already covers the lead's streamed messages on each named model.
+    // Keep missing models from the stream and never add the process totals.
+    fn confirm_spend(&self, costs: &[ClaudeModelCost], usage: UsageAxisCounts) {
         let messages = std::mem::take(&mut lock(&self.messages).messages);
-        let spend: Vec<_> = messages
+        let mut by_model: HashMap<_, _> = costs
+            .iter()
+            .map(|entry| (&entry.model_id, (UsageAxisCounts::default(), None)))
+            .collect();
+        let mut spend = Vec::new();
+        for message in messages
             .into_iter()
             .filter(|message| message.counts.has_usage())
-            .map(|message| {
-                compose_window_turn_spend(
+        {
+            if let Some((counts, speed)) = message
+                .request
+                .model_id
+                .as_ref()
+                .and_then(|id| by_model.get_mut(id))
+            {
+                *counts = counts.added(message.counts);
+                *speed = message.request.speed;
+            } else if costs.is_empty() || message.request.model_id.is_some() {
+                spend.push(compose_window_turn_spend(
                     DESCRIPTOR.provider_id(),
                     message.request.model_id,
                     message.request.speed,
                     message.counts,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
+        let single = by_model.len() == 1 && spend.is_empty();
+        for entry in costs {
+            let Some((streamed, speed)) = by_model.remove(&entry.model_id) else {
+                continue;
+            };
+            let mut counts = entry.counts.larger(streamed);
+            if single && !counts.has_usage() {
+                counts = usage;
+            }
+            let cost = stated_figure(entry)
+                .and_then(|figure| reported_cost(DESCRIPTOR.provider_id(), figure));
+            if !counts.has_usage() && cost.is_none_or(|amount| amount.0.get() == 0) {
+                continue;
+            }
+            let mut reading = compose_window_turn_spend(
+                DESCRIPTOR.provider_id(),
+                Some(entry.model_id.clone()),
+                speed,
+                counts,
+            );
+            reading.pricing_model_id.clone_from(&entry.pricing_model_id);
+            reading.reported_cost = cost;
+            spend.push(reading);
+        }
         if !spend.is_empty() {
             self.receipt.confirm(WindowTurnAnswer::Spent(spend));
         }
@@ -410,20 +455,22 @@ impl ClaudeProcessListener for SmallestTurn {
                     .cumulative_usage
                     .as_ref()
                     .map_or_default(|usage| usage.cumulative);
-                // Failed turns can still report usage. With no counts, only an
-                // explicit success confirms a turn.
-                if !usage.has_usage() {
-                    self.confirm_messages();
+                let costs = frame.observation.model_costs.as_deref().unwrap_or_default();
+                if !costs.is_empty() || !usage.has_usage() {
+                    self.confirm_spend(costs, usage);
                     if self.receipt.answer().is_some() {
                         return;
                     }
-                    if is_error
+                }
+                // Failed turns can still report usage. With no counts, only an
+                // explicit success confirms a turn.
+                if !usage.has_usage()
+                    && (is_error
                         || self.receipt.token_refused()
-                        || !matches!(kind, ClaudeWireFrameKind::ResultSuccess)
-                    {
-                        self.receipt.confirm(WindowTurnAnswer::Refused);
-                        return;
-                    }
+                        || !matches!(kind, ClaudeWireFrameKind::ResultSuccess))
+                {
+                    self.receipt.confirm(WindowTurnAnswer::Refused);
+                    return;
                 }
                 let model_id = lock(&self.model_id)
                     .take()

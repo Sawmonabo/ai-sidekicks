@@ -51,6 +51,7 @@ use sidekicks_provider::usage_delta_accountant::{
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
+use crate::capabilities::without_larger_window_mark;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::transport::declarations::ClaudeModelCost;
 use crate::spawn::launch::one_turn::ClaudeOneTurnSpend;
@@ -429,12 +430,16 @@ impl ClaudeResultPricing {
 }
 
 impl RequestPricer for ClaudeRequestPricer {
+    fn fallback_pricing_model<'a>(&self, model: &'a str) -> &'a str {
+        without_larger_window_mark(model)
+    }
+
     fn needs_sign_in_kind(&self) -> bool {
         false
     }
 
     fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
-        let Some(row) = key.pricing_model().and_then(|id| table.row(id)) else {
+        let Some(row) = self.pricing_model(key).and_then(|id| table.row(id)) else {
             return false;
         };
         let Some(speed) = ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)) else {
@@ -464,7 +469,7 @@ impl RequestPricer for ClaudeRequestPricer {
         _sign_in_kind: Option<ProviderAuthMode>,
     ) -> RequestPricing {
         let (Some(model_id), Some(speed)) = (
-            key.pricing_model(),
+            self.pricing_model(key),
             ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)),
         ) else {
             return RequestPricing::HeldForPrice;
@@ -516,8 +521,8 @@ impl RequestPricer for ClaudeRequestPricer {
     }
 }
 
-// Claude Code defines an omitted basis as list pricing, including on older builds.
-fn stated_figure(entry: &ClaudeModelCost) -> Option<f64> {
+/// A per-result figure in micro-dollars. An omitted basis means list pricing.
+pub(crate) fn stated_figure(entry: &ClaudeModelCost) -> Option<f64> {
     let is_figure = matches!(entry.cost_basis.as_deref(), None | Some("list" | "managed"));
     let cost_usd = entry.cost_usd.filter(|_| is_figure);
     cost_usd.map(|cost_usd| cost_usd * MICRO_DOLLARS_PER_DOLLAR)

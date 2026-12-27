@@ -19,6 +19,7 @@ use sidekicks_provider::pricing::export_status::INTERVALS_WAITED;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::Instant;
 
+use crate::capabilities::without_larger_window_mark;
 use crate::telemetry::records::{ClaudeExportedRequest, ClaudeInteraction, ClaudeRequestSource};
 
 /// How many requests a session's process holds undecided; past it the requests of the turns already
@@ -372,10 +373,19 @@ impl ClaudeProcessRequests {
     // `counts`; answers whether one was there.
     fn claim_twin(&mut self, model_id: &ModelId, counts: &UsageAxisCounts) -> bool {
         let counts = twin_counts(counts);
+        // A span may include the window selection where the streamed model
+        // omitted it. Only use that pairing if there is no exact twin.
         let Some(index) = self
             .streamed
             .iter()
             .position(|message| message.model_id == *model_id && message.counts == counts)
+            .or_else(|| {
+                self.streamed.iter().position(|message| {
+                    message.counts == counts
+                        && without_larger_window_mark(message.model_id.as_str())
+                            == without_larger_window_mark(model_id.as_str())
+                })
+            })
         else {
             return false;
         };

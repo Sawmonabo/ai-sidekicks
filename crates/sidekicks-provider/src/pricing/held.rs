@@ -239,8 +239,7 @@ impl HeldRequestRepricing {
         };
         let models: Vec<&str> = keys
             .iter()
-            .filter(|key| self.pricers.contains_key(&key.provider))
-            .filter_map(UnpricedUsageKey::pricing_model)
+            .filter_map(|key| self.pricers.get(&key.provider)?.pricing_model(key))
             .collect();
         self.price_list.mark_in_use(&models).await;
         for key in keys {
@@ -284,7 +283,7 @@ impl HeldRequestRepricing {
         let models: HashSet<String> = lock(&self.held_keys)
             .price_held
             .iter()
-            .filter_map(UnpricedUsageKey::pricing_model)
+            .filter_map(|key| self.pricers.get(&key.provider)?.pricing_model(key))
             .filter(|model_id| table.row(model_id).is_none())
             .map(str::to_owned)
             .collect();
@@ -351,10 +350,11 @@ impl HeldRequestRepricing {
 
     // Prices what of `key`'s rows its pricer can, and says where the key is left.
     async fn price_key(&self, key: &UnpricedUsageKey) -> KeyOutcome {
+        let pricer = self.pricers.get(&key.provider);
         let (Some(model_id), Some(pricing_model), Some(pricer)) = (
             &key.model_id,
-            key.pricing_model(),
-            self.pricers.get(&key.provider),
+            pricer.and_then(|rule| rule.pricing_model(key)),
+            pricer,
         ) else {
             if lock(&self.held_keys).unpriceable.insert(key.clone()) {
                 tracing::info!(
@@ -658,13 +658,14 @@ impl RequestHeldListener for HeldRequestRepricing {
             let mut held_keys = lock(&held_keys);
             for (request, outcome) in requests.into_iter().zip(&outcomes) {
                 if *outcome == SessionlessOutcome::Written
+                    && request.spend.reported_cost.is_none()
                     && (request.billing_turn.is_none() || request.billing_uses_plan == Some(false))
                 {
                     held_keys.queued_keys.insert(UnpricedUsageKey {
                         provider: request.provider,
                         account_id: request.provider_account_id,
                         model_id: request.spend.model_id,
-                        pricing_model_id: None,
+                        pricing_model_id: request.spend.pricing_model_id,
                         speed: request.spend.speed,
                         processing_region: request.processing_region,
                     });

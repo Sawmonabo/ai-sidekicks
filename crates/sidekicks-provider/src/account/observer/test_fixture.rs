@@ -337,6 +337,8 @@ pub(super) fn turn_spend() -> WindowTurnSpend {
     let count = |count| SafeInt::new(count);
     WindowTurnSpend {
         model_id: Some(FreeFormText::new("haiku".to_owned()).expect("a model id")),
+        pricing_model_id: None,
+        reported_cost: None,
         speed: None,
         input_tokens: count(395),
         output_tokens: count(51),

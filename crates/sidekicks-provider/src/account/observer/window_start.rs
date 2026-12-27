@@ -566,13 +566,13 @@ impl ObserverShared {
         let Some(repricing) = self.request_held.port() else {
             return Ok(());
         };
-        for spend in spends {
+        for spend in spends.iter().filter(|spend| spend.reported_cost.is_none()) {
             let held = HeldRequest {
                 key: UnpricedUsageKey {
                     provider: account.provider.clone(),
                     account_id: provider_account_id.clone(),
                     model_id: spend.model_id.clone(),
-                    pricing_model_id: None,
+                    pricing_model_id: spend.pricing_model_id.clone(),
                     speed: spend.speed.clone(),
                     processing_region: None,
                 },

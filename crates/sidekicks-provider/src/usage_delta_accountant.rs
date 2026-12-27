@@ -603,6 +603,8 @@ pub fn compose_one_turn_spend(
     let figures = delta.row_figures()?;
     Some(WindowTurnSpend {
         model_id,
+        pricing_model_id: None,
+        reported_cost: None,
         speed,
         input_tokens: figures.input,
         output_tokens: figures.output,
@@ -623,13 +625,21 @@ pub(crate) fn resolve_cost_update_provenance(
     row_weights: &[u64],
     derive: impl FnOnce() -> RequestPricing,
 ) -> RequestPricing {
-    if let Some(reported_usd_micros) = provider_reported_cost_usd_micros {
-        if let Some(cost_usd_micros) = whole_usd_micros(reported_usd_micros) {
-            return RequestPricing::Priced {
-                cost_source: UsageCostSource::ProviderReported,
-                shares: split_figure(cost_usd_micros, row_weights),
-            };
-        }
+    if let Some(cost_usd_micros) =
+        provider_reported_cost_usd_micros.and_then(|figure| reported_cost(provider, figure))
+    {
+        return RequestPricing::Priced {
+            cost_source: UsageCostSource::ProviderReported,
+            shares: split_figure(cost_usd_micros, row_weights),
+        };
+    }
+    derive()
+}
+
+/// Validate and round a provider's figure for either a session or a standalone turn.
+pub fn reported_cost(provider: ProviderId, reported_usd_micros: f64) -> Option<UsdMicros> {
+    let cost = whole_usd_micros(reported_usd_micros);
+    if cost.is_none() {
         // Falling through silently would put a derived figure where the provider's was, with no
         // record that the provider's was refused.
         let is_finite = reported_usd_micros.is_finite();
@@ -648,7 +658,7 @@ pub(crate) fn resolve_cost_update_provenance(
             ],
         );
     }
-    derive()
+    cost
 }
 
 // A finite, non-negative figure rounded half to even to whole micro-dollars, `None` when it is not

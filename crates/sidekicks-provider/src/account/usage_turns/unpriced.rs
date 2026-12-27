@@ -106,7 +106,7 @@ pub struct UnpricedUsageKey {
     pub account_id: ProviderAccountId,
     /// The model the requests ran on, `None` where the provider named none.
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// A different model id the provider gave for the price lookup.
+    /// The model id the provider gave for the price lookup, when present.
     pub pricing_model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The speed tier, `None` for the standard rates.
     pub speed: Option<RequestFact>,
@@ -115,14 +115,6 @@ pub struct UnpricedUsageKey {
 }
 
 impl UnpricedUsageKey {
-    /// The provider's exact price lookup name, defaulting to the reported model.
-    pub fn pricing_model(&self) -> Option<&str> {
-        self.pricing_model_id
-            .as_ref()
-            .or(self.model_id.as_ref())
-            .map(FreeFormText::as_str)
-    }
-
     /// Reads the provider, account, model, speed, region and pricing model from six columns.
     pub fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {

@@ -110,7 +110,10 @@ impl LivePricing {
         let Some(price_list) = self.price_list.port() else {
             return;
         };
-        if let Some(pricing_model) = rows.first().and_then(|row| row.key.pricing_model()) {
+        if let Some(pricing_model) = rows
+            .first()
+            .and_then(|row| self.pricer.pricing_model(&row.key))
+        {
             price_list.mark_in_use(&[pricing_model]).await;
         }
         let table = price_list.table();
@@ -297,8 +300,7 @@ impl LivePricing {
 impl LiveUsageRow {
     /// Applies a provider's price lookup name at completion, leaving the usage model intact.
     pub fn set_pricing_model(&mut self, model: &FreeFormText<EVENT_FIELD_MAX_LEN>) {
-        self.key.pricing_model_id =
-            (self.key.model_id.as_ref() != Some(model)).then(|| model.clone());
+        self.key.pricing_model_id = Some(model.clone());
     }
 
     /// The row `recorded` wrote on `session_id` from `delta`, keyed by the delta's model, speed and

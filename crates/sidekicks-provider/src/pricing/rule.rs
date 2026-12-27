@@ -6,6 +6,7 @@ use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::session::cost::UsdMicros;
+use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::account::usage_turns::unpriced::{UnpricedRequest, UnpricedUsageKey};
 use crate::pricing::list::PriceTable;
@@ -28,6 +29,23 @@ pub enum RequestPricing {
 
 /// A provider's rule for pricing its requests from the held price table.
 pub trait RequestPricer: Send + Sync {
+    /// Use the provider's explicit price lookup name whenever supplied.
+    fn pricing_model<'a>(&self, key: &'a UnpricedUsageKey) -> Option<&'a str> {
+        key.pricing_model_id
+            .as_ref()
+            .map(FreeFormText::as_str)
+            .or_else(|| {
+                key.model_id
+                    .as_ref()
+                    .map(|id| self.fallback_pricing_model(id.as_str()))
+            })
+    }
+
+    /// The model to price when only the usage model is known.
+    fn fallback_pricing_model<'a>(&self, model: &'a str) -> &'a str {
+        model
+    }
+
     /// Whether the rule reads the account's sign-in kind, so the repricing reads the kind only for
     /// a provider whose rule needs it.
     fn needs_sign_in_kind(&self) -> bool;

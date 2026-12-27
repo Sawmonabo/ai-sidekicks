@@ -121,7 +121,7 @@ pub(crate) struct ClaudeMessageUsageObservation {
 }
 
 /// What prices one assistant message's request, each absent where the message carries none or a
-/// value that does not fit: its model without the larger-window mark, its speed as given, its
+/// value that does not fit: its exact model, its speed as given, its
 /// region (none for `global` or `not_available`), and its longer-lifetime cache write and web
 /// searches so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub(crate) struct ClaudeMessageRequestFacts {
 /// started, as a `result`'s `model_usage_since_last_result` entry states them over every thread.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeModelCost {
-    /// The model, without the larger-window mark.
+    /// The model as reported, including any larger-window mark.
     pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
     /// The provider's exact price lookup name, when it supplied one.
     pub(crate) pricing_model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
