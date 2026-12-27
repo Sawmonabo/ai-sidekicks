@@ -118,6 +118,7 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
       return (
         <ToolRow
           row={props.row}
+          isChanging={props.isChanging}
           density={props.density}
           footnotes={footnotes}
           {...(props.row.content === undefined ? {} : { content: props.row.content })}

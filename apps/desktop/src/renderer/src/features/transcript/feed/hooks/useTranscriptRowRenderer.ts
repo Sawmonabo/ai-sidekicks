@@ -20,6 +20,7 @@ export function useTranscriptRowRenderer(
 ): ViewportRowRenderer {
   const {
     transcriptWindow,
+    changingRowIds,
     foldedRunGroupKeys,
     foldedCallRowIds,
     openedOutputRowIds,
@@ -47,6 +48,7 @@ export function useTranscriptRowRenderer(
       const body = createElement(TranscriptRowDispatch, {
         row,
         transcriptWindow,
+        changingRowIds,
         foldedRunGroupKeys,
         foldedCallRowIds,
         openedOutputRowIds,
@@ -79,6 +81,7 @@ export function useTranscriptRowRenderer(
       previousKey,
       locale,
       transcriptWindow,
+      changingRowIds,
       foldedRunGroupKeys,
       foldedCallRowIds,
       openedOutputRowIds,

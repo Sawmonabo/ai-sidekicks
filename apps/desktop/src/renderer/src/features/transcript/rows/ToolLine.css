@@ -13,11 +13,6 @@
   color: var(--meridian-text-muted);
 }
 
-.meridian-tool-card > .meridian-tool-card__mark {
-  align-self: start;
-  min-height: 1lh;
-}
-
 .meridian-tool-card__header {
   grid-column: 1 / -1;
   display: grid;
@@ -31,7 +26,7 @@
 
 .meridian-transcript-tool__line {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: var(--meridian-space-2);
   min-width: 0;
 }
@@ -71,18 +66,28 @@
 
 .meridian-tool-card__elapsed {
   flex: none;
+  min-inline-size: 3rem;
+  text-align: end;
   color: var(--meridian-text-faint);
   font-size: var(--meridian-text-xs);
   font-variant-numeric: tabular-nums;
 }
 
+.meridian-tool-card__mark {
+  /* Foldable calls, single-line answers and off-list frames share a word origin. */
+  min-inline-size: calc(2 * var(--meridian-glyph-size) + var(--meridian-space-1));
+  justify-content: flex-end;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-tool-card__failure {
+  min-inline-size: var(--meridian-glyph-size);
+  align-self: center;
+}
+
 .meridian-tool-card__disclosure {
-  align-self: stretch;
   padding: 0;
-  border: 0;
-  background: none;
   color: var(--meridian-text-faint);
-  cursor: pointer;
 }
 
 .meridian-tool-card__header:hover .meridian-tool-card__disclosure,
@@ -93,20 +98,9 @@
 .meridian-transcript-tool__details,
 .meridian-tool-card__result {
   grid-column: 2;
+  min-inline-size: 0;
   overflow-wrap: anywhere;
   color: var(--meridian-text-muted);
-}
-
-.meridian-tool-card__result {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: var(--meridian-space-2);
-}
-
-.meridian-tool-card__result::before {
-  content: "└" / "";
-  color: var(--meridian-text-faint);
-  font-family: var(--meridian-font-mono);
 }
 
 .meridian-tool-card[data-quiet] :is(.meridian-tool-card__subject, .meridian-tool-card__name) {
@@ -145,8 +139,10 @@
   font-family: inherit;
 }
 
-:root[data-screen-reader-mode] .meridian-tool-card__mark,
-:root[data-screen-reader-mode] .meridian-tool-card__result::before,
+:root[data-screen-reader-mode] .meridian-tool-card__mark > .meridian-glyph,
+:root[data-screen-reader-mode] .meridian-tool-card__mark:not(:has(button)),
+:root[data-screen-reader-mode] .meridian-tool-card__failure:empty,
+:root[data-screen-reader-mode] .meridian-tool-card__elapsed:empty,
 :root[data-screen-reader-mode] .meridian-tool-card__failure > .meridian-glyph {
   display: none;
 }

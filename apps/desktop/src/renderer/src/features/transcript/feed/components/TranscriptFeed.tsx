@@ -380,6 +380,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   );
   const renderRow = useTranscriptRowRenderer({
     renderDispatch,
+    changingRowIds: windows.changingRowIds,
     transcriptWindow,
     foldedRunGroupKeys,
     foldedCallRowIds,

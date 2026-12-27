@@ -22,7 +22,7 @@ import "./SessionToolRow.css";
 export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const { row } = props;
   const { message, waiting } = row.sessionTool!;
-  const { originalName, elapsed } = toolRowHeadingOf(row);
+  const { originalName, elapsed, startedAt } = toolRowHeadingOf(row, props.isChanging);
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
@@ -91,6 +91,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         (message !== undefined && message.sourceSessionId !== row.sessionId)
       }
       elapsed={elapsed}
+      startedAt={startedAt}
       failed={failed}
       open={open}
       onToggle={expandable ? props.onDensityToggle : undefined}

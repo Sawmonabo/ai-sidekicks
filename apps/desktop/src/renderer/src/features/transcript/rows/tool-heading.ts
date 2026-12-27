@@ -8,6 +8,7 @@ import type {
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
+import { parseInstant } from "#renderer/lib/instant.js";
 import type { PatchLocation, PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type {
@@ -25,7 +26,7 @@ const END_CAUSE_LABELS: Record<ToolCallEndCause, string> = {
 };
 
 /** Read the provider's display fields. A completion may supply a query or a server learned later. */
-export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
+export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false): ToolRowHeading {
   const payload = projectedPayload(row);
   const input = payload as unknown as ToolActivityPayload;
   const result = row.toolResult?.payload;
@@ -60,7 +61,8 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
       : patches?.[0] && row.editedAction === undefined
         ? { path: patches[0].path }
         : undefined;
-  const duration = ending?.durationMs ?? result?.durationMs ?? input.durationMs;
+  const duration =
+    ending?.durationMs ?? result?.durationMs ?? input.durationMs ?? pairedDuration(row);
   const changes = row.toolHandoff?.toolArgumentSummary;
   const parts =
     result?.toolArgumentSummary ?? (changes === undefined ? input.toolArgumentSummary : changes);
@@ -90,6 +92,15 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
         ? undefined
         : bodyId,
     elapsed: duration === undefined ? undefined : formatToolDuration(duration),
+    startedAt:
+      isChanging &&
+      row.type === TOOL_CALL_OPENING_EVENT_TYPE &&
+      row.toolResult === undefined &&
+      decision === undefined &&
+      ending === undefined &&
+      duration === undefined
+        ? row.timestamp
+        : undefined,
     failed: failed || decision !== undefined,
     exit:
       failed && ending?.exitCode !== undefined ? `exit ${formatCount(ending.exitCode)}` : undefined,
@@ -148,7 +159,7 @@ export function holdsToolInput(row: ProjectedTranscriptRow): boolean {
 const RESULT_PREVIEW_LENGTH = 1024;
 
 /** Short results fit under the word without an additional disclosure. */
-export function isShortToolOutput(output: PublishedText): boolean {
+export function isShortToolOutput(output: Pick<PublishedText, "length" | "indexOf">): boolean {
   if (output.length > RESULT_PREVIEW_LENGTH) return false;
   const newline = output.indexOf("\n", 0);
   return newline < 0 || newline === output.length - 1;
@@ -181,7 +192,20 @@ interface ToolRowHeading extends ToolLabel {
   /** The event holding the printed result. A file list and call input are not output. */
   readonly outputId: string | undefined;
   readonly elapsed: string | undefined;
+  readonly startedAt: string | undefined;
   readonly failed: boolean;
   readonly exit: string | undefined;
   readonly outcome: string | undefined;
+}
+
+/** Use the paired events only when the provider supplied no elapsed figure. */
+function pairedDuration(row: ProjectedTranscriptRow): number | undefined {
+  if (row.type !== TOOL_CALL_OPENING_EVENT_TYPE || row.toolResult?.timestamp === undefined) {
+    return undefined;
+  }
+  const started = parseInstant(row.timestamp).epochMilliseconds;
+  const ended = parseInstant(row.toolResult.timestamp).epochMilliseconds;
+  return started !== undefined && ended !== undefined && ended >= started
+    ? ended - started
+    : undefined;
 }

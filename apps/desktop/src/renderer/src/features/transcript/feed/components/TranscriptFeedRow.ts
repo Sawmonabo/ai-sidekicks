@@ -25,6 +25,7 @@ export const TranscriptFeedRow: React.NamedExoticComponent<TranscriptFeedRowProp
   (props: TranscriptFeedRowProps): React.ReactNode =>
     props.renderTranscriptRow({
       row: props.row,
+      isChanging: props.isChanging,
       isSuperseded: props.isSuperseded,
       density: props.density,
       isOutputOpened: props.isOutputOpened,

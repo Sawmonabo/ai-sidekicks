@@ -24,6 +24,8 @@ export type TranscriptRowDensity = (typeof TRANSCRIPT_ROW_DENSITIES)[number];
 export interface TranscriptRowProps {
   /** The projected row, wire-verbatim, as `@ai-sidekicks/contracts` defines it. */
   readonly row: ProjectedTranscriptRow;
+  /** A live call or question in the feed's changing-row index. */
+  readonly isChanging?: boolean | undefined;
   /** Whether a rollback boundary later in the list supersedes this row. */
   readonly isSuperseded: boolean;
   readonly density: TranscriptRowDensity;

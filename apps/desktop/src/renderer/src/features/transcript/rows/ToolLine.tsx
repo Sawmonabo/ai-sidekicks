@@ -1,6 +1,7 @@
 import { useContext, useRef } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { LiveElapsed } from "#renderer/components/RunningCommandRow/LiveElapsed.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { ViewportSelectionTrackerContext } from "../viewport/selection/context.js";
@@ -43,6 +44,21 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
           }}
         >
           <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
+            {onToggle ? (
+              <HoverLabel text={open ? "Hide details" : "Show details"} textRole="spoken">
+                <button
+                  className="meridian-disclosure-trigger meridian-tool-card__disclosure"
+                  type="button"
+                  aria-expanded={open}
+                  aria-label={name}
+                  onClick={(event) => {
+                    if (event.detail === 0 || !clearsSelection.current) onToggle();
+                  }}
+                >
+                  <Glyph name={open ? "chevron-down" : "chevron-right"} />
+                </button>
+              </HoverLabel>
+            ) : null}
             <Glyph name={mark.glyph} />
           </span>
           <div className="meridian-transcript-tool__line">
@@ -65,29 +81,22 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             {props.changes ? " " : null}
             {props.changes}
             {props.failed ? " " : null}
-            {props.failed ? (
-              <span className="meridian-tool-card__failure">
-                <Glyph name="close" title="Failed" />
-                <span>Failed</span>
-              </span>
-            ) : null}
-            {props.elapsed === undefined ? null : " "}
-            {props.elapsed === undefined ? null : (
-              <span className="meridian-tool-card__elapsed">
+            <span className="meridian-tool-card__failure">
+              {props.failed ? (
+                <>
+                  <Glyph name="close" title="Failed" />
+                  <span>Failed</span>
+                </>
+              ) : null}
+            </span>
+            {props.elapsed === undefined && props.startedAt === undefined ? null : " "}
+            <span className="meridian-tool-card__elapsed">
+              {props.startedAt !== undefined ? (
+                <LiveElapsed startedAt={props.startedAt} />
+              ) : props.elapsed !== undefined ? (
                 <WireFigure value={props.elapsed} />
-              </span>
-            )}
-            {onToggle ? (
-              <button
-                className="meridian-tool-card__disclosure"
-                type="button"
-                aria-expanded={open}
-                aria-label={name}
-                onClick={onToggle}
-              >
-                <Glyph name={open ? "chevron-down" : "chevron-right"} />
-              </button>
-            ) : null}
+              ) : null}
+            </span>
           </div>
         </div>
         {open && props.patches ? (
@@ -100,6 +109,9 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
         ) : null}
         {open && props.children ? (
           <div className="meridian-transcript-tool__details">{props.children}</div>
+        ) : null}
+        {props.controls ? (
+          <div className="meridian-transcript-tool__details">{props.controls}</div>
         ) : null}
       </div>
     </TranscriptRowLayout>
@@ -116,6 +128,9 @@ interface ToolLineProps extends ToolLabel {
   readonly changes?: React.ReactNode;
   readonly patches?: React.ReactNode;
   readonly elapsed: string | undefined;
+  readonly startedAt?: string | undefined;
+  /** The live command still accepts input and can be stopped with its output closed. */
+  readonly controls?: React.ReactNode;
   readonly failed: boolean;
   readonly open: boolean;
   readonly onToggle?: (() => void) | undefined;

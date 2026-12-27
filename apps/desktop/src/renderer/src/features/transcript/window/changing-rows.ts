@@ -111,7 +111,13 @@ export class ChangingRowIndex {
     }
     if (
       row.kind !== "run" ||
-      (!row.hasToolOpening && classifyTranscriptRow(row)?.kind !== "tool-call")
+      row.type === "agent.toolCall.backgrounded" ||
+      (!row.hasToolOpening &&
+        !(
+          row.hasSessionOpening &&
+          (row.type === "agent.toolCall.completed" || row.type === "agent.toolCall.failed")
+        ) &&
+        classifyTranscriptRow(row)?.kind !== "tool-call")
     ) {
       return;
     }

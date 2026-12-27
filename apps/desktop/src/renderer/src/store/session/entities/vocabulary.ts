@@ -184,6 +184,8 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           /** The result is drawn on its opening. Large bodies are still read by the result's id. */
           readonly toolResult?: {
             readonly id: string;
+            /** The ending event's clock, independent of which event supplied the body. */
+            readonly timestamp?: string | undefined;
             readonly payload: ToolActivityPayload | undefined;
             readonly failed: boolean;
             readonly arguments: ProjectedRowContent | undefined;

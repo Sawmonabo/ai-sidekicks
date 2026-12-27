@@ -2,52 +2,116 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { BackgroundMark } from "../BackgroundMark/BackgroundMark.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
-import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
-import type { Clock } from "#renderer/lib/clock.js";
-import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import type { CommandTail, LiveCommand } from "#renderer/lib/running-command.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
-import { formatElapsedClock } from "#renderer/lib/wire/figures.js";
+import { LiveElapsed } from "./LiveElapsed.js";
 import "./RunningCommandRow.css";
 
-/** One running command, with the working list's link or the transcript's input and move control. */
-export function RunningCommandRow(props: {
+/** The working list links to the transcript. Both use the same controls and held output. */
+export function RunningCommandRow(props: RunningCommandProps): React.JSX.Element {
+  const { row } = props;
+  const { command } = row;
+  const inTranscript = "renderTranscript" in props;
+  const hasControls = inTranscript || command.toolCallId === undefined;
+  const subject = (inTranscript && props.argument) || command.name;
+  const name = command.waitingInForeground ? subject : <BackgroundMark>{subject}</BackgroundMark>;
+  const actions = (
+    <>
+      <button type="button" onClick={row.stop}>
+        Stop
+      </button>
+      {hasControls && command.canMoveToBackground && !command.outputHeld ? (
+        <button type="button" onClick={row.move}>
+          Move to background
+        </button>
+      ) : null}
+    </>
+  );
+  const input = (
+    <>
+      {hasControls && (command.acceptsInput || command.prompt !== undefined) ? (
+        <CommandInput key={command.prompt?.text} row={row} />
+      ) : null}
+      {row.failure === undefined ? null : (
+        <div className="meridian-running-command__failure">{row.failure}</div>
+      )}
+    </>
+  );
+  const output = command.outputHeld ? (
+    <div className="meridian-running-command__held">
+      Output lands when the command ends
+      {!hasControls || !command.canMoveToBackground ? null : (
+        <>
+          {" "}
+          ·{" "}
+          <button type="button" onClick={row.move}>
+            Move to background to stream it
+          </button>
+        </>
+      )}
+    </div>
+  ) : inTranscript ? (
+    props.output
+  ) : (
+    <OutputTail tail={row.tail} />
+  );
+  if (inTranscript) {
+    return props.renderTranscript(
+      name,
+      output,
+      <div className="meridian-running-command">
+        <div className="meridian-running-command__line">{actions}</div>
+        {input}
+      </div>,
+    );
+  }
+  return (
+    <ListEntry
+      row={row}
+      onShow={props.onShow}
+      name={name}
+      actions={actions}
+      output={output}
+      input={input}
+    />
+  );
+}
+
+type RunningCommandProps = { readonly row: LiveCommand } & (
+  | { readonly onShow: () => void }
+  | {
+      readonly argument: string;
+      readonly output: React.ReactNode;
+      readonly renderTranscript: (
+        subject: React.ReactNode,
+        output: React.ReactNode,
+        controls: React.ReactNode,
+      ) => React.JSX.Element;
+    }
+);
+
+function ListEntry({
+  row,
+  onShow,
+  name,
+  actions,
+  output,
+  input,
+}: {
   readonly row: LiveCommand;
-  readonly clock: Clock;
-  readonly locale: string;
-  readonly onShow?: () => void;
-  readonly heading?: {
-    readonly name: string;
-    readonly originalName: string | undefined;
-    readonly argument: string;
-  };
-  /** The transcript supplies its own output cut. The list has a scrollable tail. */
-  readonly output?: React.ReactNode;
+  readonly onShow: () => void;
+  readonly name: React.ReactNode;
+  readonly actions: React.ReactNode;
+  readonly output: React.ReactNode;
+  readonly input: React.ReactNode;
 }): React.JSX.Element {
-  const { row, clock, locale, onShow } = props;
   const { command } = row;
   const [opened, setOpened] = useState(true);
-  const started = parseInstant(command.startedAt).epochMilliseconds;
-  const now = useDrawnInstant(clock, [started], (instant) =>
-    started === undefined ? Infinity : nextSecondMark(instant),
-  );
-  const subject = props.heading?.argument || command.name;
-  const name = command.waitingInForeground ? subject : <BackgroundMark>{subject}</BackgroundMark>;
-  const isList = onShow !== undefined;
-  const hasTranscriptControls = !isList || command.toolCallId === undefined;
   return (
-    <div className="meridian-running-command" data-list={isList || undefined}>
+    <div className="meridian-running-command">
       <div className="meridian-running-command__line">
-        {props.heading && (
-          <HoverLabel text={props.heading.originalName} textRole="description">
-            <span className="meridian-running-command__word">{props.heading.name}</span>
-          </HoverLabel>
-        )}
-        <HoverLabel
-          text={command.name}
-          textRole={command.name === subject ? "visible-text" : "description"}
-        >
-          {isList && command.toolCallId !== undefined ? (
+        <HoverLabel text={command.name} textRole="visible-text">
+          {command.toolCallId !== undefined ? (
             <button type="button" className="meridian-running-command__name" onClick={onShow}>
               {name}
             </button>
@@ -55,19 +119,10 @@ export function RunningCommandRow(props: {
             <span className="meridian-running-command__name">{name}</span>
           )}
         </HoverLabel>
-        {started === undefined ? null : (
-          <span className="meridian-running-command__elapsed">
-            {formatElapsedClock(Math.max(0, now - started), locale, "live")}
-          </span>
-        )}
-        <button type="button" onClick={row.stop}>
-          Stop
-        </button>
-        {hasTranscriptControls && command.canMoveToBackground && !command.outputHeld ? (
-          <button type="button" onClick={row.move}>
-            Move to background
-          </button>
-        ) : null}
+        <span className="meridian-running-command__elapsed">
+          <LiveElapsed startedAt={command.startedAt} />
+        </span>
+        {actions}
         <button
           type="button"
           className="meridian-running-command__disclosure"
@@ -78,30 +133,8 @@ export function RunningCommandRow(props: {
           <Glyph name={opened ? "chevron-down" : "chevron-right"} />
         </button>
       </div>
-      {opened ? (
-        command.outputHeld ? (
-          <div className="meridian-running-command__held">
-            Output lands when the command ends
-            {!hasTranscriptControls || !command.canMoveToBackground ? null : (
-              <>
-                {" "}
-                ·{" "}
-                <button type="button" onClick={row.move}>
-                  Move to background to stream it
-                </button>
-              </>
-            )}
-          </div>
-        ) : (
-          (props.output ?? <OutputTail tail={row.tail} />)
-        )
-      ) : null}
-      {hasTranscriptControls && (command.acceptsInput || command.prompt !== undefined) ? (
-        <CommandInput key={command.prompt?.text} row={row} />
-      ) : null}
-      {row.failure === undefined ? null : (
-        <div className="meridian-running-command__failure">{row.failure}</div>
-      )}
+      {opened ? output : null}
+      {input}
     </div>
   );
 }

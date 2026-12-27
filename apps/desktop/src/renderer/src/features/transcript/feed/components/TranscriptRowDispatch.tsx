@@ -20,9 +20,10 @@ import { type TranscriptRowBody } from "../../rows/renderer.js";
 import { densityFor } from "../fold-state.js";
 import { TranscriptFeedRow } from "./TranscriptFeedRow.js";
 
-/** Everything the dispatch reads beyond the key itself. Each member is stable except the window. */
+/** Everything the dispatch reads beyond the key itself. */
 export interface TranscriptRowDispatchOptions {
   readonly transcriptWindow: TranscriptWindowModel;
+  readonly changingRowIds: ReadonlySet<string>;
   readonly foldedRunGroupKeys: ReadonlySet<string>;
   readonly foldedCallRowIds: ReadonlySet<string>;
   /** The calls whose output a person opened whole. */
@@ -121,6 +122,7 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     ) : (
       <TranscriptFeedRow
         row={projected}
+        isChanging={props.changingRowIds.has(projected.id)}
         isSuperseded={isSuperseded}
         // Read from the session's folds, not the row, so a folded call stays folded when it
         // scrolls out of the drawn window and back.

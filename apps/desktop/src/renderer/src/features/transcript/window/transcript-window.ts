@@ -623,6 +623,7 @@ class WindowAccumulation {
         ...(output === undefined ? {} : { content: output }),
         toolResult: {
           id: keepOutput ? prior.id : row.id,
+          timestamp: command || ending === undefined ? row.timestamp : prior?.timestamp,
           payload,
           failed: command ? prior?.failed === true : row.type === "agent.toolCall.failed",
           arguments: prior ? prior.arguments : content,

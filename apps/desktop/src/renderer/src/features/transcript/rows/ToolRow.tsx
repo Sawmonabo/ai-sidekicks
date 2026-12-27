@@ -2,7 +2,6 @@ import { useContext, useSyncExternalStore } from "react";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
@@ -20,17 +19,14 @@ import {
   type InlineCardPropsByKind,
 } from "#renderer/registries/inline-cards/registry.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { withoutResidualEscapes, withoutResidualEscapesInPieces } from "./ansi/escape-sequences.js";
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
 import type { ToolRowProps } from "./card-props.js";
 import { RowToggleContext } from "./RowToggleProvider.js";
 import { FullBodyReadsContext } from "./full-body-reads.js";
-import { hasToolBody, toolMark } from "./kind.js";
+import { hasToolBody } from "./kind.js";
 import { SessionToolRow } from "./SessionToolRow.js";
 import {
   allowsToolOutput,
@@ -56,7 +52,7 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
 
 function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const { row, liveText } = props;
-  const heading = toolRowHeadingOf(row);
+  const heading = toolRowHeadingOf(row, props.isChanging);
   const { word, file, argument, failed, exit, outcome } = heading;
   const workspace = useContext(WorkspaceFiles);
   const toggles = useContext(RowToggleContext);
@@ -157,6 +153,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
         ) : null
       }
       elapsed={heading.elapsed}
+      startedAt={heading.startedAt}
       failed={failed}
       open={open}
       onToggle={hasDetails ? props.onDensityToggle : undefined}
@@ -246,7 +243,8 @@ function ReviewerLines({ row }: Pick<ToolRowProps, "row">): React.JSX.Element | 
   );
 }
 
-// Only the running command subscribes to changes of the clock.
+// The header only needs to know when the command grows a foldable body. The tail
+// subscribes to its actual text while drawn and the feed keeps the fold by row id.
 function RunningTool({
   command,
   row,
@@ -254,33 +252,38 @@ function RunningTool({
   readonly command: LiveCommand;
   readonly row: ToolRowProps;
 }): React.JSX.Element {
-  const clock = useClock();
-  const locale = useClockLocale();
   const heading = toolRowHeadingOf(row.row);
-  const name = toolDisplayName(heading);
-  const mark = toolMark(heading);
+  const canFold = useSyncExternalStore(
+    command.tail.subscribe,
+    () => !command.command.outputHeld && !isShortToolOutput(command.tail.snapshot()),
+  );
+  const open = row.density === "expanded";
+  const blocked = row.row.toolDecision?.kind === "blocked";
   return (
-    <TranscriptRowLayout authorLabel={name}>
-      <div className="meridian-tool-card">
-        <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
-          <Glyph name={mark.glyph} />
-        </span>
-        <RunningCommandRow
-          heading={{ name, originalName: heading.originalName, argument: heading.argument }}
-          row={command}
-          clock={clock}
-          locale={locale}
-          output={<RunningOutput command={command} row={row} />}
-        />
-        {row.row.toolDecision?.kind === "blocked" && (
-          <div className="meridian-tool-card__result">
-            <div>
-              <ReviewerLines row={row.row} />
-            </div>
-          </div>
-        )}
-      </div>
-    </TranscriptRowLayout>
+    <RunningCommandRow
+      row={command}
+      argument={heading.argument}
+      output={<RunningOutput command={command} row={row} />}
+      renderTranscript={(subject, output, controls) => (
+        <ToolLine
+          word={heading.word}
+          family={heading.family}
+          server={heading.server}
+          originalName={heading.originalName}
+          subject={subject}
+          subjectTitle={command.command.name}
+          startedAt={command.command.startedAt}
+          elapsed={undefined}
+          failed={heading.failed}
+          onToggle={canFold ? row.onDensityToggle : undefined}
+          result={blocked ? <ReviewerLines row={row.row} /> : null}
+          controls={controls}
+          open={!canFold || open}
+        >
+          {output}
+        </ToolLine>
+      )}
+    />
   );
 }
 
@@ -293,15 +296,13 @@ function RunningOutput({
 }): React.JSX.Element | null {
   const output = useSyncExternalStore(command.tail.subscribe, command.tail.snapshot);
   return output ? (
-    <div className="meridian-tool-card__result">
-      <OutputHeightCut
-        opening={row.outputOpening}
-        className="meridian-transcript-tool__tail"
-        rowKey={row.row.id}
-        liveByteLength={measureUtf8ByteLength(output)}
-      >
-        {withoutResidualEscapes(output)}
-      </OutputHeightCut>
-    </div>
+    <OutputHeightCut
+      opening={row.outputOpening}
+      className="meridian-transcript-tool__tail"
+      rowKey={row.row.id}
+      liveByteLength={measureUtf8ByteLength(output)}
+    >
+      {withoutResidualEscapes(output)}
+    </OutputHeightCut>
   ) : null;
 }

@@ -108,6 +108,8 @@ export interface TranscriptFeedWindowsInputs {
 /** The chain's windows, unfolded and as the feed draws them, with what the feed does over them. */
 export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
+  /** Calls and questions that have not settled, independent of text reveal. */
+  readonly changingRowIds: ReadonlySet<string>;
   readonly childLinks: readonly ChildRunLink[];
   readonly dispatches: ReadonlyMap<string, readonly string[]>;
   readonly handBackLabels: ReadonlyMap<string, string>;
@@ -637,6 +639,7 @@ export function useTranscriptFeedWindows(
 
   return {
     firstReadSettled,
+    changingRowIds,
     childLinks,
     dispatches,
     handBackLabels,

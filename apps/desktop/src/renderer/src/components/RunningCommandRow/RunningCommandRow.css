@@ -13,7 +13,8 @@
   gap: var(--meridian-space-2);
 }
 
-.meridian-running-command button {
+.meridian-running-command button,
+.meridian-running-command__held button {
   border: 0;
   background: none;
   padding: 0;
@@ -22,7 +23,8 @@
   cursor: pointer;
 }
 
-.meridian-running-command button:hover {
+.meridian-running-command button:is(:hover, :focus-visible),
+.meridian-running-command__held button:is(:hover, :focus-visible) {
   text-decoration: underline;
 }
 
@@ -66,11 +68,6 @@
   color: var(--meridian-red-text);
 }
 
-.meridian-running-command__word {
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-12);
-}
-
 .meridian-running-command__elapsed,
 .meridian-running-command .meridian-running-command__disclosure {
   flex: none;
@@ -90,11 +87,4 @@
 .meridian-running-command__held {
   font-family: var(--meridian-font-sans);
   color: var(--meridian-text-muted);
-}
-
-.meridian-running-command:not([data-list]) .meridian-running-command__held::before {
-  content: "└" / "";
-  margin-inline-end: var(--meridian-space-2);
-  font-family: var(--meridian-font-mono);
-  color: var(--meridian-text-faint);
 }
