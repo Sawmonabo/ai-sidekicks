@@ -16,6 +16,7 @@ import type {
 import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
+import type { MachineEditorMethodTypes } from "@ai-sidekicks/contracts/machine/editor";
 import type { PreviewPageHostMethodTypes } from "@ai-sidekicks/contracts/preview/page-host";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
@@ -151,11 +152,21 @@ export type PageHostRequest = {
 /** The reply types of the page host's method table. */
 export type PageHostReply = PreviewPageHostMethodTypes[keyof PreviewPageHostMethodTypes]["result"];
 
+/** The editor read shares the desktop connection and requires no open page. */
+export type DesktopHostReply =
+  | PageHostReply
+  | MachineEditorMethodTypes["machine.editor.list"]["result"];
+
 /** The helper's correlation id is local to the one parent port. */
 export interface PageHostAsk {
   readonly kind: "page.requested";
   readonly askId: number;
-  readonly request: PageHostRequest;
+  readonly request:
+    | PageHostRequest
+    | {
+        readonly method: "machine.editor.list";
+        readonly params: MachineEditorMethodTypes["machine.editor.list"]["params"];
+      };
 }
 
 /** A private answer over that same port, already serialized by main. */

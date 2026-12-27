@@ -1,11 +1,12 @@
 import type { DaemonRequestOutcome } from "@ai-sidekicks/client-sdk";
 import { MAX_CALLS_IN_FLIGHT } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
+import { MACHINE_EDITOR_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/machine/editor";
 import { PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/preview/page-host";
 import type { ClientHelperDaemonClient } from "./addon.js";
 import type { PageHostAnswer, PageHostAsk } from "./messages.js";
 
-/** Forward only the page-host table, over the helper's private parent port. A dropped link
+/** Forward page-host calls and the editor read over the helper's private parent port. A dropped link
  * settles every unanswered ask so nothing can answer a future connection's request. */
 export class PageRequests {
   readonly #send: (request: PageHostAsk) => void;
@@ -17,7 +18,10 @@ export class PageRequests {
   }
 
   public register(client: ClientHelperDaemonClient, current: () => boolean): void {
-    for (const { method } of Object.values(PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS)) {
+    for (const { method } of [
+      ...Object.values(PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS),
+      MACHINE_EDITOR_METHOD_DESCRIPTORS["machine.editor.list"],
+    ]) {
       if (method === "preview.page.edit") continue;
       client.answerDaemonRequests(method, async (request) => {
         if (!current()) throw new Error("The page host link closed.");

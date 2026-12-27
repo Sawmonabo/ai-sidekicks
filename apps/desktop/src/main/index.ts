@@ -34,6 +34,7 @@ import { readAppFacts } from "./bridge/app-facts.js";
 import { answerFilePathAsk } from "./bridge/daemon.js";
 import { FilePathRefs } from "./bridge/file-path/refs.js";
 import { createClipboardCopies, installBridgeHandlers } from "./bridge/install-handlers.js";
+import { listEditors } from "./bridge/native/editors/installed.js";
 import { PASTED_IMAGES_FOLDER_NAME, PastedImages } from "./bridge/native/file-intake.js";
 import { checkFixtureLaunchAgainstCatalog, parseFixtureLaunch } from "./fixture-launch.js";
 import { installApplicationMenu } from "./menu.js";
@@ -421,7 +422,11 @@ function startApplication(
         start: () => startClientHelper(isolatedService),
         isPackaged: installLocation.isPackaged,
         presentsToken: operatingSystem.isTokenPresented(installLocation.isPackaged),
-        answerPageRequest: (request) => previewPages.answer(request),
+        answerPageRequest: async (request) => {
+          if (request.method === "machine.editor.list")
+            return { editors: await listEditors(operatingSystem.installedEditors) };
+          return previewPages.answer(request);
+        },
         answerFilePathAsk: (window, ask) =>
           answerFilePathAsk({ filePathRefs, pastedImages }, window, ask),
         logWarning: (message) => {

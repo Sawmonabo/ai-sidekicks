@@ -101,6 +101,7 @@ pub(crate) async fn register_method_inputs(
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<Option<MethodInputs>, MethodInputsError> {
+    crate::ipc::handlers::machine::register_editor_list(builder, Arc::clone(&page_host))?;
     let (browser, ports) = preview::register(builder, page_host, &start).await?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
     let cloud = cloud::CloudStart::new(&start)?;

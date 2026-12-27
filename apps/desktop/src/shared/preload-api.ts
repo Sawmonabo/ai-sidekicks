@@ -31,6 +31,7 @@ import type {
   DaemonDataEraseResponse,
   DaemonDataExportStartResponse,
 } from "@ai-sidekicks/contracts/daemon/data";
+import type { EditorEntry } from "@ai-sidekicks/contracts/machine/editor";
 import type {
   MachineSettings,
   MachineSettingsChange,
@@ -149,15 +150,7 @@ export interface NotificationPermission {
   readonly state: "granted" | "denied" | "not-determined" | "unsupported";
 }
 
-/**
- * One editor the app looks for. `installed` is whether this machine has it, found through the
- * operating system's register of installed apps; one that is not can be shown, not chosen.
- */
-export interface EditorEntry {
-  readonly id: string;
-  readonly label: string;
-  readonly installed: boolean;
-}
+export type { EditorEntry };
 
 /**
  * What a copy of text puts on the clipboard: the plain text, and a formatted flavor beside it that

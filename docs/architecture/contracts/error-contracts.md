@@ -310,6 +310,7 @@ WebAuthn-ceremony refusals (Plan-015 Phase 6). Both codes are served on **contro
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
+| `machine.editorList.unavailable` | The selected computer’s desktop is disconnected or could not read its editor choices. The device can retry the read. | `unavailable` | 503 |
 | `machine.permissionDenied` | The caller has no access to the enrolled machine. Unknown, removed and other accounts' machines give the same reply. Registration also requires the machine's own sign-in. | `permissionDenied` | 403 |
 | `machine.keyChanged` | `machine.register` named a machine id the account holds under another identity key: the machine's database was restored from before its registration, so the machine is linked again | `alreadyExists` | 409 |
 | `machine.remoteControl.off` | The account disabled Remote Control before the machine could register or connect. The service turns the switch off locally and stays signed in. | `failedPrecondition` | 409 |

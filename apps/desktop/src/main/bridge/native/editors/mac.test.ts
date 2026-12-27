@@ -43,7 +43,7 @@ describe("the installed editors on macOS", () => {
       ),
     );
 
-    const entries = await listEditors(installedEditors);
+    const entries = await listEditors(() => installedEditors);
 
     expect(entries.map((entry) => entry.id)).toStrictEqual(EDITOR_CATALOG.map((e) => e.id));
     expect(entries.filter((entry) => entry.installed).map((entry) => entry.id)).toStrictEqual([
@@ -55,7 +55,7 @@ describe("the installed editors on macOS", () => {
   it("refuses a register answer that is not bundle ids mapped to app paths", async () => {
     const installedEditors = new MacInstalledEditors(() => Promise.resolve('{"dev.zed.Zed": 1}'));
 
-    await expect(listEditors(installedEditors)).rejects.toThrow('"code": "invalid_type"');
+    await expect(listEditors(() => installedEditors)).rejects.toThrow('"code": "invalid_type"');
   });
 
   it.runIf(process.platform === "darwin")(

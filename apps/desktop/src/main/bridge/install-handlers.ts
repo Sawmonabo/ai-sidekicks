@@ -430,7 +430,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
         },
       );
     },
-    [BRIDGE_CHANNELS.listEditors]: () => listEditors(operatingSystem.installedEditors(runProgram)),
+    [BRIDGE_CHANNELS.listEditors]: () => listEditors(operatingSystem.installedEditors),
     [BRIDGE_CHANNELS.getNotificationPermission]: async () =>
       (await services.notificationPermission?.()) ??
       readNotificationPermission(getNotificationStatus),

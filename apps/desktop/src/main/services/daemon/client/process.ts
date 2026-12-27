@@ -30,8 +30,7 @@ import { NOT_ANSWERING_MESSAGE, type WhileSignedOut } from "#shared/daemon/statu
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 
 import type {
-  PageHostRequest,
-  PageHostReply,
+  DesktopHostReply,
   PageHostAsk,
   PageHostAnswer,
   ClientHelperFacts,
@@ -171,7 +170,7 @@ export interface ClientHelperProcessOptions {
   /** Whether the helper's handshake presents the token file's token. */
   readonly presentsToken: boolean;
   /** Only the helper can ask the page host, which never sees a renderer request. */
-  readonly answerPageRequest: (request: PageHostRequest) => Promise<PageHostReply>;
+  readonly answerPageRequest: (request: PageHostAsk["request"]) => Promise<DesktopHostReply>;
   /** Answers a file-path ask for `window`; throws for one main cannot answer. */
   readonly answerFilePathAsk: (window: FilePathRefOwner, ask: FilePathAsk) => FilePathAnswer;
   /**

@@ -1,5 +1,9 @@
 import { DEVICE_METHOD_DESCRIPTORS, type DeviceMethodTypes } from "@ai-sidekicks/contracts/device";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
+import {
+  MACHINE_EDITOR_METHOD_DESCRIPTORS,
+  type MachineEditorListResponse,
+} from "@ai-sidekicks/contracts/machine/editor";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import {
   MACHINE_SETTINGS_METHOD_DESCRIPTORS,
@@ -91,6 +95,15 @@ export class WebMachine {
           onEnded,
         ),
     };
+  }
+
+  /** The catalog as read by the selected computer's desktop host. */
+  public async listEditors(): Promise<MachineEditorListResponse["editors"]> {
+    const response = await this.#link.call<MachineEditorListResponse>(
+      MACHINE_EDITOR_METHOD_DESCRIPTORS["machine.editor.list"],
+      {},
+    );
+    return response.value.editors;
   }
 
   public async sendPresence(params: PresenceHeartbeatSendRequest): Promise<void> {

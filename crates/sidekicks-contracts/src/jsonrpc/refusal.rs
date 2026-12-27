@@ -298,8 +298,9 @@ refusal_codes! {
     HighlightReadReplaced = "highlight.readReplaced" (Canceled, 409);
     /// Only Windows offers `machine.folder.list {top: true}` for drives and distributions.
     MachineFolderTopLevelNotOffered = "machine.folder.topLevel.notOffered" (InvalidArgument, 422);
-    /// `machine.register` named a machine restored with a different identity key.
-    /// Linking it again gives it a key the account trusts.
+    /// The computer's desktop could not supply its editor choices.
+    MachineEditorListUnavailable = "machine.editorList.unavailable" (Unavailable, 503);
+    /// A restored machine registered with a different identity key and must be linked again.
     MachineKeyChanged = "machine.keyChanged" (AlreadyExists, 409);
     /// The caller has no authority over the enrolled machine named by `machineId`.
     MachinePermissionDenied = "machine.permissionDenied" (PermissionDenied, 403);
