@@ -255,6 +255,11 @@ impl ServiceRegistration {
         match *self {}
     }
 
+    /// Resolve an app-owned service's updater. No registration exists here.
+    pub fn app_update_command(&self) -> std::io::Result<Option<std::process::Command>> {
+        match *self {}
+    }
+
     /// Read signed-out service ownership. No registration exists here.
     pub fn login_service(&self) -> std::io::Result<LoginService> {
         match *self {}

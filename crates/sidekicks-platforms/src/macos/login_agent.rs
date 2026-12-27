@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
@@ -31,6 +32,17 @@ struct AppAgent {
     label: String,
     bundle_program: PathBuf,
     run_at_load: bool,
+}
+
+#[derive(Deserialize)]
+struct AppInfo {
+    #[serde(rename = "CFBundleExecutable")]
+    executable: PathBuf,
+}
+
+struct AppPrograms {
+    bundle: PathBuf,
+    agent: PathBuf,
 }
 
 impl ServiceRegistration {
@@ -72,6 +84,44 @@ impl ServiceRegistration {
     /// Resolve an app-owned agent or its attributed system service. Refuse
     /// an unavailable or ambiguous app, a modified bundle or a path outside it.
     pub fn app_agent_program(&self) -> io::Result<Option<PathBuf>> {
+        Ok(self.app_programs(false)?.map(|programs| programs.agent))
+    }
+
+    /// Resolve the signed app only when its agent or attributed service owns
+    /// startup. A separate command-line installation keeps its own updater.
+    /// Fails if the owner or its executable cannot be verified.
+    pub fn app_update_command(&self) -> io::Result<Option<std::process::Command>> {
+        let Some(programs) = self.app_programs(true)? else {
+            return Ok(None);
+        };
+        let contents = programs.bundle.join("Contents");
+        let list = contents.join("Info.plist");
+        if fs::canonicalize(&list)? != list || !list.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let info = read_launchd_list::<AppInfo>(&list)
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let directory = contents.join("MacOS");
+        let program = directory.join(info.executable);
+        if program.parent() != Some(directory.as_path())
+            || fs::canonicalize(&program)? != program
+            || !program.is_file()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut command = self.account_command(&program).map_err(io::Error::other)?;
+        // A second launch can promote the command owner to the regular app.
+        // Leave that process outside the invoking terminal's Ctrl-C group.
+        command
+            .process_group(0)
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("ELECTRON_NO_ASAR");
+        Ok(Some(command))
+    }
+
+    fn app_programs(&self, registered_only: bool) -> io::Result<Option<AppPrograms>> {
         if !self.is_account_home().map_err(io::Error::other)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -82,7 +132,7 @@ impl ServiceRegistration {
         // no Launch Services lookup unless an existing app owns the program.
         if owner != ServiceOwner::App
             && !attributed
-            && !self.has_screen_session().map_err(io::Error::other)?
+            && (registered_only || !self.has_screen_session().map_err(io::Error::other)?)
         {
             return Ok(None);
         }
@@ -98,7 +148,7 @@ impl ServiceRegistration {
             ));
         }
         let Some(app) = serde_json::from_slice::<Option<PathBuf>>(&answer.stdout)? else {
-            return if owner == ServiceOwner::App {
+            return if owner == ServiceOwner::App || (registered_only && attributed) {
                 Err(io::Error::other(
                     "Could not find the installed app’s login agent.",
                 ))
@@ -133,6 +183,9 @@ impl ServiceRegistration {
             return Err(io::ErrorKind::InvalidData.into());
         }
         verify_service_app(&app, APP_BUNDLE_IDENTIFIER, &program)?;
-        Ok(Some(program))
+        Ok(Some(AppPrograms {
+            bundle: app,
+            agent: program,
+        }))
     }
 }

@@ -292,6 +292,10 @@ export async function bridgeOverLink(
     },
     helperProcess: { adoptWindowPort: vi.fn() },
     daemonLink: link,
+    updates: {
+      state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },
+      request: vi.fn(),
+    },
     log,
     appDiagnosticRelay: new AppDiagnosticRelay({ link, log, now: () => new Date() }),
     windowContext,

@@ -37,6 +37,9 @@ export interface AppLinkHandlerOptions {
   };
   /** A plain launch or a valid link promotes a running windowless poster to the normal app. */
   readonly openConsole?: () => void;
+  /** Arguments that opened the console, including a windowless process's first real launch. */
+  readonly launchArguments?: readonly string[];
+  readonly handleUpdate?: (data: unknown) => boolean;
   readonly log: Pick<MainDiagnosticLog, "write">;
 }
 
@@ -69,7 +72,8 @@ export function installAppLinkHandler(options: AppLinkHandlerOptions): void {
     options.openConsole?.();
     windows.requestNavigation(request);
   };
-  app.on("second-instance", (_event, commandLine) => {
+  app.on("second-instance", (_event, commandLine, _cwd, data) => {
+    if (options.handleUpdate?.(data)) return;
     if (commandLine.includes(BANNER_ARGUMENT)) {
       return;
     }
@@ -89,7 +93,7 @@ export function installAppLinkHandler(options: AppLinkHandlerOptions): void {
   if (app.isPackaged) {
     takeAppLinkScheme(app, log);
   }
-  const launchAddress = findAppLinkArgument(process.argv.slice(1));
+  const launchAddress = findAppLinkArgument(options.launchArguments ?? process.argv.slice(1));
   if (launchAddress !== undefined) {
     route(launchAddress, "the launch's command line");
   }

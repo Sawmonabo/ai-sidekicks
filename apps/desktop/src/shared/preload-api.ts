@@ -41,7 +41,6 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
 import type { AppFacts, MachineClock } from "./app-facts.js";
 import type { AppearanceChoice, AppearanceGrounds, PaintedAppearance } from "./appearance.js";
@@ -237,8 +236,8 @@ export type UpdateFailedStep = "check" | "download" | "verify" | "restart";
  * its answer was established; a build that has never completed a check has none. `available`
  * is an update found and not downloaded, with its version and release instant as the update
  * feed states them. `verifying` is the updater checking the downloaded update's signature.
- * `ready` names the version it installs on restart. `error` names the step that failed and the
- * updater's own message, which goes to the diagnostic log and never to the screen.
+ * `ready` names the version it installs on restart. `error` names the step that failed.
+ * The updater's own message stays in main's diagnostic log.
  */
 export type UpdateState = (
   | { readonly status: "unavailable"; readonly cannotUpdateItself: UpdateSelfBlock }
@@ -248,7 +247,7 @@ export type UpdateState = (
   | { readonly status: "downloading"; readonly percent: number }
   | { readonly status: "verifying" }
   | { readonly status: "ready"; readonly version: string }
-  | { readonly status: "error"; readonly step: UpdateFailedStep; readonly message: string }
+  | { readonly status: "error"; readonly step: UpdateFailedStep }
 ) & {
   /** The version the updater found, on an arm that names one. */
   readonly version?: string;
@@ -257,49 +256,6 @@ export type UpdateState = (
   /** An update a previous run staged and never applied, read at launch from the updater's cache. */
   readonly staged?: { readonly version: string };
 };
-
-/** The step a background-service update is on. */
-export type ServiceUpdateStep = "checking" | "downloading" | "verifying" | "waiting" | "restarting";
-
-/**
- * The running work a service update waits for: the sessions and workflow runs by title, and
- * the provider sessions typed in a terminal inside the service as a count.
- */
-export interface ServiceUpdateWaitingOn {
-  readonly sessions: readonly { readonly sessionId: SessionId; readonly title: string }[];
-  readonly workflowRuns: readonly {
-    readonly workflowRunId: WorkflowRunId;
-    readonly title: string;
-  }[];
-  readonly terminalProviderSessionCount: number;
-}
-
-/** How a service update ended. */
-export type ServiceUpdateOutcome =
-  | { readonly kind: "landed"; readonly fromVersion: string; readonly toVersion: string }
-  | {
-      readonly kind: "rolledBack";
-      readonly fromVersion: string;
-      readonly toVersion: string;
-      readonly reason: string;
-    }
-  | { readonly kind: "alreadyNewest" };
-
-/**
- * One delivery of a service update's progress, the first being the current state.
- * `cancelable` turns false once main has asked the old service to stop.
- *
- * @consumedBy the background service update on Settings › Runtime
- */
-export interface ServiceUpdateProgress {
-  readonly step: ServiceUpdateStep;
-  /** While downloading, the bytes received against the release's size, from 0 to 100. */
-  readonly percent: number | undefined;
-  /** The work it waits on, while it waits. */
-  readonly waitingOn: ServiceUpdateWaitingOn | undefined;
-  readonly cancelable: boolean;
-  readonly outcome: ServiceUpdateOutcome | undefined;
-}
 
 /** A provider's version where it was found in a place, or `null` where it was not. */
 export type ServicePlaceProvider = { readonly version: string } | null;

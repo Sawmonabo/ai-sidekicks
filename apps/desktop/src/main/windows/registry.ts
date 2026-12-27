@@ -27,9 +27,10 @@ import {
   PREVIEW_CONDITIONS_CHANNEL,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
+  UPDATE_STATE_CHANNEL,
   WINDOW_ACTION_CHANNEL,
 } from "#shared/bridge-channels.js";
-import type { NavigationRequest } from "#shared/preload-api.js";
+import type { NavigationRequest, UpdateState } from "#shared/preload-api.js";
 import { consoleWindowId, isConsoleWindowId, isTornOffWindow } from "#shared/window/frame-name.js";
 import { lastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import type { WindowDefaultSizes } from "#shared/window/size.js";
@@ -271,6 +272,11 @@ export class OpenWindows {
   public announceMachineClock(clock: MachineClock): void {
     this.#machineClock = clock;
     this.#sendToConsoleDocument(MACHINE_CLOCK_CHANNEL, clock);
+  }
+
+  /** Late documents read the updater's current value through their opening bridge request. */
+  public announceUpdate(state: UpdateState): void {
+    this.#sendToConsoleDocument(UPDATE_STATE_CHANNEL, state);
   }
 
   /**

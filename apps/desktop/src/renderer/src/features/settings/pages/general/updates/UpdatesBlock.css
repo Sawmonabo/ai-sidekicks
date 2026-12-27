@@ -32,6 +32,12 @@
   gap: var(--meridian-space-1);
 }
 
+.meridian-settings-updates__notes {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
 .meridian-settings-updates__step[data-progress="done"] {
   color: var(--meridian-text);
 }

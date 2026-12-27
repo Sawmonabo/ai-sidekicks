@@ -138,6 +138,10 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
             },
         };
     }
+    let checking = matches!(
+        &cli.command,
+        Command::Daemon(DaemonCommand::Update { check: true })
+    );
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -145,10 +149,24 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
         run_command(cli.command, &args[1..], guest, context)
     }));
     panic::set_hook(default_hook);
-    match outcome {
+    let ending = match outcome {
         Ok(Ok(code)) => ProcessEnding::Exit(code),
         Ok(Err(failure)) => report_failure(&failure, context),
         Err(payload) => report_failure(&panic_failure(payload.as_ref()), context),
+    };
+    // The availability check has a script-facing three-way result. A closed
+    // output pipe and a terminal interrupt keep their normal shell endings.
+    match ending {
+        ProcessEnding::Exit(code)
+            if checking
+                && !matches!(
+                    code,
+                    ExitCode::Success | ExitCode::UpdateAvailable | ExitCode::BrokenPipe
+                ) =>
+        {
+            ProcessEnding::Exit(ExitCode::Unhealthy)
+        }
+        other => other,
     }
 }
 
@@ -216,7 +234,8 @@ fn run_command<Output: Write, ErrorOutput: Write>(
     if context.instance.isolated_home().is_some()
         && matches!(
             command,
-            Command::Open(_) | Command::Daemon(DaemonCommand::Registration(..))
+            Command::Open(_)
+                | Command::Daemon(DaemonCommand::Registration(..) | DaemonCommand::Update { .. })
         )
     {
         return Err(Cli::command()
@@ -232,6 +251,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         match &command {
             Command::Daemon(
                 daemon @ (DaemonCommand::Registration(..)
+                | DaemonCommand::Update { .. }
                 | DaemonCommand::Start(_)
                 | DaemonCommand::Restart(_)
                 | DaemonCommand::Stop(_)

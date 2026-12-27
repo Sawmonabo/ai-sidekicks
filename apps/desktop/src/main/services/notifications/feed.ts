@@ -12,6 +12,8 @@ import { NotificationPoster, type PosterOptions } from "./poster.js";
 interface NotificationOptions extends PosterOptions {
   readonly link: DaemonLink;
   readonly setCount: (count: number) => void;
+  /** Main shares the same machine preferences across the two background services. */
+  readonly setUpdateChecks: (enabled: boolean) => void;
   readonly onSettled: () => void;
 }
 
@@ -86,6 +88,7 @@ export class NotificationFeed {
       {},
       ({ settings }) => {
         if (this.#close !== close) return;
+        this.#options.setUpdateChecks(settings.updatesAutomatic);
         this.#isCountShown = settings.notifications.appIconCount;
         this.#updateCount();
       },

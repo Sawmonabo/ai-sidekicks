@@ -1,7 +1,7 @@
 // What main takes from Linux.
 
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { release } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -22,6 +22,7 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   platform: "linux",
   wakeHelper: WAKE_HELPER,
   daemon: DAEMON_OPERATING_SYSTEMS.linux,
+  updateBlock,
   readHostColorScheme,
   frontmostWindow,
   get usesNativeViewDrag() {
@@ -34,6 +35,22 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   // Runs under Xvfb in the test tiers, where an inactive reveal draws.
   ...(__TEST_TIER_BUILD__ ? { unobtrusiveWindows: { reveal: "inactive" } } : {}),
 };
+
+async function updateBlock(): ReturnType<NonNullable<MainOperatingSystem["updateBlock"]>> {
+  // Package managers verify their own repository. Never invoke a standalone package installer.
+  try {
+    const kind = (await readFile(path.join(process.resourcesPath, "package-type"), "utf8")).trim();
+    if (kind === "deb")
+      return { kind: "packageManager", command: "sudo apt update && sudo apt upgrade" };
+    if (kind === "rpm") return { kind: "packageManager", command: "sudo dnf upgrade" };
+    if (kind !== "AppImage") return { kind: "noUpdater" };
+  } catch (error) {
+    if (!isMissingPath(error)) throw error;
+  }
+  const image = process.env["APPIMAGE"];
+  if (image && path.isAbsolute(image) && (await stat(image)).isFile()) return undefined;
+  return { kind: "noUpdater" };
+}
 
 function usesWayland(): boolean {
   const platform = app.commandLine.getSwitchValue("ozone-platform");

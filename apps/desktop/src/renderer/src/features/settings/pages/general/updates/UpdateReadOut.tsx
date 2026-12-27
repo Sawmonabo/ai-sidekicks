@@ -1,3 +1,4 @@
+import { Collapsible } from "@base-ui/react/collapsible";
 import { useId } from "react";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -63,7 +64,25 @@ export function UpdateReadOut(props: {
   }
   const { state } = reading;
   const pathStep = updatePathStepOf(state);
-  const path = pathStep === undefined ? null : <UpdatePath currentStep={pathStep} />;
+  const path =
+    pathStep === undefined ? null : (
+      <>
+        {state.notes &&
+        (state.status === "available" ||
+          state.status === "downloading" ||
+          state.status === "ready") ? (
+          <Collapsible.Root key={state.version}>
+            <Collapsible.Trigger className="meridian-disclosure-trigger">
+              What changed
+            </Collapsible.Trigger>
+            <Collapsible.Panel className="meridian-settings-updates__notes">
+              {state.notes}
+            </Collapsible.Panel>
+          </Collapsible.Root>
+        ) : null}
+        <UpdatePath currentStep={pathStep} />
+      </>
+    );
   if (state.status === "error") {
     // The fixed line and `Try again`; the updater's own message goes to the diagnostic log.
     return (

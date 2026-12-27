@@ -65,6 +65,10 @@ beforeEach(async () => {
     },
     helperProcess: { adoptWindowPort },
     daemonLink: link,
+    updates: {
+      state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },
+      request: vi.fn(),
+    },
     log,
     appDiagnosticRelay: { reportFromWindow: vi.fn() },
     windowContext: {

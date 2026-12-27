@@ -32,9 +32,10 @@ use crate::commands::daemon::uninstall::system_service::SystemServiceKeptCause;
 pub(crate) enum ExitCode {
     /// The command did what it was asked.
     Success,
-    /// The command read a negative state and reported it: the background service serves with a
-    /// fault. Not a `sysexits.h` code, since nothing failed.
+    /// The background service serves with a fault or an update check was inconclusive.
     Unhealthy,
+    /// The check found an available update.
+    UpdateAvailable,
     /// `EX_USAGE`: the command was invoked or called incorrectly.
     Usage,
     /// `EX_DATAERR`: the input data was malformed.
@@ -320,6 +321,7 @@ impl ExitCode {
         match self {
             Self::Success => 0,
             Self::Unhealthy => 1,
+            Self::UpdateAvailable => 100,
             Self::Usage => 64,
             Self::DataError => 65,
             Self::NoInput => 66,

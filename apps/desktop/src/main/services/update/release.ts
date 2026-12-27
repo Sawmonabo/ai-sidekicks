@@ -1,0 +1,112 @@
+// Main keeps only release identity and presentation. The stock updater owns its
+// cache, the selected asset, the SHA-512 check and the platform's install handoff.
+import { lstat, readFile } from "node:fs/promises";
+import path from "node:path";
+import { RELEASE_VERSION_MAX_LEN } from "@ai-sidekicks/contracts/release-manifest";
+import type { UpdateInfo } from "electron-updater";
+import semver from "semver";
+import * as z from "zod/mini";
+
+import { readOwnedPath } from "../../operating-system/ownership.js";
+import { isMissingPath } from "../missing-path.js";
+import { writeOwnerOnlyJsonFile, type OwnerOnlyFileOperatingSystem } from "../owner-only-file.js";
+
+const MAX_RECORD_BYTES = 512 * 1024;
+const RECORD_NAME = "updater-state.json";
+const MAX_NOTES = 64 * 1024;
+const version = z.string().check(
+  z.maxLength(RELEASE_VERSION_MAX_LEN),
+  z.refine((text) => semver.valid(text) !== null && !text.startsWith("v") && text.trim() === text),
+);
+const releaseSchema = z.strictObject({
+  version,
+  releasedAt: z.iso.datetime({ offset: true }),
+  notes: z.optional(z.string().check(z.maxLength(MAX_NOTES))),
+  digests: z
+    .array(z.base64().check(z.length(88), z.endsWith("==")))
+    .check(z.minLength(1), z.maxLength(32)),
+});
+const recordSchema = z.strictObject({
+  latest: releaseSchema,
+  staged: z.optional(z.strictObject({ version, cacheFile: z.string() })),
+});
+
+export type Release = z.infer<typeof releaseSchema>;
+export type UpdateRecord = z.infer<typeof recordSchema>;
+/** A release without verified identity or unchanged checksums. */
+export class UnverifiedRelease extends Error {
+  public override readonly name = "UnverifiedRelease";
+}
+
+/** Reject missing checksums before electron-updater can fall back to a weaker digest. */
+export function offeredRelease(info: UpdateInfo, latest?: Release): Release {
+  if (!Array.isArray(info.files) || info.files.length > 32) {
+    throw new UnverifiedRelease("The release does not identify every download.");
+  }
+  const notes = typeof info.releaseNotes === "string" ? info.releaseNotes.trim() : "";
+  const release = {
+    version: info.version,
+    releasedAt: info.releaseDate,
+    digests: info.files.map((file) => file.sha512).sort(),
+    ...(notes.length > 0 && notes.length <= MAX_NOTES && { notes }),
+  };
+  if (!releaseSchema.safeParse(release).success)
+    throw new UnverifiedRelease("Invalid release information.");
+  if (latest !== undefined) {
+    const order = semver.compare(release.version, latest.version);
+    if (
+      order < 0 ||
+      (order === 0 &&
+        (release.version !== latest.version || release.digests.join() !== latest.digests.join()))
+    ) {
+      throw new UnverifiedRelease("The update predates or changes a release already seen.");
+    }
+    if (order === 0) return latest;
+  }
+  return release;
+}
+
+/** A missing or broken record leaves the running app as the minimum. */
+export async function readRecord(
+  userData: string,
+  installed: string,
+): Promise<UpdateRecord | undefined> {
+  const file = path.join(userData, RECORD_NAME);
+  const entry = readOwnedPath(file, "privateFile");
+  if (entry === undefined || entry.size > BigInt(MAX_RECORD_BYTES)) return undefined;
+  let stored: unknown;
+  try {
+    stored = JSON.parse(await readFile(file, "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  const record = recordSchema.safeParse(stored);
+  if (!record.success || !semver.gt(record.data.latest.version, installed)) return undefined;
+  const { latest, staged } = record.data;
+  // Presence is presentation only. No recorded path is ever installed, executed or fed
+  // to the updater. A new process must re-check the feed and the updater's own cache.
+  if (
+    staged &&
+    semver.gt(staged.version, installed) &&
+    semver.lte(staged.version, latest.version) &&
+    path.isAbsolute(staged.cacheFile) &&
+    !staged.cacheFile.startsWith("\\\\") &&
+    path.basename(path.dirname(staged.cacheFile)) === "pending"
+  ) {
+    try {
+      if ((await lstat(staged.cacheFile)).isFile()) return { latest, staged };
+    } catch (error) {
+      if (!isMissingPath(error)) throw error;
+    }
+  }
+  return { latest };
+}
+
+export function saveRecord(
+  userData: string,
+  record: UpdateRecord,
+  system: OwnerOnlyFileOperatingSystem,
+): Promise<void> {
+  return writeOwnerOnlyJsonFile(path.join(userData, RECORD_NAME), record, system);
+}

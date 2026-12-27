@@ -42,6 +42,7 @@ import { classifyNavigation, inWindowOrigins, openExternalUrl } from "../windows
 import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { ClientHelperProcess } from "../services/daemon/client/process.js";
 import type { DaemonLink } from "../services/daemon/link/status.js";
+import type { AppUpdates } from "../services/update/updater.js";
 import type { DaemonSupervisor } from "../services/daemon/supervisor.js";
 import { isPlainObject } from "../services/plain-object.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
@@ -88,6 +89,7 @@ export interface BridgeHandlerServices {
   /** Main's side of the client helper, which each page's port is handed to. */
   readonly helperProcess: Pick<ClientHelperProcess, "adoptWindowPort">;
   readonly daemonLink: Pick<DaemonLink, "client" | "subscribe">;
+  readonly updates: Pick<AppUpdates, "state" | "request">;
   readonly log: Pick<MainDiagnosticLog, "write">;
   /**
    * Where what a window records about itself goes, on to the background service's diagnostic log.
@@ -457,12 +459,15 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
         target.revealParent === true ? path.dirname(target.path) : target.path,
       );
     },
-    [BRIDGE_CHANNELS.readUpdateState]: (): UpdateState => ({
-      status: "unavailable",
-      cannotUpdateItself: { kind: "noUpdater" },
-    }),
-    [BRIDGE_CHANNELS.requestUpdateCheck]: refuseUnavailableUpdate,
-    [BRIDGE_CHANNELS.requestUpdateDownload]: refuseUnavailableUpdate,
+    [BRIDGE_CHANNELS.readUpdateState]: (): UpdateState => services.updates.state,
+    [BRIDGE_CHANNELS.requestUpdateCheck]: async () => {
+      if (services.updates.state.status === "unavailable") refuseUnavailableUpdate();
+      await services.updates.request("check");
+    },
+    [BRIDGE_CHANNELS.requestUpdateDownload]: async () => {
+      if (services.updates.state.status === "unavailable") refuseUnavailableUpdate();
+      await services.updates.request("download");
+    },
     [BRIDGE_CHANNELS.requestUpdateRestart]: refuseUnavailableUpdate,
     [BRIDGE_CHANNELS.readKeyboardMap]: () => keyboardMapFile.read(),
     [BRIDGE_CHANNELS.readMenuKeys]: readMenuKeys,

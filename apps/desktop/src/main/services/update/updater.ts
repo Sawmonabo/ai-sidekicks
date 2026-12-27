@@ -1,0 +1,251 @@
+// The profile's single owner checks and stages one bundled release. A command,
+// a press in General and the timer all reach the same electron-updater instance.
+import { lstat } from "node:fs/promises";
+import path from "node:path";
+import { app } from "electron";
+import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
+import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
+import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/preload-api.js";
+import { describeFailure } from "#shared/failure-message.js";
+import type { MainOperatingSystem } from "../../operating-system/contract.js";
+import type { MainDiagnosticLog } from "../diagnostic-log.js";
+import { isMissingPath } from "../missing-path.js";
+import {
+  offeredRelease,
+  readRecord,
+  saveRecord,
+  UnverifiedRelease,
+  type Release,
+  type UpdateRecord,
+} from "./release.js";
+
+const CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
+const NO_UPDATER = { kind: "noUpdater" } as const;
+const SOURCE = "main/update";
+
+interface UpdateOptions {
+  readonly system: MainOperatingSystem;
+  readonly log: Pick<MainDiagnosticLog, "write">;
+  readonly publish: (state: UpdateState) => void;
+}
+
+type Request = "check" | "inspect" | "stage" | "download";
+
+/** The app's own release feed and the single flight allowed to change its selected asset. */
+export class AppUpdates {
+  readonly #options: UpdateOptions;
+  readonly #userData = app.getPath("userData");
+  #record: UpdateRecord | undefined;
+  #pending: string | undefined;
+  #state: UpdateState = { status: "idle" };
+  #feed: AppUpdater | undefined;
+  #selected: Release | undefined;
+  #staged: Release | undefined;
+  #automatic: ReturnType<typeof setInterval> | undefined;
+  #active: { request: Request; answer: Promise<AppUpdateReply> } | undefined;
+
+  private constructor(options: UpdateOptions) {
+    this.#options = options;
+  }
+
+  /** Open only the installed distribution's updater. Local builds keep their unavailable state. */
+  public static async open(options: UpdateOptions): Promise<AppUpdates> {
+    const updates = new AppUpdates(options);
+    try {
+      const blocked = await installBlock(options.system);
+      if (app.isPackaged) {
+        updates.#record = await readRecord(updates.#userData, app.getVersion());
+        updates.#pending = updates.#record?.staged?.version;
+      }
+      if (blocked !== undefined) {
+        updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
+      } else {
+        // CJS exposes autoUpdater through a lazy getter on its default export.
+        const { default: library } = await import("electron-updater");
+        const feed = library.autoUpdater;
+        feed.autoDownload = false;
+        feed.autoInstallOnAppQuit = false;
+        feed.allowDowngrade = false;
+        feed.logger = null;
+        feed.on("download-progress", ({ percent }) => updates.#progress(percent));
+        updates.#feed = feed;
+        if (updates.#record) updates.#offer(updates.#record.latest);
+      }
+    } catch (failure) {
+      options.log.write({ level: "error", source: SOURCE, message: describeFailure(failure) });
+      updates.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
+    }
+    return updates;
+  }
+
+  /** The same snapshot sent to every open Settings page. */
+  public get state(): UpdateState {
+    return this.#state;
+  }
+
+  /** A change to the preference either starts one schedule or removes it. */
+  public setAutomatic(enabled: boolean): void {
+    if (!enabled || !this.#feed) {
+      clearInterval(this.#automatic);
+      this.#automatic = undefined;
+    } else if (this.#automatic === undefined) {
+      const check = (): void => {
+        if (!this.#active && this.#state.status !== "ready") void this.request("check");
+      };
+      this.#automatic = setInterval(check, CHECK_EVERY_MS);
+      this.#automatic.unref();
+      check();
+    }
+  }
+
+  /** An inspection uses no download, record write or change of the screen. */
+  public request(request: Request): Promise<AppUpdateReply> {
+    const requested = request === "download" ? this.#record?.latest : undefined;
+    if (request === "download" && !requested) return this.#run("check");
+    return this.#run(request, requested);
+  }
+
+  #run(request: Request, requested?: Release): Promise<AppUpdateReply> {
+    const active = this.#active;
+    if (active) {
+      if (active.request === request || (request === "inspect" && active.request !== "download"))
+        return active.answer;
+      return active.answer.then(() => this.#run(request, requested));
+    }
+    const answer = this.#perform(request, requested).finally(() => {
+      this.#active = undefined;
+    });
+    this.#active = { request, answer };
+    return answer;
+  }
+
+  async #perform(request: Request, requested?: Release): Promise<AppUpdateReply> {
+    const feed = this.#feed;
+    if (!feed) return { kind: "failed" };
+    let step: UpdateFailedStep = "check";
+    try {
+      const isInspection = request === "inspect";
+      let release = requested && requested === this.#selected ? requested : undefined;
+      if (!release) {
+        if (!isInspection) this.#show({ status: "checking" });
+        // A check can change electron-updater's private download target even when
+        // the command only asked to inspect it. Re-bind on the next press.
+        this.#selected = undefined;
+        const result = await feed.checkForUpdates();
+        if (result === null) throw new Error("The installed update feed was unavailable.");
+        if (!result.isUpdateAvailable) {
+          if (this.#record) throw new UnverifiedRelease("The last release is no longer offered.");
+          if (!isInspection)
+            this.#show({ status: "idle", lastCheckedAt: new Date().toISOString() });
+          return { kind: "current" };
+        }
+        release = offeredRelease(result.updateInfo, this.#record?.latest);
+        if (isInspection) return { kind: "available", version: release.version };
+        if (release !== this.#record?.latest) {
+          const next = { ...this.#record, latest: release };
+          await saveRecord(this.#userData, next, this.#options.system);
+          this.#record = next;
+        }
+        this.#selected = release;
+      }
+      if (request === "check" || (requested && requested !== release)) {
+        this.#offer(release);
+        return { kind: "available", version: release.version };
+      }
+      if (release !== this.#staged) {
+        step = "download";
+        await this.#stage(feed, release);
+      }
+      this.#offer(release);
+      return { kind: "ready", version: release.version };
+    } catch (failure) {
+      this.#options.log.write({
+        level: "error",
+        source: SOURCE,
+        message: describeFailure(failure),
+      });
+      if (request !== "inspect")
+        this.#show({
+          status: "error",
+          step: step === "download" && isVerificationFailure(failure) ? "verify" : step,
+        });
+      return { kind: "failed" };
+    }
+  }
+
+  async #stage(feed: AppUpdater, release: Release): Promise<void> {
+    this.#show({ status: "downloading", percent: 0 }, release);
+    let cacheFile: string | undefined;
+    const downloaded = (event: UpdateDownloadedEvent): void => {
+      if (event.version === release.version) cacheFile = event.downloadedFile;
+    };
+    feed.once("update-downloaded", downloaded);
+    try {
+      await feed.downloadUpdate();
+    } finally {
+      feed.removeListener("update-downloaded", downloaded);
+    }
+    if (!cacheFile) throw new UnverifiedRelease("The updater did not confirm the download.");
+    this.#show({ status: "verifying" }, release);
+    const record = { latest: release, staged: { version: release.version, cacheFile } };
+    await saveRecord(this.#userData, record, this.#options.system);
+    this.#record = record;
+    this.#staged = release;
+  }
+
+  #progress(percent: number): void {
+    if (this.#state.status !== "downloading" || !Number.isFinite(percent)) return;
+    const next = Math.max(0, Math.min(100, Math.floor(percent)));
+    if (next === 100) this.#show({ status: "verifying" }, this.#selected);
+    else if (next !== this.#state.percent)
+      this.#show({ status: "downloading", percent: next }, this.#selected);
+  }
+
+  #offer(release: Release): void {
+    const { version, releasedAt } = release;
+    this.#show(
+      this.#record?.staged?.version === version
+        ? { status: "ready", version }
+        : { status: "available", version, releasedAt },
+      release,
+    );
+  }
+
+  #show(state: UpdateState, release?: Release): void {
+    const staged = this.#pending;
+    this.#state = {
+      ...state,
+      ...(release && { version: release.version }),
+      ...(release?.notes && { notes: release.notes }),
+      ...(staged && { staged: { version: staged } }),
+    };
+    this.#options.publish(this.#state);
+  }
+}
+
+async function installBlock(system: MainOperatingSystem): Promise<UpdateSelfBlock | undefined> {
+  if (!app.isPackaged || app.commandLine.hasSwitch("user-data-dir")) return NO_UPDATER;
+  const block = await system.updateBlock?.();
+  if (block) return block;
+  // Only use the config supplied by the distribution. No inherited URL or
+  // developer fallback is allowed to select a feed for an installation.
+  try {
+    const config = await lstat(path.join(process.resourcesPath, "app-update.yml"));
+    return config.isFile() ? undefined : NO_UPDATER;
+  } catch (error) {
+    if (isMissingPath(error)) return NO_UPDATER;
+    throw error;
+  }
+}
+
+function isVerificationFailure(error: unknown): boolean {
+  return (
+    error instanceof UnverifiedRelease ||
+    (error instanceof Error &&
+      "code" in error &&
+      (error.code === "ERR_UPDATER_INVALID_VERSION" ||
+        error.code === "ERR_UPDATER_INVALID_SIGNATURE" ||
+        error.code === "ERR_CHECKSUM_MISMATCH" ||
+        error.code === "ERR_UPDATER_NO_FILES_PROVIDED"))
+  );
+}

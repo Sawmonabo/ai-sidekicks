@@ -39,6 +39,7 @@ pub(crate) mod start;
 pub(crate) mod status;
 mod stop;
 pub(crate) mod uninstall;
+mod update;
 
 /// The `daemon` commands.
 #[derive(Debug, Subcommand)]
@@ -57,6 +58,12 @@ pub(crate) enum DaemonCommand {
     Status(StatusArgs),
     /// Stop the background service, asking first.
     Stop(StopArgs),
+    /// Update the background service or stage the app that owns it.
+    Update {
+        /// Report availability without downloading or applying an update.
+        #[arg(long)]
+        check: bool,
+    },
     /// A command over this system's registration of the service, which the program's arguments
     /// offer only where there is one.
     #[command(skip)]
@@ -223,6 +230,10 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
         DaemonCommand::Stop(args) => match root_registration {
             Some(registration) => run_again_as_account(registration),
             None => stop(args, context),
+        },
+        DaemonCommand::Update { check } => match root_registration {
+            Some(registration) => run_again_as_account(registration),
+            None => update::update(*check, context),
         },
         DaemonCommand::Registration(ServiceManager::Scheduled(tasks), command) => match command {
             ServiceRegistrationCommand::Install(args) => {

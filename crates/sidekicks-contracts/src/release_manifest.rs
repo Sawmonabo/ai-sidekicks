@@ -19,6 +19,10 @@ ts_constants! {
     pub const RELEASE_VERSION_MAX_LEN: usize = 64;
     /// The longest artifact name or artifact address a manifest carries.
     pub const RELEASE_MANIFEST_FIELD_MAX_LEN: usize = 2048;
+    /// Launch the installed app only to check its update feed.
+    pub const APP_UPDATE_CHECK_ARGUMENT: &str = "--check-bundled-update";
+    /// Launch the installed app only to check and stage its next release.
+    pub const APP_UPDATE_STAGE_ARGUMENT: &str = "--stage-bundled-update";
 }
 
 pattern_text! {
@@ -56,6 +60,26 @@ pub struct ReleaseManifest {
     pub artifacts: Record<BoundedText<1, RELEASE_MANIFEST_FIELD_MAX_LEN>, ReleaseManifestArtifact>,
 }
 
+/// One answer on the verified app's stdout. Installation always requires a press in General.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AppUpdateReply {
+    /// The installed app is current.
+    Current {},
+    /// A check found a newer release.
+    Available {
+        /// The release offered by the app.
+        version: ReleaseVersion,
+    },
+    /// A verified download is waiting for the user to restart.
+    Ready {
+        /// The staged release.
+        version: ReleaseVersion,
+    },
+    /// Main could not verify a check or complete the download.
+    Failed {},
+}
+
 /// The TypeScript module of the release manifest.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "release-manifest",
@@ -66,6 +90,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<Sha256Hex>(),
         Definition::read::<ReleaseManifestArtifact>(),
         Definition::read::<ReleaseManifest>(),
+        Definition::read::<AppUpdateReply>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[],

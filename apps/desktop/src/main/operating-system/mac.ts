@@ -1,6 +1,9 @@
 // What main takes from macOS.
 
-import { systemPreferences } from "electron";
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
+import path from "node:path";
+import { app, systemPreferences } from "electron";
 import { runProgram } from "../bridge/native/editors/program-runner.js";
 import { MacMachineClockReader } from "../bridge/machine-clock/mac.js";
 import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
@@ -20,6 +23,16 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   hostWords: { device: "Mac", reveal: "Show in Finder" },
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.darwin,
+  updateBlock: async () => {
+    if (!app.isInApplicationsFolder()) return { kind: "outsideApplications" };
+    // ShipIt replaces the bundle by renaming it in its parent folder.
+    try {
+      await access(path.resolve(process.resourcesPath, "../../.."), constants.W_OK);
+      return undefined;
+    } catch {
+      return { kind: "outsideApplications" };
+    }
+  },
   loginAgent: (helper, program, openForPerson, startSession) =>
     new MacLoginAgent(helper, program, openForPerson, startSession),
   openLoginItems: async () => {

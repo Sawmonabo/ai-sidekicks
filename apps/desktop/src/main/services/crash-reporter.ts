@@ -1,6 +1,6 @@
 // The crash reporter: Crashpad writes each crash of every process the app starts to this machine
 // only, and nothing is uploaded anywhere. It starts before the background service has answered, so
-// the one value it needs, `Keep crash reports`, is read straight from the machine's settings file,
+// its preference and the updater's are read together from the machine's settings file,
 // which main may read itself only before that first answer. The service turns each dump into a
 // stripped report on the machine; this module scrubs nothing, because a dump is not a report.
 
@@ -10,6 +10,7 @@ import path from "node:path";
 import {
   MACHINE_SETTINGS_DEFAULTS,
   MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
+  type MachineSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
 import { parseMachineSettingsFile } from "@ai-sidekicks/contracts/machine/settings/file";
 import type { CrashReporter } from "electron";
@@ -34,11 +35,14 @@ export interface CrashReporterDependencies {
  * missing or broken settings file reads as the defaults, as the service reads it; a file that
  * exists and cannot be read is reported and read as the defaults too.
  */
-export function startCrashReporter(dependencies: CrashReporterDependencies): void {
-  if (!readKeepCrashReports(dependencies)) {
-    return;
+export function startCrashReporter(
+  dependencies: CrashReporterDependencies,
+): Pick<MachineSettings, "updatesAutomatic"> {
+  const settings = readStartupSettings(dependencies);
+  if (settings.keepCrashReports) {
+    dependencies.crashReporter.start({ uploadToServer: false });
   }
-  dependencies.crashReporter.start({ uploadToServer: false });
+  return { updatesAutomatic: settings.updatesAutomatic };
 }
 
 /**
@@ -64,7 +68,7 @@ export function createCrashReporterDependencies(
   };
 }
 
-function readKeepCrashReports(dependencies: CrashReporterDependencies): boolean {
+function readStartupSettings(dependencies: CrashReporterDependencies): Readonly<MachineSettings> {
   const settingsPath = path.join(
     dependencies.homeDirectory,
     ...MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
@@ -79,7 +83,7 @@ function readKeepCrashReports(dependencies: CrashReporterDependencies): boolean 
           describeFailure(readFailure),
       );
     }
-    return MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
+    return MACHINE_SETTINGS_DEFAULTS;
   }
   let fileJson: unknown;
   try {
@@ -90,7 +94,7 @@ function readKeepCrashReports(dependencies: CrashReporterDependencies): boolean 
       `The machine's settings file is not JSON, so crash reports are kept: ` +
         describeFailure(parseFailure),
     );
-    return MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
+    return MACHINE_SETTINGS_DEFAULTS;
   }
   // Read as the service reads it: what the file holds laid over the defaults, then checked whole.
   const settings = parseMachineSettingsFile(fileJson);
@@ -98,7 +102,7 @@ function readKeepCrashReports(dependencies: CrashReporterDependencies): boolean 
     dependencies.reportUnreadableSettings(
       "The machine's settings file does not match its schema, so crash reports are kept.",
     );
-    return MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
+    return MACHINE_SETTINGS_DEFAULTS;
   }
-  return settings.keepCrashReports;
+  return settings;
 }

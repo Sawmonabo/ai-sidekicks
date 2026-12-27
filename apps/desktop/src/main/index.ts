@@ -41,6 +41,12 @@ import { selectMainOperatingSystem } from "./operating-system/selection.js";
 import { firstWindowContents } from "./probes/first-window-contents.js";
 import { startGcProbe } from "./probes/gc.js";
 import { installReadinessBreadcrumbs, runSmokeProbe } from "./probes/smoke.js";
+import { AppUpdates } from "./services/update/updater.js";
+import {
+  readUpdateCommand,
+  serveUpdateCommands,
+  takeUpdateCommand,
+} from "./services/update/command.js";
 import { installAppLinkHandler } from "./services/app-link.js";
 import { createCrashReporterDependencies, startCrashReporter } from "./services/crash-reporter.js";
 import { DaemonLink } from "./services/daemon/link/status.js";
@@ -121,52 +127,32 @@ keyProfileToInstall(app, isolatedService?.home);
 const SERVICE_HOME = isolatedService?.home ?? homedir();
 const DAEMON_DATA_FOLDER = path.join(SERVICE_HOME, DAEMON_DATA_FOLDER_NAME);
 
-// Main's one log, handed to everything that writes it: two logs over one file could interleave a
-// line. Opened before the crash reporter, which records in it a settings file it could not read; a
-// logs folder that cannot be resolved fails the startup below, and until then stderr stands in.
-const gotTheLock = app.requestSingleInstanceLock();
-const mainLogOpening = gotTheLock ? openMainLog() : { failure: "Another instance is running." };
+const command = readUpdateCommand(operatingSystem);
+if (command) takeUpdateCommand(command, ownProfile);
+else if (app.requestSingleInstanceLock()) ownProfile();
+else app.quit();
 
-// Next and ahead of everything else, so a crash anywhere later in startup is kept. It touches no
-// network and reads one value of the machine's settings file.
-startCrashReporter(
-  createCrashReporterDependencies(
-    crashReporter,
-    SERVICE_HOME,
-    "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
-  ),
-);
-
-logRefusedRemoteDebugging(
-  refusedRemoteDebugging,
-  "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
-);
-
-// Main's link to the background service, made now and attached by the supervisor once ready, so
-// an error main has before then waits on it for the service.
-const daemonLink = new DaemonLink();
-
-// Every error nothing in main or a window handles goes on to the service's diagnostic log, main's
-// own to main's log too, and to standard error for a developer. Listening for an uncaught exception
-// takes the place of Electron's own handling, a dialog over every window, so nothing is shown and
-// main goes on as Electron's handling would after its dialog; a rejection listener likewise
-// silences Node's warning. A standard error whose reader has gone fails every write to it with a
-// broken pipe, raised here as an uncaught exception, so that one is not written to it again.
-const appDiagnosticRelay = new AppDiagnosticRelay({
-  link: daemonLink,
-  log: "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
-  now: () => new Date(),
-});
-process.on("uncaughtException", (error) => {
-  if (!isBrokenPipe(error)) {
-    console.error("[ai-sidekicks/desktop] uncaught exception:", error);
-  }
-  appDiagnosticRelay.reportFromMain(error, "uncaughtError");
-});
-process.on("unhandledRejection", (reason) => {
-  console.error("[ai-sidekicks/desktop] unhandled rejection:", reason);
-  appDiagnosticRelay.reportFromMain(reason, "unhandledRejection");
-});
+function ownProfile(): void {
+  let log: Pick<MainDiagnosticLog, "write"> = STDERR_LOG;
+  let windows: OpenWindows | undefined;
+  let opening: Promise<AppUpdates> | undefined;
+  const updates = (): Promise<AppUpdates> => {
+    opening ??= app.whenReady().then(() =>
+      AppUpdates.open({
+        system: operatingSystem,
+        log: { write: (entry) => log.write(entry) },
+        publish: (state) => windows?.announceUpdate(state),
+      }),
+    );
+    return opening;
+  };
+  serveUpdateCommands(updates, operatingSystem, command, (args, handleUpdate, afterUpdates) => {
+    startApplication(args, handleUpdate, afterUpdates, updates, (opened, mainLog) => {
+      windows = opened;
+      log = mainLog;
+    });
+  });
+}
 
 // Compile-time flag: `true` in `electron-vite build --mode=smoke`, `false` in the default
 // build. In a release bundle the smoke branch folds away and Rollup drops the probe modules.
@@ -190,19 +176,6 @@ async function resolveFixtureLaunch(): Promise<FixtureLaunch | undefined> {
       "--fixture needs a development or fixtures build, and this build carries no scenarios",
     );
   }
-}
-
-// One instance owns the profile and its state; a second launch quits, and the first routes the link
-// it carries, or, carrying none, brings its window used last forward (`installAppLinkHandler`).
-if (!gotTheLock) {
-  app.quit();
-} else {
-  // Only the instance holding the lock drops main's old log files, so a second launch never
-  // rotates the file out from under the first.
-  if ("log" in mainLogOpening) {
-    mainLogOpening.log.dropPastKeeping();
-  }
-  startApplication();
 }
 
 function openMainLog():
@@ -236,8 +209,61 @@ function readResourceImage(fileName: string, location: InstallLocation): NativeI
  * Start the application once Electron is ready. A failed start is recorded and exits with 1;
  * the record is best-effort and the exit is the contract.
  */
-function startApplication(): void {
-  let isBannerOnly = process.argv.includes(BANNER_ARGUMENT);
+function startApplication(
+  launchArguments: readonly string[],
+  handleUpdate: (data: unknown) => boolean,
+  afterUpdates: (done: () => void) => void,
+  openUpdates: () => Promise<AppUpdates>,
+  opened: (windows: OpenWindows, log: MainDiagnosticLog) => void,
+): void {
+  // Main's one log, handed to everything that writes it: two logs over one file could interleave a
+  // line. Opened before the crash reporter, which records in it a settings file it could not read; a
+  // logs folder that cannot be resolved fails the startup below, and until then stderr stands in.
+  const mainLogOpening = openMainLog();
+
+  // Next and ahead of everything else, so a crash anywhere later in startup is kept. It touches no
+  // network. The updater uses the same settings read.
+  const startup = startCrashReporter(
+    createCrashReporterDependencies(
+      crashReporter,
+      SERVICE_HOME,
+      "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
+    ),
+  );
+
+  logRefusedRemoteDebugging(
+    refusedRemoteDebugging,
+    "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
+  );
+
+  // Main's link to the background service, made now and attached by the supervisor once ready, so
+  // an error main has before then waits on it for the service.
+  const daemonLink = new DaemonLink();
+
+  // Every error nothing in main or a window handles goes on to the service's diagnostic log, main's
+  // own to main's log too, and to standard error for a developer. Listening for an uncaught exception
+  // takes the place of Electron's own handling, a dialog over every window, so nothing is shown and
+  // main goes on as Electron's handling would after its dialog; a rejection listener likewise
+  // silences Node's warning. A standard error whose reader has gone fails every write to it with a
+  // broken pipe, raised here as an uncaught exception, so that one is not written to it again.
+  const appDiagnosticRelay = new AppDiagnosticRelay({
+    link: daemonLink,
+    log: "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
+    now: () => new Date(),
+  });
+  process.on("uncaughtException", (error) => {
+    if (!isBrokenPipe(error)) {
+      console.error("[ai-sidekicks/desktop] uncaught exception:", error);
+    }
+    appDiagnosticRelay.reportFromMain(error, "uncaughtError");
+  });
+  process.on("unhandledRejection", (reason) => {
+    console.error("[ai-sidekicks/desktop] unhandled rejection:", reason);
+    appDiagnosticRelay.reportFromMain(reason, "unhandledRejection");
+  });
+
+  if ("log" in mainLogOpening) mainLogOpening.log.dropPastKeeping();
+  let isBannerOnly = launchArguments.includes(BANNER_ARGUMENT);
   let startConsole: (() => void) | undefined;
   const openConsole = (): void => {
     isBannerOnly = false;
@@ -284,7 +310,15 @@ function startApplication(): void {
     });
     // macOS hands the link that launched the app to `open-url` before ready; a second launch can
     // arrive while the app starts.
-    installAppLinkHandler({ app, windows: openWindows, log, openConsole });
+    opened(openWindows, log);
+    installAppLinkHandler({
+      app,
+      windows: openWindows,
+      log,
+      openConsole,
+      launchArguments,
+      handleUpdate,
+    });
     resolve({ log, eraseState, appearance, openWindows });
   });
   Promise.all([windowsReading, app.whenReady()])
@@ -437,7 +471,14 @@ function startApplication(): void {
           });
         }
       }
+      const updates = await openUpdates();
+      let automatic = startup.updatesAutomatic;
+      if (!isBannerOnly) updates.setAutomatic(automatic);
       const notifications = new NotificationFeed({
+        setUpdateChecks: (enabled) => {
+          automatic = enabled;
+          if (!isBannerOnly) updates.setAutomatic(enabled);
+        },
         link: daemonLink,
         operatingSystem,
         isAppVisible: () => presence.isAppVisible(),
@@ -459,16 +500,18 @@ function startApplication(): void {
         logWarning: (message) => {
           log.write({ level: "warning", source: "main/notifications", message });
         },
-        onSettled: () => {
-          if (isBannerOnly) {
-            // A launch during quit must get its own lock. There is no window to drive a quit.
-            isBannerOnly = false;
-            app.releaseSingleInstanceLock();
-            app.quit();
-          }
-        },
+        onSettled: () =>
+          afterUpdates(() => {
+            if (isBannerOnly) {
+              // A launch during quit must get its own lock. There is no window to drive a quit.
+              isBannerOnly = false;
+              app.releaseSingleInstanceLock();
+              app.quit();
+            }
+          }),
       });
       installBridgeHandlers({
+        updates,
         clipboardCopies,
         notificationPermission: () => notifications.readPermission(),
         browser: previewPages,
@@ -501,6 +544,7 @@ function startApplication(): void {
       // A daemon launch reads and settles the same feed without a renderer. A second, ordinary
       // launch or a click can arrive before or after ready and opens the console exactly once.
       startConsole = () => {
+        updates.setAutomatic(automatic);
         // Sampled before the hidden window, which starts the load being timed.
         const probeStartedAt = Date.now();
 

@@ -15,6 +15,7 @@ import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
 import type { AppFacts } from "#shared/app-facts.js";
 import type { ColorScheme } from "#shared/color-scheme.js";
+import type { UpdateSelfBlock } from "#shared/preload-api.js";
 
 import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
 import type { ClipboardOperatingSystem } from "../bridge/native/clipboard/host.js";
@@ -87,6 +88,8 @@ export interface MainOperatingSystem
   readonly hostWords: AppFacts["hostWords"];
   /** How to locate the daemon and isolate its home before opening the profile. */
   readonly daemon: DaemonOperatingSystem;
+  /** Check ownership and installation before opening the bundled update feed. */
+  readonly updateBlock?: () => Promise<UpdateSelfBlock | undefined>;
   /** Register only the installed desktop, never an isolated service or development run. */
   readonly loginAgent?: (
     helper: Pick<ClientHelperProcess, "loginAgent" | "wasStopped">,

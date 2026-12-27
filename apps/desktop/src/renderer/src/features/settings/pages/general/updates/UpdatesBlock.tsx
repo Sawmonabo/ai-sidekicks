@@ -15,6 +15,7 @@ import { useState, type ReactNode } from "react";
 import type { UpdateFailedStep } from "#shared/preload-api.js";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
@@ -80,6 +81,12 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
       <div className="meridian-settings-updates">
         <div className="meridian-settings-updates__status">
           <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
+          {reading.kind === "state" && reading.state.staged && (
+            <p className="meridian-settings-page__aside">
+              Update <WireFigure value={reading.state.staged.version} /> was downloaded. This app is
+              still running <WireFigure value={props.runningVersion} />.
+            </p>
+          )}
           <UpdateReadOut
             reading={reading}
             runningVersion={props.runningVersion}

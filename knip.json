@@ -122,12 +122,6 @@
       // Smoke diagnostics use xdpyinfo.
       "ignoreBinaries": ["xauth", "setpriv", "xdpyinfo"],
 
-      // Libraries installed ahead of the code that imports them, each with what will import it.
-      "ignoreDependencies": [
-        // The app updating itself to a new release.
-        "electron-updater"
-      ],
-
       // Whole files kept for a consumer that is not built yet, each with what will consume it.
       "ignoreFiles": [
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
