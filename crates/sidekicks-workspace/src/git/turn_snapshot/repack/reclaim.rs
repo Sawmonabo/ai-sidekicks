@@ -35,7 +35,7 @@ use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{in_git_folder, is_sha256_name};
 use crate::git::turn_snapshot::capture_steps::joined;
-use crate::git::turn_snapshot::refs::build_run_snapshot_ref_prefix;
+use crate::git::turn_snapshot::refs::{USE_REPLACE_REFS_PIN, build_run_snapshot_ref_prefix};
 use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::turn_snapshot::service::prune::PruneTarget;
 
@@ -336,15 +336,21 @@ impl CapturePacking {
         if is_dropping {
             let mut arguments = in_git_folder(
                 folder,
-                &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
+                &[
+                    &CORE_FSYNC_PIN,
+                    &PACK_SIZE_LIMIT_PIN,
+                    &PATH_WALK_PIN,
+                    &USE_REPLACE_REFS_PIN,
+                ],
                 &["pack-objects", "-q", "--non-empty"],
             );
             arguments.push(pack_name_base(folder));
+            let input = storage.pack_input(kept.iter().cloned().collect()).await?;
             let before = Arc::clone(&due_marks);
             let selected = Arc::clone(&indexes);
             joined(run_blocking(move || before.require_selection(&selected)).await)
                 .map_err(PackingError::Folder)?;
-            let call = GitCall::read(arguments).with_input(object_lines(&kept));
+            let call = GitCall::read(arguments).with_input(input);
             let output = self.git.run_within(place, call, remaining(started)).await?;
             let replacement = self
                 .replacement_pack(place, storage, &output.stdout, &kept, started)
@@ -355,6 +361,7 @@ impl CapturePacking {
                 replacement,
                 started,
             });
+            storage.before_prune().await?;
             let retiring = Arc::clone(&selection);
             joined(
                 self.folder_work
@@ -450,7 +457,8 @@ impl CapturePacking {
                 .zip(types)
                 .filter_map(|(root, kind)| kind.map(|_| root)),
         );
-        let call = GitCall::read(in_git_folder(folder, &[], &arguments)).with_input(local);
+        let call = GitCall::read(in_git_folder(folder, &[&USE_REPLACE_REFS_PIN], &arguments))
+            .with_input(local);
         let output = self.git.run_within(place, call, remaining(started)).await?;
         let mut kept: HashSet<GitObjectId> = read_object_ids(&output.stdout, "rev-list")?
             .into_iter()
@@ -467,7 +475,7 @@ impl CapturePacking {
             let index =
                 joined(run_blocking(move || SelectedFile::require(&indexes, &name, facts)).await)
                     .map_err(PackingError::Folder)?;
-            let call = GitCall::read(in_git_folder(folder, &[], &arguments))
+            let call = GitCall::read(in_git_folder(folder, &[&USE_REPLACE_REFS_PIN], &arguments))
                 .with_environment("GIT_INDEX_FILE", storage.indexes.path().join(&index.name))
                 .with_input(Vec::new());
             let output = self.git.run_within(place, call, remaining(started)).await?;

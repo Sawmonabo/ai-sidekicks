@@ -70,7 +70,8 @@ impl CapturePacking {
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let folder = storage.folder();
-        self.pack_failed_captures(place, storage, hold).await?;
+        self.pack_failed_captures(place, storage, None, hold)
+            .await?;
         let counts = self.count_objects(place, folder, hold).await?;
         // A completed commit may still be waiting for its own pack. Leave it loose so a
         // failure or interruption can still be recovered by the next sweep.

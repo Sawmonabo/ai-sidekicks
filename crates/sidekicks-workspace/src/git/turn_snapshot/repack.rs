@@ -36,7 +36,7 @@ use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio::time::Instant;
 
 use crate::git::process::{GitCall, GitError, GitRunner};
-use crate::git::turn_snapshot::capture::{CORE_FSYNC_PIN, GitFloorReports};
+use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::carry::CaptureCarries;
 use crate::git::turn_snapshot::capture_folder::{
     CAPTURES_SEGMENT, CaptureFolder, OBJECTS_SEGMENT, in_git_folder, is_partial_capture_folder_name,
@@ -45,10 +45,10 @@ use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
-use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
+use crate::git::turn_snapshot::refs::{SNAPSHOT_REFS_PREFIX, USE_REPLACE_REFS_PIN};
 use crate::git::turn_snapshot::retention::RunContextKey;
 use answers::{ObjectCounts, read_object_counts, read_points};
-use gone_objects::Recovery;
+use gone_objects::Pack;
 use leftovers::{clear_partial_capture_folders, stale_cutoff};
 use object_folders::{ObjectFolderState, read_object_folder_state};
 use ref_state::{RefState, read_ref_state};
@@ -554,15 +554,25 @@ impl CapturePacking {
             pass.counted_packs = Some(packs);
             return Ok(CaptureFolderSweep::Skipped(pass));
         }
-        self.pack_failed_captures(place, &storage, &hold).await?;
+        self.pack_failed_captures(place, &storage, Some(&recorded), &hold)
+            .await?;
         let counts = self.count_objects(place, &folder, &hold).await?;
         // A temporary loose object counts as garbage and a stale one as loose, so the fan-out
         // folders are listed only then.
         let stale_objects = if counts.garbage > 0 || counts.loose > 0 {
             // Completed objects are immutable, even across a coarse-clock restart.
             let cutoff = stale_cutoff().max(began_at);
-            self.select_loose(place, &capture_folder, &storage, Some(cutoff), None, &hold)
-                .await?
+            self.select_loose(
+                place,
+                &capture_folder,
+                &storage,
+                stale_captures::LoosePass::Sweep {
+                    cutoff,
+                    recorded: &recorded,
+                },
+                &hold,
+            )
+            .await?
         } else {
             Vec::new()
         };
@@ -576,12 +586,7 @@ impl CapturePacking {
             lock(&self.swept_folders).insert(folder);
             return Ok(CaptureFolderSweep::Skipped(pass));
         }
-        let mut points = self.read_capture_points(place, &folder, &hold).await?;
-        points.extend_from_slice(&recorded.points);
-        points.extend(
-            self.read_points_held(place, &folder, &recorded.unplaced_points, &hold)
-                .await?,
-        );
+        let mut points = self.sweep_points(place, &folder, &recorded, &hold).await?;
         let stale: HashSet<_> = stale_objects.iter().collect();
         if !stale.is_empty() {
             // The commit itself is the source of its tree and parent, whether a ref or a
@@ -607,27 +612,15 @@ impl CapturePacking {
         let reach = self
             .read_base_reach(place, &folder, common_folder, &points, &hold)
             .await?;
-        let unreached_trees: Vec<&GitObjectId> = points
-            .iter()
-            .filter(|point| {
-                point
-                    .base
-                    .as_ref()
-                    .is_some_and(|base| reach.unreached.contains(base))
-            })
-            .map(|point| &point.tree)
-            .chain(&recorded.wave_trees)
-            .collect();
-        if !unreached_trees.is_empty() {
-            self.pack_unreached_trees(
-                place,
-                &capture_folder,
-                common_folder,
-                &unreached_trees,
-                &storage,
-                &hold,
-            )
-            .await?;
+        let trees: Vec<_> = stale_captures::unreached_trees(&points, &reach, &recorded).collect();
+        if !trees.is_empty() {
+            let revisions = self
+                .unreached_revisions(place, &capture_folder, common_folder, &trees)
+                .await?;
+            if !revisions.is_empty() {
+                self.pack_revisions(place, &capture_folder, revisions, &storage, &hold)
+                    .await?;
+            }
         }
         if verify || !stale.is_empty() {
             // A borrowed tree can leave only a loose commit. The previous pass handled
@@ -683,38 +676,29 @@ impl CapturePacking {
         let storage = SweepStorage::for_pack(
             target.folder(),
             target.lineage().ok_or(io::ErrorKind::InvalidData)?,
+            guest.clone(),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let input = SweepStorage::for_pack(
+            source.folder(),
+            source.lineage().ok_or(io::ErrorKind::InvalidData)?,
             guest,
         )
         .await
         .map_err(io::Error::other)?;
-        storage.confirm().await.map_err(io::Error::other)?;
-        let call = Self::pack_call(source, target.folder(), revisions);
-        self.git.run(place, call).await.map_err(io::Error::other)?;
+        self.pack_present_objects(
+            place,
+            source,
+            revisions,
+            Pack::Fork {
+                destination: &storage,
+            },
+            &input,
+        )
+        .await
+        .map_err(io::Error::other)?;
         storage.confirm().await.map_err(io::Error::other)
-    }
-
-    fn pack_call(
-        capture_folder: &CaptureFolder,
-        destination: &Path,
-        revisions: Vec<u8>,
-    ) -> GitCall {
-        let folder = capture_folder.folder();
-        // Only a plain capture can skip packed objects. A repository's alternate may hold
-        // packed objects we still need to copy into the capture store.
-        let mut arguments = in_git_folder(
-            folder,
-            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
-            &["pack-objects", "-q", "--revs", "--non-empty"],
-        );
-        if capture_folder.is_plain() {
-            arguments.push("--incremental".into());
-        }
-        arguments.push(pack_name_base(destination));
-        let mut call = GitCall::read(arguments).with_input(revisions);
-        for (name, value) in capture_folder.write_environment() {
-            call = call.with_environment(name, value);
-        }
-        call
     }
 
     // Packs the objects `revisions` name on standard input into the capture folder, the repository
@@ -729,19 +713,8 @@ impl CapturePacking {
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<ObjectCounts, PackingError> {
         let folder = capture_folder.folder();
-        let call = Self::pack_call(capture_folder, folder, revisions.clone());
-        storage.confirm().await?;
-        if let Err(failure) = self.git.run(place, call).await {
-            storage.confirm().await?;
-            self.pack_present_objects(
-                place,
-                capture_folder,
-                revisions,
-                Recovery::Failed(failure),
-                storage,
-            )
+        self.pack_present_objects(place, capture_folder, revisions, Pack::Capture, storage)
             .await?;
-        }
         self.prune_packed(place, storage).await?;
         self.count_objects(place, folder, hold).await
     }
@@ -781,7 +754,7 @@ impl CapturePacking {
     ) -> Result<Vec<SnapshotPoint>, PackingError> {
         let arguments = in_git_folder(
             folder,
-            &[],
+            &[&USE_REPLACE_REFS_PIN],
             &[
                 "for-each-ref",
                 "--format=%(refname) %(objectname) %(tree) %(parent)",

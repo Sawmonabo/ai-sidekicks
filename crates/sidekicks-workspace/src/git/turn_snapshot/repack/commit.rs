@@ -8,6 +8,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl;
 use sidekicks_std::mutex_lock::lock;
 
+use super::stale_captures::LoosePass;
 use super::{
     CaptureDiagnostic, CapturePacking, CapturedCommit, PackingError, SweepStorage,
     is_folder_removed,
@@ -130,15 +131,17 @@ impl CapturePacking {
         }
         let packed = async {
             let storage = selected?;
-            // A previous run or incomplete sweep can leave shared loose objects.
-            // An ordinary capture must not let Git prune those on its way through.
+            // An incomplete sweep may need recovery of other captures too.
+            // The current pack and prune always check their own inputs.
             if !lock(&self.swept_folders).contains(&folder) {
                 self.select_loose(
                     place,
                     capture_folder,
                     &storage,
-                    None,
-                    Some(&captured.point()),
+                    LoosePass::Retry {
+                        recorded: None,
+                        point: Some(&captured.point()),
+                    },
                     &hold,
                 )
                 .await?;

@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::wsl::GuestFolders;
 use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, file_facts_of};
@@ -14,6 +15,7 @@ use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
 use super::{PACK_SEGMENT, PackingError};
+use crate::git::cat_file::object_lines;
 use crate::git::turn_snapshot::capture_folder::{INDEXES_SEGMENT, OBJECTS_SEGMENT};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::service::prune::PruneTarget;
@@ -92,20 +94,51 @@ impl SweepStorage {
         joined(run_blocking(move || selected.verify()).await).map_err(PackingError::Folder)
     }
 
-    /// Git prunes loose objects by opening each fan-out by name. Check every
-    /// existing directory, even when no loose object was reported by the last count.
+    /// Verify only this pack's inputs. Packed and borrowed objects need no loose entry.
+    /// Keep checks grouped by fan-out to avoid opening a directory for every name.
+    pub(super) async fn pack_input(
+        self: &Arc<Self>,
+        mut objects: Vec<GitObjectId>,
+    ) -> Result<Vec<u8>, PackingError> {
+        let selected = Arc::clone(self);
+        joined(
+            run_blocking(move || {
+                objects.sort_unstable();
+                for group in objects.chunk_by(|a, b| a.as_str()[..2] == b.as_str()[..2]) {
+                    let fan_out = &group[0].as_str()[..2];
+                    let folder = selected
+                        .objects
+                        .descendant(&selected.objects.path().join(fan_out))?;
+                    if folder.is_present() {
+                        let parent = folder.held()?;
+                        for id in group {
+                            drop(
+                                parent.open_isolated_file(
+                                    folder.path(),
+                                    Path::new(&id.as_str()[2..]),
+                                )?,
+                            );
+                        }
+                        folder.verify()?;
+                    }
+                }
+                selected.verify()?;
+                Ok(object_lines(&objects))
+            })
+            .await,
+        )
+        .map_err(PackingError::Folder)
+    }
+
+    /// Git can prune any loose child, including names added since the pack was chosen.
     pub(super) async fn before_prune(self: &Arc<Self>) -> Result<(), PackingError> {
         let selected = Arc::clone(self);
         joined(
             run_blocking(move || {
-                let objects = &selected.objects;
-                for name in listed_entries(objects.held()?, objects.path())? {
-                    let name = name?;
-                    if fan_out_name(&name)?.is_some() {
-                        HeldFolder::open_stored(objects.path(), &objects.path().join(name))?;
-                    }
+                if !selected.loose_objects(None)?.shared.is_empty() {
+                    return Err(shared_object());
                 }
-                selected.verify()
+                Ok(())
             })
             .await,
         )
@@ -213,6 +246,13 @@ impl SelectedFile {
         }
         Ok(())
     }
+}
+
+pub(super) fn shared_object() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "a loose capture object has another name",
+    )
 }
 
 fn changed() -> io::Error {

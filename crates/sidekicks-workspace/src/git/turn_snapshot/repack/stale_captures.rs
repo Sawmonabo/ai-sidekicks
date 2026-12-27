@@ -15,7 +15,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 
 use super::answers::{read_loose_points, read_object_ids, read_object_types};
-use super::gone_objects::Recovery;
+use super::gone_objects::Pack;
 use super::ref_state::read_ref_state;
 use super::storage::SweepStorage;
 use super::{
@@ -44,6 +44,17 @@ pub struct SweepPoints {
     pub unplaced_points: Vec<SnapshotPoint>,
     /// Ref-less canceled waves of this workflow run.
     pub wave_trees: Vec<GitObjectId>,
+}
+
+pub(super) enum LoosePass<'a> {
+    Sweep {
+        cutoff: SystemTime,
+        recorded: &'a SweepPoints,
+    },
+    Retry {
+        recorded: Option<&'a SweepPoints>,
+        point: Option<&'a SnapshotPoint>,
+    },
 }
 
 impl SweepPoints {
@@ -98,6 +109,23 @@ impl CapturePacking {
         }
     }
 
+    // Use the same durable roots for ordinary recovery and recovery around a shared object.
+    pub(super) async fn sweep_points(
+        &self,
+        place: Option<&Place>,
+        folder: &Path,
+        recorded: &SweepPoints,
+        hold: &KeyHold<'_, PathBuf>,
+    ) -> Result<Vec<SnapshotPoint>, PackingError> {
+        let mut points = self.read_capture_points(place, folder, hold).await?;
+        points.extend_from_slice(&recorded.points);
+        points.extend(
+            self.read_points_held(place, folder, &recorded.unplaced_points, hold)
+                .await?,
+        );
+        Ok(points)
+    }
+
     // A shared name rules out pruning the folder or trusting a complete capture.
     // Preserve independent objects first, including borrowed ones not yet in this store.
     pub(super) async fn select_loose(
@@ -105,10 +133,13 @@ impl CapturePacking {
         place: Option<&Place>,
         capture: &CaptureFolder,
         storage: &Arc<SweepStorage>,
-        cutoff: Option<SystemTime>,
-        single: Option<&SnapshotPoint>,
+        pass: LoosePass<'_>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<Vec<GitObjectId>, PackingError> {
+        let (cutoff, recorded, single) = match pass {
+            LoosePass::Sweep { cutoff, recorded } => (Some(cutoff), Some(recorded), None),
+            LoosePass::Retry { recorded, point } => (None, recorded, point),
+        };
         let selected = Arc::clone(storage);
         let loose = joined(
             self.folder_work
@@ -125,9 +156,13 @@ impl CapturePacking {
             self.pack_listed_objects(place, storage, &loose.isolated)
                 .await?;
         }
-        let mut points = self
-            .loose_commits(place, folder, &loose.isolated, hold)
-            .await?;
+        let empty = SweepPoints::default();
+        let recorded = recorded.unwrap_or(&empty);
+        let mut points = self.sweep_points(place, folder, recorded, hold).await?;
+        points.extend(
+            self.loose_commits(place, folder, &loose.isolated, hold)
+                .await?,
+        );
         if let Some(point) = single
             && !points.iter().any(|other| other.commit == point.commit)
         {
@@ -142,14 +177,42 @@ impl CapturePacking {
                     .is_none_or(|base| !loose.shared.contains(base))
         });
         let packable = self.read_failed_points(place, capture, points).await?;
-        let points: Vec<_> = packable.iter().collect();
+        let mut points: Vec<_> = packable.iter().collect();
+        if let Some((_, common)) = capture.binding() {
+            let reach = self
+                .read_base_reach(place, folder, common, &packable, hold)
+                .await?;
+            let trees = unreached_trees(&packable, &reach, recorded)
+                .filter(|tree| !loose.shared.contains(*tree))
+                .collect::<Vec<_>>();
+            if !trees.is_empty() {
+                let revisions = self
+                    .unreached_revisions(place, capture, common, &trees)
+                    .await?;
+                if !revisions.is_empty() {
+                    self.pack_present_objects(
+                        place,
+                        capture,
+                        revisions,
+                        Pack::Missing {
+                            excluded: &loose.shared,
+                        },
+                        storage,
+                    )
+                    .await?;
+                }
+                points.retain(|point| {
+                    point
+                        .base
+                        .as_ref()
+                        .is_none_or(|base| reach.reached.contains(base))
+                });
+            }
+        }
         self.pack_stale_points(place, capture, &points, Some(&loose.shared), storage, hold)
             .await?;
         storage.confirm().await?;
-        Err(PackingError::Folder(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "a loose capture object has another name",
-        )))
+        Err(PackingError::Folder(super::storage::shared_object()))
     }
 
     // Every retry runs before any reclaim or fold can pack a loose commit on its own.
@@ -158,6 +221,7 @@ impl CapturePacking {
         &self,
         place: Option<&Place>,
         storage: &Arc<SweepStorage>,
+        recorded: Option<&SweepPoints>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let folder = storage.folder();
@@ -167,7 +231,16 @@ impl CapturePacking {
         storage.confirm().await?;
         let capture = &failed.capture_folder;
         let loose = self
-            .select_loose(place, capture, storage, None, failed.single.as_ref(), hold)
+            .select_loose(
+                place,
+                capture,
+                storage,
+                LoosePass::Retry {
+                    recorded,
+                    point: failed.single.as_ref(),
+                },
+                hold,
+            )
             .await?;
         let points = if let Some(point) = failed.single {
             vec![point]
@@ -391,17 +464,14 @@ impl CapturePacking {
         Ok(reach)
     }
 
-    // Packs `trees` into the capture folder less what the repository's `HEAD` tree holds, the
-    // repository attached, then removes the loose copies.
-    pub(super) async fn pack_unreached_trees(
+    // Keep trees the repository no longer reaches, less its current HEAD tree.
+    pub(super) async fn unreached_revisions(
         &self,
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         common_folder: &Path,
         trees: &[&GitObjectId],
-        storage: &Arc<SweepStorage>,
-        hold: &KeyHold<'_, PathBuf>,
-    ) -> Result<(), PackingError> {
+    ) -> Result<Vec<u8>, PackingError> {
         let mut revisions = String::new();
         let types = self
             .object_types(place, capture_folder.folder(), Some(capture_folder), trees)
@@ -423,7 +493,7 @@ impl CapturePacking {
             .warn();
         }
         if revisions.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let arguments = in_git_folder(
             common_folder,
@@ -446,9 +516,7 @@ impl CapturePacking {
             Err(unresolved) if unresolved.exit_code() == Some(UNRESOLVED_NAME_EXIT_CODE) => {}
             Err(failure) => return Err(failure.into()),
         }
-        self.pack_revisions(place, capture_folder, revisions.into_bytes(), storage, hold)
-            .await?;
-        Ok(())
+        Ok(revisions.into_bytes())
     }
 
     // Packs, as each capture's own pack would have, the trees of `points` less what the tree of
@@ -486,7 +554,7 @@ impl CapturePacking {
                     place,
                     capture_folder,
                     revisions.into_bytes(),
-                    Recovery::Missing { excluded },
+                    Pack::Missing { excluded },
                     storage,
                 )
                 .await?;
@@ -519,11 +587,27 @@ impl CapturePacking {
             &["pack-objects", "-q", "--incremental", "--non-empty"],
         );
         arguments.push(pack_name_base(folder));
-        let call = GitCall::read(arguments).with_input(object_lines(objects));
-        storage.confirm().await?;
+        let call = GitCall::read(arguments).with_input(storage.pack_input(objects.to_vec()).await?);
         self.git.run(place, call).await?;
         storage.confirm().await
     }
+}
+
+pub(super) fn unreached_trees<'a>(
+    points: &'a [SnapshotPoint],
+    reach: &'a BaseReach,
+    recorded: &'a SweepPoints,
+) -> impl Iterator<Item = &'a GitObjectId> {
+    points
+        .iter()
+        .filter(|point| {
+            point
+                .base
+                .as_ref()
+                .is_some_and(|base| reach.unreached.contains(base))
+        })
+        .map(|point| &point.tree)
+        .chain(&recorded.wave_trees)
 }
 
 // A missing tree can be skipped. Any other object in its place is a malformed point.

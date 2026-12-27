@@ -1,8 +1,8 @@
-//! A pack whose revisions reach an object gone from both the capture folder and the repository:
-//! the gone objects are logged and the present ones packed as a bare list, so one gone object never
-//! stops every later pack of the folder.
+//! Resolve revisions once and pack only checked object names. Missing objects
+//! prevent a fork, but need not block recovery of other captures in the store.
 
 use std::collections::HashSet;
+use std::io;
 use std::sync::Arc;
 
 use sidekicks_contracts::place::Place;
@@ -11,32 +11,31 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use super::{
     CapturePacking, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError, SweepStorage, pack_name_base,
 };
-use crate::git::cat_file::object_lines;
-use crate::git::process::{GitCall, GitError};
+use crate::git::process::GitCall;
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
-/// A recovery copies only missing objects. A failed pack salvages everything left.
-pub(super) enum Recovery<'a> {
+/// The caller's requirements on missing objects and the destination of this pack.
+pub(super) enum Pack<'a> {
+    Capture,
     Missing { excluded: &'a HashSet<GitObjectId> },
-    Failed(GitError),
+    Fork { destination: &'a Arc<SweepStorage> },
 }
 
 impl CapturePacking {
-    // On recovery, copy only objects missing locally from the tree delta. After a failed
-    // pack, salvage the available objects if Git confirms a loss, or return the original
-    // failure. The repository is attached to the revision walk and copy, never the local check.
+    // The repository is attached to the revision walk and copy, never the local check.
     pub(super) async fn pack_present_objects(
         &self,
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         revisions: Vec<u8>,
-        recovery: Recovery<'_>,
+        pack: Pack<'_>,
         storage: &Arc<SweepStorage>,
     ) -> Result<(), PackingError> {
         let folder = capture_folder.folder();
+        storage.confirm().await?;
         // A tip gone from both stores is printed missing too, never failed.
         let arguments = in_git_folder(
             folder,
@@ -55,10 +54,17 @@ impl CapturePacking {
         }
         let output = self.git.run(place, listing).await?;
         let (mut present, gone) = read_listed_objects(&output.stdout)?;
-        match recovery {
-            Recovery::Failed(failure) if gone.is_empty() => return Err(failure.into()),
-            Recovery::Failed(_) => {}
-            Recovery::Missing { excluded } => {
+        drop(output);
+        let fork = matches!(pack, Pack::Fork { .. });
+        let destination = match pack {
+            Pack::Capture => storage,
+            Pack::Fork { destination } => {
+                if !gone.is_empty() {
+                    return Err(PackingError::Folder(io::ErrorKind::NotFound.into()));
+                }
+                destination
+            }
+            Pack::Missing { excluded } => {
                 // A tree walk can name a shared descendant even when both roots are isolated.
                 present.retain(|id| !excluded.contains(id));
                 // A concurrent fold or reclaim can own the commit but miss borrowed objects.
@@ -76,8 +82,9 @@ impl CapturePacking {
                     );
                 }
                 present = missing;
+                storage
             }
-        }
+        };
         if !gone.is_empty() {
             CaptureDiagnostic::ObjectsGone {
                 capture_folder: folder.to_path_buf(),
@@ -98,12 +105,17 @@ impl CapturePacking {
             ],
             &["pack-objects", "-q", "--non-empty"],
         );
-        arguments.push(pack_name_base(folder));
-        let mut pack = GitCall::read(arguments).with_input(object_lines(&present));
+        if capture_folder.is_plain() && !fork {
+            arguments.push("--incremental".into());
+        }
+        arguments.push(pack_name_base(destination.folder()));
+        let mut pack = GitCall::read(arguments).with_input(storage.pack_input(present).await?);
         for (name, value) in capture_folder.write_environment() {
             pack = pack.with_environment(name, value);
         }
-        storage.confirm().await?;
+        if fork {
+            destination.confirm().await?;
+        }
         self.git.run(place, pack).await?;
         storage.confirm().await
     }
