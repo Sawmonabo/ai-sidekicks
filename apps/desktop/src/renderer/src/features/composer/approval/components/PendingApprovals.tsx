@@ -26,6 +26,8 @@ import { sessionWorktreeName } from "#renderer/store/projects/list.js";
 import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { AnswerAccess, type CardAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
 import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
 import { ComposerAnswers } from "../../card-answers.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -53,6 +55,7 @@ import { ApprovalCard, type ComposerAnswer } from "./ApprovalCard.js";
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
 
 interface ApprovalReading extends ApprovalCommandInput {
+  readonly access: CardAccess;
   readonly detached: boolean;
   readonly terminal: TerminalChoice | undefined;
   readonly count: number;
@@ -100,7 +103,7 @@ export function ApprovalProvider(props: {
         : agentNameOf(agents, heldIdAsWireId<AgentId>(record.requestedBy));
   const list = usePendingApprovals(bridge, sessionStore, sessionId);
   const read = list?.read;
-  const state = read?.state;
+  const { state, access } = useCardReading(bridge, frameStore, read);
   const answers = useMemo(() => approvalAnswersFor(sessionStore), [sessionStore]);
   const screen = answers.cards.inWindow(frameStore);
   const receipts = useSyncExternalStore(screen.subscribe, screen.snapshot);
@@ -112,7 +115,7 @@ export function ApprovalProvider(props: {
   );
   const pending = useMemo(
     () =>
-      state?.kind === "loaded"
+      state.kind === "loaded"
         ? state.value.filter(({ id }) => !settled.has(id) && answers.isPending(id, projection))
         : NO_APPROVALS,
     [answers, projection, state, settled],
@@ -148,20 +151,21 @@ export function ApprovalProvider(props: {
         !visible ||
         sessionId === undefined ||
         read === undefined ||
-        read.isDisposed ||
+        !access.current() ||
         read.state.kind !== "loaded" ||
-        read.state.value.find(
+        read.state.value.result.find(
           ({ id }) => answers.isPending(id) && !answers.snapshot().settled.has(id),
         )?.id !== request.approvalRequestId
       )
         return;
       return answers.resolve(request, bridge, frameStore, sessionId, origin);
     },
-    [answers, bridge, frameStore, read, sessionId, visible],
+    [access, answers, bridge, frameStore, read, sessionId, visible],
   );
-  const failure = state?.kind === "failed" && state.retryStanding === "spent" ? state : undefined;
+  const failure = state.kind === "failed" && state.retryStanding === "spent" ? state : undefined;
   const terminal = useTerminalChoice(bridge, sessionId, visible ? first : undefined);
   const reading: ApprovalReading = {
+    access,
     terminal,
     detached: detachedChild !== undefined,
     pending: visible ? pending.slice(0, 1) : NO_APPROVALS,
@@ -189,6 +193,7 @@ export function ApprovalProvider(props: {
       {ownsCommands && (
         <ApprovalCommands
           {...reading}
+          pending={access.notice ? NO_APPROVALS : reading.pending}
           sessionId={sessionId}
           {...(list && { holdFailure: list.holdFailure })}
           resolve={(request) => resolve(request, "command")}
@@ -288,20 +293,23 @@ export function PendingApprovals(props: {
           <QuestionHeader header={record.requestedBy}>
             {position && <span className="meridian-composer-prompt__page">{position}</span>}
           </QuestionHeader>
-          <AnsweringCard value={() => screen?.press({ kind: "approval", id: record.id })}>
-            <WorkflowSession
-              question={{
-                kind: "chain",
-                workflowRunId: record.holder.workflowRunId,
-                onAnswered: refresh,
-              }}
-            />
-          </AnsweringCard>
+          <AnswerAccess value={reading.access}>
+            <AnsweringCard value={() => screen?.press({ kind: "approval", id: record.id })}>
+              <WorkflowSession
+                question={{
+                  kind: "chain",
+                  workflowRunId: record.holder.workflowRunId,
+                  onAnswered: refresh,
+                }}
+              />
+            </AnsweringCard>
+          </AnswerAccess>
         </section>
       ) : (
         <ApprovalCard
           key={record.id}
           record={record}
+          unavailable={reading.access.notice}
           draft={reading.draftFor(record.id)}
           position={position}
           place={place}

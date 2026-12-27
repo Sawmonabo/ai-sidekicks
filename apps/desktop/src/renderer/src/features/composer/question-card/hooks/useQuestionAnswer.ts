@@ -6,6 +6,7 @@
 
 import { useRef, useState } from "react";
 
+import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type {
@@ -39,11 +40,12 @@ export interface QuestionAnswerHandle {
 export function useQuestionAnswer(
   questionId: string,
   resolveQuestion: ResolveQuestionCall,
+  access?: CardAccess,
 ): QuestionAnswerHandle {
   const [delivery, setDelivery] = useState<AnswerDelivery>(UNSENT_ANSWER_DELIVERY);
   const inFlight = useRef(false);
   const deliver = (request: QuestionResolveRequest): void => {
-    if (inFlight.current) return;
+    if (inFlight.current || access?.current() === false) return;
     inFlight.current = true;
     setDelivery({ status: "delivering" });
     void resolveQuestion(request).then((reply) => {

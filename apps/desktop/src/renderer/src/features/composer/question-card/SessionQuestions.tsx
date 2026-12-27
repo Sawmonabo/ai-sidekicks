@@ -6,7 +6,13 @@ import type {
   QuestionReceipt,
 } from "@ai-sidekicks/contracts/question";
 import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
-import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import {
+  AnswerAccess,
+  cardRead,
+  type CardAccess,
+} from "#renderer/components/AnsweredOn/reading.js";
+import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
+import { AnswerFrame, AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
 import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
 import { ComposerAnswers } from "../card-answers.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -21,7 +27,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { PushDrivenRead, type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -35,6 +41,7 @@ import { QueuedQuestionsProvider } from "./QueuedQuestions.js";
 import { QuestionHeader } from "./QuestionHeader.js";
 
 interface QuestionReading {
+  readonly access: CardAccess;
   readonly bridge: PlatformBridge;
   readonly state: PushDrivenReadState<QuestionListResponse>;
   readonly refresh: () => void;
@@ -45,9 +52,12 @@ const Questions = createContext<QuestionReading | undefined>(undefined);
 
 /** A waiting question owns the navigation keys until its card closes. */
 export function useHasWaitingQuestion(): boolean {
-  const state = useContext(Questions)?.state;
+  const reading = useContext(Questions);
+  const state = reading?.state;
   return (
-    state?.kind === "loaded" && state.value.questions.some((question) => question.isAgentWaiting)
+    !reading?.access.notice &&
+    state?.kind === "loaded" &&
+    state.value.questions.some((question) => question.isAgentWaiting)
   );
 }
 
@@ -62,13 +72,13 @@ export function QuestionProvider(props: {
   const sessionId =
     sessionStore === undefined ? undefined : heldIdAsWireId<SessionId>(sessionStore.sessionId);
   const clock = useClock();
-  const { read, state } = useWindowTriggeredRead(
+  const { read } = useWindowTriggeredRead(
     bridge.transportReconnect,
     sessionStore ?? bridge,
     sessionId,
     () => {
       if (sessionStore === undefined || sessionId === undefined) return undefined;
-      return new PushDrivenRead<QuestionListResponse>({
+      return cardRead<QuestionListResponse>(bridge, {
         clock,
         origin: "session-questions",
         shouldRetryFailedReads: true,
@@ -94,34 +104,39 @@ export function QuestionProvider(props: {
       });
     },
   );
+  const { state, access } = useCardReading(bridge, props.frameStore, read);
   return (
-    <ApprovalProvider
-      bridge={bridge}
-      frameStore={props.frameStore}
-      sessionStore={sessionStore}
-      sessionId={sessionId}
-    >
-      <Questions
-        value={
-          read === undefined
-            ? undefined
-            : {
-                bridge,
-                state,
-                refresh: () => read.refresh("terminal-event"),
-                retry: () => read.refresh("user-request"),
-              }
-        }
+    <AnswerFrame value={props.frameStore}>
+      <ApprovalProvider
+        bridge={bridge}
+        frameStore={props.frameStore}
+        sessionStore={sessionStore}
+        sessionId={sessionId}
       >
-        <QueuedQuestionsProvider
-          bridge={bridge}
-          sessionStore={sessionStore}
-          questions={state.kind === "loaded" ? state.value.questions : []}
+        <Questions
+          value={
+            read === undefined
+              ? undefined
+              : {
+                  bridge,
+                  access,
+                  state,
+                  refresh: () => read.refresh("terminal-event"),
+                  retry: () => read.refresh("user-request"),
+                }
+          }
         >
-          {props.children}
-        </QueuedQuestionsProvider>
-      </Questions>
-    </ApprovalProvider>
+          <QueuedQuestionsProvider
+            access={access}
+            bridge={bridge}
+            sessionStore={sessionStore}
+            questions={state.kind === "loaded" ? state.value.questions : []}
+          >
+            {props.children}
+          </QueuedQuestionsProvider>
+        </Questions>
+      </ApprovalProvider>
+    </AnswerFrame>
   );
 }
 
@@ -197,11 +212,17 @@ export function SessionPrompts(
                   className="meridian-composer-prompt meridian-input-ask"
                 >
                   <QuestionHeader header={asked.questions[0].header} />
-                  <AnsweringCard value={press}>
-                    <WorkflowSession
-                      question={{ kind: "form", step: asked.formStep, onAnswered: reading.refresh }}
-                    />
-                  </AnsweringCard>
+                  <AnswerAccess value={reading.access}>
+                    <AnsweringCard value={press}>
+                      <WorkflowSession
+                        question={{
+                          kind: "form",
+                          step: asked.formStep,
+                          onAnswered: reading.refresh,
+                        }}
+                      />
+                    </AnsweringCard>
+                  </AnswerAccess>
                 </section>
               );
             }
@@ -209,10 +230,11 @@ export function SessionPrompts(
               <SessionQuestionCard
                 key={asked.questionId}
                 asked={asked}
+                access={reading.access}
                 resolveQuestion={async (request) => {
                   const submitted = callDaemon(reading.bridge, "question.resolve", request);
                   const reply = await (press()?.track(submitted) ?? submitted);
-                  if (reply.status === "served") reading.refresh();
+                  reading.refresh();
                   return reply;
                 }}
               />

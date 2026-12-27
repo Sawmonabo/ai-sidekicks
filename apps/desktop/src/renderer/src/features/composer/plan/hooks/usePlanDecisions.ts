@@ -8,7 +8,10 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { PushDrivenRead, type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { cardRead } from "#renderer/components/AnsweredOn/reading.js";
+import { useCardReading } from "#renderer/components/AnsweredOn/hooks/useCardReading.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
+import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
@@ -16,6 +19,7 @@ import type { DraftLineCaret } from "../../draft-line/send/controller-contract.j
 /** Follow the whole session's unresolved plans, even when their proposals have scrolled out. */
 export function usePlanDecisions(
   bridge: PlatformBridge,
+  frame: WindowStore,
   session: SessionStore,
   sessionId: SessionId,
   caret: DraftLineCaret,
@@ -23,33 +27,30 @@ export function usePlanDecisions(
 ): PlanDecisions {
   const clock = useClock();
   const answers = useContext(ComposerAnswers);
-  const { read, state } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    session,
-    sessionId,
-    () =>
-      new PushDrivenRead<PlanPendingResponse>({
-        clock,
-        origin: "session-plans",
-        shouldRetryFailedReads: true,
-        read: async (signal) =>
-          unwrapDaemonReply(await callDaemon(bridge, "plan.pending", { sessionId }, { signal })),
-        subscribe: (refresh) =>
-          subscribeToSessionEventKinds(
-            session,
-            [
-              "plan.proposed",
-              "plan.hold.ended",
-              "plan.kept",
-              "plan.accepted",
-              "plan.handedOff",
-              "plan.handOff.failed",
-              "plan.handOff.completed",
-            ],
-            refresh,
-          ),
-      }),
+  const { read } = useWindowTriggeredRead(bridge.transportReconnect, session, sessionId, () =>
+    cardRead<PlanPendingResponse>(bridge, {
+      clock,
+      origin: "session-plans",
+      shouldRetryFailedReads: true,
+      read: async (signal) =>
+        unwrapDaemonReply(await callDaemon(bridge, "plan.pending", { sessionId }, { signal })),
+      subscribe: (refresh) =>
+        subscribeToSessionEventKinds(
+          session,
+          [
+            "plan.proposed",
+            "plan.hold.ended",
+            "plan.kept",
+            "plan.accepted",
+            "plan.handedOff",
+            "plan.handOff.failed",
+            "plan.handOff.completed",
+          ],
+          refresh,
+        ),
+    }),
   );
+  const { state, access } = useCardReading(bridge, frame, read);
   const [sending, setSending] = useState<PlanResolveRequest>();
   const [failed, setFailed] = useState<PlanDecisions["failed"]>();
   const [answered, setAnswered] = useState<PlanPendingResponse["waiting"]>();
@@ -61,7 +62,7 @@ export function usePlanDecisions(
     };
   }, [session]);
   function resolve(request: PlanResolveRequest): void {
-    if (active.current !== undefined) return;
+    if (active.current !== undefined || !access.current()) return;
     active.current = request;
     setSending(request);
     setFailed(undefined);
@@ -95,10 +96,18 @@ export function usePlanDecisions(
           value: { isHandingOff: state.value.isHandingOff, failures: state.value.failures },
         }
       : state;
-  return { state: current, retry: () => read.refresh("user-request"), resolve, sending, failed };
+  return {
+    unavailable: access.notice,
+    state: current,
+    retry: () => read.refresh("user-request"),
+    resolve,
+    sending,
+    failed,
+  };
 }
 
 interface PlanDecisions {
+  readonly unavailable: string | undefined;
   readonly state: PushDrivenReadState<PlanPendingResponse>;
   readonly retry: () => void;
   readonly resolve: (request: PlanResolveRequest) => void;

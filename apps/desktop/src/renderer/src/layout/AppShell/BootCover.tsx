@@ -113,7 +113,7 @@ function BrowserConnection({
     state === "unreachable" ||
     state === "displaced" ||
     state === "keyUnverified";
-  const words = waiting ? remoteConnectionWords(state, name, true) : `Connecting to ${name}…`;
+  const words = waiting ? remoteConnectionWords(state, name, "opening") : `Connecting to ${name}…`;
   return (
     <>
       <MachineSwitch directory={account} machineId={machine.machineId} select={web.select} />

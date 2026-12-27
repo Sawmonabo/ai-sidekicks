@@ -72,6 +72,7 @@ export interface ComposerAnswer {
 export interface ApprovalCardProps {
   readonly ref?: React.Ref<ComposerAnswer>;
   readonly record: ApprovalProjectionRow;
+  readonly unavailable?: string | undefined;
   readonly terminal?: TerminalChoice | undefined;
   readonly draft: ApprovalDraft;
   /** The position beside the heading when several approvals are waiting. */
@@ -136,7 +137,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
   // The offer reading shared with the palette rows: a refusal that settled this request takes
   // the actions off the card and the same two rows out of the palette.
-  const answerable = isApprovalAnswerable(record, props.refusal);
+  const answerable = props.unavailable === undefined && isApprovalAnswerable(record, props.refusal);
   const [standingRefusal] = useState(props.refusal);
 
   const text = useSyncExternalStore(draft.subscribe, draft.read);
@@ -290,6 +291,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         {props.children}
       </div>
 
+      {props.unavailable && <p role="status">{props.unavailable}</p>}
       {answerable ? (
         <div className="meridian-approval-card__answer">
           <div

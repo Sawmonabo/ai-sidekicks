@@ -1,9 +1,11 @@
 import "./RunActivity.css";
 import "./questions.css";
+import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
 import { ChainQuestion } from "./page/components/ChainQuestion.js";
 import { StepForm } from "./page/step/components/StepForm.js";
 
-import { useMemo } from "react";
+import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
+import { useContext, useMemo } from "react";
 import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/list";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
@@ -95,7 +97,11 @@ function WorkflowQuestion(
   const bridge = usePlatformBridge();
   const clock = useClock();
   const runId = question.kind === "chain" ? question.workflowRunId : undefined;
-  const { state: reply, retry } = useRunRead({ bridge, clock }, runId);
+  const {
+    state: reply,
+    retry,
+    access,
+  } = useRunRead({ bridge, clock, answerFrame: useContext(AnswerFrame) }, runId);
   if (question.kind === "form")
     return <StepForm bridge={bridge} stepKey={question.step} onAnswered={question.onAnswered} />;
   if (reply.kind === "not-loaded")
@@ -104,13 +110,15 @@ function WorkflowQuestion(
   const { chainQuestion, chainRoot } = reply.value;
   if (chainQuestion === undefined || chainRoot === undefined) return null;
   return (
-    <ChainQuestion
-      isSession
-      question={chainQuestion}
-      chainRoot={chainRoot}
-      bridge={bridge}
-      onAnswered={question.onAnswered}
-    />
+    <AnswerAccess value={access}>
+      <ChainQuestion
+        isSession
+        question={chainQuestion}
+        chainRoot={chainRoot}
+        bridge={bridge}
+        onAnswered={question.onAnswered}
+      />
+    </AnswerAccess>
   );
 }
 

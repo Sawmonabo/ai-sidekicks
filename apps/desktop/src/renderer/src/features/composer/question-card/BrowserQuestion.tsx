@@ -9,6 +9,7 @@ import { QuestionHeader } from "./QuestionHeader.js";
 
 /** Opening the browser leaves the question pending until the person confirms completion. */
 export function BrowserQuestion(props: {
+  readonly unavailable: string | undefined;
   readonly prompt: QuestionPrompt;
   readonly delivery: AnswerDelivery;
   readonly waiting: boolean;
@@ -25,7 +26,8 @@ export function BrowserQuestion(props: {
       button.focus({ preventScroll: true });
     }
   }, [waiting, delivery.status, status]);
-  if (delivery.status === "accepted" || delivery.status === "delivering") return null;
+  if (delivery.status === "accepted" || (!props.unavailable && delivery.status === "delivering"))
+    return null;
   // Use the same serialized address for the display and the browser, including the ASCII host.
   const address = new URL(prompt.description!);
   const opened = status === "opened";
@@ -41,7 +43,12 @@ export function BrowserQuestion(props: {
     <section
       className="meridian-composer-prompt meridian-input-ask"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !waiting && !event.nativeEvent.isComposing) {
+        if (
+          event.key === "Escape" &&
+          !props.unavailable &&
+          !waiting &&
+          !event.nativeEvent.isComposing
+        ) {
           event.preventDefault();
           event.stopPropagation();
           onClose("canceled");
@@ -63,37 +70,43 @@ export function BrowserQuestion(props: {
           words="Couldn't open the link"
         />
       )}
-      <div className="meridian-input-ask__actions">
-        <button
-          ref={primary}
-          type="button"
-          className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
-          disabled={waiting}
-          aria-disabled={status === "opening"}
-          onClick={opened ? props.onDone : open}
-        >
-          {opened ? "Done" : "Open link"}
-        </button>
-        {!opened && (
+      {props.unavailable ? (
+        <p role="status">{props.unavailable}</p>
+      ) : (
+        <div className="meridian-input-ask__actions">
+          <button
+            ref={primary}
+            type="button"
+            className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
+            disabled={waiting}
+            aria-disabled={status === "opening"}
+            onClick={opened ? props.onDone : open}
+          >
+            {opened ? "Done" : "Open link"}
+          </button>
+          {!opened && (
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={waiting}
+              onClick={() => onClose("declined")}
+            >
+              Decline
+            </button>
+          )}
           <button
             type="button"
             className="meridian-clickable-word"
             disabled={waiting}
-            onClick={() => onClose("declined")}
+            onClick={() => onClose("canceled")}
           >
-            Decline
+            Cancel
           </button>
-        )}
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={waiting}
-          onClick={() => onClose("canceled")}
-        >
-          Cancel
-        </button>
-      </div>
-      {delivery.status === "refused" ? <InlineRefusal {...delivery.refusal} /> : null}
+        </div>
+      )}
+      {!props.unavailable && delivery.status === "refused" ? (
+        <InlineRefusal {...delivery.refusal} />
+      ) : null}
     </section>
   );
 }

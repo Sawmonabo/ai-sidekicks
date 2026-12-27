@@ -9,7 +9,6 @@ import { WorkflowRefusal } from "#renderer/features/workflows/components/Workflo
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 import { stepKeyText } from "../step/address.js";
@@ -27,27 +26,30 @@ export function ApprovalAnswer(props: {
 }): React.JSX.Element {
   const { bridge, step } = props;
   const { workflowRunId, executionIndex } = step;
-  const submit = useSubmitAnswer();
-  const answer = useWorkflowCall(
+  const answer = useSubmitAnswer(
     (decision: ApprovalDecision) =>
-      submit(
-        callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, executionIndex, decision }),
-      ),
+      callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, executionIndex, decision }),
     (resolved, decision) => {
       props.onAnswered({ kind: decision, at: resolved.decidedAt });
     },
   );
   const isSending = answer.state.kind === "sending";
   const commandTargets = useWorkflowCommandTargets();
-  useWorkflowCommandTarget(commandTargets.answerThisRun, {
-    subject: stepKeyText(step),
-    unavailable: () => undefined,
-    take: () => {
-      if (!isSending) {
-        answer.take("approved");
-      }
+  useWorkflowCommandTarget(
+    commandTargets.answerThisRun,
+    {
+      subject: stepKeyText(step),
+      unavailable: () => undefined,
+      take: () => {
+        if (!isSending) {
+          answer.take("approved");
+        }
+      },
     },
-  });
+    "control",
+    answer.notice === undefined,
+  );
+  if (answer.notice) return <p role="status">{answer.notice}</p>;
   return (
     <div className="meridian-workflow-step__answer">
       <ActionButton

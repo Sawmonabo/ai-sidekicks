@@ -31,6 +31,7 @@ import "./QuestionCard.css";
 
 /** A tool form supplies close actions. Agent questions are paged and delivered together. */
 export interface QuestionCardProps {
+  readonly unavailable?: string | undefined;
   readonly question: QuestionReading;
   readonly questions: QuestionAskedPayload["questions"];
   readonly delivery: AnswerDelivery;
@@ -46,6 +47,7 @@ export function QuestionCard(props: QuestionCardProps): React.JSX.Element {
   if (prompt.kind === "url" && props.onClose !== undefined) {
     return (
       <BrowserQuestion
+        unavailable={props.unavailable}
         key={props.question.questionId}
         prompt={prompt}
         delivery={props.delivery}
@@ -126,7 +128,10 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const drafts = useQuestionDrafts(questions, delivery.status);
   const requested = props.onDismiss !== undefined;
   const locked = useConversationLock() !== undefined;
-  const disabled = props.isWaitingForRun === true || (locked && requested && !isTool);
+  const disabled =
+    props.unavailable !== undefined ||
+    props.isWaitingForRun === true ||
+    (locked && requested && !isTool);
   const opener = useRef<HTMLElement | undefined>(undefined);
   const dismissQuestion = useViewDismissal("question", () => {
     const root = form.current;
@@ -154,7 +159,8 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
         ?.focus({ preventScroll: true });
     }
   }, [page, requested, disabled]);
-  if (delivery.status === "delivering" || delivery.status === "accepted") return null;
+  if ((!props.unavailable && delivery.status === "delivering") || delivery.status === "accepted")
+    return null;
   const current = questions[page] ?? questions[0];
   const isLast = page === questions.length - 1;
   const canSkip = !isTool && current.required !== true;
@@ -252,7 +258,10 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
       {props.isWaitingForRun === true ? (
         <p className="meridian-input-ask__heading">Waiting for the run</p>
       ) : null}
-      <fieldset className="meridian-input-ask__fields" disabled={disabled}>
+      <fieldset
+        className="meridian-input-ask__fields"
+        disabled={disabled && props.unavailable === undefined}
+      >
         {questions.map((prompt, index) => {
           const draft = drafts.drafts[index];
           if (draft === undefined || (!isTool && index !== page)) return null;
@@ -267,14 +276,17 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
               {prompt.heading === undefined || (isTool && index > 0) ? null : (
                 <p className="meridian-input-ask__heading">{prompt.heading}</p>
               )}
-              <AnswerFields
-                prompt={prompt}
-                draft={draft}
-                questionIndex={index}
-                questionDrafts={drafts}
-                attempts={attempts}
-              />
-              {attempts > 0 &&
+              {!props.unavailable && (
+                <AnswerFields
+                  prompt={prompt}
+                  draft={draft}
+                  questionIndex={index}
+                  questionDrafts={drafts}
+                  attempts={attempts}
+                />
+              )}
+              {!props.unavailable &&
+              attempts > 0 &&
               prompt.kind !== "integer" &&
               prompt.kind !== "number" &&
               draft.typedText === "" &&
@@ -284,52 +296,62 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
             </section>
           );
         })}
-        <div className="meridian-input-ask__actions">
-          {canSkip ? (
-            <button type="button" className="meridian-clickable-word" onClick={() => advance(true)}>
-              Skip
-            </button>
-          ) : null}
-          {page === 0 ? null : (
+        {props.unavailable ? (
+          <p role="status">{props.unavailable}</p>
+        ) : (
+          <div className="meridian-input-ask__actions">
+            {canSkip ? (
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                onClick={() => advance(true)}
+              >
+                Skip
+              </button>
+            ) : null}
+            {page === 0 ? null : (
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                onClick={() => {
+                  setAttempts(0);
+                  setPage(page - 1);
+                }}
+              >
+                Back
+              </button>
+            )}
+            {onClose === undefined ? null : (
+              <>
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  onClick={() => onClose("canceled")}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  onClick={() => onClose("declined")}
+                >
+                  Decline
+                </button>
+              </>
+            )}
             <button
-              type="button"
-              className="meridian-clickable-word"
-              onClick={() => {
-                setAttempts(0);
-                setPage(page - 1);
-              }}
+              type="submit"
+              className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
+              disabled={!canContinue}
             >
-              Back
+              {isTool ? "Accept" : isLast ? "Answer" : "Next"}
             </button>
-          )}
-          {onClose === undefined ? null : (
-            <>
-              <button
-                type="button"
-                className="meridian-clickable-word"
-                onClick={() => onClose("canceled")}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="meridian-clickable-word"
-                onClick={() => onClose("declined")}
-              >
-                Decline
-              </button>
-            </>
-          )}
-          <button
-            type="submit"
-            className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
-            disabled={!canContinue}
-          >
-            {isTool ? "Accept" : isLast ? "Answer" : "Next"}
-          </button>
-        </div>
+          </div>
+        )}
       </fieldset>
-      {delivery.status === "refused" ? <InlineRefusal {...delivery.refusal} /> : null}
+      {!props.unavailable && delivery.status === "refused" ? (
+        <InlineRefusal {...delivery.refusal} />
+      ) : null}
     </form>
   );
 }

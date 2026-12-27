@@ -264,6 +264,7 @@ function ComposerBody({
         working
       ) : (
         <PlanCard
+          frameStore={props.frameStore}
           key={wireSessionId}
           sessionId={wireSessionId}
           bridge={props.bridge}

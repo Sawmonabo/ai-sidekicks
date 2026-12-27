@@ -20,10 +20,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useSubmitAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import {
-  useWorkflowCall,
-  type WorkflowCallState,
-} from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+import type { WorkflowCallState } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import {
   checkParamAnswers,
   hasConditionalParam,
@@ -47,6 +44,7 @@ export type StepFormRead =
 /** Everything a step's form panel draws, and the acts it takes. */
 export interface StepFormHold {
   readonly read: StepFormRead;
+  readonly notice: string | undefined;
   readonly answers: ParamAnswers;
   readonly issues: ParamIssues;
   readonly changeAnswers: (next: ParamAnswers) => void;
@@ -203,8 +201,7 @@ export function useStepForm(
     [clock, form, saveDraft, typed],
   );
 
-  const submitAnswer = useSubmitAnswer();
-  const submission = useWorkflowCall(
+  const submission = useSubmitAnswer(
     (request: {
       readonly fields: Record<string, unknown>;
       readonly paths: WorkflowHumanFormPathAnswer[];
@@ -217,12 +214,12 @@ export function useStepForm(
       if (pending !== undefined) clock.cancel(pending.handle);
       pendingSave.current = undefined;
       queuedDraft.current = undefined;
-      return submitAnswer(
-        callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }),
-      ).then((reply) => {
-        if (reply.status === "refused" && unsaved !== undefined) saveDraft(unsaved);
-        return reply;
-      });
+      return callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }).then(
+        (reply) => {
+          if (reply.status === "refused" && unsaved !== undefined) saveDraft(unsaved);
+          return reply;
+        },
+      );
     },
     (submitted) => {
       onAnswered({ kind: "answered", at: submitted.submittedAt });
@@ -231,7 +228,7 @@ export function useStepForm(
 
   // The form asks for the checks wherever a field waits on them; this hook only follows them.
   const checks = useWorkflowChecks(false);
-  const [isSubmitHeld, setIsSubmitHeld] = useState(false);
+  const [held, hold] = useState<symbol>();
   const sendAnswers = useCallback(() => {
     if (form === undefined) {
       return;
@@ -254,21 +251,22 @@ export function useStepForm(
     }
     // A field the checks have not read yet cannot be told shown or hidden, so the press waits.
     if (hasConditionalParam(form.fields) && checks.state !== "ready") {
-      setIsSubmitHeld(true);
+      hold(bridge.transportReconnect.connection);
       return;
     }
     sendAnswers();
-  }, [checks.state, form, sendAnswers]);
+  }, [bridge, checks.state, form, sendAnswers]);
   // The held press goes once the checks answer; the form's own failure line stands for one dropped.
   useEffect(() => {
-    if (!isSubmitHeld || (checks.state !== "ready" && checks.state !== "failed")) {
-      return;
-    }
-    setIsSubmitHeld(false);
-    if (checks.state === "ready") {
+    if (held === undefined) return;
+    const active =
+      (!bridge.web || held === bridge.transportReconnect.connection) && !submission.notice;
+    if (active && checks.state !== "ready" && checks.state !== "failed") return;
+    hold(undefined);
+    if (active && checks.state === "ready") {
       sendAnswers();
     }
-  }, [checks.state, isSubmitHeld, sendAnswers]);
+  }, [bridge, checks.state, held, sendAnswers, submission.notice]);
 
   const readAgain = useCallback(() => {
     setReadRevision((revision) => revision + 1);
@@ -281,6 +279,7 @@ export function useStepForm(
     changeAnswers,
     submit,
     submitState: submission.state,
+    notice: submission.notice,
     draftRefusal,
     readAgain,
   };

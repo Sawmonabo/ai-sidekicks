@@ -77,7 +77,7 @@ export function mainProcessReportsAreEqual(
 export function remoteConnectionWords(
   state: NonNullable<MainProcessState["remote"]>["state"],
   machine: string,
-  opening = false,
+  surface: "working" | "opening" | "answer" = "working",
 ): string {
   switch (state) {
     case "connected":
@@ -89,11 +89,17 @@ export function remoteConnectionWords(
     case "keyUnverified":
       return `Could not verify ${machine}’s key.`;
     case "unreachable":
-      return opening ? `${machine} is not answering.` : `${machine} is not reachable`;
+      if (surface === "answer")
+        return `${machine} is not reachable, so this can be answered once it is back.`;
+      return surface === "opening" ? `${machine} is not answering.` : `${machine} is not reachable`;
     case "machineBehind":
-      return `${machine} is behind this app. Read only.`;
+      return surface === "answer"
+        ? `${machine} is behind this app. Update its background service to answer here.`
+        : `${machine} is behind this app. Read only.`;
     case "clientBehind":
-      return `This app is behind ${machine}. Read only.`;
+      return surface === "answer"
+        ? `This app is behind ${machine}. Update it to answer here.`
+        : `This app is behind ${machine}. Read only.`;
   }
 }
 

@@ -1,3 +1,4 @@
+import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { createContext, useContext, useMemo, useRef, useState } from "react";
 
@@ -22,6 +23,7 @@ import { sendCallsOver } from "../draft-line/send/dispatch.js";
 import { QuestionCard, AnswerRows } from "./QuestionCard.js";
 
 interface QueuedQuestions {
+  readonly access: CardAccess;
   readonly pending: readonly QuestionAskedPayload[];
   readonly selected: QuestionAskedPayload | undefined;
   readonly isOpen: boolean;
@@ -50,8 +52,14 @@ export function useQuestionForMessage(): QuestionAskedPayload | undefined {
   return useContext(Questions)?.selected;
 }
 
+/** A send that answers a question stays in the draft while the ask is out of date. */
+export function useQuestionAccess(): CardAccess | undefined {
+  return useContext(Questions)?.access;
+}
+
 /** Non-waiting questions are answered through the session queue in press order. */
 export function QueuedQuestionsProvider(props: {
+  readonly access: CardAccess;
   readonly questions: readonly QuestionAskedPayload[];
   readonly bridge: PlatformBridge;
   readonly sessionStore: SessionStore | undefined;
@@ -69,7 +77,8 @@ export function QueuedQuestionsProvider(props: {
   const selected = pending.find((asked) => asked.questionId === target) ?? pending[0];
   const send = (asked: QuestionAskedPayload, text: string): void => {
     const id = asked.questionId;
-    if (locked || sessionStore === undefined || inFlight.current.has(id)) return;
+    if (!props.access.current() || locked || sessionStore === undefined || inFlight.current.has(id))
+      return;
     const message = router.resolveAsTyped(
       text,
       { kind: "session", sessionId: sessionStore.sessionId },
@@ -97,7 +106,9 @@ export function QueuedQuestionsProvider(props: {
     }).finally(() => inFlight.current.delete(id));
   };
   return (
-    <Questions value={{ pending, selected, isOpen: open, setOpen, select, send }}>
+    <Questions
+      value={{ access: props.access, pending, selected, isOpen: open, setOpen, select, send }}
+    >
       {props.children}
     </Questions>
   );
@@ -129,6 +140,7 @@ export function QueuedAnswer(): React.JSX.Element | null {
     return (
       <p className="meridian-input-ask__heading">
         Answering: {questions.selected.questions[0].text}
+        {questions.access.notice && <span role="status"> {questions.access.notice}</span>}
       </p>
     );
   const pages: [QuestionPrompt, ...QuestionPrompt[]] = [
@@ -137,6 +149,7 @@ export function QueuedAnswer(): React.JSX.Element | null {
   ];
   return (
     <QuestionCard
+      unavailable={questions.access.notice}
       question={{
         questionId: questions.pending.map((asked) => asked.questionId).join(","),
         runId: first.runId,
@@ -164,23 +177,29 @@ export function QuestionOptions({
   readonly answer: string | undefined;
 }): React.JSX.Element {
   const questions = useContext(Questions);
-  const active =
-    useConversationLock() === undefined &&
+  const pending =
     questions?.pending.some((current) => current.questionId === asked.questionId) === true;
+  const active = useConversationLock() === undefined && pending;
   const prompt = asked.questions[0];
+  const unavailable = pending ? questions?.access.notice : undefined;
   return (
     <div className="meridian-input-ask__question">
       <p className="meridian-input-ask__prompt">{prompt.text}</p>
-      <AnswerRows
-        disabled={!active}
-        several={prompt.severalAnswers}
-        rows={prompt.options.map((option) => ({
-          ...option,
-          isPressed: answer === option.label || answer?.split(", ").includes(option.label) === true,
-          press: () => questions?.send(asked, option.label),
-        }))}
-      />
-      {active && questions?.selected?.questionId !== asked.questionId ? (
+      {unavailable ? (
+        <p role="status">{unavailable}</p>
+      ) : (
+        <AnswerRows
+          disabled={!active}
+          several={prompt.severalAnswers}
+          rows={prompt.options.map((option) => ({
+            ...option,
+            isPressed:
+              answer === option.label || answer?.split(", ").includes(option.label) === true,
+            press: () => questions?.send(asked, option.label),
+          }))}
+        />
+      )}
+      {!unavailable && active && questions?.selected?.questionId !== asked.questionId ? (
         <button
           type="button"
           className="meridian-clickable-word"

@@ -52,6 +52,7 @@ import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
 import {
   answerRequest,
   useQuestionForMessage,
+  useQuestionAccess,
 } from "#renderer/features/composer/question-card/QueuedQuestions.js";
 import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
@@ -73,6 +74,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     recognizeConsoleCommand,
   } = dependencies;
   const answering = useQuestionForMessage();
+  const access = useQuestionAccess();
   const lock = useLatestRef(useConversationLock());
   const isBlocked = useCallback(
     () => lock.current !== undefined || leadChangeFor(sessionStore).snapshot().isWriting,
@@ -474,19 +476,22 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         return;
       }
       case "queue": {
-        const request =
+        const directed =
           edit === undefined &&
           resolution.request.to === undefined &&
           answering !== undefined &&
-          body.trim().length > 0
-            ? answerRequest(answering, resolution.request)
-            : resolution.request;
+          body.trim().length > 0;
+        if (directed && !access?.current()) return;
+        const request = directed
+          ? answerRequest(answering, resolution.request)
+          : resolution.request;
         await sendMessage(request.content, request, draftExtras);
         return;
       }
     }
   }, [
     answering,
+    access,
     isBlocked,
     bridge,
     draftKey,

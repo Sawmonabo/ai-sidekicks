@@ -1,5 +1,7 @@
 import { useContext, useLayoutEffect, useMemo, useState } from "react";
 import { AnswerFrame, AnswerPress, AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
+import { useWorkflowCall } from "./useWorkflowCall.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /** A recorded workflow answer earns a device label only if this page displayed the open card. */
@@ -24,8 +26,21 @@ export function useWorkflowAnswer(key: string, isWaiting: boolean, deviceId: str
 }
 
 /** The press is shared by keyboard and pointer actions, including a form rendered in the composer. */
-export function useSubmitAnswer() {
+export function useSubmitAnswer<Request, Result>(
+  send: (request: Request) => Promise<DaemonReply<Result>>,
+  done: (result: Result, request: Request) => void,
+) {
   const current = useContext(AnsweringCard);
-  return <T>(reply: Promise<DaemonReply<T>>): Promise<DaemonReply<T>> =>
-    current?.()?.track(reply) ?? reply;
+  const access = useContext(AnswerAccess);
+  const call = useWorkflowCall((request: Request) => {
+    const reply = send(request);
+    return current?.()?.track(reply) ?? reply;
+  }, done);
+  return {
+    state: call.state,
+    notice: access?.notice,
+    take: (request: Request) => {
+      if (access?.current() !== false && call.state.kind !== "done") call.take(request);
+    },
+  };
 }

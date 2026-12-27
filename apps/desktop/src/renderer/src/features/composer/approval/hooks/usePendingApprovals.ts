@@ -10,7 +10,8 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import { cardRead, type CardBatch } from "#renderer/components/AnsweredOn/reading.js";
+import type { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import {
   NO_TRIGGERING_EVENT_KINDS,
   requestReadOnWindowFocus,
@@ -23,7 +24,7 @@ import { SharedFeed } from "#renderer/store/shared-feed.js";
 import { approvalAnswersFor } from "../answers.js";
 
 interface PendingList {
-  readonly read: PushDrivenRead<readonly ApprovalProjectionRow[]>;
+  readonly read: PushDrivenRead<CardBatch<readonly ApprovalProjectionRow[]>>;
   readonly retry?: () => void;
 }
 
@@ -87,7 +88,7 @@ function pendingFeed(
   return new SharedFeed<PendingList, PendingList | undefined>(
     (publish) => {
       const answers = approvalAnswersFor(session);
-      const read = new PushDrivenRead<readonly ApprovalProjectionRow[]>({
+      const read = cardRead<readonly ApprovalProjectionRow[]>(bridge, {
         clock,
         origin: "pending-approvals",
         shouldRetryFailedReads: true,
@@ -135,7 +136,7 @@ function pendingFeed(
       });
       const stopRead = read.onChange(() => {
         const { state } = read;
-        if (state.kind === "loaded") answers.reconcile(state.value);
+        if (state.kind === "loaded") answers.reconcile(state.value.result);
         // A disappeared ask can dismiss the notice that was this read's last watcher.
         if (read.isDisposed) return;
         if (state.kind !== "failed" || state.retryStanding !== "spent") {

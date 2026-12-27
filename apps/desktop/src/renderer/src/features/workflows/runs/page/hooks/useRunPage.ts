@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
+import { useCallback, useContext, useEffect, useState } from "react";
 
+import type { CardAccess } from "#renderer/components/AnsweredOn/reading.js";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
@@ -20,6 +22,7 @@ import { useRunDocument, type RunDocumentHold } from "./useRunDocument.js";
 
 /** Everything one run's page draws, and the acts on what it shows. */
 export interface RunPageHold {
+  readonly access: CardAccess;
   readonly runState: PushDrivenReadState<WorkflowRunReadResponse>;
   /** The daemon has no run by this id, so the screen is leaving for the runs list. */
   readonly isRunMissing: boolean;
@@ -55,8 +58,12 @@ export function useRunPage(options: {
   readonly onAnswered: () => void;
 }): RunPageHold {
   const { sources, workflowRunId, onRunMissing, onAnswered } = options;
-  const { retry: readRunAgain, state: runState } = useRunRead(
-    sources,
+  const {
+    retry: readRunAgain,
+    state: runState,
+    access,
+  } = useRunRead(
+    { ...sources, answerFrame: useContext(AnswerFrame) },
     heldIdAsWireId<WorkflowRunId>(workflowRunId),
   );
   const run = runState.kind === "loaded" ? runState.value : undefined;
@@ -122,6 +129,10 @@ export function useRunPage(options: {
               ? "This run is not waiting on you."
               : undefined,
       take: () => {
+        if (!access.current()) {
+          answerThisRun.cancelPending(ownerDocument);
+          return;
+        }
         if (waiting !== undefined) {
           options.onShowGraph();
           setPicked({ nodeId: waiting.nodeId, executionIndex: waiting.executionIndex });
@@ -129,6 +140,7 @@ export function useRunPage(options: {
       },
     },
     "fallback",
+    access.notice === undefined,
   );
   const holdAnswered = useCallback(
     (step: StepAddress, answer: HeldStepAnswer) => {
@@ -140,6 +152,7 @@ export function useRunPage(options: {
     [onAnswered],
   );
   return {
+    access,
     runState,
     isRunMissing: isMissing,
     readRunAgain,

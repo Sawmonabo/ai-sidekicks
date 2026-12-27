@@ -1,5 +1,5 @@
 import { createContext } from "react";
-import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import { answerLost, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
 /** A press only identifies this window when its device agrees with the committed answer. */
@@ -23,7 +23,9 @@ export class AnswerPress {
     this.#deviceId = this.#frame.getState().mainProcessState.deviceId;
     this.#approvalId = approvalId;
     return reply.then((result) => {
-      if (result.status === "refused" && approvalId === undefined) this.#deviceId = undefined;
+      // A lost reply can still be followed by this device's committed answer on reconnect.
+      if (result.status === "refused" && approvalId === undefined && !answerLost(result))
+        this.#deviceId = undefined;
       return result;
     });
   }

@@ -18,7 +18,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+
 import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
@@ -126,16 +126,13 @@ function OpenChainQuestion(
   },
 ): React.JSX.Element {
   const { chainRoot, bridge } = props;
-  const submit = useSubmitAnswer();
   const clockLocale = useClockLocale();
-  const answer = useWorkflowCall(
+  const answer = useSubmitAnswer(
     (decision: ApprovalDecision) =>
-      submit(
-        callDaemon(bridge, "workflow.gate.resolve", {
-          workflowRunId: chainRoot.runId,
-          decision,
-        }),
-      ),
+      callDaemon(bridge, "workflow.gate.resolve", {
+        workflowRunId: chainRoot.runId,
+        decision,
+      }),
     (resolved, decision) => {
       props.onAnswered({
         state: "answered",
@@ -157,7 +154,7 @@ function OpenChainQuestion(
       },
     },
     "control",
-    props.isMainAnswer,
+    props.isMainAnswer && answer.notice === undefined,
   );
   const opening: readonly FigureSentencePart[] = [
     `${chainRoot.workflowName} ${props.isSession ? "has started" : "started"} `,
@@ -189,21 +186,25 @@ function OpenChainQuestion(
           {ending}
         </p>
       </div>
-      <div className="meridian-workflow-run__chain-answers">
-        {CHAIN_ANSWERS.map(({ label, decision }) => (
-          <ActionButton
-            key={decision}
-            tone={decision === "approved" ? "primary" : "outline"}
-            disabled={answer.state.kind === "sending"}
-            onClick={() => {
-              answer.take(decision);
-            }}
-          >
-            {label}
-          </ActionButton>
-        ))}
-      </div>
-      {answer.state.kind === "refused" ? (
+      {answer.notice ? (
+        <p role="status">{answer.notice}</p>
+      ) : (
+        <div className="meridian-workflow-run__chain-answers">
+          {CHAIN_ANSWERS.map(({ label, decision }) => (
+            <ActionButton
+              key={decision}
+              tone={decision === "approved" ? "primary" : "outline"}
+              disabled={answer.state.kind === "sending"}
+              onClick={() => {
+                answer.take(decision);
+              }}
+            >
+              {label}
+            </ActionButton>
+          ))}
+        </div>
+      )}
+      {!answer.notice && answer.state.kind === "refused" ? (
         <WorkflowRefusal action="answer the chain question" refusal={answer.state.refusal} />
       ) : null}
     </div>

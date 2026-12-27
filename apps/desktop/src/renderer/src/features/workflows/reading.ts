@@ -18,6 +18,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/list";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
+import { cardRead, type CardBatch } from "#renderer/components/AnsweredOn/reading.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -170,9 +171,9 @@ export function createDefinitionListRead(
 export function createRunRead(
   sources: RunReadSources,
   workflowRunId: WorkflowRunId,
-): PushDrivenRead<WorkflowRunReadResponse> {
+): PushDrivenRead<CardBatch<WorkflowRunReadResponse>> {
   const { bridge, clock, feed } = sources;
-  return new PushDrivenRead({
+  return cardRead<WorkflowRunReadResponse>(bridge, {
     clock,
     origin: "workflow-run",
     shouldRetryFailedReads: true,

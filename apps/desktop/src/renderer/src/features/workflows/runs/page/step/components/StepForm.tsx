@@ -42,8 +42,17 @@ export function StepForm(props: {
     commandTargets?.answerThisRun,
     { subject: stepKeyText(props.stepKey), unavailable: () => undefined, take: form.submit },
     "control",
-    read.kind === "read",
+    read.kind === "read" && !form.notice,
   );
+  if (form.notice)
+    return (
+      <div className="meridian-workflow-step__form">
+        {read.kind === "read" && (
+          <p className="meridian-workflow-step__prompt">{read.form.prompt}</p>
+        )}
+        <p role="status">{form.notice}</p>
+      </div>
+    );
   if (read.kind === "reading") {
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
   }

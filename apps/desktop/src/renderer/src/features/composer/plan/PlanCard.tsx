@@ -15,6 +15,7 @@ import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { FreshSessionButton } from "./FreshSessionButton.js";
@@ -23,8 +24,9 @@ import { usePlanDecisions } from "./hooks/usePlanDecisions.js";
 /** The question replaces the working line until a person answers or the hold ends. */
 export function PlanCard(props: PlanCardProps): React.JSX.Element {
   const { bridge, session, sessionId, caret } = props;
-  const { state, retry, resolve, sending, failed } = usePlanDecisions(
+  const { state, unavailable, retry, resolve, sending, failed } = usePlanDecisions(
     bridge,
+    props.frameStore,
     session,
     sessionId,
     caret,
@@ -82,34 +84,39 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
                 {quantity(waiting.stepCount, "step")} · {quantity(waiting.fileCount, "file")} ·
                 nothing changed yet
               </span>
-              <div className="meridian-composer-plan__actions">
-                <button
-                  type="button"
-                  className="meridian-action-button meridian-action-button--outline"
-                  disabled={isSending}
-                  onClick={() => resolve({ sessionId, planId: waiting.planId, verdict: "keep" })}
-                >
-                  Keep planning
-                </button>
-                <FreshSessionButton
-                  key={waiting.planId}
-                  bridge={bridge}
-                  entry={entry}
-                  disabled={isSending}
-                  choose={(fresh) =>
-                    resolve({ sessionId, planId: waiting.planId, verdict: "fresh", fresh })
-                  }
-                />
-                <button
-                  type="button"
-                  className="meridian-action-button meridian-accent-fill"
-                  disabled={isSending}
-                  onClick={() => resolve({ sessionId, planId: waiting.planId, verdict: "build" })}
-                >
-                  Build it
-                </button>
-              </div>
-              {refusal &&
+              {unavailable ? (
+                <p role="status">{unavailable}</p>
+              ) : (
+                <div className="meridian-composer-plan__actions">
+                  <button
+                    type="button"
+                    className="meridian-action-button meridian-action-button--outline"
+                    disabled={isSending}
+                    onClick={() => resolve({ sessionId, planId: waiting.planId, verdict: "keep" })}
+                  >
+                    Keep planning
+                  </button>
+                  <FreshSessionButton
+                    key={waiting.planId}
+                    bridge={bridge}
+                    entry={entry}
+                    disabled={isSending}
+                    choose={(fresh) =>
+                      resolve({ sessionId, planId: waiting.planId, verdict: "fresh", fresh })
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="meridian-action-button meridian-accent-fill"
+                    disabled={isSending}
+                    onClick={() => resolve({ sessionId, planId: waiting.planId, verdict: "build" })}
+                  >
+                    Build it
+                  </button>
+                </div>
+              )}
+              {!unavailable &&
+                refusal &&
                 failed &&
                 (failed.request.verdict === "fresh" ? (
                   <FailedHandOff
@@ -139,6 +146,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
           <FailedHandOff
             key={failure.planId}
             step={failure.step}
+            unavailable={unavailable}
             cause={
               failed?.request.planId === failure.planId &&
               failed.refusal.code !== "plan.handOffUnfinished"
@@ -156,6 +164,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
 }
 
 interface PlanCardProps {
+  readonly frameStore: WindowStore;
   readonly session: SessionStore;
   readonly sessionId: SessionId;
   readonly bridge: PlatformBridge;
@@ -175,6 +184,7 @@ const STEP_NAMES: Readonly<Record<PlanHandOffStep, string>> = {
 
 function FailedHandOff(props: {
   readonly step: PlanHandOffStep;
+  readonly unavailable?: string | undefined;
   readonly cause: string;
   readonly isChat: boolean;
   readonly disabled: boolean;
@@ -187,7 +197,11 @@ function FailedHandOff(props: {
       <strong>Couldn't build in a fresh session</strong>
       <div className="meridian-composer-plan__cause">
         <AnnouncedLine element="span" words={line} politeness="assertive" />
-        <TryAgainButton disabled={props.disabled} onPress={props.retry} />
+        {props.unavailable ? (
+          <span role="status">{props.unavailable}</span>
+        ) : (
+          <TryAgainButton disabled={props.disabled} onPress={props.retry} />
+        )}
       </div>
     </div>
   );

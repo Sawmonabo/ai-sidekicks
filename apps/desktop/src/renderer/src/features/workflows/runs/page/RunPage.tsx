@@ -2,6 +2,7 @@
 
 import "./RunPage.css";
 
+import { AnswerAccess } from "#renderer/components/AnsweredOn/reading.js";
 import { useContext, useLayoutEffect, useRef } from "react";
 
 import type { WorkflowVersionsHandoff } from "../../handoffs.js";
@@ -147,100 +148,102 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
     backToRun();
   };
   return (
-    <div
-      className="meridian-workflow-run"
-      data-workflow-step-level={showStep || undefined}
-      ref={pageRef}
-      tabIndex={-1}
-      onKeyDown={onKeyDown}
-    >
-      {showStep && (
-        <ScreenBack
-          label={name ?? "Run"}
-          accessibleName={`Back to ${name ?? "run"}`}
-          onBack={backToRun}
-        />
-      )}
-      <RunHeader
-        run={run}
-        workflowName={name}
-        onShowVersion={props.onShowVersion}
-        versionNumber={documentRead.kind === "read" ? documentRead.versionNumber : undefined}
-        nodeKind={nodeKind}
-        nodeName={nodeName}
-        payerOf={props.payerOf}
-        bridge={props.sources.bridge}
-        onOpenRun={props.onOpenRun}
-        onOpenSession={props.onOpenSession}
-        onOpenMessage={props.onOpenMessage}
-        onOpenWorkflow={props.onOpenWorkflow}
-        onOpenReview={openReview}
-      />
-      {run.chainQuestion === undefined || run.chainRoot === undefined ? null : (
-        <ChainQuestion
-          isMainAnswer={!page.hasLocalQuestion}
-          question={run.chainQuestion}
-          chainRoot={run.chainRoot}
+    <AnswerAccess value={page.access}>
+      <div
+        className="meridian-workflow-run"
+        data-workflow-step-level={showStep || undefined}
+        ref={pageRef}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+      >
+        {showStep && (
+          <ScreenBack
+            label={name ?? "Run"}
+            accessibleName={`Back to ${name ?? "run"}`}
+            onBack={backToRun}
+          />
+        )}
+        <RunHeader
+          run={run}
+          workflowName={name}
+          onShowVersion={props.onShowVersion}
+          versionNumber={documentRead.kind === "read" ? documentRead.versionNumber : undefined}
+          nodeKind={nodeKind}
+          nodeName={nodeName}
+          payerOf={props.payerOf}
           bridge={props.sources.bridge}
-          nowMs={dayNowMs}
-          onAnswered={props.onAnswered}
+          onOpenRun={props.onOpenRun}
+          onOpenSession={props.onOpenSession}
+          onOpenMessage={props.onOpenMessage}
+          onOpenWorkflow={props.onOpenWorkflow}
+          onOpenReview={openReview}
         />
-      )}
-      <RunArtifactTabs bridge={props.sources.bridge} artifacts={artifacts}>
-        <div className="meridian-workflow-run__body">
-          <div className="meridian-workflow-run__graph" inert={showStep}>
-            {documentRead.kind === "reading" ? (
-              <UnloadedRunGraph state="loading" />
-            ) : documentRead.kind === "failed" ? (
-              <UnloadedRunGraph
-                state="failed"
-                onRetry={page.document.readAgain}
-                attempt={documentRead.refusal}
-              />
-            ) : catalog.state.kind === "failed" ? (
-              <UnloadedRunGraph
-                state="failed"
-                onRetry={catalog.retry}
-                attempt={catalog.state.refusal}
-              />
-            ) : catalog.state.kind === "not-loaded" ? (
-              <UnloadedRunGraph state="loading" />
-            ) : (
-              <RunGraph
-                document={documentRead.document}
-                kinds={catalog.state.value.kinds}
+        {run.chainQuestion === undefined || run.chainRoot === undefined ? null : (
+          <ChainQuestion
+            isMainAnswer={!page.hasLocalQuestion}
+            question={run.chainQuestion}
+            chainRoot={run.chainRoot}
+            bridge={props.sources.bridge}
+            nowMs={dayNowMs}
+            onAnswered={props.onAnswered}
+          />
+        )}
+        <RunArtifactTabs bridge={props.sources.bridge} artifacts={artifacts}>
+          <div className="meridian-workflow-run__body">
+            <div className="meridian-workflow-run__graph" inert={showStep}>
+              {documentRead.kind === "reading" ? (
+                <UnloadedRunGraph state="loading" />
+              ) : documentRead.kind === "failed" ? (
+                <UnloadedRunGraph
+                  state="failed"
+                  onRetry={page.document.readAgain}
+                  attempt={documentRead.refusal}
+                />
+              ) : catalog.state.kind === "failed" ? (
+                <UnloadedRunGraph
+                  state="failed"
+                  onRetry={catalog.retry}
+                  attempt={catalog.state.refusal}
+                />
+              ) : catalog.state.kind === "not-loaded" ? (
+                <UnloadedRunGraph state="loading" />
+              ) : (
+                <RunGraph
+                  document={documentRead.document}
+                  kinds={catalog.state.value.kinds}
+                  run={run}
+                  selectedNodeId={page.selectedNodeId}
+                  nowMs={dayNowMs}
+                  onSelectNode={page.selectNode}
+                />
+              )}
+            </div>
+            {page.selectedNodeId === undefined ? null : (
+              <StepPanel
                 run={run}
-                selectedNodeId={page.selectedNodeId}
+                onOpenArtifact={artifacts.open}
+                documents={documentRead.kind === "read" ? documentRead : undefined}
+                kinds={catalog.state.kind === "loaded" ? catalog.state.value.kinds : undefined}
+                nodeId={page.selectedNodeId}
+                selectedExecution={page.selectedExecution}
+                onSelectExecution={(index) => page.selectNode(page.selectedNodeId, index)}
+                nodeName={nodeName}
+                payerOf={props.payerOf}
+                bridge={props.sources.bridge}
                 nowMs={dayNowMs}
-                onSelectNode={page.selectNode}
+                answers={page.answers}
+                onAnswered={page.holdAnswered}
+                onCopyRun={props.onCopyRun}
+                onOpenRun={props.onOpenRun}
+                onOpenReview={openReview}
+                onOpenSession={props.onOpenSession}
+                onClose={backToRun}
               />
             )}
           </div>
-          {page.selectedNodeId === undefined ? null : (
-            <StepPanel
-              run={run}
-              onOpenArtifact={artifacts.open}
-              documents={documentRead.kind === "read" ? documentRead : undefined}
-              kinds={catalog.state.kind === "loaded" ? catalog.state.value.kinds : undefined}
-              nodeId={page.selectedNodeId}
-              selectedExecution={page.selectedExecution}
-              onSelectExecution={(index) => page.selectNode(page.selectedNodeId, index)}
-              nodeName={nodeName}
-              payerOf={props.payerOf}
-              bridge={props.sources.bridge}
-              nowMs={dayNowMs}
-              answers={page.answers}
-              onAnswered={page.holdAnswered}
-              onCopyRun={props.onCopyRun}
-              onOpenRun={props.onOpenRun}
-              onOpenReview={openReview}
-              onOpenSession={props.onOpenSession}
-              onClose={backToRun}
-            />
-          )}
-        </div>
-      </RunArtifactTabs>
-    </div>
+        </RunArtifactTabs>
+      </div>
+    </AnswerAccess>
   );
 }
 

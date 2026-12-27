@@ -10,7 +10,6 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 
@@ -35,15 +34,12 @@ export function ReplyAnswer(props: {
   const fieldId = useId();
   const clock = useClock();
   const [text, setText] = useState("");
-  const submit = useSubmitAnswer();
-  const answer = useWorkflowCall(
+  const answer = useSubmitAnswer(
     (typed: string) =>
-      submit(
-        callDaemon(bridge, "question.resolve", {
-          questionId: question.questionId,
-          answers: [{ kind: "typed", text: typed }],
-        }),
-      ),
+      callDaemon(bridge, "question.resolve", {
+        questionId: question.questionId,
+        answers: [{ kind: "typed", text: typed }],
+      }),
     () => {
       // The question's answer carries no instant, so the window's clock stands in until the
       // daemon's own record replaces it, and the answer says so.
@@ -55,18 +51,30 @@ export function ReplyAnswer(props: {
   );
   const isSending = answer.state.kind === "sending";
   const commandTargets = useWorkflowCommandTargets();
-  useWorkflowCommandTarget(commandTargets.answerThisRun, {
-    subject: stepKeyText(props.step),
-    unavailable: () => (text.trim() === "" ? REPLY_EMPTY : undefined),
-    take: () => {
-      if (answer.state.kind === "idle" || answer.state.kind === "refused") {
-        answer.take(text.trim());
-      }
+  useWorkflowCommandTarget(
+    commandTargets.answerThisRun,
+    {
+      subject: stepKeyText(props.step),
+      unavailable: () => (text.trim() === "" ? REPLY_EMPTY : undefined),
+      take: () => {
+        if (answer.state.kind === "idle" || answer.state.kind === "refused") {
+          answer.take(text.trim());
+        }
+      },
     },
-  });
+    "control",
+    answer.notice === undefined,
+  );
   if (answer.state.kind === "done") {
     return null;
   }
+  if (answer.notice)
+    return (
+      <div className="meridian-workflow-step__answer">
+        <p className="meridian-workflow-step__question">{question.prompt}</p>
+        <p role="status">{answer.notice}</p>
+      </div>
+    );
   return (
     <form
       className="meridian-workflow-step__answer meridian-workflow-step__reply"
