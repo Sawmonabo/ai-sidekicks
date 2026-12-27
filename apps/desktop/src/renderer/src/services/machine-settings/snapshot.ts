@@ -8,6 +8,9 @@ import {
   type MachineSettings,
   type MachineSettingsChange,
   type MachineSettingsReading,
+  type MailboxChange,
+  type NotificationKind,
+  type NotificationSettingsChange,
 } from "@ai-sidekicks/contracts/machine/settings";
 
 import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
@@ -19,14 +22,21 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
  */
 export type MachineSettingsMember = keyof MachineSettingsChanges;
 
-/** The value each control sends. Backup and voice changes carry just the edited field. */
+/** The value each control sends. Backup, notifications and voice carry the edited field. */
 export type MachineSettingsChanges = {
   [Change in MachineSettingsChange as keyof Change]: Change[keyof Change];
 };
 
+/** Identifies the affected row without copying mailbox data onto a refusal. */
+export type NotificationField =
+  | Exclude<NotificationSettingsChange["field"], "mailbox">
+  | MailboxChange["field"];
+
 /** A refusal follows the control that sent the change even after the page reopens. */
 export interface MachineSettingsWriteRefusal extends Refusal {
   readonly backupField?: keyof MachineSettings["backup"];
+  readonly notificationField?: NotificationField;
+  readonly notificationKind?: NotificationKind;
   readonly voiceField?: keyof MachineSettings["voice"];
 }
 

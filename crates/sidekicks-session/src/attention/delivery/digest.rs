@@ -54,6 +54,8 @@ mod message;
 mod microsoft;
 mod smtp;
 
+pub use mail_server::apply_mailbox_change;
+
 /// The first eligible instant and the lines due in one email.
 pub const EMAIL_DIGEST_STATEMENT_CAPACITY: usize = 2;
 const CHANNEL: AttentionDeliveryChannel = AttentionDeliveryChannel::EmailDigest;

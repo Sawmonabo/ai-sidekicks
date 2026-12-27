@@ -2,11 +2,8 @@ import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSe
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
-import { useRef, useState } from "react";
-import {
-  MACHINE_SETTINGS_DEFAULTS,
-  type WebAddressSettings,
-} from "@ai-sidekicks/contracts/machine/settings";
+import { useRef, useState, type ReactNode } from "react";
+import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import type { AttentionWebAddressDelivery } from "@ai-sidekicks/contracts/attention";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
@@ -15,23 +12,28 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { copyShortText } from "#renderer/services/platform/clipboard/late-copy.js";
 import { WEB_MOMENTS, NOTIFICATION_CONTROLS } from "../controls.js";
 import { refusalWords } from "../outcome.js";
+import { NotificationRow, type NotificationFile } from "./NotificationRow.js";
 import { DeliverySecret } from "./DeliverySecret.js";
 import { DeliveryTest } from "./DeliveryTest.js";
 
 /** The address is only ever shown as a host. The secret is disclosed once, by the creating call. */
 export function WebAddress(props: {
   readonly bridge: PlatformBridge;
-  readonly settings: WebAddressSettings;
-  readonly delivery: AttentionWebAddressDelivery;
-  readonly disabled: boolean;
-  readonly choose: (settings: WebAddressSettings) => void;
+  readonly file: NotificationFile;
+  readonly delivery: AttentionWebAddressDelivery | undefined;
+  readonly waiting: ReactNode;
   readonly refresh: () => void;
 }): React.JSX.Element {
-  const { bridge, settings, delivery, choose, refresh, disabled } = props;
+  const { bridge, file, delivery, refresh, waiting } = props;
+  const { preferences } = file;
+  const settings = preferences.settings.notifications.webAddress;
+  const disabled = preferences.isPending("notifications");
+  const chooseEnabled = (value: boolean): void =>
+    preferences.choose("notifications", { field: "webAddress", value });
   const control = NOTIFICATION_CONTROLS.webAddress;
   const address = useSettingsPrerequisite(
     NOTIFICATION_CONTROLS.address,
-    delivery.saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
+    delivery?.saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
   );
   const [secret, setSecret] = useState<string>();
   const [rotating, setRotating] = useState(false);
@@ -61,50 +63,68 @@ export function WebAddress(props: {
   }
   return (
     <section className="meridian-settings-page__block" aria-label={control.label}>
-      <PreferenceToggleRow
-        control={control}
-        descriptionLines={
-          delivery.saved ? [control.hint] : [control.hint, "Save an address first."]
-        }
-        checked={settings.enabled}
-        checkedByDefault={MACHINE_SETTINGS_DEFAULTS.notifications.webAddress.enabled}
-        isPending={disabled || (!delivery.saved && !settings.enabled)}
-        onCheckedChange={(enabled) => choose({ ...settings, enabled })}
-      />
-      <DeliverySecret
-        control={address}
-        disabled={disabled || rotating}
-        saved={delivery.host === null ? null : `${delivery.host}/…`}
-        save={async (address) => {
-          const reply = await callDaemon(bridge, "attention.webAddress.update", { address });
-          if (reply.status === "refused") return reply.refusal;
-          reset(reply.value.signingSecret ?? undefined);
-          return undefined;
-        }}
-        remove={async () => {
-          const reply = await callDaemon(bridge, "attention.webAddress.delete", {});
-          if (reply.status === "refused") return reply.refusal;
-          if (settings.enabled) choose({ ...settings, enabled: false });
-          reset();
-          return undefined;
-        }}
-      />
+      <NotificationRow file={file} control={control} field="webAddress">
+        <PreferenceToggleRow
+          control={control}
+          descriptionLines={
+            delivery?.saved === false ? [control.hint, "Save an address first."] : [control.hint]
+          }
+          checked={settings.enabled}
+          checkedByDefault={MACHINE_SETTINGS_DEFAULTS.notifications.webAddress.enabled}
+          isPending={disabled || (!delivery?.saved && !settings.enabled)}
+          onCheckedChange={chooseEnabled}
+        />
+      </NotificationRow>
+      <NotificationRow file={file} control={address} waiting={waiting}>
+        {delivery && (
+          <DeliverySecret
+            control={address}
+            disabled={disabled || rotating}
+            saved={delivery.host === null ? null : `${delivery.host}/…`}
+            save={async (address) => {
+              const reply = await callDaemon(bridge, "attention.webAddress.update", { address });
+              if (reply.status === "refused") return reply.refusal;
+              reset(reply.value.signingSecret ?? undefined);
+              return undefined;
+            }}
+            remove={async () => {
+              const reply = await callDaemon(bridge, "attention.webAddress.delete", {});
+              if (reply.status === "refused") return reply.refusal;
+              if (settings.enabled) chooseEnabled(false);
+              reset();
+              return undefined;
+            }}
+          />
+        )}
+      </NotificationRow>
       <div role="group" aria-label="Send" className="meridian-delivery-fields">
         <span>Send</span>
         {WEB_MOMENTS.map((moment) => (
-          <span key={moment.kind} {...settingsControlAnchor(moment)}>
-            <Switch
-              label={moment.label}
-              checked={settings.kinds[moment.kind]}
-              disabled={disabled}
-              onCheckedChange={(checked) =>
-                choose({ ...settings, kinds: { ...settings.kinds, [moment.kind]: checked } })
-              }
-            />
-          </span>
+          <NotificationRow
+            key={moment.kind}
+            file={file}
+            control={moment}
+            field="webKind"
+            kind={moment.kind}
+          >
+            <span {...settingsControlAnchor(moment)}>
+              <Switch
+                label={moment.label}
+                checked={settings.kinds[moment.kind]}
+                disabled={disabled}
+                onCheckedChange={(value) =>
+                  preferences.choose("notifications", {
+                    field: "webKind",
+                    kind: moment.kind,
+                    value,
+                  })
+                }
+              />
+            </span>
+          </NotificationRow>
         ))}
       </div>
-      {delivery.saved && (
+      {delivery?.saved && (
         <>
           <div className="meridian-delivery-fields">
             <span>{NOTIFICATION_CONTROLS.signingSecret.heading}</span>
@@ -136,14 +156,18 @@ export function WebAddress(props: {
           )}
         </>
       )}
-      <DeliveryTest
-        key={revision}
-        bridge={bridge}
-        channel="webAddress"
-        lastOutcome={delivery.lastOutcome}
-        disabled={disabled || rotating || !delivery.saved}
-        refresh={refresh}
-      />
+      <NotificationRow file={file} control={NOTIFICATION_CONTROLS.testMessage} waiting={waiting}>
+        {delivery && (
+          <DeliveryTest
+            key={revision}
+            bridge={bridge}
+            channel="webAddress"
+            lastOutcome={delivery.lastOutcome}
+            disabled={disabled || rotating || !delivery.saved}
+            refresh={refresh}
+          />
+        )}
+      </NotificationRow>
     </section>
   );
 }

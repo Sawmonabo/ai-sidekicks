@@ -27,7 +27,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::machine::settings::{
     BackupSettingsChange, BranchNamePattern, LastLeadModel, MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
-    MachineSettings, MachineSettingsChange, MachineSettingsReading,
+    MachineSettings, MachineSettingsChange, MachineSettingsReading, NotificationSettingsChange,
     ProjectBranchPatternRefusedDetails, ProviderCommandPathValues, ProviderKnobValues,
     ProviderSettingValues, SettingsFileRepair, SettingsFileRepairCause, SettingsFileRepairSource,
     StoredMachineSettings, VoiceSettingsChange, parse_machine_settings_file,
@@ -55,6 +55,9 @@ pub(crate) const BROKEN_FILE_EXTENSION: &str = "bad";
 /// Why the settings file could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MachineSettingsFileError {
+    /// Another window selected a different recipient or transport.
+    #[error("the mailbox changed")]
+    MailboxChanged,
     /// The file could not be read.
     #[error("the machine settings file could not be read")]
     Read(#[source] io::Error),
@@ -187,7 +190,7 @@ impl MachineSettingsFile {
     }
 
     /// Writes `change` over the file as it stands, clears the repair and tells every listener.
-    /// Fails on a refused backup folder or branch pattern, with
+    /// Fails on a changed mailbox, a refused backup folder or branch pattern, with
     /// [`MachineSettingsFileError::Folder`] or [`MachineSettingsFileError::Write`] when the change
     /// cannot be written, or when a broken file a repair could not keep cannot be kept now, and as
     /// [`Self::read`] does.
@@ -683,7 +686,38 @@ fn apply_change(
         MachineSettingsChange::KeepAwakeForOtherDevices(value) => {
             settings.keep_awake_for_other_devices = value;
         }
-        MachineSettingsChange::Notifications(value) => settings.notifications = value,
+        MachineSettingsChange::Notifications(change) => {
+            let preferences = &mut settings.notifications;
+            match change {
+                NotificationSettingsChange::AppIconCount { value } => {
+                    preferences.app_icon_count = value
+                }
+                NotificationSettingsChange::NotifyOutsideApp { value } => {
+                    preferences.notify_outside_app = value
+                }
+                NotificationSettingsChange::Banner { kind, value } => {
+                    preferences.kinds.set(kind, value)
+                }
+                NotificationSettingsChange::WebAddress { value } => {
+                    preferences.web_address.enabled = value
+                }
+                NotificationSettingsChange::WebKind { kind, value } => {
+                    preferences.web_address.kinds.set(kind, value)
+                }
+                NotificationSettingsChange::After { value } => {
+                    preferences.email_digest.after = value
+                }
+                NotificationSettingsChange::Mailbox { expected, change } => {
+                    let digest = &mut preferences.email_digest;
+                    if !digest.same_mailbox(&expected) {
+                        return Err(MachineSettingsFileError::MailboxChanged);
+                    }
+                    sidekicks_session::attention::delivery::digest::apply_mailbox_change(
+                        digest, change,
+                    );
+                }
+            }
+        }
         MachineSettingsChange::RememberSiteData(value) => settings.remember_site_data = value,
         MachineSettingsChange::BrowserToolsForAgents(value) => {
             settings.browser_tools_for_agents = value;

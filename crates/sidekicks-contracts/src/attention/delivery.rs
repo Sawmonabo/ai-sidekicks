@@ -381,6 +381,8 @@ pub enum AttentionDeliveryMissing {
     SignIn,
     /// The mail password.
     Password,
+    /// The reviewed recipient or transport is no longer selected.
+    MailboxChanged,
 }
 
 /// The `attention.delivery.notConfigured` refusal's details.

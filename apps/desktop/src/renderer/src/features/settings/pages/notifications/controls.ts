@@ -1,4 +1,7 @@
-import type { NotificationKindSwitches } from "@ai-sidekicks/contracts/machine/settings";
+import {
+  NOTIFICATION_KINDS,
+  type NotificationKindSwitches,
+} from "@ai-sidekicks/contracts/machine/settings";
 import type { SettingsControl } from "../../types.js";
 
 const WEB_HEADING = "Send to a web address";
@@ -99,16 +102,8 @@ export const NOTIFICATION_CONTROLS: Readonly<
   testEmail: { id: "test-email", label: "Send a test email", heading: EMAIL_HEADING },
 };
 
-/** The banner and web address each have their own switches, in the same order. */
-export const MOMENT_KINDS: readonly (keyof NotificationKindSwitches)[] = [
-  "waitingOnYou",
-  "finished",
-  "failed",
-  "notifyStep",
-];
-
 /** The web address has a second set of delivery switches with the same visible names. */
-export const WEB_MOMENTS = MOMENT_KINDS.map((kind) => {
+export const WEB_MOMENTS = NOTIFICATION_KINDS.map((kind) => {
   const { id, label } = NOTIFICATION_CONTROLS[kind];
   return { kind, id: `web-${id}`, label, heading: WEB_HEADING };
 });

@@ -31,11 +31,13 @@ use crate::wire::{NullableSchema, nullable};
 
 mod approvals;
 mod file;
+mod notifications;
 mod provider;
 mod voice;
 
 pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
 pub use file::{MachineSettingsFileFault, StoredMachineSettings, parse_machine_settings_file};
+pub use notifications::{MailboxChange, NotificationKind, NotificationSettingsChange};
 pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
     ProviderKnobs, ProviderRowValue, ProviderRowValues, ProviderSettingValues,
@@ -108,6 +110,8 @@ ts_constants! {
     MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE = RefusalCode::MachineWakeHelperCleanupFailed;
     /// The placeholder a branch-name pattern holds exactly once: the tail of the session's title.
     pub const BRANCH_NAME_TITLE_PLACEHOLDER: &str = "{title}";
+    /// Every notification switch in display order on each channel.
+    NOTIFICATION_KINDS = NotificationKind::VARIANTS;
     /// Every [`EmailDigestPeriod`], shortest first.
     EMAIL_DIGEST_PERIODS = EmailDigestPeriod::VARIANTS;
     /// How the app handles commands an agent sends to a shared terminal.
@@ -625,7 +629,7 @@ pub enum BackupSettingsChange {
     ),
 }
 
-/// Change one member. The backup and voice controls change independently.
+/// Change one member. Backup, notification and voice controls change independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 #[garde(allow_unvalidated)]
@@ -672,8 +676,8 @@ pub enum MachineSettingsChange {
     KeepAwakeWhileAgentWorks(bool),
     /// `Keep this Mac awake for other devices`.
     KeepAwakeForOtherDevices(bool),
-    /// The Notifications page's settings, whole.
-    Notifications(NotificationSettings),
+    /// One notification switch, mailbox field or delivery interval.
+    Notifications(NotificationSettingsChange),
     /// `Remember site data`.
     RememberSiteData(bool),
     /// `Browser tools for sidekicks`.
@@ -793,6 +797,7 @@ methods! {
             params: MachineSettingsUpdateRequest,
             result: MachineSettingsUpdateResponse,
             refusals: [
+                AttentionDeliveryNotConfigured,
                 DaemonBackupFolderRefused,
                 MachineWakeHelperInstallFailed,
                 MachineWakeHelperCleanupFailed,
@@ -843,6 +848,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<EmailDigestSettings>(),
         Definition::read::<WebAddressSettings>(),
         Definition::read::<NotificationSettings>(),
+        Definition::read::<NotificationKind>(),
+        Definition::read::<MailboxChange>(),
+        Definition::read::<NotificationSettingsChange>(),
         Definition::read::<VoiceMode>(),
         Definition::read::<VoiceSettings>(),
         Definition::read::<VoiceSettingsChange>(),

@@ -211,7 +211,8 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   async #write(member: MachineSettingsMember, change: MachineSettingsChange): Promise<void> {
     if (
       this.#disposed ||
-      ((member === "backup" || member === "voice") && this.#writesInFlight.has(member))
+      ((member === "backup" || member === "voice" || member === "notifications") &&
+        this.#writesInFlight.has(member))
     )
       return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
@@ -235,12 +236,21 @@ export class MachineSettingsStore implements ReadTriggerTarget {
         error,
         MACHINE_SETTINGS_WRITE_FAILED,
       );
-      refusal =
-        "backup" in change
-          ? { ...failure, backupField: "folder" in change.backup ? "folder" : "automatic" }
-          : "voice" in change
-            ? { ...failure, voiceField: "mode" in change.voice ? "mode" : "dictationLanguage" }
-            : failure;
+      if ("notifications" in change) {
+        const edit = change.notifications;
+        refusal = {
+          ...failure,
+          notificationField: edit.field === "mailbox" ? edit.change.field : edit.field,
+          ...("kind" in edit ? { notificationKind: edit.kind } : {}),
+        };
+      } else {
+        refusal =
+          "backup" in change
+            ? { ...failure, backupField: "folder" in change.backup ? "folder" : "automatic" }
+            : "voice" in change
+              ? { ...failure, voiceField: "mode" in change.voice ? "mode" : "dictationLanguage" }
+              : failure;
+      }
     }
     if (
       !this.#disposed &&

@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::attention::{
+    AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
+};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::machine::settings::{
@@ -165,8 +168,18 @@ pub(crate) fn machine_pattern_refusal(projects: Arc<ProjectService>) -> FindBran
 }
 
 impl From<MachineSettingsFileError> for HandlerError {
-    /// Report a rejected folder at the picker and keep operating system details in the log.
+    /// Name edits needing fresh input and keep operating system details in the log.
     fn from(error: MachineSettingsFileError) -> Self {
+        if matches!(error, MachineSettingsFileError::MailboxChanged) {
+            return DomainError::new(
+                "Mailbox changed · review the address and server",
+                RefusalCode::AttentionDeliveryNotConfigured,
+            )
+            .with_detail(AttentionDeliveryNotConfiguredDetails {
+                missing: AttentionDeliveryMissing::MailboxChanged,
+            })
+            .into();
+        }
         if let MachineSettingsFileError::BackupFolder(source) = error {
             let reason = if source.kind() == std::io::ErrorKind::InvalidInput {
                 "Choose a folder outside service storage"

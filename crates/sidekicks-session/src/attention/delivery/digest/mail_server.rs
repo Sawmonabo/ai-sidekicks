@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use sidekicks_contracts::attention::{AttentionDeliveryMissing, MICROSOFT_MAIL_HOSTS, MailDomain};
-use sidekicks_contracts::machine::settings::EmailDigestSettings;
+use sidekicks_contracts::machine::settings::{EmailDigestSettings, MailboxChange};
 use sidekicks_contracts::wire::integer::Port;
 
 static SERVERS: LazyLock<BTreeMap<MailDomain, Server>> = LazyLock::new(|| {
@@ -84,6 +84,42 @@ impl MailServer<'_> {
     }
 }
 
+/// Apply an edit to the reviewed mailbox. A destination edit stops automatic delivery and
+/// clears overrides no longer used by the new transport.
+pub fn apply_mailbox_change(settings: &mut EmailDigestSettings, change: MailboxChange) {
+    match change {
+        MailboxChange::EmailDigest { value } => {
+            settings.enabled = value;
+            return;
+        }
+        MailboxChange::SendTo { value } => settings.send_to = value,
+        MailboxChange::MailServer { value } => settings.mail_server = value,
+        MailboxChange::Port { value } => settings.port = value,
+        MailboxChange::UserName { value } => settings.user_name = value,
+    }
+    settings.enabled = false;
+    if settings
+        .send_to
+        .as_ref()
+        .is_none_or(|address| directory_server(address.as_str()).is_some())
+    {
+        settings.mail_server = None;
+        settings.port = None;
+        settings.user_name = None;
+    } else if settings
+        .mail_server
+        .as_ref()
+        .is_some_and(|host| is_microsoft(host.as_str().trim()))
+    {
+        settings.port = None;
+        settings.user_name = None;
+    }
+}
+
+fn directory_server(address: &str) -> Option<&'static Server> {
+    domain_key(address).and_then(|key| SERVERS.get(&key))
+}
+
 /// Selects the outgoing service or names the missing field.
 pub(super) fn resolve(
     settings: &EmailDigestSettings,
@@ -93,7 +129,7 @@ pub(super) fn resolve(
         .as_ref()
         .ok_or(AttentionDeliveryMissing::Address)?
         .as_str();
-    if let Some(server) = domain_key(send_to).and_then(|key| SERVERS.get(&key)) {
+    if let Some(server) = directory_server(send_to) {
         return Ok(MailServer {
             send_to,
             host: &server.host,
