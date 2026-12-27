@@ -3,14 +3,10 @@
 
 use std::fmt;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
-use sidekicks_contracts::tag::TagList;
-use sidekicks_contracts::wire::text::FreeFormText;
+pub use sidekicks_contracts::session::peer::organize::SessionUpdateArguments;
 
 use crate::tools::gate::CallbackToolGate;
-use crate::tools::session::{SessionReference, ToolDescription, require_one_of, text_field};
+use crate::tools::session::ToolDescription;
 
 /// How `session_update` is gated: it acts, so the calling run's level decides it.
 pub const GATE: CallbackToolGate = CallbackToolGate::Level;
@@ -22,123 +18,8 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
               a related session.",
     body: "{\"session\": \"tax-fix\", \"archived\": true}\n{\"session\": \"this\", \"add_tags\": \
            [\"billing/stripe\"], \"link\": \"stripe-webhook\"}\n\n\"this\" means the session you \
-           are in. Name at least one change.",
+           are in. Name at least one change. Both ends of a link must be on the same computer.",
 };
-
-/// The members of which an update names at least one.
-const CHANGES: &[&str] = &[
-    "name",
-    "archived",
-    "pinned",
-    "add_tags",
-    "remove_tags",
-    "link",
-    "unlink",
-];
-
-/// `session_update`'s arguments: the session and at least one change to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[garde(custom(|arguments: &Self, (): &()| arguments.names_a_change()))]
-#[schemars(transform = require_a_change)]
-pub struct SessionUpdateArguments {
-    /// The session to change.
-    #[schemars(description = text_field(
-        "A session name or id, or \"this\".",
-        SESSION_NAME_MAX_LEN,
-    ))]
-    pub session: SessionReference,
-    /// The session's new name.
-    #[schemars(description = text_field("The new name.", SESSION_NAME_MAX_LEN))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<SESSION_NAME_MAX_LEN>")]
-    pub name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-    /// Whether the session is archived.
-    #[schemars(description = "true or false.")]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "bool")]
-    pub archived: Option<bool>,
-    /// Whether the session is pinned.
-    #[schemars(description = "true or false.")]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "bool")]
-    pub pinned: Option<bool>,
-    /// Tags to add.
-    #[schemars(description = tags_words())]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "TagList")]
-    #[garde(dive)]
-    pub add_tags: Option<TagList>,
-    /// Tags to remove.
-    #[schemars(description = tags_words())]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "TagList")]
-    #[garde(dive)]
-    pub remove_tags: Option<TagList>,
-    /// A session to mark as related.
-    #[schemars(description = text_field(
-        "A session name or id to mark as related, or to unmark.",
-        SESSION_NAME_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "SessionReference")]
-    pub link: Option<SessionReference>,
-    /// A related session to unmark.
-    #[schemars(description = text_field(
-        "A session name or id to mark as related, or to unmark.",
-        SESSION_NAME_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "SessionReference")]
-    pub unlink: Option<SessionReference>,
-}
-
-impl SessionUpdateArguments {
-    /// Refuses an update that names no change.
-    fn names_a_change(&self) -> garde::Result {
-        let names_a_change = self.name.is_some()
-            || self.archived.is_some()
-            || self.pinned.is_some()
-            || self.add_tags.is_some()
-            || self.remove_tags.is_some()
-            || self.link.is_some()
-            || self.unlink.is_some();
-        if names_a_change {
-            Ok(())
-        } else {
-            Err(garde::Error::new("an update names at least one change"))
-        }
-    }
-}
 
 /// One change `session_update` made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,16 +91,4 @@ impl fmt::Display for SessionUpdateResult {
             changes.join(", ")
         )
     }
-}
-/// The words a model reads about a list of tags.
-fn tags_words() -> String {
-    format!(
-        "Tags, lowercase, no spaces; \"/\" nests them (\"billing/stripe\"). Each at most \
-         {SESSION_NAME_MAX_LEN} characters."
-    )
-}
-
-/// States in the schema that an update names at least one change.
-fn require_a_change(schema: &mut schemars::Schema) {
-    require_one_of(schema, CHANGES);
 }

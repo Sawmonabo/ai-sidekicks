@@ -13,6 +13,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageReceipt, SessionWaitEnd, TerminalSessionQueries, TerminalTurn,
 };
@@ -131,6 +132,32 @@ impl TerminalSessionQueries for CodexDriver {
             let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
             let connection = service.connection()?;
             Ok(terminal_receipt(&connection, &thread, reference, &message.to_string()).await?)
+        }
+        .boxed()
+    }
+
+    fn terminal_wait_turn(
+        &self,
+        reference: SessionId,
+        position: TurnPosition,
+    ) -> BoxFuture<'_, Result<Option<TerminalTurn>, DriverError>> {
+        async move {
+            let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
+            let connection = service.connection()?;
+            let selected = if matches!(position, TurnPosition::Latest(1)) {
+                read_codex_newest_turn(&connection, &thread).await?
+            } else {
+                crate::session::history::find_listed_turn(&connection, &thread, |id, ordinal| {
+                    position.matches(id, ordinal)
+                })
+                .await?
+            };
+            Ok(selected.map(|selected| TerminalTurn {
+                reference,
+                provider: crate::DESCRIPTOR.provider_id(),
+                conversation: thread,
+                turn: selected.id,
+            }))
         }
         .boxed()
     }

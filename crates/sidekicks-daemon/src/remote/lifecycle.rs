@@ -9,6 +9,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_browser::saves::Staging;
+use sidekicks_contracts::account::sign_in::AccountSignInState;
 use sidekicks_contracts::device::DeviceNotificationSettingsUpdate;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{
@@ -63,6 +64,7 @@ pub(crate) struct RemoteControl {
     scheduler: Arc<Scheduler>,
     shared_ports: Arc<SharedPorts>,
     attention: Arc<AttentionService>,
+    messages: Arc<SessionMessageService>,
     clients: clients::Requests,
     changes: Mutex<()>,
     // Held only by the cancellable connection scope. A turn-off waits for it to drain.
@@ -114,6 +116,7 @@ impl RemoteControl {
             scheduler: start.scheduler,
             shared_ports: start.shared_ports,
             attention: start.attention,
+            messages: Arc::clone(messages),
             clients: clients::Requests::default(),
             changes: Mutex::new(()),
             connected: Mutex::new(()),
@@ -216,6 +219,7 @@ impl RemoteControl {
                 }
                 if !enabled && result.is_ok() {
                     drop(remote.connected.lock().await);
+                    remote.messages.end_machine_deliveries().await;
                 }
                 result
             }
@@ -234,6 +238,16 @@ impl RemoteControl {
         tokio::spawn(async move {
             let mut state = self.account.subscribe();
             let mut changes = self.changed.subscribe();
+            // A stop may have cut off retirement after the decision was saved.
+            // Missing credentials or an unavailable issuer alone prove neither.
+            let signed_out = matches!(
+                &state.borrow().account,
+                AccountSignInState::SignedOut { .. }
+            );
+            let disabled = !settings.borrow().remote_control;
+            if !stop.is_cancelled() && (signed_out || disabled) {
+                self.messages.end_machine_deliveries().await;
+            }
             while !stop.is_cancelled() {
                 state.mark_unchanged();
                 let Some(grant) = stop.run_until_cancelled(self.account.remote_grant()).await
@@ -243,6 +257,9 @@ impl RemoteControl {
                 if let Some(grant) = grant {
                     self.follow(&grant, &mut settings, &mut changes, &services, &stop)
                         .await;
+                    if grant.stop.is_cancelled() && !stop.is_cancelled() {
+                        self.messages.end_machine_deliveries().await;
+                    }
                 } else if !matches!(
                     stop.run_until_cancelled(state.changed()).await,
                     Some(Ok(()))
@@ -382,6 +399,7 @@ impl RemoteControl {
                     if changes.has_changed().unwrap_or(true) {
                         continue;
                     }
+                    self.messages.end_machine_deliveries().await;
                     self.forget(&grant.identity).await
                 } else if outcome.is_ok() {
                     continue;
@@ -426,6 +444,7 @@ impl RemoteControl {
             self.file
                 .change_remote(RemoteControlApprovals::disable)
                 .await?;
+            self.messages.end_machine_deliveries().await;
         }
         // Keep both local decisions while the issuer is unreachable. Only an
         // explicit key replacement can release the connection or send a pending off.
@@ -546,6 +565,8 @@ impl RemoteControl {
             .account
             .follow_devices(grant, watch.receiver(), connections, follower);
         tokio::pin!(devices);
+        let messages = follower.follow_messages(grant, &self.messages);
+        tokio::pin!(messages);
         let mut changes = self.changed.subscribe();
         let mut registered = true;
         let mut displaced = self
@@ -583,6 +604,7 @@ impl RemoteControl {
                     tokio::select! {
                         biased;
                         () = &mut end => return Ok(SessionChange::Stop),
+                        () = &mut messages => return Ok(SessionChange::Stop),
                         result = &mut devices => {
                             result?;
                             return Err(HandlerError::Internal("the device feed ended".into()));

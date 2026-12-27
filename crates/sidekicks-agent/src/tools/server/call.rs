@@ -185,7 +185,9 @@ impl AgentToolServer {
         let (browser, standing) = match tool {
             Some(_) => {
                 let mut standing = caller.standing;
-                if lifetime.execution == CallbackExecution::Settle
+                if (lifetime.execution == CallbackExecution::Settle
+                    || request.name.as_ref() == crate::tools::session::send::DESCRIPTION.name
+                    || request.name.as_ref() == crate::tools::session::start::DESCRIPTION.name)
                     && let Some(native) = &caller.tool_call_id
                 {
                     // A request number can repeat on a replacement MCP connection. Only the

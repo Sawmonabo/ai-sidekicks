@@ -35,12 +35,27 @@ pub(crate) use continuation::send_history;
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
 mod import;
-pub(crate) use import::terminal_page;
+pub(crate) use import::{terminal_input, terminal_page};
 pub(crate) mod lines;
 pub(crate) mod peer_replies;
 pub(crate) mod plans;
 pub(crate) mod record;
 pub(crate) mod title;
+
+/// Find the exact opening of a wait without importing the conversation.
+pub(crate) async fn terminal_wait_turn(
+    folder: &Path,
+    session: &str,
+    position: &sidekicks_provider::driver::import::terminal::TurnPosition,
+) -> io::Result<Option<String>> {
+    let file = find_claude_conversation_file(folder, session)
+        .await?
+        .ok_or(io::ErrorKind::NotFound)?;
+    Ok(chain::active_chain(&file, None)
+        .await?
+        .selected(position)
+        .map(|(id, _)| id))
+}
 
 /// The turns of one conversation, in active parent order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

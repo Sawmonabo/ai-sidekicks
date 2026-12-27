@@ -69,7 +69,9 @@ impl InstantJob for SessionMessageService {
                 match self
                     .arrive(
                         due.session_id,
-                        due.session_id,
+                        sidekicks_session::messaging::paused_queue::MessageSource::Hosted(
+                            due.session_id,
+                        ),
                         "Reminder".into(),
                         message,
                         due.id.message_id(),

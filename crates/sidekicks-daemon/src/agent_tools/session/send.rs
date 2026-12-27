@@ -51,6 +51,9 @@ impl SessionToolExecutor {
         } else {
             |name| format!("Not sent: {name} is this session.")
         });
+        if let Some(answer) = self.send_elsewhere(call, listing, &request).await? {
+            return Ok(answer);
+        }
         let target = listing.resolve(call, &request.to, policy)?;
         let prompt = Prompt {
             body: request.message.into_string(),
@@ -224,22 +227,40 @@ impl SessionToolExecutor {
         request: SessionStopArguments,
         origins: StopOrigins,
     ) -> ToolResult {
+        if let Some(choice) = self
+            .reports(call)
+            .await?
+            .resolve(listing, &request.session)?
+        {
+            return choice.stop(call, &origins).await;
+        }
         let other = listing.resolve(
             call,
             &request.session,
             CallerReference::Refused(not_stopped_self),
         )?;
+        self.stop_selected(&super::remote::Authority::Tool(call), other, origins)
+            .await
+    }
+
+    pub(super) async fn stop_selected(
+        &self,
+        authority: &super::remote::Authority<'_>,
+        other: &SessionDirectoryEntry,
+        origins: StopOrigins,
+    ) -> ToolResult {
         let messages = Arc::clone(&self.actions.messages);
         let target = other.session_id()?;
-        let name = other.label();
-        super::settle_action(call, move |cancel| async move {
-            Ok(messages
-                .stop(target, origins, name, cancel)
-                .await
-                .map_err(send_error)?
-                .to_string())
-        })
-        .await
+        let name = other.label_or(&authority.display_id(target).to_string());
+        authority
+            .settle_action(move |cancel| async move {
+                Ok(messages
+                    .stop(target, origins, name, cancel)
+                    .await
+                    .map_err(send_error)?
+                    .to_string())
+            })
+            .await
     }
 }
 

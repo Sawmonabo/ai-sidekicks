@@ -127,6 +127,30 @@ impl RemoteGrant {
 }
 
 impl DeviceFollower {
+    /// Session sends reuse this lifetime and the signed peer reading. A lost
+    /// connection pauses delivery, and a new reading prompts reconciliation.
+    pub(crate) async fn follow_messages(
+        &self,
+        grant: &RemoteGrant,
+        messages: &crate::orchestration::session_messages::SessionMessageService,
+    ) {
+        let mut readings = self.values.subscribe();
+        let mut identities = grant.peers();
+        let Some(peers) = messages.peers.get() else {
+            return std::future::pending().await;
+        };
+        let following = messages.follow_outbox(grant);
+        tokio::pin!(following);
+        loop {
+            tokio::select! {
+                result = readings.changed() => if result.is_err() { return; },
+                result = identities.changed() => if result.is_err() { return; },
+                ()=&mut following=>return,
+            }
+            peers.outbox.send_replace(());
+        }
+    }
+
     /// Keep the last verified list through a failed connection attempt.
     pub(crate) fn unreachable(&self) {
         self.values

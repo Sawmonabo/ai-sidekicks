@@ -15,6 +15,7 @@ use crate::directory::lookups::SessionWriteError;
 
 pub mod exchanges;
 pub mod paused_queue;
+pub mod peers;
 pub mod reminders;
 pub mod schema;
 pub mod waits;

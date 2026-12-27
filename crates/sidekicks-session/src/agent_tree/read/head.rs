@@ -92,7 +92,8 @@ static SELECT_STRUCTURED_OUTPUT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Each listed run's newest readable message that stands as a row, by its row's sequence.
+// Message rows carry a run id but no turn number. Match a selected turn at
+// the start of its row, even if a later turn has already produced a reply.
 static SELECT_NEWEST_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT sent.run_id, MAX(sent.sequence)
@@ -100,8 +101,16 @@ static SELECT_NEWEST_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE sent.session_id = @session_id
     AND sent.type = '{sent}'
     AND sent.run_id IN (SELECT value FROM json_each(@run_ids))
+    AND (@turn IS NULL OR @turn = (
+        SELECT CASE WHEN {start_readable} THEN started.turn_number END
+          FROM session_events AS started
+         WHERE started.session_id = sent.session_id AND started.run_id = sent.run_id
+           AND started.type = '{started}' AND started.sequence < sent.sequence
+         ORDER BY started.sequence DESC LIMIT 1))
     AND {readable} AND {row}
   GROUP BY sent.run_id",
+        started = SessionEventType::AgentTurnStarted.as_str(),
+        start_readable = readable_event_sql("started"),
         sent = SessionEventType::AgentMessageSent.as_str(),
         readable = readable_event_sql("sent"),
         row = row_condition_sql("sent"),
@@ -250,6 +259,7 @@ impl HeadLog {
                 named_params! {
                     "@session_id": session_text,
                     "@run_ids": ended_ids,
+                    "@turn": None::<i64>,
                     "@read_bound": read_bound,
                 },
                 |row| Ok((run_id_column(row, 0)?, row.get(1)?)),
@@ -361,11 +371,12 @@ pub fn read_run_structured_output(
         .flatten())
 }
 
-/// The full last reply of a run before the first unreadable event, pieces rejoined.
+/// The full last reply of a run or one selected turn before the first unreadable event.
 pub fn read_run_final_message(
     reader: &Connection,
     session_id: &SessionId,
     run_id: RunId,
+    turn: Option<SafeInt<1>>,
     read_bound: i64,
 ) -> rusqlite::Result<Option<String>> {
     let row_sequence = reader
@@ -374,6 +385,7 @@ pub fn read_run_final_message(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@run_ids": run_ids_json(&[run_id]),
+                "@turn": turn.map(i64::from),
                 "@read_bound": read_bound,
             },
             |row| row.get::<_, i64>(1),

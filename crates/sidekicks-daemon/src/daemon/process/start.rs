@@ -763,9 +763,6 @@ impl DaemonProcess {
             recovery_ran.notify_one();
             inputs.cloud.recover(&self.work_stop).await;
         }
-        let remote = inputs.remote_control;
-        self.remote_control =
-            Some(remote.start(services, live_settings.clone(), self.work_stop.clone()));
         self.attention = Some(attention.start(self.work_stop.clone()).await?);
         // After the pass, so no read or window start meets a run the last stop left live.
         provider_accounts.start(&followers).await?;
@@ -781,7 +778,7 @@ impl DaemonProcess {
                     .start(live_settings.clone(), self.work_stop.clone()),
             );
             self.web_address_sender =
-                Some(web_address_sender.start(live_settings, self.work_stop.clone()));
+                Some(web_address_sender.start(live_settings.clone(), self.work_stop.clone()));
         }
         self.workspace_work
             .as_mut()
@@ -865,6 +862,9 @@ impl DaemonProcess {
             .recover()
             .await
             .map_err(DaemonStartError::SessionMessages)?;
+        // A returning receipt needs its restored waiting call before it can wake the sender.
+        let remote = inputs.remote_control;
+        self.remote_control = Some(remote.start(services, live_settings, self.work_stop.clone()));
         if has_recovery_run {
             let status = &self.database.as_ref().expect("the database is open").status;
             self.workflows

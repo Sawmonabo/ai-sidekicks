@@ -34,6 +34,13 @@ struct Request {
     answer: oneshot::Sender<Result<Arc<RemoteClient>, HandlerError>>,
 }
 
+struct Visiting {
+    peer: Peer,
+    client: Weak<RemoteClient>,
+    // The old connection was draining when the outbox tried to take a handle.
+    recheck: bool,
+}
+
 impl RemoteControl {
     /// Share a client for a local view's selected, verified computer. Reject
     /// forwarding, this machine, a changed sign-in, an inactive switch or a
@@ -97,13 +104,22 @@ impl RemoteControl {
         let grant = transport.grant;
         let (sender, mut requests) = mpsc::channel(1);
         *lock(&self.clients.0) = Some(sender);
-        let mut clients = HashMap::<PeerId, (Peer, Weak<RemoteClient>)>::new();
+        // The device list may already have arrived during registration.
+        let ready = || {
+            if let Some(peers) = self.messages.peers.get() {
+                peers.outbox.send_replace(());
+            }
+        };
+        ready();
+        let mut clients = HashMap::<PeerId, Visiting>::new();
         let mut connections = FuturesUnordered::new();
         loop {
             tokio::select! {
                 biased;
                 Some((id, displaced)) = connections.next(), if !connections.is_empty() => {
-                    clients.remove(&id);
+                    if clients.remove(&id).is_some_and(|entry| entry.recheck) && !displaced {
+                        ready();
+                    }
                     if displaced {
                         return;
                     }
@@ -118,15 +134,20 @@ impl RemoteControl {
                         continue;
                     }
                     let id = request.peer.id().clone();
-                    if let Some((peer, existing)) = clients.get(&id) {
-                        let current = existing.upgrade()
-                            .filter(|_| peer.channel_key() == request.peer.channel_key());
+                    if let Some(entry) = clients.get_mut(&id) {
+                        let current = entry.client.upgrade()
+                            .filter(|_| entry.peer.channel_key() == request.peer.channel_key());
+                        entry.recheck |= current.is_none();
                         let _left = request.answer.send(current.ok_or_else(denied));
                         continue;
                     }
                     let (send, legs) = mpsc::channel(1);
                     let (destination, handle) = Destination::new(request.peer, send);
-                    clients.insert(id, (destination.peer.clone(), Arc::downgrade(&handle)));
+                    clients.insert(id, Visiting {
+                        peer: destination.peer.clone(),
+                        client: Arc::downgrade(&handle),
+                        recheck: false,
+                    });
                     let _left = request.answer.send(Ok(handle));
                     connections.push(self.visit(transport, destination, network.clone(), legs));
                 }

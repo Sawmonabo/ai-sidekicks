@@ -21,7 +21,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     StandaloneTerminalActivity, StandaloneTerminalSession,
 };
 use sidekicks_provider::driver::import::terminal::{
-    READ_PAGE_MAX_BYTES, TerminalPage, TerminalRead,
+    READ_PAGE_MAX_BYTES, TerminalInput, TerminalInvocation, TerminalPage, TerminalRead,
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageReceipt, SessionWaitEnd, TerminalHandoff, TerminalSessionQueries, TerminalTurn,
@@ -41,7 +41,8 @@ use crate::lifecycle::{ClaudeDriver, internal};
 use crate::live_sessions::{ClaudeRegistryHome, TerminalSession, terminal_session};
 use crate::session::conversation_file::peer_replies::{distribution::measure, read_terminal_turn};
 use crate::session::conversation_file::{
-    ClaudeReceipts, find_claude_conversation_file, find_claude_taken_messages, terminal_page,
+    ClaudeReceipts, find_claude_conversation_file, find_claude_taken_messages, terminal_input,
+    terminal_page,
 };
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::distribution::Request;
@@ -260,6 +261,45 @@ impl TerminalSessionQueries for ClaudeDriver {
         .boxed()
     }
 
+    fn terminal_wait_turn(
+        &self,
+        reference: SessionId,
+        position: sidekicks_provider::driver::import::terminal::TurnPosition,
+    ) -> BoxFuture<'_, Result<Option<TerminalTurn>, DriverError>> {
+        async move {
+            let target = self
+                .terminal_entry(&reference.to_string(), None)
+                .await?
+                .ok_or_else(gone)?;
+            let folder = target.home.config_folder();
+            let turn: Option<String> = if let Some(guest) = &target.guest {
+                guest
+                    .request(TerminalOperation::WaitTurn {
+                        folder: folder.to_owned(),
+                        session: target.native.clone(),
+                        position,
+                    })
+                    .await
+                    .map_err(internal)?
+            } else {
+                crate::session::conversation_file::terminal_wait_turn(
+                    folder,
+                    &target.native,
+                    &position,
+                )
+                .await
+                .map_err(internal)?
+            };
+            Ok(turn.map(|turn| TerminalTurn {
+                reference,
+                provider: crate::DESCRIPTOR.provider_id(),
+                conversation: target.native,
+                turn,
+            }))
+        }
+        .boxed()
+    }
+
     fn wait_for_terminal_turn(
         &self,
         session_id: String,
@@ -271,9 +311,17 @@ impl TerminalSessionQueries for ClaudeDriver {
                 .map(serde_json::from_str::<TerminalTurn>)
                 .transpose()
                 .map_err(internal)?;
-            let Some(target) = self.terminal_entry(&session_id, recorded.as_ref()).await? else {
+            if recorded.as_ref().is_some_and(|record| {
+                record.provider != crate::DESCRIPTOR.provider_id()
+                    || record.reference.text().as_str() != session_id
+            }) {
                 return Err(gone());
-            };
+            }
+            let conversation = recorded.as_ref().map(|record| record.conversation.as_str());
+            let target = self
+                .terminal_entry(&session_id, conversation)
+                .await?
+                .ok_or_else(gone)?;
             let turn_record = recorded.as_ref().map(|record| record.turn.as_str());
             let (end, advanced) = target.turn(turn_record).await?;
             if advanced {
@@ -338,36 +386,62 @@ impl ClaudeDriver {
         let Some(guest) = &target.guest else {
             return terminal_page(folder, &target.native, &request).await;
         };
-        let mut stream = guest
-            .open(TerminalOperation::History {
+        guest_history(
+            guest,
+            TerminalOperation::History {
                 folder: folder.to_owned(),
                 session: target.native,
                 request,
-            })
-            .await
-            .map_err(internal)?;
-        // A single large tool output can exceed one guest frame. Bound the encoded
-        // page by one provider line, allowing JSON escapes and the row metadata.
-        let size = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, stream.read_reply::<usize>())
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
-        if size > 6 * CLAUDE_OUTPUT_LINE_MAX_BYTES + READ_PAGE_MAX_BYTES {
+            },
+        )
+        .await
+    }
+
+    /// An accepted callback may outlive its process. Only its original configuration
+    /// home can supply its input. Fails if the home or conversation cannot be read.
+    pub(crate) async fn terminal_callback(
+        &self,
+        request: TerminalInvocation,
+    ) -> Result<Option<TerminalInput>, DriverError> {
+        let target = self
+            .terminal_entry(&request.reference.to_string(), Some(&request.conversation))
+            .await?
+            .ok_or_else(gone)?;
+        if target
+            .listed
+            .as_ref()
+            .is_some_and(|listed| listed.id != request.conversation || listed.process_id.is_none())
+        {
+            return Ok(None);
+        }
+        let folder = target.home.config_folder();
+        let input = if let Some(guest) = &target.guest {
+            guest_history(
+                guest,
+                TerminalOperation::Invocation {
+                    folder: folder.to_owned(),
+                    request,
+                },
+            )
+            .await?
+        } else {
+            terminal_input(folder, &request).await?
+        };
+        // A running writer may not yet have flushed the invocation.
+        if input.is_none()
+            && target
+                .listed
+                .as_ref()
+                .is_some_and(|entry| !matches!(&entry.activity, StandaloneTerminalActivity::Idle))
+        {
             return Err(internal(std::io::Error::from(
-                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::WouldBlock,
             )));
         }
-        let mut bytes = Vec::new();
-        while bytes.len() < size {
-            let part = stream.read_bytes_reply().await.map_err(internal)?;
-            if part.len() != MAX_FRAME_BYTES.min(size - bytes.len()) {
-                return Err(internal(std::io::Error::from(
-                    std::io::ErrorKind::InvalidData,
-                )));
-            }
-            bytes.extend_from_slice(&part);
-        }
-        serde_json::from_slice(&bytes).map_err(internal)
+        Ok(input.map(|arguments| TerminalInput {
+            name: target.listed.and_then(|listed| listed.name),
+            arguments,
+        }))
     }
 
     /// Compare the current registry socket with the process in the supported listing.
@@ -384,7 +458,7 @@ impl ClaudeDriver {
     async fn terminal_entry(
         &self,
         reference: &str,
-        recorded: Option<&TerminalTurn>,
+        recorded: Option<&str>,
     ) -> Result<Option<TerminalEntry>, DriverError> {
         let _one_read = self.standalone_list.lock().await;
         let homes = terminal_homes(&self.sources).await?;
@@ -401,13 +475,8 @@ impl ClaudeDriver {
         if entries.next().is_some() {
             return Err(gone());
         }
-        let native = if let Some(record) = recorded {
-            if record.provider != crate::DESCRIPTOR.provider_id()
-                || record.reference.text().as_str() != reference
-            {
-                return Err(gone());
-            }
-            record.conversation.clone()
+        let native = if let Some(conversation) = recorded {
+            conversation.to_owned()
         } else if let Some(entry) = &listed {
             entry.id.clone()
         } else {
@@ -491,6 +560,35 @@ impl TerminalEntry {
             .ok_or_else(gone)?;
         read_terminal_turn(&file, turn).await.map_err(internal)
     }
+}
+
+async fn guest_history<T: serde::de::DeserializeOwned>(
+    guest: &GuestTerminal,
+    operation: TerminalOperation,
+) -> Result<T, DriverError> {
+    let mut stream = guest.open(operation).await.map_err(internal)?;
+    // A single large tool output can exceed one guest frame. Bound the encoded
+    // page by one provider line, allowing JSON escapes and the row metadata.
+    let size = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, stream.read_reply::<usize>())
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if size > 6 * CLAUDE_OUTPUT_LINE_MAX_BYTES + READ_PAGE_MAX_BYTES {
+        return Err(internal(std::io::Error::from(
+            std::io::ErrorKind::InvalidData,
+        )));
+    }
+    let mut bytes = Vec::new();
+    while bytes.len() < size {
+        let part = stream.read_bytes_reply().await.map_err(internal)?;
+        if part.len() != MAX_FRAME_BYTES.min(size - bytes.len()) {
+            return Err(internal(std::io::Error::from(
+                std::io::ErrorKind::InvalidData,
+            )));
+        }
+        bytes.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&bytes).map_err(internal)
 }
 
 fn gone() -> DriverError {

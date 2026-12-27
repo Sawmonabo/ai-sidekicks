@@ -53,6 +53,18 @@ pub(crate) struct FirstCheckout {
     pub(crate) fork_tree: Option<WorktreeId>,
 }
 
+impl FirstCheckout {
+    /// Check the original folder, branch and worktree under the receiving delivery hold.
+    pub(crate) async fn check(&self) -> Result<(), SessionSendError> {
+        let disposition = self
+            .folders
+            .disposition(&self.request, self.branch.as_deref(), self.fork_tree)
+            .await
+            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+        require_checkout(self.request.session_id, disposition)
+    }
+}
+
 /// The authorization that must survive until a tool message is handed over or queued.
 pub(crate) struct ToolSender {
     /// An authenticated terminal registration for this handoff, never a claimed sender label.
@@ -160,7 +172,13 @@ pub(crate) fn require_checkout(
 
 /// Check the original route immediately before an independent handoff.
 pub(super) fn require_sender(sender: Option<&ToolSender>) -> Result<(), SessionSendError> {
-    if sender.is_some_and(|sender| sender.cancel.is_canceled()) {
+    require_authorization(sender.map(|sender| &sender.cancel))
+}
+
+pub(super) fn require_authorization(
+    cancel: Option<&AppendCancellation>,
+) -> Result<(), SessionSendError> {
+    if cancel.is_some_and(AppendCancellation::is_canceled) {
         return Err(SessionSendError::Denied);
     }
     Ok(())
@@ -169,16 +187,7 @@ pub(super) fn require_sender(sender: Option<&ToolSender>) -> Result<(), SessionS
 /// Recheck after earlier deliveries and file copies, under the receiver's delivery hold.
 pub(super) async fn admit_sender(sender: Option<&ToolSender>) -> Result<(), SessionSendError> {
     if let Some(checkout) = sender.and_then(|sender| sender.checkout.as_ref()) {
-        let disposition = checkout
-            .folders
-            .disposition(
-                &checkout.request,
-                checkout.branch.as_deref(),
-                checkout.fork_tree,
-            )
-            .await
-            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        require_checkout(checkout.request.session_id, disposition)?;
+        checkout.check().await?;
     }
     require_sender(sender)
 }
@@ -221,6 +230,69 @@ impl SessionMessageService {
             .collect()
     }
 
+    /// Resolve every incoming copy for the selected driver's file tools, including WSL.
+    pub(super) async fn stage_received_files(
+        &self,
+        target: &SessionDirectoryEntry,
+        target_id: SessionId,
+        attachments: &[FilesystemPath],
+        cancel: Option<&AppendCancellation>,
+    ) -> Result<Vec<FilesystemPath>, SessionSendError> {
+        let driver = self.directory.providers.lookup(&target.provider)?;
+        let picture_refusal = driver.picture_refusal();
+        let mut copies = Vec::with_capacity(attachments.len());
+        for file in attachments {
+            require_authorization(cancel)?;
+            let copied = self
+                .staging
+                .copy_for_message(
+                    target_id,
+                    file.as_str().into(),
+                    picture_refusal.as_ref(),
+                    cancel.cloned(),
+                )
+                .await;
+            match copied.map_err(|error| match error {
+                HandlerError::Canceled => SessionSendError::Denied,
+                other => SessionSendError::Staging(other),
+            })? {
+                Ok(summary) => copies.push(summary.artifact_id),
+                Err(cause) => {
+                    return Err(SessionSendError::Refused(format!(
+                        "Not sent: {} · {}.",
+                        file.as_str(),
+                        refusal_words(&cause)
+                    )));
+                }
+            }
+        }
+        let mut attachments = self.files(target_id, copies).await?;
+        let place = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                sidekicks_workspace::working_folder::read_working_folder(reader, &target_id)
+                    .map(|folder| folder.place)
+                    .map_err(|error| SessionSendError::Internal(Box::new(error)))
+            })
+            .await?;
+        if let Some(place) = sidekicks_workspace::wsl::distribution_place(place.as_ref()) {
+            let descriptor = self.directory.providers.descriptor(&target.provider)?;
+            require_authorization(cancel)?;
+            let home =
+                sidekicks_provider::wsl::prepare_home(&self.paths.0, place, descriptor, None)
+                    .await
+                    .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+            for file in &mut attachments {
+                let path = home
+                    .mounted_path(&self.paths.1, Path::new(file.as_str()))
+                    .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+                *file = file_path(&path)?;
+            }
+        }
+        Ok(attachments)
+    }
+
     /// Copy every named file before a provider sees any of them.
     pub(crate) async fn send(
         &self,
@@ -250,58 +322,20 @@ impl SessionMessageService {
                     "The receiving session changed before the files could be copied.".into(),
                 ));
             };
-            let driver = self.directory.providers.lookup(&target.provider)?;
-            let picture_refusal = driver.picture_refusal();
-            let mut copies = Vec::with_capacity(attachments.len());
-            for file in &attachments {
-                require_sender(sender)?;
-                let copied = self
-                    .staging
-                    .copy_for_message(
-                        target_id,
-                        file.as_str().into(),
-                        picture_refusal.as_ref(),
-                        sender.map(|sender| sender.cancel.clone()),
-                    )
-                    .await;
-                match copied.map_err(|error| match error {
-                    HandlerError::Canceled => SessionSendError::Denied,
-                    other => SessionSendError::Staging(other),
-                })? {
-                    Ok(summary) => copies.push(summary.artifact_id),
-                    Err(cause) => {
-                        return Ok(SessionSendAnswer::NotSent(format!(
-                            "Not sent: {} · {}.",
-                            file.as_str(),
-                            refusal_words(&cause)
-                        )));
-                    }
+            attachments = match self
+                .stage_received_files(
+                    target,
+                    target_id,
+                    &attachments,
+                    sender.map(|sender| &sender.cancel),
+                )
+                .await
+            {
+                Err(SessionSendError::Refused(reason)) => {
+                    return Ok(SessionSendAnswer::NotSent(reason));
                 }
-            }
-            attachments = self.files(target_id, copies).await?;
-            let place = self
-                .directory
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    sidekicks_workspace::working_folder::read_working_folder(reader, &target_id)
-                        .map(|folder| folder.place)
-                        .map_err(|error| SessionSendError::Internal(Box::new(error)))
-                })
-                .await?;
-            if let Some(place) = sidekicks_workspace::wsl::distribution_place(place.as_ref()) {
-                let descriptor = self.directory.providers.descriptor(&target.provider)?;
-                require_sender(sender)?;
-                let home =
-                    sidekicks_provider::wsl::prepare_home(&self.paths.0, place, descriptor, None)
-                        .await
-                        .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-                for file in &mut attachments {
-                    let path = home
-                        .mounted_path(&self.paths.1, Path::new(file.as_str()))
-                        .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-                    *file = file_path(&path)?;
-                }
-            }
+                result => result?,
+            };
         }
         require_sender(sender)?;
         let message_id = send.message_id;
@@ -334,7 +368,7 @@ impl SessionMessageService {
     pub(crate) async fn arrive(
         &self,
         target: SessionId,
-        sender: SessionId,
+        sender: MessageSource,
         sender_name: String,
         kind: SessionMessageKind,
         id: QueueItemId,
@@ -359,12 +393,7 @@ impl SessionMessageService {
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             selected_conversation: entry.reference(),
             is_terminal_target: !hosted(entry) && entry.origin.is_typed_in_terminal(),
-            source: MessageSource::peer(
-                sender,
-                listing.entries.iter().any(|entry| {
-                    entry.recipient() == Some(sender) && entry.origin.is_typed_in_terminal()
-                }),
-            ),
+            source: sender,
             run_id: None,
             tool_call_id: None,
             waiting: false,
@@ -382,7 +411,7 @@ impl SessionMessageService {
     pub(super) async fn held_reply(
         &self,
         key: &super::waits::WaitKey,
-        source: SessionId,
+        source: MessageSource,
         name: String,
         body: String,
     ) -> Result<(), SessionSendError> {
@@ -400,12 +429,7 @@ impl SessionMessageService {
             target_name: target.name.clone().unwrap_or_else(|| target.id.clone()),
             selected_conversation: target.reference(),
             is_terminal_target: false,
-            source: MessageSource::peer(
-                source,
-                listing.entries.iter().any(|entry| {
-                    entry.recipient() == Some(source) && entry.origin.is_typed_in_terminal()
-                }),
-            ),
+            source,
             run_id: None,
             tool_call_id: Some(key.1.clone()),
             waiting: false,
@@ -416,7 +440,7 @@ impl SessionMessageService {
             SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(key.0),
                 message_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted message id"),
-                sender: SessionMessageSender::Session(source),
+                sender: context.peer_sender().ok_or(SessionSendError::Denied)?,
                 sender_name: name,
                 attachments: Vec::new(),
                 kind: SessionMessageKind::Answer { body },
@@ -433,11 +457,12 @@ impl SessionMessageService {
         message_id: QueueItemId,
         sender: &SessionMessageSender,
         target: &SessionMessageTarget,
-        terminal_caller: bool,
+        origin: MessageSource,
     ) -> Result<Option<(WireInstant, SessionMessageSent)>, SessionSendError> {
         let Some(source) = sender.session_id() else {
             return Ok(None);
         };
+        let terminal_caller = !matches!(origin, MessageSource::Hosted(_));
         let log = match target {
             SessionMessageTarget::Hosted(id) if terminal_caller => *id,
             SessionMessageTarget::Terminal(_) if terminal_caller => return Ok(None),
@@ -465,7 +490,7 @@ impl SessionMessageService {
         if !same_target
             || send.message_id != message_id.to_string()
             || send.source_session_id != source.text().as_str()
-            || send.sender_origin != MessageSource::peer(source, terminal_caller).origin()
+            || send.sender_origin != origin.origin()
             || send.by_person != matches!(sender, SessionMessageSender::Person(_))
         {
             return Err(SessionSendError::Refused(
@@ -521,7 +546,7 @@ impl SessionMessageService {
                     message_id,
                     &delivery.sender,
                     &delivery.target,
-                    matches!(context.source, MessageSource::Terminal(_)),
+                    context.source,
                 )
                 .await?
         {
@@ -558,14 +583,14 @@ impl SessionMessageService {
     }
 }
 
-fn file_path(path: &Path) -> Result<FilesystemPath, SessionSendError> {
+pub(super) fn file_path(path: &Path) -> Result<FilesystemPath, SessionSendError> {
     FilesystemPath::new(path.to_string_lossy().into_owned())
         .map_err(|error| SessionSendError::Internal(Box::new(error)))
 }
 
 // The first named file the daemon cannot open for reading, by the path as sent; read before any
 // file stages, so one unreadable path stages none.
-async fn first_unreadable(files: &[FilesystemPath]) -> Option<String> {
+pub(super) async fn first_unreadable(files: &[FilesystemPath]) -> Option<String> {
     for file in files {
         if !tokio::fs::metadata(file.as_str())
             .await

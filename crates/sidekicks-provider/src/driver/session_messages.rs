@@ -246,13 +246,18 @@ impl TerminalTurn {
         conversation: &str,
         turn: &str,
     ) -> String {
-        serde_json::to_string(&Self {
+        Self {
             provider,
             reference,
             conversation: conversation.to_owned(),
             turn: turn.to_owned(),
-        })
-        .expect("terminal identifiers serialize")
+        }
+        .as_record()
+    }
+
+    /// Keep the original native selection inside the owning daemon.
+    pub fn as_record(&self) -> String {
+        serde_json::to_string(self).expect("terminal identifiers serialize")
     }
 }
 
@@ -374,6 +379,14 @@ pub trait TerminalSessionQueries {
         message: QueueItemId,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>>;
 
+    /// Resolve a read position within one qualified conversation. The native
+    /// id stays on this computer and may be used only with that same reference.
+    fn terminal_wait_turn(
+        &self,
+        reference: SessionId,
+        position: super::import::terminal::TurnPosition,
+    ) -> BoxFuture<'_, Result<Option<TerminalTurn>, DriverError>>;
+
     /// Reads the given terminal turn or the current one, waiting for its end. A daemon stop
     /// leaves the wait open with no result. A failed provider read fails the call.
     fn wait_for_terminal_turn(
@@ -403,6 +416,14 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
         _message: QueueItemId,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         unreachable!("terminal receipts need a terminal session")
+    }
+
+    fn terminal_wait_turn(
+        &self,
+        _reference: SessionId,
+        _position: super::import::terminal::TurnPosition,
+    ) -> BoxFuture<'_, Result<Option<TerminalTurn>, DriverError>> {
+        unreachable!("terminal waits need a terminal session")
     }
 
     fn wait_for_terminal_turn(

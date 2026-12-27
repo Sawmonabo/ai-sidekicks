@@ -103,10 +103,16 @@ pub(crate) struct OpeningLink<'a> {
     is_open: bool,
 }
 
+enum Cancellation {
+    Explicit(CancellationToken),
+    AlsoOnDrop(CancellationToken),
+}
+
 /// A registered call its caller waits on; dropped while still held, it leaves the client unsent.
 struct PendingCall {
     client: Arc<ClientShared>,
     key: CallKey,
+    cancel: Option<Cancellation>,
 }
 
 impl JsonRpcClient {
@@ -288,7 +294,12 @@ impl JsonRpcClient {
     where
         M: Method + 'static,
     {
-        self.issue_typed::<M>(params, Answer::Call, Some(cancel), None)
+        self.issue_typed::<M>(
+            params,
+            Answer::Call,
+            Some(Cancellation::Explicit(cancel.clone())),
+            None,
+        )
     }
 
     /// Like `call_until`, but fail on a missing or lost connection, even for keyed
@@ -301,7 +312,31 @@ impl JsonRpcClient {
     where
         M: Method + 'static,
     {
-        self.issue_typed::<M>(params, Answer::Current, Some(cancel), None)
+        self.issue_typed::<M>(
+            params,
+            Answer::Current,
+            Some(Cancellation::Explicit(cancel.clone())),
+            None,
+        )
+    }
+
+    /// Like [`Self::call_current`], also request cancellation if the caller drops the
+    /// future. Use for work owned by that wait, such as a temporary session query.
+    /// A sent request still occupies its slot until its answer or link loss.
+    pub fn call_current_cancel_on_drop<M>(
+        &self,
+        params: &M::Params,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M>
+    where
+        M: Method + 'static,
+    {
+        self.issue_typed::<M>(
+            params,
+            Answer::Current,
+            Some(Cancellation::AlsoOnDrop(cancel.clone())),
+            None,
+        )
     }
 
     /// Send a follow-up only to the exact live connection that opened its stream.
@@ -333,7 +368,12 @@ impl JsonRpcClient {
         request: RawRequest,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
-        self.issue(Ok(request), Answer::Call, Some(cancel.clone()), None)
+        self.issue(
+            Ok(request),
+            Answer::Call,
+            Some(Cancellation::Explicit(cancel.clone())),
+            None,
+        )
     }
 
     /// Read from the current responder within the normal call cap. A missing or lost
@@ -343,7 +383,12 @@ impl JsonRpcClient {
         request: RawRequest,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
-        self.issue(Ok(request), Answer::Current, Some(cancel.clone()), None)
+        self.issue(
+            Ok(request),
+            Answer::Current,
+            Some(Cancellation::Explicit(cancel.clone())),
+            None,
+        )
     }
 
     /// Capture the responder for a sequence of lifecycle calls. Fail on a lost link.
@@ -506,10 +551,10 @@ impl JsonRpcClient {
         &self,
         params: &M::Params,
         answer: fn(oneshot::Sender<Result<RawReply, ClientError>>) -> Answer,
-        cancel: Option<&CancellationToken>,
+        cancel: Option<Cancellation>,
         pinned: Option<&Arc<LinkShared>>,
     ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M> {
-        let answer = self.issue(typed_request::<M>(params), answer, cancel.cloned(), pinned);
+        let answer = self.issue(typed_request::<M>(params), answer, cancel, pinned);
         async move { read_reply::<M::Result>(M::DESCRIPTOR.method, answer.await?) }
     }
 
@@ -543,7 +588,7 @@ impl JsonRpcClient {
         &self,
         request: Result<RawRequest, ClientError>,
         answer: fn(oneshot::Sender<Result<T, ClientError>>) -> Answer,
-        cancel: Option<CancellationToken>,
+        cancel: Option<Cancellation>,
         pinned: Option<&Arc<LinkShared>>,
     ) -> impl Future<Output = Result<T, ClientError>> + Send + 'static + use<T>
     where
@@ -557,12 +602,13 @@ impl JsonRpcClient {
             let pending = PendingCall {
                 client: Arc::clone(&self.shared),
                 key,
+                cancel,
             };
             Ok((pending, receiver))
         });
         async move {
             let (pending, receiver) = registered?;
-            pending.answer(receiver, cancel).await
+            pending.answer(receiver).await
         }
     }
 }
@@ -573,9 +619,10 @@ impl PendingCall {
     async fn answer<T>(
         &self,
         mut receiver: oneshot::Receiver<Result<T, ClientError>>,
-        cancel: Option<CancellationToken>,
     ) -> Result<T, ClientError> {
-        if let Some(cancel) = cancel {
+        if let Some(Cancellation::Explicit(cancel) | Cancellation::AlsoOnDrop(cancel)) =
+            &self.cancel
+        {
             tokio::select! {
                 biased;
                 answer = &mut receiver => return received(answer),
@@ -591,7 +638,13 @@ impl PendingCall {
 
 impl Drop for PendingCall {
     fn drop(&mut self) {
-        self.client.withdraw(self.key);
+        if matches!(self.cancel, Some(Cancellation::AlsoOnDrop(_))) {
+            // A current-only call cannot replay. The table already ignores a settled key
+            // and coalesces this with a cancellation sent while the token was being watched.
+            self.client.cancel(self.key);
+        } else {
+            self.client.withdraw(self.key);
+        }
     }
 }
 

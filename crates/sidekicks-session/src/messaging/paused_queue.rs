@@ -49,6 +49,8 @@ pub enum MessageSource {
     Hosted(SessionId),
     /// A provider's own terminal address with no local sending log.
     Terminal(SessionId),
+    /// An authenticated session on another registered machine.
+    Remote(SessionId),
     /// An incoming route with no session, tool or answer address.
     Webhook(SessionWebhookId),
 }
@@ -71,6 +73,7 @@ impl MessageSource {
         Ok(match origin {
             SessionMessageOrigin::Hosted => Self::Hosted(SessionId::new(address)?),
             SessionMessageOrigin::Terminal => Self::Terminal(SessionId::new(address)?),
+            SessionMessageOrigin::Remote => Self::Remote(SessionId::new(address)?),
             SessionMessageOrigin::Webhook => Self::Webhook(SessionWebhookId::new(
                 address.strip_prefix("webhook:").unwrap_or_default(),
             )?),
@@ -82,6 +85,7 @@ impl MessageSource {
         match self {
             Self::Hosted(_) => SessionMessageOrigin::Hosted,
             Self::Terminal(_) => SessionMessageOrigin::Terminal,
+            Self::Remote(_) => SessionMessageOrigin::Remote,
             Self::Webhook(_) => SessionMessageOrigin::Webhook,
         }
     }
@@ -89,7 +93,7 @@ impl MessageSource {
     /// The key stored beside the original delivery event.
     pub fn address(self) -> String {
         match self {
-            Self::Hosted(id) | Self::Terminal(id) => id.to_string(),
+            Self::Hosted(id) | Self::Terminal(id) | Self::Remote(id) => id.to_string(),
             Self::Webhook(id) => format!("webhook:{id}"),
         }
     }
@@ -97,7 +101,7 @@ impl MessageSource {
     /// Only a peer can receive an answer.
     pub fn peer_id(self) -> Option<SessionId> {
         match self {
-            Self::Hosted(id) | Self::Terminal(id) => Some(id),
+            Self::Hosted(id) | Self::Terminal(id) | Self::Remote(id) => Some(id),
             Self::Webhook(_) => None,
         }
     }

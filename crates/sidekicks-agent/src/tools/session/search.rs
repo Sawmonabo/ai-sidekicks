@@ -3,21 +3,14 @@
 
 use std::fmt;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use sidekicks_contracts::project::{PROJECT_NAME_MAX_LEN, ProjectName};
 use sidekicks_contracts::session::links::SessionLinkKind;
-use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
-use sidekicks_contracts::session::search::SESSION_SEARCH_QUERY_MAX_LEN;
-use sidekicks_contracts::tag::Tag;
-use sidekicks_contracts::wire::text::FreeFormText;
+pub use sidekicks_contracts::session::peer::discovery::{
+    HitPreview, Relevance, SessionSearchArguments,
+};
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::list::SessionListLine;
-use crate::tools::session::{
-    PAGE_CURSOR_MAX_LEN, PageCursor, SessionReference, ToolDescription, more_trailer,
-    require_one_of, text_field,
-};
+use crate::tools::session::{ToolDescription, more_trailer};
 
 /// How `session_search` is gated: it only reads what the calling session may already read.
 pub const GATE: CallbackToolGate = CallbackToolGate::Read;
@@ -34,153 +27,12 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
            of query, related_to, group or tag.",
 };
 
-/// The members of which a search names at least one.
-const SEARCH_SUBJECTS: &[&str] = &["query", "related_to", "group", "tag"];
-
 /// The result when no session matches the search.
 pub const NO_MATCHES: &str = "No sessions match.";
 
 /// Where the results place a session that belongs to no project.
 pub const NO_PROJECT: &str = "No project";
 
-/// `session_search`'s arguments. A search names words, a related session, a group or a tag.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[garde(custom(|arguments: &Self, (): &()| arguments.names_a_subject()))]
-#[schemars(transform = require_a_subject)]
-pub struct SessionSearchArguments {
-    /// Words to find.
-    #[schemars(description = text_field(
-        "Words to find. Omit to search by related_to, group or tag alone.",
-        SESSION_SEARCH_QUERY_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<SESSION_SEARCH_QUERY_MAX_LEN>")]
-    pub query: Option<FreeFormText<SESSION_SEARCH_QUERY_MAX_LEN>>,
-    /// A session whose related sessions to return.
-    #[schemars(description = text_field(
-        "A session name or id. Returns sessions related to it (started by it, copied from it, \
-         messaged, asked, mentioned, or linked on purpose), each with its reason.",
-        SESSION_NAME_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "SessionReference")]
-    pub related_to: Option<SessionReference>,
-    /// How closely a related session must be related.
-    #[schemars(
-        description = "With related_to: \"high\", \"medium\" or \"any\". Default \
-                              \"medium\"."
-    )]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "Relevance")]
-    pub relevance: Option<Relevance>,
-    /// Only sessions in this group.
-    #[schemars(description = text_field(
-        "Narrow to this group, tag or project. The group's name:",
-        SESSION_NAME_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<SESSION_NAME_MAX_LEN>")]
-    pub group: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-    /// Only sessions with this tag.
-    #[schemars(description = format!(
-        "Narrow to this group, tag or project. The tag: lowercase, no spaces, \"/\" nests it \
-         (\"billing/stripe\"), at most {SESSION_NAME_MAX_LEN} characters."
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "Tag")]
-    pub tag: Option<Tag>,
-    /// Only sessions in this project.
-    #[schemars(description = text_field(
-        "Narrow to this group, tag or project. The project's name:",
-        PROJECT_NAME_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "ProjectName")]
-    pub project: Option<ProjectName>,
-    /// The next page of the same search.
-    #[schemars(description = text_field(
-        "The next_cursor from the previous page of the same search. Keep the other fields \
-         unchanged.",
-        PAGE_CURSOR_MAX_LEN,
-    ))]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    #[schemars(with = "PageCursor")]
-    pub cursor: Option<PageCursor>,
-}
-
-impl SessionSearchArguments {
-    /// Refuses a search that names no words, related session, group or tag.
-    fn names_a_subject(&self) -> garde::Result {
-        let names_a_subject = self.query.is_some()
-            || self.related_to.is_some()
-            || self.group.is_some()
-            || self.tag.is_some();
-        if names_a_subject {
-            Ok(())
-        } else {
-            Err(garde::Error::new(
-                "a search names words (query), a related session (related_to), a group or a tag",
-            ))
-        }
-    }
-}
-
-/// How closely a related session must be related to be returned.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Relevance {
-    /// Only the closest relations.
-    High,
-    /// Close and middling relations.
-    #[default]
-    Medium,
-    /// Every relation.
-    Any,
-}
-
-impl Relevance {
-    /// Whether a related session whose strongest link is of `kind` is close enough: `high` takes
-    /// a copy, a start and a link the person made, `medium` messages too, `any` every link.
-    pub fn admits(self, kind: SessionLinkKind) -> bool {
-        match kind {
-            SessionLinkKind::CopiedFrom | SessionLinkKind::Started | SessionLinkKind::Related => {
-                true
-            }
-            SessionLinkKind::Messaged => matches!(self, Self::Medium | Self::Any),
-            SessionLinkKind::Asked | SessionLinkKind::Mentioned => matches!(self, Self::Any),
-        }
-    }
-}
 /// One page of search results, grouped project, then session group, then session, each group and
 /// project placed by its best session's score.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,15 +82,6 @@ pub struct SessionHit {
     pub reason: Option<String>,
 }
 
-/// One match in a session's text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HitPreview {
-    /// The hit's id, which `session_read`'s `around` takes.
-    pub id: String,
-    /// The text around the match.
-    pub preview: String,
-}
-
 /// Why a session is related to the one a search names, from their strongest link: its `kind`,
 /// whether the named session is the link's source, and on a `messaged` link how many messages
 /// the two traded.
@@ -278,7 +121,12 @@ impl SessionHit {
         let detail = indent + 2;
         lines.push(format!("{:indent$}{}", "", self.line));
         if let Some(hit) = &self.hit {
-            lines.push(format!("{:detail$}hit {}: {}", "", hit.id, hit.preview));
+            lines.push(format!(
+                "{:detail$}hit {}: {}",
+                "",
+                hit.id.as_str(),
+                hit.preview.as_str()
+            ));
         }
         if let Some(reason) = &self.reason {
             lines.push(format!("{:detail$}related: {reason}", ""));
@@ -308,8 +156,4 @@ impl fmt::Display for SessionSearchResults {
         }
         formatter.write_str(&lines.join("\n"))
     }
-}
-/// States in the schema that a search names at least one of its subjects.
-fn require_a_subject(schema: &mut schemars::Schema) {
-    require_one_of(schema, SEARCH_SUBJECTS);
 }

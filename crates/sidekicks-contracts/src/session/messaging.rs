@@ -28,6 +28,8 @@ pub enum SessionMessageOrigin {
     Hosted,
     /// A peer in a terminal.
     Terminal,
+    /// A session whose address is scoped to another registered computer.
+    Remote,
     /// A session-specific subscription without a reply route.
     Webhook,
 }

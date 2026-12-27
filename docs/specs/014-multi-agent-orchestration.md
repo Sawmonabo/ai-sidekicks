@@ -432,10 +432,8 @@ Rename, archive, unarchive, pin or unpin a session; add or remove tags; link it 
 {"session": "tax-fix", "archived": true}
 {"session": "this", "add_tags": ["billing/stripe"], "link": "stripe-webhook"}
 
-"this" means the session you are in. Name at least one change.
+"this" means the session you are in. Name at least one change. Both ends of a link must be on the same computer.
 ```
-
-Fields:
 
 - `session`: `A session name or id, or "this".`
 - `name` (optional): `The new name.`
@@ -451,15 +449,16 @@ Put sessions in a named group of their project, take them out, rename a group or
 {"group": "auth work", "add": ["login refactor", "token rotation", "this"]}
 {"group": "auth work", "rename_to": "auth"}
 
-Ungrouping archives nothing; its sessions go back loose. Name at least one of add, remove, rename_to or delete.
+Ungrouping archives nothing. Its sessions go back loose. Name at least one of add, remove, rename_to or delete. To choose a project without moving a session, use project_session.
 ```
 
-Fields:
+All named sessions must belong to one project on one computer. The project comes from the named sessions, or from the caller when none are named. `project_session` selects the project even for a rename or deletion.
 
 - `group`: `The group's name in the project.`
+- `project_session` (optional): `A session name or id to select its project without moving it, or "this".`
 - `add`, `remove` (optional): `Session names or ids; "this" means the session you are in.`
 - `rename_to` (optional): `The new name.`
-- `delete` (optional): `true ungroups every session in it, and comes with nothing else.`
+- `delete` (optional): `true ungroups all its sessions. Use alone or with project_session.`
 
 Result: `auth work · 2 sessions added.`
 

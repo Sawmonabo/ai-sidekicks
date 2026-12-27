@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::transcript::whole_patch::{
     OMITTED_PATCHES_PAYLOAD_KEY, PATCH_OUTPUT_PAYLOAD_KEY,
@@ -15,6 +16,27 @@ use crate::driver::contract::error::DriverError;
 /// Maximum text a session read serves at once. An individual larger row is
 /// returned alone for the line reader to slice and search.
 pub const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
+
+/// A private pointer to one admitted callback. Never accepted from a session read or cursor.
+#[derive(Serialize, Deserialize)]
+pub struct TerminalInvocation {
+    /// Qualified by provider, execution place, home and native conversation.
+    pub reference: SessionId,
+    /// Native id to verify against that reference, even after the terminal closes.
+    pub conversation: String,
+    /// Exact id supplied to the callback by the provider.
+    pub call: ToolCallId,
+    /// The registered tool's name, before provider-specific spelling.
+    pub tool: String,
+}
+
+/// One matched tool input, with the caller's display label when still registered.
+pub struct TerminalInput {
+    /// Only for presentation, never for resolving an address.
+    pub name: Option<String>,
+    /// The original JSON arguments. No surrounding transcript or shell history.
+    pub arguments: Box<serde_json::value::RawValue>,
+}
 
 /// One read of a previously resolved terminal conversation.
 #[derive(Serialize, Deserialize)]
@@ -52,7 +74,8 @@ impl TurnPosition {
     }
 }
 
-fn turn_key(native: &str) -> String {
+/// Non-disclosing continuation used by terminal pages and waits on the same turn.
+pub fn turn_key(native: &str) -> String {
     blake3::hash(native.as_bytes()).to_hex().to_string()
 }
 

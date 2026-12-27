@@ -373,6 +373,16 @@ pub(crate) async fn read_codex_turn(
     thread_id: &str,
     turn_id: &str,
 ) -> Result<Option<CodexListedTurn>, CodexError> {
+    find_listed_turn(connection, thread_id, |id, _| id == turn_id).await
+}
+
+/// Match native or opaque turn identities without loading items.
+pub(crate) async fn find_listed_turn(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    matches: impl Fn(&str, u64) -> bool,
+) -> Result<Option<CodexListedTurn>, CodexError> {
+    let mut ordinal = 0;
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     loop {
@@ -389,7 +399,10 @@ pub(crate) async fn read_codex_turn(
             return Ok(None);
         };
         let mut turns = page.data.into_iter().filter_map(read_listed_turn);
-        if let Some(turn) = turns.find(|turn| turn.id == turn_id) {
+        if let Some(turn) = turns.find(|turn| {
+            ordinal += 1;
+            matches(&turn.id, ordinal)
+        }) {
             return Ok(Some(turn));
         }
         cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;

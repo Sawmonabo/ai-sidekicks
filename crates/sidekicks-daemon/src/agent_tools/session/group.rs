@@ -1,7 +1,6 @@
 //! A group name is local to its sessions' project. Resolve the whole list before moving anyone.
 
 use rusqlite::OptionalExtension as _;
-use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_agent::tools::session::group::{SessionGroupArguments, SessionGroupResult};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::session::groups::{
@@ -11,30 +10,25 @@ use sidekicks_contracts::session::groups::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_workspace::project::records::session_project_sql;
 
-use super::{
-    CallerReference, SessionDirectoryListing, SessionToolExecutor, ToolResult, tool_error,
-};
+use super::remote::Authority;
+use super::{SessionDirectoryEntry, SessionToolExecutor, ToolResult, tool_error};
 use crate::agent_tools::AgentToolError;
 
 impl SessionToolExecutor {
     /// Applies the requested operations in the project of the named sessions, else the caller's.
-    pub(in crate::agent_tools) async fn group(
+    pub(super) async fn group_selected(
         &self,
-        call: &CallbackToolInvocation,
-        listing: &SessionDirectoryListing,
-        request: SessionGroupArguments,
+        authority: &Authority<'_>,
+        request: SessionGroupArguments<&SessionDirectoryEntry>,
     ) -> ToolResult {
-        let resolve = |references: Option<Vec<SessionReference>>| {
+        let resolve = |references: Option<Vec<&SessionDirectoryEntry>>| {
             let mut ids = Vec::new();
             for reference in references.unwrap_or_default() {
-                let id = listing
-                    .resolve(call, &reference, CallerReference::ThisNamesCaller)?
-                    .hosted_id()?;
+                let id = reference.hosted_id()?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -50,13 +44,18 @@ impl SessionToolExecutor {
         }
         let mut sessions = add.clone();
         sessions.extend(&remove);
+        if let Some(selector) = request.project_session {
+            sessions.push(selector.hosted_id()?);
+        }
         if sessions.is_empty() {
-            if call.terminal.is_some() {
-                return Err(AgentToolError::Refused(
-                    "Name a session of the project.".into(),
-                ));
+            match authority {
+                Authority::Tool(call) if call.terminal.is_none() => sessions.push(call.session_id),
+                _ => {
+                    return Err(AgentToolError::Refused(
+                        "Name a session of the project.".into(),
+                    ));
+                }
             }
-            sessions.push(call.session_id);
         }
         let group = request.group.as_str().to_owned();
         let (existing, members) = self.group_members(sessions, &group).await?;
@@ -64,7 +63,7 @@ impl SessionToolExecutor {
         let id = match existing {
             Some(id) => id,
             None if !add.is_empty() => {
-                super::acting_level(call)?;
+                authority.check()?;
                 groups
                     .create(&SessionGroupCreateRequest {
                         session_id: add[0],
@@ -81,7 +80,7 @@ impl SessionToolExecutor {
             }
         };
         if request.delete == Some(true) {
-            super::acting_level(call)?;
+            authority.check()?;
             let count = groups
                 .ungroup(&SessionGroupUngroupRequest { group_id: id })
                 .await
@@ -91,7 +90,7 @@ impl SessionToolExecutor {
         let mut results = Vec::new();
         let group = if let Some(name) = request.rename_to {
             let to = name.as_str().to_owned();
-            super::acting_level(call)?;
+            authority.check()?;
             groups
                 .rename(&SessionGroupRenameRequest { group_id: id, name })
                 .await
@@ -111,7 +110,7 @@ impl SessionToolExecutor {
         let created = usize::from(existing.is_none());
         let mut count = created;
         for &session_id in add.iter().skip(created) {
-            super::acting_level(call)?;
+            authority.check()?;
             let moved = groups
                 .move_session(&SessionGroupMoveRequest {
                     session_id,
@@ -134,7 +133,7 @@ impl SessionToolExecutor {
             let mut count = 0;
             for &session_id in &remove {
                 if members.contains(&session_id) {
-                    super::acting_level(call)?;
+                    authority.check()?;
                     groups
                         .remove_member(session_id, id)
                         .await
@@ -155,12 +154,12 @@ impl SessionToolExecutor {
     /// Places a new session in a group of its project, making the group if needed.
     pub(super) async fn file_session(
         &self,
-        call: &CallbackToolInvocation,
+        authority: &Authority<'_>,
         session_id: SessionId,
         name: FreeFormText<SESSION_NAME_MAX_LEN>,
     ) -> ToolResult<()> {
         let (existing, _) = self.group_members(vec![session_id], name.as_str()).await?;
-        super::acting_level(call)?;
+        authority.check()?;
         match existing {
             Some(id) => {
                 self.actions

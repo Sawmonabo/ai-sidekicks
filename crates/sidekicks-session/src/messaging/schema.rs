@@ -1,7 +1,7 @@
 //! The messaging part of the daemon's schema: the exchanges between pairs of sessions, the
 //! paused messages, pending delivery notes, waits and reminders.
 //! Each is daemon state its own writes keep, never a projection of the log, and no table holds a
-//! message's words, which stay in the sending session's own events. No table refers to `sessions`:
+//! hosted message's words, which stay in the session's own events. No table refers to `sessions`:
 //! the purge deletes a session's rows before its directory row.
 
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -86,6 +86,24 @@ CREATE TABLE session_paused_message_queue (
 ) STRICT;
 
 CREATE INDEX idx_paused_messages_source ON session_paused_message_queue(source_session_id);
+
+-- One id on both computers. Hosted messages retain their original session event.
+-- An external terminal has no local session log. Retain only its state and turn key.
+CREATE TABLE session_peer_deliveries (
+  sequence       INTEGER PRIMARY KEY,
+  message_id     TEXT NOT NULL UNIQUE,
+  session_id     TEXT NOT NULL,
+  -- Only an unresolved peer start has no recipient. Never drain or report it as sent.
+  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding)) OR
+                   (binding IS NULL AND attempted = 1 AND finished = 1
+                     AND terminal_state IS NULL AND terminal_turn IS NULL)),
+  terminal_state TEXT,
+  terminal_turn  TEXT,
+  attempted      INTEGER NOT NULL DEFAULT 0 CHECK (attempted IN (0, 1)),
+  finished       INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1))
+) STRICT;
+CREATE INDEX idx_peer_deliveries_open ON session_peer_deliveries(sequence) WHERE finished = 0;
+CREATE INDEX idx_peer_deliveries_session ON session_peer_deliveries(session_id);
 
 -- The provider can finish a send after a restart. Only open sends need a lookup, and both
 -- their contents and the last observed state are already in the originating session log.

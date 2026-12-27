@@ -4,6 +4,7 @@
 
 use std::error::Error;
 
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackWrite};
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -63,24 +64,40 @@ where
     F: Future<Output = Result<T, AgentToolError>> + Send + 'static,
 {
     session::acting_level(call)?;
-    let abandoned = CancellationToken::new();
-    let _caller = abandoned.clone().drop_guard();
-    let standing = call.standing.clone().map(|standing| {
-        let abandoned = abandoned.clone();
-        standing.requiring(move || !abandoned.is_cancelled())
-    });
-    let session = call.session_id;
-    tokio::spawn(async move {
-        let result = CallbackWrite::Action
+    let standing = call.standing.clone();
+    settle(Some(call.session_id), move |abandoned| async move {
+        let standing = standing.map(|standing| {
+            let abandoned = abandoned.clone();
+            standing.requiring(move || !abandoned.is_cancelled())
+        });
+        CallbackWrite::Action
             .submit(standing.as_ref(), |cancel| {
                 submit(cancel.unwrap_or_else(|| abandoned.clone().into()))
             })
-            .await;
+            .await
+    })
+    .await
+}
+
+// A peer owns no local calling session. Its own live grant joins this same
+// cancellation boundary before making an irreversible change to the workspace.
+async fn settle<T, F>(
+    session: Option<SessionId>,
+    submit: impl FnOnce(CancellationToken) -> F + Send + 'static,
+) -> Result<T, AgentToolError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, AgentToolError>> + Send + 'static,
+{
+    let abandoned = CancellationToken::new();
+    let _caller = abandoned.clone().drop_guard();
+    tokio::spawn(async move {
+        let result = submit(abandoned.clone()).await;
         if abandoned.is_cancelled()
             && let Err(error @ (AgentToolError::Failed(_) | AgentToolError::Refused(_))) = &result
         {
             tracing::error!(
-                session_id = %session,
+                session_id = session.as_ref().map(tracing::field::display),
                 error = error as &(dyn std::error::Error + 'static),
                 "a tool action failed after its caller disconnected"
             );

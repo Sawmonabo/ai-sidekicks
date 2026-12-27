@@ -46,7 +46,7 @@ pub(crate) use identity::resolve_session_reference;
 use identity::{Conversation, ConversationHome, join_conversations};
 
 /// The word `session_update` and `session_group` read as the calling session.
-const THIS_SESSION: &str = "this";
+pub(crate) const THIS_SESSION: &str = "this";
 
 /// Where the shared-name refusal places a session that belongs to no project: a chat, or a session
 /// typed in a terminal whose provider names no folder.

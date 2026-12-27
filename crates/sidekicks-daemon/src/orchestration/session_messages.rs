@@ -44,6 +44,7 @@ pub(crate) mod interrupt;
 mod notes;
 mod ownership;
 pub(crate) mod paused;
+pub(crate) mod peers;
 mod recovery;
 mod reminders;
 pub(crate) mod send;
@@ -80,6 +81,7 @@ pub(crate) struct SessionMessageService {
     /// Ends outstanding message work when the daemon shuts down.
     pub(crate) stop: CancellationToken,
     staging: Arc<StagedAttachmentStore>,
+    pipeline: Arc<sidekicks_artifact::validation::ArtifactPipeline>,
     attachments: Arc<dyn AttachmentResolver>,
     paths: (sidekicks_platforms::Spawner, std::path::PathBuf),
     alarm: ArmedInstant,
@@ -119,6 +121,7 @@ impl SessionMessageService {
             stop,
             paths,
             staging: Arc::clone(&artifacts.staged_attachments),
+            pipeline: Arc::clone(&artifacts.pipeline),
             attachments: artifacts.attachments.clone(),
             appender: Arc::clone(&session.appender),
             list_feed: Arc::clone(&session.list_feed),
@@ -205,6 +208,14 @@ impl SessionMessageService {
         if !self.record_state(&change, receiver_run_id).await? {
             return Ok(());
         }
+        // The authenticated source computer consumes this answer via the
+        // delivery receipt. Its scoped id is never a local reply address.
+        if matches!(
+            context.source,
+            sidekicks_session::messaging::paused_queue::MessageSource::Remote(_)
+        ) {
+            return Ok(());
+        }
         if context.waiting && change.state == SessionMessageState::Delivered {
             self.follow_delivery(&change.message_id, context, change.turn_record.clone())
                 .await?;
@@ -225,7 +236,10 @@ impl SessionMessageService {
         };
         self.arrive(
             sender,
-            context.target_session_id,
+            sidekicks_session::messaging::paused_queue::MessageSource::peer(
+                context.target_session_id,
+                context.is_terminal_target,
+            ),
             context.target_name.clone(),
             SessionMessageKind::Answer { body },
             sidekicks_contracts::run::queue::QueueItemId::try_from(

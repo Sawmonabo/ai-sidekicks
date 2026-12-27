@@ -209,6 +209,18 @@ impl SessionMessageService {
         let receipt = interventions
             .apply_intervention(request, actor.clone(), scope)
             .await?;
+        if receipt.applied_interrupt.is_some()
+            && let Some(target) = &target
+        {
+            let _sender = if target.peer.is_none() {
+                Some(self.deliveries.acquire(target.session).await)
+            } else {
+                None
+            };
+            self.cancel_outbound(target.session, Some(target.run.run_id))
+                .await
+                .map_err(handler_error)?;
+        }
         if let Some(id) = receipt.applied_interrupt
             && let Some(LeadTarget {
                 session,
@@ -322,6 +334,9 @@ impl SessionMessageService {
             )
             .await;
         let run = lead.as_ref().ok().copied().flatten();
+        if lead.is_ok() {
+            self.cancel_outbound(session, None).await?;
+        }
         let mut outcomes = vec![interrupt_outcome(session, lead.err())];
         for peer in peers {
             let session_id = peer.exchange.peer_session_id;
@@ -534,6 +549,8 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let held = self.held_messages(session, None).await?;
         self.cancel_calls(session);
+        self.cancel_outbound(session, None).await?;
+        self.states.forget_remote_owner(session);
         self.discard(held, Vec::new(), Some(session), "The session was deleted.")
             .await
     }
@@ -587,9 +604,30 @@ impl SessionMessageService {
         reason: &str,
     ) -> Result<(), SessionSendError> {
         for message in &held {
+            let received = if matches!(message.source, MessageSource::Remote(_)) {
+                let id =
+                    sidekicks_contracts::run::queue::QueueItemId::new(&message.send.message_id)
+                        .map_err(|e| SessionSendError::Internal(Box::new(e)))?;
+                self.delivery(id)
+                    .await?
+                    .is_some_and(|row| !row.binding.outgoing && !row.finished)
+            } else {
+                false
+            };
             if message.send.state == SessionMessageState::Delivered {
                 // A turn we interrupt may have already read the message. End only the reply.
                 if let Some((_, options)) = events.first_mut() {
+                    if received {
+                        options.transactional_prelude.push(
+                            sidekicks_session::messaging::peers::progress(
+                                &message.send.message_id,
+                                true,
+                                None,
+                                None,
+                            )
+                            .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
+                        );
+                    }
                     options
                         .transactional_prelude
                         .push(delivered_statement(message));
@@ -608,6 +646,11 @@ impl SessionMessageService {
                 options
                     .transactional_prelude
                     .push(delivered_statement(message));
+                if received {
+                    options
+                        .transactional_prelude
+                        .push(super::peers::progress(&send)?);
+                }
                 if sender {
                     options.transactional_prelude.extend(Self::sender_notice(
                         &context,
@@ -623,6 +666,12 @@ impl SessionMessageService {
                 .append_together(events)
                 .await
                 .map_err(SessionEventAppendError::from)?;
+        }
+        if held
+            .iter()
+            .any(|item| matches!(item.source, MessageSource::Remote(_)))
+        {
+            self.receipt_changed();
         }
         for message in held {
             let context = SendContext::restored(message.source, &message.send);

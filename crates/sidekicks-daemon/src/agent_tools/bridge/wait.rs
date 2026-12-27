@@ -323,7 +323,7 @@ impl AgentBridge {
             } else if structured {
                 read_run_structured_output(&snapshot, &session, run, bound)?
             } else {
-                read_run_final_message(&snapshot, &session, run, bound)?
+                read_run_final_message(&snapshot, &session, run, None, bound)?
             };
             snapshot.commit()?;
             Ok(Some((state, output, failure, actor, structured)))

@@ -9,8 +9,16 @@ use crate::method::methods;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 
+pub mod ask;
+pub mod discovery;
+pub mod files;
 pub mod list;
+pub mod organize;
 pub mod read;
+pub mod send;
+pub mod start;
+pub mod stop;
+pub mod wait;
 
 /// The record and the provider conversation it represented at selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -126,6 +134,83 @@ methods! {
             result: SessionPeerAnswer,
             refusals: [MachinePermissionDenied],
         },
+        /// Ask a read-only copy on the computer owning the selected session.
+        SessionPeerAsk = mutation "session.peer.ask" {
+            mutating: true,
+            params: ask::SessionPeerAskRequest,
+            result: SessionPeerAnswer,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Search only sessions hosted on the authenticated owner.
+        SessionPeerSearch = query "session.peer.search" {
+            mutating: false,
+            params: discovery::SessionPeerSearchRequest,
+            result: discovery::SessionPeerSearchResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Report this owner's available session settings.
+        SessionPeerOptions = query "session.peer.options" {
+            mutating: false,
+            params: crate::method_descriptor::EmptyPayload,
+            result: discovery::SessionPeerOptionsResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Update a hosted session after resolving every affected link.
+        SessionPeerUpdate = mutation "session.peer.update" {
+            mutating: true,
+            params: organize::SessionPeerUpdateRequest,
+            result: SessionPeerAnswer,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Organize hosted sessions in a single project on the owner.
+        SessionPeerGroup = mutation "session.peer.group" {
+            mutating: true,
+            params: organize::SessionPeerGroupRequest,
+            result: SessionPeerAnswer,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Create one session on the destination with its checked local settings.
+        SessionPeerStart = mutation "session.peer.start" {
+            mutating: true,
+            params: start::SessionPeerStartRequest,
+            result: start::SessionPeerStartResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Interrupt only a current turn the calling session opened.
+        SessionPeerStop = mutation "session.peer.stop" {
+            mutating: true,
+            params: stop::SessionPeerStopRequest,
+            result: SessionPeerAnswer,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Observe the turn selected on the session's owner.
+        SessionPeerWait = query "session.peer.wait" {
+            mutating: false,
+            params: wait::PeerWaitRequest,
+            result: wait::PeerWaitResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Stage a chunk for one exact delivery and its receiving computer.
+        SessionPeerFileWrite = mutation "session.peer.file.write" {
+            mutating: true,
+            params: files::PeerFileWrite,
+            result: crate::artifacts::ingest::ArtifactIngestWriteResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Reserve one delivery before putting it on a local provider route.
+        SessionPeerSend = mutation "session.peer.send" {
+            mutating: true,
+            params: send::PeerMessage,
+            result: send::PeerReceipt,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Reconcile the original delivery, optionally waiting for its next change.
+        SessionPeerReceipt = query "session.peer.receipt" {
+            mutating: false,
+            params: send::PeerReceiptRequest,
+            result: send::PeerReceipt,
+            refusals: [MachinePermissionDenied],
+        },
     ];
 }
 
@@ -139,11 +224,36 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<read::Include>(),
         Definition::read::<read::SessionReadArguments>(),
         Definition::read::<PeerTarget>(),
+        Definition::read::<ask::SessionPeerAskRequest>(),
+        Definition::read::<discovery::Relevance>(),
+        Definition::read::<discovery::SessionSearchArguments>(),
+        Definition::read::<discovery::HitPreview>(),
+        Definition::read::<discovery::PeerHit>(),
+        Definition::read::<discovery::SessionPeerSearchRequest>(),
+        Definition::read::<discovery::SessionPeerSearchResponse>(),
+        Definition::read::<discovery::SessionPeerOptionsResponse>(),
+        Definition::read::<organize::SessionPeerUpdateRequest>(),
+        Definition::read::<organize::SessionPeerGroupRequest>(),
+        Definition::read::<start::PeerOpening>(),
+        Definition::read::<start::StartSettings>(),
+        Definition::read::<start::SessionPeerStartRequest>(),
+        Definition::read::<start::SessionPeerStartResponse>(),
+        Definition::read::<stop::PeerTurn>(),
+        Definition::read::<stop::SessionPeerStopRequest>(),
+        Definition::read::<wait::PeerWaitTurn>(),
+        Definition::read::<wait::PeerWaitRequest>(),
+        Definition::read::<wait::PeerWaitResponse>(),
+        Definition::read::<files::PeerFile>(),
+        Definition::read::<files::PeerFileWrite>(),
         Definition::read::<ReportedSession>(),
         Definition::read::<SessionPeerListRequest>(),
         Definition::read::<SessionPeerListResponse>(),
         Definition::read::<SessionPeerReadRequest>(),
         Definition::read::<SessionPeerAnswer>(),
+        Definition::read::<send::PeerRoute>(),
+        Definition::read::<send::PeerMessage>(),
+        Definition::read::<send::PeerReceiptRequest>(),
+        Definition::read::<send::PeerReceipt>(),
     ],
     constants: &[],
     method_tables: &[&SESSION_PEER_METHOD_DESCRIPTORS],

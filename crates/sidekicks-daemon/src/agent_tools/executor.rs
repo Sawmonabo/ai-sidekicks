@@ -26,7 +26,7 @@ use crate::agent_tools::session::list::{SessionLineReads, list_sessions};
 use crate::agent_tools::session::options::list_session_options;
 use crate::agent_tools::session::read::output::LineCursorKey;
 use crate::agent_tools::session::read::read_session;
-use crate::agent_tools::session::search::{SessionSearchSources, search_sessions};
+use crate::agent_tools::session::search::search_sessions;
 use crate::agent_tools::session::{SessionActions, acting_level};
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::orchestration::session_messages::states::StopOrigins;
@@ -252,14 +252,7 @@ impl SessionToolExecutor {
                 .await;
         }
         if name == options::DESCRIPTION.name {
-            return list_session_options(
-                &self.pool,
-                &self.branches,
-                &self.providers,
-                &self.actions.forks.creation,
-                row,
-            )
-            .await;
+            return list_session_options(self, call, row).await;
         }
         if name == list::DESCRIPTION.name {
             let arguments = arguments_of(arguments)?;
@@ -275,14 +268,7 @@ impl SessionToolExecutor {
             .await;
         }
         if name == search::DESCRIPTION.name {
-            let sources = SessionSearchSources {
-                directory: &self.directory,
-                line_reads: &self.line_reads,
-                providers: &self.providers,
-                index: &self.index,
-                related: &self.related,
-            };
-            return search_sessions(&sources, caller, arguments_of(arguments)?, row).await;
+            return search_sessions(self, call, arguments_of(arguments)?, row).await;
         }
         if name == read::DESCRIPTION.name {
             let arguments = arguments_of(arguments)?;

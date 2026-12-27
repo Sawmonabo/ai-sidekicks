@@ -1,14 +1,20 @@
 //! Wait forms are chosen by the caller's driver. All targets use the same durable store.
 
+use std::collections::HashSet;
+
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use sidekicks_agent::tools::session::remind::{SessionRemindArguments, SessionRemindResult};
 use sidekicks_agent::tools::session::wait::{SessionWaitArguments, not_waiting_self};
+use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::session_messages::{AwaitedSession, SessionWaitWording};
 use sidekicks_session::messaging::waits::WaitTarget;
 
+use super::remote::discovery::{Choice, unavailable, until_lost};
 use super::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
@@ -22,6 +28,16 @@ pub(super) struct WaitingCall {
     pub(super) ticket: WaitTicket,
 }
 
+pub(super) fn wake_id() -> QueueItemId {
+    QueueItemId::try_from(sidekicks_contracts::wire::id::mint_uuid_v7()).expect("a minted wake id")
+}
+
+#[derive(Clone, Copy)]
+enum Selected<'a> {
+    Local(&'a SessionDirectoryEntry),
+    Peer(&'a Choice),
+}
+
 impl SessionDirectoryEntry {
     /// Keep the exact terminal provider, as it may be temporarily absent on restart.
     pub(super) fn wait_target(
@@ -32,8 +48,9 @@ impl SessionDirectoryEntry {
     ) -> ToolResult<WaitTarget> {
         Ok(WaitTarget {
             caller_run: call.terminal.is_none().then_some(call.run_id),
-            wake_id: QueueItemId::try_from(sidekicks_contracts::wire::id::mint_uuid_v7())
-                .expect("a minted wake id"),
+            wake_id: wake_id(),
+            remote: None,
+            result: None,
             session_id: self.session_id()?,
             name: self.label(),
             terminal_provider: self
@@ -80,19 +97,52 @@ impl SessionToolExecutor {
                 },
             );
         };
-        let mut targets = Vec::new();
+        let reports = self.reports(call).await?;
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
         for reference in references {
-            let entry =
-                listing.resolve(call, &reference, CallerReference::Refused(not_waiting_self))?;
-            let target = entry.wait_target(call, None, false)?;
-            if !targets
-                .iter()
-                .any(|other: &WaitTarget| other.session_id == target.session_id)
-            {
-                targets.push(target);
+            let (id, target) = if let Some(choice) = reports.resolve(listing, &reference)? {
+                (
+                    SessionId::new(&choice.session.line.id).map_err(AgentToolError::failed)?,
+                    Selected::Peer(choice),
+                )
+            } else {
+                let entry = listing.resolve(
+                    call,
+                    &reference,
+                    CallerReference::Refused(not_waiting_self),
+                )?;
+                (entry.session_id()?, Selected::Local(entry))
+            };
+            if seen.insert(id) {
+                selected.push((id, target));
             }
         }
+        let lookups = stream::iter(selected.iter().copied())
+            .map(|(id, target)| async move {
+                match target {
+                    Selected::Local(entry) => entry.wait_target(call, None, false),
+                    Selected::Peer(choice) => choice.wait_target(call, id).await,
+                }
+            })
+            .buffered(MAX_CALLS_IN_FLIGHT)
+            .try_collect::<Vec<_>>();
+        let targets = tokio::select! {
+            biased;
+            () = until_lost(call.standing.as_ref()) => {
+                return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into()));
+            }
+            targets = lookups => targets?,
+        };
+        if selected
+            .iter()
+            .any(|(_, target)| matches!(target, Selected::Peer(choice) if !choice.current()))
+        {
+            return Err(unavailable());
+        }
         let waiting = self.begin_wait(call, &targets).await?;
+        // The durable observers now own only the connections they use.
+        drop(reports);
         self.wait_answer(waiting).await
     }
 

@@ -6,43 +6,34 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::params;
+use sidekicks_agent::tools::session::PageCursor;
 use sidekicks_agent::tools::session::search::{
     GroupHits, HitPreview, NO_MATCHES, NO_PROJECT, ProjectHitEntry, ProjectHits, SessionHit,
     SessionSearchArguments, SessionSearchResults, cursor_unknown, relation_words,
 };
+use sidekicks_contracts::jsonrpc::page::fits_one_page;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
-    SessionSearchCursor, SessionSearchRequest, SessionSearchResponse,
+    SessionSearchCursor, SessionSearchLimit, SessionSearchRequest, SessionSearchResponse,
 };
+use sidekicks_contracts::session::peer::PeerTarget;
+use sidekicks_contracts::session::search::SESSION_SEARCH_PAGE_LIMIT_MAX;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_session::related::ranking::SessionRelatedRanking;
-use sidekicks_session::search::index::live::LiveIndex;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::agent_tools::AgentToolError;
-use crate::agent_tools::session::list::{
-    ListedSession, ListedSessions, SessionLineReads, read_listed_sessions,
-};
+use crate::agent_tools::session::list::{ListedSession, ListedSessions, read_listed_sessions};
 use crate::orchestration::session_directory::{
-    CallerReference, SessionDirectory, resolve_session_reference,
+    CallerReference, SessionDirectory, SessionDirectoryListing, resolve_session_reference,
 };
 
-/// What `session_search` reads beside the directory: the index and the related lists.
-pub(crate) struct SessionSearchSources<'sources> {
-    /// The session directory.
-    pub(crate) directory: &'sources SessionDirectory,
-    /// The read of each listed session's facts.
-    pub(crate) line_reads: &'sources SessionLineReads,
-    /// The drivers, which name each session's provider.
-    pub(crate) providers: &'sources ProviderRegistry,
-    /// The search index the person's own search box reads.
-    pub(crate) index: &'sources LiveIndex,
-    /// Each session's ranked related list.
-    pub(crate) related: &'sources SessionRelatedRanking,
-}
+use super::{
+    SessionToolExecutor, ToolResult,
+    remote::discovery::{self, Choice},
+};
 
 // One session found, before it is grouped: its id, its best hit and why it is related.
 struct Found {
@@ -55,36 +46,170 @@ struct Found {
 /// Refuses a `related_to` the directory does not resolve and a cursor that continues no held
 /// search, in the text the model reads; fails as a read fails.
 pub(crate) async fn search_sessions(
-    sources: &SessionSearchSources<'_>,
-    caller: &SessionId,
+    executor: &SessionToolExecutor,
+    call: &CallbackToolInvocation,
     arguments: SessionSearchArguments,
     row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
-) -> Result<String, AgentToolError> {
+) -> ToolResult {
+    tokio::select! {
+        biased;
+        () = discovery::until_lost(call.standing.as_ref()) => Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
+        result = combined(executor, call, arguments, row) => result,
+    }
+}
+
+enum Source<'a> {
+    Local(Option<SessionId>),
+    Peer(&'a [Choice], Option<PeerTarget>),
+}
+
+async fn combined(
+    executor: &SessionToolExecutor,
+    call: &CallbackToolInvocation,
+    mut arguments: SessionSearchArguments,
+    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+) -> ToolResult {
+    let caller = call.session_id;
     let ListedSessions {
         sessions: listed,
         unread,
     } = read_listed_sessions(
-        sources.directory,
-        sources.line_reads,
-        sources.providers,
-        Some(caller),
+        &executor.directory,
+        &executor.line_reads,
+        &executor.providers,
+        Some(&caller),
     )
     .await?;
-    let related = match &arguments.related_to {
-        None => None,
-        Some(reference) => {
-            let entries: Vec<_> = listed.iter().map(|session| session.entry.clone()).collect();
-            let target = resolve_session_reference(
-                &entries,
-                &unread,
-                caller,
+    let reports = executor.reports(call).await?;
+    let mut sources = Vec::new();
+    let mut warnings = Vec::new();
+    if let Some(reference) = &arguments.related_to {
+        let listing = SessionDirectoryListing {
+            entries: listed.iter().map(|s| s.entry.clone()).collect(),
+            unread,
+        };
+        if let Some(choice) = reports.resolve(&listing, reference)? {
+            let rows = reports
+                .by_owner()
+                .find(|rows| rows[0].same_owner(choice))
+                .expect("the resolved choice belongs to these reports");
+            sources.push(Source::Peer(rows, Some(choice.session.target)));
+        } else {
+            let entry = resolve_session_reference(
+                &listing.entries,
+                &listing.unread,
+                &caller,
                 reference,
                 CallerReference::AnySession,
             )
             .map_err(AgentToolError::Refused)?;
-            let target = target.hosted_id()?;
+            sources.push(Source::Local(Some(entry.hosted_id()?)));
+        }
+    } else {
+        sources.push(Source::Local(None));
+        sources.extend(reports.by_owner().map(|rows| Source::Peer(rows, None)));
+        warnings.clone_from(&reports.unread);
+    }
+    let cursor = arguments.cursor.take();
+    let scope = scope_of(&arguments, caller, &sources)?;
+    let first = if let Some(cursor) = &cursor {
+        let invalid = || AgentToolError::Refused(cursor_unknown(cursor.as_str()));
+        let (page, inner) = cursor.as_str().split_once(':').ok_or_else(invalid)?;
+        let (prior, index) = page.split_once('.').ok_or_else(invalid)?;
+        let index = index.parse::<usize>().map_err(|_position| invalid())?;
+        if prior != scope || index >= sources.len() || (index == 0 && inner.is_empty()) {
+            return Err(invalid());
+        }
+        if !inner.is_empty() {
+            arguments.cursor =
+                Some(PageCursor::new(inner.to_owned()).map_err(|_cursor| invalid())?);
+        }
+        index
+    } else {
+        0
+    };
+    let mut hits = Vec::new();
+    let mut next_cursor = None;
+    for (index, source) in sources.iter().enumerate().skip(first) {
+        let remaining = SESSION_SEARCH_PAGE_LIMIT_MAX - hits.len();
+        if remaining == 0 {
+            next_cursor = Some(format!("{scope}.{index}:"));
+            break;
+        }
+        let limit =
+            SessionSearchLimit::new(i64::try_from(remaining).expect("a session page fits i64"))
+                .expect("space remains on this page");
+        let next = match source {
+            Source::Local(related) => {
+                let (local, next) =
+                    local_page(executor, &listed, *related, &arguments, limit).await?;
+                hits.extend(local.into_iter().map(|(s, hit)| (s.group.clone(), hit)));
+                next
+            }
+            Source::Peer(rows, related) => {
+                match discovery::peer_page(rows, *related, arguments.clone(), limit).await? {
+                    Some((peer, next)) => {
+                        hits.extend(peer);
+                        next
+                    }
+                    None => {
+                        warnings.push(format!(
+                            "Could not search sessions on {}.",
+                            rows[0].session.line.computer
+                        ));
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(next) = next {
+            next_cursor = Some(format!("{scope}.{index}:{}", next.as_str()));
+            break;
+        }
+        arguments.cursor = None;
+    }
+    if sources
+        .iter()
+        .any(|source| matches!(source, Source::Peer(rows, _) if !rows[0].current()))
+    {
+        return Err(discovery::unavailable());
+    }
+    render(hits, next_cursor, warnings, row)
+}
+
+// The index keeps each machine's snapshot. Bind its cursor to this search and the ordered
+// set of authenticated computers, so an unavailable or replaced computer cannot shift a page.
+fn scope_of(
+    arguments: &SessionSearchArguments,
+    caller: SessionId,
+    sources: &[Source<'_>],
+) -> ToolResult<String> {
+    let owners = sources
+        .iter()
+        .map(|source| match source {
+            Source::Local(target) => (caller, *target, None),
+            Source::Peer(rows, target) => (rows[0].scope(caller), None, *target),
+        })
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&(caller, arguments, owners)).map_err(AgentToolError::failed)?;
+    Ok(blake3::hash(&bytes).to_string())
+}
+
+/// A ranked match retains the owner's record until it can be replaced by its checked line.
+pub(super) type Page<T> = (Vec<(T, SessionHit)>, Option<SessionSearchCursor>);
+
+pub(super) async fn local_page<'a>(
+    executor: &SessionToolExecutor,
+    listed: &'a [ListedSession],
+    related: Option<SessionId>,
+    arguments: &SessionSearchArguments,
+    limit: SessionSearchLimit,
+) -> ToolResult<Page<&'a ListedSession>> {
+    let related = match related {
+        None => None,
+        Some(target) => {
             let relevance = arguments.relevance.unwrap_or_default();
-            let list = sources
+            let list = executor
                 .related
                 .read(target)
                 .await
@@ -117,13 +242,13 @@ pub(crate) async fn search_sessions(
         let request = SessionSearchRequest {
             query: query.clone(),
             after_cursor,
-            limit: None,
+            limit: Some(limit),
         };
-        let response = sources
+        let response = executor
             .index
             .search_sessions(
                 request,
-                Arc::clone(&sources.directory.read_damaged_from_sequence),
+                Arc::clone(&executor.directory.read_damaged_from_sequence),
             )
             .await
             .map_err(|error| match HandlerError::from(error) {
@@ -142,10 +267,9 @@ pub(crate) async fn search_sessions(
         let reasons: Option<HashMap<String, String>> =
             related.map(|related| related.into_iter().collect());
         let (groups, next_cursor) = match response {
-            SessionSearchResponse::Continuing(page) => (
-                page.groups.into_vec(),
-                Some(page.next_cursor.as_str().to_owned()),
-            ),
+            SessionSearchResponse::Continuing(page) => {
+                (page.groups.into_vec(), Some(page.next_cursor))
+            }
             SessionSearchResponse::Terminal(page) => (page.groups, None),
         };
         let found: Vec<Found> = groups
@@ -157,8 +281,8 @@ pub(crate) async fn search_sessions(
                     Some(reasons) => Some(reasons.get(&session_id)?.clone()),
                 };
                 let best = group.hits.as_slice().first().map(|hit| HitPreview {
-                    id: hit.cursor.as_str().to_owned(),
-                    preview: hit.line.as_str().to_owned(),
+                    id: hit.cursor.clone(),
+                    preview: hit.line.clone(),
                 });
                 Some(Found {
                     session_id,
@@ -191,10 +315,18 @@ pub(crate) async fn search_sessions(
     };
     let tagged = match &arguments.tag {
         None => None,
-        Some(tag) => Some(read_tagged_sessions(sources.directory, &fold_name(tag.as_str())).await?),
+        Some(tag) => {
+            Some(read_tagged_sessions(&executor.directory, &fold_name(tag.as_str())).await?)
+        }
     };
-    let group = arguments.group.map(|group| fold_name(group.as_str()));
-    let project = arguments.project.map(|project| fold_name(project.as_str()));
+    let group = arguments
+        .group
+        .as_ref()
+        .map(|group| fold_name(group.as_str()));
+    let project = arguments
+        .project
+        .as_ref()
+        .map(|project| fold_name(project.as_str()));
     let is_named = |name: Option<&str>, wanted: Option<&str>| {
         wanted.is_none_or(|wanted| name.is_some_and(|name| fold_name(name) == wanted))
     };
@@ -202,27 +334,60 @@ pub(crate) async fn search_sessions(
         .iter()
         .map(|session| (session.entry.id.as_str(), session))
         .collect();
-    let hits: Vec<(&ListedSession, SessionHit)> = found
-        .into_iter()
-        .filter_map(|found| {
-            let session = *by_id.get(found.session_id.as_str())?;
-            let is_kept = is_named(session.group.as_deref(), group.as_deref())
-                && is_named(session.entry.project.as_deref(), project.as_deref())
-                && tagged
-                    .as_ref()
-                    .is_none_or(|tagged| tagged.contains(&found.session_id));
-            is_kept.then(|| {
-                (
-                    session,
-                    SessionHit {
-                        line: session.line.clone(),
-                        hit: found.hit,
-                        reason: found.reason,
-                    },
-                )
-            })
+    let mut matches = found.into_iter().filter_map(|found| {
+        let session = *by_id.get(found.session_id.as_str())?;
+        let is_kept = is_named(session.group.as_deref(), group.as_deref())
+            && is_named(session.entry.project.as_deref(), project.as_deref())
+            && tagged
+                .as_ref()
+                .is_none_or(|tagged| tagged.contains(&found.session_id));
+        is_kept.then_some((session, found))
+    });
+    let size = usize::try_from(limit.get()).expect("a page limit is positive");
+    // Tag, group and relation searches have no index snapshot. Continue after the
+    // last matching identity in the same directory or relation order.
+    let position_of =
+        |session: &ListedSession| blake3::hash(session.entry.id.as_bytes()).to_string();
+    if arguments.query.is_none()
+        && let Some(cursor) = &arguments.cursor
+        && !matches.any(|(session, _)| position_of(session) == cursor.as_str())
+    {
+        return Err(AgentToolError::Refused(cursor_unknown(cursor.as_str())));
+    }
+    let mut hits = matches
+        .take(size + 1)
+        .map(|(session, found)| {
+            (
+                session,
+                SessionHit {
+                    line: session.line.clone(),
+                    hit: found.hit,
+                    reason: found.reason,
+                },
+            )
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if arguments.query.is_some() {
+        return Ok((hits, next_cursor));
+    }
+    let next = if hits.len() > size {
+        hits.truncate(size);
+        Some(
+            SessionSearchCursor::new(position_of(hits[size - 1].0))
+                .ok_or_else(|| AgentToolError::Refused("Cannot continue this search.".into()))?,
+        )
+    } else {
+        None
+    };
+    Ok((hits, next))
+}
+
+fn render(
+    hits: Vec<(Option<String>, SessionHit)>,
+    next_cursor: Option<String>,
+    mut warnings: Vec<String>,
+    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+) -> ToolResult {
     if let Some(row) = row {
         super::list::show_sessions(
             row,
@@ -238,14 +403,23 @@ pub(crate) async fn search_sessions(
             }),
         );
     }
-    if hits.is_empty() && next_cursor.is_none() {
+    if hits.is_empty() && next_cursor.is_none() && warnings.is_empty() {
         return Ok(NO_MATCHES.to_owned());
     }
-    Ok(SessionSearchResults {
-        projects: grouped(hits),
-        next_cursor,
+    if !hits.is_empty() || next_cursor.is_some() {
+        warnings.push(
+            SessionSearchResults {
+                projects: grouped(hits),
+                next_cursor,
+            }
+            .to_string(),
+        );
     }
-    .to_string())
+    let words = warnings.join("\n");
+    fits_one_page(&words, &()).map_err(|_budget| {
+        AgentToolError::Refused("Too many matches for one reply. Narrow the search.".into())
+    })?;
+    Ok(words)
 }
 
 // A tag and its descendants. In the index's binary order '0' immediately follows '/',
@@ -273,11 +447,11 @@ async fn read_tagged_sessions(
 
 // The hits, best first, under their projects and session groups, each project and group placed
 // where its best session is.
-fn grouped(hits: Vec<(&ListedSession, SessionHit)>) -> Vec<ProjectHits> {
+fn grouped(hits: Vec<(Option<String>, SessionHit)>) -> Vec<ProjectHits> {
     let mut projects: Vec<ProjectHits> = Vec::new();
-    for (session, hit) in hits {
-        let project_name = session
-            .entry
+    for (group_name, hit) in hits {
+        let project_name = hit
+            .line
             .project
             .clone()
             .unwrap_or_else(|| NO_PROJECT.to_owned());
@@ -292,7 +466,7 @@ fn grouped(hits: Vec<(&ListedSession, SessionHit)>) -> Vec<ProjectHits> {
                 projects.len() - 1
             });
         let project = &mut projects[place];
-        let Some(group_name) = &session.group else {
+        let Some(group_name) = &group_name else {
             project
                 .entries
                 .push(ProjectHitEntry::Session(Box::new(hit)));

@@ -2,8 +2,6 @@
 //! sessions: the rules every session holds, the errors every tool shares, and each tool's
 //! description, arguments and result, all twelve here, one file each.
 
-use schemars::Schema;
-use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -85,16 +83,6 @@ pub(crate) fn permission_level_words(level: PermissionLevel) -> &'static str {
         PermissionLevel::Sandboxed => "Sandboxed",
         PermissionLevel::Yolo => "YOLO",
     }
-}
-
-/// States in `schema` that an object holds at least one of `members`, the schema's twin of a
-/// garde rule asking for one of them.
-pub(crate) fn require_one_of(schema: &mut Schema, members: &[&str]) {
-    let arms: Vec<Value> = members
-        .iter()
-        .map(|member| json!({ "type": "object", "required": [member] }))
-        .collect();
-    schema.insert("anyOf".into(), Value::Array(arms));
 }
 
 /// The line a paged result ends with when there is more to read.

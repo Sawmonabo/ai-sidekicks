@@ -52,6 +52,10 @@ pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions
 #[derive(Clone, Copy)]
 pub(super) enum Progress<'a> {
     Initial(&'a [WriteStatement]),
+    Peer(
+        &'a [WriteStatement],
+        &'a sidekicks_store::events::log_service::admission::AppendCancellation,
+    ),
     Pending(&'a ToolSender),
     Continued(&'a HeldMessage),
     Reading(&'a str),
@@ -339,7 +343,7 @@ impl SessionMessageService {
         })
     }
 
-    async fn hand_over(
+    pub(super) async fn hand_over(
         &self,
         mut delivery: SessionMessageDelivery,
         context: &SendContext,
@@ -373,6 +377,12 @@ impl SessionMessageService {
             );
         }
         let driver = self.directory.providers.lookup(&entry.provider)?;
+        if matches!(context.source, MessageSource::Remote(_))
+            && matches!(delivery.kind, SessionMessageKind::Message { .. })
+        {
+            self.check_remote_handoff(context, delivery.message_id)
+                .await?;
+        }
         admit_sender(sender).await?;
         let id = delivery.message_id;
         let result = driver.deliver_session_message(delivery).await?;
@@ -417,6 +427,16 @@ impl SessionMessageService {
             })
             .await?;
         let Some((event_id, mut send)) = pending else {
+            if matches!(context.source, MessageSource::Remote(_))
+                && context.is_terminal_target
+                && let Ok(id) = QueueItemId::new(&change.message_id)
+                && self
+                    .delivery(id)
+                    .await?
+                    .is_some_and(|row| !row.binding.outgoing && row.binding.terminal)
+            {
+                return self.record_remote_terminal(change).await;
+            }
             // A reply still in flight when an exchange was interrupted cannot restart it.
             return Ok(
                 matches!(context.source, MessageSource::Terminal(_)) && context.is_terminal_target
@@ -460,7 +480,10 @@ impl SessionMessageService {
         }
         let source = context.source.peer_id();
         let target = context.target_session_id;
-        let initial = matches!(progress, Progress::Initial(_) | Progress::Pending(_));
+        let initial = matches!(
+            progress,
+            Progress::Initial(_) | Progress::Pending(_) | Progress::Peer(..)
+        );
         let arrival = (!initial
             && !context.is_terminal_target
             && matches!(
@@ -497,7 +520,10 @@ impl SessionMessageService {
             already_recorded,
         )?;
         let Some((envelope, options)) = events.first_mut() else {
-            if matches!(context.source, MessageSource::Webhook(_)) {
+            if matches!(context.source, MessageSource::Webhook(_))
+                || matches!(context.source, MessageSource::Remote(_))
+                    && matches!(send.content, Some(SessionMessageKind::Message { .. }))
+            {
                 return Err(SessionSendError::Denied);
             }
             if matches!(context.source, MessageSource::Terminal(_))
@@ -548,7 +574,7 @@ impl SessionMessageService {
             );
         }
         let event_id = match progress {
-            Progress::Initial(receipt) => {
+            Progress::Initial(receipt) | Progress::Peer(receipt, _) => {
                 writes.extend_from_slice(receipt);
                 envelope.id.as_str()
             }
@@ -582,6 +608,15 @@ impl SessionMessageService {
         }
         // Transfer the attempt count before removing the previous receipt.
         writes.push(open_send_statement(&send, event_id, envelope.id.as_str()));
+        if matches!(context.source, MessageSource::Remote(_))
+            && !initial
+            && matches!(
+                send.content,
+                None | Some(SessionMessageKind::Message { .. })
+            )
+        {
+            writes.push(super::peers::progress(&send)?);
+        }
         if let Progress::Continued(held) = progress {
             writes.push(delivered_statement(held));
         }
@@ -625,6 +660,9 @@ impl SessionMessageService {
         if let Progress::Pending(tool) = progress {
             events[0].1.cancel_before_queue = Some(tool.cancel.clone());
         }
+        if let Progress::Peer(_, cancel) = progress {
+            events[0].1.cancel_before_queue = Some(cancel.clone());
+        }
         self.log
             .append_together(events)
             .await
@@ -633,6 +671,9 @@ impl SessionMessageService {
                 other => SessionSendError::Event(other.into()),
             })?;
         self.list_feed.refresh(source.into_iter().chain([target]));
+        if matches!(context.source, MessageSource::Remote(_)) {
+            self.receipt_changed();
+        }
         if sender {
             if matches!(progress, Progress::Continued(_))
                 && matches!(

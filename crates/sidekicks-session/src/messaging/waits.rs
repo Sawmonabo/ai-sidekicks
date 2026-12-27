@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use rusqlite::{Row, named_params};
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionWaitEnd;
+use sidekicks_contracts::session::peer::PeerTarget;
+use sidekicks_contracts::session::peer::wait::PeerWaitResponse;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -62,6 +66,20 @@ const DELETE_CALL_SQL: &str =
           AND registered.caller_run=COALESCE(@callerRun,'')
           AND json_extract(registered.target,'$.wake_id')=@wake)";
 
+/// A standalone wait never sends a message. Retain the owner's verified
+/// identity and turn here instead of inventing a delivery to track it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWait {
+    /// The receiving computer.
+    pub machine: MachineId,
+    /// The account and both authenticated keys at selection.
+    pub pin: String,
+    /// The owner's unscoped session identity.
+    pub target: PeerTarget,
+    /// Either an immediate outcome or the exact turn to continue observing.
+    pub selection: PeerWaitResponse,
+}
+
 /// The session a wait follows, kept even if its entry disappears while the service is away.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitTarget {
@@ -75,6 +93,10 @@ pub struct WaitTarget {
     pub name: String,
     /// A terminal conversation must be read from its provider across a restart.
     pub terminal_provider: Option<ProviderId>,
+    /// A standalone observation on another computer. Sends follow their own receipt.
+    pub remote: Option<PeerWait>,
+    /// Once selected, only this result may be delivered, even on restart.
+    pub result: Option<SessionWaitEnd>,
     /// The message whose turn the caller waits for, absent for a standalone wait.
     pub message_id: Option<QueueItemId>,
     /// Whether this message started a new session.
@@ -181,24 +203,72 @@ impl SessionWaitStore {
         }
     }
 
-    /// Pin the first run observed by a standalone wait across daemon restarts.
-    pub async fn bind_run(
+    /// Keep only the winning result until the caller receives it. The guarded
+    /// update must succeed in the same commit as retiring the other targets.
+    pub fn select(
+        session: SessionId,
+        call: &ToolCallId,
+        target: &WaitTarget,
+        end: &SessionWaitEnd,
+    ) -> Vec<WriteStatement> {
+        let scope = || {
+            vec![
+                text_binding("@session", session.text().as_str()),
+                text_binding("@call", call.as_str()),
+                text_binding("@target", target.session_id.text().as_str()),
+                nullable_text_binding(
+                    "@callerRun",
+                    target.caller_run.map(|id| id.to_string()).as_deref(),
+                ),
+            ]
+        };
+        let mut bindings = scope();
+        bindings.push(text_binding("@wake", target.wake_id.text().as_str()));
+        bindings.push(text_binding(
+            "@result",
+            &serde_json::to_string(end).expect("a wait outcome serializes"),
+        ));
+        vec![
+            WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_waits SET target=json_set(target,'$.result',json(@result))
+                    WHERE session_id=@session AND tool_call_id=@call
+                      AND caller_run=COALESCE(@callerRun,'') AND awaited_session_id=@target
+                      AND json_extract(target,'$.wake_id')=@wake
+                      AND json_extract(target,'$.result') IS NULL",
+                ),
+                bindings: StatementBindings::Named(bindings),
+                expected_row_count: Some(1),
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(
+                    "DELETE FROM session_waits WHERE session_id=@session AND tool_call_id=@call
+                      AND caller_run=COALESCE(@callerRun,'') AND awaited_session_id<>@target",
+                ),
+                bindings: StatementBindings::Named(scope()),
+                expected_row_count: None,
+            },
+        ]
+    }
+
+    /// Pin the first run or provider turn observed across daemon restarts.
+    pub async fn bind_turn(
         &self,
         session: SessionId,
         call: &ToolCallId,
         target: &WaitTarget,
-        run: RunId,
+        turn: &str,
     ) -> Result<(), SessionMessagingError> {
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
-                    "UPDATE session_waits SET turn_record=@run
+                    "UPDATE session_waits SET turn_record=@turn
                 WHERE session_id=@session AND tool_call_id=@call AND awaited_session_id=@target
                   AND caller_run=COALESCE(@callerRun,'') AND json_extract(target,'$.wake_id')=@wake
                   AND turn_record IS NULL",
                 ),
                 bindings: StatementBindings::Named(vec![
-                    text_binding("@run", run.text().as_str()),
+                    text_binding("@turn", turn),
                     text_binding("@session", session.text().as_str()),
                     text_binding("@call", call.as_str()),
                     text_binding("@target", target.session_id.text().as_str()),

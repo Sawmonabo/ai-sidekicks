@@ -237,7 +237,7 @@ impl SessionMessageService {
         Ok(SessionAcknowledgment { session_id })
     }
 
-    fn schedule_delivery(&self, target: SessionId) {
+    pub(super) fn schedule_delivery(&self, target: SessionId) {
         let Some(service) = self.own.upgrade() else {
             return;
         };

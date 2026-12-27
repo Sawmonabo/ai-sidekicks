@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::{SessionToolExecutor, ToolResult, remote::discovery};
 use futures::future::{join_all, try_join_all};
 use sidekicks_agent::tools::session::options::{
     ModelOptions, ProjectOptions, ProviderOptions, SessionOptions,
@@ -11,11 +12,11 @@ use sidekicks_agent::tools::session::options::{
 use sidekicks_contracts::project::ProjectState;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_session::create::SessionCreation;
+use sidekicks_contracts::session::peer::discovery::SessionPeerOptionsResponse;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::machine::local::read_local_machine;
-use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
 use sidekicks_workspace::schema::MountOrigin;
 use strum::VariantArray as _;
 
@@ -32,13 +33,35 @@ struct ProjectRow {
 /// Project, branch or machine read failures stop the call. Catalog failures stay
 /// with their provider so the other options remain usable.
 pub(crate) async fn list_session_options(
-    pool: &DatabaseReadPool,
-    branches: &BranchListReader,
-    providers: &ProviderRegistry,
-    creation: &SessionCreation,
+    executor: &SessionToolExecutor,
+    call: &CallbackToolInvocation,
     row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
-) -> Result<String, AgentToolError> {
-    let project_rows = read_project_rows(pool).await?;
+) -> ToolResult {
+    let machine = read_local_machine(&executor.pool)
+        .await
+        .map_err(AgentToolError::failed)?;
+    let local = local_options(executor, machine.map(|machine| machine.name)).await?;
+    let (words, count) = discovery::all_options(executor, call, local).await?;
+    if let Some(row) = row {
+        row.result = Some(if count == 1 {
+            "1 option".into()
+        } else {
+            format!("{count} options")
+        });
+        row.body = Some(words.clone());
+    }
+    Ok(words)
+}
+
+/// A receiving computer returns its own options only. The source supplies its verified name.
+pub(super) async fn local_options(
+    executor: &SessionToolExecutor,
+    computer: Option<String>,
+) -> ToolResult<SessionPeerOptionsResponse> {
+    let branches = &executor.branches;
+    let providers = &executor.providers;
+    let creation = &executor.actions.forks.creation;
+    let project_rows = read_project_rows(&executor.pool).await?;
     let projects = try_join_all(project_rows.into_iter().map(|project| async move {
         let branch_names = match &project.mount_id {
             None => Vec::new(),
@@ -106,32 +129,23 @@ pub(crate) async fn list_session_options(
         }
     }))
     .await;
-    let machine = read_local_machine(pool)
-        .await
-        .map_err(AgentToolError::failed)?;
     let options = SessionOptions {
         projects,
         providers: provider_options,
         permission_level_names: PermissionLevel::VARIANTS,
-        computers: machine.into_iter().map(|machine| machine.name).collect(),
+        computers: computer.into_iter().collect(),
     };
-    let words = options.to_string();
-    if let Some(row) = row {
-        let count = options.projects.len()
-            + options
-                .providers
-                .iter()
-                .filter(|provider| provider.models.is_ok())
-                .count()
-            + options.computers.len();
-        row.result = Some(if count == 1 {
-            "1 option".into()
-        } else {
-            format!("{count} options")
-        });
-        row.body = Some(words.clone());
-    }
-    Ok(words)
+    let count = options.projects.len()
+        + options
+            .providers
+            .iter()
+            .filter(|provider| provider.models.is_ok())
+            .count()
+        + options.computers.len();
+    Ok(SessionPeerOptionsResponse {
+        count: SafeInt::from_usize(count),
+        words: options.to_string(),
+    })
 }
 
 // The active projects by name, each with its attached folder and its groups, in one read.

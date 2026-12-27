@@ -44,7 +44,7 @@ impl SessionMessageService {
         let from = SessionMessageSender::Person(sender);
         let to = SessionMessageTarget::Hosted(target);
         let (created_at, result) = if let Some(saved) = self
-            .receipt(queue_item_id, &from, &to, false)
+            .receipt(queue_item_id, &from, &to, MessageSource::Hosted(sender))
             .await
             .map_err(send_error)?
         {

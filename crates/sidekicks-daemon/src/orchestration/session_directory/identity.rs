@@ -115,6 +115,14 @@ impl SessionDirectoryEntry {
             .map(|conversation| conversation.reference)
     }
 
+    /// Pair a verified route with the provider's id for a later read from its original home.
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        self.recipient()?;
+        self.conversation
+            .as_ref()
+            .map(|entry| entry.native.as_str())
+    }
+
     /// Where a message can be sent now, which may differ from the app's saved session id.
     pub(crate) fn recipient(&self) -> Option<SessionId> {
         if self.conflicting_owners || self.owner_unverified {
@@ -152,30 +160,37 @@ pub(crate) fn resolve_session_reference<'directory>(
     policy: CallerReference,
 ) -> Result<&'directory SessionDirectoryEntry, String> {
     let reference = reference.as_str();
-    let caller_entry = entries.iter().find(|entry| entry.identifies(caller));
     if let CallerReference::Refused(refusal) = policy
         && reference == caller.text().as_str()
     {
         return Err(refusal(
-            caller_entry
+            entries
+                .iter()
+                .find(|entry| entry.identifies(caller))
                 .and_then(|entry| entry.name.as_deref())
                 .unwrap_or(reference),
         ));
     }
+    let this = matches!(policy, CallerReference::ThisNamesCaller) && reference == THIS_SESSION;
     let mut matches: Vec<_> = entries
         .iter()
-        .filter(|entry| entry.matches_id(reference))
+        .filter(|entry| {
+            if this {
+                entry.identifies(caller)
+            } else {
+                entry.matches_id(reference)
+            }
+        })
         .collect();
     if matches.is_empty() {
-        if matches!(policy, CallerReference::ThisNamesCaller) && reference == THIS_SESSION {
-            matches.push(caller_entry.ok_or_else(|| caller_unlisted(&caller.to_string()))?);
-        } else {
-            matches.extend(entries.iter().filter(|entry| entry.matches_name(reference)));
+        if this {
+            return Err(caller_unlisted(&caller.to_string()));
         }
+        matches.extend(entries.iter().filter(|entry| entry.matches_name(reference)));
     }
     match matches.as_slice() {
         [only] => {
-            if only.id != reference && !unread.is_empty() && only.matches_id(reference) {
+            if !this && only.id != reference && !unread.is_empty() && only.matches_id(reference) {
                 return Err(
                     "The native id may belong to another session. Use its id from session_list."
                         .into(),

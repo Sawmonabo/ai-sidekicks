@@ -1,5 +1,6 @@
 //! The durable head owns ordering until the provider takes it or the service settles it.
 
+use super::super::peers::Admission;
 use super::{Progress, SessionMessageService, SessionSendError, initial_state};
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -7,7 +8,8 @@ use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::contract::error::{DriverError, is_session_turn_in_flight};
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageSender, SessionMessageSent, SessionMessageTarget,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+    SessionMessageTarget,
 };
 use sidekicks_session::messaging::paused_queue::{MessageSource, attempt_statement, next_held};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -57,6 +59,26 @@ impl SessionMessageService {
             };
             let mut send = held.send.clone();
             let webhook = matches!(held.source, MessageSource::Webhook(_));
+            let remote = matches!(held.source, MessageSource::Remote(_));
+            if remote
+                && held.attempts == 0
+                && matches!(delivery.kind, SessionMessageKind::Message { .. })
+            {
+                match self
+                    .remote_admission(&context, delivery.message_id, Admission::Queued)
+                    .await?
+                {
+                    None => break,
+                    Some(true) => {}
+                    Some(false) => {
+                        send.state = SessionMessageState::NotDelivered;
+                        send.reason = Some("Access to the sending computer ended.".into());
+                        self.write_move(send, &context, None, Progress::Continued(&held))
+                            .await?;
+                        continue;
+                    }
+                }
+            }
             if !self
                 .sender_allowed(&context, &send, delivery.message_id)
                 .await?
@@ -101,7 +123,8 @@ impl SessionMessageService {
                         if result.unreadable.is_empty()
                             && result.taken.is_empty()
                             && held.attempts == 1
-                            && !webhook => {}
+                            && !webhook
+                            && !remote => {}
                     Ok(_) => {
                         send.state = SessionMessageState::NotDelivered;
                         send.reason = Some("The provider could not confirm delivery.".to_owned());
@@ -154,7 +177,7 @@ impl SessionMessageService {
                     break;
                 }
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
-                Err(SessionSendError::Driver(DriverError::Unanswered(_))) if webhook => {
+                Err(SessionSendError::Driver(DriverError::Unanswered(_))) if webhook || remote => {
                     // The provider may have taken it. Keep the reservation for a
                     // receipt lookup, never a second dispatch.
                     self.states.close(&send.message_id);

@@ -16,7 +16,7 @@ use sidekicks_platforms::{
     LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, ProcessRecord, Spawner,
     connect_socket, current_user_id,
 };
-use sidekicks_provider::driver::import::terminal::TerminalRead;
+use sidekicks_provider::driver::import::terminal::{TerminalInvocation, TerminalRead};
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::wsl::{GuestRoots, guest_child_process};
 use sidekicks_std::mutex_lock::lock;
@@ -28,7 +28,7 @@ use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
 use crate::live_sessions::{RegistryWatch, conversation_writer, terminal_session};
 use crate::session::conversation_file::{
     find_claude_conversation_file, find_claude_taken_messages, peer_replies, send_history,
-    terminal_page,
+    terminal_input, terminal_page,
 };
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
@@ -92,6 +92,15 @@ pub(crate) enum TerminalOperation {
         /// The message id carried into the conversation.
         message: String,
     },
+    /// Resolve the provider's read position on the original home.
+    WaitTurn {
+        /// Selected configuration home.
+        folder: PathBuf,
+        /// Native conversation id.
+        session: String,
+        /// Selected position in its active transcript.
+        position: sidekicks_provider::driver::import::terminal::TurnPosition,
+    },
     /// Read the specific turn requested, or the latest when not specified.
     Turn {
         /// The terminal's selected configuration home.
@@ -116,6 +125,13 @@ pub(crate) enum TerminalOperation {
         session: String,
         /// The caller's read options.
         request: TerminalRead,
+    },
+    /// Read only the input of an already admitted terminal callback.
+    Invocation {
+        /// The terminal's verified configuration home.
+        folder: PathBuf,
+        /// Original conversation, registered tool and call id.
+        request: TerminalInvocation,
     },
     /// Observe a reply where the transcript lives.
     Transcript(peer_replies::distribution::Request),
@@ -219,6 +235,17 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                         let receipt = find_claude_taken_messages(&file, &[message]).await?;
                         stream.reply(&receipt).await
                     }
+                    TerminalOperation::WaitTurn {
+                        folder,
+                        session,
+                        position,
+                    } => {
+                        let turn = crate::session::conversation_file::terminal_wait_turn(
+                            &folder, &session, &position,
+                        )
+                        .await?;
+                        stream.reply(&turn).await
+                    }
                     TerminalOperation::Turn {
                         folder,
                         session,
@@ -238,12 +265,13 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                         let page = terminal_page(&folder, &session, &request)
                             .await
                             .map_err(io::Error::other)?;
-                        let bytes = serde_json::to_vec(&page)?;
-                        stream.reply(&bytes.len()).await?;
-                        for part in bytes.chunks(wsl::MAX_FRAME_BYTES) {
-                            stream.reply_bytes(part).await?;
-                        }
-                        Ok(())
+                        reply_history(stream, serde_json::to_vec(&page)?).await
+                    }
+                    TerminalOperation::Invocation { folder, request } => {
+                        let input = terminal_input(&folder, &request)
+                            .await
+                            .map_err(io::Error::other)?;
+                        reply_history(stream, serde_json::to_vec(&input)?).await
                     }
                     TerminalOperation::Return { folder, session } => {
                         send_history(&folder, &session, stream).await
@@ -278,6 +306,14 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
             }
         }
     })
+}
+
+async fn reply_history(mut stream: WslStream, bytes: Vec<u8>) -> io::Result<()> {
+    stream.reply(&bytes.len()).await?;
+    for part in bytes.chunks(wsl::MAX_FRAME_BYTES) {
+        stream.reply_bytes(part).await?;
+    }
+    Ok(())
 }
 
 async fn peer(address: &Path) -> io::Result<LocalSocketStream> {

@@ -179,6 +179,24 @@ CREATE TABLE session_paused_message_queue (
 
 CREATE INDEX idx_paused_messages_source ON session_paused_message_queue(source_session_id);
 
+-- One id on both computers. Hosted messages retain their original session event.
+-- An external terminal has no local session log. Retain only its state and turn key.
+CREATE TABLE session_peer_deliveries (
+  sequence       INTEGER PRIMARY KEY,
+  message_id     TEXT NOT NULL UNIQUE,
+  session_id     TEXT NOT NULL,
+  -- Only an unresolved peer start has no recipient. Never drain or report it as sent.
+  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding)) OR
+                   (binding IS NULL AND attempted = 1 AND finished = 1
+                     AND terminal_state IS NULL AND terminal_turn IS NULL)),
+  terminal_state TEXT,
+  terminal_turn  TEXT,
+  attempted      INTEGER NOT NULL DEFAULT 0 CHECK (attempted IN (0, 1)),
+  finished       INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1))
+) STRICT;
+CREATE INDEX idx_peer_deliveries_open ON session_peer_deliveries(sequence) WHERE finished = 0;
+CREATE INDEX idx_peer_deliveries_session ON session_peer_deliveries(session_id);
+
 -- One entry for each send still waiting for a report from its provider. Both its words and
 -- its latest state live in the log. A restart follows the same turn from those two events.
 CREATE TABLE session_open_sends (

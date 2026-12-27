@@ -8,8 +8,10 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
+use sidekicks_contracts::session::peer::stop::PeerTurn;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::ProcessRecord;
 use sidekicks_provider::driver::callback_tool::TerminalCaller;
@@ -18,6 +20,7 @@ use sidekicks_provider::driver::session_messages::{
 };
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use sidekicks_session::messaging::paused_queue::MessageSource;
+use sidekicks_session::messaging::peers::Delivery;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
@@ -127,17 +130,57 @@ impl OpenSend {
         })
     }
 
-    fn sent_by(&self, caller: SessionId, terminal: Option<&TerminalOrigin>) -> bool {
-        self.context.source == MessageSource::peer(caller, terminal.is_some())
-            && self.terminal.as_deref() == terminal
+    fn sent_by(&self, caller: MessageSource, terminal: Option<&TerminalOrigin>) -> bool {
+        self.context.source == caller && self.terminal.as_deref() == terminal
     }
+}
+
+// Only a live owner receipt can identify another computer's opening. A
+// terminal caller must still be the process which made the original send.
+struct RemoteOrigin {
+    owner: SessionId,
+    caller: MessageSource,
+    terminal: Option<TerminalOrigin>,
+    target: SessionId,
+    turn: Option<PeerTurn>,
 }
 
 /// The caller's open starting messages before the first wait for a stop.
 pub(crate) struct StopOrigins {
-    caller: SessionId,
+    caller: MessageSource,
     terminal: Option<TerminalOrigin>,
     messages: HashMap<String, Opening>,
+    remote: HashMap<SessionId, Option<PeerTurn>>,
+}
+
+impl StopOrigins {
+    /// Conflicting observations do not select whichever reply came last.
+    pub(crate) fn remote_turn(&self, target: SessionId) -> Option<PeerTurn> {
+        self.remote.get(&target).copied().flatten()
+    }
+
+    /// The authenticated owner matched this opening to its original receipt.
+    pub(super) fn from_peer(source: SessionId, target: SessionId, turn: Option<PeerTurn>) -> Self {
+        let messages = turn
+            .into_iter()
+            .map(|turn| {
+                (
+                    turn.message_id.to_string(),
+                    Opening {
+                        session: target,
+                        run: turn.run_id,
+                        turn: turn.turn_number,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            caller: MessageSource::Remote(source),
+            terminal: None,
+            messages,
+            remote: HashMap::new(),
+        }
+    }
 }
 
 /// Who opened the selected turn, relative to the caller's original messages.
@@ -171,6 +214,7 @@ pub(super) struct SendMove {
 #[derive(Default)]
 pub(crate) struct SendStates {
     open: Mutex<HashMap<String, OpenSend>>,
+    remote: Mutex<HashMap<QueueItemId, RemoteOrigin>>,
     inbox: Mutex<HashMap<String, InboxReceipt>>,
     chains: Mutex<HashMap<(SessionId, RunId), Vec<String>>>,
 }
@@ -266,6 +310,57 @@ impl SendStates {
             .map(|entry| entry.context.clone())
     }
 
+    /// Keep the local process identity off the wire and out of durable storage.
+    pub(super) fn remember_terminal(&self, row: &Delivery, terminal: &TerminalCaller) {
+        lock(&self.remote).insert(
+            row.binding.route.message_id,
+            RemoteOrigin {
+                owner: row.owner,
+                caller: MessageSource::Terminal(row.local),
+                terminal: Some(terminal.into()),
+                target: row.binding.peer,
+                turn: None,
+            },
+        );
+    }
+
+    /// Only the original sender can authorize a stop. A restarted terminal
+    /// bridge cannot establish that it has the same calling process.
+    pub(super) fn remote_turn(&self, row: &Delivery, turn: PeerTurn) {
+        if turn.message_id != row.binding.route.message_id {
+            return;
+        }
+        let mut remote = lock(&self.remote);
+        if row.binding.terminal {
+            if let Some(entry) = remote.get_mut(&turn.message_id) {
+                entry.turn = Some(turn);
+            }
+        } else {
+            remote.insert(
+                turn.message_id,
+                RemoteOrigin {
+                    owner: row.owner,
+                    caller: MessageSource::Hosted(row.local),
+                    terminal: None,
+                    target: row.binding.peer,
+                    turn: Some(turn),
+                },
+            );
+        }
+    }
+
+    pub(super) fn close_remote(&self, id: QueueItemId) {
+        lock(&self.remote).remove(&id);
+    }
+
+    pub(super) fn forget_remote_owner(&self, session: SessionId) {
+        lock(&self.remote).retain(|_, origin| origin.owner != session);
+    }
+
+    pub(super) fn clear_remote(&self) {
+        lock(&self.remote).clear();
+    }
+
     /// Retain the original message ids. A late send must not become a new stop target.
     pub(crate) fn stop_origins(
         &self,
@@ -273,6 +368,24 @@ impl SendStates {
         terminal: Option<&TerminalCaller>,
     ) -> StopOrigins {
         let terminal = terminal.map(TerminalOrigin::from);
+        let caller = MessageSource::peer(caller, terminal.is_some());
+        let mut remote = HashMap::<SessionId, Option<PeerTurn>>::new();
+        for origin in lock(&self.remote).values() {
+            let Some(turn) = origin.turn else { continue };
+            if origin.caller != caller || origin.terminal != terminal {
+                continue;
+            }
+            remote
+                .entry(origin.target)
+                .and_modify(|known| {
+                    if known.is_some_and(|prior| {
+                        prior.run_id != turn.run_id || prior.turn_number != turn.turn_number
+                    }) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(turn));
+        }
         let messages = self
             .lock()
             .iter()
@@ -283,6 +396,7 @@ impl SendStates {
             caller,
             terminal,
             messages,
+            remote,
         }
     }
 
@@ -308,7 +422,7 @@ impl SendStates {
             if entry.starts() != Some(opening) {
                 continue;
             }
-            if entry.context.source.peer_id() == Some(origins.caller) {
+            if entry.context.source.peer_id() == origins.caller.peer_id() {
                 if entry.sent_by(origins.caller, origins.terminal.as_ref())
                     && origins.messages.get(message) == Some(&opening)
                 {
@@ -513,6 +627,11 @@ impl SendStates {
         let context = entry.context.clone();
         if !entry.message {
             end = None;
+            // A coalesced reply belongs to a single receipt per sender. Keep
+            // the other receipts final without offering the same turn again.
+            if state == State::Replied && matches!(context.source, MessageSource::Remote(_)) {
+                turn = None;
+            }
         }
         let closed = matches!(state, State::Replied | State::Refused | State::NotDelivered)
             || (state == State::Delivered && (!entry.message || joins_turn || turn.is_none()));

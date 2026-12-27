@@ -204,6 +204,15 @@ pub trait ConversationReader: Send + Sync {
         request: terminal::TerminalRead,
     ) -> BoxFuture<'_, Result<Option<terminal::TerminalPage>, DriverError>>;
 
+    /// Recover only the arguments of a previously admitted terminal callback.
+    /// Returns no input for an unsupported or unverified call. Fails on a read error.
+    fn read_terminal_invocation(
+        &self,
+        _request: terminal::TerminalInvocation,
+    ) -> BoxFuture<'_, Result<Option<terminal::TerminalInput>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Read the current list, failing when the provider's own store cannot be listed.
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>>;
 

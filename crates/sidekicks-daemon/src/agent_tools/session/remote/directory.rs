@@ -6,26 +6,38 @@ use std::sync::Arc;
 use futures::{StreamExt as _, stream};
 use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_client::daemon_connection::LINK_REOPEN_WINDOW;
-use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::method::Method;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::peer::list::SessionListState;
 use sidekicks_contracts::session::peer::read::SessionReadArguments;
 use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerList, SessionPeerListRequest, SessionPeerRead,
     SessionPeerReadRequest,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
+use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout_at;
 
 use super::{
-    AgentToolError, RemoteControl, RemoteGrant, SessionToolExecutor, ToolResult, authorized,
+    AgentToolError, Endpoint, RemoteControl, RemoteGrant, SessionToolExecutor, ToolResult,
 };
 use crate::orchestration::session_directory::{SessionDirectoryListing, reported::scoped_id};
 use crate::remote::relay::client::{RemoteClient, State};
 
+pub(super) type Known = std::collections::HashMap<MachineId, (Endpoint, Vec<ReportedSession>)>;
+
+pub(super) struct Destination {
+    pub(super) endpoint: Endpoint,
+    pub(super) grant: RemoteGrant,
+    pub(super) session: ReportedSession,
+}
+
 /// Only for this lookup. Unavailable peers are never represented by local sessions.
 #[derive(Default)]
 pub(crate) struct Reports {
+    offline: Vec<Destination>,
     /// Rows in computer and owner-id order.
     pub(crate) sessions: Vec<Choice>,
     /// Keep lookup failures separate from empty results.
@@ -33,87 +45,127 @@ pub(crate) struct Reports {
 }
 
 /// One reported identity and the exact client that served it.
+#[derive(Clone)]
 pub(crate) struct Choice {
     /// The visible line carries the scoped id instead of an owner's local id.
     pub(crate) session: ReportedSession,
     owner: Arc<Owner>,
 }
 
-struct Owner {
-    grant: RemoteGrant,
-    machine: MachineId,
-    key: [u8; 32],
-    client: Arc<RemoteClient>,
+/// The active session and destinations available to one invocation.
+pub(super) struct Computers {
+    pub(super) grant: RemoteGrant,
+    pub(super) control: Arc<RemoteControl>,
+    pub(super) targets: Vec<Endpoint>,
+}
+
+/// A held connection to one certified computer.
+pub(super) struct Owner {
+    pub(super) grant: RemoteGrant,
+    pub(super) endpoint: Endpoint,
+    pub(super) client: Arc<RemoteClient>,
 }
 
 impl SessionToolExecutor {
+    /// Catalogs and session lists start from the same ordered, signed machine list.
+    pub(super) async fn computers(&self, call: &CallbackToolInvocation) -> Option<Computers> {
+        if call.terminal.is_none() && call.standing.is_none() {
+            return None;
+        }
+        let peers = self.actions.messages.peers.get()?;
+        let grant = peers.grant().await?;
+        let control = peers.control.upgrade()?;
+        let list = grant.active_machines()?;
+        let mut targets = list
+            .machines
+            .iter()
+            .filter_map(|row| Endpoint::of(&grant, &row.machine_id))
+            .collect::<Vec<_>>();
+        targets.sort_by(|a, b| a.machine.as_str().cmp(b.machine.as_str()));
+        Some(Computers {
+            grant,
+            control,
+            targets,
+        })
+    }
+
     /// Avoid network work when signed out, disabled, or without a live caller.
     pub(crate) async fn reports(&self, call: &CallbackToolInvocation) -> ToolResult<Reports> {
-        let Some(peers) = self.actions.messages.peers.get() else {
-            return Ok(Reports::default());
-        };
-        let (Some(account), Some(control)) = (peers.account.upgrade(), peers.control.upgrade())
+        let Some(Computers {
+            grant,
+            control,
+            targets,
+        }) = self.computers(call).await
         else {
             return Ok(Reports::default());
         };
-        let Some(grant) = account.remote_grant().await else {
-            return Ok(Reports::default());
-        };
-        let Some(list) = grant.active_machines() else {
-            return Ok(Reports::default());
-        };
-        if call.terminal.is_none() && call.standing.is_none() {
-            return Ok(Reports::default());
-        }
+        let peers = self
+            .actions
+            .messages
+            .peers
+            .get()
+            .expect("a verified list has a peer service");
         let lost = until_lost(call.standing.as_ref());
         tokio::pin!(lost);
-        let targets = {
-            let current = grant.peers();
-            let trusted = current.borrow();
-            list.machines
-                .iter()
-                .filter(|row| row.remote_control && row.machine_id != grant.identity.machine_id)
-                .filter_map(|row| {
-                    let peer = trusted.get(&PeerId::Machine {
-                        machine_id: row.machine_id.clone(),
-                    })?;
-                    Some((
-                        row.machine_id.clone(),
-                        peer.channel_key(),
-                        peer.name().to_owned(),
-                        row.reachable,
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
         let mut lookups = stream::iter(targets)
-            .map(|(machine, key, name, reachable)| {
+            .map(|computer| {
                 let grant = grant.clone();
                 let control = Arc::clone(&control);
                 async move {
-                    let rows = if reachable {
-                        Owner::list(&control, grant, machine, key, &name).await
-                    } else {
-                        None
+                    let rows = match Owner::open(&control, grant, &computer).await {
+                        Some(owner) => owner.list().await,
+                        None => None,
                     };
-                    (name, rows)
+                    (computer, rows)
                 }
             })
             .buffered(MAX_CALLS_IN_FLIGHT);
         let mut result = Reports::default();
+        lock(&peers.known).retain(|_, (owner, _)| owner.current(&grant));
         loop {
             let next = tokio::select! {
                 biased;
                 () = &mut lost => return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
                 next = lookups.next() => next,
             };
-            let Some((name, rows)) = next else { break };
+            let Some((endpoint, rows)) = next else {
+                break;
+            };
+            if !endpoint.current(&grant) {
+                return Err(unavailable());
+            }
+            let name = &endpoint.name;
             let incomplete = match rows {
                 Some((sessions, incomplete)) => {
+                    let addresses = sessions
+                        .iter()
+                        .map(|choice| {
+                            let mut row = choice.session.clone();
+                            row.line.last_message = None;
+                            row.line.state = SessionListState::NotReachable;
+                            if !row.named {
+                                row.line.name.clone_from(&row.line.id);
+                            }
+                            row
+                        })
+                        .collect();
+                    lock(&peers.known)
+                        .insert(endpoint.machine.clone(), (endpoint.clone(), addresses));
                     result.sessions.extend(sessions);
                     incomplete
                 }
-                None => true,
+                None => {
+                    if let Some((owner, entries)) = lock(&peers.known).get(&endpoint.machine)
+                        && owner.current(&grant)
+                    {
+                        result.offline.extend(entries.iter().map(|row| Destination {
+                            endpoint: endpoint.clone(),
+                            grant: grant.clone(),
+                            session: row.clone(),
+                        }));
+                    }
+                    true
+                }
             };
             if incomplete {
                 result
@@ -121,18 +173,56 @@ impl SessionToolExecutor {
                     .push(format!("Could not list every session on {name}."));
             }
         }
-        if result
-            .sessions
-            .chunk_by(|left, right| Arc::ptr_eq(&left.owner, &right.owner))
-            .any(|group| !group[0].owner.current())
-        {
-            return Err(unavailable());
-        }
+        result.check_owners()?;
         Ok(result)
     }
 }
 
 impl Reports {
+    /// Adjacent rows from one lookup share a single authenticated lease.
+    pub(in crate::agent_tools::session) fn by_owner(&self) -> impl Iterator<Item = &[Choice]> {
+        self.sessions.chunk_by(Choice::same_owner)
+    }
+
+    fn check_owners(&self) -> ToolResult<()> {
+        if self.by_owner().all(|group| group[0].current()) {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+
+    // A stored id, never an old display name, can address a disconnected computer.
+    pub(super) fn destination(
+        self,
+        listing: &SessionDirectoryListing,
+        reference: &SessionReference,
+    ) -> ToolResult<Option<Destination>> {
+        self.check_owners()?;
+        let mut destinations = self.offline;
+        for choice in self.sessions {
+            let owner = &choice.owner;
+            destinations.push(Destination {
+                endpoint: owner.endpoint.clone(),
+                grant: owner.grant.clone(),
+                session: choice.session,
+            });
+        }
+        let selected = listing
+            .reported(
+                reference,
+                &destinations,
+                |entry| (&entry.session.line, entry.session.named),
+                self.unread.is_empty(),
+            )
+            .map_err(AgentToolError::Refused)?;
+        Ok(selected.map(|entry| Destination {
+            endpoint: entry.endpoint.clone(),
+            grant: entry.grant.clone(),
+            session: entry.session.clone(),
+        }))
+    }
+
     /// Resolve a remote match only after checking aliases and collisions locally.
     pub(crate) fn resolve(
         &self,
@@ -150,11 +240,11 @@ impl Reports {
     }
 }
 
-fn unavailable() -> AgentToolError {
+pub(in crate::agent_tools::session) fn unavailable() -> AgentToolError {
     AgentToolError::Refused("This computer is unavailable. List sessions again.".into())
 }
 
-async fn until_lost(standing: Option<&CallbackToolStanding>) {
+pub(in crate::agent_tools::session) async fn until_lost(standing: Option<&CallbackToolStanding>) {
     match standing {
         Some(current) => current.until_lost().await,
         None => std::future::pending().await,
@@ -162,21 +252,22 @@ async fn until_lost(standing: Option<&CallbackToolStanding>) {
 }
 
 impl Owner {
-    fn current(&self) -> bool {
-        authorized(&self.grant, &self.machine, self.key)
+    pub(super) fn current(&self) -> bool {
+        self.endpoint.current(&self.grant)
     }
 
-    async fn list(
+    pub(super) async fn open(
         control: &RemoteControl,
         grant: RemoteGrant,
-        machine: MachineId,
-        key: [u8; 32],
-        name: &str,
-    ) -> Option<(Vec<Choice>, bool)> {
+        computer: &Endpoint,
+    ) -> Option<Arc<Self>> {
+        if !computer.reachable || !computer.current(&grant) {
+            return None;
+        }
         let cancel = grant.stop.child_token();
         let _guard = cancel.clone().drop_guard();
         let client = control
-            .machine_client(&grant, &machine, &cancel)
+            .machine_client(&grant, &computer.machine, &cancel)
             .await
             .ok()?;
         let mut status = client.status.clone();
@@ -199,21 +290,39 @@ impl Owner {
         }
         let owner = Arc::new(Self {
             grant,
-            machine,
-            key,
+            endpoint: computer.clone(),
             client,
         });
+        owner.current().then_some(owner)
+    }
+
+    pub(super) async fn query<M: Method + 'static>(
+        &self,
+        params: &M::Params,
+    ) -> ToolResult<M::Result> {
+        if !self.current() {
+            return Err(unavailable());
+        }
+        // The receiving host still owns any already committed effect.
+        let response = self
+            .client
+            .rpc
+            .call_current_cancel_on_drop::<M>(params, &self.grant.stop)
+            .await
+            .map_err(|_transport| unavailable())?;
+        if !self.current() {
+            return Err(unavailable());
+        }
+        Ok(response)
+    }
+
+    async fn list(self: Arc<Self>) -> Option<(Vec<Choice>, bool)> {
         let mut rows = Vec::new();
         let mut incomplete = false;
         let mut after = None;
         loop {
-            if !owner.current() {
-                return None;
-            }
-            let page = owner
-                .client
-                .rpc
-                .call_current::<SessionPeerList>(&SessionPeerListRequest { after }, &cancel)
+            let page = self
+                .query::<SessionPeerList>(&SessionPeerListRequest { after })
                 .await
                 .ok()?;
             incomplete |= page.incomplete;
@@ -226,16 +335,17 @@ impl Owner {
                     return None;
                 }
                 after = Some(id);
-                let reference = scoped_id(&owner.machine, owner.key, id).to_string();
+                let reference =
+                    scoped_id(&self.endpoint.machine, self.endpoint.key, id).to_string();
                 if !session.named && session.line.name == session.line.id {
                     session.line.name.clone_from(&reference);
                 }
                 session.line.id = reference;
-                session.line.computer = name.to_owned();
+                session.line.computer.clone_from(&self.endpoint.name);
                 session.line.is_calling_session = false;
                 rows.push(Choice {
                     session,
-                    owner: Arc::clone(&owner),
+                    owner: Arc::clone(&self),
                 });
             }
             if !page.more {
@@ -246,33 +356,52 @@ impl Owner {
 }
 
 impl Choice {
+    /// Bind continuation to this exact computer and key without exposing either.
+    pub(in crate::agent_tools::session) fn scope(&self, caller: SessionId) -> SessionId {
+        scoped_id(
+            &self.owner.endpoint.machine,
+            self.owner.endpoint.key,
+            caller,
+        )
+    }
+    /// A single operation on multiple rows needs the very same authenticated lease.
+    pub(in crate::agent_tools::session) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
+    pub(super) fn owner(&self) -> &Arc<Owner> {
+        &self.owner
+    }
+
+    /// The machine and its key must remain current through a call.
+    pub(crate) fn current(&self) -> bool {
+        self.owner.current()
+    }
     /// Pin both the verified computer and the directory entry across the read.
     pub(crate) async fn read(
         &self,
         mut arguments: SessionReadArguments,
         standing: Option<&CallbackToolStanding>,
     ) -> ToolResult {
-        if !self.owner.current() {
-            return Err(unavailable());
-        }
         let target = self.session.target;
         arguments.session =
             SessionReference::new(target.session_id.to_string()).map_err(AgentToolError::failed)?;
-        let cancel = self.owner.grant.stop.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let read = self.owner.client.rpc.call_current::<SessionPeerRead>(
-            &SessionPeerReadRequest { target, arguments },
-            &cancel,
-        );
+        self.answer::<SessionPeerRead>(&SessionPeerReadRequest { target, arguments }, standing)
+            .await
+    }
+
+    /// Use the current owner and caller standing for one answer.
+    pub(super) async fn answer<M: Method<Result = SessionPeerAnswer> + 'static>(
+        &self,
+        request: &M::Params,
+        standing: Option<&CallbackToolStanding>,
+    ) -> ToolResult {
         let result = tokio::select! {
             biased;
             () = until_lost(standing) =>
                 return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
-            result = read => result.map_err(|_|unavailable())?,
+            result = self.owner.query::<M>(request) => result?,
         };
-        if !self.owner.current() {
-            return Err(unavailable());
-        }
         match result {
             SessionPeerAnswer::Answer { words } => Ok(words),
             SessionPeerAnswer::Refused { words } => Err(AgentToolError::Refused(words)),

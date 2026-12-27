@@ -18,6 +18,7 @@ use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessag
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageKind, SessionWaitEnd, SessionWaitWording, TerminalTurn,
 };
@@ -41,6 +42,8 @@ use super::SessionMessageService;
 use super::send::SessionSendError;
 use super::states::{SendContext, SendMove};
 
+mod peer;
+
 pub(super) type WaitKey = (SessionId, ToolCallId, Option<RunId>);
 type WaitResult = Result<SessionWaitWording, SessionSendError>;
 
@@ -63,7 +66,10 @@ pub(super) fn wait_receipt(
     ))
 }
 
-fn delivery_failure(state: SessionMessageState, reason: Option<&str>) -> Option<SessionWaitEnd> {
+pub(super) fn delivery_failure(
+    state: SessionMessageState,
+    reason: Option<&str>,
+) -> Option<SessionWaitEnd> {
     let fallback = match state {
         SessionMessageState::Held => "Messages need the person's approval.",
         SessionMessageState::Refused | SessionMessageState::NotDelivered => {
@@ -286,10 +292,23 @@ impl SessionMessageService {
         received: bool,
     ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
         let session = target.session_id;
+        if let Some(end) = &target.result {
+            return Ok(Some(end.clone()));
+        }
+        if let Some(peer) = &target.remote {
+            return self.observe_peer(session, peer).await;
+        }
         let waiting_for_delivery = target.message_id.is_some() && !received;
         // A refusal can commit just before a crash, removing the open send
         // before this wait had time to consume its result.
         if !received && let Some(message) = target.message_id {
+            // The scoped id cannot be read as a local run. The owner receipt
+            // completes the same registered wait, including after recovery.
+            if self.delivery(message).await?.is_some_and(|row| {
+                row.binding.outgoing && row.local == key.0 && row.binding.peer == session
+            }) {
+                return Ok(None);
+            }
             let sender = key.0;
             let caller = key.2;
             let call = key.1.clone();
@@ -326,41 +345,79 @@ impl SessionMessageService {
                 // The provider will supply the new turn's record when it accepts the send.
                 return Ok(None);
             }
-            if let Some(record) = &turn
-                && !serde_json::from_str::<TerminalTurn>(record)
-                    .is_ok_and(|stored| stored.reference == session && &stored.provider == provider)
-            {
-                return Ok(None);
-            }
-            return Ok(self
-                .directory
-                .providers
-                .lookup(provider)?
-                .wait_for_terminal_turn(session.to_string(), turn)
+            let driver = self.directory.providers.lookup(provider)?;
+            let record = match turn {
+                Some(record)
+                    if serde_json::from_str::<TerminalTurn>(&record).is_ok_and(|stored| {
+                        stored.reference == session && &stored.provider == provider
+                    }) =>
+                {
+                    record
+                }
+                Some(_) => return Ok(Some(SessionWaitEnd::NotFound {})),
+                None => {
+                    let Some(latest) = driver
+                        .terminal_wait_turn(session, TurnPosition::Latest(1))
+                        .await?
+                    else {
+                        return Ok(Some(SessionWaitEnd::Finished {
+                            answer: String::new(),
+                        }));
+                    };
+                    let record = latest.as_record();
+                    self.waits.bind_turn(key.0, &key.1, target, &record).await?;
+                    record
+                }
+            };
+            return Ok(driver
+                .wait_for_terminal_turn(session.to_string(), Some(record))
                 .await?);
         }
-        let mut changed = self.log.change_count(&session);
-        let mut deleted = self.log.change_count(&DAEMON_SCOPE_SENTINEL_SESSION_ID);
-        let mut exact = turn
+        let exact = turn
             .as_deref()
             .map(RunId::new)
             .transpose()
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+        self.observe_hosted(session, exact, waiting_for_delivery, Some((key, target)))
+            .await
+    }
+
+    async fn hosted_outcome(
+        &self,
+        session: SessionId,
+        exact: Option<RunId>,
+        waiting_for_delivery: bool,
+    ) -> Result<(Option<RunId>, Option<SessionWaitEnd>), SessionSendError> {
+        let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                read_outcome(reader, session, bound, exact, waiting_for_delivery)
+            })
+            .await
+    }
+
+    async fn observe_hosted(
+        &self,
+        session: SessionId,
+        mut exact: Option<RunId>,
+        waiting_for_delivery: bool,
+        local: Option<(&WaitKey, &WaitTarget)>,
+    ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
+        let mut changed = self.log.change_count(&session);
+        let mut deleted = self.log.change_count(&DAEMON_SCOPE_SENTINEL_SESSION_ID);
         loop {
-            let bound =
-                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
             let (run, end) = self
-                .directory
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    read_outcome(reader, session, bound, exact, waiting_for_delivery)
-                })
+                .hosted_outcome(session, exact, waiting_for_delivery)
                 .await?;
             if exact.is_none()
                 && !waiting_for_delivery
                 && let Some(id) = run
+                && let Some((key, target)) = local
             {
-                self.waits.bind_run(key.0, &key.1, target, id).await?;
+                self.waits
+                    .bind_turn(key.0, &key.1, target, id.text().as_str())
+                    .await?;
             }
             if end.is_some() {
                 return Ok(end);
@@ -520,6 +577,7 @@ impl SessionMessageService {
         run: RunId,
         target: &WaitTarget,
         end: &SessionWaitEnd,
+        mut prelude: Vec<WriteStatement>,
     ) -> Result<(), SessionSendError> {
         let name = &target.name;
         let standalone = target.message_id.is_none();
@@ -584,11 +642,12 @@ impl SessionMessageService {
             key.0,
             &SessionEvent::SessionToolUpdated(SessionToolUpdate::Call(row)),
         )?;
+        prelude.push(session_exists_statement(&key.0));
         self.appender
             .append(
                 draft,
                 SessionEventLinkage {
-                    transactional_prelude: vec![session_exists_statement(&key.0)],
+                    transactional_prelude: prelude,
                     ..SessionEventLinkage::default()
                 },
             )
@@ -596,7 +655,7 @@ impl SessionMessageService {
         Ok(())
     }
 
-    async fn complete(
+    pub(super) async fn complete(
         &self,
         key: WaitKey,
         target: WaitTarget,
@@ -609,15 +668,42 @@ impl SessionMessageService {
         if self.stop.is_cancelled() {
             return Ok(());
         }
-        if let Some(run) = target.caller_run {
-            self.finish_row(&key, run, &target, &end).await?;
-        }
+        let end = if let Some(saved) = &target.result {
+            saved.clone()
+        } else {
+            let prelude = if pending.held.is_none() {
+                SessionWaitStore::select(key.0, &key.1, &target, &end)
+            } else {
+                Vec::new()
+            };
+            if let Some(run) = target.caller_run {
+                self.finish_row(&key, run, &target, &end, prelude).await?;
+            } else if !prelude.is_empty() {
+                self.writer
+                    .write(prelude)
+                    .await
+                    .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+            }
+            end
+        };
+        let remote = if let Some(id) = target.message_id {
+            self.delivery(id).await?.is_some_and(|row| {
+                row.binding.outgoing && row.binding.peer == target.session_id && row.local == key.0
+            })
+        } else {
+            target.remote.is_some()
+        };
+        let source = if remote {
+            MessageSource::Remote(target.session_id)
+        } else {
+            MessageSource::peer(target.session_id, target.terminal_provider.is_some())
+        };
         let name = target.name;
         if let Some(held) = pending.held {
             if target.message_id.is_some()
                 && let SessionWaitEnd::Finished { answer } = &end
                 && let Err(error) = self
-                    .held_reply(&key, target.session_id, name.clone(), answer.clone())
+                    .held_reply(&key, source, name.clone(), answer.clone())
                     .await
             {
                 let _received = held.send(Err(error));
@@ -636,7 +722,7 @@ impl SessionMessageService {
         } else {
             self.arrive(
                 key.0,
-                target.session_id,
+                source,
                 name,
                 SessionMessageKind::WakeUp(end),
                 target.wake_id,
@@ -666,8 +752,8 @@ pub(super) fn read_outcome(
     }
     let current = if let Some(run_id) = exact {
         RunStateReader::new(reader)
-            .read_run(&run_id)?
-            .filter(|row| row.session_id == session)
+            .read_run_parentage(&run_id)?
+            .filter(|row| row.session_id == session && row.parent_run_id.is_none())
             .map(|row| CurrentLeadRun {
                 run_id,
                 state: row.state,
@@ -689,7 +775,8 @@ pub(super) fn read_outcome(
     };
     let end = match state {
         RunState::Completed => SessionWaitEnd::Finished {
-            answer: read_run_final_message(reader, &session, run_id, bound)?.unwrap_or_default(),
+            answer: read_run_final_message(reader, &session, run_id, None, bound)?
+                .unwrap_or_default(),
         },
         RunState::WaitingForInput | RunState::WaitingForApproval => {
             let what: Option<String> = reader

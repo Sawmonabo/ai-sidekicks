@@ -14,13 +14,17 @@ use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::host_path;
 use sidekicks_provider::driver::contract::account::ProjectSessionHeader;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead};
+use sidekicks_provider::driver::import::terminal::{
+    TerminalInput, TerminalInvocation, TerminalPage, TerminalRead,
+};
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource,
     ImportedConversation, ImportedTurn, ReturnedHistory, StoredConversation,
 };
 use sidekicks_provider::installation::import_places;
+use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_provider::wsl::{GuestHome, account_guest};
 use sidekicks_workspace::wsl::placed_path;
 
@@ -45,6 +49,13 @@ impl ConversationReader for ClaudeDriver {
         request: TerminalRead,
     ) -> BoxFuture<'_, Result<Option<TerminalPage>, DriverError>> {
         Box::pin(self.terminal_history(request))
+    }
+
+    fn read_terminal_invocation(
+        &self,
+        request: TerminalInvocation,
+    ) -> BoxFuture<'_, Result<Option<TerminalInput>, DriverError>> {
+        Box::pin(self.terminal_callback(request))
     }
 
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
@@ -169,6 +180,59 @@ pub(crate) async fn terminal_page(
         .pop()
         .map(|turn| request.page(&first, next.as_deref(), turn))
         .transpose()
+}
+
+/// Find one exact tool use without retaining unrelated calls, messages or tool results.
+/// A repeated id is ambiguous. A damaged or changing record fails the read.
+pub(crate) async fn terminal_input(
+    folder: &Path,
+    request: &TerminalInvocation,
+) -> Result<Option<Box<serde_json::value::RawValue>>, DriverError> {
+    let file = find_claude_conversation_file(folder, &request.conversation)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?;
+    let active = active_chain(&file, None).await.map_err(internal)?;
+    let tool = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &request.tool);
+    let mut seen = false;
+    let mut input = Ok(None);
+    active
+        .visit(&file, |entry, text| {
+            if entry.belongs_to_another_session(&request.conversation) {
+                input = Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+                return ControlFlow::Break(());
+            }
+            if entry.entry_type.as_deref() != Some("assistant")
+                || entry.links.is_compact_summary == Some(true)
+            {
+                return ControlFlow::Continue(());
+            }
+            let frame = match serde_json::from_str::<ClaudeMessageFrame>(text) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    input = Err(internal(error));
+                    return ControlFlow::Break(());
+                }
+            };
+            if frame.is_synthetic() || frame.is_meta() {
+                return ControlFlow::Continue(());
+            }
+            for (id, name, args) in frame.tool_uses() {
+                if id != request.call.as_str() {
+                    continue;
+                }
+                if seen || name != tool || entry.forked_from.is_some() {
+                    input = Ok(None);
+                    return ControlFlow::Break(());
+                }
+                seen = true;
+                input = Ok(args.map(ToOwned::to_owned));
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .map_err(internal)?;
+    input
 }
 
 async fn mapped_turns(

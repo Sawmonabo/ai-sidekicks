@@ -227,9 +227,14 @@ impl WorkflowTurn {
                             };
                             serde_json::from_str(&text)?
                         } else {
-                            let text =
-                                read_run_final_message(reader, &session_id, run_id, read_bound)?
-                                    .ok_or("the completed agent run has no answer")?;
+                            let text = read_run_final_message(
+                                reader,
+                                &session_id,
+                                run_id,
+                                None,
+                                read_bound,
+                            )?
+                            .ok_or("the completed agent run has no answer")?;
                             Value::String(text)
                         };
                         let cost = match step {

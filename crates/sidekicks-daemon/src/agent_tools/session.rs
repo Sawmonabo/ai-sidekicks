@@ -95,12 +95,18 @@ impl SessionDirectoryListing {
 }
 
 impl SessionDirectoryEntry {
-    fn label(&self) -> String {
+    /// The name, preview or id shown on the owning computer.
+    pub(crate) fn label(&self) -> String {
+        self.label_or(&self.id)
+    }
+
+    // A machine peer sees a scoped id in place of this computer's local id.
+    fn label_or(&self, id: &str) -> String {
         self.name
-            .as_ref()
-            .or(self.preview.as_ref())
-            .unwrap_or(&self.id)
-            .clone()
+            .as_deref()
+            .or(self.preview.as_deref())
+            .unwrap_or(id)
+            .to_owned()
     }
 
     fn session_id(&self) -> ToolResult<SessionId> {

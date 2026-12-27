@@ -742,6 +742,17 @@ Both methods use the caller identity and origin supplied by the gateway. A forwa
 | `session.webhooks.list` | List one session's authorized incoming sources and event names | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
 | `session.peer.list` | Read one owner's directory page | [Session tools across computers](./session-peer-payloads.md) | Machine only |
 | `session.peer.read` | Read one verified conversation page | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.ask` | Ask a read-only copy on the owner | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.search` | Search one owner's sessions | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.options` | Read one owner's session choices | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.update` | Update one hosted session and its local links | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.group` | Organize sessions in one project | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.start` | Create a session using the owner's settings | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.stop` | Stop a turn the caller's message opened | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.wait` | Follow a selected turn on its owner | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.file.write` | Stage a file chunk for one message | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.send` | Submit one addressed message | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.receipt` | Follow the original delivery | [Session tools across computers](./session-peer-payloads.md) | Machine only |
 | `session.webhooks.create` | Allow a source on one conversation and return its token once | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
 | `session.webhooks.revoke` | Remove that source's grant and withdraw its unsent events | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
 | event `session.pendingWorkingFolder.changed` | The working-folder move a session holds for its run's end, each time it changes, as `session.read`'s `pendingWorkingFolder` reads it: the worktree chip's `<current> → <target> when this run ends` and the switcher row's `switching when this run ends` on every window | [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md), [Spec-008](../../specs/008-worktree-lifecycle-and-execution-modes.md) | [Plan-007](../../plans/007-worktree-lifecycle-and-execution-modes.md) |
