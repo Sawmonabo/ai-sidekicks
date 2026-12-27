@@ -26,7 +26,9 @@ import { WorkflowEditor } from "./WorkflowEditor.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
 
 /** Open the latest saved version and its durable draft, or the single new-workflow draft. */
-export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
+export function WorkflowBuilder(
+  props: BuilderLocation & { readonly loading: React.JSX.Element | null },
+): React.JSX.Element | null {
   const { bridge, clock } = props.sources;
   const definitionId = props.definitionId as WorkflowDefinitionId | undefined;
   const [copy] = useState(props.copy);
@@ -78,6 +80,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   useEffect(() => {
     if (gone) missing();
   }, [gone, missing]);
+  const { loading } = props;
   if (gone) return <LoadingNotice clock={clock} title="Loading workflows…" />;
   if (opened !== undefined)
     return (
@@ -113,7 +116,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
     catalog.state.kind !== "loaded" ||
     (copy !== undefined && pinned.read.kind !== "read")
   )
-    return <LoadingNotice clock={clock} title="Loading workflow…" />;
+    return loading;
   const { saved, held } = initial.state.value;
   const kinds = catalog.state.value.kinds;
   const stale =
@@ -151,7 +154,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   const document = source?.document ?? draft?.document ?? saved?.document ?? blankWorkflow();
   const next: EditorStart = {
     saved,
-    document: withLayout(document, kinds),
+    ...withLayout(document, kinds),
     kinds,
     keepDraft: choice !== undefined || usingCopy,
     restoredVersion: source?.versionNumber ?? draft?.restoredVersionNumber,
@@ -194,7 +197,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
     );
   }
   setOpened(next);
-  return <LoadingNotice clock={clock} title="Loading workflow…" />;
+  return loading;
 }
 
 interface CopyRun {

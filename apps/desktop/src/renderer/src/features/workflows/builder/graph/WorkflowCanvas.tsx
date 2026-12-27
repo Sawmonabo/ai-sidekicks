@@ -47,6 +47,8 @@ import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-vi
 import type { PartialExecution } from "../../hooks/useWorkflowStart.js";
 import { nodeKindWords } from "../../words.js";
 import { workflowNodes } from "../../canvas/nodes.js";
+import { mcpToolLabels } from "../parameters.js";
+import type { VersionComparison } from "../versions/useVersions.js";
 import { replaceNode, sameConnection } from "../document.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 import {
@@ -64,6 +66,7 @@ import { StepNode, type StepBox } from "./StepNode.js";
 import { StickyNote, type CanvasNote } from "./StickyNote.js";
 
 interface CanvasProps {
+  readonly comparison: VersionComparison | undefined;
   readonly askSave: (() => void) | undefined;
   readonly kinds: WorkflowNodeKindSpec[];
   readonly editing: WorkflowEditing;
@@ -81,6 +84,7 @@ const FIT_OPTIONS = { maxZoom: 1 };
 
 /** Draw and edit the workflow in the viewport shared with the builder toolbar. */
 export function WorkflowCanvas({
+  comparison,
   editing,
   kinds,
   run,
@@ -90,7 +94,10 @@ export function WorkflowCanvas({
   startRun,
   askSave,
 }: CanvasProps): React.JSX.Element {
-  const { document, graph, change, selected, select, report } = editing;
+  const { change, select, report } = editing;
+  const { document, graph } = comparison ?? editing;
+  const selected = comparison === undefined ? editing.selected : undefined;
+  const editable = comparison === undefined;
   const { connectionRefusal: reason, showConnectionRefusal: setReason } = editing;
   const { layout, trigger } = document;
   const [placement, setPlacement] = useState<Placement>();
@@ -126,7 +133,7 @@ export function WorkflowCanvas({
     if (inventory.kind === "loaded") {
       for (const server of inventory.value.servers) {
         if (!server.bindingStoreUnavailable && server.tools)
-          labels.set(mcpBindingKeyOf(server), toolLabels(server.tools));
+          labels.set(mcpBindingKeyOf(server), mcpToolLabels(server.tools));
       }
     }
     return labels;
@@ -141,6 +148,7 @@ export function WorkflowCanvas({
     [editing.issues],
   );
   const boxes: Box[] = nodes.map((node) => {
+    const versionMark = comparison?.pairs.get(node.id)?.mark;
     const kind = kindOf(kinds, node);
     const handles = graph.nodeHandles[node.id];
     const view = views.get(node.id);
@@ -158,11 +166,15 @@ export function WorkflowCanvas({
       measured: size,
       dragging: moving.has(node.id),
       position: moving.get(node.id) ?? layout?.nodes[node.id] ?? { x: 0, y: 0 },
-      selected: selection.has(node.id),
+      selected: comparison === undefined ? selection.has(node.id) : comparison.selected === node.id,
+      ...(versionMark === undefined
+        ? {}
+        : { className: `meridian-workflow-version-${versionMark.toLowerCase()}` }),
       ariaLabel: [
         view?.accessibleName ?? node.name,
         stale && "Stale",
-        invalid.has(node.id) && "Needs attention",
+        versionMark,
+        editable && invalid.has(node.id) && "Needs attention",
       ]
         .filter(Boolean)
         .join(" · "),
@@ -170,17 +182,22 @@ export function WorkflowCanvas({
         node,
         kind,
         handles,
-        invalid: invalid.has(node.id),
-        packagesNotLocked: unresolvedPackages.has(node.id),
+        invalid: editable && invalid.has(node.id),
+        packagesNotLocked: editable && unresolvedPackages.has(node.id),
         agents: editing.agents,
         callbackTools,
         servers,
         view,
         stale,
         pinned: document.pinData?.[node.id] !== undefined,
-        rename: (name) => {
-          change(replaceNode(document, { ...node, name }), `Renamed ${node.name} to ${name}`);
-        },
+        ...(versionMark === undefined ? {} : { versionMark }),
+        ...(editable
+          ? {
+              rename: (name: string) => {
+                change(replaceNode(document, { ...node, name }), `Renamed ${node.name} to ${name}`);
+              },
+            }
+          : {}),
       },
     };
   });
@@ -219,7 +236,12 @@ export function WorkflowCanvas({
   }
   // Fit a loaded graph once. A first insertion opens the inspector and changes the available area.
   const [fitOnOpen] = useState(() => layout?.viewport === undefined && boxes.length > 0);
-  const inspectedId = editing.inspectorOpen && moving.size === 0 ? selected?.id : undefined;
+  const inspectedId =
+    comparison !== undefined
+      ? nodes.find((node) => node.id === comparison.selected)?.id
+      : editing.inspectorOpen && moving.size === 0
+        ? selected?.id
+        : undefined;
   const { viewportInitialized } = flow;
   const canvasWidth = useStore((state) => state.width);
   const canvasHeight = useStore((state) => state.height);
@@ -279,6 +301,29 @@ export function WorkflowCanvas({
   for (const edge of document.edges) {
     const { input, output } = connectionPorts(graph, edge);
     if (input === undefined || output === undefined) continue;
+    if (comparison !== undefined) {
+      const removed = comparison.removed.has(edge);
+      const added = !removed && comparison.added.has(edge.id);
+      const label = removed ? "Removed" : added ? "Added" : undefined;
+      const color = tokenReference(added ? "diff-insert-sign" : "edge-strong");
+      const from = comparison.pairs.get(edge.source);
+      const to = comparison.pairs.get(edge.target);
+      edges.push({
+        ...edge,
+        id: `${removed ? "removed" : "current"}-${edge.id}`,
+        type: "link",
+        ...(label === undefined
+          ? {}
+          : {
+              label,
+              labelStyle: { color: added ? color : tokenReference("text-muted") },
+              ariaLabel: `${label} connection from ${(removed ? from?.before : from?.after)?.name ?? edge.source} to ${(removed ? to?.before : to?.after)?.name ?? edge.target}`,
+            }),
+        markerEnd: { type: MarkerType.ArrowClosed, color },
+        style: { stroke: color, ...(removed ? { opacity: 0.45, strokeDasharray: "5 4" } : {}) },
+      });
+      continue;
+    }
     const carriesData = output.type === "main" && sameConnection(previousEdges.get(edge.id), edge);
     edges.push({
       ...edge,
@@ -299,7 +344,7 @@ export function WorkflowCanvas({
       },
     });
   }
-  const palette = matchingKinds(kinds, graph, undefined);
+  const palette = editable ? matchingKinds(kinds, graph, undefined) : [];
   const menu =
     placement === undefined
       ? undefined
@@ -385,6 +430,7 @@ export function WorkflowCanvas({
     change({ ...document, layout: { ...layout, nodes: points, notes } });
   }
   function onNodesChange(changes: NodeChange<Box>[]): void {
+    if (!editable) return;
     const moved = new Map<string, WorkflowCanvasPoint>();
     let commit = false;
     for (const item of changes) {
@@ -405,6 +451,13 @@ export function WorkflowCanvas({
     const id = (event.target as HTMLElement).closest<HTMLElement>(".react-flow__node")?.dataset[
       "id"
     ];
+    if (comparison !== undefined) {
+      if ((event.key === "Enter" || event.key === " ") && id !== undefined) {
+        event.preventDefault();
+        comparison.select(id);
+      }
+      return;
+    }
     if (event.key === "Escape" && (placement !== undefined || reason !== undefined)) {
       event.preventDefault();
       setPlacement(undefined);
@@ -422,6 +475,7 @@ export function WorkflowCanvas({
     }
   }
   useEditorKeys((act) => {
+    if (!editable) return undefined;
     if (act.id === "save") return askSave;
     if (act.id === "undo") return editing.undo;
     if (act.id === "redo") return editing.redo;
@@ -445,7 +499,7 @@ export function WorkflowCanvas({
   });
   return (
     <>
-      <Palette kinds={palette} choose={pick} menu={menu} />
+      {editable && <Palette kinds={palette} choose={pick} menu={menu} />}
       <div
         className="meridian-workflow-canvas"
         style={WORKFLOW_CANVAS_MEASURES}
@@ -453,7 +507,7 @@ export function WorkflowCanvas({
         tabIndex={-1}
         onKeyDown={keys}
         onCopy={(event) => {
-          if (!isEditableTarget(event.target) && selection.size > 0) {
+          if (editable && !isEditableTarget(event.target) && selection.size > 0) {
             event.preventDefault();
             event.clipboardData.setData(
               "text/plain",
@@ -462,12 +516,12 @@ export function WorkflowCanvas({
           }
         }}
         onPaste={(event) => {
-          if (isEditableTarget(event.target)) return;
+          if (!editable || isEditableTarget(event.target)) return;
           event.preventDefault();
           paste(event.clipboardData.getData("text/plain"));
         }}
         onDragOver={(event) => {
-          if (event.dataTransfer.types.includes(KIND_DRAG_TYPE)) {
+          if (editable && event.dataTransfer.types.includes(KIND_DRAG_TYPE)) {
             event.preventDefault();
             event.dataTransfer.dropEffect = "copy";
           }
@@ -489,6 +543,11 @@ export function WorkflowCanvas({
           <ReactFlow<Box, CanvasLink>
             aria-label="Workflow graph"
             nodes={boxes}
+            nodesDraggable={editable}
+            nodesConnectable={editable}
+            edgesReconnectable={editable}
+            elementsSelectable={editable}
+            edgesFocusable
             edges={edges}
             nodeTypes={NODE_TYPES}
             edgeTypes={EDGE_TYPES}
@@ -503,13 +562,14 @@ export function WorkflowCanvas({
             }}
             onNodesChange={onNodesChange}
             onEdgesChange={(changes) => {
+              if (!editable) return;
               editing.updateSelection(
                 "edges",
                 changes.filter((item) => item.type === "select"),
               );
             }}
             onMoveEnd={(_event, next) => {
-              if (_event !== null)
+              if (editable && _event !== null)
                 change(
                   {
                     ...document,
@@ -520,9 +580,11 @@ export function WorkflowCanvas({
                 );
             }}
             onNodeClick={(_event, node) => {
-              if (node.type === "step") editing.setInspectorOpen(true);
+              if (comparison !== undefined) comparison.select(node.id);
+              else if (node.type === "step") editing.setInspectorOpen(true);
             }}
             onPaneClick={() => {
+              if (!editable) return;
               select([]);
               setPlacement(undefined);
               setReason(undefined);
@@ -582,7 +644,7 @@ export function WorkflowCanvas({
             multiSelectionKeyCode="Shift"
             selectionKeyCode={null}
             selectionMode={SelectionMode.Partial}
-            selectionOnDrag
+            selectionOnDrag={editable}
             panOnScroll
             zoomOnScroll={false}
             zoomActivationKeyCode={HOST_KEYBOARD_CONVENTION.applicationModifier}
@@ -595,30 +657,38 @@ export function WorkflowCanvas({
           >
             <Background gap={GRID / 2} />
             <Controls showInteractive={false} fitViewOptions={FIT_OPTIONS}>
-              <HoverLabel text="Add a note" textRole="name" side="right">
-                <ControlButton
-                  type="button"
-                  className="meridian-workflow-add-note"
-                  onClick={() => {
-                    const id = crypto.randomUUID();
-                    const note = { id, text: "", ...center(), width: GRID * 13, height: GRID * 8 };
-                    change(
-                      {
-                        ...document,
-                        layout: {
-                          ...layout,
-                          nodes: layout?.nodes ?? {},
-                          notes: [...(layout?.notes ?? []), note],
+              {editable && (
+                <HoverLabel text="Add a note" textRole="name" side="right">
+                  <ControlButton
+                    type="button"
+                    className="meridian-workflow-add-note"
+                    onClick={() => {
+                      const id = crypto.randomUUID();
+                      const note = {
+                        id,
+                        text: "",
+                        ...center(),
+                        width: GRID * 13,
+                        height: GRID * 8,
+                      };
+                      change(
+                        {
+                          ...document,
+                          layout: {
+                            ...layout,
+                            nodes: layout?.nodes ?? {},
+                            notes: [...(layout?.notes ?? []), note],
+                          },
                         },
-                      },
-                      "Added a note",
-                    );
-                    select([id]);
-                  }}
-                >
-                  <Glyph name="artifact" />
-                </ControlButton>
-              </HoverLabel>
+                        "Added a note",
+                      );
+                      select([id]);
+                    }}
+                  >
+                    <Glyph name="artifact" />
+                  </ControlButton>
+                </HoverLabel>
+              )}
             </Controls>
             {boxes.length > 0 && <MiniMap pannable zoomable />}
             {selected !== undefined && (

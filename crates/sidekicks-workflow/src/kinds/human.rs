@@ -52,7 +52,7 @@ pub(super) fn wait_kinds() -> [NodeKind; 3] {
                 "options": options, "default": WorkflowApprovalPurpose::default()
             }));
         }
-        params.push(json!({ "id": "timeoutMs", "label": "Timeout (ms)", "type": "number" }));
+        params.push(super::timeout_param());
         if matches!(question, Question::Form) {
             params.push(json!({
                 "id": "inputSchema", "label": "Fields", "type": "json", "required": true

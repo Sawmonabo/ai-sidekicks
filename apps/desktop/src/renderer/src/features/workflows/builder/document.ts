@@ -12,6 +12,7 @@ import {
   type WorkflowDocument,
   type WorkflowDraftDocument,
   type WorkflowEdge,
+  type WorkflowExpressionField,
   type WorkflowNodeId,
   type WorkflowTriggerNode,
   type WorkflowCanvasPoint,
@@ -36,20 +37,30 @@ export interface WorkflowIssue {
   readonly message: string;
 }
 
+/** Only document data reaches the draft store. Parsed paths stay with their revision. */
+export interface BoundDocument {
+  readonly document: WorkflowDraftDocument;
+  readonly fields: ReadonlyMap<WorkflowNodeId, readonly WorkflowExpressionField[]>;
+}
+
 /** Bind imported expressions and lay out unplaced nodes, preserving authored positions. */
 export function withLayout(
   source: WorkflowDraftDocument,
   kinds: readonly WorkflowNodeKindSpec[],
-): WorkflowDraftDocument {
-  const document = bindReferences(source);
+): BoundDocument {
+  const bound = bindReferences(source);
+  const { document } = bound;
   const nodes = document.layout?.nodes;
   if (nodes !== undefined && workflowNodes(document).every(({ id }) => Object.hasOwn(nodes, id)))
-    return document;
+    return bound;
   const graph = graphInput(document, kinds);
   const layout = layoutCanvas(document, kinds, Object.entries(graph.nodeHandles));
   return {
-    ...document,
-    layout: { ...layout, ...document.layout, nodes: { ...layout.nodes, ...nodes } },
+    ...bound,
+    document: {
+      ...document,
+      layout: { ...layout, ...document.layout, nodes: { ...layout.nodes, ...nodes } },
+    },
   };
 }
 
@@ -354,12 +365,19 @@ export function sameConnection(before: WorkflowEdge | undefined, after: Workflow
 /** Bind changed parameters and any unresolved label that a new or renamed step can now supply. */
 export function bindReferences(
   document: WorkflowDraftDocument,
-  previous?: WorkflowDraftDocument,
-): WorkflowDraftDocument {
-  if (document.nodes === previous?.nodes && document.trigger === previous?.trigger) return document;
+  previous?: BoundDocument,
+): BoundDocument {
+  if (
+    previous !== undefined &&
+    document.nodes === previous.document.nodes &&
+    document.trigger === previous.document.trigger
+  )
+    return { document, fields: previous.fields };
   const owners = workflowNodes(document);
   const prior = new Map(
-    previous === undefined ? [] : workflowNodes(previous).map((node) => [node.id, node] as const),
+    previous === undefined
+      ? []
+      : workflowNodes(previous.document).map((node) => [node.id, node] as const),
   );
   const newLabel = owners.some(({ id, name }) => prior.get(id)?.name !== name);
   const changed = newLabel
@@ -368,26 +386,32 @@ export function bindReferences(
         const before = prior.get(id);
         return before?.params !== params || before.kind !== kind;
       });
-  if (!changed.length) return document;
-  const bindings = workflowExpressionBindings(changed, owners);
-  const edits = new Map(
-    changed.map((node, index) => [node.id, withBindings(node, bindings[index])] as const),
-  );
-  const bound = owners.map((node) => edits.get(node.id) ?? node);
-  if (bound.every((owner, index) => owner === owners[index])) return document;
+  const references = changed.length === 0 ? [] : workflowExpressionBindings(changed, owners);
+  const edits = new Map(changed.map((node, index) => [node.id, references[index]] as const));
+  const fields = new Map<WorkflowNodeId, readonly WorkflowExpressionField[]>();
+  const bound = owners.map((node) => {
+    const entry = edits.get(node.id);
+    const reads = entry === undefined ? previous?.fields.get(node.id) : entry.fields;
+    if (reads?.length) fields.set(node.id, reads);
+    return entry === undefined ? node : withBindings(node, entry.bindings);
+  });
+  if (bound.every((owner, index) => owner === owners[index])) return { document, fields };
   const [trigger, ...nodes] = bound;
-  return document.trigger === undefined || trigger === undefined
-    ? { ...document, nodes: bound }
-    : { ...document, trigger, nodes };
+  return {
+    fields,
+    document:
+      document.trigger === undefined || trigger === undefined
+        ? { ...document, nodes: bound }
+        : { ...document, trigger, nodes },
+  };
 }
 
 function withBindings(
   node: WorkflowTriggerNode,
-  bindings: WorkflowTriggerNode["expressionBindings"] | null,
+  bindings: WorkflowTriggerNode["expressionBindings"],
 ): WorkflowTriggerNode {
-  if (JSON.stringify(node.expressionBindings) === JSON.stringify(bindings ?? undefined))
-    return node;
-  if (bindings !== undefined && bindings !== null) return { ...node, expressionBindings: bindings };
+  if (JSON.stringify(node.expressionBindings) === JSON.stringify(bindings)) return node;
+  if (bindings !== undefined) return { ...node, expressionBindings: bindings };
   const { expressionBindings: _removed, ...rest } = node;
   return rest;
 }

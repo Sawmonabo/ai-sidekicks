@@ -60,7 +60,7 @@ export function pasteSelection(
     }),
   ];
   const positions = { ...document.layout?.nodes };
-  const original = withLayout(fragment, kinds);
+  const { document: original } = withLayout(fragment, kinds);
   const names = new Set(workflowNodes(document).map((node) => node.name));
   const shift = (point: WorkflowCanvasPoint) => ({ x: point.x + 2 * GRID, y: point.y + 2 * GRID });
   function add(node: WorkflowTriggerNode): WorkflowTriggerNode {

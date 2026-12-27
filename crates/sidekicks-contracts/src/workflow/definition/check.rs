@@ -15,8 +15,8 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use crate::wire::record::JsonRecord;
 use crate::workflow::definition::content_hash::hash_canonical_json;
 use crate::workflow::definition::document::{
-    WorkflowExpressionBindings, WorkflowNode, WorkflowNodeId, WorkflowNodeKindId,
-    WorkflowNodeOnError, WorkflowTriggerNode,
+    WorkflowExpressionBindings, WorkflowExpressionIndex, WorkflowNode, WorkflowNodeId,
+    WorkflowNodeKindId, WorkflowNodeOnError, WorkflowTriggerNode,
 };
 use crate::workflow::definition::expression_template::bindings::NodeReferences;
 use crate::workflow::definition::expression_template::param_strings::walk_param_strings;
@@ -35,7 +35,9 @@ use crate::workflow::definition::refusals::{
 use crate::workflow::definition::versions::{WorkflowVersionNode, run_members};
 use crate::workflow::kind::WorkflowNodeKindSpec;
 
-/// Indexes the literal node references in the edited parameters. Incomplete expressions stay
+mod fields;
+
+/// Indexes literal node and field references in edited parameters. Incomplete expressions remain
 /// editable and are reported by the save check. Fails if the inputs do not read.
 #[wasm_bindgen]
 pub fn workflow_expression_bindings_json(input: &str) -> Result<String, JsError> {
@@ -53,6 +55,7 @@ pub fn workflow_expression_bindings_json(input: &str) -> Result<String, JsError>
         .into_iter()
         .map(|(kind, params, previous)| {
             let mut references = NodeReferences::default();
+            let mut fields = Vec::new();
             let Ok(()) = walk_param_strings(&params, |path, text| {
                 if is_literal_param(kind.0.as_str(), &path.param) {
                     return Ok(());
@@ -62,13 +65,26 @@ pub fn workflow_expression_bindings_json(input: &str) -> Result<String, JsError>
                         if let TemplatePart::Expression(expression) = part
                             && let Ok(mut tree) = parse(expression)
                         {
-                            references.bind(expression, &mut tree, previous.as_ref(), &labels);
+                            let mut sources = HashMap::new();
+                            references.bind_and_visit(
+                                expression,
+                                &mut tree,
+                                previous.as_ref(),
+                                &labels,
+                                |label, id| {
+                                    sources.insert(label.to_owned(), id.clone());
+                                },
+                            );
+                            fields::collect(tree, &path.param, &sources, &mut fields);
                         }
                     }
                 }
                 Ok::<(), Infallible>(())
             });
-            references.into_bindings()
+            WorkflowExpressionIndex {
+                bindings: references.into_bindings(),
+                fields,
+            }
         })
         .collect::<Vec<_>>();
     Ok(serde_json::to_string(&bindings)?)

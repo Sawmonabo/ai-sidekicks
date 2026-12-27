@@ -1,0 +1,96 @@
+.meridian-workflow-versions {
+  inline-size: clamp(16rem, 27%, 30rem);
+  overflow-wrap: anywhere;
+}
+.meridian-workflow-version {
+  display: grid;
+  gap: var(--meridian-space-1);
+  grid-template-columns: minmax(0, 1fr);
+  inline-size: 100%;
+  padding: var(--meridian-space-2);
+  background: transparent;
+  border: 0;
+  border-block-end: 1px solid var(--meridian-edge);
+  text-align: start;
+  font: inherit;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  cursor: pointer;
+  outline-offset: calc(-1 * var(--meridian-space-1));
+}
+.meridian-workflow-version strong {
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text);
+}
+.meridian-workflow-version:is(:hover, [aria-pressed="true"]) {
+  background: var(--meridian-surface-sunken);
+}
+.meridian-workflow-version[aria-pressed="true"] {
+  box-shadow: inset var(--meridian-space-1) 0 var(--meridian-accent);
+}
+.meridian-workflow-version-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meridian-workflow-version-added {
+  --meridian-workflow-mark: var(--meridian-diff-insert-sign);
+}
+.meridian-workflow-version-removed {
+  --meridian-workflow-mark: var(--meridian-text-muted);
+}
+.meridian-workflow-version-changed {
+  --meridian-workflow-mark: var(--meridian-accent);
+}
+:is(
+    .meridian-workflow-version-added,
+    .meridian-workflow-version-removed,
+    .meridian-workflow-version-changed
+  )
+  .meridian-workflow-node {
+  border-color: var(--meridian-workflow-mark);
+}
+.meridian-workflow-version-removed .meridian-workflow-node {
+  border-style: dashed;
+}
+.meridian-workflow-node .meridian-workflow-version-mark,
+.meridian-workflow-version-edge {
+  position: absolute;
+  background: var(--meridian-surface);
+  color: var(--meridian-workflow-mark);
+  font-size: var(--meridian-workflow-canvas-text-xs);
+  padding-inline: var(--meridian-workflow-canvas-space-1);
+  pointer-events: none;
+}
+.meridian-workflow-node .meridian-workflow-version-mark {
+  inset-block-end: 100%;
+  align-self: center;
+}
+.meridian-workflow-changes {
+  table-layout: fixed;
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: var(--meridian-text-xs);
+}
+.meridian-workflow-changes :is(td, th) {
+  padding: var(--meridian-space-2);
+  border-block-end: 1px solid var(--meridian-edge);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  text-align: start;
+  white-space: pre-wrap;
+}
+.meridian-workflow-changes thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--meridian-surface);
+}
+.meridian-workflow-changes tbody th {
+  background: var(--meridian-surface-sunken);
+}
+.meridian-workflow-changes small {
+  display: block;
+  font-size: inherit;
+  color: var(--meridian-text-muted);
+  margin-block-end: var(--meridian-space-1);
+}

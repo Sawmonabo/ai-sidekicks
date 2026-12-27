@@ -93,12 +93,25 @@ impl NodeReferences {
         previous: Option<&WorkflowExpressionBindings>,
         labels: &HashMap<&str, &WorkflowNodeId, S>,
     ) -> bool {
+        self.bind_and_visit(text, tree, previous, labels, |_, _| {})
+    }
+
+    /// Report the actual id chosen for each label while binding a single part.
+    pub(crate) fn bind_and_visit<S: std::hash::BuildHasher>(
+        &mut self,
+        text: &str,
+        tree: &mut AstNode,
+        previous: Option<&WorkflowExpressionBindings>,
+        labels: &HashMap<&str, &WorkflowNodeId, S>,
+        mut visit: impl FnMut(&str, &WorkflowNodeId),
+    ) -> bool {
         let mut known = true;
         visit_node_references(text, tree, |key, label| {
             let id = previous
                 .and_then(|saved| saved.as_map().get(&key))
                 .or_else(|| labels.get(label.as_str()).copied());
             if let Some(id) = id {
+                visit(label, id);
                 self.0.insert(key, id.clone());
             } else {
                 known = false;

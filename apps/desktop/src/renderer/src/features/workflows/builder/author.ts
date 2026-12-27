@@ -1,4 +1,4 @@
-import type { WorkflowDraftDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { BoundDocument } from "./document.js";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
@@ -36,9 +36,8 @@ export interface BuilderLocation {
 }
 
 /** One initial read. A list refresh cannot replace edits under the pointer. */
-export interface EditorStart {
+export interface EditorStart extends BoundDocument {
   readonly saved: WorkflowDefinitionReadResponse | undefined;
-  readonly document: WorkflowDraftDocument;
   /** Package locks for unchanged steps come from this version, even after further edits. */
   readonly restoredVersion?: number | undefined;
   readonly keepDraft?: boolean;

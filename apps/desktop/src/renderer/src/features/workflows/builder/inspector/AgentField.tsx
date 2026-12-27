@@ -162,7 +162,10 @@ export function AgentField(props: {
   const project = props.inspection.editing.document.trigger?.params["project"];
   return (
     <fieldset>
-      <legend>{field.label}</legend>
+      <legend>
+        {field.label}
+        {field.required === true ? " *" : ""}
+      </legend>
       <AxisCombobox
         label="Run as"
         options={options}

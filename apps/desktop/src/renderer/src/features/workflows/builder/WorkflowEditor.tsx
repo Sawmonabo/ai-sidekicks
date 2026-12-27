@@ -20,7 +20,7 @@ import { RunProgressControl } from "../components/RunControl.js";
 import { builderRunControl } from "../runs/controls.js";
 import { currentStep } from "../runs/steps.js";
 import { RunReadFailure } from "../components/RunReadFailure.js";
-import { ActionButton } from "../components/ActionButton.js";
+import { ActionButton, actionButtonClasses } from "../components/ActionButton.js";
 import { WorkflowPopover } from "../components/WorkflowPopover.js";
 import { RunStatusChip } from "../components/RunStatusChip.js";
 import { layoutCanvas } from "../canvas/node-box.js";
@@ -33,11 +33,13 @@ import { useWorkflowStart, type PartialExecution } from "../hooks/useWorkflowSta
 import { RunNow } from "../start/RunNow.js";
 import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
+import { useVersions } from "./versions/useVersions.js";
 import { Versions } from "./components/Versions.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
 import { useEditing, type WorkflowEditing } from "./hooks/useEditing.js";
 import { workflowNodes } from "../canvas/nodes.js";
-import { dirtyNodes } from "./document.js";
+import { dirtyNodes, type WorkflowIssue } from "./document.js";
+import { fieldIssues } from "./fields.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
 
@@ -51,8 +53,15 @@ export function WorkflowEditor(props: {
   const locale = useClockLocale();
   const editing = useEditing(start, location);
   const { document, saved, change, unsaved, selected, save, canSave } = editing;
-  const [versionOpen, setVersionOpen] = useState(location.version !== undefined);
-  const [initialVersion] = useState(location.version?.versionNumber);
+  const versions = useVersions(location, saved, start.kinds);
+  const versionButton = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(versions.open);
+  useEffect(() => {
+    if (!versions.open && wasOpen.current) versionButton.current?.focus();
+    wasOpen.current = versions.open;
+  }, [versions.open]);
+  const closeVersions = versions.close;
+  const comparing = versions.comparison !== undefined;
   const [saveDialog, setSaveDialog] = useState<"save" | "retryPackages">();
   const [pending, setPending] = useState<"manual" | PartialExecution>();
   const created = useRef(location.pendingRun);
@@ -93,6 +102,11 @@ export function WorkflowEditor(props: {
           }
         : undefined,
     [document, run, pinned, pins],
+  );
+  const { fields, fieldSample } = editing;
+  const notes = useMemo(
+    () => (comparing ? [] : fieldIssues({ document, fields }, start.kinds, overlay, fieldSample)),
+    [comparing, document, fields, start.kinds, overlay, fieldSample],
   );
   const control = run === undefined ? undefined : builderRunControl(run);
   const trigger = document.trigger;
@@ -235,6 +249,13 @@ export function WorkflowEditor(props: {
       aria-label="Workflow builder"
       onKeyDown={(event) => {
         if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
+        if (versions.open && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!editing.saving) closeVersions();
+          return;
+        }
+        if (comparing) return;
         const { nodes, edges } = editing.selection;
         if (nodes.size + edges.size === 0) return;
         if (event.key === "Escape") {
@@ -258,12 +279,13 @@ export function WorkflowEditor(props: {
           className="meridian-workflow-name"
           placeholder="Workflow name"
           aria-label="Workflow name"
-          value={document.name}
+          readOnly={comparing}
+          value={versions.comparison?.document.name ?? document.name}
           onChange={(event) => {
             change({ ...document, name: event.target.value }, undefined, "name");
           }}
         />
-        {saveButton("save")}
+        {!comparing && saveButton("save")}
         {control !== undefined && run !== undefined ? (
           <RunProgressControl
             key={`${run.workflowRunId}/${control}`}
@@ -271,7 +293,9 @@ export function WorkflowEditor(props: {
             run={run}
             bridge={sources.bridge}
           />
-        ) : saved !== undefined && unsaved === undefined && editing.issues.length === 0 ? (
+        ) : comparing ? null : saved !== undefined &&
+          unsaved === undefined &&
+          editing.issues.length === 0 ? (
           <RunNow
             bridge={sources.bridge}
             definitionId={saved.id}
@@ -292,69 +316,77 @@ export function WorkflowEditor(props: {
             Run now
           </ActionButton>
         )}
-        <DefinitionSettings
-          editing={editing}
-          location={location}
-          summary={summary}
-          locale={locale}
-        />
-        {saved !== undefined && (
-          <WorkflowPopover
-            label={`v${saved.versionNumber}`}
-            title={`Versions · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`}
-            glyph="worktree"
-            className="meridian-workflow-setting"
-            open={versionOpen}
-            onOpenChange={setVersionOpen}
-          >
-            <Versions
-              saved={saved}
-              location={location}
-              editing={editing}
-              kinds={start.kinds}
-              initialVersion={initialVersion}
-              close={() => {
-                setVersionOpen(false);
-              }}
-            />
-          </WorkflowPopover>
+        {!comparing && (
+          <DefinitionSettings
+            editing={editing}
+            location={location}
+            summary={summary}
+            locale={locale}
+          />
         )}
-        <div className="meridian-workflow-tools">
-          <ToolbarAction
-            label="Tidy up"
-            glyph="grid"
-            act={() => {
-              const layout = layoutCanvas(
-                document,
-                start.kinds,
-                Object.entries(editing.graph.nodeHandles),
-              );
-              change(
-                { ...document, layout: { ...document.layout, nodes: layout.nodes } },
-                "Tidied the canvas",
-              );
-            }}
-          />
-          <ToolbarAction
-            label="Export…"
-            glyph="arrow-up"
-            act={
-              saved === undefined || files.busy
-                ? undefined
-                : () => files.exportWorkflow(saved.id, saved.name, saved.versionNumber)
-            }
-          />
-          <ToolbarAction
-            label="Import…"
-            glyph="arrow-up"
-            inverted
-            act={files.busy ? undefined : files.importWorkflow}
-          />
-        </div>
-        <div className="meridian-workflow-tools">
-          <ToolbarAction label="Undo" glyph="undo" act={editing.undo} />
-          <ToolbarAction label="Redo" glyph="redo" act={editing.redo} />
-        </div>
+        <HoverLabel
+          text={
+            saved === undefined
+              ? "Versions"
+              : `Versions · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`
+          }
+          textRole="description"
+          side="bottom"
+        >
+          <button
+            ref={versionButton}
+            type="button"
+            className={actionButtonClasses("outline", "meridian-workflow-setting")}
+            aria-expanded={versions.open}
+            aria-label={saved === undefined ? "Versions" : `Versions · v${saved.versionNumber}`}
+            onClick={versions.open ? closeVersions : versions.show}
+          >
+            <Glyph name="worktree" />
+            {saved === undefined ? "Versions" : `v${saved.versionNumber}`}
+          </button>
+        </HoverLabel>
+        {comparing ? (
+          <span>{versions.caption}</span>
+        ) : (
+          <>
+            <div className="meridian-workflow-tools">
+              <ToolbarAction
+                label="Tidy up"
+                glyph="grid"
+                act={() => {
+                  const layout = layoutCanvas(
+                    document,
+                    start.kinds,
+                    Object.entries(editing.graph.nodeHandles),
+                  );
+                  change(
+                    { ...document, layout: { ...document.layout, nodes: layout.nodes } },
+                    "Tidied the canvas",
+                  );
+                }}
+              />
+              <ToolbarAction
+                label="Export…"
+                glyph="arrow-up"
+                act={
+                  saved === undefined || files.busy
+                    ? undefined
+                    : () => files.exportWorkflow(saved.id, saved.name, saved.versionNumber)
+                }
+              />
+              <ToolbarAction
+                label="Import…"
+                glyph="arrow-up"
+                inverted
+                act={files.busy ? undefined : files.importWorkflow}
+              />
+            </div>
+            <div className="meridian-workflow-tools">
+              <ToolbarAction label="Undo" glyph="undo" act={editing.undo} />
+              <ToolbarAction label="Redo" glyph="redo" act={editing.redo} />
+            </div>
+          </>
+        )}
         <span className="meridian-workflow-spacer" />
         {run !== undefined && (
           <>
@@ -391,11 +423,13 @@ export function WorkflowEditor(props: {
       </div>
       <div className="meridian-workflow-workspace" inert={editing.saving}>
         <WorkflowCanvas
+          key={versions.comparison?.source.workflowVersionId ?? "draft"}
+          comparison={versions.comparison}
           kinds={start.kinds}
           editing={editing}
-          run={overlay?.run}
-          runDocument={overlay?.document}
-          dirty={overlay?.dirty}
+          run={comparing ? undefined : overlay?.run}
+          runDocument={comparing ? undefined : overlay?.document}
+          dirty={comparing ? undefined : overlay?.dirty}
           sources={sources}
           startRun={
             control !== undefined || !runnable || panel !== undefined ? undefined : startRun
@@ -408,33 +442,46 @@ export function WorkflowEditor(props: {
               : undefined
           }
         />
-        {inspector}
-      </div>
-      <footer className="meridian-workflow-validation">
-        {editing.connectionRefusal !== undefined && (
-          <strong role="alert">{editing.connectionRefusal}</strong>
-        )}
-        {unsaved !== undefined && <span>{unsaved}</span>}
-        {editing.unfinished.size > 0 && (
-          <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
-        )}
-        {editing.leave === undefined && failures}
-        {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
-        {panel === undefined && launchRun.state.kind === "refused" && (
-          <WorkflowRefusal
-            action="start this run"
-            refusal={launchRun.state.refusal}
-            nodes={workflowNodes(document)}
+        {!comparing && inspector}
+        {versions.open && (
+          <Versions
+            location={location}
+            editing={editing}
+            versions={versions}
+            close={closeVersions}
+            kinds={start.kinds}
           />
         )}
-        {saved !== undefined && hasPackageWarnings && (
-          <>
-            <PackageWarnings definition={saved} nodes={document.nodes} select={editing.select} />
-            {unsaved === undefined && saveButton("retryPackages")}
-          </>
-        )}
-        {editing.leave === undefined && hasCanvasContent && <ValidationIssues editing={editing} />}
-      </footer>
+      </div>
+      {!comparing && (
+        <footer className="meridian-workflow-validation">
+          {editing.connectionRefusal !== undefined && (
+            <strong role="alert">{editing.connectionRefusal}</strong>
+          )}
+          {unsaved !== undefined && <span>{unsaved}</span>}
+          {editing.unfinished.size > 0 && (
+            <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
+          )}
+          {editing.leave === undefined && failures}
+          {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
+          {panel === undefined && launchRun.state.kind === "refused" && (
+            <WorkflowRefusal
+              action="start this run"
+              refusal={launchRun.state.refusal}
+              nodes={workflowNodes(document)}
+            />
+          )}
+          {saved !== undefined && hasPackageWarnings && (
+            <>
+              <PackageWarnings definition={saved} nodes={document.nodes} select={editing.select} />
+              {unsaved === undefined && saveButton("retryPackages")}
+            </>
+          )}
+          {editing.leave === undefined && hasCanvasContent && (
+            <ValidationIssues editing={editing} notes={notes} />
+          )}
+        </footer>
+      )}
       {editing.leave !== undefined && (
         <Dialog.Root
           open
@@ -507,7 +554,13 @@ function ZoomReadout(): React.JSX.Element {
   return <span className="meridian-workflow-zoom">{formatPercent(zoom)}</span>;
 }
 
-function ValidationIssues({ editing }: { readonly editing: WorkflowEditing }): React.JSX.Element {
+function ValidationIssues({
+  editing,
+  notes = [],
+}: {
+  readonly editing: WorkflowEditing;
+  readonly notes?: readonly WorkflowIssue[];
+}): React.JSX.Element {
   const nodes = new Map(workflowNodes(editing.document).map((node) => [node.id, node]));
   function select(ids: readonly string[]): void {
     editing.leave?.("stay");
@@ -515,7 +568,7 @@ function ValidationIssues({ editing }: { readonly editing: WorkflowEditing }): R
   }
   return (
     <>
-      {editing.issues.map(({ nodeIds, message }, index) => (
+      {[...editing.issues, ...notes].map(({ nodeIds, message }, index) => (
         <span key={index}>
           {nodeIds.map((id) => {
             const node = nodes.get(id);

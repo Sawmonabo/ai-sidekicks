@@ -21,7 +21,7 @@ pub(super) fn developer_shell() -> NodeKind {
             "params": [
                 { "id": COMMAND_PARAM, "label": "Command", "type": "text", "required": true },
                 working_directory_parameter(),
-                { "id": "timeoutMs", "label": "Timeout (ms)", "type": "number" },
+                super::timeout_param(),
                 { "id": "environment", "label": "Environment", "type": "collection",
                   "multiple": true, "fields": [
                     { "id": "name", "label": "Name", "type": "string", "required": true },

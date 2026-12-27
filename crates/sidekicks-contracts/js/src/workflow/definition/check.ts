@@ -9,6 +9,7 @@
 import type {
   WorkflowContentHash,
   WorkflowDraftDocument,
+  WorkflowExpressionIndex,
   WorkflowLayout,
   WorkflowNode,
   WorkflowTriggerNode,
@@ -54,18 +55,18 @@ export function isWorkflowCheckModuleProvided(): boolean {
   return isProvided;
 }
 
-/** Bind literal node readers to ids in owner order. A node without references returns null. */
+/** Bind literal readers and collect static JSON field paths in owner order. */
 export function workflowExpressionBindings(
   owners: readonly Pick<WorkflowNode, "kind" | "params" | "expressionBindings">[],
   nodes: readonly Pick<WorkflowNode, "name" | "id">[],
-): (NonNullable<WorkflowNode["expressionBindings"]> | null)[] {
+): WorkflowExpressionIndex[] {
   const input = [
     owners.map(({ kind, params, expressionBindings }) => [kind, params, expressionBindings]),
     nodes.map(({ name, id }) => [name, id]),
   ];
   return JSON.parse(
     callModule(() => workflowCheckModule.workflow_expression_bindings_json(JSON.stringify(input))),
-  ) as (NonNullable<WorkflowNode["expressionBindings"]> | null)[];
+  ) as WorkflowExpressionIndex[];
 }
 
 /** Whether two nodes have the same settings for reusing a step's data in a partial run. */

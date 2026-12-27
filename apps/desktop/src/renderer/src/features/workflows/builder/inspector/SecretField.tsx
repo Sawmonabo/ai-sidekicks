@@ -18,6 +18,7 @@ import type { Inspection } from "./context.js";
 export function SecretField(props: {
   readonly inspection: Inspection;
   readonly secrets: WorkflowSecrets;
+  readonly help: string | undefined;
   readonly label: string;
   readonly value: unknown;
   readonly set: (value: unknown) => void;
@@ -94,6 +95,7 @@ export function SecretField(props: {
           </option>
         ))}
       </select>
+      {props.help !== undefined && <small>{props.help}</small>}
       {state.kind === "failed" && (
         <WorkflowRefusal action="load secrets" refusal={state.refusal} onTryAgain={retry} />
       )}

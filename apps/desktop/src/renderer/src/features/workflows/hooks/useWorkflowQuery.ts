@@ -14,6 +14,7 @@ export function useWorkflowQuery<T>(
   bridge: PlatformBridge,
   key: string | undefined,
   read: (signal: AbortSignal) => Promise<T>,
+  { shouldRetryFailedReads = false }: { readonly shouldRetryFailedReads?: boolean } = {},
 ): WorkflowQuery<T> {
   const clock = useClock();
   const held = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
@@ -23,6 +24,7 @@ export function useWorkflowQuery<T>(
           origin: "workflows",
           clock,
           read,
+          shouldRetryFailedReads,
           subscribe: () => () => undefined,
         }),
   );

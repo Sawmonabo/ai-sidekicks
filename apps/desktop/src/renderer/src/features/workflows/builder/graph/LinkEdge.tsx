@@ -30,27 +30,43 @@ export function LinkEdge(props: EdgeProps<CanvasLink>): React.JSX.Element {
         {...(props.markerEnd === undefined ? {} : { markerEnd: props.markerEnd })}
         style={props.style}
       />
-      <EdgeLabelRenderer>
-        <div
-          className="meridian-workflow-midpoint nodrag nopan"
-          style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
-          data-selected={props.selected}
-        >
-          {data?.count !== undefined && <ItemCount count={data.count} />}
-          <button
-            type="button"
-            aria-label="Insert node"
-            onClick={() => {
-              data?.split({ x, y });
-            }}
+      {data === undefined ? (
+        props.label !== undefined && (
+          <EdgeLabelRenderer>
+            <span
+              className="meridian-workflow-version-edge"
+              style={{
+                transform: `translate(-50%, -50%) translate(${x}px, ${y}px)`,
+                ...props.labelStyle,
+              }}
+            >
+              {props.label}
+            </span>
+          </EdgeLabelRenderer>
+        )
+      ) : (
+        <EdgeLabelRenderer>
+          <div
+            className="meridian-workflow-midpoint nodrag nopan"
+            style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
+            data-selected={props.selected}
           >
-            +
-          </button>
-          <button type="button" aria-label="Delete connection" onClick={data?.remove}>
-            ×
-          </button>
-        </div>
-      </EdgeLabelRenderer>
+            {data.count !== undefined && <ItemCount count={data.count} />}
+            <button
+              type="button"
+              aria-label="Insert node"
+              onClick={() => {
+                data.split({ x, y });
+              }}
+            >
+              +
+            </button>
+            <button type="button" aria-label="Delete connection" onClick={data.remove}>
+              ×
+            </button>
+          </div>
+        </EdgeLabelRenderer>
+      )}
     </>
   );
 }

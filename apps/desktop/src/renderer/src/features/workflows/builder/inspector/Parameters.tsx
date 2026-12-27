@@ -108,7 +108,8 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               secrets={props.secrets}
               key={field.id}
               inspection={inspection}
-              label={field.label}
+              label={field.label + (field.required === true ? " *" : "")}
+              help={field.help}
               value={value}
               set={set}
             />
@@ -254,6 +255,7 @@ function Parameter({
         <textarea
           aria-label={label}
           className="meridian-workflow-code"
+          placeholder={field.help}
           value={
             invalid ??
             (source?.parsed === value ? source?.raw : undefined) ??
@@ -281,6 +283,7 @@ function Parameter({
         <textarea
           aria-label={label}
           className="meridian-workflow-code"
+          placeholder={field.help}
           value={text}
           onChange={(event) => {
             set(event.target.value);
@@ -291,6 +294,7 @@ function Parameter({
       <input
         aria-label={label}
         type={field.type === "number" ? "number" : "text"}
+        placeholder={field.type === "number" ? undefined : field.help}
         value={text}
         onChange={(event) => {
           const next = event.target.value;

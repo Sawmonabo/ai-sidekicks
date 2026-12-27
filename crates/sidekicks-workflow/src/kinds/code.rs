@@ -95,8 +95,7 @@ pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> 
             { "id": "credential", "label": "Credential", "type": "secret", "sensitive": true,
               "help": "Available to the program as SIDEKICKS_CREDENTIAL.",
               "showWhen": { "tier": ["full"] } },
-            { "id": "timeoutMs", "label": "Timeout (ms)", "type": "number",
-              "help": "Empty means no limit." }
+            super::timeout_param()
         ]
     });
     NodeKind {

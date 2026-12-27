@@ -19,6 +19,8 @@ export interface Inspection {
   readonly runDocument: WorkflowDocument | undefined;
   readonly location: BuilderLocation;
   readonly stale: boolean;
+  /** The latest execution's input revision, independent of the pass being inspected. */
+  readonly previewKey?: string | undefined;
 }
 
 /** A schema field dragged into a parameter carries the full expression. */

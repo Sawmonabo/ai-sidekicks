@@ -87,6 +87,40 @@ branded_text! {
 /// authors and clients. A saved binding continues to name its target through a rename.
 pub type WorkflowExpressionBindings = Record<String, WorkflowNodeId>;
 
+/// A literal read of JSON fields in one expression, for comparison with observed items.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowExpressionField {
+    /// The parameter containing the expression.
+    pub param: String,
+    /// The named producer, absent for the step's input.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowNodeId")]
+    pub source_id: Option<WorkflowNodeId>,
+    /// Object keys below the item's JSON, keeping a dot inside a key literal.
+    pub path: Vec<String>,
+}
+
+/// One edited node's bound labels and static fields. Only the bindings are saved.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowExpressionIndex {
+    /// The stable node bindings, when any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowExpressionBindings")]
+    pub bindings: Option<WorkflowExpressionBindings>,
+    /// Reads whose source and path are statically known.
+    pub fields: Vec<WorkflowExpressionField>,
+}
+
 named_scalar! {
     /// The node kind's key as workflow.kind.list lists it, such as files.read.
     WorkflowNodeKindId(NonEmptyText)
@@ -806,6 +840,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowVersionId>(),
         Definition::read::<WorkflowContentHash>(),
         Definition::read::<WorkflowNodeId>(),
+        Definition::read::<WorkflowExpressionField>(),
+        Definition::read::<WorkflowExpressionIndex>(),
         Definition::read::<WorkflowNodeKindId>(),
         Definition::read::<WorkflowEdgeId>(),
         Definition::read::<WorkflowStickyNoteId>(),
@@ -838,74 +874,4 @@ pub(crate) fn node(id: &str, kind: &str) -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use garde::Validate;
-    use serde_json::json;
-
-    use super::{
-        NODE_ID_DUPLICATE_MESSAGE, NOTIFY_NOTICE_MAX_LEN, NOTIFY_NOTICE_MESSAGE, WorkflowDocument,
-        node,
-    };
-
-    // A Notify step's notice past its bound is refused at its own place, and one at the bound is
-    // kept, so a saved definition never holds a notice the web address's receivers cut. Mutation:
-    // the notice check dropped from the document's validation.
-    #[test]
-    fn a_notify_notice_past_its_bound_is_refused() {
-        let document_with = |length: usize| -> WorkflowDocument {
-            let mut notify = node("n", "output.notify");
-            notify["params"] = json!({ "title": "A", "body": "\u{e9}".repeat(length - 2) });
-            serde_json::from_value(json!({
-                "schemaVersion": "2",
-                "name": "Deploy",
-                "trigger": node("t", "trigger.manual"),
-                "nodes": [node("a", "agent.run"), notify],
-                "edges": [],
-            }))
-            .expect("the document reads")
-        };
-        let report = document_with(NOTIFY_NOTICE_MAX_LEN + 1)
-            .validate()
-            .expect_err("a notice past its bound is refused");
-        let issues: Vec<(String, &str)> = report
-            .iter()
-            .map(|(path, error)| (path.to_string(), error.message()))
-            .collect();
-        assert_eq!(
-            issues,
-            vec![(
-                "nodes[1].params.body".to_owned(),
-                NOTIFY_NOTICE_MESSAGE.as_str()
-            )]
-        );
-        document_with(NOTIFY_NOTICE_MAX_LEN)
-            .validate()
-            .expect("a notice at its bound is kept");
-    }
-
-    #[test]
-    fn each_repeated_node_id_is_refused_at_its_own_place() {
-        let document: WorkflowDocument = serde_json::from_value(json!({
-            "schemaVersion": "2",
-            "name": "Repeats",
-            "trigger": node("t", "trigger.manual"),
-            "nodes": [node("a", "agent.run"), node("t", "agent.run"), node("a", "agent.run")],
-            "edges": [],
-        }))
-        .expect("the document reads");
-        let report = document
-            .validate()
-            .expect_err("a repeated node id is refused");
-        let issues: Vec<(String, &str)> = report
-            .iter()
-            .map(|(path, error)| (path.to_string(), error.message()))
-            .collect();
-        assert_eq!(
-            issues,
-            vec![
-                ("nodes[1].id".to_owned(), NODE_ID_DUPLICATE_MESSAGE),
-                ("nodes[2].id".to_owned(), NODE_ID_DUPLICATE_MESSAGE),
-            ]
-        );
-    }
-}
+mod tests;

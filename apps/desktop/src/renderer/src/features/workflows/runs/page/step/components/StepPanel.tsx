@@ -1,3 +1,4 @@
+import { StepExecution } from "./StepExecution.js";
 import { Tabs } from "@base-ui/react/tabs";
 import { useState } from "react";
 
@@ -7,9 +8,7 @@ import { WORKFLOW_STEP_TABS } from "@ai-sidekicks/contracts/workflow/run/step/me
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
-import { Chip } from "#renderer/components/Chip/Chip.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
@@ -25,9 +24,9 @@ import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
 import type { RunControlAvailability } from "#renderer/features/workflows/runs/controls.js";
 import {
-  isPersonWaitCause,
+  nodeExecution,
   nodePasses,
-  type NodePass,
+  executionWords,
 } from "#renderer/features/workflows/runs/steps.js";
 import type { HeldStepAnswer } from "../held-answer.js";
 import { stepKeyText, type StepAddress } from "../address.js";
@@ -106,10 +105,7 @@ export interface StepPanelProps {
  */
 export function StepPanel(props: StepPanelProps): React.JSX.Element {
   const { run, nodeId } = props;
-  const passes = nodePasses(run.steps, nodeId);
-  const picked =
-    passes.find((entry) => entry.step.executionIndex === props.selectedExecution) ?? passes.at(-1);
-  const step = picked?.step;
+  const { passes, picked } = nodeExecution(run.steps, nodeId, props.selectedExecution);
   const name = props.nodeName(nodeId);
   const panelScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
   return (
@@ -117,27 +113,11 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
       <div className="meridian-workflow-step__scroller" ref={panelScrollbarRef}>
         <header className="meridian-workflow-step__head">
           <h3 className="meridian-workflow-step__name">{name}</h3>
-          {step === undefined ? <Chip label="Not reached" /> : <StepStateChip step={step} />}
-          {passes.length > 1 && picked !== undefined ? (
-            <select
-              className="meridian-workflow-step__execution"
-              aria-label="Execution"
-              value={picked.step.executionIndex}
-              onChange={(event) => {
-                props.onSelectExecution(Number(event.currentTarget.value));
-              }}
-            >
-              {passes.map((entry) => (
-                <option key={entry.step.executionIndex} value={entry.step.executionIndex}>
-                  {executionWords(entry, passes)}
-                </option>
-              ))}
-            </select>
-          ) : step === undefined || step.attempt === 1 ? null : (
-            <span className="meridian-workflow-step__attempt">
-              Attempt <WireFigure value={formatCount(step.attempt)} />
-            </span>
-          )}
+          <StepExecution
+            picked={picked}
+            passes={passes}
+            onSelectExecution={props.onSelectExecution}
+          />
           <ActionButton aria-label="Close step panel" onClick={props.onClose}>
             Close
           </ActionButton>
@@ -409,35 +389,6 @@ function ViewToggle(props: {
       ))}
     </div>
   );
-}
-
-function StepStateChip(props: { readonly step: WorkflowStep }): React.JSX.Element {
-  const { step } = props;
-  const isPersonWait = step.status === "waiting" && isPersonWaitCause(step.waitCause);
-  return (
-    <Chip
-      tone={
-        step.status === "failed"
-          ? "failure"
-          : isPersonWait
-            ? "attention"
-            : step.status === "running"
-              ? "accent"
-              : "neutral"
-      }
-      label={STEP_STATUS_WORDS[step.status]}
-    />
-  );
-}
-
-/** A pass or attempt as the execution picker names it: `Run 2 · attempt 3`. */
-function executionWords(entry: NodePass, passes: readonly NodePass[]): string {
-  const attempt = formatCount(entry.step.attempt);
-  if (!passes.some((candidate) => candidate.pass > 1)) {
-    return `Attempt ${attempt}`;
-  }
-  const run = `Run ${formatCount(entry.pass)}`;
-  return entry.step.attempt === 1 ? run : `${run} · attempt ${attempt}`;
 }
 
 /**

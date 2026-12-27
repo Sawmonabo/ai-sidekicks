@@ -9,7 +9,11 @@ import type {
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeHandles } from "@ai-sidekicks/contracts/workflow/definition/refusals";
-import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import { formatCount, formatUnitDuration, quantity } from "#renderer/lib/wire/figures.js";
+import type {
+  WorkflowNodeKindSpec,
+  WorkflowParamSpec,
+} from "@ai-sidekicks/contracts/workflow/kind";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -35,13 +39,19 @@ export type StepBox = Node<
     readonly invalid: boolean;
     readonly pinned: boolean;
     readonly packagesNotLocked: boolean;
-    readonly rename: (name: string) => void;
+    readonly versionMark?: string;
+    readonly rename?: (name: string) => void;
   },
   "step"
 >;
 
 /** Draw inputs and outputs from their contract. Tool links run vertically. */
-export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.Element {
+export function StepNode({
+  data,
+  selected,
+  id,
+  isConnectable,
+}: NodeProps<StepBox>): React.JSX.Element {
   const { node, kind, handles, view } = data;
   const [name, setName] = useState<string>();
   const update = useUpdateNodeInternals();
@@ -71,14 +81,21 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       data-disabled={node.disabled}
       data-invalid={data.invalid}
     >
+      {data.versionMark !== undefined && (
+        <small className="meridian-workflow-version-mark">{data.versionMark}</small>
+      )}
       <div className="meridian-workflow-node__title" data-workflow-category={kind?.category}>
         <Glyph name={workflowKindGlyph(kind)} />
-        {name === undefined ? (
+        {name === undefined || data.rename === undefined ? (
           <strong
-            onDoubleClick={(event) => {
-              event.stopPropagation();
-              setName(node.name);
-            }}
+            onDoubleClick={
+              data.rename === undefined
+                ? undefined
+                : (event) => {
+                    event.stopPropagation();
+                    setName(node.name);
+                  }
+            }
           >
             {node.name}
           </strong>
@@ -92,7 +109,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
               setName(event.target.value);
             }}
             onBlur={() => {
-              if (name.trim() !== "") data.rename(name);
+              if (name.trim() !== "") data.rename?.(name);
               setName(undefined);
             }}
             onKeyDown={(event) => {
@@ -158,7 +175,8 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
                   aria-label={handle.label}
                   id={handle.id}
                   type={input ? "target" : "source"}
-                  isConnectableStart={!input || handles.category !== "trigger"}
+                  isConnectable={isConnectable}
+                  isConnectableStart={isConnectable && (!input || handles.category !== "trigger")}
                   position={position}
                   data-tool={tool}
                   style={style}
@@ -183,22 +201,39 @@ function stepSummary({
   | string
   | undefined {
   if (kind === undefined) return undefined;
-  for (const field of kind.params) {
-    if (
-      field.type === "collection" ||
-      field.type === "project" ||
-      field.sensitive === true ||
-      field.type === "secret"
-    )
-      continue;
-    const parameter = visibleParameter(node.kind, field, node.params, kind.params);
-    if (parameter === undefined) continue;
+  const specs = kind.params;
+  function display(field: WorkflowParamSpec): string | undefined {
+    if (field.type === "collection") {
+      const entries = node.params[field.id];
+      if (!Array.isArray(entries)) return undefined;
+      if (node.kind === "agent.multiAgent") return quantity(entries.length, "sidekick");
+      if (node.kind === "flow.setVars") return quantity(entries.length, "assignment");
+      return undefined;
+    }
+    if (field.type === "project" || field.sensitive === true || field.type === "secret")
+      return undefined;
+    const parameter = visibleParameter(node.kind, field, node.params, specs);
+    if (parameter === undefined) return undefined;
     const { value, mode } = parameter;
     if (mode === "expression") return "Expression";
-    if (field.type === "select") {
-      const choice = field.options?.find((option) => option.value === value);
-      if (choice !== undefined) return choice.label;
-      continue;
+    if (field.type === "select")
+      return field.options?.find((option) => option.value === value)?.label;
+    if (field.type === "multiselect" && Array.isArray(value)) {
+      return field.options
+        ?.filter((option) => value.includes(option.value))
+        .map((option) => option.label)
+        .join(", ");
+    }
+    if (field.type === "number" && typeof value === "number") {
+      if (field.id === "durationMs") return formatUnitDuration(value);
+      if (field.id === "numberInputs") return quantity(value, "input");
+      return `${field.label} ${formatCount(value)}`;
+    }
+    if (field.type === "boolean" && node.kind === "browser.screenshot")
+      return value === true ? field.label : "Visible area";
+    if (field.id === "url" && typeof value === "string") {
+      // Only the destination host belongs on the canvas, never credentials or a query string.
+      return URL.canParse(value) ? new URL(value).host : undefined;
     }
     if (field.type === "callbackTool") {
       if (typeof value !== "string" || value === "") return "Choose a tool";
@@ -217,6 +252,50 @@ function stepSummary({
           ? "Choose a sidekick"
           : "General";
     if (typeof value === "string" && value !== "") return value.split("\n", 1)[0];
+    return undefined;
   }
-  return undefined;
+  function fields(separator: string, ...ids: string[]): string {
+    return ids
+      .map((id) => {
+        const field = specs.find((field) => field.id === id);
+        return field === undefined ? undefined : display(field);
+      })
+      .filter(Boolean)
+      .join(separator);
+  }
+  switch (node.kind) {
+    case "trigger.schedule":
+      return fields(" ", "cron", "every", "unit", "timeZone");
+    case "trigger.fileWatch":
+    case "files.read":
+      return fields(" · ", "path", "globs");
+    case "files.parse":
+      return fields(" · ", "format", "field");
+    case "browser.act":
+      return fields(" ", "action", "selector");
+    case "developer.http":
+      return fields(" ", "method", "url");
+    case "developer.git":
+      return fields(" · ", "operation", "name");
+    case "developer.code":
+      return fields(" · ", "tier", "language");
+    case "developer.repoDiff":
+      return fields(" · ", "ref", "against");
+    case "flow.if":
+      return fields(" ", "left", "operator", "right");
+    case "flow.switch":
+      return fields(" · ", "field", "rules");
+    case "flow.merge":
+      return fields(" · ", "mode", "field", "input", "numberInputs");
+    case "flow.wait":
+      return fields(" ", "durationMs", "instant");
+    case "output.saveArtifact":
+      return fields(" · ", "kind", "name");
+    default:
+      for (const field of specs) {
+        const value = display(field);
+        if (value) return value;
+      }
+      return undefined;
+  }
 }

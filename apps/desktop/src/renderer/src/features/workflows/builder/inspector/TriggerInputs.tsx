@@ -2,6 +2,7 @@ import type {
   WorkflowTriggerInput,
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { TRIGGER_INPUT_WORDS } from "../../words.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 import { inspectorInput } from "./context.js";
@@ -56,10 +57,11 @@ export function TriggerInputs(props: {
                 );
               }}
             >
-              <option value="string">Text</option>
-              <option value="boolean">Checkbox</option>
-              <option value="select">Choice</option>
-              <option value="path">Folder</option>
+              {Object.entries(TRIGGER_INPUT_WORDS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
             </select>
           </label>
           {field.type === "select" && (
@@ -85,7 +87,7 @@ export function TriggerInputs(props: {
             </label>
           )}
           <label>
-            Default
+            Starts on
             {field.type === "boolean" ? (
               <input
                 type="checkbox"
@@ -147,6 +149,7 @@ export function TriggerInputs(props: {
       >
         Add input
       </ActionButton>
+      <small>Run now asks for these before it starts.</small>
     </fieldset>
   );
 }

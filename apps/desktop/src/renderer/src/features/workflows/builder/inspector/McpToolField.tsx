@@ -23,7 +23,8 @@ import {
 import { placedPath } from "#renderer/lib/place.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
-import { savedToolLabel, toolLabels } from "#renderer/lib/tool-labels.js";
+import { mcpToolLabels } from "../parameters.js";
+import { savedToolLabel } from "#renderer/lib/tool-labels.js";
 import { useMcpAccounts } from "#renderer/services/daemon/hooks/useMcpAccounts.js";
 import { missingSourceCount } from "#renderer/services/daemon/mcp/inventory.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
@@ -57,7 +58,7 @@ export function McpToolField(props: {
   const selected = servers.find((server) => mcpBindingKeyOf(server) === key);
   const tools = selected && selected.bindingStoreUnavailable !== true ? selected.tools : undefined;
   const listed = useMemo(() => tools?.filter((row) => row.isListed), [tools]);
-  const labels = useMemo(() => toolLabels(listed ?? []), [listed]);
+  const labels = useMemo(() => mcpToolLabels(tools ?? []), [tools]);
   const name = typeof value?.toolName === "string" ? value.toolName : "";
   const tool = tools?.find((row) => row.toolName === name);
   const missing = inventory === undefined ? 0 : missingSourceCount(inventory);
@@ -147,7 +148,7 @@ export function McpToolField(props: {
           <option value="">{listed?.length === 0 ? "No tools listed" : "Choose a tool"}</option>
           {name !== "" && !tool?.isListed && (
             <option value={name} disabled>
-              {savedToolLabel(name, tool?.toolWord)}
+              {labels.get(name) ?? savedToolLabel(name)}
               {tools && " · Not listed"}
             </option>
           )}

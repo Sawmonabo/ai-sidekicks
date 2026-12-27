@@ -5,7 +5,11 @@
 // by the catalog's names and read as its key's words when the catalog has no name for it.
 
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import type { WorkflowNodeKindId } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowNodeKindId,
+  WorkflowNodeOnError,
+  WorkflowTriggerInput,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import { WORKFLOW_NODE_KIND_NAMES } from "@ai-sidekicks/contracts/workflow/kind";
 import type {
   WorkflowRunStatus,
@@ -27,6 +31,21 @@ import {
   type FigureOrigin,
   type FigureSentencePart,
 } from "#renderer/lib/figure-sentence.js";
+
+/** How a trigger input is filled, in its field and the saved version inspector. */
+export const TRIGGER_INPUT_WORDS: Readonly<Record<WorkflowTriggerInput["type"], string>> = {
+  string: "Text",
+  boolean: "Checkbox",
+  select: "Choice",
+  path: "Folder",
+};
+
+/** The node's action on error, in its settings and the saved version inspector. */
+export const NODE_ERROR_WORDS: Readonly<Record<WorkflowNodeOnError, string>> = {
+  stop: "Stop",
+  continue: "Continue",
+  continueErrorOutput: "Continue on error output",
+};
 
 /** A run's status as its chip reads it. */
 export const RUN_STATUS_WORDS: Readonly<Record<WorkflowRunStatus, string>> = {

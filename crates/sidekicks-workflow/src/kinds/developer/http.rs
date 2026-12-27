@@ -44,7 +44,7 @@ pub(super) fn kind() -> NodeKind {
             ]},
             {"id":"body","label":"Body","type":"json","showWhen":{"method":BODY_METHODS}},
             {"id":"split","label":"Split the array into items","type":"boolean","default":true},
-            {"id":"timeoutMs","label":"Timeout (ms)","type":"number"}
+            super::super::timeout_param()
         ]),
         WorkflowNodeSideEffects::External,
         |context, params, _| Box::pin(bounded(context, params, send(context, params))),

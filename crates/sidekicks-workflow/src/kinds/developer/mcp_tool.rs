@@ -43,7 +43,7 @@ pub(super) fn kind() -> NodeKind {
         json!([
             {"id":"tool","label":"Tool","type":"mcpTool","required":true},
             {"id":"arguments","label":"Arguments","type":"json"},
-            {"id":"timeoutMs","label":"Timeout (ms)","type":"number"}
+            super::super::timeout_param()
         ]),
         WorkflowNodeSideEffects::External,
         |context, params, item| Box::pin(run(context, params, item.json.0)),

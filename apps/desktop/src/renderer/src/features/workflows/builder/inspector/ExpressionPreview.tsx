@@ -23,11 +23,11 @@ export function ExpressionPreview({
     if (expression === "" || expression !== value || node.expressionBindings === undefined)
       return [];
     const nodes = workflowNodes(editing.document);
-    const [bindings] = workflowExpressionBindings(
+    const [indexed] = workflowExpressionBindings(
       [{ ...node, params: { preview: expression } }],
       nodes,
     );
-    const targets = new Set(Object.values(bindings ?? {}));
+    const targets = new Set(Object.values(indexed?.bindings ?? {}));
     return nodes.filter(({ id }) => targets.has(id)).map(({ id, name }) => ({ id, name }));
   }, [editing.document, expression, node, value]);
   useEffect(() => {
@@ -44,7 +44,11 @@ export function ExpressionPreview({
       ? undefined
       : JSON.stringify([
           definitionId,
+          inspection.summary?.lastRun?.workflowRunId,
+          inspection.summary?.lastRun?.status,
           inspection.run?.workflowRunId,
+          inspection.run?.status,
+          inspection.previewKey,
           node.id,
           item,
           expression,

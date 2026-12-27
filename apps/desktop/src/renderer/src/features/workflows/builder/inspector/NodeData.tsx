@@ -1,13 +1,12 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useMemo, useState } from "react";
-import type {
-  WorkflowItem,
-  WorkflowPinnedItem,
-} from "@ai-sidekicks/contracts/workflow/definition/item";
+import { useEffect, useMemo, useState } from "react";
+import type { WorkflowItem } from "@ai-sidekicks/contracts/workflow/definition/item";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { itemCountWords } from "../../words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { readWorkflowPin } from "#renderer/services/workflow-input.js";
 import { ActionButton } from "../../components/ActionButton.js";
@@ -20,15 +19,93 @@ import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
 
 /** The selected execution's data and any manual test data pinned over it. */
 export function NodeData(props: DataProps): React.JSX.Element {
-  const pin = props.inspection.editing.document.pinData?.[props.inspection.node.id];
-  if (props.which === "Output" && pin !== undefined) return <Items {...props} items={pin} pinned />;
-  if (props.step === undefined)
-    return props.which === "Output" ? (
-      <Items {...props} items={[]} pinned={false} />
-    ) : (
+  const { inspection, which, step } = props;
+  const { editing, node } = inspection;
+  const [showPin, setShowPin] = useState(false);
+  if (which !== "Output") {
+    return step === undefined ? (
       <p>Run this node to see its data.</p>
+    ) : (
+      <Recorded {...props} step={step} />
     );
-  return <Recorded {...props} step={props.step} />;
+  }
+  const source = editing.unfinished.get(pinDraftPath(node.id));
+  if (source !== undefined) return <PinEditor {...props} source={source} />;
+  const pin = editing.document.pinData?.[node.id];
+  const pinned = pin !== undefined && (showPin || step === undefined);
+  return (
+    <>
+      {pin !== undefined && step !== undefined && (
+        <div className="meridian-workflow-line">
+          <ActionButton aria-pressed={!pinned} onClick={() => setShowPin(false)}>
+            Recorded output
+          </ActionButton>
+          <ActionButton aria-pressed={pinned} onClick={() => setShowPin(true)}>
+            Pinned test data
+          </ActionButton>
+        </div>
+      )}
+      {pinned ? (
+        <Items {...props} items={pin} pinned />
+      ) : step !== undefined ? (
+        <Recorded {...props} step={step} />
+      ) : (
+        <Items {...props} items={[]} pinned={false} />
+      )}
+    </>
+  );
+}
+
+/** An unfinished pin belongs to the node, independent of tabs, passes and recorded output. */
+export function pinDraftPath(nodeId: string): string {
+  return `${nodeId}/output/pin`;
+}
+
+function PinEditor({
+  inspection,
+  canPin,
+  source,
+}: DataProps & { readonly source: string }): React.JSX.Element {
+  const { editing, node } = inspection;
+  const [failure, setFailure] = useState<string>();
+  const path = pinDraftPath(node.id);
+  function save(): void {
+    try {
+      const items = readWorkflowPin(source);
+      void editing.pin(node.id, items).then((applied) => {
+        if (applied) editing.holdInput(path, undefined, source);
+      });
+    } catch (error: unknown) {
+      setFailure(
+        error instanceof Error && !(error instanceof SyntaxError)
+          ? error.message
+          : "Enter valid JSON.",
+      );
+    }
+  }
+  return (
+    <>
+      <textarea
+        className="meridian-workflow-code"
+        aria-label="Edit test data"
+        value={source}
+        onChange={(event) => {
+          editing.holdInput(path, event.target.value);
+          setFailure(undefined);
+        }}
+      />
+      {failure !== undefined && <small role="alert">{failure}</small>}
+      {!canPin && <small>This node can’t use pinned data.</small>}
+      <div className="meridian-workflow-line">
+        <ActionButton disabled={editing.saving} onClick={() => editing.holdInput(path, undefined)}>
+          Cancel
+        </ActionButton>
+        <ActionButton disabled={!canPin || editing.saving} onClick={save}>
+          Save and pin
+        </ActionButton>
+      </div>
+    </>
+  );
 }
 
 interface DataProps {
@@ -40,11 +117,15 @@ interface DataProps {
 
 function Recorded(props: DataProps & { readonly step: WorkflowStep }): React.JSX.Element {
   const { bridge, clock } = props.inspection.location.sources;
-  const { read, readAgain } = useStepPayloadRead(
-    bridge,
-    props.step,
-    props.which === "Output" ? "output" : "input",
-  );
+  const { step } = props;
+  const which = props.which === "Output" ? "output" : "input";
+  const { read, readAgain } = useStepPayloadRead(bridge, step, which);
+  const { setFieldSample } = props.inspection.editing;
+  useEffect(() => {
+    if (read.kind !== "read" || read.storage.kind !== "artifact") return;
+    setFieldSample({ step, which, items: read.items });
+    return () => setFieldSample(undefined);
+  }, [read, step, which, setFieldSample]);
   if (read.kind === "reading") return <LoadingNotice title="Loading…" clock={clock} />;
   if (read.kind === "failed")
     return (
@@ -68,8 +149,7 @@ function Items(
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
   const [item, setItem] = useState(0);
-  const [source, setSource] = useState<string>();
-  const [failure, setFailure] = useState<string>();
+  const [fieldsOpen, setFieldsOpen] = useState(false);
   const filtered = useMemo(
     () =>
       search === ""
@@ -79,22 +159,30 @@ function Items(
   );
   const current = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const copy = usePayloadJsonCopy(items, `${which} of ${node.name}`);
-  function pin(next: WorkflowPinnedItem[] | null): void {
-    void editing.pin(node.id, next).then((applied) => {
-      if (applied) {
-        setSource(undefined);
-        setFailure(undefined);
-      }
-    });
-  }
-  function save(): void {
-    try {
-      if (source === undefined) return;
-      pin(readWorkflowPin(source));
-    } catch (error: unknown) {
-      setFailure(error instanceof Error ? error.message : "Enter valid JSON.");
-    }
-  }
+  const fields = (
+    <>
+      {current.length > 1 && (
+        <label>
+          Item{" "}
+          <select
+            value={current[item] === undefined ? 0 : item}
+            onChange={(event) => {
+              setItem(Number(event.target.value));
+            }}
+          >
+            {current.map((_, index) => (
+              <option key={index} value={index}>
+                {formatCount(page * PAGE_SIZE + index + 1)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {current.length > 0 && (
+        <Schema value={(current[item] ?? current[0])?.json} path="$json" depth={0} />
+      )}
+    </>
+  );
   const pinnable = props.canPin ? pinnedItemsOf(items) : undefined;
   return (
     <>
@@ -102,19 +190,18 @@ function Items(
         <div>
           Pinned test data{" "}
           <ActionButton
+            disabled={editing.saving}
             onClick={() => {
-              pin(null);
+              void editing.pin(node.id, null);
             }}
           >
             Unpin
           </ActionButton>
         </div>
       )}
-      {step?.advisories?.map((advice) => (
-        <small key={advice}>{advice}</small>
-      ))}
+      {!props.pinned && step?.advisories?.map((advice) => <small key={advice}>{advice}</small>)}
       <div className="meridian-workflow-line">
-        {formatCount(filtered.length)} items{" "}
+        <FigureSentence parts={itemCountWords(filtered.length)} />{" "}
         <CopyButton clipboardCopy={copy} label="Copy as JSON" />
       </div>
       <input
@@ -145,28 +232,13 @@ function Items(
       ) : mode === "JSON" ? (
         <PayloadJson items={current} label={which} />
       ) : (
-        <>
-          {current.length > 1 && (
-            <label>
-              Item{" "}
-              <select
-                value={current[item] === undefined ? 0 : item}
-                onChange={(event) => {
-                  setItem(Number(event.target.value));
-                }}
-              >
-                {current.map((_, index) => (
-                  <option key={index} value={index}>
-                    {formatCount(page * PAGE_SIZE + index + 1)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {current.length > 0 && (
-            <Schema value={(current[item] ?? current[0])?.json} path="$json" depth={0} />
-          )}
-        </>
+        fields
+      )}
+      {which === "Input" && mode !== "Schema" && current.length > 0 && (
+        <details onToggle={(event) => setFieldsOpen(event.currentTarget.open)}>
+          <summary>Input fields</summary>
+          {fieldsOpen && fields}
+        </details>
       )}
       {filtered.length > PAGE_SIZE && (
         <div className="meridian-workflow-line">
@@ -179,7 +251,7 @@ function Items(
             Previous
           </ActionButton>
           <span>
-            Page {page + 1} of {Math.ceil(filtered.length / PAGE_SIZE)}
+            Page {formatCount(page + 1)} of {formatCount(Math.ceil(filtered.length / PAGE_SIZE))}
           </span>
           <ActionButton
             disabled={(page + 1) * PAGE_SIZE >= filtered.length}
@@ -198,48 +270,24 @@ function Items(
           <>
             {!props.pinned && items.length > 0 && (
               <ActionButton
+                disabled={editing.saving}
                 onClick={() => {
-                  pin(pinnable);
+                  void editing.pin(node.id, pinnable);
                 }}
               >
                 Pin output
               </ActionButton>
             )}
-            {source === undefined ? (
-              <ActionButton
-                onClick={() => {
-                  setSource(JSON.stringify(pinnable, null, 2));
-                }}
-              >
-                Edit JSON
-              </ActionButton>
-            ) : (
-              <>
-                <textarea
-                  className="meridian-workflow-code"
-                  aria-label="Edit test data"
-                  value={source}
-                  onChange={(event) => {
-                    setSource(event.target.value);
-                    setFailure(undefined);
-                  }}
-                />
-                <div className="meridian-workflow-line">
-                  <ActionButton
-                    onClick={() => {
-                      setSource(undefined);
-                      setFailure(undefined);
-                    }}
-                  >
-                    Cancel
-                  </ActionButton>
-                  <ActionButton onClick={save}>Save and pin</ActionButton>
-                </div>
-              </>
-            )}
+            <ActionButton
+              disabled={editing.saving}
+              onClick={() => {
+                editing.holdInput(pinDraftPath(node.id), JSON.stringify(pinnable, null, 2));
+              }}
+            >
+              Edit JSON
+            </ActionButton>
           </>
         ))}
-      {failure !== undefined && <small role="alert">{failure}</small>}
     </>
   );
 }

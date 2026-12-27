@@ -31,7 +31,7 @@ pub(crate) fn kinds() -> [NodeKind; 3] {
                 binding,
                 {"id": "prompt", "type": "text", "label": "Prompt", "required": true},
                 {"id": "outputSchema", "type": "json", "label": "Output schema"},
-                {"id": "timeoutMs", "type": "number", "label": "Timeout in milliseconds"}
+                super::timeout_param()
             ]),
         ),
         kind(

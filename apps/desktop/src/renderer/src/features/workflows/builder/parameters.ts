@@ -1,3 +1,5 @@
+import type { McpToolReading } from "@ai-sidekicks/contracts/mcp/server";
+import { savedToolLabel, toolLabels } from "#renderer/lib/tool-labels.js";
 import {
   isWorkflowConditionMet,
   isWorkflowLiteralParam,
@@ -32,4 +34,13 @@ export function visibleParameter(
       ? "expression"
       : "fixed";
   return { value, mode };
+}
+
+/** Disambiguate selectable tools together, preserving the last known word for an unlisted tool. */
+export function mcpToolLabels(tools: readonly McpToolReading[]): ReadonlyMap<string, string> {
+  const labels = new Map(toolLabels(tools.filter((tool) => tool.isListed)));
+  for (const tool of tools) {
+    if (!tool.isListed) labels.set(tool.toolName, savedToolLabel(tool.toolName, tool.toolWord));
+  }
+  return labels;
 }

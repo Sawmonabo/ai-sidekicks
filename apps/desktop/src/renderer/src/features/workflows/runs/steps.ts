@@ -2,6 +2,7 @@
 // node a step belongs to, and whether a wait needs a person. The header, the step panel, the
 // status chip and the graph all ask, so each rule is written once here.
 
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import type {
   WorkflowStepStatus,
   WorkflowWaitCause,
@@ -63,4 +64,25 @@ export function nodePasses(steps: readonly WorkflowStep[], nodeId: string): read
     }
     return { step, pass };
   });
+}
+
+/** Follow the latest pass until the person chooses a particular execution in this run. */
+export function nodeExecution(
+  steps: readonly WorkflowStep[],
+  nodeId: string,
+  index: number | undefined,
+): { readonly passes: readonly NodePass[]; readonly picked: NodePass | undefined } {
+  const passes = nodePasses(steps, nodeId);
+  const picked = passes.find((entry) => entry.step.executionIndex === index) ?? passes.at(-1);
+  return { passes, picked };
+}
+
+/** A pass or attempt as the execution picker names it: `Run 2 · attempt 3`. */
+export function executionWords(entry: NodePass, passes: readonly NodePass[]): string {
+  const attempt = formatCount(entry.step.attempt);
+  if (passes.at(-1)?.pass === 1) {
+    return `Attempt ${attempt}`;
+  }
+  const run = `Run ${formatCount(entry.pass)}`;
+  return entry.step.attempt === 1 ? run : `${run} · attempt ${attempt}`;
 }

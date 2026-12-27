@@ -161,6 +161,10 @@ function AnsweredWorkflowsScreen(props: {
   );
   const { listState, runCountState, openRunId } = screen;
   const { route } = props.context;
+  const builderLoading =
+    route.kind === "workflows" && route.tab === "builder" && route.definitionId !== undefined ? (
+      <LoadingNotice clock={screen.sources.clock} title="Loading…" />
+    ) : null;
   return (
     <WorkflowCommandTargetsContext.Provider value={props.commandTargets}>
       <WorkflowsDestination
@@ -187,11 +191,10 @@ function AnsweredWorkflowsScreen(props: {
           </div>
         )}
         {route.kind === "workflows" && route.tab === "builder" ? (
-          <Suspense
-            fallback={<LoadingNotice clock={screen.sources.clock} title="Loading workflow…" />}
-          >
+          <Suspense fallback={builderLoading}>
             <WorkflowBuilder
               key={route.definitionId ?? "new"}
+              loading={builderLoading}
               definitionId={route.definitionId}
               frameStore={frameStore}
               sources={screen.sources}

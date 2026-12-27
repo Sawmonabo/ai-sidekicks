@@ -53,6 +53,14 @@ mod triggers;
 /// The param holding a command step's shell line.
 pub(crate) const COMMAND_PARAM: &str = "command";
 
+/// The optional positive millisecond budget for one workflow step.
+fn timeout_param() -> Value {
+    serde_json::json!({
+        "id": "timeoutMs", "type": "number", "label": "Timeout (ms)",
+        "help": "Empty means no limit."
+    })
+}
+
 /// Runs one kind's step. Only the engine calls an executor.
 pub(crate) trait NodeExecutor: Send + Sync {
     /// Runs the step over `inputs`, one list of items per input handle in handle order. Its

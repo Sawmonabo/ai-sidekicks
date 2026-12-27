@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   WorkflowNodeOnError,
   WorkflowTriggerNode,
@@ -9,12 +9,19 @@ import { ActionButton } from "../../components/ActionButton.js";
 import { NodeLink } from "../../components/NodeLink.js";
 import { StepPermission } from "../../components/StepPermission.js";
 import { SkippedFire } from "../../definitions/components/SkippedFire.js";
-import { latestStepByNode } from "../../runs/page/graph/node-views.js";
+import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
+import { useRunTimesNow } from "../../hooks/useRunTimesNow.js";
+import { isGoing } from "../../runs/controls.js";
+import { nodeExecution } from "../../runs/steps.js";
+import { stepTabKey } from "../../runs/page/step/address.js";
+import { StepExecution } from "../../runs/page/step/components/StepExecution.js";
 import { StepError } from "../../runs/page/step/components/StepError.js";
 import { RetryStep } from "../../runs/page/step/components/RetryStep.js";
 import { credentialRemedy } from "../../runs/page/step/receipts.js";
 import { useWorkflowSecrets } from "../hooks/useWorkflowSecrets.js";
-import { nodeKindWords } from "../../words.js";
+import { NODE_ERROR_WORDS, nodeKindWords } from "../../words.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { workflowNodes } from "../../canvas/nodes.js";
 import { replaceNode } from "../document.js";
@@ -24,7 +31,7 @@ import { Parameters } from "./Parameters.js";
 import { TriggerInputs } from "./TriggerInputs.js";
 import { Webhook } from "./Webhook.js";
 import { KeptValues } from "./KeptValues.js";
-import { NodeData } from "./NodeData.js";
+import { NodeData, pinDraftPath } from "./NodeData.js";
 
 const EDITOR_TABS = ["Parameters", "Settings"] as const;
 const TABS = [...EDITOR_TABS, "Input", "Output", "Schema", "Error"] as const;
@@ -47,19 +54,36 @@ export function Inspector(props: Inspection): React.JSX.Element {
       : undefined;
   const kind = kindOf(kinds, node);
   const tabs = toolOnly ? EDITOR_TABS : TABS;
-  const step = run === undefined ? undefined : latestStepByNode(run.steps).get(node.id);
+  const [execution, setExecution] = useState<{ runId: string; index: number }>();
+  const index = execution?.runId === run?.workflowRunId ? execution?.index : undefined;
+  const { passes, picked } = useMemo(
+    () => nodeExecution(run?.steps ?? [], node.id, index),
+    [run?.steps, node.id, index],
+  );
+  const step = picked?.step;
+  const latest = passes.at(-1)?.step;
   const [schemaOpen, setSchemaOpen] = useState(false);
-  const [selectedTab, setTab] = useState<(typeof TABS)[number]>();
+  const [selectedTab, setTab] = useState<(typeof TABS)[number] | undefined>(() =>
+    editing.unfinished.has(pinDraftPath(node.id)) ? "Output" : undefined,
+  );
+  const [openedLive] = useState(() => run !== undefined && isGoing(run.status));
+  const initial =
+    step?.error !== undefined
+      ? "Error"
+      : openedLive || (run !== undefined && isGoing(run.status))
+        ? "Output"
+        : "Parameters";
   const tab =
     toolOnly && selectedTab !== "Settings"
       ? "Parameters"
       : selectedTab === "Error" && step?.error === undefined
         ? "Output"
-        : (selectedTab ?? (step?.error === undefined ? "Parameters" : "Error"));
-  const bindings = useBindingCatalog(tab === "Parameters" && kind?.category === "agent");
+        : (selectedTab ?? initial);
+  const showsParams = tab === "Parameters" || tab === "Input" || tab === "Schema";
+  const bindings = useBindingCatalog(showsParams && kind?.category === "agent");
   const secrets = useWorkflowSecrets(
     props.location.sources.bridge,
-    tab === "Parameters" ? kind?.params : undefined,
+    showsParams ? kind?.params : undefined,
   );
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
@@ -72,10 +96,38 @@ export function Inspector(props: Inspection): React.JSX.Element {
   const { retry, ...withoutRetry } = node;
   const path = `${node.id}/settings`;
   const canPin = editing.graph.nodeHandles[node.id]?.canPin === true;
+  const parameters =
+    kind !== undefined ? (
+      <Parameters
+        secrets={secrets}
+        bindings={bindings}
+        inspection={{
+          ...props,
+          previewKey: latest === undefined ? undefined : stepTabKey(latest, "input"),
+        }}
+        specs={kind.params}
+        params={node.params}
+        update={(params, key) => {
+          edit({ ...node, params }, key);
+        }}
+      />
+    ) : (
+      <p role="alert">This node is unavailable.</p>
+    );
+  const showExecution = run !== undefined && tab !== "Parameters" && tab !== "Settings";
+  const nowMs = useRunTimesNow({
+    drawn: showExecution ? [step] : [],
+    isTicking: false,
+    namesDays: showExecution && step !== undefined,
+    isPartOfDayShown: false,
+  });
   return (
     <aside className="meridian-workflow-inspector" aria-label="Node inspector">
       <div className="meridian-workflow-line">
-        <strong>{kind?.displayName ?? nodeKindWords(node.kind)}</strong>
+        <strong>
+          {kind?.displayName ?? nodeKindWords(node.kind)} v
+          <WireFigure value={formatCount(node.kindVersion)} />
+        </strong>
         {props.stale && step !== undefined && <small>Stale</small>}
         <span className="meridian-workflow-spacer" />
         <ActionButton
@@ -120,6 +172,32 @@ export function Inspector(props: Inspection): React.JSX.Element {
           ))}
       </div>
       <div className="meridian-workflow-scroll meridian-workflow-fields" ref={scroll}>
+        {showExecution && (
+          <>
+            <div className="meridian-workflow-line">
+              <StepExecution
+                picked={picked}
+                passes={passes}
+                onSelectExecution={(index) => {
+                  setExecution({ runId: run.workflowRunId, index });
+                }}
+              />
+              {step?.pinHash !== undefined && <small>Ran with pinned data</small>}
+            </div>
+            {step !== undefined && (
+              <small>
+                Started <DayClockFigure at={step.startedAt} nowMs={nowMs} locale={props.locale} />
+                {step.finishedAt !== undefined && (
+                  <>
+                    {" "}
+                    · Finished{" "}
+                    <DayClockFigure at={step.finishedAt} nowMs={nowMs} locale={props.locale} />
+                  </>
+                )}
+              </small>
+            )}
+          </>
+        )}
         {tab === "Parameters" ? (
           <>
             <small>{kind?.description}</small>
@@ -137,20 +215,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
                 )}
               </details>
             )}
-            {kind !== undefined ? (
-              <Parameters
-                secrets={secrets}
-                bindings={bindings}
-                inspection={props}
-                specs={kind.params}
-                params={node.params}
-                update={(params, key) => {
-                  edit({ ...node, params }, key);
-                }}
-              />
-            ) : (
-              <p role="alert">This node is unavailable.</p>
-            )}
+            {parameters}
             {node.id === document.trigger?.id && (
               <TriggerInputs node={node} editing={editing} change={edit} />
             )}
@@ -196,9 +261,11 @@ export function Inspector(props: Inspection): React.JSX.Element {
                       edit({ ...node, onError: event.target.value as WorkflowNodeOnError });
                     }}
                   >
-                    <option value="stop">Stop</option>
-                    <option value="continue">Continue</option>
-                    <option value="continueErrorOutput">Continue on error output</option>
+                    {Object.entries(NODE_ERROR_WORDS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label>
@@ -299,7 +366,25 @@ export function Inspector(props: Inspection): React.JSX.Element {
             </>
           )
         ) : (
-          <NodeData key={tab} inspection={props} step={step} which={tab} canPin={canPin} />
+          <>
+            <NodeData
+              key={
+                step === undefined
+                  ? tab
+                  : `${tab}/${step.workflowRunId}/${String(step.executionIndex)}`
+              }
+              inspection={props}
+              step={step}
+              which={tab}
+              canPin={canPin}
+            />
+            {showsParams && (
+              <>
+                <strong>Parameters</strong>
+                {parameters}
+              </>
+            )}
+          </>
         )}
       </div>
     </aside>
