@@ -81,7 +81,7 @@ impl ProviderSessions {
         let failed: Vec<AgentTreeMember> = sweep
             .stop_descendants(
                 session_id,
-                SweepRoot::Session,
+                SweepRoot::LeadProvider(from.clone()),
                 None,
                 read_bound,
                 InterventionActor::Daemon(DaemonInterventionActor::Value),

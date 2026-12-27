@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::restore::SessionRestoreTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
+use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::SessionCloseCause;
 use sidekicks_provider::port::run_host::{RunHost, RunHostError};
 use sidekicks_provider::run::turn_end::StartedTurn;
@@ -405,7 +406,18 @@ async fn a_target_in_an_earlier_run_rolls_back_every_later_run_in_one_write() {
     let scene = scene(applied_in_place()).await;
     let fixture = &scene.fixture;
     fixture.set_run_state(scene.run_id, "completed");
-    let later_run_id = fixture.insert_run("running").await;
+    let later_run_id = fixture.insert_run("starting").await;
+    fixture
+        .queue
+        .provider_sessions
+        .open_run_binding(
+            later_run_id,
+            fixture.session_id,
+            DaemonTurnProcess::LiveOnly,
+        )
+        .await
+        .expect("the later run continues the same conversation");
+    fixture.set_run_state(later_run_id, "running");
     let companions = recovery_companions(
         &scene,
         later_run_id,

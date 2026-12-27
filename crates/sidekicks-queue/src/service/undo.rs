@@ -26,16 +26,13 @@ use sidekicks_provider::left_conversations::{
 };
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStoreError, compose_relaunch_statements,
-    read_binding,
 };
 use sidekicks_session::checkpoints::resends::stage_resend_statement;
 use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
-use sidekicks_session::run::conversation_anchors::{
-    ActivePrompts, ConversationAnchorsReadError, ConversationRuns,
-};
+use sidekicks_session::run::conversation_anchors::{ActivePrompts, ConversationAnchorsReadError};
 use sidekicks_session::run::engine::undo::{
     RollbackCheckError, RollbackCompanionCheck, RollbackCompanions, RunCut, RunRollback,
     check_rollback,
@@ -45,7 +42,7 @@ use sidekicks_session::run::superseded::StoredRollbackMismatchError;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
-use sidekicks_store::events::session::read::SessionEventReads;
+use sidekicks_store::events::session::read::{SessionEventReads, session_read_bound};
 use tokio::sync::watch;
 
 use self::reach::cut_messages::read_cut_messages;
@@ -54,6 +51,7 @@ use super::RunQueue;
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::provider_session::resume::read_cut_source;
 
 pub mod order;
 pub(crate) mod reach;
@@ -249,6 +247,18 @@ impl RunQueue {
             .binding_cursors()
             .current_binding(&session_id)
             .ok_or(ConversationCutError::NoLiveBinding)?;
+        let run = reach.reach.checkpoint.run_id;
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let binding_id = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction().map_err(QueueError::from)?;
+                read_cut_source(&snapshot, session_id, bound, run, Some(&binding_id))
+                    .map_err(QueueError::from)?
+                    .map(|(_, leg, _)| leg.id)
+                    .ok_or(ConversationCutError::NoLiveBinding)
+            })
+            .await?;
         self.ask_provider_cut(session_id, binding_id, reach, true)
             .await
     }
@@ -671,7 +681,12 @@ impl RunQueue {
                         RollbackCheckError::Database(error) => QueueError::from(error).into(),
                     },
                 )?;
-                let binding = read_binding(reader, &binding_id)
+                // Stops and provider settlement may have changed the live leg since the preview.
+                let snapshot = reader.unchecked_transaction().map_err(QueueError::from)?;
+                let bound = session_read_bound(&*read_damaged_from_sequence, &session_id, None);
+                let (_, binding, owners) = read_cut_source(
+                    &snapshot, session_id, bound, cut.run_id, Some(&binding_id),
+                )
                     .map_err(QueueError::from)?
                     .ok_or(ConversationCutError::NoLiveBinding)?;
                 // The fence opens the binding's run at the point its rollback writes.
@@ -694,13 +709,10 @@ impl RunQueue {
                     Vec::new()
                 };
                 let prompts = if may_restart {
-                    let snapshot = reader.unchecked_transaction().map_err(QueueError::from)?;
                     let head = SessionEventReads::new(&snapshot, &*read_damaged_from_sequence)
                         .read_head(&session_id)
                         .map_err(QueueError::from)?
                         .ok_or(ConversationCutError::Damaged)?;
-                    let owners = ConversationRuns::lead(&snapshot, session_id, &binding.id, head)
-                        .map_err(QueueError::from)?;
                     ActivePrompts::read(&snapshot, session_id, head, &owners)
                         .map_err(|error| match error {
                             ConversationAnchorsReadError::Database(error) => QueueError::from(error).into(),

@@ -45,9 +45,9 @@ impl RunBindingCursors {
         Ok(self.account_moves.acquire(owner.session_id).await)
     }
 
-    /// A lead carries earlier lead runs with active helpers or copies. A child carries its own
-    /// run and descendants only, including older bindings of those runs. Pinned riders and those
-    /// on a different payer stay put.
+    /// A lead carries earlier lead runs with native helpers or copies. Independent agents
+    /// move on their own queues. Each move includes older bindings of its own run and
+    /// leaves pinned riders and those on a different payer alone.
     pub(super) async fn read_riders(
         &self,
         session_id: SessionId,
@@ -78,38 +78,32 @@ impl RunBindingCursors {
                         session_id,
                     });
                 }
-                let root = if run.parent_run_id.is_none() && run.reached_by.is_none() {
-                    SweepRoot::Session
-                } else {
-                    SweepRoot::Run(moved.run_id)
-                };
-                let read_bound =
-                    session_read_bound(&*read_damaged_from_sequence, &session_id, None);
-                // Seeding the moved run also stops a nested helper's parent walk at this root.
+                let is_lead = run.parent_run_id.is_none() && run.reached_by.is_none();
                 let mut ridden = HashSet::from([moved.run_id]);
-                for descendant in read_descendants(reader, &session_id, &root, None, read_bound)? {
-                    // A bridged or workflow run rides its own binding; a helper the one its
-                    // nearest bound ancestor holds, found by the walk up.
-                    let mut walked = match descendant.stop {
-                        DescendantStop::Run { run_id } => {
-                            ridden.insert(run_id);
-                            None
-                        }
-                        DescendantStop::Helper {
+                if is_lead {
+                    let bound = session_read_bound(&*read_damaged_from_sequence, &session_id, None);
+                    let root = SweepRoot::LeadProvider(moved.provider_name.clone());
+                    for child in read_descendants(reader, &session_id, &root, None, bound)? {
+                        let DescendantStop::Helper {
                             carrying_run_id, ..
-                        } => Some(carrying_run_id),
-                    };
-                    while let Some(run_id) = walked
-                        && ridden.insert(run_id)
-                    {
-                        walked = runs
-                            .read_run_parentage(&run_id)?
-                            .and_then(|parentage| parentage.parent_run_id);
+                        } = child.stop
+                        else {
+                            continue;
+                        };
+                        // A live helper can still ride a completed lead through an ended parent.
+                        let mut parent = Some(carrying_run_id);
+                        while let Some(id) = parent
+                            && ridden.insert(id)
+                        {
+                            parent = runs
+                                .read_run_parentage(&id)?
+                                .and_then(|row| row.parent_run_id);
+                        }
                     }
                 }
                 let ridden: Vec<RunId> = ridden.into_iter().collect();
                 let mut riders = read_bindings_of_runs(reader, &ridden)?;
-                if root == SweepRoot::Session {
+                if is_lead {
                     for copy_binding_id in copies {
                         if !riders.iter().any(|rider| rider.id == copy_binding_id)
                             && let Some(copy_binding) = read_binding(reader, &copy_binding_id)?

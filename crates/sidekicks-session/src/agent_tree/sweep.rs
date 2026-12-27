@@ -32,6 +32,9 @@ pub enum SweepRoot {
     /// Below every run with no parent: every agent the session dispatched, a helper an earlier
     /// lead run left running included.
     Session,
+    /// The lead's native helpers on this provider, including those still running
+    /// under an earlier lead turn. Independent agents have their own processes.
+    LeadProvider(ProviderId),
     /// Below this run.
     Run(RunId),
 }
@@ -91,7 +94,7 @@ pub fn read_descendants(
 ) -> Result<Vec<Descendant>, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let mut children_of: HashMap<RunId, Vec<(RunId, &StoredRun)>> = HashMap::new();
-    let mut roots = VecDeque::from_iter(tree.workflow_roots.iter().copied());
+    let mut roots = VecDeque::new();
     for (&run_id, run) in &tree.runs {
         match run.parent_run_id {
             Some(parent_run_id) => children_of
@@ -102,7 +105,11 @@ pub fn read_descendants(
         }
     }
     let mut walk = match root {
-        SweepRoot::Session => roots,
+        SweepRoot::Session => {
+            roots.extend(tree.workflow_roots.iter().copied());
+            roots
+        }
+        SweepRoot::LeadProvider(_) => roots,
         SweepRoot::Run(run_id) => VecDeque::from([*run_id]),
     };
 
@@ -110,6 +117,11 @@ pub fn read_descendants(
     let mut listed: Vec<(WireInstant, String, Descendant)> = Vec::new();
     while let Some(parent_run_id) = walk.pop_front() {
         for &(run_id, run) in children_of.get(&parent_run_id).into_iter().flatten() {
+            if matches!(root, SweepRoot::LeadProvider(_))
+                && run.reached_by != Some(ChildRunProvenance::ProviderSubagent)
+            {
+                continue;
+            }
             walk.push_back(run_id);
             let is_after = started_after.is_none_or(|after| {
                 run.queued_sequence
@@ -146,7 +158,9 @@ pub fn read_descendants(
                         continue;
                     };
                     let node = &tree.nodes[place];
-                    if node.own_run_id != run_id {
+                    if node.own_run_id != run_id
+                        || matches!(root, SweepRoot::LeadProvider(id) if id != &node.provider_name)
+                    {
                         continue;
                     }
                     listed.push((

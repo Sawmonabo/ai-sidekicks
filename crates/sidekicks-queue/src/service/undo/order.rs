@@ -618,12 +618,9 @@ async fn run_held<Steps: UndoSteps>(
             .map_err(|error| UndoError::Session(Box::new(error)))?;
     }
     // The cut and the held calls' settle reach the provider through the session's live process.
-    if has_conversation
-        && let Some(lead) = &lead
-        && !steps.is_live(session_id)
-    {
+    if has_conversation && lead.is_some() && !steps.is_live(session_id) {
         steps
-            .make_live(session_id, lead.run_id)
+            .make_live(session_id, point.checkpoint.run_id)
             .await
             .map_err(|error| UndoError::Session(Box::new(error)))?;
     }

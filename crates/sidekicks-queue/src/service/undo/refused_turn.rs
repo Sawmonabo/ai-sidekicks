@@ -142,12 +142,9 @@ impl RunQueue {
         };
         let is_continued_later = continued_run_id
             .is_some_and(|continued_run_id| reach.later_run_ids.contains(&continued_run_id));
-        // The cut reaches the provider through the session's live process, as an undo's does, on
-        // the refused run, whose binding the cut fences. The open reads whether a process runs
-        // under the session's transition lock, so a process whose exit is being settled is opened
-        // again once that settle ends rather than cut on its way out.
+        // A provider move must never attach the refused run to a different conversation.
         self.provider_sessions
-            .open(session_id, owed.run_id, None)
+            .resume_for_cut(session_id, owed.run_id)
             .await
             .map_err(QueueError::from)?;
         let companions = RollbackCompanions {

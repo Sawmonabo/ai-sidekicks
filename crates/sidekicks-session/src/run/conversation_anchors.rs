@@ -146,7 +146,7 @@ impl ConversationRuns {
     }
 
     /// The run was recorded directly or carried by a copy of this same branch.
-    pub(crate) fn contains(&self, run: RunId) -> bool {
+    pub fn contains(&self, run: RunId) -> bool {
         self.bound.contains(&run) || self.copied.contains(&run)
     }
 

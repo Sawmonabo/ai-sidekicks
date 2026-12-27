@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -35,9 +36,11 @@ use sidekicks_session::idle_sleep::openings::{
     SessionProcessWaker, SessionStartTurn, take_start_turn,
 };
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::conversation_anchors::ConversationRuns;
 use sidekicks_session::run::read::RunStateReader;
-use sidekicks_session::run::stored_leg::read_lead_binding;
+use sidekicks_session::run::stored_leg::{read_lead_binding, read_lead_binding_on};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
 
 use crate::provider_session::account_starts::StartAccountHold;
 use crate::provider_session::agent::LeadOpening;
@@ -213,7 +216,7 @@ impl ProviderSessions {
     /// Restarts a process that stayed down, unless the provider defers every run.
     /// Fails if the session cannot resume, its runs cannot settle or its binding cannot be stored.
     pub async fn restart(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Restart(WriterRead::Launch))
+        self.relaunch_stored_leg(session_id, Relaunch::Restart(WriterRead::Launch), None)
             .await?;
         Ok(())
     }
@@ -224,7 +227,25 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Resume).await
+        self.relaunch_stored_leg(session_id, Relaunch::Resume, None)
+            .await
+    }
+
+    /// Bring back only the committed conversation that owns the checkpoint. A cut
+    /// cannot create a conversation, move the provider or bind an old run to a new leg.
+    /// Fails if that conversation cannot be opened or its resume is deferred.
+    pub(crate) async fn resume_for_cut(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<(), ProviderSessionError> {
+        let resumed = self
+            .relaunch_stored_leg(session_id, Relaunch::Resume, Some(run_id))
+            .await?;
+        if resumed.is_deferred {
+            return Err(ProviderSessionError::NotOpen { session_id });
+        }
+        Ok(())
     }
 
     /// Continues the lead with its held answers and the words of the runs the person continued.
@@ -235,7 +256,7 @@ impl ProviderSessions {
         continued_words: &ContinuedWords<'_>,
     ) -> Result<ContinueOutcome, ProviderSessionError> {
         let resumed = self
-            .relaunch_stored_leg(session_id, Relaunch::Continue(continued_words))
+            .relaunch_stored_leg(session_id, Relaunch::Continue(continued_words), None)
             .await?;
         Ok(resumed.continuation)
     }
@@ -266,6 +287,7 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         relaunch: Relaunch<'_>,
+        cut: Option<RunId>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
@@ -273,11 +295,43 @@ impl ProviderSessions {
             // A restart or a continue must reach the driver even if this daemon opened it.
             if matches!(relaunch, Relaunch::Resume) {
                 self.close_held_fork(session_id).await?;
-                if self.is_opened(session_id) {
+                if cut.is_none() && self.is_opened(session_id) {
                     return Ok(ResumedSession::default());
                 }
             }
-            let (lead, leg) = self.read_start_source(session_id).await?;
+            let (lead, leg) = if let Some(run) = cut {
+                let bound =
+                    session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
+                let open = self.is_opened(session_id);
+                let current = if open {
+                    Some(
+                        self.deps
+                            .binding_cursors
+                            .current_binding(&session_id)
+                            .ok_or(ProviderSessionError::NotOpen { session_id })?,
+                    )
+                } else {
+                    None
+                };
+                let source = self
+                    .deps
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        let snapshot = reader.unchecked_transaction()?;
+                        read_cut_source(&snapshot, session_id, bound, run, current.as_ref())?
+                            .map(|(lead, leg, _)| (lead, leg))
+                            .ok_or(ProviderSessionError::NoConversation { session_id })
+                    })
+                    .await?;
+                if open {
+                    self.require_writer(session_id, WriterRead::Current).await?;
+                    self.check_reviewed(session_id, None).await?;
+                    return Ok(ResumedSession::default());
+                }
+                source
+            } else {
+                self.read_start_source(session_id).await?
+            };
             let account = &leg.spawn_config.provider_account_id;
             if account_hold
                 .as_ref()
@@ -814,4 +868,27 @@ impl SessionProcessWaker for ProviderSessions {
     ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
         async move { self.wake(session_id, start_turn).await.map_err(Into::into) }.boxed()
     }
+}
+
+/// The committed lead and branch owning a cut, including earlier runs in the same
+/// conversation. A different provider or fresh hand-over owns none of those runs.
+/// Returns None for a missing or unrelated leg and fails on unreadable history.
+pub(crate) fn read_cut_source(
+    reader: &Connection,
+    session_id: SessionId,
+    bound: i64,
+    run: RunId,
+    current: Option<&RuntimeBindingId>,
+) -> rusqlite::Result<Option<(SessionLead, RuntimeBinding, ConversationRuns)>> {
+    let Some(source) = read_lead_binding_on(reader, &session_id, bound, None, true)? else {
+        return Ok(None);
+    };
+    let Some(leg) = source.binding else {
+        return Ok(None);
+    };
+    if current.is_some_and(|id| id != &leg.id) {
+        return Ok(None);
+    }
+    let owners = ConversationRuns::lead(reader, session_id, &leg.id, bound - 1)?;
+    Ok(owners.contains(run).then_some((source.lead, leg, owners)))
 }
