@@ -30,9 +30,9 @@ pub struct DaemonTurnStartRequest {
     /// messages waiting for an interrupted run. A turn the daemon starts waits for any queued lead
     /// run and for the continue of an interrupted run the session holds its turn for.
     pub is_provider_started: bool,
-    /// The driver's start of the turn under the new run's id: it binds the run and writes the
-    /// turn's opening, returning the posture sent. A failure ends the run `failed`.
-    pub start_turn: Box<dyn Fn(RunId) -> DriverStep<ExecutionPosture> + Send + Sync>,
+    /// Start on the requested provider under the new run's id. Bind the run and write its
+    /// opening, returning the posture sent. A failure ends the run `failed`.
+    pub start_turn: Box<dyn Fn(RunId, ProviderId) -> DriverStep<ExecutionPosture> + Send + Sync>,
     /// Ends the turn `start_turn` started under the run's id through the driver's interrupt, when
     /// the run's `running` write fails after it.
     pub interrupt_turn: Box<dyn Fn(RunId) -> DriverStep + Send + Sync>,

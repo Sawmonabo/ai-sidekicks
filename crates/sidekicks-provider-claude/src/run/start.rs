@@ -1,11 +1,7 @@
-//! A run's start on Claude Code: its opening words written to the session's live process as typed,
-//! with its staged files, one turn at a time, after the output-speed level the run asks for is
-//! applied. A turn the daemon starts itself (a goal, an `Allow once` with no run) or one
-//! Claude Code started by itself is started as the session's own run through the run engine before
-//! anything is written, at the session's current posture, so every row of the turn has a run; on a
-//! session with no live process the run's binding opens one. A turn the daemon starts that meets
-//! one Claude Code started by itself gives way to it, and what it opens with goes to that turn's
-//! run.
+//! Start Claude Code turns with the requested posture, speed and staged files. The run engine
+//! records both daemon openings and turns Claude Code starts itself. A daemon opening yields
+//! to a provider turn that claimed the session first. Only a daemon opening that can start
+//! a new process wakes a sleeping session.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -24,7 +20,7 @@ use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, S
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::ports::{LeadFreeRunner, MessageDispatch};
 use sidekicks_provider::driver::run_control::{
-    DaemonTurnBindingError, DaemonTurnBindingResolver, DriverRunRefusal,
+    DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
 };
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
@@ -314,31 +310,30 @@ impl ClaudeRunStart {
         Ok(())
     }
 
-    /// Starts a turn the daemon starts on a session itself, or one Claude Code started by itself,
-    /// as the session's own run, waking the session first where it sleeps, and answers the run's id
-    /// once its opening is written and the run is running. A live process runs it at its current
-    /// posture on its account; a session with no live process is admitted through the binding
-    /// resolver, and the run's binding opens its process. A text or command opening is refused
-    /// `SessionTurnInFlight`, before any run exists, while anything holds the session's turn, and
-    /// so is any opening the run engine refuses for a turn it holds for another run; every opening
-    /// on a live process holding no posture is refused `ExecutionPostureAbsent`, and a narration
-    /// with no live, awake process `NoLiveSession`. Fails as the wake or the admission fails, and
-    /// as the run engine's start fails, the run then ended `failed` by the engine; a refusal of the
-    /// run's binding reaches the caller as that refusal.
+    /// Opens the session's own run, returning its id after delivery and the running write.
+    /// A turn Claude Code already started or a narration requires the live process. Other
+    /// openings wake it or have the binding resolver open it. A live process supplies its payer
+    /// and posture. A held turn refuses a new start with `SessionTurnInFlight`.
+    /// Fails on a lost process, missing posture, failed wake or admission, or a failed start.
+    /// The engine records start failures and preserves the binding's refusal.
     pub(crate) async fn start_daemon_turn(
         &self,
         session_id: SessionId,
         opening: ClaudeDaemonTurnOpening,
     ) -> Result<RunId, DriverError> {
-        let is_live_only = matches!(opening, ClaudeDaemonTurnOpening::Narration { .. });
-        if !is_live_only {
+        let process = opening.process();
+        let is_provider_started = process == DaemonTurnProcess::ProviderStarted;
+        let requires_live = process != DaemonTurnProcess::OpenWhenAbsent;
+        if !requires_live {
             self.wake_if_asleep(session_id).await?;
         }
         let live = self.slots.live_session(session_id);
-        if let ClaudeDaemonTurnOpening::Narration { target, .. } = &opening
-            && (live.as_ref().is_none_or(|live| !target.owns(live))
-                || self.idle_sleep.is_asleep(session_id))
-        {
+        let lost_target = matches!(
+            (&opening, &live),
+            (ClaudeDaemonTurnOpening::Narration { target, .. }, Some(live))
+                if !target.owns(live) || self.idle_sleep.is_asleep(session_id)
+        );
+        if (requires_live && live.is_none()) || lost_target {
             return Err(claude_session_unavailable(
                 ClaudeSessionUnavailableReason::NoLiveSession,
                 session_id,
@@ -362,7 +357,7 @@ impl ClaudeRunStart {
         } else {
             let admission = self
                 .bindings
-                .admit_daemon_turn(session_id)
+                .admit_daemon_turn(session_id, DESCRIPTOR.provider_id())
                 .await
                 .map_err(daemon_turn_binding_failure)?;
             (
@@ -370,7 +365,6 @@ impl ClaudeRunStart {
                 admission.execution_posture,
             )
         };
-        let is_provider_started = matches!(opening, ClaudeDaemonTurnOpening::Provider);
         if !is_provider_started && self.routes.is_turn_held(session_id) {
             return Err(claude_session_unavailable(
                 ClaudeSessionUnavailableReason::SessionTurnInFlight,
@@ -389,11 +383,16 @@ impl ClaudeRunStart {
             admitted_provider_account_id,
             execution_posture,
             is_provider_started,
-            start_turn: Box::new(move |run_id| {
+            start_turn: Box::new(move |run_id, provider| {
                 let start = start.clone();
                 let opening = lock(&opening).take();
                 let started = started.clone();
-                async move { start.start_turn(session_id, run_id, opening, started).await }.boxed()
+                async move {
+                    start
+                        .start_turn(session_id, run_id, provider, opening, started)
+                        .await
+                }
+                .boxed()
             }),
             interrupt_turn: Box::new(move |run_id| {
                 let interrupt = interrupt.clone();
@@ -424,8 +423,8 @@ impl ClaudeRunStart {
                         .downcast::<DaemonTurnBindingError>()
                         .map(|binding| *binding)
                     {
-                        // The process a narration needs was let go before its binding.
-                        Ok(DaemonTurnBindingError::NoProviderSession { .. }) if is_live_only => {
+                        // The required process was let go before its binding.
+                        Ok(DaemonTurnBindingError::NoProviderSession { .. }) if requires_live => {
                             claude_session_unavailable(
                                 ClaudeSessionUnavailableReason::NoLiveSession,
                                 session_id,

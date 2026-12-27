@@ -219,7 +219,7 @@ async fn a_daemon_turn_is_admitted_on_the_sessions_bound_account() {
     let admission = fixture
         .queue
         .admission()
-        .admit_daemon_turn(fixture.session_id)
+        .admit_daemon_turn(fixture.session_id, first_provider())
         .await
         .expect("the turn is admitted");
 
@@ -366,7 +366,7 @@ impl Fixture {
             admitted_provider_account_id: test_provider_account_id(),
             execution_posture: execution_posture.clone(),
             is_provider_started: true,
-            start_turn: Box::new(move |_run_id: RunId| {
+            start_turn: Box::new(move |_run_id, _provider| {
                 future::ready(Ok(execution_posture.clone())).boxed()
             }),
             interrupt_turn: Box::new(|_run_id: RunId| -> DriverStep {

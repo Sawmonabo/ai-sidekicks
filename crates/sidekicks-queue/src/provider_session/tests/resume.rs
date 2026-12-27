@@ -163,7 +163,7 @@ async fn a_failed_binding_after_a_resume_leaves_one_process_for_the_next_message
         opening.sessions.open_run_binding(
             next_run_id,
             opening.session_id,
-            DaemonTurnProcess::LiveOnly,
+            Some((&first_provider(), DaemonTurnProcess::LiveOnly)),
         ),
     )
     .await

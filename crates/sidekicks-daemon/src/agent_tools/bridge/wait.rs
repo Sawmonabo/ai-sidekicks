@@ -8,7 +8,9 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_agent::tools::bridge::AGENT_WAIT_MAX;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
@@ -130,6 +132,15 @@ impl AgentBridge {
                         return Ok::<_, CallbackToolPortError>(true);
                     }
                     RecordedQueueItemState::Queued => changes.changed().await?,
+                    RecordedQueueItemState::NotDelivered {
+                        reason:
+                            QueueItemNotDeliveredReason::Failed {
+                                cause: QueueItemDeliveryFailureCause::NotReturned,
+                                ..
+                            },
+                    } => {
+                        return Err("The provider did not confirm delivery. The agent may have received the message.".into());
+                    }
                     RecordedQueueItemState::Superseded
                     | RecordedQueueItemState::Canceled
                     | RecordedQueueItemState::NotDelivered { .. }

@@ -21,6 +21,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
 use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::SessionCloseCause;
+use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::port::run_host::{RunHost, RunHostError};
 use sidekicks_provider::run::turn_end::StartedTurn;
 use sidekicks_provider::runtime_binding::store::{mint_runtime_binding_id, read_binding};
@@ -413,7 +414,7 @@ async fn a_target_in_an_earlier_run_rolls_back_every_later_run_in_one_write() {
         .open_run_binding(
             later_run_id,
             fixture.session_id,
-            DaemonTurnProcess::LiveOnly,
+            Some((&first_provider(), DaemonTurnProcess::LiveOnly)),
         )
         .await
         .expect("the later run continues the same conversation");

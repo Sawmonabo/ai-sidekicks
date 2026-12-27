@@ -459,7 +459,7 @@ impl RunHost for RecordingRunEngine {
             if let Some(hold) = hold {
                 hold.await.unwrap_or(());
             }
-            let started = (request.start_turn)(run_id).await;
+            let started = (request.start_turn)(run_id, request.provider).await;
             self.daemon_turns_starting.fetch_sub(1, Ordering::SeqCst);
             started?;
             Ok(run_id)

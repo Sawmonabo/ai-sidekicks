@@ -49,7 +49,7 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::start::CodexRunStart;
 use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
-use crate::session::controls::IdleApproval;
+use crate::session::controls::{IdleApproval, IdleHelperInput};
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::CodexSessionSlots;
@@ -424,19 +424,19 @@ impl CodexPeerDelivery {
         &self,
         target: IdleApproval,
     ) -> Result<(), CodexError> {
-        let target = Arc::new(target);
-        if target.parent_run_id.is_some() {
-            return call_codex_session(&target.inbound, |reply| {
-                CodexSessionCall::ContinueApprovedHelper {
-                    target: Arc::clone(&target),
-                    reply,
-                }
-            })
-            .await?;
+        if target.conversation.parent_run_id.is_some() {
+            let words = target.words()?;
+            return target
+                .conversation
+                .start_helper(IdleHelperInput::Approved(words))
+                .await;
         }
-        self.open_turn(target.session_id, IdleTurn::Approval(target))
-            .await
-            .map(drop)
+        self.open_turn(
+            target.conversation.session_id,
+            IdleTurn::Approval(Arc::new(target)),
+        )
+        .await
+        .map(drop)
     }
 
     /// Opens a new turn of the session's own as a run the engine starts at the
@@ -455,7 +455,7 @@ impl CodexPeerDelivery {
                 })
                 .await?;
                 if let IdleTurn::Approval(target) = &input {
-                    target.verify(
+                    target.conversation.verify(
                         &inbound,
                         &reading.service,
                         &reading.thread_id,
@@ -473,7 +473,7 @@ impl CodexPeerDelivery {
                 let admission = self
                     .dependencies
                     .daemon_turn_bindings
-                    .admit_daemon_turn(session_id)
+                    .admit_daemon_turn(session_id, DESCRIPTOR.provider_id())
                     .await
                     .map_err(CodexError::from_daemon_turn_binding)?;
                 (
@@ -492,7 +492,7 @@ impl CodexPeerDelivery {
             admitted_provider_account_id,
             execution_posture,
             is_provider_started: false,
-            start_turn: Box::new(move |run_id| {
+            start_turn: Box::new(move |run_id, provider| {
                 let bindings = Arc::clone(&bindings);
                 let run_start = Arc::clone(&run_start);
                 let sent = Arc::clone(&sent);
@@ -504,7 +504,7 @@ impl CodexPeerDelivery {
                         IdleTurn::Approval(_) => DaemonTurnProcess::LiveOnly,
                     };
                     let binding = bindings
-                        .open_daemon_turn_binding(run_id, session_id, process)
+                        .open_daemon_turn_binding(run_id, session_id, provider, process)
                         .await?;
                     match input {
                         IdleTurn::Approval(target) => {

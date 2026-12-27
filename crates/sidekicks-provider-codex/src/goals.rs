@@ -1,19 +1,13 @@
-//! A session's goal on Codex's own thread goal. The goal is the person's own `/goal`, so it goes
-//! out as `origin: "user"`: Codex records only such a goal in the model's history as the person's
-//! instruction, which its automatic reviewer reads as authorization. A goal set while a turn runs
-//! goes out at once, and Codex applies it to that turn, steering it. On an idle thread Codex may
-//! work on the goal in a turn of its own, whose run opens when that turn starts. Setting or
-//! clearing one records a message in the conversation, and setting one can start that turn, so
-//! each waits for a turn the daemon is stopping to end, within the request deadline, and goes
-//! apart from the session's turn starts; a set keeps them apart until the turn it starts begins,
-//! within the turn-start deadline, since Codex starts it only after answering. A set whose turn
-//! never begins is not taken: Codex's goal is put back with its objective, status and budget. A
-//! goal set on a session with no process opens it: the goal goes as a turn the daemon starts on
-//! the session, whose binding brings the conversation up, and the turn Codex starts for the goal
-//! is that run's. A turn Codex starts by itself before that run claims the next one takes the
-//! goal, and the daemon's
-//! run's start is refused as a turn in flight: it gives way to that turn's run where that run is
-//! current, and fails on words naming that turn otherwise.
+//! A session's goal on Codex's own thread. Send the person's `/goal` as `origin: "user"` so
+//! Codex records it as the person's instruction for the model and the automatic reviewer.
+//! A set steers a live turn or can start its own on an idle thread. Both setting and clearing
+//! a goal wait for an interrupt to finish and run apart from turn starts within the deadline.
+//! A set keeps that hold until the turn it starts begins, since Codex answers first. If it
+//! never begins, restore the previous objective, status and budget.
+//!
+//! With no process, the daemon starts a run on Codex to open the conversation. If Codex
+//! starts a turn itself before the claim, that turn takes the goal. The daemon's run yields
+//! if that turn's run is current, and otherwise fails with a refusal naming that turn.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -219,7 +213,7 @@ impl CodexSessionGoals {
     ) -> Result<DriverGoalResult, CodexError> {
         let admission = self
             .daemon_turn_bindings
-            .admit_daemon_turn(session_id)
+            .admit_daemon_turn(session_id, DESCRIPTOR.provider_id())
             .await
             .map_err(CodexError::from_daemon_turn_binding)?;
         // How the set settled, once the run's start sent it.
@@ -235,7 +229,7 @@ impl CodexSessionGoals {
             admitted_provider_account_id: admission.admitted_provider_account_id,
             execution_posture: admission.execution_posture,
             is_provider_started: false,
-            start_turn: Box::new(move |run_id| {
+            start_turn: Box::new(move |run_id, provider| {
                 let goals = goals.clone();
                 let set_answer = Arc::clone(&start_answer);
                 let goal_text = lock(&goal_text).take();
@@ -246,6 +240,7 @@ impl CodexSessionGoals {
                         .open_daemon_turn_binding(
                             run_id,
                             session_id,
+                            provider,
                             DaemonTurnProcess::OpenWhenAbsent,
                         )
                         .await?;
@@ -284,7 +279,8 @@ impl CodexSessionGoals {
                         // The caller reads the set's own failure; the run ends on its words.
                         Err(error) => {
                             let detail = format!(
-                                "The goal could not be confirmed on session \"{session_id}\": {error}"
+                                "The goal could not be confirmed on session \
+                                 \"{session_id}\": {error}"
                             );
                             (
                                 Err(error),
@@ -754,7 +750,8 @@ fn absorbed_refused_replace(previous: &HeldGoal, refused_objective: &str) -> Cod
 // The words a set whose turn never started is refused with, and its goal's run ends failed on.
 fn no_turn_words() -> String {
     format!(
-        "Codex started no turn within {CODEX_TURN_START_TIMEOUT:?} · Goal change undone · Usage may have reset"
+        "Codex started no turn within {CODEX_TURN_START_TIMEOUT:?} · Goal change undone \
+         · Usage may have reset"
     )
 }
 

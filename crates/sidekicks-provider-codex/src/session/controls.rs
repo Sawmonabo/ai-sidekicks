@@ -16,6 +16,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::native_helpers::IdleHelperMessage;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, RequestedEffort, SelectedModel, UpdatePermissionLevelParams,
     UpdateSessionModeParams, permission_level_not_offered,
@@ -33,7 +34,7 @@ use crate::permission_level::{
     compose_codex_level_settings,
 };
 use crate::service::hook_listing::HookAdmission;
-use crate::session::calls::CodexSessionTask;
+use crate::session::calls::{CodexSessionTask, call_codex_session};
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::fork::config_change::CodexConfigForks;
@@ -72,28 +73,58 @@ pub(crate) struct CodexSessionControls {
 
 /// The conversation and approval accepted while no turn was running on that thread.
 pub(crate) struct IdleApproval {
+    /// The exact conversation that accepted this action.
+    pub(crate) conversation: IdleConversation,
+    /// The approved action, in Codex's own assessment event.
+    pub(crate) event: Value,
+}
+
+/// The input selected for one direct start. Peer messages have no path to
+/// the reviewer's approval request or the lead's opening.
+pub(crate) enum IdleHelperInput {
+    /// The action Codex already approved.
+    Approved(String),
+    /// A direct discussion with the helper that last ran on this thread.
+    Discussion(RunId, IdleHelperMessage),
+}
+
+/// The session task, connection and exact turn observed when selecting a recipient.
+pub(crate) struct IdleConversation {
     /// The session holding the conversation.
     pub(crate) session_id: SessionId,
     /// The original session task.
     pub(crate) inbound: CodexSessionInboundSender,
-    /// The helper's parent when the action was blocked.
+    /// The helper's original parent.
     pub(crate) parent_run_id: Option<RunId>,
-    /// A later turn can have started and ended before the approval reply arrived.
+    /// A later turn can have started and ended before dispatch.
     pub(crate) last_turn_id: Option<String>,
-    /// The permission level and roots held when the provider accepted the approval.
+    /// Original permission level and roots.
     pub(crate) posture: ExecutionPosture,
-    /// The login and hook settings under which the native approval was accepted.
+    /// Original login and hook settings.
     pub(crate) hook_admission: Arc<HookAdmission>,
-    /// The blocked conversation, which may be a helper.
+    /// The selected conversation, which may be a helper.
     pub(crate) thread_id: String,
-    /// The lead at the point of approval.
+    /// Original lead.
     pub(crate) root_thread_id: String,
-    /// The payer on which the approval was accepted.
+    /// Original payer.
     pub(crate) provider_account_id: ProviderAccountId,
     /// Only this connection can receive the follow-up.
     pub(crate) connection: Arc<CodexAppServerConnection>,
-    /// The approved action, in Codex's own assessment event.
-    pub(crate) event: Value,
+}
+
+impl IdleConversation {
+    /// Use the same actor and carrier check for both direct inputs.
+    pub(crate) async fn start_helper(self, input: IdleHelperInput) -> Result<(), CodexError> {
+        let inbound = self.inbound.clone();
+        call_codex_session(&inbound, |reply| {
+            crate::session::inbound::CodexSessionCall::ContinueHelper {
+                target: Box::new(self),
+                input,
+                reply,
+            }
+        })
+        .await?
+    }
 }
 
 /// Moves the conversation `thread_id` to `mode` from its next turn, as Codex's own collaboration

@@ -6,7 +6,7 @@ use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 
-use super::{CodexSessionControls, IdleApproval};
+use super::{CodexSessionControls, IdleApproval, IdleConversation};
 use crate::app_server_protocol::{
     THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
@@ -202,16 +202,18 @@ async fn send_approval(
         )
         .await?;
     Ok((!running).then(|| IdleApproval {
-        session_id: inbound.session_id(),
-        inbound: inbound.clone(),
-        parent_run_id,
-        last_turn_id: reading.last_turn_id,
-        posture: reading.execution_posture,
-        hook_admission,
-        thread_id: approval.thread_id,
-        root_thread_id: reading.thread_id,
-        provider_account_id: reading.provider_account_id,
-        connection: Arc::clone(&connection),
+        conversation: IdleConversation {
+            session_id: inbound.session_id(),
+            inbound: inbound.clone(),
+            parent_run_id,
+            last_turn_id: reading.last_turn_id,
+            posture: reading.execution_posture,
+            hook_admission,
+            thread_id: approval.thread_id,
+            root_thread_id: reading.thread_id,
+            provider_account_id: reading.provider_account_id,
+            connection: Arc::clone(&connection),
+        },
         event: approval.event,
     }))
 }

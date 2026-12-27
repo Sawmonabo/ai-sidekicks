@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{IdleHelperSend, IdleHelperTarget};
+use sidekicks_provider::driver::ports::MessageReceipt;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::posture::RunDelivery;
@@ -22,9 +25,10 @@ use crate::delivery::memory::{CodexChildRun, CodexHelperMessage};
 use crate::delivery::rows::{CODEX_INTERACTED_ACTIVITY_KIND, CodexRowRun, item_type};
 use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::start::record::{CodexRunCallDependencies, CodexTurnStartOutcome};
+use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::IdleApproval;
+use crate::session::controls::{IdleConversation, IdleHelperInput};
 use crate::session::errors::CodexError;
 use crate::session::establishment::helpers::bind_codex_helper_run;
 use crate::session::slots::no_live_session_refusal;
@@ -257,14 +261,70 @@ impl CodexFrameDelivery {
         }
     }
 
+    /// A listing reads only this actor's current ownership. A helper seen
+    /// solely in earlier history needs a native sender to establish a route.
+    pub(crate) fn select_idle_helper(
+        &self,
+        task: &mut CodexSessionTask<'_>,
+        expected: IdleHelperTarget,
+    ) -> Option<IdleHelperSend> {
+        let record = &*task.record;
+        let thread = expected.subagent_id.as_str();
+        if record.session_id != expected.session_id
+            || record.provider_account_id != expected.payer
+            || record.needs_turn_repair()
+            || task.routing.gate().is_intended_close_signaled()
+            || !task.routing.is_helper_thread(thread)
+        {
+            return None;
+        }
+        let resting = record.delivery.resting_helper_by_thread_id.get(thread)?;
+        let last_turn_id = resting.hook_turn_id.clone();
+        self.direct_carrier(record, thread, expected.parent, Some(expected.previous))?;
+        let connection = record.service.connection().ok()?;
+        let service = Arc::clone(&record.service);
+        let inbound = record.inbound.clone();
+        let posture = record.running_posture();
+        let root_thread_id = record.thread_id.clone();
+        if !service.registered_on(&inbound, &root_thread_id)
+            || !service.registered_on(&inbound, thread)
+            || !service.serves_account_on(&expected.payer, &connection)
+        {
+            return None;
+        }
+        // Capture hook settings only when sending. Checking a changed home
+        // can initiate a service move and must never happen during discovery.
+        Some(Box::new(move |message| {
+            Box::pin(async move {
+                let target = IdleConversation {
+                    session_id: expected.session_id,
+                    inbound,
+                    parent_run_id: Some(expected.parent),
+                    last_turn_id,
+                    posture,
+                    hook_admission: HookAdmission::capture(&service, &connection, &expected.payer)?,
+                    thread_id: expected.subagent_id.as_str().to_owned(),
+                    root_thread_id,
+                    provider_account_id: expected.payer,
+                    connection,
+                };
+                target
+                    .start_helper(IdleHelperInput::Discussion(expected.previous, message))
+                    .await
+                    .map_err(DriverError::from)
+            })
+        }))
+    }
+
     /// Admit a direct-input helper before sending anything to its thread. No later
-    /// parent can inherit the old approval. An unanswered start keeps its admitted
+    /// parent can inherit the input. An unanswered start keeps its admitted
     /// route for the actual frames, and never goes out a second time.
-    pub(crate) async fn continue_approved_helper(
+    pub(crate) async fn continue_helper(
         &self,
         task: &mut CodexSessionTask<'_>,
         runs: &CodexRunCallDependencies,
-        target: &IdleApproval,
+        target: &IdleConversation,
+        input: IdleHelperInput,
     ) -> Result<(), CodexError> {
         let missing = || no_live_session_refusal(target.session_id);
         let thread = target.thread_id.as_str();
@@ -281,13 +341,20 @@ impl CodexFrameDelivery {
             &record.provider_account_id,
         )?;
         let parent = target.parent_run_id.ok_or_else(missing)?;
+        let (words, previous, message) = match input {
+            IdleHelperInput::Approved(words) => (words, None, None),
+            IdleHelperInput::Discussion(previous, message) => (
+                message.words,
+                Some(previous),
+                Some((message.item_id, message.authority, message.admit)),
+            ),
+        };
         let carrier = self
-            .approval_carrier(record, target, parent)
+            .direct_carrier(record, thread, parent, previous)
             .ok_or_else(missing)?;
         let _payer = record
             .service
             .hold_payer(&target.provider_account_id, &target.connection)?;
-        let words = target.words()?;
         // Native status also covers a start whose notification is queued behind
         // this call. Keep the helper's model, role, environment and instructions.
         let reading = request_thread_reading(&target.connection, thread, CODEX_REQUEST_TIMEOUT)
@@ -315,6 +382,9 @@ impl CodexFrameDelivery {
         if !levels.contains(&level)
             || record.running_posture() != target.posture
             || record.needs_turn_repair()
+            || message
+                .as_ref()
+                .is_some_and(|(_, authority, _)| authority.is_canceled())
         {
             return Err(missing());
         }
@@ -327,7 +397,7 @@ impl CodexFrameDelivery {
             cyber_access_program: None,
             collaboration_mode: None,
             model: None,
-            client_user_message_id: None,
+            client_user_message_id: message.as_ref().map(|(id, ..)| id.to_string()),
             turn_trigger: None,
             root_turn_id: None,
             output_schema: None,
@@ -338,12 +408,15 @@ impl CodexFrameDelivery {
         };
         // A direct start has no turn id until Codex accepts it. Never attach
         // the preceding turn's authority or stop to this new run.
-        record
+        let resting = record
             .delivery
             .resting_helper_by_thread_id
             .get_mut(thread)
-            .ok_or_else(missing)?
-            .hook_turn_id = None;
+            .ok_or_else(missing)?;
+        if resting.hook_turn_id != target.last_turn_id {
+            return Err(missing());
+        }
+        resting.hook_turn_id = None;
         self.open_own_run(record, thread, carrier, TURN_START_METHOD)
             .await;
         let child_run = record
@@ -352,8 +425,15 @@ impl CodexFrameDelivery {
             .get(thread)
             .and_then(|child| child.admission.as_ref())
             .map(|admission| admission.run_id);
+        let mut receipt = None;
         let outcome = async {
             let run = child_run.ok_or_else(missing)?;
+            if let Some((_, authority, admit)) = message {
+                receipt = Some(admit(run).await.map_err(queue_error)?);
+                if authority.is_canceled() {
+                    return Err(CodexError::TurnWithdrawn { run_id: run });
+                }
+            }
             target.hook_admission.verify(&record.service)?;
             let gate = RunDelivery::for_existing(&runs.execution_postures, record.session_id, run)
                 .ok_or_else(missing)?;
@@ -379,30 +459,56 @@ impl CodexFrameDelivery {
         }
         .await
         .unwrap_or_else(CodexTurnStartOutcome::NotStarted);
+        let recorded = match (receipt, child_run) {
+            (Some(record), Some(run)) => {
+                let answer = match &outcome {
+                    CodexTurnStartOutcome::Started { .. } => MessageReceipt::Taken(run),
+                    CodexTurnStartOutcome::Unclear(_) => {
+                        MessageReceipt::Unanswered { priority: false }
+                    }
+                    CodexTurnStartOutcome::NotStarted(_) => MessageReceipt::Refused,
+                };
+                record(answer).await.map_err(queue_error)
+            }
+            _ => Ok(()),
+        };
         match outcome {
             CodexTurnStartOutcome::Started { turn_id } => {
                 self.start_next_own_run(record, thread, &turn_id).await;
-                Ok(())
+                recorded
             }
-            CodexTurnStartOutcome::Unclear(error) => Err(error),
+            CodexTurnStartOutcome::Unclear(error) => recorded.and(Err(error)),
             CodexTurnStartOutcome::NotStarted(error) => {
                 self.finish_child(record, thread, target.last_turn_id.as_deref(), Err(&error))
                     .await;
-                Err(error)
+                recorded.and(Err(error))
             }
         }
     }
 
-    fn approval_carrier(
+    fn direct_carrier(
         &self,
         record: &CodexSessionRecord,
-        target: &IdleApproval,
+        thread: &str,
         parent: RunId,
+        previous: Option<RunId>,
     ) -> Option<CodexHelperMessage> {
-        let thread = target.thread_id.as_str();
         let resting = record.delivery.resting_helper_by_thread_id.get(thread)?;
         if resting.multi_agent_version != CodexMultiAgentVersion::V1
-            || resting.hook_turn_id != target.last_turn_id
+            || previous.is_some_and(|run| {
+                resting
+                    .admission
+                    .as_ref()
+                    .is_none_or(|admission| admission.run_id != run)
+                    || record
+                        .delivery
+                        .helper_message_by_thread_id
+                        .contains_key(thread)
+                    || self
+                        .dependencies
+                        .stopped_helpers
+                        .is_stopped_at_token_limit(record.session_id, thread)
+            })
             || record.delivery.child_run_by_thread_id.contains_key(thread)
             || record.delivery.waiting_helper_thread_ids.contains(thread)
             || self
@@ -548,6 +654,13 @@ impl CodexFrameDelivery {
             child.parent_tool_call_id = message.tool_call_id;
             child.parent_thread_id = message.sender_thread_id;
         }
+    }
+}
+
+fn queue_error(error: DriverError) -> CodexError {
+    CodexError::Transport {
+        detail: "Couldn’t record the message for this Sidekick.".to_owned(),
+        cause: Some(Box::new(error)),
     }
 }
 

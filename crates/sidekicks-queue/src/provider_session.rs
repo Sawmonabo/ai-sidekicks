@@ -100,6 +100,8 @@ pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 12 + HELPER_REATTACH_STA
 /// A brief can open on a destination before the lead's binding changes.
 #[derive(Clone, Copy)]
 pub(crate) enum OpeningTarget<'a> {
+    /// A driver can start its own turn only on its own provider.
+    Daemon(&'a ProviderId),
     /// The lead and payer admitted for the run.
     Admitted(&'a RunTarget),
     /// A switch or recovery that must deliver its brief on this destination.
@@ -300,15 +302,15 @@ impl ProviderSessions {
         run_id: RunId,
         opening: Option<OpeningTarget<'_>>,
     ) -> Result<(), ProviderSessionError> {
-        let (target, hand_over, recovery) = match opening {
-            Some(OpeningTarget::Admitted(target)) => (Some(target), false, None),
-            Some(OpeningTarget::HandOver(target, recovery)) => (Some(target), true, recovery),
-            None => (None, false, None),
+        let (target, hand_over, recovery, expected) = match opening {
+            Some(OpeningTarget::Daemon(provider)) => (None, false, None, Some(provider)),
+            Some(OpeningTarget::Admitted(target)) => (Some(target), false, None, None),
+            Some(OpeningTarget::HandOver(target, recovery)) => (Some(target), true, recovery, None),
+            None => (None, false, None, None),
         };
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
             let hold = self.hold_start(session_id).await?;
-            self.close_held_fork(session_id).await?;
             let lead = if let Some(target) = target {
                 target.lead.clone()
             } else {
@@ -320,6 +322,13 @@ impl ProviderSessions {
             };
             let provider = &lead.binding.provider_name;
             let opened_provider = self.opened_provider(session_id);
+            // An account wait releases the transition. Recheck before any process change.
+            if expected.is_some_and(|id| {
+                id != provider || opened_provider.as_ref().is_some_and(|open| open != id)
+            }) {
+                return Err(ProviderSessionError::NotOpen { session_id });
+            }
+            self.close_held_fork(session_id).await?;
             let is_fresh = target.is_some_and(|target| target.is_fresh);
             if let Some(claim) = recovery {
                 let driver = self.deps.providers.lookup(provider)?;
@@ -407,7 +416,7 @@ impl ProviderSessions {
                 // next admission binds to it without resuming it again.
                 self.relaunch(session_id, leg, Relaunch::Resume, lead)
                     .await?;
-                self.bind_run(&hold, run_id, target).await?;
+                self.bind_run(&hold, run_id, target, expected).await?;
             } else {
                 self.create(session_id, run_id, lead, account, hand_over, recovery)
                     .await?;
@@ -424,16 +433,17 @@ impl ProviderSessions {
         &self,
         run_id: RunId,
         session_id: SessionId,
-        process: DaemonTurnProcess,
+        daemon: Option<(&ProviderId, DaemonTurnProcess)>,
     ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
-        let hold = if process == DaemonTurnProcess::ProviderStarted {
+        let hold = if matches!(daemon, Some((_, DaemonTurnProcess::ProviderStarted))) {
             self.try_hold_existing(session_id).await?
         } else {
             let hold = self.deps.transition_lock.acquire(session_id).await;
             self.refuse_ended(session_id).await?;
             hold
         };
-        self.bind_run(&hold, run_id, None).await
+        self.bind_run(&hold, run_id, None, daemon.map(|(provider, _)| provider))
+            .await
     }
 
     /// Keep the session on its current conversation without opening one. A caller
@@ -591,16 +601,23 @@ impl ProviderSessions {
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         target: Option<&RunTarget>,
+        expected: Option<&ProviderId>,
     ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
         let session_id = *hold.key();
         let provider = self
             .opened_provider(session_id)
+            .filter(|open| expected.is_none_or(|id| open == id))
             .ok_or(ProviderSessionError::NotOpen { session_id })?;
         // A fork or a relaunch may have moved the open provider onto a new conversation.
         let (lead, mut current) = self
             .read_resume_source(session_id, Some(provider))
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
+        // A hand-over may temporarily have the destination open before it commits.
+        // Neither driver can claim an unrelated turn on that pair.
+        if expected.is_some_and(|id| id != &lead.binding.provider_name) {
+            return Err(ProviderSessionError::NotOpen { session_id });
+        }
         if current.run_id == run_id {
             return Ok((current.id, lead));
         }

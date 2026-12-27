@@ -338,13 +338,14 @@ impl RunEngine {
             interrupt_turn,
             ..
         } = request;
+        let expected = provider.clone();
         self.start_run(RunStartRequest {
             turn: RunTurnStart {
                 run_id,
                 workspace_id: None,
                 parent_run: None,
                 execution_posture,
-                start_driver: Box::new(move || start_turn(run_id)),
+                start_driver: Box::new(move || start_turn(run_id, expected.clone())),
                 interrupt_driver: Box::new(move || interrupt_turn(run_id)),
             },
             opening_words: None,

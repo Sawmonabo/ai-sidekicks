@@ -13,7 +13,7 @@ use super::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::routes::CodexRunBinding;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::service::supervisor::CodexService;
-use crate::session::controls::IdleApproval;
+use crate::session::controls::{IdleApproval, IdleConversation};
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::no_live_session_refusal;
@@ -29,7 +29,7 @@ impl CodexRunStart {
         target: Arc<IdleApproval>,
     ) -> Result<(), CodexError> {
         let route = CodexRunBinding {
-            session_id: target.session_id,
+            session_id: target.conversation.session_id,
             binding_id: binding.binding_id.clone(),
             agent_id: binding.agent_id,
             step_bound: binding.step_bound,
@@ -49,7 +49,7 @@ impl CodexRunStart {
             output_speed_for_turn: None,
             output_schema: None,
         };
-        let inbound = target.inbound.clone();
+        let inbound = target.conversation.inbound.clone();
         let begin = CodexTurnBegin {
             webhook: None,
             approval: Some(target),
@@ -85,7 +85,33 @@ impl IdleApproval {
         Ok(approval_retry_message(&action.to_string()))
     }
 
-    /// No approval follows a replaced conversation, payer, login or socket.
+    pub(super) fn check_idle_lead(&self, record: &CodexSessionRecord) -> Result<(), CodexError> {
+        self.conversation.verify(
+            &record.inbound,
+            &record.service,
+            &record.thread_id,
+            &record.provider_account_id,
+        )?;
+        if self.conversation.thread_id != record.thread_id
+            || self.conversation.parent_run_id.is_some()
+            || record.running_posture() != self.conversation.posture
+        {
+            return Err(no_live_session_refusal(self.conversation.session_id));
+        }
+        if record.is_turn_in_flight(None)
+            || record.owed_continuation.is_some()
+            || record.settled_turn_ids.back() != self.conversation.last_turn_id.as_ref()
+        {
+            return Err(CodexError::SessionTurnInFlight {
+                session_id: self.conversation.session_id,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl IdleConversation {
+    /// No direct start follows a replaced conversation, payer, login or socket.
     pub(crate) fn verify(
         &self,
         inbound: &CodexSessionInboundSender,
@@ -103,29 +129,5 @@ impl IdleApproval {
             return Err(no_live_session_refusal(self.session_id));
         }
         self.hook_admission.verify(service)
-    }
-
-    pub(super) fn check_idle_lead(&self, record: &CodexSessionRecord) -> Result<(), CodexError> {
-        self.verify(
-            &record.inbound,
-            &record.service,
-            &record.thread_id,
-            &record.provider_account_id,
-        )?;
-        if self.thread_id != record.thread_id
-            || self.parent_run_id.is_some()
-            || record.running_posture() != self.posture
-        {
-            return Err(no_live_session_refusal(self.session_id));
-        }
-        if record.is_turn_in_flight(None)
-            || record.owed_continuation.is_some()
-            || record.settled_turn_ids.back() != self.last_turn_id.as_ref()
-        {
-            return Err(CodexError::SessionTurnInFlight {
-                session_id: self.session_id,
-            });
-        }
-        Ok(())
     }
 }

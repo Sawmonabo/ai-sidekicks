@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -12,7 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::hook_pauses::PausedRole;
 use sidekicks_provider::driver::native_helpers::{
-    HelperMessage, NativeHelpers, compose_helper_followup,
+    HelperMessage, IdleHelperSend, IdleHelperTarget, NativeHelpers, compose_helper_followup,
 };
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
@@ -49,6 +49,19 @@ struct HelperCleanup {
 }
 
 impl NativeHelpers for CodexDriver {
+    fn idle_helper(&self, target: IdleHelperTarget) -> BoxFuture<'_, Option<IdleHelperSend>> {
+        Box::pin(async move {
+            let parts = self.run_parts(target.parent).ok()?;
+            let inbound = parts.slots.require_live(target.session_id).ok()?;
+            call_codex_session(&inbound, |reply| CodexSessionCall::SelectIdleHelper {
+                target,
+                reply,
+            })
+            .await
+            .ok()?
+        })
+    }
+
     fn has_held_helper(&self, run_id: RunId) -> bool {
         self.run_parts(run_id).is_ok_and(|parts| {
             parts

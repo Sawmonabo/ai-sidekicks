@@ -49,7 +49,7 @@ impl QueueAdmission {
                 admitted_provider_account_id: target.account.clone(),
                 execution_posture,
                 is_provider_started: false,
-                start_turn: Box::new(move |run_id| {
+                start_turn: Box::new(move |run_id, provider| {
                     let receipt = Arc::clone(&receipt);
                     let admission = Arc::clone(&admission);
                     let driver = Arc::clone(&start_driver);
@@ -60,7 +60,7 @@ impl QueueAdmission {
                     async move {
                         match admission
                             .take_place(
-                                &target.lead.binding.provider_name,
+                                &provider,
                                 target.account.clone(),
                                 Some(&target),
                                 driver.as_ref(),

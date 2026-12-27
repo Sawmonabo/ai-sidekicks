@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentDefinitionOrigin, AgentNativeAccess, AgentNativeRole, ToolName,
 };
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -22,10 +24,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
 use super::contract::error::DriverError;
-use super::ports::MessageTakenListener;
+use super::ports::{MessageReceipt, MessageTakenListener};
 use super::run_control::{SteerRank, WaitingMessage};
 use crate::port::agent_tree_lookup::AgentTreeHelper;
 
@@ -274,8 +277,51 @@ impl PackAgent {
 pub type NativeCallbackSelector =
     fn(&AgentNativeAccess, Option<&[ToolName]>, &str) -> Option<String>;
 
+/// The original native conversation and its last own run. The sender of a
+/// discussion message need not be the parent paying for this helper's work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleHelperTarget {
+    /// Session owning both conversations.
+    pub session_id: SessionId,
+    /// The provider's own recipient.
+    pub subagent_id: SubagentId,
+    /// The run that carried the last turn.
+    pub parent: RunId,
+    /// Only this run may be continued.
+    pub previous: RunId,
+    /// The account admitted for that run.
+    pub payer: ProviderAccountId,
+}
+
+/// A single send bound to a provider's current conversation.
+pub type IdleHelperSend =
+    Box<dyn FnOnce(IdleHelperMessage) -> BoxFuture<'static, Result<(), DriverError>> + Send>;
+
+/// Record the result before the provider retires a refused turn.
+pub type IdleHelperReceipt =
+    Box<dyn FnOnce(MessageReceipt) -> BoxFuture<'static, Result<(), DriverError>> + Send>;
+
+/// Input for a helper that can take a message without going through its lead.
+pub struct IdleHelperMessage {
+    /// Stable across repeated calls from the sender.
+    pub item_id: QueueItemId,
+    /// Message with the queue's attribution to the actual sender.
+    pub words: String,
+    /// The calling tool must still hold its authority at dispatch.
+    pub authority: AppendCancellation,
+    /// Claim the opening once the provider has admitted the exact next run.
+    pub admit:
+        Box<dyn FnOnce(RunId) -> BoxFuture<'static, Result<IdleHelperReceipt, DriverError>> + Send>,
+}
+
 /// How a provider reaches a helper after an interruption or the end of its turn.
 pub trait NativeHelpers {
+    /// Select locally without waking a conversation or asking the provider.
+    /// The returned operation must check the target again before starting.
+    fn idle_helper(&self, _target: IdleHelperTarget) -> BoxFuture<'_, Option<IdleHelperSend>> {
+        Box::pin(async { None })
+    }
+
     /// Capture the provider fields that apply when this role leads its own
     /// conversation. A portable file cannot enable a role on another driver.
     fn native_role(

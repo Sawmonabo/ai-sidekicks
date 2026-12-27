@@ -7,6 +7,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::{
@@ -80,6 +81,7 @@ impl DaemonTurnBindingResolver for TestDaemonTurnBindings {
         &self,
         run_id: RunId,
         session_id: SessionId,
+        _provider: ProviderId,
         _process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
         let binding = self.lock().clone();
@@ -100,6 +102,7 @@ impl DaemonTurnBindingResolver for TestDaemonTurnBindings {
     fn admit_daemon_turn(
         &self,
         _session_id: SessionId,
+        _provider: ProviderId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
         async {
             Ok(DaemonTurnAdmission {

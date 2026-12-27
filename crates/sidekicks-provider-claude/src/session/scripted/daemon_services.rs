@@ -557,6 +557,7 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
         &self,
         run_id: RunId,
         session_id: SessionId,
+        provider: ProviderId,
         process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
         if self.0.refuses_daemon_turn_bindings.load(Ordering::SeqCst) {
@@ -568,7 +569,7 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
             }))
             .boxed();
         }
-        let is_live_only = process == DaemonTurnProcess::LiveOnly;
+        let is_live_only = process != DaemonTurnProcess::OpenWhenAbsent;
         if is_live_only && self.0.has_let_processes_go.load(Ordering::SeqCst) {
             return ready(Err(DaemonTurnBindingError::NoProviderSession {
                 session_id,
@@ -593,7 +594,10 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
                     opening_words: None,
                     workspace_id: None,
                     parent_run: None,
-                    execution_posture: self.admit_daemon_turn(session_id).await?.execution_posture,
+                    execution_posture: self
+                        .admit_daemon_turn(session_id, provider)
+                        .await?
+                        .execution_posture,
                 })
                 .await
                 .expect("the test run is admitted");
@@ -610,6 +614,7 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
     fn admit_daemon_turn(
         &self,
         session_id: SessionId,
+        _provider: ProviderId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
         let created = create_params(session_id);
         async move {

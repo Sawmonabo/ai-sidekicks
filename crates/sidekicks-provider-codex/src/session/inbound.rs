@@ -315,10 +315,19 @@ pub(crate) enum CodexSessionCall {
         /// Each agent's own saved hooks, including those of resting helpers.
         reply: oneshot::Sender<Vec<crate::hooks::agents::AgentHookTarget>>,
     },
+    /// Select only an already-known resting conversation. No native requests.
+    SelectIdleHelper {
+        /// The last own run and its parent from the session tree.
+        target: sidekicks_provider::driver::native_helpers::IdleHelperTarget,
+        /// No operation is available when the binding or the parent changed.
+        reply: oneshot::Sender<Option<sidekicks_provider::driver::native_helpers::IdleHelperSend>>,
+    },
     /// Start a v1 helper's next turn only while it has a live carrier on this binding.
-    ContinueApprovedHelper {
-        /// The conversation and login that accepted the action.
-        target: Arc<crate::session::controls::IdleApproval>,
+    ContinueHelper {
+        /// The original conversation and login.
+        target: Box<crate::session::controls::IdleConversation>,
+        /// An accepted action or a message for this helper.
+        input: crate::session::controls::IdleHelperInput,
         /// Fails if the helper has no admission or Codex did not confirm the turn.
         reply: oneshot::Sender<Result<(), CodexError>>,
     },

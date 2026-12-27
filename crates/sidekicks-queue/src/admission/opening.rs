@@ -13,7 +13,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, PlanMessage, QueueItemId};
@@ -347,7 +349,7 @@ impl QueueAdmission {
         }
     }
 
-    /// Reads the lead, its opening settings and the admitted account before settling a pending move.
+    /// Read the lead, opening settings and admitted account before settling a pending move.
     pub(super) async fn settle_before_run(
         &self,
         session_id: SessionId,
@@ -454,6 +456,22 @@ impl QueueAdmission {
         }
     }
 
+    // Admission can run once before the run is queued and again after the spend wait.
+    async fn daemon_account(
+        &self,
+        session_id: SessionId,
+        expected: &ProviderId,
+    ) -> Result<(ProviderAccountId, Arc<dyn ProviderDriver>), DaemonTurnBindingError> {
+        let (provider, account, driver) = self
+            .admit_session_account(session_id)
+            .await
+            .map_err(|error| not_admitted(session_id, error))?;
+        if &provider != expected {
+            return Err(DaemonTurnBindingError::NoProviderSession { session_id });
+        }
+        Ok((account, driver))
+    }
+
     async fn read_run_agent(
         &self,
         session_id: SessionId,
@@ -550,14 +568,12 @@ impl QueueAdmission {
         let (binding_id, committed) = self
             .deps
             .provider_sessions
-            .open_run_binding(run_id, session_id, DaemonTurnProcess::LiveOnly)
+            .open_run_binding(run_id, session_id, None)
             .await?;
         // Only a brief opens on a destination that has not committed yet.
-        let (agent_id, selection) = match target {
-            Some(OpeningTarget::HandOver(target, _)) => {
-                (target.lead.agent_id, Some(&target.lead.binding))
-            }
-            Some(OpeningTarget::Admitted(_)) => (committed.agent_id, Some(&committed.binding)),
+        let (agent_id, selection) = match binding {
+            Some((target, Some(_))) => (target.lead.agent_id, Some(&target.lead.binding)),
+            Some((_, None)) => (committed.agent_id, Some(&committed.binding)),
             None => (self.read_run_agent(session_id, run_id).await?, None),
         };
         if initial
@@ -703,6 +719,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
         &self,
         run_id: RunId,
         session_id: SessionId,
+        provider: ProviderId,
         process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
         async move {
@@ -728,10 +745,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             if process == DaemonTurnProcess::OpenWhenAbsent
                 && !self.deps.provider_sessions.is_opened(session_id)
             {
-                let (provider, admitted_account, driver) = self
-                    .admit_session_account(session_id)
-                    .await
-                    .map_err(|error| not_admitted(session_id, error))?;
+                let (admitted_account, driver) = self.daemon_account(session_id, &provider).await?;
                 let placed = self
                     .take_place(
                         &provider,
@@ -754,7 +768,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                 }
                 self.deps
                     .provider_sessions
-                    .open(session_id, run_id, None)
+                    .open(session_id, run_id, Some(OpeningTarget::Daemon(&provider)))
                     .await
                     .map_err(|error| binding_not_opened(session_id, error))?;
                 self.settle_session(session_id, driver.as_ref())
@@ -764,7 +778,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let (binding_id, _) = self
                 .deps
                 .provider_sessions
-                .open_run_binding(run_id, session_id, process)
+                .open_run_binding(run_id, session_id, Some((&provider, process)))
                 .await
                 .map_err(|error| binding_not_opened(session_id, error))?;
             let agent_id = self
@@ -798,12 +812,11 @@ impl DaemonTurnBindingResolver for QueueAdmission {
     fn admit_daemon_turn(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
         async move {
-            let (_provider, admitted_provider_account_id, _driver) = self
-                .admit_session_account(session_id)
-                .await
-                .map_err(|error| not_admitted(session_id, error))?;
+            let (admitted_provider_account_id, _) =
+                self.daemon_account(session_id, &provider).await?;
             let execution_posture = self
                 .deps
                 .provider_sessions

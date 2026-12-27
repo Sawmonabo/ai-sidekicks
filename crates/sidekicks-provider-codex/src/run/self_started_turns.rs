@@ -199,7 +199,7 @@ async fn open_run(
             admitted_provider_account_id: record.provider_account_id.clone(),
             execution_posture: posture.clone(),
             is_provider_started: true,
-            start_turn: Box::new(move |run_id| {
+            start_turn: Box::new(move |run_id, provider| {
                 let resolver = Arc::clone(&resolver);
                 let binding_slot = Arc::clone(&binding_slot);
                 let posture = posture.clone();
@@ -208,6 +208,7 @@ async fn open_run(
                         .open_daemon_turn_binding(
                             run_id,
                             session_id,
+                            provider,
                             DaemonTurnProcess::ProviderStarted,
                         )
                         .await?;

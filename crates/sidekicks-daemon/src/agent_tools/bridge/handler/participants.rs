@@ -38,7 +38,8 @@ impl AgentBridge {
             .ok_or("the provider registry stopped")?;
         let bound = self.bound(session);
         let scope = standing.bridge_scope.clone();
-        self.reads
+        let targets = self
+            .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let lead = read_session_lead(&snapshot, &session, bound)?;
@@ -56,29 +57,35 @@ impl AgentBridge {
                     else {
                         continue;
                     };
-                    if !queue.accepts_discussion(&target) {
-                        continue;
-                    }
-                    let name = label(&target);
                     if let Some(scope) = &scope {
-                        let agent = compose_agent_entry(target.agent, ObservedBinding::default());
+                        let agent =
+                            compose_agent_entry(target.agent.clone(), ObservedBinding::default());
                         if !scope.allows_peer(&providers, &agent) {
                             continue;
                         }
                     }
-                    let state = if target.state.is_terminal() {
-                        "idle"
-                    } else {
-                        "active"
-                    };
-                    rows.push(format!(
-                        "recipient {} · {name} · {state} · message only",
-                        address.as_str()
-                    ));
+                    rows.push(target);
                 }
                 Ok::<_, CallbackToolPortError>(rows)
             })
-            .await
+            .await?;
+        // Read native ownership only after releasing the tree snapshot.
+        let mut rows = Vec::new();
+        for target in targets {
+            if queue.accepts_discussion(&target).await {
+                let state = if target.state.is_terminal() {
+                    "idle"
+                } else {
+                    "active"
+                };
+                rows.push(format!(
+                    "recipient {} · {} · {state} · message only",
+                    target.route.recipient.as_str(),
+                    label(&target),
+                ));
+            }
+        }
+        Ok(rows)
     }
 
     pub(super) async fn message(
@@ -143,9 +150,6 @@ impl AgentBridge {
         };
         let name = label(&target);
         let queue = self.queue()?;
-        if !queue.accepts_discussion(&target) && standing.bridge_request_key.is_none() {
-            return Ok(failed(format!("{name} cannot take a direct message now.")));
-        }
         let message = BridgeMessage {
             content: request.message,
             key: standing
@@ -192,7 +196,7 @@ fn label(target: &Discussion) -> String {
     let name = match target.participant {
         Participant::Lead(_) => "lead",
         Participant::Direct(_) => target.agent.name.as_str(),
-        Participant::Native => target.helper_name.as_deref().unwrap_or("native helper"),
+        Participant::Native(_) => target.helper_name.as_deref().unwrap_or("native helper"),
     };
     format!(
         "{} ({})",

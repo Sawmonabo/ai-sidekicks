@@ -30,7 +30,9 @@ impl ProviderSessions {
         {
             let target = match opening {
                 Some(OpeningTarget::HandOver(..)) => RecoveryTarget::SwitchDestination,
-                Some(OpeningTarget::Admitted(_)) | None => RecoveryTarget::Lead,
+                Some(OpeningTarget::Admitted(_) | OpeningTarget::Daemon(_)) | None => {
+                    RecoveryTarget::Lead
+                }
             };
             self.post_open_action(session_id, driver, target, origin)
                 .await;

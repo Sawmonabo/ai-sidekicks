@@ -2,10 +2,12 @@
 use std::error::Error;
 
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
+use sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff;
 
 use super::{
     ClaudeDaemonTurnOpening, ClaudeRunStart, ClaudeTurnAuthority, OpeningSource,
@@ -15,25 +17,41 @@ use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::permissions::hold_claude_permission_sends;
 
+impl ClaudeDaemonTurnOpening {
+    /// Keep admission and binding on the same process requirement, including after waits.
+    pub(super) fn process(&self) -> DaemonTurnProcess {
+        match self {
+            Self::Provider => DaemonTurnProcess::ProviderStarted,
+            Self::Narration { .. } => DaemonTurnProcess::LiveOnly,
+            Self::Text { .. } | Self::Command { .. } | Self::Peer { .. } => {
+                DaemonTurnProcess::OpenWhenAbsent
+            }
+        }
+    }
+}
+
 impl ClaudeRunStart {
-    // The engine's start of a daemon turn under its new run: the run's binding opened, which opens
-    // a session's process where none is live but for a narration, the relaunch the process owes
-    // made where due, then the opening carried out once.
+    // Only turns the daemon initiates can open a process. A narration also requires
+    // the existing process. A turn Claude Code started runs inline on the provider task.
     pub(super) async fn start_turn(
         &self,
         session_id: SessionId,
         run_id: RunId,
+        provider: ProviderId,
         opening: Option<ClaudeDaemonTurnOpening>,
         started: Option<ExecutionPosture>,
     ) -> Result<ExecutionPosture, Box<dyn Error + Send + Sync>> {
-        let process = if matches!(opening, Some(ClaudeDaemonTurnOpening::Narration { .. })) {
-            DaemonTurnProcess::LiveOnly
-        } else {
-            DaemonTurnProcess::OpenWhenAbsent
-        };
+        let opening = opening.ok_or_else(|| {
+            claude_session_unavailable(
+                ClaudeSessionUnavailableReason::RunAlreadyDispatched,
+                session_id,
+                Some(run_id),
+            )
+        })?;
+        let process = opening.process();
         let binding = self
             .bindings
-            .open_daemon_turn_binding(run_id, session_id, process)
+            .open_daemon_turn_binding(run_id, session_id, provider, process)
             .await?;
         let run = ClaudeBoundRun {
             run_id,
@@ -41,10 +59,8 @@ impl ClaudeRunStart {
         };
         let mut source = OpeningSource::Daemon(&binding.delivery, None);
         let (text, message_id, attachment_blocks) = match opening {
-            Some(
-                opening
-                @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }),
-            ) => {
+            opening
+            @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }) => {
                 self.routes
                     .hold_turn(
                         run_id,
@@ -86,9 +102,12 @@ impl ClaudeRunStart {
                 } = opening
                 {
                     if let Some((subscription_id, message_id)) = webhook {
-                        let handoff = sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff {
-                            subscription_id, message_id, session_id, account_id:live.admitted_provider_account_id(),
-                            native:live.provider_session_id.clone(),
+                        let handoff = WebhookHandoff {
+                            subscription_id,
+                            message_id,
+                            session_id,
+                            account_id: live.admitted_provider_account_id(),
+                            native: live.provider_session_id.clone(),
                         };
                         let allowed = self
                             .restarts
@@ -119,35 +138,26 @@ impl ClaudeRunStart {
                 }
                 return Ok(sent);
             }
-            Some(ClaudeDaemonTurnOpening::Text {
+            ClaudeDaemonTurnOpening::Text {
                 text,
                 message_id,
                 attachment_blocks,
-            }) => (text, message_id, attachment_blocks),
-            Some(ClaudeDaemonTurnOpening::Command {
+            } => (text, message_id, attachment_blocks),
+            ClaudeDaemonTurnOpening::Command {
                 name,
                 text,
                 message_id,
-            }) => {
+            } => {
                 source = OpeningSource::Daemon(&binding.delivery, Some(name));
                 (text, message_id, Vec::new())
             }
-            Some(ClaudeDaemonTurnOpening::Narration {
+            ClaudeDaemonTurnOpening::Narration {
                 text,
                 message_id,
                 target,
-            }) => {
+            } => {
                 source = OpeningSource::Narration(target, &binding.delivery);
                 (text, message_id, Vec::new())
-            }
-            // The engine starts each run's turn once.
-            None => {
-                return Err(claude_session_unavailable(
-                    ClaudeSessionUnavailableReason::RunAlreadyDispatched,
-                    session_id,
-                    Some(run_id),
-                )
-                .into());
             }
         };
         // A relaunch the process's launch-held rules owe goes first where it is due, so the turn

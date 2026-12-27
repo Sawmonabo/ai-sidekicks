@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::native_helpers::IdleHelperTarget;
 
 use super::read::{AgentTreeReadError, resolve_child};
 use super::{agent_queue_handle, child_queue_agent, latest_child_run};
@@ -19,16 +20,16 @@ use crate::queue_store::{AgentMessageRoute, QueueItemReader, bridge};
 use crate::run::agent::{RunAgentReader, read_session_lead};
 use crate::run::read::RunStateReader;
 
-/// Where a message can enter this conversation. Only independent conversations
-/// have their own account and can start another turn through the run queue.
+/// Where a message can enter this conversation. A native helper stays
+/// on its original parent's provider and account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Participant {
     /// The session's original lead.
     Lead(ProviderAccountId),
     /// A conversation started by a delegation.
     Direct(ProviderAccountId),
-    /// A provider-owned helper, only while its own turn accepts input.
-    Native,
+    /// A provider-owned helper, including the last run its parent carried.
+    Native(IdleHelperTarget),
 }
 
 /// One authorized tree relationship. Tool authority and provider availability
@@ -138,7 +139,13 @@ pub fn resolve_discussion(
             (
                 child.node.own_run_id,
                 child.state,
-                Participant::Native,
+                Participant::Native(IdleHelperTarget {
+                    session_id: session,
+                    subagent_id: child.node.subagent_id,
+                    parent: child.parent_run_id,
+                    previous: child.node.own_run_id,
+                    payer: agents.read_admitted_account(&session, &child.node.own_run_id)?,
+                }),
                 child.node.name.or(child.node.role),
             )
         }
@@ -162,7 +169,7 @@ pub fn resolve_discussion(
     // admitted it. Require open membership at both ends of the exchange.
     if root(reader, session, run_id)? != Some(origin)
         || (sender.agent_id != owner && !bridge::is_open(reader, session, sender.agent_id)?)
-        || (participant == Participant::Native
+        || (matches!(participant, Participant::Native(_))
             && agent.agent_id != owner
             && !bridge::is_open(reader, session, agent.agent_id)?)
     {

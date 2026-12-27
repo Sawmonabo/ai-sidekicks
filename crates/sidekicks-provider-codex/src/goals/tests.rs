@@ -5,6 +5,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -46,6 +47,7 @@ impl DaemonTurnBindingResolver for OpeningBindings {
         &self,
         run_id: RunId,
         session_id: SessionId,
+        provider: ProviderId,
         process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>> {
         async move {
@@ -55,7 +57,7 @@ impl DaemonTurnBindingResolver for OpeningBindings {
                 .expect("the session's slot is free")
                 .install(self.inbound.clone());
             self.bindings
-                .open_daemon_turn_binding(run_id, session_id, process)
+                .open_daemon_turn_binding(run_id, session_id, provider, process)
                 .await
         }
         .boxed()
@@ -64,8 +66,9 @@ impl DaemonTurnBindingResolver for OpeningBindings {
     fn admit_daemon_turn(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>> {
-        self.bindings.admit_daemon_turn(session_id)
+        self.bindings.admit_daemon_turn(session_id, provider)
     }
 }
 

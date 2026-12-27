@@ -368,11 +368,18 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::ReadClosingHooks { reply } => {
             let _unheard = reply.send(crate::hooks::agents::AgentHookTarget::closing(task.record));
         }
-        CodexSessionCall::ContinueApprovedHelper { target, reply } => {
+        CodexSessionCall::SelectIdleHelper { target, reply } => {
+            let _unheard = reply.send(dependencies.forks.delivery.select_idle_helper(task, target));
+        }
+        CodexSessionCall::ContinueHelper {
+            target,
+            input,
+            reply,
+        } => {
             let result = dependencies
                 .forks
                 .delivery
-                .continue_approved_helper(task, &dependencies.runs, &target)
+                .continue_helper(task, &dependencies.runs, &target, input)
                 .await;
             let _unheard = reply.send(result);
         }

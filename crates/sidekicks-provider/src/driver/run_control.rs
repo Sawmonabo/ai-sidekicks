@@ -540,10 +540,9 @@ pub struct DaemonTurnAdmission {
 /// run failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonTurnBindingError {
-    /// The session's process was let go between its open and the binding's, so the binding has no
-    /// process to run on.
+    /// The requested process was released or the session moved to a different provider.
     #[error(
-        "the provider session of session {} could not be opened: it has no provider session open",
+        "session {} has no open conversation on the requested provider",
         .session_id
     )]
     NoProviderSession {
@@ -617,7 +616,8 @@ pub trait DaemonTurnBindingResolver: Send + Sync {
     /// The gate for native calls while an explicit delegation limit is set.
     fn helper_admission(&self) -> Option<&dyn HelperAdmission>;
 
-    /// The binding `run_id` runs on in `session_id`, and the session's lead agent. Under
+    /// The binding on the requested provider and the session's lead agent. A provider move
+    /// leaves the original caller with `NoProviderSession`. Under
     /// [`DaemonTurnProcess::OpenWhenAbsent`], a session whose process this daemon has not opened
     /// is opened for the run first, as an admitted run's is:
     /// resumed where it has a conversation, else created on the account the run was admitted
@@ -629,6 +629,7 @@ pub trait DaemonTurnBindingResolver: Send + Sync {
         &self,
         run_id: RunId,
         session_id: SessionId,
+        provider: ProviderId,
         process: DaemonTurnProcess,
     ) -> BoxFuture<'_, Result<DaemonTurnBinding, DaemonTurnBindingError>>;
 
@@ -639,6 +640,7 @@ pub trait DaemonTurnBindingResolver: Send + Sync {
     fn admit_daemon_turn(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<DaemonTurnAdmission, DaemonTurnBindingError>>;
 }
 

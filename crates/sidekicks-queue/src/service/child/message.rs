@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::callback_tool::BridgeScope;
@@ -11,7 +11,7 @@ use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::discussion::{Discussion, Participant, resolve_discussion};
 use sidekicks_session::agents::entry::compose_agent_entry;
-use sidekicks_session::queue_store::{BridgeTask, QueueItemBody, QueueMessageBody};
+use sidekicks_session::queue_store::{BridgeTask, NewQueueItem, QueueItemBody, QueueMessageBody};
 use sidekicks_session::run::read::read_run_through;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -25,14 +25,28 @@ use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
 use crate::service::RunQueue;
 use crate::service::receipts::SendKey;
 
+mod idle;
+
 impl RunQueue {
     /// Message-only discovery and delivery must agree about direct access. A
     /// provider can keep an interrupted helper at its own native callback.
-    pub fn accepts_discussion(&self, target: &Discussion) -> bool {
+    pub async fn accepts_discussion(&self, target: &Discussion) -> bool {
+        if let Participant::Native(helper) = &target.participant
+            && target.state == RunState::Completed
+        {
+            let Ok(driver) = self.providers.lookup(&target.agent.binding.provider_name) else {
+                return false;
+            };
+            return driver.idle_helper(helper.clone()).await.is_some();
+        }
+        self.accepts_queue_input(target)
+    }
+
+    fn accepts_queue_input(&self, target: &Discussion) -> bool {
         let Ok(driver) = self.providers.lookup(&target.agent.binding.provider_name) else {
             return false;
         };
-        target.participant != Participant::Native
+        !matches!(target.participant, Participant::Native(_))
             || (!driver.needs_helper_followup(target.run_id)
                 && (!target.state.is_terminal()
                     || (target.state == RunState::Interrupted
@@ -59,8 +73,8 @@ impl RunQueue {
                 && current.route == expected.route
                 && current.agent == expected.agent
                 && current.participant == expected.participant
-                && current.state.is_terminal() == expected.state.is_terminal()
-                && self.accepts_discussion(&current)
+                && (current.state == expected.state
+                    || (!current.state.is_terminal() && !expected.state.is_terminal()))
         }) {
             return Err(QueueError::Canceled);
         }
@@ -78,23 +92,13 @@ impl RunQueue {
     ) -> Result<QueueItemId, QueueError> {
         let session_id = target.agent.session_id;
         let run_id = target.run_id;
-        let lead = matches!(target.participant, Participant::Lead(_));
         let key = SendKey {
             id: message.key.clone(),
             digest: message.request_digest.clone(),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
-        if let Some(item) = key.read_for(&self.pool, session_id, !lead).await? {
-            if item.device_id.is_some()
-                || item
-                    .body
-                    .as_message()
-                    .and_then(|body| body.agent_message.as_deref())
-                    != Some(&target.route)
-            {
-                return Err(queue_item_not_found(item.id).into());
-            }
-            return Ok(item.id);
+        if let Some(id) = self.discussion_receipt(&target, &key).await? {
+            return Ok(id);
         }
         QueueError::check_admission(Some(&cancel))?;
         self.refuse_unchangeable(session_id).await?;
@@ -130,11 +134,22 @@ impl RunQueue {
         }
         self.check_discussion(&target).await?;
         let cancel = if let Some(scope) = scope {
-            let entry = compose_agent_entry(target.agent, ObservedBinding::default());
+            let entry = compose_agent_entry(target.agent.clone(), ObservedBinding::default());
             scope.guard(&self.providers, &entry, cancel)?
         } else {
             cancel
         };
+        if matches!(target.participant, Participant::Native(_))
+            && target.state == RunState::Completed
+        {
+            drop(hold);
+            return self
+                .message_idle_helper(target, key, message.content, cancel)
+                .await;
+        }
+        if !self.accepts_queue_input(&target) {
+            return Err(QueueError::Canceled);
+        }
         if let Participant::Lead(provider_account_id) = target.participant {
             self.lost_folders
                 .refuse_lost_folder(session_id, None)
@@ -163,18 +178,7 @@ impl RunQueue {
                 .await?;
             return Ok(written.item.id);
         }
-        let mut item = child_message(
-            session_id,
-            run_id,
-            target.route.recipient.clone(),
-            message.content,
-            key,
-            None,
-            None,
-        );
-        if let QueueItemBody::Message(body) = &mut item.body {
-            body.agent_message = Some(Box::new(target.route));
-        }
+        let item = discussion_item(&target, key, message.content);
         let attempted = item.id;
         let interrupted = target.state == RunState::Interrupted;
         let route = if interrupted {
@@ -199,4 +203,44 @@ impl RunQueue {
         }
         Ok(saved.id)
     }
+
+    async fn discussion_receipt(
+        &self,
+        target: &Discussion,
+        key: &SendKey,
+    ) -> Result<Option<QueueItemId>, QueueError> {
+        let child = !matches!(target.participant, Participant::Lead(_));
+        let Some(item) = key
+            .read_for(&self.pool, target.agent.session_id, child)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if item.device_id.is_some()
+            || item
+                .body
+                .as_message()
+                .and_then(|body| body.agent_message.as_deref())
+                != Some(&target.route)
+        {
+            return Err(queue_item_not_found(item.id).into());
+        }
+        Ok(Some(item.id))
+    }
+}
+
+fn discussion_item(target: &Discussion, key: SendKey, content: MessageContent) -> NewQueueItem {
+    let mut item = child_message(
+        target.agent.session_id,
+        target.run_id,
+        target.route.recipient.clone(),
+        content,
+        key,
+        None,
+        None,
+    );
+    if let QueueItemBody::Message(body) = &mut item.body {
+        body.agent_message = Some(Box::new(target.route.clone()));
+    }
+    item
 }
