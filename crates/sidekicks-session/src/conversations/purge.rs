@@ -58,12 +58,18 @@ impl ConversationPurge {
         let (place, conversations, mut plan_file_paths) = self
             .reads
             .read(ReadLength::Long, move |reader| {
+                let place = sidekicks_store::database::session_place::read_session_place(
+                    reader,
+                    &session_id,
+                )?;
+                let conversations = super::read_session_conversations(
+                    reader,
+                    session_id,
+                    super::ConversationRead::Purge(place.as_ref()),
+                )?;
                 Ok::<_, ConversationPurgeError>((
-                    sidekicks_store::database::session_place::read_session_place(
-                        reader,
-                        &session_id,
-                    )?,
-                    super::read_session_conversations(reader, session_id)?,
+                    place,
+                    conversations,
                     super::read_session_plan_file_paths(reader, session_id)?,
                 ))
             })

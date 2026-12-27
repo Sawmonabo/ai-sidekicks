@@ -432,6 +432,8 @@ CREATE TABLE runtime_bindings (
 ) STRICT;
 
 CREATE INDEX idx_runtime_bindings_run ON runtime_bindings(run_id);
+CREATE INDEX idx_runtime_bindings_conversation ON runtime_bindings(provider_name, resume_handle)
+  WHERE resume_handle IS NOT NULL;
 
 -- Owner: Plan-003
 -- Each conversation a session left on its provider: the one a fork moved it off,
@@ -447,10 +449,16 @@ CREATE TABLE left_conversations (
   conversation_id      TEXT NOT NULL            -- provider-owned, bounded as resume_handle is
                        CHECK (length(conversation_id) > 0 AND length(conversation_id) <= 4096 AND instr(conversation_id, char(0)) = 0),
   left_at              TEXT NOT NULL,
-  runtime_metadata     TEXT NOT NULL DEFAULT '{}', -- JSON: the left leg's own recovery data, which each writer passes in; never copied from the binding row
-  PRIMARY KEY (provider_name, conversation_id)
+  runtime_metadata     TEXT NOT NULL DEFAULT '{}' -- JSON: the original leg's recovery data
 ) STRICT;
 
+-- A session fixes the execution place. Keep every claimant and distinguish a named home
+-- from a fallback account, even when a payer changes or two stores reuse a native ID.
+CREATE UNIQUE INDEX idx_left_conversations_identity ON left_conversations(
+  provider_name, conversation_id, session_id,
+  json_extract(runtime_metadata, '$.conversationHome') IS NULL,
+  coalesce(json_extract(runtime_metadata, '$.conversationHome'), provider_account_id)
+);
 CREATE INDEX idx_left_conversations_session ON left_conversations(session_id);
 
 -- Owner: Plan-003

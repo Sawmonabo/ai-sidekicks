@@ -20,7 +20,7 @@ impl ConversationEntry {
 }
 
 /// Reads the newest custom title, empty if unset. When a fork requires a message, returns
-/// `None` if it disappeared while waiting for the SDK. Fails on an open or read error.
+/// `None` if it disappeared before copying. Fails on an open or read error.
 pub(crate) async fn read_claude_title(
     file: &Path,
     message_uuid: Option<&str>,

@@ -148,7 +148,7 @@ impl CodexServiceRegistry {
             .map_err(crate::lifecycle::internal)?
             .filter(|binding| binding.provider_name == crate::DESCRIPTOR.provider_id())
             .ok_or_else(withdrawn_refusal)?;
-        let home = CodexConversationHome::read(&binding.runtime_metadata);
+        let home = CodexConversationHome::checked(&binding.runtime_metadata)?;
         if home == CodexConversationHome::Account
             && binding.spawn_config.provider_account_id != *account
         {

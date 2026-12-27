@@ -14,10 +14,8 @@ use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use uuid::Uuid;
 
-use crate::session::conversation_file::lines::{
-    ConversationLine, ConversationLines, read_conversation_lines,
-};
-use crate::session::conversation_file::{ContentBlock, ConversationEntry};
+use crate::session::conversation_file::lines::{ConversationLine, ConversationLines};
+use crate::session::conversation_file::{ContentBlock, ConversationEntry, chain::active_chain};
 
 /// One transcript line as a reply wait reads it.
 pub(super) struct TranscriptLine {
@@ -305,26 +303,35 @@ pub(crate) async fn read_terminal_turn(
     let mut current = turn_record.map(str::to_owned);
     let mut awaited = AwaitedMessage::new(0);
     let mut advanced = false;
-    read_conversation_lines::<PeerEntry>(tokio::fs::File::open(file).await?, file, 0, |line| {
-        let line = transcript_line(line);
-        if line.entry.is_sidechain == Some(true) {
-            return ControlFlow::Continue(());
-        }
-        if line.starts_turn() {
-            if turn_record.is_none() {
-                current.clone_from(&line.entry.uuid);
-                awaited.reread();
-            } else if !matches!(awaited.turn, TurnReading::Unseen) {
-                advanced = true;
-                return ControlFlow::Break(());
+    active_chain(file, None)
+        .await?
+        .visit(file, |_, text| {
+            let Ok(entry) = serde_json::from_str::<PeerEntry>(text) else {
+                return ControlFlow::Continue(());
+            };
+            let line = transcript_line(ConversationLine {
+                entry,
+                text,
+                is_terminated: true,
+            });
+            if line.entry.is_sidechain == Some(true) {
+                return ControlFlow::Continue(());
             }
-        }
-        if let Some(id) = &current {
-            let _read = awaited.fold(id, &line);
-        }
-        ControlFlow::Continue(())
-    })
-    .await?;
+            if line.starts_turn() {
+                if turn_record.is_none() {
+                    current.clone_from(&line.entry.uuid);
+                    awaited.reread();
+                } else if !matches!(awaited.turn, TurnReading::Unseen) {
+                    advanced = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            if let Some(id) = &current {
+                let _read = awaited.fold(id, &line);
+            }
+            ControlFlow::Continue(())
+        })
+        .await?;
     let end = match current.and_then(|id| awaited.settle(id)) {
         Some(SessionMessageReading::Answered { answer, .. }) => SessionWaitEnd::Finished {
             answer: answer.unwrap_or_default(),

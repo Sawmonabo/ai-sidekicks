@@ -447,6 +447,15 @@ impl ClaudeSessionEstablishment {
                         )
                         .await?
                 };
+                if matches!(&conversation, ClaudeResumedConversation::Kept)
+                    && let Some(home) = start.legs.config_folder()
+                {
+                    self.sources.recover_fork(
+                        start.legs.guest.clone(),
+                        home,
+                        resume_handle.clone(),
+                    );
+                }
                 // Where the conversation stood when it was resumed, read before the process adds
                 // to it.
                 let saved = match read_resume_state(

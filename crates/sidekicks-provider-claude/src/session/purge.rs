@@ -1,22 +1,22 @@
 //! The purge of Claude Code's own copy of a session's conversations, from the home each one is
 //! kept in: the conversations of one home are deleted together, every home is tried, and the homes
-//! that failed are returned together after. Claude Code's own delete removes each conversation's
-//! file; the daemon removes what Claude Code keeps beside it and what that delete leaves.
+//! that failed are returned together. Held transcripts are removed last.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{
+    FileFacts, HeldFolder, RegularFileChange, ReplacementMode, file_facts_of,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::PurgeSessionParams;
 use sidekicks_provider::wsl::GuestHome;
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
-use crate::agent_sdk::call::{AgentSdkReady, AgentSdkReadyError, AgentSdkRunError};
-use crate::agent_sdk::delete::{ClaudeConversationDelete, delete_claude_conversations};
 use crate::lifecycle::internal;
 use crate::session::conversation_file::plans::{
     ClaudeConversationPlans, read_claude_conversation_plans,
@@ -35,10 +35,6 @@ pub(crate) struct ClaudePurgePlace<'a> {
     pub(crate) data_folder: &'a Path,
     /// The providers' scratch folder, which holds each home's scratch folder.
     pub(crate) provider_scratch_folder: &'a Path,
-    /// The thread Claude Code's delete is started from.
-    pub(crate) spawner: &'a Spawner,
-    /// The environment Claude Code's delete runs in.
-    pub(crate) environment: &'a [(String, String)],
 }
 
 /// Why the conversations of one home were not deleted, named by the account a conversation in it
@@ -69,31 +65,6 @@ pub(crate) enum ClaudePurgeError {
         #[source]
         source: io::Error,
     },
-    /// Claude Code's own delete could not be run.
-    #[error(
-        "Claude Code's delete of the conversations of account {} could not run",
-        .provider_account_id.as_str()
-    )]
-    DeleteUnready {
-        /// The account.
-        provider_account_id: ProviderAccountId,
-        /// Why bun or the Agent SDK was not ready.
-        #[source]
-        source: AgentSdkReadyError,
-    },
-    /// Claude Code's own delete did not finish: its run never started or passed its deadline, or
-    /// the SDK refused, in its words.
-    #[error(
-        "Claude Code's delete of the conversations of account {} failed",
-        .provider_account_id.as_str()
-    )]
-    DeleteFailed {
-        /// The account.
-        provider_account_id: ProviderAccountId,
-        /// The run's failure or the SDK's refusal.
-        #[source]
-        source: AgentSdkRunError,
-    },
 }
 
 // The conversations kept in one home: the account the first of them ran on, which names the home
@@ -117,7 +88,7 @@ impl ClaudeSpawnSources {
                     &self.spawner,
                     &self.command_search,
                     &crate::DESCRIPTOR,
-                    place,
+                    sidekicks_provider::wsl::GuestTarget::Running(place),
                     None,
                 )
                 .await?,
@@ -140,6 +111,16 @@ impl ClaudeSpawnSources {
                         .await?;
                     checked.insert(home.as_os_str().to_owned());
                 }
+                let native = &conversation.resume_handle;
+                if self
+                    .retains_native(&home, native, guest.as_deref(), Some(params.session_id))
+                    .await?
+                {
+                    return Err(internal(io::Error::other(
+                        "Another session still uses this Claude Code conversation.",
+                    )));
+                }
+                self.require_unused(&home, native, guest.clone()).await?;
                 // Bind even an implicit home to the exact disk checked above.
                 conversation
                     .runtime_metadata
@@ -151,6 +132,10 @@ impl ClaudeSpawnSources {
                 Ok(()) => params.conversations.push(conversation),
                 Err(error) => outcomes.push(Err(error)),
             }
+        }
+        if !outcomes.is_empty() {
+            // An unverified home cannot authorize deletion of shared plan paths.
+            params.plan_file_paths.clear();
         }
         if !params.conversations.is_empty() {
             outcomes.push(self.delete_checked_homes(params, guest.as_deref()).await);
@@ -170,14 +155,11 @@ impl ClaudeSpawnSources {
                 .send(&self.spawner, guest)
                 .await;
         }
-        let environment = self.environment_without_home(&[], &[])?;
         let place = ClaudePurgePlace {
             data_folder: &self.data_folder,
             provider_scratch_folder: &self.provider_scratch_folder,
-            spawner: &self.spawner,
-            environment: &environment,
         };
-        purge_claude_conversations(&params, &place, || self.agent_sdk.ready_for_delete())
+        purge_claude_conversations(&params, &place)
             .await
             .map_err(internal)
     }
@@ -186,15 +168,10 @@ impl ClaudeSpawnSources {
 /// Deletes every file Claude Code keeps for each of the session's conversations from the home that
 /// holds it, as authorized by the daemon. The service on this disk checks the folder again
 /// before deletion. Every home is tried and every failure returned.
-pub(crate) async fn purge_claude_conversations<ReadySdk, SdkReadiness>(
+pub(crate) async fn purge_claude_conversations(
     params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
-    ready_sdk: ReadySdk,
-) -> Result<(), SettleFailures<ClaudePurgeError>>
-where
-    ReadySdk: Fn() -> SdkReadiness,
-    SdkReadiness: Future<Output = Result<AgentSdkReady, AgentSdkReadyError>>,
-{
+) -> Result<(), SettleFailures<ClaudePurgeError>> {
     // Each home's conversations in the order the params list them, the homes in the order first
     // met, so a fork still goes before the conversation it was forked from.
     let mut homes: Vec<ClaudeHomeConversations<'_>> = Vec::new();
@@ -220,7 +197,9 @@ where
             .iter_mut()
             .find(|kept| kept.home.as_os_str() == home.as_os_str())
         {
-            kept.handles.push(handle);
+            if !kept.handles.contains(&handle) {
+                kept.handles.push(handle);
+            }
             continue;
         }
         // A missing home can still have a recorded plan or a scratch directory to clear.
@@ -237,30 +216,20 @@ where
             handles: vec![handle],
         });
     }
-    let mut ready = None;
     for home in homes {
-        let deleted = delete_home_conversations(params, place, &home, &ready_sdk, &mut ready).await;
+        let deleted = delete_home_conversations(params, place, &home).await;
         outcomes.push(deleted);
     }
     settle_all(outcomes, "deleting the session's Claude Code conversations")?;
     Ok(())
 }
 
-// Deletes one home's conversations: every id is checked and the project folders listed first, the
-// plans read from the conversations' files, which name them for a purge that fails and runs
-// again; then what Claude Code keeps beside those files goes, then the files by Claude Code's own
-// delete, each id asked once for each of its non-empty files, then what that delete leaves.
-async fn delete_home_conversations<ReadySdk, SdkReadiness>(
+// Read through the exact selected files before removing any side files.
+async fn delete_home_conversations(
     params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
     home: &ClaudeHomeConversations<'_>,
-    ready_sdk: &ReadySdk,
-    ready: &mut Option<AgentSdkReady>,
-) -> Result<(), ClaudePurgeError>
-where
-    ReadySdk: Fn() -> SdkReadiness,
-    SdkReadiness: Future<Output = Result<AgentSdkReady, AgentSdkReadyError>>,
-{
+) -> Result<(), ClaudePurgeError> {
     let provider_account_id = || home.provider_account_id.clone();
     let delete_failed = |source| ClaudePurgeError::Delete {
         provider_account_id: provider_account_id(),
@@ -273,20 +242,26 @@ where
     for plan_file_path in &params.plan_file_paths {
         plans.add_recorded_plan_file_path(plan_file_path);
     }
-    for (_, transcript) in &files.transcripts {
-        read_claude_conversation_plans(transcript, &mut plans)
+    let mut originals = Vec::new();
+    for (native, transcript) in files.transcripts {
+        let selected = Transcript::open(home.home.clone(), transcript)
             .await
             .map_err(delete_failed)?;
+        read_claude_conversation_plans(
+            selected.reader().map_err(delete_failed)?,
+            &selected.path,
+            &native,
+            &mut plans,
+        )
+        .await
+        .map_err(delete_failed)?;
+        originals.push(selected);
     }
-    let has_transcripts = !files.transcripts.is_empty();
-    if has_transcripts && ready.is_none() {
-        let readied = ready_sdk()
+    plans.exclude_inherited();
+    for native in &home.handles {
+        crate::session::conversation_file::copy::require_idle(&home.home, native)
             .await
-            .map_err(|source| ClaudePurgeError::DeleteUnready {
-                provider_account_id: provider_account_id(),
-                source,
-            })?;
-        *ready = Some(readied);
+            .map_err(delete_failed)?;
     }
     let folders = ClaudeConversationFolders {
         config_folder: &home.home,
@@ -295,25 +270,169 @@ where
     delete_claude_side_files(&folders, &home.handles, &plans)
         .await
         .map_err(delete_failed)?;
-    if has_transcripts && let Some(ready) = ready.as_ref() {
-        let delete = ClaudeConversationDelete {
-            config_folder: home.home.clone(),
-            environment: place.environment.to_vec(),
-            conversation_ids: files.transcripts.into_iter().map(|(id, _)| id).collect(),
-        };
-        delete_claude_conversations(place.spawner, ready, delete)
-            .await
-            .map_err(|source| ClaudePurgeError::DeleteFailed {
-                provider_account_id: provider_account_id(),
-                source,
-            })?;
-    }
-    for left_behind in &files.left_behind {
-        sidekicks_std::file::remove_tree_awaited(left_behind)
+    for left_behind in files.left_behind {
+        remove_side_file(&home.home, left_behind, true)
             .await
             .map_err(delete_failed)?;
     }
+    for transcript in originals {
+        let native = transcript
+            .path
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .ok_or_else(|| delete_failed(io::ErrorKind::InvalidData.into()))?;
+        crate::session::conversation_file::copy::require_idle(&home.home, native)
+            .await
+            .map_err(delete_failed)?;
+        run_on_blocking_thread(move || transcript.remove())
+            .await
+            .map_err(|error| delete_failed(error.into()))?;
+    }
     Ok(())
+}
+
+struct Transcript {
+    home: PathBuf,
+    root: HeldFolder,
+    path: PathBuf,
+    parent: HeldFolder,
+    file: std::fs::File,
+    facts: FileFacts,
+}
+impl Transcript {
+    async fn open(home: PathBuf, path: PathBuf) -> io::Result<Self> {
+        run_on_blocking_thread(move || {
+            let root = HeldFolder::open(&home)?;
+            let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let parent = HeldFolder::open_stored(&home, directory)?;
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let (file, facts) = parent
+                .open_isolated_file(directory, Path::new(name))?
+                .ok_or(io::ErrorKind::NotFound)?;
+            root.require_named_entry(&home)?;
+            Ok(Self {
+                home,
+                root,
+                path,
+                parent,
+                file,
+                facts,
+            })
+        })
+        .await
+        .map_err(io::Error::from)
+    }
+    fn reader(&self) -> io::Result<tokio::fs::File> {
+        self.file.try_clone().map(tokio::fs::File::from_std)
+    }
+    fn remove(self) -> io::Result<()> {
+        let directory = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        if !self
+            .parent
+            .remove_regular_file_while(directory, Path::new(name), &self.file, || {
+                self.root.require_named_entry(&self.home)?;
+                if file_facts_of(&self.file)? != self.facts {
+                    return Ok(false);
+                }
+                if self.facts.size > 0 {
+                    self.tombstones()?;
+                }
+                Ok(file_facts_of(&self.file)? == self.facts)
+            })?
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.parent.flush(directory)
+    }
+
+    // Claude checks a mark for the file name and another for project/file.
+    // Never replace the contents of a pre-existing entry under either name.
+    fn tombstones(&self) -> io::Result<()> {
+        let mut path = self.home.clone();
+        let mut parent = HeldFolder::open(&self.home)?;
+        for component in ["state", "deleted-transcripts"] {
+            let next = path.join(component);
+            parent = match HeldFolder::open_stored(&self.home, &next) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    parent.create_held_private_child(&path, component.as_ref())?
+                }
+                result => result?,
+            };
+            path = next;
+        }
+        let id = self
+            .path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let folder = self
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|v| v.to_str())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        for key in [id.to_owned(), format!("{folder}/{id}")] {
+            let name =
+                base16ct::lower::encode_string(&Sha256::digest(key.to_lowercase().as_bytes()));
+            let created = parent.write_regular_file_while(
+                &path,
+                Path::new(&name),
+                ReplacementMode::Exact(0o600),
+                |_| Ok(()),
+                || {
+                    self.root.require_named_entry(&self.home)?;
+                    Ok(RegularFileChange::Create)
+                },
+            )?;
+            if !created
+                && !parent
+                    .open_isolated_file(&path, Path::new(&name))?
+                    .is_some_and(|(_, facts)| facts.size == 0)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        parent.flush(&path)
+    }
+}
+
+pub(super) async fn remove_side_file(
+    root: &Path,
+    path: PathBuf,
+    folder_allowed: bool,
+) -> io::Result<()> {
+    let root = root.to_owned();
+    run_on_blocking_thread(move || {
+        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = match HeldFolder::open_stored(&root, directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let entry = match sidekicks_platforms::entry_identity(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        if folder_allowed && entry.is_folder {
+            let selected = HeldFolder::open_stored(&root, &path)?;
+            if selected.identity()? != entry.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return selected.remove_tree(&path, None);
+        }
+        let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let Some((file, facts)) = parent.open_isolated_file(directory, name)? else {
+            return Ok(());
+        };
+        if !parent.remove_regular_file_while(directory, name, &file, || {
+            Ok(entry.identity == facts.identity && file_facts_of(&file)? == facts)
+        })? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::from)
 }
 
 #[cfg(test)]
@@ -325,16 +444,11 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_platforms::{
-        Spawner, StandInAnswer, StandInProgram, read_recorded_arguments, write_stand_in_program,
-    };
     use sidekicks_provider::account::credential_home::home_path;
     use sidekicks_provider::driver::session_control::{PurgeSessionParams, SessionConversation};
     use sidekicks_std::settle_all::SettleFailures;
 
     use super::{ClaudePurgeError, ClaudePurgePlace, purge_claude_conversations};
-    use crate::agent_sdk::AgentSdkModule;
-    use crate::agent_sdk::call::AgentSdkReady;
     use crate::session::conversation_home::claude_conversation_home_metadata;
     use crate::spawn::environment::compose_claude_scratch_folder;
 
@@ -363,17 +477,10 @@ mod tests {
         paths
     }
 
-    // Conversations a switch left in account A's home, which their binding names, purged three
-    // times: once with an id that is no plain name, once with a file held, then whole. The
-    // stand-in bun records its arguments and deletes nothing, so the non-empty transcripts it was
-    // asked to delete stay. Killed by resolving the account's home in place of the binding's, by
-    // a bad id or a failed removal reaching Claude Code's delete, by asking it for an empty file
-    // or once per conversation rather than once per file, by a plan removed by a reported path's
-    // own name, by a recorded plan or its helper's kept because no transcript names it, by an
-    // empty slug naming every helper's plan, and by anything the delete leaves kept, a set-aside
-    // copy among them.
+    // Delete each copy only in the recorded home. Refusal or a failed
+    // side-file removal must leave every original transcript intact.
     #[tokio::test]
-    async fn a_purge_asks_claude_codes_delete_once_per_transcript_and_removes_the_rest_itself() {
+    async fn a_purge_removes_both_transcripts_and_their_files_in_the_original_home() {
         let folder = tempfile::tempdir().expect("a scratch folder");
         let account = ProviderAccountId::new("account-a".to_owned()).expect("an account id");
         let home = home_path(folder.path(), &account);
@@ -446,35 +553,9 @@ mod tests {
             .join("-work")
             .join(format!("{EMPTY_CONVERSATION}.jsonl"));
         write(&empty_transcript, "");
-        let programs = tempfile::tempdir().expect("the programs folder is made");
-        let record = programs.path().join("arguments");
-        let bun = write_stand_in_program(
-            programs.path(),
-            "bun",
-            &StandInProgram {
-                answers_by_argument: Vec::new(),
-                otherwise: StandInAnswer {
-                    argument_record: Some(record.clone()),
-                    ..StandInAnswer::default()
-                },
-                first_call_wait: None,
-            },
-        )
-        .expect("the stand-in bun is written");
-        // bun runs in the SDK's folder.
-        let module = programs.path().join("sdk");
-        fs::create_dir(&module).expect("the module folder is made");
-        let spawner =
-            Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
-        let environment = [(
-            "PATH".to_owned(),
-            std::env::var("PATH").expect("the test runs with a search path"),
-        )];
         let place = ClaudePurgePlace {
             data_folder: folder.path(),
             provider_scratch_folder: &scratch,
-            spawner: &spawner,
-            environment: &environment,
         };
         let params = |handles: &[&str]| PurgeSessionParams {
             place: None,
@@ -493,17 +574,7 @@ mod tests {
         };
         let purge = |params: PurgeSessionParams| {
             let place = &place;
-            let (bun, module) = (bun.clone(), module.clone());
-            async move {
-                purge_claude_conversations(&params, place, || {
-                    let ready = AgentSdkReady {
-                        bun: bun.clone(),
-                        module: AgentSdkModule::at(module.clone()),
-                    };
-                    async move { Ok(ready) }
-                })
-                .await
-            }
+            async move { purge_claude_conversations(&params, place).await }
         };
 
         let refused = purge(params(&[CONVERSATION, ".."])).await;
@@ -526,11 +597,6 @@ mod tests {
                 assert!(transcript.exists(), "a failed purge keeps the transcript");
             }
         }
-        assert!(
-            !record.exists(),
-            "a failed purge never asks Claude Code to delete"
-        );
-
         purge(params(&[CONVERSATION, EMPTY_CONVERSATION]))
             .await
             .expect("the purge deletes the conversations");
@@ -541,31 +607,13 @@ mod tests {
         for path in &kept {
             assert!(path.exists(), "{} is kept", path.display());
         }
-        let mut naming_the_ids: Vec<PathBuf> = list_paths(folder.path())
+        let naming_the_ids: Vec<PathBuf> = list_paths(folder.path())
             .into_iter()
             .filter(|path| {
                 let path = path.to_string_lossy();
                 path.contains(CONVERSATION) || path.contains(EMPTY_CONVERSATION)
             })
             .collect();
-        naming_the_ids.sort();
-        let mut asked = transcripts.to_vec();
-        asked.sort();
-        assert_eq!(naming_the_ids, asked);
-        let arguments = read_recorded_arguments(&record).expect("the stand-in recorded");
-        let count = |wanted: &str| {
-            arguments
-                .iter()
-                .filter(|argument| *argument == wanted)
-                .count()
-        };
-        assert_eq!(count("--no-env-file"), 1, "one run for the home");
-        assert_eq!(count(home.to_str().expect("the folder is UTF-8")), 1);
-        assert_eq!(
-            count(CONVERSATION),
-            2,
-            "the id once per non-empty transcript"
-        );
-        assert_eq!(count(EMPTY_CONVERSATION), 0);
+        assert!(naming_the_ids.is_empty(), "{naming_the_ids:?}");
     }
 }

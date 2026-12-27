@@ -127,11 +127,12 @@ impl CodexSessionEstablishment {
         params: &ResumeSessionParams,
         started: &mut Option<Arc<CodexService>>,
     ) -> Result<(DriverResumeResult, CodexEstablishedSession), CodexError> {
+        let home =
+            CodexConversationHome::checked(&params.runtime_metadata).map_err(CodexError::Driver)?;
         let mut composed = self
             .compose_thread_settings(compose_resume_settings_request(params))
             .await?;
         let execution_posture = require_execution_posture(params.execution_posture.as_ref())?;
-        let home = CodexConversationHome::read(&params.runtime_metadata);
         let service = Arc::clone(
             started.insert(
                 self.start_service(&params.provider_account_id, home, composed.guest)

@@ -77,10 +77,10 @@ use sidekicks_provider::driver::run_control::{
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
-    ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
-    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
-    RevokeRuleParams, RuleFileChange, SessionGoalAction, SessionGoalParams,
+    ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
+    ResumeSessionParams, RevokeRuleParams, RuleFileChange, SessionGoalAction, SessionGoalParams,
     SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
@@ -208,7 +208,7 @@ impl ProviderDriver for CodexDriver {
     fn fork_session(
         &self,
         params: ForkSessionParams,
-    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+    ) -> BoxFuture<'_, Result<ForkedSession, DriverError>> {
         async move { Ok(self.parts()?.establishment.fork_session(params).await?) }.boxed()
     }
 

@@ -85,7 +85,7 @@ impl CodexDriver {
                     .session_service(
                         session.session_id,
                         &session.provider_account_id,
-                        CodexConversationHome::of_inspected(session),
+                        CodexConversationHome::of_inspected(session)?,
                     )
                     .await?;
                 service

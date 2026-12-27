@@ -101,7 +101,7 @@ struct Listing {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
-    Session(crate::session::distribution::Request, Option<String>),
+    Session(crate::session::distribution::Request),
     LimitsSignInRefusal(Uuid),
     Read(Report, Option<ProviderStandingRuleId>),
     Project(super::project::Edit),
@@ -457,7 +457,7 @@ pub fn serve_rule_files(
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
         match serde_json::from_value(input)? {
-            Request::Session(request, command) => request.serve(services, command).await.map(Ok),
+            Request::Session(request) => request.serve(services).await.map(Ok),
             Request::LimitsSignInRefusal(id) => {
                 let refused =
                     crate::account::limits::guest_sign_in_refusal(&services.spawner, id).await?;

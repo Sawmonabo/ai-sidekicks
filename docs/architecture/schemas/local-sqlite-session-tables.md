@@ -151,6 +151,18 @@ CREATE TABLE session_create_requests (
 -- A project's sessions, which its rules reach, found by the project they were made in.
 CREATE INDEX idx_session_create_requests_project ON session_create_requests(project_id);
 
+-- The source can be in a different place from the destination session. One local copy
+-- survives until purge. Native place is empty on systems without a Windows place.
+CREATE TABLE session_imports (
+  provider_name           TEXT NOT NULL,
+  provider_session_id     TEXT NOT NULL,
+  place                   TEXT NOT NULL,
+  conversation_home       TEXT NOT NULL,
+  session_id              TEXT NOT NULL UNIQUE REFERENCES session_create_requests(session_id)
+                          ON DELETE CASCADE,
+  PRIMARY KEY(provider_name, provider_session_id, place, conversation_home)
+) STRICT;
+
 -- A plan handed to a fresh session: what its verdict fixed for the session it births, under the
 -- fresh session's id as that create's idempotency key. The lead is a create's lead as JSON, and
 -- the title the plan's first heading, which names the fresh session. Written in the verdict's

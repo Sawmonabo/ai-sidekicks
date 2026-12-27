@@ -1,13 +1,12 @@
 //! The undo's cut Claude Code refuses in place for a message it no longer holds, a point before its
 //! last compaction or a cut whose reply was lost, made once the person agreed to the restart: the
-//! session's process is stopped, its conversation forked through the Agent SDK up to the entry
+//! session's process is stopped, its conversation forked up to the entry
 //! before the message, and Claude Code restarted on the fork, marked a copy, under a binding the
 //! daemon records after its fence; a cut before the conversation's first message starts a new
 //! conversation instead, since nothing is left to keep. Every check that can refuse runs before
 //! the stop. A failure after it resumes the source conversation.
 
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
@@ -19,11 +18,10 @@ use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_std::error_description::describe_error;
 use tokio::sync::watch;
-use tokio::time::timeout;
 
 use super::ClaudeConversationCuts;
-use crate::agent_sdk::fork::{ForkSource, PreparedFork};
 use crate::delivery::stream::ClaudeSessionStream;
+use crate::session::conversation_file::copy::{Cut, PendingCopy};
 use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::conversation_file::forks::{
@@ -36,29 +34,21 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::relaunch::compose_claude_relaunch;
 use crate::session::restart::{ClaudeRelaunchMark, ClaudeSessionRestarts};
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 
-/// What a cut needs to restart Claude Code on a fork of its conversation: the session restarts,
-/// the Agent SDK's calls and the spawner bun is started from.
+/// The restart owner and the original location needed for a protected conversation cut.
 #[derive(Clone, Copy)]
 pub(crate) struct ClaudeForkRestart<'driver> {
     /// Stops the session's process and resumes it on the fork, or on its source.
     pub(crate) restarts: &'driver ClaudeSessionRestarts,
-    /// Resolves the installed build and runs its SDK on the conversation's disk.
+    /// Authorizes a copy on the conversation's original disk.
     pub(crate) sources: &'driver ClaudeSpawnSources,
 }
 
 // What the checks before the stop found: where the restart lands, a fork with everything it runs
 // on, or a new conversation for a cut before the first message.
 enum ClaudeRestartPlan {
-    Fork(ClaudeForkPlan),
+    Fork(Box<PendingCopy>),
     NewConversation,
-}
-
-// Everything a fork runs on.
-struct ClaudeForkPlan {
-    ready: PreparedFork,
-    source: ForkSource,
 }
 
 impl ClaudeConversationCuts {
@@ -121,41 +111,31 @@ impl ClaudeConversationCuts {
                 return undo_fallback(&failure);
             }
         };
-        let project_folder = plan.source.project.clone();
-        let forked = plan
-            .ready
-            .run(
-                &restart.sources.spawner,
-                &live.spawn_bound_legs.spawn_environment,
-                plan.source,
-            )
-            .await;
-        let failure = match forked {
-            Ok(fork_id) => match restart_on(
-                restart.restarts,
-                fork_relaunch,
-                fork_id.clone(),
-                ClaudeResumedConversation::Copy(fence.clone()),
-            )
-            .await
-            {
-                Ok(fork) => return applied_on(fork),
-                Err(failure) => {
-                    remove_unused_fork(&project_folder, &fork_id).await;
-                    failure
+        let failure = match restart_on(
+            restart.restarts,
+            fork_relaunch,
+            plan.native(),
+            ClaudeResumedConversation::Copy(fence.clone()),
+        )
+        .await
+        {
+            Ok(fork) => {
+                plan.after_binding(fence.clone());
+                return applied_on(fork);
+            }
+            Err(failure) => {
+                if let Err(error) = plan.finish(false).await {
+                    tracing::warn!(%error,"the unused Claude fork could not be retired");
                 }
-            },
-            Err(error) => describe_error(&error),
+                failure
+            }
         };
         resume_source(restart.restarts, session_id, source_relaunch, relaunching).await;
         undo_fallback(&failure)
     }
 }
 
-// Every check that can refuse the restart, run before anything stops: the target's entry and the
-// point the fork keeps the conversation up to, a new conversation where the target is the first
-// message, and for a fork the source's file, bun and the SDK's file for the installed version
-// within a request's deadline, and the fork's work folder.
+// Validate and publish before stopping. The binding fence still owns the copy.
 async fn plan_fork(
     live: &LiveClaudeSession,
     target_message_id: &str,
@@ -184,37 +164,25 @@ async fn plan_fork(
             return Err(RewindConversationResult::MessageMissing(MESSAGE_MISSING));
         }
     };
-    let project_folder = source
-        .parent()
-        .ok_or_else(|| undo_fallback("the conversation's file has no folder"))?
-        .to_path_buf();
-    let sources = restart.sources;
-    let ready = timeout(CLAUDE_REQUEST_DEADLINE, async {
-        let guest = sources.live_sdk_guest(live).await?;
-        PreparedFork::prepare(&sources.agent_sdk, &sources.spawner, guest).await
-    })
-    .await
-    .map_err(|_elapsed| undo_fallback("bun or the Agent SDK was not ready in time"))?
-    .map_err(|error| undo_fallback(&describe_error(&error)))?;
-    // The SDK may have taken time to arrive. Recheck the source before stopping the process.
-    let source_bytes = tokio::fs::metadata(&source)
-        .await
-        .map_err(|error| source_failure(&error))?
-        .len();
+    let home = live
+        .spawn_bound_legs
+        .config_folder()
+        .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
     let title = read_claude_title(&source, Some(&entry.uuid))
         .await
         .map_err(|error| source_failure(&error))?
         .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
-    Ok(ClaudeRestartPlan::Fork(ClaudeForkPlan {
-        ready,
-        source: ForkSource {
-            project: project_folder,
-            conversation: conversation_id.clone(),
-            bytes: source_bytes,
-            entry: entry_id,
-            title,
-        },
-    }))
+    let pending = PendingCopy::publish(
+        restart.sources,
+        live.spawn_bound_legs.guest.clone(),
+        home,
+        conversation_id.clone(),
+        Cut::Entry(entry_id),
+        title,
+    )
+    .await
+    .map_err(|error| undo_fallback(&describe_error(&error)))?;
+    Ok(ClaudeRestartPlan::Fork(Box::new(pending)))
 }
 
 fn source_failure(error: &io::Error) -> RewindConversationResult {
@@ -291,19 +259,6 @@ async fn resume_source(
             session_id,
             "the record of a resume after a failed fork",
             &error,
-        );
-    }
-}
-
-// Removes the fork's file the daemon placed beside its source, by its exact name, once no process
-// runs on it, so no unused copy shows among the person's conversations; a failure is logged.
-async fn remove_unused_fork(project_folder: &Path, fork_id: &str) {
-    let file = project_folder.join(format!("{fork_id}.jsonl"));
-    if let Err(error) = tokio::fs::remove_file(&file).await {
-        tracing::error!(
-            error = &error as &(dyn std::error::Error + 'static),
-            file = %file.display(),
-            "an unused fork's conversation file could not be removed"
         );
     }
 }

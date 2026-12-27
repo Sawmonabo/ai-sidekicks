@@ -9426,13 +9426,11 @@ dependencies = [
 name = "sidekicks-provider-claude"
 version = "0.0.0"
 dependencies = [
- "axum",
  "base16ct 1.0.0",
  "base64 0.23.1",
  "blake3",
  "bytes",
  "diffy",
- "flate2",
  "futures",
  "getrandom 0.4.3",
  "jiff 0.2.38",
@@ -9464,7 +9462,6 @@ dependencies = [
  "sidekicks-workspace",
  "sonic-rs",
  "strum 0.28.0",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

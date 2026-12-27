@@ -29,8 +29,8 @@ use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
 use sidekicks_provider::driver::session_control::{
-    ForkSessionParams, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
-    SessionConversation,
+    ForkSessionParams, ForkSettlement, ForkedSession, ProviderSessionHandle, PurgeSessionParams,
+    ResumeSessionParams, SessionConversation,
 };
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::runtime_binding::store::{
@@ -359,7 +359,7 @@ impl SessionForks {
             .execution_posture
             .clone_from(&resume.execution_posture);
         spawn_config.output_speed.clone_from(&resume.output_speed);
-        let handle = driver
+        let ForkedSession { handle, settlement } = driver
             .fork_session(ForkSessionParams {
                 auto_memory,
                 session_id,
@@ -415,24 +415,31 @@ impl SessionForks {
             Ok(answer)
         }
         .await;
-        let error = match result {
-            Ok(answer) => return Ok(answer),
-            Err(error) => error,
+        let cleanup = match settlement {
+            ForkSettlement::PurgeOnFailure if result.is_ok() => return result,
+            ForkSettlement::PurgeOnFailure => {
+                driver
+                    .purge_session(PurgeSessionParams {
+                        place: source.session.place.clone(),
+                        session_id,
+                        conversations: vec![conversation],
+                        plan_file_paths: Vec::new(),
+                    })
+                    .await
+            }
+            ForkSettlement::Staged(settle) => settle(result.is_ok()).await,
         };
-        {
-            let purge = driver
-                .purge_session(PurgeSessionParams {
-                    place: source.session.place.clone(),
-                    session_id,
-                    conversations: vec![conversation],
-                    plan_file_paths: Vec::new(),
-                })
-                .await
-                .err()
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            Err(with_cleanup(error, purge))
+        match result {
+            Ok(answer) => {
+                if let Err(error) = cleanup {
+                    tracing::warn!(%session_id, %error, "could not retire the copy receipt after recording the fork");
+                }
+                Ok(answer)
+            }
+            Err(error) => Err(with_cleanup(
+                error,
+                cleanup.err().into_iter().map(Into::into).collect(),
+            )),
         }
     }
 

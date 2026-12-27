@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 mod account;
 mod agent_list;
-mod agent_sdk;
 mod attachments;
 mod capabilities;
 mod capability_probe;

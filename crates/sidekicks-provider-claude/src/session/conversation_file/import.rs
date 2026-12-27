@@ -1,6 +1,5 @@
 //! Import the surviving conversation chain, including the tool results recorded as user frames.
 
-use std::collections::HashSet;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -11,18 +10,21 @@ use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::host_path;
 use sidekicks_provider::driver::contract::account::ProjectSessionHeader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead};
 use sidekicks_provider::driver::import::{
-    ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
-    ReturnedHistory, StoredConversation,
+    ConversationListing, ConversationRead, ConversationReader, ConversationSource,
+    ImportedConversation, ImportedTurn, ReturnedHistory, StoredConversation,
 };
 use sidekicks_provider::installation::import_places;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::{GuestHome, account_guest};
+use sidekicks_workspace::wsl::placed_path;
 
-use super::record::{ClaudeRecordRows, active_chain};
+use super::chain::{ActiveChain, active_chain};
+use super::record::ClaudeRecordRows;
 use super::{
     ConversationEntry, find_claude_conversation_file, list_project_folders, read_conversation_lines,
 };
@@ -73,10 +75,10 @@ impl ConversationReader for ClaudeDriver {
     fn read_conversation(
         &self,
         request: ConversationRead,
-    ) -> BoxFuture<'_, Result<Vec<ImportedTurn>, DriverError>> {
+    ) -> BoxFuture<'_, Result<ImportedConversation, DriverError>> {
         Box::pin(async move {
-            let file = match request.source {
-                ConversationSource::Local(file) => file,
+            let (file, home) = match request.source {
+                ConversationSource::Local { file, home } => (file, home),
                 ConversationSource::Account(account) => {
                     let home = match request.place {
                         Some(Place::Wsl(place)) => {
@@ -103,14 +105,25 @@ impl ConversationReader for ClaudeDriver {
                                 .configuration_folder
                         }
                     };
-                    find_claude_conversation_file(&home, &request.provider_session_id)
+                    let file = find_claude_conversation_file(&home, &request.provider_session_id)
                         .await
                         .map_err(internal)?
-                        .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?
+                        .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?;
+                    (file, placed_path(&home).map_err(internal)?)
                 }
             };
-            let active = active_chain(&file, None).await?;
-            mapped_turns(&file, request.session_id, &active.entries, None, None).await
+            let active = active_chain(&file, None).await.map_err(internal)?;
+            if let Some(source) = active.source() {
+                let folder = host_path(home.place.as_ref(), Path::new(home.path.as_str()));
+                if super::copy::pending(&folder, source, &request.provider_session_id)
+                    .await
+                    .map_err(internal)?
+                {
+                    return Err(internal(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+            }
+            let turns = mapped_turns(&file, request.session_id, &active, None, None).await?;
+            Ok(ImportedConversation { home, turns })
         })
     }
 }
@@ -127,14 +140,14 @@ pub(crate) async fn terminal_page(
     else {
         return Ok(None);
     };
-    let active = active_chain(&file, Some(&request.position)).await?;
-    let Some((first, next)) = active.selected else {
+    let active = active_chain(&file, None).await.map_err(internal)?;
+    let Some((first, next)) = active.selected(&request.position) else {
         return Ok(None);
     };
     let mut turns = mapped_turns(
         &file,
         request.reference,
-        &active.entries,
+        &active,
         Some(&first),
         next.as_deref(),
     )
@@ -151,7 +164,7 @@ pub(crate) async fn terminal_page(
 async fn mapped_turns(
     file: &Path,
     session_id: SessionId,
-    active: &HashSet<String>,
+    active: &ActiveChain,
     first: Option<&str>,
     next: Option<&str>,
 ) -> Result<Vec<ImportedTurn>, DriverError> {
@@ -159,30 +172,26 @@ async fn mapped_turns(
     let mut turns = Vec::new();
     let mut rows = None;
     let mut failure = None;
-    let opened = tokio::fs::File::open(file).await.map_err(internal)?;
-    read_conversation_lines::<ConversationEntry>(opened, file, 0, |line| {
-        let entry = line.entry;
-        if !entry.uuid.as_ref().is_some_and(|id| active.contains(id)) {
-            return ControlFlow::Continue(());
-        }
-        if let Some(id) = entry.uuid.as_deref() {
-            if Some(id) == next {
+    active
+        .visit(file, |entry, text| {
+            if let Some(id) = entry.uuid.as_deref() {
+                if Some(id) == next {
+                    return ControlFlow::Break(());
+                }
+                inside |= Some(id) == first;
+            }
+            if !inside {
+                return ControlFlow::Continue(());
+            }
+            let result = append_entry(&entry, text, session_id, &mut turns, &mut rows);
+            if let Err(error) = result {
+                failure = Some(error);
                 return ControlFlow::Break(());
             }
-            inside |= Some(id) == first;
-        }
-        if !inside {
-            return ControlFlow::Continue(());
-        }
-        let result = append_entry(&entry, line.text, session_id, &mut turns, &mut rows);
-        if let Err(error) = result {
-            failure = Some(error);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .await
-    .map_err(internal)?;
+            ControlFlow::Continue(())
+        })
+        .await
+        .map_err(internal)?;
     match failure {
         Some(error) => Err(error),
         None => Ok(turns),
@@ -195,6 +204,7 @@ async fn list_home(
     guest: Option<&GuestHome>,
 ) -> Result<(), DriverError> {
     let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+    let store = placed_path(home).map_err(internal)?;
     for project in list_project_folders(home).await.map_err(internal)? {
         let Ok(mut files) = tokio::fs::read_dir(&project).await else {
             listing.unreadable.push(project);
@@ -213,9 +223,10 @@ async fn list_home(
             {
                 continue;
             }
-            match read_header(&file, rules).await {
+            match read_header(home, &file, id, rules).await {
                 Ok(Some((directory, title))) => {
                     listing.conversations.push(StoredConversation {
+                        home: store.clone(),
                         provider_session_id: id.to_owned(),
                         file,
                         directory: match guest {
@@ -225,18 +236,23 @@ async fn list_home(
                         title,
                     });
                 }
-                Ok(None) | Err(_) => listing.unreadable.push(file),
+                Ok(None) => continue,
+                Err(_) => listing.unreadable.push(file),
             }
         }
     }
     Ok(())
 }
 
+// A fork still owned by a pending publication is neither importable nor an unreadable file.
 async fn read_header(
+    home: &Path,
     file: &Path,
+    native: &str,
     rules: PathRules,
 ) -> io::Result<Option<(PathBuf, Option<String>)>> {
     let input = tokio::fs::File::open(file).await?;
+    let mut source = None;
     let mut directory = None;
     let mut title = None;
     read_conversation_lines::<ConversationEntry>(input, file, 0, |line| {
@@ -247,13 +263,21 @@ async fn read_header(
                 .cwd
                 .filter(|path| rules.names_complete_location(&path.to_string_lossy()));
         }
+        if source.is_none() {
+            source = line.entry.forked_from.and_then(|fork| fork.session_id);
+        }
         if let Some(name) = line.entry.custom_title {
             title = Some(name);
         }
         ControlFlow::Continue(())
     })
     .await?;
-    Ok(directory.map(|folder| (folder, title)))
+    if let Some(source) = source
+        && super::copy::pending(home, &source, native).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some((directory.ok_or(io::ErrorKind::InvalidData)?, title)))
 }
 
 pub(super) fn append_entry(
@@ -280,7 +304,7 @@ pub(super) fn append_entry(
         _ => return Ok(()),
     };
     let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
-    if frame.is_synthetic() || frame.is_meta() {
+    if entry.links.is_compact_summary == Some(true) || frame.is_synthetic() || frame.is_meta() {
         return Ok(());
     }
     let prompt = entry.is_person_prompt();

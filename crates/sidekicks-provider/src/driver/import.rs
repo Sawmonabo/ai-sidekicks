@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageText;
@@ -33,6 +34,8 @@ pub struct ConversationListing {
 
 /// Enough to identify one record and preview its project without reading the full transcript.
 pub struct StoredConversation {
+    /// The original configuration home on the disk where the provider runs.
+    pub home: PlacedPath,
     /// The provider's id, used to skip a conversation the daemon already holds.
     pub provider_session_id: String,
     /// The record to name if the read fails.
@@ -46,7 +49,12 @@ pub struct StoredConversation {
 /// Which provider store holds a record the person asked to copy.
 pub enum ConversationSource {
     /// A file the driver discovered in the person's own home.
-    Local(PathBuf),
+    Local {
+        /// The file as the daemon opens it.
+        file: PathBuf,
+        /// The store the scan selected, in the provider's own spelling.
+        home: PlacedPath,
+    },
     /// A conversation brought into a worktree on the named account.
     Account(ProviderAccountId),
 }
@@ -63,6 +71,14 @@ pub struct ConversationRead {
     pub provider_session_id: String,
     /// Where to read it.
     pub source: ConversationSource,
+}
+
+/// A complete read from the store the driver actually opened.
+pub struct ImportedConversation {
+    /// Configuration home in its own execution place.
+    pub home: PlacedPath,
+    /// Surviving turns in native order.
+    pub turns: Vec<ImportedTurn>,
 }
 
 /// One prompt or provider event in delivery order. A prompt can also arrive mid-turn.
@@ -195,5 +211,5 @@ pub trait ConversationReader: Send + Sync {
     fn read_conversation(
         &self,
         request: ConversationRead,
-    ) -> BoxFuture<'_, Result<Vec<ImportedTurn>, DriverError>>;
+    ) -> BoxFuture<'_, Result<ImportedConversation, DriverError>>;
 }

@@ -235,6 +235,11 @@ impl Prefix {
         {
             *inherited_from_parent = Some(True::default());
         }
+        if let SessionEvent::PlanProposed(plan) = &mut event {
+            // The copy inherits the plan and its artifact. Only the parent
+            // wrote the file, and only its purge may remove that path.
+            plan.plan_file_path = None;
+        }
         if let SessionEvent::AgentProviderBindingChanged(changed) = &mut event {
             // The copy has its own lead selection. Helpers still replay their own switches.
             if self

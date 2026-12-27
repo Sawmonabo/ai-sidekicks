@@ -152,7 +152,7 @@ impl CodexDriverParts {
         let Some(start) = start.filter(|start| &start.account == account) else {
             return Ok(not_applied("Session settings changed".to_owned()));
         };
-        let home = CodexConversationHome::read(&leg.runtime_metadata);
+        let home = CodexConversationHome::checked(&leg.runtime_metadata)?;
         let service = self
             .registry
             .session_service(session_id, account, home)
@@ -232,7 +232,8 @@ impl CodexSessionGoals {
             if let Some(leg) = selected
                 && (leg.resume_handle.as_deref() != Some(thread_id.as_str())
                     || leg.spawn_config.provider_account_id != reading.provider_account_id
-                    || CodexConversationHome::read(&leg.runtime_metadata)
+                    || CodexConversationHome::checked(&leg.runtime_metadata)
+                        .map_err(CodexError::Driver)?
                         != CodexConversationHome::of_service(reading.service.home())
                     || !self.same_leg(target, leg).await?)
             {

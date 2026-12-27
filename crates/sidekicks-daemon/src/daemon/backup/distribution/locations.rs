@@ -16,6 +16,7 @@ use sidekicks_contracts::machine::settings::{
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::{self, InstalledRuntime};
+use sidekicks_provider::left_conversations::BINDING_SESSION_SQL;
 use sidekicks_recovery::database_file::restore::source::original_home;
 use sidekicks_recovery::database_file::restore::{LiveDatabase, RestoreAccount};
 use sidekicks_std::file::atomic_write::write_and_flush;
@@ -30,13 +31,6 @@ const SESSION: &str = "(SELECT json_extract(s.place, '$.distro') FROM sessions s
                        WHERE s.id = session_id)";
 const MOUNT: &str = "(SELECT json_extract(m.place, '$.distro') FROM repo_mounts m
                      WHERE m.id = repo_mount_id)";
-const BINDING: &str = "(SELECT json_extract(s.place, '$.distro') FROM sessions s
-                       WHERE s.id = COALESCE(
-                         (SELECT r.session_id FROM runs r WHERE r.run_id = runtime_bindings.run_id),
-                         (SELECT c.session_id FROM run_execution_contexts c
-                           WHERE c.run_id = runtime_bindings.run_id),
-                         (SELECT e.session_id FROM session_events e
-                           WHERE e.run_id = runtime_bindings.run_id LIMIT 1)))";
 const CHECKPOINT: &str = "(SELECT json_extract(s.place, '$.distro') FROM session_checkpoints c
                            JOIN sessions s ON s.id = c.session_id WHERE c.checkpoint_id = ";
 
@@ -47,6 +41,7 @@ const PATHS: &[(&str, &[&str], &str)] = &[
     ("repo_mounts", &["local_path", "canonical_root"], PLACE),
     ("sessions", &["pending_working_folder"], PLACE),
     ("session_create_requests", &["directory"], SESSION),
+    ("session_imports", &["conversation_home"], PLACE),
     ("session_convert_requests", &["working_tree"], SESSION),
     ("workspaces", &["fs_root"], MOUNT),
     ("worktrees", &["fs_root"], MOUNT),
@@ -272,6 +267,10 @@ fn rewrite(
             )?;
         }
     }
+    let binding = format!(
+        "(SELECT json_extract(s.place, '$.distro') FROM sessions s
+           WHERE s.id = {BINDING_SESSION_SQL})"
+    );
     for (table, column, field, owner) in [
         ("repo_mounts", "metadata", "commonDir", PLACE),
         ("workspaces", "metadata", "boundRoot", MOUNT),
@@ -286,13 +285,13 @@ fn rewrite(
             "runtime_bindings",
             "runtime_metadata",
             "conversationHome",
-            BINDING,
+            binding.as_str(),
         ),
         (
             "runtime_bindings",
             "spawn_config",
             "resolvedExecutablePath",
-            BINDING,
+            binding.as_str(),
         ),
     ] {
         let value = format!("json_extract({column}, '$.{field}')");

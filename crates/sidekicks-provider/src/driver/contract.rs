@@ -74,11 +74,11 @@ use crate::driver::run_control::{
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
-    ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
-    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
-    RevokeRuleParams, SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
+    ResumeSessionParams, RevokeRuleParams, SessionAccountPin, SessionGoalParams,
+    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use crate::driver::session_inspector::{
@@ -221,7 +221,7 @@ pub trait ProviderDriver:
     fn fork_session(
         &self,
         params: ForkSessionParams,
-    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>>;
+    ) -> BoxFuture<'_, Result<ForkedSession, DriverError>>;
 
     /// Whether agents stopped by a conversation cut can resume.
     fn can_resume_agents_after_cut(&self) -> bool {

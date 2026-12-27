@@ -120,7 +120,7 @@ impl ClaudeSpawnSources {
         require_desktop_writer(legs.session_id, writer)
     }
 
-    async fn writer(
+    pub(crate) async fn writer(
         &self,
         folder: PathBuf,
         native: &str,

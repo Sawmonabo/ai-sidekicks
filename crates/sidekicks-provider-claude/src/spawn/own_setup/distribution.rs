@@ -55,7 +55,7 @@ pub(crate) async fn forget_in_distributions(
     account: &ProviderAccountId,
 ) -> Result<(), DriverError> {
     let places = running_distributions(spawner).borrow().clone();
-    let request = FileRequest::Session(Request::ForgetSetup(account.clone()), None);
+    let request = FileRequest::Session(Request::ForgetSetup(account.clone()));
     let results = futures::future::join_all(places.iter().map(|place| {
         RuleFileRequest::send_if_running::<()>(
             spawner,

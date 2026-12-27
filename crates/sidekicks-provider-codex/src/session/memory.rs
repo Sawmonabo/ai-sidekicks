@@ -384,7 +384,8 @@ mod tests {
             auto_memory: None,
         };
         assert_eq!(
-            CodexConversationHome::of_inspected(&session),
+            CodexConversationHome::of_inspected(&session)
+                .expect("a session with no saved conversation"),
             CodexConversationHome::Switching
         );
 

@@ -1,7 +1,6 @@
 //! Commit the conversation, session, workspace and provider identity as one write. A failed read
 //! or workspace admission never leaves a partial session for a later import to skip.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -34,9 +33,9 @@ use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, L
 use sidekicks_provider::driver::import::{
     ConversationRead, ConversationSource, ImportedRow, ImportedTurn,
 };
+use sidekicks_provider::left_conversations::claim_import;
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
 };
@@ -76,6 +75,9 @@ pub enum SessionImportError {
     /// The provider has no local conversation store.
     #[error("This provider has no local conversations")]
     NoStore,
+    /// The driver no longer holds the selected source in its original place.
+    #[error("The conversation folder changed. Review the import again.")]
+    SourceChanged,
     /// The conversation had no transcript rows.
     #[error("The conversation is empty")]
     Empty,
@@ -222,15 +224,21 @@ impl SessionCreation {
         if resolved.provider_account_id != account {
             return Err(SessionImportError::AccountChanged);
         }
-        let mut turns = reader
+        let imported = reader
             .read_conversation(ConversationRead {
-                place: import.source_place,
+                place: import.source_place.clone(),
                 session_id,
                 agent_id: session.agent.agent_id,
                 provider_session_id: import.provider_session_id.clone(),
                 source: import.source,
             })
             .await?;
+        if imported.home.place.as_ref()
+            != sidekicks_workspace::wsl::distribution_place(import.source_place.as_ref())
+        {
+            return Err(SessionImportError::SourceChanged);
+        }
+        let mut turns = imported.turns;
         turns.retain(|turn| !turn.rows.is_empty());
         if turns.is_empty() {
             return Err(SessionImportError::Empty);
@@ -257,18 +265,13 @@ impl SessionCreation {
             generation,
             permission.effective == PermissionLevel::Reviewed,
         ));
-        linkage.transactional_prelude.push(WriteStatement {
-            sql: Cow::Borrowed(
-                "INSERT INTO session_imports
-                (provider_name, provider_session_id, session_id) VALUES (?, ?, ?)",
-            ),
-            bindings: StatementBindings::Positional(vec![
-                provider.as_str().to_owned().into(),
-                import.provider_session_id.into(),
-                session_id.to_string().into(),
-            ]),
-            expected_row_count: Some(1),
-        });
+        linkage.transactional_prelude.push(claim_import(
+            session_id,
+            provider,
+            import.source_place.as_ref(),
+            &imported.home.path,
+            &import.provider_session_id,
+        ));
         let mut appends = vec![(draft, linkage), binding.append];
         appends.extend(activation_events(
             session_id,

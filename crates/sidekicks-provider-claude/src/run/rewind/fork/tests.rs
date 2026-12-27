@@ -1,19 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_platforms::{
-    StandInAnswer, StandInHold, StandInProgram, read_recorded_arguments, write_stand_in_program,
-};
-use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
-use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::run::rewind::read_claude_rewind_target;
@@ -27,12 +19,6 @@ use crate::session::scripted::starts::ScriptedStartRecord;
 use crate::session::scripted::{ScriptedSession, hand_scripted_frame, settle};
 use crate::spawn::arguments::{ClaudeConversationStart, conversation_arguments};
 
-// The fork's id the stand-in bun answers, in the form the SDK names a fork's file.
-const FORK_ID: &str = "0f2d7f1e-3b5a-4c8e-9a6d-2e1b7c4d5f60";
-
-// The Claude Code version the SDK's file is kept for.
-const CLAUDE_CODE_VERSION: &str = "2.1.0";
-
 // The entry before the person's message, which the fork keeps the conversation up to.
 const PARENT_ENTRY_ID: &str = "reply-before-target";
 
@@ -44,36 +30,8 @@ enum PreStopRefusal {
     FileGone,
     // A usage limit that also flags the target missing.
     UsageLimitedFlaggingTarget,
-    // The daemon's bun is not registered.
-    BunUnregistered,
-    // The daemon's bun is registered and its fetch was refused.
-    BunUnavailable,
     // Claude Code refuses the cut for a missing target, and the person did not agree to restart.
     NoAgreement,
-}
-
-// The daemon's bun, a stand-in at `0`.
-struct StandInBun(PathBuf);
-
-impl BunProgram for StandInBun {
-    fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
-        let bun = self.0.clone();
-        async move { Ok(bun) }.boxed()
-    }
-}
-
-// The daemon's bun whose fetch was refused.
-struct RefusedBun;
-
-impl BunProgram for RefusedBun {
-    fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
-        async move {
-            Err(BunUnavailable {
-                refusal: "the fetch was refused".to_owned(),
-            })
-        }
-        .boxed()
-    }
 }
 
 // Killed by an `Applied` before the restarted process is up, by the old process's input closed, by
@@ -90,7 +48,6 @@ async fn a_cut_before_the_last_compaction_answers_only_once_the_restart_on_the_f
             .expect("preflight"),
         RewindTargetPresence::BeforeCompaction
     );
-    let programs = ready_fork(&session, 0).await;
     script_cut_answers(
         &session,
         &[json!({"rewound": false, "reason": "target_not_found"})],
@@ -102,25 +59,20 @@ async fn a_cut_before_the_last_compaction_answers_only_once_the_restart_on_the_f
 
     let (recorded, fence) = watch::channel(false);
     let rewind = spawn_agreed_rewind(&session, Some(fence));
-    let waiting = programs.path().join("waiting");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !waiting.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the stand-in receives its arguments");
-    let arguments = read_recorded_arguments(&programs.path().join("arguments"))
-        .expect("the stand-in's arguments read");
-    assert_eq!(arguments.last().expect("the title"), "The source title");
-    let work = Path::new(&arguments[arguments.len() - 4]);
-    let fork_file = format!("{FORK_ID}.jsonl");
-    std::fs::write(work.join("projects/project").join(&fork_file), "{}\n")
-        .expect("the stand-in writes its fork");
-    std::fs::write(programs.path().join("release"), "").expect("the stand-in can answer");
     session.starts.wait_for_starts(1).await;
-    assert!(!work.exists());
-    assert!(project_folder.join(fork_file).is_file());
+    let started = session.starts.take_started();
+    let restart = started.last().expect("the restart was started");
+    let ClaudeConversationStart::Resume {
+        resume_handle: fork_id,
+        ..
+    } = &restart.conversation
+    else {
+        panic!("the fork restarts on a copy");
+    };
+    assert_ne!(fork_id, &session.live.provider_session_id);
+    let copy = std::fs::read_to_string(project_folder.join(format!("{fork_id}.jsonl")))
+        .expect("the fork is published beside its source");
+    assert!(copy.contains("The source title"));
     settle().await;
 
     assert!(
@@ -138,28 +90,22 @@ async fn a_cut_before_the_last_compaction_answers_only_once_the_restart_on_the_f
             trigger: None,
         }]
     );
-    assert!(arguments.contains(&session.live.provider_session_id));
-    assert!(arguments.iter().any(|argument| argument == PARENT_ENTRY_ID));
-    assert!(
-        !arguments
-            .iter()
-            .any(|argument| argument == TARGET_MESSAGE_ID)
-    );
+    assert!(copy.contains(&session.live.provider_session_id));
+    assert!(copy.contains(PARENT_ENTRY_ID));
+    assert!(!copy.contains(TARGET_MESSAGE_ID));
 
     release.send(()).expect("the restart waits for its release");
     let result = rewind.await.expect("the undo's task ends");
 
-    let started = session.starts.take_started();
-    let restart = started.last().expect("the restart was started");
     assert_eq!(
         conversation_arguments(&restart.conversation),
-        ["--resume", FORK_ID, "--session-began-as-copy", "1"]
+        ["--resume", fork_id.as_str(), "--session-began-as-copy", "1"]
     );
     let RewindConversationResult::Applied { fork: Some(fork) } = result else {
         panic!("expected the cut applied on the fork, got {result:?}");
     };
-    assert_eq!(fork.resume_handle.as_str(), FORK_ID);
-    check_restarted_titles(&session, restart, &recorded).await;
+    assert_eq!(&fork.resume_handle, fork_id);
+    check_restarted_titles(&session, restart, &recorded, fork_id).await;
 }
 
 // The first name can precede init. The session sees only the genuine renames, in order after
@@ -168,6 +114,7 @@ async fn check_restarted_titles(
     session: &ScriptedSession,
     restart: &ScriptedStartRecord,
     recorded: &watch::Sender<bool>,
+    fork_id: &str,
 ) {
     let report = |title: &str| {
         hand_scripted_frame(
@@ -175,7 +122,7 @@ async fn check_restarted_titles(
             &session.start.routes,
             session.session_id,
             &json!({"type": "system", "subtype": "session_title_changed",
-                    "session_id": FORK_ID, "title": title}),
+                    "session_id": fork_id, "title": title}),
         );
     };
     let titles = || {
@@ -202,7 +149,7 @@ async fn check_restarted_titles(
     assert_eq!(titles(), []);
     recorded.send_replace(true);
     wait_for_titles(1).await;
-    let file = project_folder_of(session).join(format!("{FORK_ID}.jsonl"));
+    let file = project_folder_of(session).join(format!("{fork_id}.jsonl"));
     let save_title = |title: &str| {
         std::fs::write(
             &file,
@@ -252,7 +199,9 @@ async fn a_fork_that_fails_after_the_stop_resumes_the_source_conversation() {
             user_entry(TARGET_MESSAGE_ID, Some("first-message")),
         ],
     );
-    let programs = ready_fork(&session, 1).await;
+    session
+        .starts
+        .script_failed_session("the copy could not resume");
     script_cut_answers(
         &session,
         &[json!({"rewound": false, "reason": "target_not_found"})],
@@ -271,9 +220,6 @@ async fn a_fork_that_fails_after_the_stop_resumes_the_source_conversation() {
             fallback_action: Some(_)
         }
     ));
-    let arguments = read_recorded_arguments(&programs.path().join("arguments"))
-        .expect("the stand-in's arguments read");
-    assert_eq!(arguments.last().expect("an untitled source"), "");
     assert!(session.channel.writes().contains(&ScriptedWrite::Terminate));
     let started = session.starts.take_started();
     assert!(matches!(
@@ -294,8 +240,6 @@ async fn a_fork_that_fails_after_the_stop_resumes_the_source_conversation() {
 #[case::target_absent(PreStopRefusal::TargetAbsent)]
 #[case::file_gone(PreStopRefusal::FileGone)]
 #[case::usage_limited_flagging_target(PreStopRefusal::UsageLimitedFlaggingTarget)]
-#[case::bun_unregistered(PreStopRefusal::BunUnregistered)]
-#[case::bun_unavailable(PreStopRefusal::BunUnavailable)]
 #[case::no_agreement(PreStopRefusal::NoAgreement)]
 #[tokio::test]
 async fn a_fork_refused_before_the_stop_leaves_the_process_running(
@@ -310,38 +254,17 @@ async fn a_fork_refused_before_the_stop_leaves_the_process_running(
             &session.live.provider_session_id,
             &[user_entry("another-message", None)],
         ),
-        PreStopRefusal::UsageLimitedFlaggingTarget
-        | PreStopRefusal::BunUnregistered
-        | PreStopRefusal::BunUnavailable
-        | PreStopRefusal::NoAgreement => {
+        PreStopRefusal::UsageLimitedFlaggingTarget | PreStopRefusal::NoAgreement => {
             write_source_conversation(&session);
         }
     }
-    let _programs = match refusal {
-        PreStopRefusal::BunUnregistered => None,
-        PreStopRefusal::BunUnavailable => {
-            assert!(
-                session
-                    .bun_program
-                    .register(Arc::new(RefusedBun) as Arc<dyn BunProgram>)
-                    .is_ok()
-            );
-            None
-        }
-        PreStopRefusal::FileGone
-        | PreStopRefusal::TargetAbsent
-        | PreStopRefusal::UsageLimitedFlaggingTarget
-        | PreStopRefusal::NoAgreement => Some(ready_fork(&session, 0).await),
-    };
     let answer = match refusal {
         PreStopRefusal::UsageLimitedFlaggingTarget => {
             json!({"rewound": false, "reason": "usage_limited", "target_not_found": true})
         }
-        PreStopRefusal::FileGone
-        | PreStopRefusal::TargetAbsent
-        | PreStopRefusal::BunUnregistered
-        | PreStopRefusal::BunUnavailable
-        | PreStopRefusal::NoAgreement => json!({"rewound": false, "reason": "target_not_found"}),
+        PreStopRefusal::FileGone | PreStopRefusal::TargetAbsent | PreStopRefusal::NoAgreement => {
+            json!({"rewound": false, "reason": "target_not_found"})
+        }
     };
     script_cut_answers(&session, &[answer]);
     let restart = (!matches!(refusal, PreStopRefusal::NoAgreement)).then(|| watch::channel(true).1);
@@ -366,9 +289,7 @@ async fn a_fork_refused_before_the_stop_leaves_the_process_running(
             result,
             RewindConversationResult::FileGone("Conversation file gone")
         ),
-        PreStopRefusal::UsageLimitedFlaggingTarget
-        | PreStopRefusal::BunUnregistered
-        | PreStopRefusal::BunUnavailable => assert!(
+        PreStopRefusal::UsageLimitedFlaggingTarget => assert!(
             matches!(result, RewindConversationResult::Degraded { .. }),
             "{result:?}"
         ),
@@ -409,50 +330,4 @@ fn user_entry(uuid: &str, parent_uuid: Option<&str>) -> Value {
         "parentUuid": parent_uuid,
         "message": {"role": "user", "content": "go"},
     })
-}
-
-// A stand-in bun that records the SDK arguments. On success the test writes the fork into
-// the exact work folder bun received before allowing the stand-in to answer.
-async fn ready_fork(session: &ScriptedSession, exit_code: u8) -> TempDir {
-    let version_folder = session
-        .data_folder
-        .join("tools")
-        .join("claude-agent-sdk")
-        .join(CLAUDE_CODE_VERSION);
-    std::fs::create_dir_all(&version_folder).expect("the SDK's version folder is made");
-    std::fs::write(version_folder.join("sdk.mjs"), "").expect("the SDK's file is written");
-    let programs = tempfile::tempdir().expect("the programs folder is made");
-    let bun = write_stand_in_program(
-        programs.path(),
-        "bun",
-        &StandInProgram {
-            answers_by_argument: Vec::new(),
-            otherwise: StandInAnswer {
-                standard_output: json!({"sessionId": FORK_ID}).to_string(),
-                exit_code,
-                argument_record: Some(programs.path().join("arguments")),
-                hold: (exit_code == 0).then(|| StandInHold {
-                    waiting: programs.path().join("waiting"),
-                    release: programs.path().join("release"),
-                }),
-                ..StandInAnswer::default()
-            },
-            first_call_wait: None,
-        },
-    )
-    .expect("the stand-in bun is written");
-    assert!(
-        session
-            .bun_program
-            .register(Arc::new(StandInBun(bun)) as Arc<dyn BunProgram>)
-            .is_ok()
-    );
-    let report = DriverCliVersionReport::from_reported_token(Some(CLAUDE_CODE_VERSION));
-    session
-        .driver
-        .sources
-        .agent_sdk
-        .note_installed_version(&report)
-        .await;
-    programs
 }

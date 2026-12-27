@@ -75,12 +75,12 @@ use sidekicks_provider::driver::run_control::{
 use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
-    ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
-    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams, ResumeSessionParams,
-    RevokeRuleParams, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
+    ResumeSessionParams, RevokeRuleParams, SessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -227,7 +227,7 @@ impl ProviderDriver for ClaudeDriver {
     fn fork_session(
         &self,
         params: ForkSessionParams,
-    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+    ) -> BoxFuture<'_, Result<ForkedSession, DriverError>> {
         async move { self.parts()?.establishment.fork_session(params).await }.boxed()
     }
 

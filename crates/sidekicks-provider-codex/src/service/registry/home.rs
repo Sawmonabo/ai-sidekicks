@@ -44,29 +44,31 @@ impl CodexServiceRegistry {
             launch.session_id,
         )
         .await?;
+        if loaded.is_some() {
+            return Ok((loaded, place));
+        }
         let home = CodexConversationHome::for_session(
             launch.account_pin,
             launch.runtime_metadata.as_ref(),
-        );
-        let service = loaded.or_else(|| {
-            self.lock()
-                .by_home
-                .values()
-                .find(|service| {
-                    let guest = service.dependencies().guest.as_ref();
-                    guest.map(|guest| &guest.place) == place.as_ref()
-                        && match home {
-                            CodexConversationHome::Switching => {
-                                service.home().kind == CodexHomeKind::Switching
-                            }
-                            CodexConversationHome::Account => {
-                                service.home().provider_account_id()
-                                    == Some(&launch.provider_account_id)
-                            }
+        )?;
+        let service = self
+            .lock()
+            .by_home
+            .values()
+            .find(|service| {
+                let guest = service.dependencies().guest.as_ref();
+                guest.map(|guest| &guest.place) == place.as_ref()
+                    && match home {
+                        CodexConversationHome::Switching => {
+                            service.home().kind == CodexHomeKind::Switching
                         }
-                })
-                .cloned()
-        });
+                        CodexConversationHome::Account => {
+                            service.home().provider_account_id()
+                                == Some(&launch.provider_account_id)
+                        }
+                    }
+            })
+            .cloned();
         Ok((service, place))
     }
 
@@ -112,7 +114,7 @@ impl CodexServiceRegistry {
                 let home = CodexConversationHome::for_session(
                     launch.account_pin,
                     launch.runtime_metadata.as_ref(),
-                );
+                )?;
                 let current = registry
                     .session_service(launch.session_id, &launch.provider_account_id, home)
                     .await?;

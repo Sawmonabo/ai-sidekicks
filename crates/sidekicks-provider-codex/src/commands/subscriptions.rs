@@ -10,7 +10,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
 use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::read_current_account;
-use sidekicks_provider::driver::session_control::ProviderCommandsListener;
+use sidekicks_provider::driver::session_control::{ProviderCommandsListener, SessionAccountPin};
 use sidekicks_std::mutex_lock::lock;
 
 use super::{
@@ -251,9 +251,10 @@ impl CodexProviderCommandCache {
         let leg = read_leg().await.map_err(DriverError::Internal)?;
         let directory = resolve_run_folder(&self.spawn_contexts, session_id).await?;
         let folder = directory.as_deref();
-        let follows = leg.as_ref().map_or(key.account.is_none(), |leg| {
-            CodexConversationHome::read(&leg.runtime_metadata) == CodexConversationHome::Switching
-        });
+        let follows = CodexConversationHome::for_session(
+            SessionAccountPin::for_binding(key.account.as_ref()),
+            leg.as_ref().map(|leg| &leg.runtime_metadata),
+        )? == CodexConversationHome::Switching;
         let account = if follows {
             read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?
         } else {

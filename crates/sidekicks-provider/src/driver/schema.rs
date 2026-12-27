@@ -77,6 +77,8 @@ CREATE TABLE runtime_bindings (
 ) STRICT;
 
 CREATE INDEX idx_runtime_bindings_run ON runtime_bindings(run_id);
+CREATE INDEX idx_runtime_bindings_conversation ON runtime_bindings(provider_name, resume_handle)
+  WHERE resume_handle IS NOT NULL;
 
 -- Each conversation a session left on its provider: the one a fork moved it off, or the one a
 -- restart's resume forked away from. Written in the same write as the binding's new resume handle;
@@ -90,10 +92,16 @@ CREATE TABLE left_conversations (
                          AND length(conversation_id) <= {RESUME_HANDLE_MAX_LEN}
                          AND instr(conversation_id, char(0)) = 0),
   left_at              TEXT NOT NULL,
-  runtime_metadata     TEXT NOT NULL DEFAULT '{{}}', -- JSON: the left leg's own recovery data
-  PRIMARY KEY (provider_name, conversation_id)
+  runtime_metadata     TEXT NOT NULL DEFAULT '{{}}' -- JSON: the original leg's recovery data
 ) STRICT;
 
+-- A session fixes the execution place. Keep every claimant and distinguish a named home
+-- from a fallback account, even when a payer changes or two stores reuse a native ID.
+CREATE UNIQUE INDEX idx_left_conversations_identity ON left_conversations(
+  provider_name, conversation_id, session_id,
+  json_extract(runtime_metadata, '$.conversationHome') IS NULL,
+  coalesce(json_extract(runtime_metadata, '$.conversationHome'), provider_account_id)
+);
 CREATE INDEX idx_left_conversations_session ON left_conversations(session_id);
 
 -- One row per provider and flag, supported = 0 where the driver does not declare it. The reader

@@ -1,8 +1,8 @@
 //! Claude Code's own record of one conversation, `<config folder>/projects/<project>/<id>.jsonl`:
 //! one JSON entry per line, each with its own `uuid`. Read to find where a resume lands, which
 //! message a fork keeps up to, which messages an ended process took, which command holds a
-//! message merged into it and whether a cut Claude Code made took a message. On a purge its copies
-//! are listed for Claude Code's own delete, and the daemon removes what that delete leaves: the
+//! message merged into it and whether a cut Claude Code made took a message. On a purge the daemon
+//! lists transcripts and their side files before removing anything. These are the
 //! files Claude Code keeps for the conversation under the same config folder and the daemon's
 //! scratch folder, a batch of conversations of one home listing each folder it searches once.
 
@@ -22,17 +22,15 @@ use sidekicks_provider::wsl::GuestHome;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::missing_entry::MissingEntry;
 
-use crate::agent_sdk::call::{AgentSdkReadyError, ClaudeAgentSdkCalls};
-use crate::agent_sdk::session_messages::{
-    ClaudeSessionMessage, ClaudeSessionMessagesError, read_claude_session_messages,
-};
 use crate::session::conversation_file::lines::read_conversation_lines;
 use crate::session::conversation_file::plans::ClaudeConversationPlans;
 use crate::session::frame_observation::ClaudeToolUseMetadata;
 use crate::session::plan_files::find_claude_plan_files;
 use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_folder};
 
+mod chain;
 mod continuation;
+pub(crate) mod copy;
 pub(crate) use continuation::send_history;
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
@@ -44,7 +42,7 @@ pub(crate) mod plans;
 pub(crate) mod record;
 pub(crate) mod title;
 
-/// The turns of one conversation, as the Agent SDK reads its messages.
+/// The turns of one conversation, in active parent order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClaudeConversationOutline {
     /// Index `n` is the uuid of the last entry of turn `n + 1`, so the length is the turn count.
@@ -63,12 +61,6 @@ pub(crate) enum ClaudeConversationReadError {
     /// length read.
     #[error("the conversation's file could not be found")]
     Search(#[source] io::Error),
-    /// bun or the Agent SDK's file was not ready for the read.
-    #[error("the Agent SDK was not ready to read the conversation")]
-    Unready(#[source] AgentSdkReadyError),
-    /// The Agent SDK's read answered no messages.
-    #[error("the Agent SDK could not read the conversation")]
-    Read(#[source] ClaudeSessionMessagesError),
 }
 
 /// Where Claude Code and the daemon keep the conversations' files of one Claude Code home.
@@ -82,10 +74,9 @@ pub(crate) struct ClaudeConversationFolders<'a> {
 /// A home's files of a batch of conversations in its project folders, as a purge lists them.
 #[derive(Default)]
 pub(crate) struct ClaudeConversationFiles {
-    /// Each non-empty `<id>.jsonl`, with its conversation's id: the files Claude Code's own delete
-    /// removes, one each time it is asked.
+    /// Each transcript, including empty ones, with its conversation's id.
     pub(crate) transcripts: Vec<(String, PathBuf)>,
-    /// What Claude Code's own delete leaves: an empty `<id>.jsonl`, each
+    /// Each
     /// `<id>.jsonl.superseded-<when>` and each `<id>/` folder of helper transcripts and tool
     /// results.
     pub(crate) left_behind: Vec<PathBuf>,
@@ -107,6 +98,8 @@ enum ProjectEntry {
 struct ConversationEntry {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     entry_type: Option<String>,
+    #[serde(flatten)]
+    links: chain::Links,
     #[serde(rename = "sessionId", default, deserialize_with = "read_lenient")]
     session_id: Option<String>,
     #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
@@ -156,19 +149,29 @@ struct ConversationAttachment {
 #[derive(Deserialize)]
 struct ConversationMessage {
     #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     content: Option<MessageContent>,
 }
 
 // A message's content as the outline reads it: text, or blocks and whether one is a tool's result.
 enum MessageContent {
     Text,
-    Blocks { has_tool_result: bool },
+    Blocks {
+        has_tool_result: bool,
+        calls: Vec<String>,
+        results: Vec<String>,
+    },
 }
 
 // One content block of a message, as the outline reads its `type` and a reply wait a text
 // block's text.
 #[derive(Deserialize)]
 struct ContentBlock {
+    #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    tool_use_id: Option<String>,
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     block_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -187,13 +190,9 @@ pub(crate) async fn find_claude_conversation_file(
     find_conversation_file_in(&project_folders, provider_session_id).await
 }
 
-/// Reads the turns of conversation `handle` in the Claude Code home `spawn_environment` names, as
-/// the Agent SDK's own read of its messages answers them under `agent_sdk`'s bun; `None`, with no
-/// SDK call, where the home names no config folder or holds no file of the conversation. Fails as
-/// the project folders cannot be searched, the SDK is not ready or its read answers no messages.
+/// Read only the active turns in the selected profile, on its original disk.
 pub(crate) async fn read_claude_conversation_outline(
     spawner: &Spawner,
-    agent_sdk: &ClaudeAgentSdkCalls,
     spawn_environment: &[(String, String)],
     guest: Option<&GuestHome>,
     handle: &str,
@@ -211,14 +210,10 @@ pub(crate) async fn read_claude_conversation_outline(
         .await
         .map_err(ClaudeConversationReadError::Distribution);
     }
-    read_local_outline(spawner, agent_sdk, spawn_environment, home, handle).await
+    read_local_outline(home, handle).await
 }
 
-/// Reads the chain on the same filesystem as the SDK and the conversation.
 pub(super) async fn read_local_outline(
-    spawner: &Spawner,
-    agent_sdk: &ClaudeAgentSdkCalls,
-    spawn_environment: &[(String, String)],
     config_folder: PathBuf,
     handle: &str,
 ) -> Result<Option<ClaudeConversationOutline>, ClaudeConversationReadError> {
@@ -228,53 +223,10 @@ pub(super) async fn read_local_outline(
     else {
         return Ok(None);
     };
-    let file_bytes = tokio::fs::metadata(&file)
+    let chain = chain::active_chain(&file, None)
         .await
-        .map_err(ClaudeConversationReadError::Search)?
-        .len();
-    let ready = agent_sdk
-        .ready()
-        .await
-        .map_err(ClaudeConversationReadError::Unready)?;
-    let messages = read_claude_session_messages(
-        spawner,
-        &ready,
-        config_folder,
-        spawn_environment.to_vec(),
-        handle,
-        file_bytes,
-    )
-    .await
-    .map_err(ClaudeConversationReadError::Read)?;
-    Ok(Some(outline_messages(&messages)))
-}
-
-// The turns of `messages`, oldest first: a person's prompt, a user message holding no tool's
-// result, opens one, which the last message before the next prompt ends. A message Claude Code
-// wrote itself and a compaction's summary are no part of a turn.
-fn outline_messages(messages: &[ClaudeSessionMessage]) -> ClaudeConversationOutline {
-    let mut outline = ClaudeConversationOutline::default();
-    let mut last_uuid: Option<&str> = None;
-    for message in messages {
-        if message.is_meta || message.is_compact_summary {
-            continue;
-        }
-        if message.message_type == "user" && !message.has_tool_result {
-            if !outline.prompt_uuids.is_empty()
-                && let Some(uuid) = last_uuid
-            {
-                outline.turn_end_uuids.push(uuid.to_owned());
-            }
-            outline.prompt_uuids.push(message.uuid.clone());
-        }
-        last_uuid = Some(message.uuid.as_str());
-    }
-    if !outline.prompt_uuids.is_empty()
-        && let Some(uuid) = last_uuid
-    {
-        outline.turn_end_uuids.push(uuid.to_owned());
-    }
-    outline
+        .map_err(ClaudeConversationReadError::Search)?;
+    Ok(Some(chain.outline()))
 }
 
 /// Confirmed prompts, merged members and commands taken mid-turn.
@@ -406,13 +358,12 @@ pub(crate) async fn list_claude_conversation_files(
             };
             for session_id in session_ids {
                 match read_project_entry(name, session_id) {
-                    // Claude Code's delete refuses an empty one as no conversation.
-                    Some(ProjectEntry::Conversation) if entry.metadata().await?.len() > 0 => {
+                    Some(ProjectEntry::Conversation) => {
                         files
                             .transcripts
                             .push(((*session_id).to_owned(), entry.path()));
                     }
-                    Some(ProjectEntry::Conversation | ProjectEntry::SetAside) => {
+                    Some(ProjectEntry::SetAside) => {
                         files.left_behind.push(entry.path());
                     }
                     None => {}
@@ -424,7 +375,7 @@ pub(crate) async fn list_claude_conversation_files(
 }
 
 /// Removes, for each of `session_ids`, which [`list_claude_conversation_files`] checked, what
-/// Claude Code keeps beside its conversation file and its own delete leaves: under the config
+/// Claude Code keeps beside its conversation file. Under the config
 /// folder its file history, session environment, task list, debug log, uploads, dev mods and
 /// image cache; under the home's scratch folder, the daemon's `CLAUDE_CODE_TMPDIR`, its folder in
 /// each project; and the plan files `plans` names, in the default plans folder and the folder of
@@ -468,9 +419,22 @@ pub(crate) async fn delete_claude_side_files(
                 .filter_map(|path| path.parent().map(Path::to_path_buf)),
         )
         .collect();
-    removed.extend(find_claude_plan_files(&plan_folders, &plans.plan_slugs).await?);
     for path in removed {
-        sidekicks_std::file::remove_tree_awaited(&path).await?;
+        let root = if path.starts_with(config_folder) {
+            config_folder
+        } else {
+            folders.provider_scratch_folder
+        };
+        super::purge::remove_side_file(root, path, true).await?;
+    }
+    for path in find_claude_plan_files(&plan_folders, &plans.plan_slugs).await? {
+        let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let root = if root.starts_with(config_folder) {
+            config_folder
+        } else {
+            root
+        };
+        super::purge::remove_side_file(root, path.clone(), false).await?;
     }
     Ok(())
 }
@@ -564,8 +528,7 @@ pub(crate) async fn read_resume_state(
     let Some(file) = conversation_file_of(spawn_environment, guest, handle).await? else {
         return Ok(state);
     };
-    let mut is_uuid_seen = false;
-    let mut is_prompt_seen = false;
+    let mut links = chain::ChainLinks::default();
     let opened = tokio::fs::File::open(&file).await?;
     let checkpoint = opened.try_clone().await.ok();
     let end = read_conversation_lines::<ConversationEntry>(opened, &file, 0, |line| {
@@ -573,13 +536,7 @@ pub(crate) async fn read_resume_state(
         if let Some(title) = entry.take_title() {
             state.title = Some(title);
         }
-        if matches!(entry.entry_type.as_deref(), Some("user" | "assistant")) {
-            state.is_copy = entry.forked_from.is_some();
-        }
-        is_prompt_seen |= entry.is_person_prompt();
-        if entry.uuid.is_some_and(|uuid| !uuid.is_empty()) {
-            is_uuid_seen = true;
-        }
+        links.record(entry, line.text);
         ControlFlow::Continue(())
     })
     .await?;
@@ -592,7 +549,9 @@ pub(crate) async fn read_resume_state(
     {
         state.checkpoint = Some(ClaudePromptCheckpoint { input, file, end });
     }
-    state.has_turns = is_prompt_seen && is_uuid_seen;
+    let chain = links.active()?;
+    state.has_turns = !chain.outline().prompt_uuids.is_empty();
+    state.is_copy = chain.is_copy();
     Ok(state)
 }
 
@@ -713,13 +672,16 @@ impl ConversationEntry {
     // A person's prompt: a user entry that is no tool result and no entry Claude Code wrote itself.
     fn is_person_prompt(&self) -> bool {
         self.entry_type.as_deref() == Some("user")
+            && self.links.is_compact_summary != Some(true)
             && self.is_meta != Some(true)
             && self
                 .message
                 .as_ref()
                 .is_some_and(|message| match &message.content {
                     Some(MessageContent::Text) => true,
-                    Some(MessageContent::Blocks { has_tool_result }) => !has_tool_result,
+                    Some(MessageContent::Blocks {
+                        has_tool_result, ..
+                    }) => !has_tool_result,
                     None => false,
                 })
     }
@@ -740,7 +702,7 @@ impl ConversationEntry {
             .and_then(ConversationAttachment::queued_command_id)
     }
 
-    // The id the person's message was sent with, as rewind and the SDK's fork match.
+    // The id the person's message was sent with, including a queued prompt.
     fn message_id(&self) -> Option<&str> {
         self.queued_command_id().or(self.uuid.as_deref())
     }
@@ -762,12 +724,24 @@ impl<'de> Visitor<'de> for MessageContentVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut blocks: A) -> Result<Self::Value, A::Error> {
         let mut has_tool_result = false;
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
         while let Some(block) = blocks.next_element::<LenientElement<ContentBlock>>()? {
-            has_tool_result |= block
-                .0
-                .is_some_and(|block| block.block_type.as_deref() == Some("tool_result"));
+            let Some(block) = block.0 else { continue };
+            match block.block_type.as_deref() {
+                Some("tool_result") => {
+                    has_tool_result = true;
+                    results.extend(block.tool_use_id);
+                }
+                Some("tool_use") => calls.extend(block.id),
+                _ => {}
+            }
         }
-        Ok(Some(MessageContent::Blocks { has_tool_result }))
+        Ok(Some(MessageContent::Blocks {
+            has_tool_result,
+            calls,
+            results,
+        }))
     }
 
     skip_other_shapes!(
@@ -799,8 +773,7 @@ lenient_object!(
 mod tests {
     use serde_json::json;
 
-    use super::outline_messages;
-    use crate::agent_sdk::session_messages::ClaudeSessionMessage;
+    use super::chain::ChainLinks;
 
     // Killed by opening a turn at a tool's result, which would count three turns, and by ending a
     // turn at any message but its last: `r2a` and `r2b`, two blocks of one reply around a tool's
@@ -815,10 +788,23 @@ mod tests {
             {"uuid": "t2", "type": "user", "hasToolResult": true, "isMeta": false, "isCompactSummary": false},
             {"uuid": "r2b", "type": "assistant", "hasToolResult": false, "isMeta": false, "isCompactSummary": false},
         ]);
-        let messages: Vec<ClaudeSessionMessage> =
-            serde_json::from_value(answer).expect("the answer reads");
-
-        let outline = outline_messages(&messages);
+        let mut links = ChainLinks::default();
+        let mut previous = None;
+        for mut row in answer.as_array().expect("messages").clone() {
+            row["parentUuid"] = json!(previous);
+            previous = Some(row["uuid"].clone());
+            row["message"] = if row["hasToolResult"] == true {
+                json!({"content":[{"type":"tool_result"}]})
+            } else {
+                json!({"content":[]})
+            };
+            let text = row.to_string();
+            links.record(
+                serde_json::from_value(row).expect("the message reads"),
+                &text,
+            );
+        }
+        let outline = links.active().expect("the chain reads").outline();
 
         assert_eq!(outline.prompt_uuids, ["p1", "p2"]);
         assert_eq!(outline.turn_end_uuids, ["r1", "r2b"]);

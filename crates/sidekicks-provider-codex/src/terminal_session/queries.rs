@@ -57,7 +57,7 @@ impl TerminalSessionQueries for CodexDriver {
     fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf> {
         let root = self.registry.data_folder();
         Some(
-            match CodexConversationHome::read(&binding.runtime_metadata) {
+            match CodexConversationHome::checked(&binding.runtime_metadata).ok()? {
                 CodexConversationHome::Account => {
                     home_path(root, &binding.spawn_config.provider_account_id)
                 }

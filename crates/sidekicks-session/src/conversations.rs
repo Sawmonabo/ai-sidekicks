@@ -8,10 +8,11 @@ use std::sync::LazyLock;
 
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::SessionConversation;
-use sidekicks_provider::left_conversations::read_left_conversations;
+use sidekicks_provider::left_conversations::{ConversationStore, read_left_conversations};
 
 use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
 use crate::run::stored_leg::read_session_bindings;
@@ -51,6 +52,14 @@ static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Whether other sessions' claims must protect a copy against removal.
+pub enum ConversationRead<'a> {
+    /// Apply the memory choice to every distinct thread the session opened.
+    Memory,
+    /// Keep any thread claimed by a different session in the same place.
+    Purge(Option<&'a Place>),
+}
+
 /// Each provider's conversations `session_id` ran on, newest first, in one read snapshot: the ones
 /// its bindings name, latest write first, then the ones it left, latest left first. A conversation
 /// is listed once, and the providers keep the order each was first met in. A bound conversation
@@ -59,6 +68,7 @@ static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
 pub fn read_session_conversations(
     reader: &Connection,
     session_id: SessionId,
+    purpose: ConversationRead<'_>,
 ) -> rusqlite::Result<Vec<(ProviderId, Vec<SessionConversation>)>> {
     let snapshot = reader.unchecked_transaction()?;
     let mut bound: Vec<_> = read_session_bindings(&snapshot, session_id)?
@@ -87,7 +97,7 @@ pub fn read_session_conversations(
     });
 
     let mut by_provider: Vec<(ProviderId, Vec<SessionConversation>)> = Vec::new();
-    let mut listed: HashSet<(ProviderId, String)> = HashSet::new();
+    let mut listed = HashSet::new();
     let conversations = bound
         .into_iter()
         .map(|(_, provider, resume_handle, account, runtime_metadata)| {
@@ -95,21 +105,35 @@ pub fn read_session_conversations(
         })
         .chain(left);
     for (provider, resume_handle, provider_account_id, runtime_metadata) in conversations {
-        if !listed.insert((provider.clone(), resume_handle.clone())) {
+        let store = ConversationStore::read(&provider_account_id, &runtime_metadata)?;
+        if !listed.insert((provider.clone(), store.clone(), resume_handle.clone())) {
             continue;
         }
-        let conversation = SessionConversation {
+        // Keep the provider even if its only thread is shared. It may have private role
+        // or plan files to remove for this session.
+        let index = by_provider
+            .iter()
+            .position(|(id, _)| id == &provider)
+            .unwrap_or_else(|| {
+                by_provider.push((provider.clone(), Vec::new()));
+                by_provider.len() - 1
+            });
+        if let ConversationRead::Purge(place) = purpose
+            && store.retained(
+                &snapshot,
+                &provider,
+                place,
+                &resume_handle,
+                Some(session_id),
+            )?
+        {
+            continue;
+        }
+        by_provider[index].1.push(SessionConversation {
             resume_handle,
             provider_account_id,
             runtime_metadata,
-        };
-        match by_provider
-            .iter_mut()
-            .find(|(listed, _)| *listed == provider)
-        {
-            Some((_, conversations)) => conversations.push(conversation),
-            None => by_provider.push((provider, vec![conversation])),
-        }
+        });
     }
     Ok(by_provider)
 }

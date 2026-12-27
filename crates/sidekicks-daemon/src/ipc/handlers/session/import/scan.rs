@@ -18,7 +18,7 @@ use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::bound_provider_words;
 use sidekicks_provider::driver::import::{ConversationSource, StoredConversation};
-use sidekicks_provider::runtime_binding::store::read_resume_handles_of_provider;
+use sidekicks_provider::left_conversations::retained_conversation;
 use sidekicks_session::create::import::{ImportLeads, SessionImport};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::project::service::{
@@ -48,34 +48,35 @@ impl SessionImports {
             HandlerError::Internal("This provider has no local conversations".into())
         })?;
         let mut listing = reader.list_conversations().await.map_err(internal)?;
-        let handles = listing
-            .conversations
-            .iter()
-            .map(|conversation| conversation.provider_session_id.clone())
-            .collect::<Vec<_>>();
         let listed_provider = provider.clone();
-        let mut known = self
+        let total = listing.conversations.len();
+        let candidates = listing.conversations;
+        listing.conversations = self
             .reads
-            .read(ReadLength::Long, move |connection| {
-                let mut known =
-                    read_resume_handles_of_provider(connection, &listed_provider, &handles)?;
-                let mut statement = connection.prepare_cached(
-                    "SELECT provider_session_id FROM session_imports WHERE provider_name = ?1
-                 UNION ALL SELECT conversation_id FROM left_conversations WHERE provider_name = ?1",
-                )?;
-                let rows = statement
-                    .query_map([listed_provider.as_str()], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    known.insert(row?);
+            .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let mut known = HashSet::new();
+                let mut fresh = Vec::new();
+                for candidate in candidates {
+                    let home = &candidate.home;
+                    let native = &candidate.provider_session_id;
+                    if known.insert((home.clone(), native.clone()))
+                        && !retained_conversation(
+                            &snapshot,
+                            &listed_provider,
+                            source_place(home).as_ref(),
+                            Path::new(home.path.as_str()),
+                            native,
+                            None,
+                        )?
+                    {
+                        fresh.push(candidate);
+                    }
                 }
-                Ok::<_, ImportReadError>(known)
+                Ok::<_, ImportReadError>(fresh)
             })
             .await
             .map_err(internal)?;
-        let total = listing.conversations.len();
-        listing
-            .conversations
-            .retain(|entry| known.insert(entry.provider_session_id.clone()));
         let already_here = total - listing.conversations.len();
         let mut folders = HashMap::new();
         let mut repositories = HashSet::new();
@@ -215,12 +216,11 @@ impl SessionImports {
                         SessionImport {
                             provider: provider.clone(),
                             provider_session_id: conversation.provider_session_id,
-                            source: ConversationSource::Local(conversation.file),
-                            source_place: source
-                                .place
-                                .clone()
-                                .map(Place::Wsl)
-                                .or_else(sidekicks_workspace::wsl::native_place),
+                            source_place: source_place(&conversation.home),
+                            source: ConversationSource::Local {
+                                file: conversation.file,
+                                home: conversation.home,
+                            },
                             project_id: project.project_id,
                             repo_mount_id: project.mount.repo_mount_id,
                             directory: directory.clone(),
@@ -258,6 +258,13 @@ impl SessionImports {
             attached_projects: BoundedVec::new(attached_projects).expect("checked project count"),
         }
     }
+}
+
+fn source_place(home: &PlacedPath) -> Option<Place> {
+    home.place
+        .clone()
+        .map(Place::Wsl)
+        .or_else(sidekicks_workspace::wsl::native_place)
 }
 
 fn repository_key(

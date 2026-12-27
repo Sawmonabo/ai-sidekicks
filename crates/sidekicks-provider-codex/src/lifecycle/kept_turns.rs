@@ -308,7 +308,8 @@ async fn connect_kept_service(
         let service = registry
             .service_for_conversation(
                 &params.provider_account_id,
-                CodexConversationHome::read(&params.runtime_metadata),
+                CodexConversationHome::checked(&params.runtime_metadata)
+                    .map_err(CodexError::Driver)?,
             )
             .await
             .map_err(CodexError::Driver)?;

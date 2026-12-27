@@ -660,15 +660,13 @@ impl CodexSessionEstablishment {
         ),
         CodexError,
     > {
+        let home =
+            CodexConversationHome::checked(&params.runtime_metadata).map_err(CodexError::Driver)?;
         let composed = self
             .compose_thread_settings(compose_resume_settings_request(params))
             .await?;
         let service = self
-            .start_service(
-                &params.provider_account_id,
-                CodexConversationHome::read(&params.runtime_metadata),
-                composed.guest,
-            )
+            .start_service(&params.provider_account_id, home, composed.guest)
             .await?;
         let enrollment = self
             .dependencies

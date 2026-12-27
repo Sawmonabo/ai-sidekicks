@@ -35,7 +35,9 @@ use crate::session::conversation_file::{
     find_claude_conversation_file, find_claude_taken_messages,
 };
 use crate::session::conversation_home::read_claude_conversation_home;
-use crate::session::errors::record_unheard_claude_failure;
+use crate::session::errors::{
+    ClaudeSessionError, ClaudeSessionSlotState, record_unheard_claude_failure,
+};
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::naming::{
@@ -754,6 +756,19 @@ impl ClaudeDriver {
     ) -> Result<(), DriverError> {
         let sources = &self.sources;
         let session_id = params.session_id;
+        // Held across the purge, so no rename at rest resumes the conversation while it goes.
+        let hold = match self.composed_parts() {
+            Some(parts) => match parts.slots().hold_at_rest(session_id).await? {
+                ClaudeRestSlot::Reserved(hold) => Some(hold),
+                ClaudeRestSlot::Live(_) => {
+                    return Err(ClaudeSessionError::SessionAlreadyLive {
+                        holder_state: ClaudeSessionSlotState::Live,
+                    }
+                    .into());
+                }
+            },
+            None => None,
+        };
         Self::close_command_channel(&sources.command_channels, session_id).await;
         if let Some(parts) = self.composed_parts() {
             parts
@@ -764,14 +779,6 @@ impl ClaudeDriver {
         if params.conversations.is_empty() {
             return Ok(());
         }
-        // Held across the purge, so no rename at rest resumes the conversation while it goes.
-        let hold = match self.composed_parts() {
-            Some(parts) => match parts.slots().hold_at_rest(session_id).await? {
-                ClaudeRestSlot::Reserved(hold) => Some(hold),
-                ClaudeRestSlot::Live(_) => None,
-            },
-            None => None,
-        };
         let purged = sources.purge_homes(params).await;
         drop(hold);
         purged

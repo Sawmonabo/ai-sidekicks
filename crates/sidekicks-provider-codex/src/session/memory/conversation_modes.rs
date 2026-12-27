@@ -218,6 +218,9 @@ impl CodexDriver {
         if live.is_some() != view.is_some() {
             return Err(no_live_session_refusal(session_id).into());
         }
+        if let Some(metadata) = &params.session.runtime_metadata {
+            CodexConversationHome::checked(metadata)?;
+        }
         let service = self
             .inspected_service(&params.session, view.as_ref())
             .await?;
@@ -233,16 +236,18 @@ impl CodexDriver {
             threads: current.into_iter().map(str::to_owned).collect(),
         }];
         for conversation in &params.conversations {
-            if current == Some(conversation.resume_handle.as_str()) {
+            let home = CodexConversationHome::checked(&conversation.runtime_metadata)?;
+            let live_home = primary.service.home();
+            if current == Some(conversation.resume_handle.as_str())
+                && home == CodexConversationHome::of_service(live_home)
+                && (home == CodexConversationHome::Switching
+                    || live_home.provider_account_id() == Some(&conversation.provider_account_id))
+            {
                 continue;
             }
             let service = self
                 .registry
-                .session_service(
-                    session_id,
-                    &conversation.provider_account_id,
-                    CodexConversationHome::read(&conversation.runtime_metadata),
-                )
+                .session_service(session_id, &conversation.provider_account_id, home)
                 .await?;
             let index = match homes
                 .iter()
@@ -271,12 +276,10 @@ impl CodexDriver {
         }
         // Without an identifiable lead binding, no stored thread is safely historical.
         let active = current.or_else(|| {
-            params.current_handle.as_deref().filter(|handle| {
-                params
-                    .conversations
-                    .iter()
-                    .any(|conversation| conversation.resume_handle == *handle)
-            })
+            params
+                .current_handle
+                .as_deref()
+                .filter(|handle| homes[0].threads.iter().any(|id| id == *handle))
         });
         let folder = sidekicks_platforms::wsl::process_path(&params.session.working_folder);
         let mut changes = Changes {
@@ -342,7 +345,9 @@ impl CodexDriver {
                         Outcome::Unconfirmed(error) => {
                             let missing = error.is_missing_metadata_target(thread_id);
                             if missing
-                                && active.is_some_and(|id| id != thread_id.as_str())
+                                && active.is_some_and(|id| {
+                                    !Arc::ptr_eq(&primary, &group.home) || id != thread_id.as_str()
+                                })
                                 && target.gone().await
                             {
                                 continue;

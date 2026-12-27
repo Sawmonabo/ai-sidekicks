@@ -265,11 +265,12 @@ impl CodexDriver {
             let Some(leg) = leg else {
                 return Ok(None);
             };
+            let home = CodexConversationHome::checked(&leg.runtime_metadata)?;
             let (account, thread_id) = (leg.spawn_config.provider_account_id, leg.resume_handle);
             let service = tokio::select! {
                 () = cancel.cancelled() => return Ok(None),
                 () = tokio::time::sleep_until(deadline) => return Ok(None),
-                service = self.registry.session_service(session_id,&account,CodexConversationHome::read(&leg.runtime_metadata)) => service?,
+                service = self.registry.session_service(session_id, &account, home) => service?,
             };
             // Started now, as the rename that follows would start it.
             let started = tokio::select! {

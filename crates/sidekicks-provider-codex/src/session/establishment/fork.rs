@@ -1,7 +1,9 @@
 //! The provider copy a new session keeps at rest until its first resume.
 
 use serde_json::{Map, Value};
-use sidekicks_provider::driver::session_control::{ForkSessionParams, ProviderSessionHandle};
+use sidekicks_provider::driver::session_control::{
+    ForkSessionParams, ForkedSession, ProviderSessionHandle,
+};
 use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use std::path::Path;
@@ -32,18 +34,16 @@ impl CodexSessionEstablishment {
     pub(crate) async fn fork_session(
         &self,
         params: ForkSessionParams,
-    ) -> Result<ProviderSessionHandle, CodexError> {
+    ) -> Result<ForkedSession, CodexError> {
         let source = params.source;
+        let home =
+            CodexConversationHome::checked(&source.runtime_metadata).map_err(CodexError::Driver)?;
         let guest = self
             .resolve_spawn_context(source.session_id, &source.provider_account_id)
             .await?
             .guest;
         let service = self
-            .start_service(
-                &source.provider_account_id,
-                CodexConversationHome::read(&source.runtime_metadata),
-                guest.clone(),
-            )
+            .start_service(&source.provider_account_id, home, guest.clone())
             .await?;
         let connection = service.connection()?;
         let call = CodexCall::new(&service, &source.provider_account_id, &connection)?;
@@ -186,12 +186,12 @@ impl CodexSessionEstablishment {
         reservation.keep();
         let mut runtime_metadata = source.runtime_metadata;
         LiveRoutePatch::default().apply(&mut runtime_metadata);
-        Ok(ProviderSessionHandle {
+        Ok(ForkedSession::independent(ProviderSessionHandle {
             resolved_model: None,
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),
             runtime_metadata,
-        })
+        }))
     }
 }

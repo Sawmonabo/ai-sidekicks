@@ -34,11 +34,16 @@ pub(crate) struct ClaudeConversationPlans {
     /// Every absolute plan path reported; a path that is not absolute, or a claude.ai address a
     /// session with no disk reports, is left out.
     pub(crate) plan_file_paths: BTreeSet<PathBuf>,
+    inherited: BTreeSet<String>,
 }
 
 // The members of a row the read takes, each read leniently.
 #[derive(Deserialize)]
 struct PlanEntry {
+    #[serde(rename = "sessionId")]
+    native: Option<String>,
+    #[serde(rename = "forkedFrom")]
+    copied: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "read_lenient")]
     slug: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -93,14 +98,29 @@ struct PlanToolResult {
 /// Adds what `file`'s rows say of its plans to `plans`. Fails as the file cannot be opened or
 /// read.
 pub(crate) async fn read_claude_conversation_plans(
+    opened: tokio::fs::File,
     file: &Path,
+    native: &str,
     plans: &mut ClaudeConversationPlans,
 ) -> io::Result<()> {
-    let opened = tokio::fs::File::open(file).await?;
+    let mut inherited = ClaudeConversationPlans::default();
+    let mut valid = true;
+    let mut bytes = 0;
+    let size = opened.metadata().await?.len();
     // The `ExitPlanMode` calls met so far, whose results come after them.
     let mut exit_plan_calls: HashSet<String> = HashSet::new();
-    read_conversation_lines(opened, file, 0, |line| {
+    let end = read_conversation_lines(opened, file, 0, |line| {
         let entry: PlanEntry = line.entry;
+        if entry.native.as_deref().is_some_and(|id| id != native) {
+            valid = false;
+            return ControlFlow::Break(());
+        }
+        bytes += line.text.len() as u64 + 1;
+        let plans = if entry.copied.is_some() {
+            &mut inherited
+        } else {
+            &mut *plans
+        };
         if let Some(slug) = entry.slug.filter(|slug| !slug.is_empty()) {
             plans.plan_slugs.insert(slug);
         }
@@ -139,10 +159,31 @@ pub(crate) async fn read_claude_conversation_plans(
         ControlFlow::Continue(())
     })
     .await?;
+    if !valid || bytes != size || end != size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    plans.inherited.extend(inherited.plan_slugs);
+    for path in inherited.plan_file_paths {
+        if let Some(stem) = path.file_stem().and_then(OsStr::to_str) {
+            plans.inherited.insert(stem.to_owned());
+        }
+    }
     Ok(())
 }
 
 impl ClaudeConversationPlans {
+    /// Copied plan references and the same paths in the session's event history
+    /// belong to the original, even if a resumed fork reports them again.
+    pub(crate) fn exclude_inherited(&mut self) {
+        self.plan_slugs
+            .retain(|slug| !self.inherited.contains(slug));
+        self.plan_file_paths.retain(|path| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .is_some_and(|stem| !self.inherited.contains(stem))
+        });
+    }
+
     /// Keeps `plan_file_path`, a plan path the daemon recorded from Claude Code's own report, where
     /// it is absolute, with its file stem as one of the conversation's plan names, so the plan and
     /// its helpers' plans go though no file gave that name.

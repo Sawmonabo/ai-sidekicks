@@ -322,13 +322,16 @@ CREATE TABLE scratch_session_keys (
 ) STRICT;
 CREATE INDEX idx_scratch_session_keys_session ON scratch_session_keys(session_id);
 
--- One local copy of a provider conversation, removed only by purging the session.
+-- The source can be in a different place from the destination session. One local copy
+-- survives until purge. Native place is empty on systems without a Windows place.
 CREATE TABLE session_imports (
   provider_name           TEXT NOT NULL,
   provider_session_id     TEXT NOT NULL,
+  place                   TEXT NOT NULL,
+  conversation_home       TEXT NOT NULL,
   session_id              TEXT NOT NULL UNIQUE REFERENCES session_create_requests(session_id)
                           ON DELETE CASCADE,
-  PRIMARY KEY(provider_name, provider_session_id)
+  PRIMARY KEY(provider_name, provider_session_id, place, conversation_home)
 ) STRICT;
 
 -- The last progress line for each provider. An interrupted import settles as stopped on reopen.

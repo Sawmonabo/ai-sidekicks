@@ -37,8 +37,9 @@ use sidekicks_workspace::project::service::ProjectService;
 
 use self::progress::ProviderProgress;
 
-/// The statements for a worktree's project, the imported handles and the last import outcome.
-pub(crate) const SESSION_IMPORT_STATEMENT_CAPACITY: usize = 3;
+/// The statements for a worktree's project and the last import outcome.
+/// The provider binding store counts the shared retained-conversation lookup.
+pub(crate) const SESSION_IMPORT_STATEMENT_CAPACITY: usize = 2;
 
 /// Shared between the Providers page and the caller that brought a conversation into a new tree.
 pub(crate) struct SessionImports {

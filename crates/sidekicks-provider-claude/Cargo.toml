@@ -16,8 +16,6 @@ base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 diffy.workspace = true
-# Reads the Agent SDK tarball's gzip.
-flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
@@ -28,8 +26,7 @@ notify.workspace = true
 opentelemetry-proto.workspace = true
 process-wrap.workspace = true
 regex.workspace = true
-# Fetches the Agent SDK tarball and the claude.ai connector list a connector's organization mark
-# is read from.
+# Reads the claude.ai connector list for each connector's organization mark.
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
@@ -44,16 +41,13 @@ sidekicks-ipc.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-policy.workspace = true
 sidekicks-provider.workspace = true
-# The outbound HTTP client's shared settings, capped body reader and checked download, which the
-# Agent SDK tarball's fetch and the connector list's read build on.
+# The outbound HTTP client's shared settings and capped body reader for the connector list.
 sidekicks-std = { workspace = true, features = ["outbound-http"] }
 sidekicks-store.workspace = true
 sidekicks-workspace.workspace = true
 # Reads a Claude Code conversation's chain lines for an undo's ask.
 sonic-rs.workspace = true
 strum.workspace = true
-# Reads the Agent SDK tarball's one entry, its `sdk.mjs`.
-tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -68,8 +62,6 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# The loopback stand-in server the Agent SDK download's tests fetch a tarball from.
-axum = { workspace = true, features = ["http1", "tokio"] }
 mockall.workspace = true
 rstest.workspace = true
 # The stand-in programs, the harness's test names and the socket folders the tests use.

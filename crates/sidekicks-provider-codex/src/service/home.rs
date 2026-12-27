@@ -180,20 +180,21 @@ impl CodexConversationHome {
         }
     }
 
-    /// The home a binding's recovery data `runtime_metadata` names.
-    pub(crate) fn read(runtime_metadata: &Map<String, Value>) -> Self {
-        match runtime_metadata
-            .get(CONVERSATION_HOME_KEY)
-            .and_then(Value::as_str)
-        {
-            Some(SWITCHING_CONVERSATION_HOME) => Self::Switching,
-            _ => Self::Account,
+    /// Refuse malformed recovery data before selecting a stored thread's service.
+    /// Only an absent marker identifies an isolated account's home.
+    pub(crate) fn checked(runtime_metadata: &Map<String, Value>) -> Result<Self, DriverError> {
+        match runtime_metadata.get(CONVERSATION_HOME_KEY) {
+            None => Ok(Self::Account),
+            Some(Value::String(home)) if home == SWITCHING_CONVERSATION_HOME => Ok(Self::Switching),
+            Some(_) => Err(DriverError::Internal(
+                "The saved Codex conversation home is invalid".into(),
+            )),
         }
     }
 
     /// The home holding an inspected `session`'s conversation while no live view shows it: the
     /// one its latest binding's recovery data names, else the one its account pin picks.
-    pub(crate) fn of_inspected(session: &InspectedSession) -> Self {
+    pub(crate) fn of_inspected(session: &InspectedSession) -> Result<Self, DriverError> {
         Self::for_session(session.account_pin, session.runtime_metadata.as_ref())
     }
 
@@ -201,8 +202,8 @@ impl CodexConversationHome {
     pub(crate) fn for_session(
         pin: SessionAccountPin,
         metadata: Option<&Map<String, Value>>,
-    ) -> Self {
-        metadata.map_or(Self::for_pin(pin), Self::read)
+    ) -> Result<Self, DriverError> {
+        metadata.map_or_else(|| Ok(Self::for_pin(pin)), Self::checked)
     }
 
     /// Writes the home into recovery data `runtime_metadata`: the switching home by name, the

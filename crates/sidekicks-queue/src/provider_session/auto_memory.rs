@@ -23,7 +23,7 @@ use sidekicks_provider::driver::session_inspector::{
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use sidekicks_session::console_state::{auto_memory_change_statement, read_session_auto_memory};
-use sidekicks_session::conversations::read_session_conversations;
+use sidekicks_session::conversations::{ConversationRead, read_session_conversations};
 use sidekicks_session::directory::lookups::write_while_session_exists;
 use sidekicks_session::driver_resolution::{resolve_admitted_account, resolve_session_driver};
 use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding};
@@ -139,7 +139,7 @@ impl SessionInspector {
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ProviderSessionError>(
-                    read_session_conversations(reader, session_id)?
+                    read_session_conversations(reader, session_id, ConversationRead::Memory)?
                         .into_iter()
                         .find(|(id, _)| id == &provider)
                         .map_or_else(Vec::new, |(_, conversations)| conversations),

@@ -71,12 +71,15 @@ pub(crate) async fn purge_codex_conversations(
     }
     for conversation in &params.conversations {
         let account = &conversation.provider_account_id;
+        let home = match CodexConversationHome::checked(&conversation.runtime_metadata) {
+            Ok(home) => home,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         let (held, selected) = match services
-            .purge_service(
-                params.place.as_ref(),
-                account,
-                CodexConversationHome::read(&conversation.runtime_metadata),
-            )
+            .purge_service(params.place.as_ref(), account, home)
             .await
         {
             Ok(selection) => selection,

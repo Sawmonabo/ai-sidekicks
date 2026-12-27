@@ -4,20 +4,202 @@
 //! ever both unrecorded and unbound. Each row keeps the left leg's own recovery data.
 
 use std::borrow::Cow;
+use std::path::Path;
+use std::sync::LazyLock;
 
 use rusqlite::Connection;
-use rusqlite::types::Type;
+use rusqlite::types::{Type, Value as SqlValue};
 use serde_json::{Map, Value};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, named_bindings, nullable_text_binding, place_value,
+    text_binding,
+};
 use sidekicks_store::database::stored_column::json_object_column;
 
+use crate::account::credential_home::{ACCOUNT_HOMES_FOLDER_NAME, home_account};
 use crate::output_validation::check_resume_handle;
-use crate::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
+use crate::runtime_binding::store::{
+    PROVIDER_ACCOUNT_MEMBER, RuntimeBinding, RuntimeBindingStoreError,
+};
+
+/// The session of a runtime binding, including a cut run still present in recorded history.
+/// The restore path uses the same owner to relocate each binding in its original place.
+pub const BINDING_SESSION_SQL: &str = "COALESCE(
+    (SELECT r.session_id FROM runs r WHERE r.run_id = runtime_bindings.run_id),
+    (SELECT c.session_id FROM run_execution_contexts c WHERE c.run_id = runtime_bindings.run_id),
+    (SELECT e.session_id FROM session_events e WHERE e.run_id = runtime_bindings.run_id LIMIT 1)
+)";
+
+// Resolve only rows with this native ID on this provider. The original home takes precedence
+// over the current payer. An unowned binding or unreadable home cannot prove safe deletion.
+static RETAINED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM session_imports
+      WHERE provider_name = @provider AND provider_session_id = @native
+        AND place = coalesce(@place, '') AND conversation_home = @home
+        AND session_id IS NOT @excluding
+    UNION ALL
+    SELECT 1 FROM (
+        SELECT {BINDING_SESSION_SQL} AS owner, runtime_metadata AS metadata,
+               CASE WHEN json_valid(spawn_config)
+                    THEN json_extract(spawn_config, '$.{PROVIDER_ACCOUNT_MEMBER}') END AS account
+          FROM runtime_bindings WHERE provider_name = @provider AND resume_handle = @native
+        UNION ALL
+        SELECT session_id, runtime_metadata, provider_account_id
+          FROM left_conversations WHERE provider_name = @provider AND conversation_id = @native
+    ) AS claim LEFT JOIN sessions s ON s.id = claim.owner
+    WHERE (@excluding IS NULL OR claim.owner IS NOT @excluding)
+      AND (s.id IS NULL OR s.place IS @place)
+      AND CASE
+        WHEN NOT json_valid(metadata) THEN 1
+        WHEN json_type(metadata) != 'object' THEN 1
+        WHEN json_type(metadata, '$.conversationHome') IS NULL
+          THEN typeof(account) != 'text' OR account IN (@home_account, '')
+        WHEN json_type(metadata, '$.conversationHome') = 'text'
+          THEN json_extract(metadata, '$.conversationHome') IN (@home, '')
+        ELSE 1 END"
+    )
+});
+
+static SELECT_RETAINED_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT EXISTS ({})", *RETAINED_SQL));
+
+static INSERT_IMPORT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO session_imports (provider_name, provider_session_id, place,
+                                  conversation_home, session_id)
+     SELECT @provider, @native, coalesce(@place, ''), @home, @session
+      WHERE NOT EXISTS ({})",
+        *RETAINED_SQL
+    )
+});
+
+/// Whether a durable binding, a left conversation or a prior import also claims these
+/// provider files. A rollback excludes nothing. A purge can release only its own session.
+/// Fails on a database error or an unrepresentable home, so callers retain the files.
+pub fn retained_conversation(
+    reader: &Connection,
+    provider: &ProviderId,
+    place: Option<&Place>,
+    home: &Path,
+    native: &str,
+    excluding_session: Option<SessionId>,
+) -> rusqlite::Result<bool> {
+    let home = home.to_str().ok_or_else(|| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::from(
+            std::io::ErrorKind::InvalidData,
+        )))
+    })?;
+    ConversationStore::Named(home.to_owned()).retained(
+        reader,
+        provider,
+        place,
+        native,
+        excluding_session,
+    )
+}
+
+/// Claim a fresh import only if it is still unclaimed in the birth transaction.
+/// Another claimant aborts the whole append through the expected row count.
+pub fn claim_import(
+    session: SessionId,
+    provider: &ProviderId,
+    place: Option<&Place>,
+    home: &FilesystemPath,
+    native: &str,
+) -> WriteStatement {
+    let store = ConversationStore::Named(home.as_str().to_owned());
+    let mut bindings = claim_bindings(provider, place, &store, native, None);
+    bindings.push(text_binding("@session", session.text().as_str()));
+    WriteStatement {
+        sql: Cow::Borrowed(&INSERT_IMPORT_SQL),
+        bindings: StatementBindings::Named(bindings),
+        expected_row_count: Some(1),
+    }
+}
+
+fn claim_bindings(
+    provider: &ProviderId,
+    place: Option<&Place>,
+    store: &ConversationStore,
+    native: &str,
+    excluding_session: Option<SessionId>,
+) -> Vec<(Cow<'static, str>, SqlValue)> {
+    let (home, account) = match store {
+        ConversationStore::Account(account) => (None, Some(account.clone())),
+        ConversationStore::Named(home) => {
+            let path = Path::new(home);
+            let fallback = path
+                .parent()
+                .filter(|parent| parent.ends_with(ACCOUNT_HOMES_FOLDER_NAME))
+                .and_then(|_| home_account(path).ok());
+            (Some(home.as_str()), fallback)
+        }
+    };
+    let excluding = excluding_session.map(|session| session.text());
+    vec![
+        text_binding("@provider", provider.as_str()),
+        text_binding("@native", native),
+        (Cow::Borrowed("@place"), place_value(place)),
+        nullable_text_binding("@home", home),
+        nullable_text_binding("@home_account", account.as_ref().map(|id| id.as_str())),
+        nullable_text_binding("@excluding", excluding.as_ref().map(|id| id.as_str())),
+    ]
+}
+
+/// The physical store in one provider and execution place. A recorded home survives
+/// a change of payer. Without one, the account's own store holds the conversation.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum ConversationStore {
+    /// The original store recorded by the driver.
+    Named(String),
+    /// An isolated account home.
+    Account(ProviderAccountId),
+}
+
+impl ConversationStore {
+    /// Whether any other session still holds this leg. A missing owner is never proof
+    /// of release. The query fails if the claims cannot be read.
+    pub fn retained(
+        &self,
+        reader: &Connection,
+        provider: &ProviderId,
+        place: Option<&Place>,
+        native: &str,
+        excluding_session: Option<SessionId>,
+    ) -> rusqlite::Result<bool> {
+        let bindings = claim_bindings(provider, place, self, native, excluding_session);
+        reader
+            .prepare_cached(&SELECT_RETAINED_SQL)?
+            .query_row(named_bindings(&bindings).as_slice(), |row| row.get(0))
+    }
+
+    /// Read the same home used by the left-conversation index. Never collapse damaged
+    /// records onto today's account and perform a destructive action there.
+    pub fn read(
+        account: &ProviderAccountId,
+        metadata: &Map<String, Value>,
+    ) -> rusqlite::Result<Self> {
+        match metadata.get("conversationHome") {
+            None => Ok(Self::Account(account.clone())),
+            Some(Value::String(home)) if !home.is_empty() && !home.contains('\0') => {
+                Ok(Self::Named(home.clone()))
+            }
+            Some(_) => Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                Type::Text,
+                Box::new(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+            )),
+        }
+    }
+}
 
 // Lands only beside the binding update stamped `@left_at` in the same write, and takes the
 // provider from that binding. The recovery data is bound, never read from that binding, whose
@@ -31,11 +213,10 @@ const INSERT_LEFT_CONVERSATION_SQL: &str = "
          @runtime_metadata
     FROM runtime_bindings
    WHERE id = @binding_id AND updated_at = @left_at
-  ON CONFLICT (provider_name, conversation_id) DO UPDATE
+  ON CONFLICT DO UPDATE
      SET provider_account_id = excluded.provider_account_id,
          left_at = excluded.left_at,
-         runtime_metadata = excluded.runtime_metadata
-   WHERE left_conversations.session_id = excluded.session_id";
+         runtime_metadata = excluded.runtime_metadata";
 
 // Takes the provider from the binding the session forked off, with no stamp to match, since it
 // lands in the fork's own cut, before the fork's binding is written.

@@ -206,7 +206,7 @@ impl CodexDriver {
             .session_service(
                 params.session_id,
                 &params.provider_account_id,
-                CodexConversationHome::read(&params.runtime_metadata),
+                CodexConversationHome::checked(&params.runtime_metadata)?,
             )
             .await?;
         match parts.recovery.restart_for_person(&service, &params).await? {
@@ -640,7 +640,7 @@ impl CodexDriver {
             .session_service(
                 session_id,
                 &leg.spawn_config.provider_account_id,
-                CodexConversationHome::read(&leg.runtime_metadata),
+                CodexConversationHome::checked(&leg.runtime_metadata)?,
             )
             .await?;
         service

@@ -17,9 +17,9 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::file::run_on_blocking_thread;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
+use super::chain::{ChainLinks, OrderedRead};
 use super::import::append_entry;
 use super::lines::read_stream;
-use super::record::ChainLinks;
 use super::{ConversationEntry, find_claude_conversation_file};
 use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
@@ -233,14 +233,15 @@ impl ReturnedHistory for ClaudeDriver {
                             matches.push((id.clone(), position, previous));
                         }
                     }
-                    links.record(entry);
+                    links.record(entry, text);
                     Ok(())
                 })
                 .await?;
-            let last = links.tip.as_deref().ok_or_else(damaged)?.to_owned();
-            let tip = key(&last);
-            let mut active = links.active(None).entries;
-            matches.retain(|(id, _, _)| active.contains(id));
+            let active = links.active().map_err(internal)?;
+            let last = &active.rows.last().ok_or_else(damaged)?.id;
+            let tip = key(last);
+            matches.retain(|(id, _, _)| active.position(id).is_some());
+            matches.sort_by_key(|(id, _, _)| active.position(id));
             let through = matches
                 .iter()
                 .filter_map(|(_, index, _)| *index)
@@ -254,36 +255,48 @@ impl ReturnedHistory for ClaudeDriver {
             let mut usage = HashMap::<String, UsageAxisCounts>::new();
             let mut prefix = HashSet::new();
             if boundary != Some(last.as_str()) {
+                let mut ordered = OrderedRead::default();
                 let after = source
                     .scan(|entry, text| {
-                        let Some(id) = entry.uuid.as_deref().filter(|id| active.remove(*id)) else {
-                            return Ok(());
-                        };
-                        // A terminal can finish the desktop's last prompt without
-                        // another user message. Keep everything after the matched entry.
-                        let known = boundary.is_some();
-                        if boundary == Some(id) {
-                            boundary = None;
-                        }
-                        if entry.forked_from.is_none()
-                            && entry.entry_type.as_deref() == Some("assistant")
-                            && let Some(reading) = ClaudeStreamFrameRead::read(text)
-                                .and_then(|frame| frame.message_usage())
-                        {
-                            if known {
-                                prefix.insert(reading.message_id);
-                            } else if !prefix.contains(&reading.message_id) {
-                                let count = usage.entry(reading.message_id).or_default();
-                                *count = count.larger(reading.counts);
-                            }
-                        }
-                        if !known {
-                            append_entry(&entry, text, request.session_id, &mut turns, &mut rows)?;
-                        }
-                        Ok(())
+                        let mut error = None;
+                        ordered
+                            .take(&active, entry, text, |entry, text| {
+                                let id = entry.uuid.as_deref().ok_or(io::ErrorKind::InvalidData)?;
+                                // A terminal can finish the desktop's last prompt without
+                                // another user message. Keep everything after the matched entry.
+                                let known = boundary.is_some();
+                                if boundary == Some(id) {
+                                    boundary = None;
+                                }
+                                if entry.forked_from.is_none()
+                                    && entry.entry_type.as_deref() == Some("assistant")
+                                    && let Some(reading) = ClaudeStreamFrameRead::read(text)
+                                        .and_then(|frame| frame.message_usage())
+                                {
+                                    if known {
+                                        prefix.insert(reading.message_id);
+                                    } else if !prefix.contains(&reading.message_id) {
+                                        let count = usage.entry(reading.message_id).or_default();
+                                        *count = count.larger(reading.counts);
+                                    }
+                                }
+                                if !known {
+                                    error = append_entry(
+                                        &entry,
+                                        text,
+                                        request.session_id,
+                                        &mut turns,
+                                        &mut rows,
+                                    )
+                                    .err();
+                                }
+                                Ok::<_, io::Error>(error.is_none())
+                            })
+                            .map_err(internal)?;
+                        error.map_or(Ok(()), Err)
                     })
                     .await?;
-                if before != after || !active.is_empty() || boundary.is_some() {
+                if before != after || !ordered.complete(&active) || boundary.is_some() {
                     return Err(damaged());
                 }
             }

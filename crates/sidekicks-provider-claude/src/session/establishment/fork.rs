@@ -12,9 +12,9 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
-use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::driver::session_control::{
-    ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult, ProviderSessionHandle,
+    ForkSessionParams, ForkSettlement, ForkedSession, MoveSessionToForkParams,
+    MoveSessionToForkResult, ProviderSessionHandle,
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -26,16 +26,12 @@ use tokio_util::sync::CancellationToken;
 use super::callback_binding::ClaudeCallbackBinding;
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart};
-use crate::agent_sdk::call::AgentSdkRunError;
-use crate::agent_sdk::fork::{ForkSource, PreparedFork};
 use crate::lifecycle::internal;
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
+use crate::session::conversation_file::copy::{Cut, PendingCopy};
 use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
 use crate::session::conversation_file::forks::resolve_claude_message;
-use crate::session::conversation_file::{
-    find_claude_conversation_file, read_claude_conversation_outline,
-};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::naming::stored_claude_conversation;
@@ -45,11 +41,11 @@ use crate::spawn::arguments::ClaudeConversationStart;
 
 impl ClaudeSessionEstablishment {
     /// Copies the source through the selected message without resuming or stopping it. A failed
-    /// read or SDK refusal leaves no new conversation.
+    /// read leaves the original intact.
     pub(crate) async fn fork_session(
         &self,
         params: ForkSessionParams,
-    ) -> Result<ProviderSessionHandle, DriverError> {
+    ) -> Result<ForkedSession, DriverError> {
         let source = params.source;
         let home = read_claude_conversation_home(&source.runtime_metadata).map_err(internal)?;
         let stored = stored_claude_conversation(
@@ -63,12 +59,10 @@ impl ClaudeSessionEstablishment {
         let folder = stored
             .host_config_folder()
             .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
-        let handle = stored.provider_session_id;
-        let environment = stored.spawn_environment;
-        let file = find_claude_conversation_file(&folder, &handle)
-            .await
-            .map_err(internal)?
+        let original = stored
+            .config_folder()
             .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
+        let handle = stored.provider_session_id;
         let prompt = match (&params.target_turn_id, params.is_user_message) {
             (Some(turn), false) => turn.as_str(),
             _ => &params.target_message_id,
@@ -78,55 +72,36 @@ impl ClaudeSessionEstablishment {
             .await
             .map_err(internal)?
             .ok_or_else(missing)?;
-        let entry_id = if params.is_user_message {
-            entry.uuid
+        let through = if params.is_user_message {
+            Cut::Entry(entry.uuid)
         } else {
-            let outline = read_claude_conversation_outline(
-                &self.sources.spawner,
-                &self.sources.agent_sdk,
-                &environment,
-                stored.guest.as_deref(),
-                &handle,
-            )
-            .await
-            .map_err(fork_failure)?
-            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
-            outline
-                .prompt_uuids
-                .iter()
-                .position(|prompt| prompt == &entry.uuid)
-                .and_then(|index| outline.turn_end_uuids.get(index))
-                .cloned()
-                .ok_or_else(missing)?
+            Cut::Turn(entry.uuid)
         };
-        let ready =
-            PreparedFork::prepare(&self.sources.agent_sdk, &self.sources.spawner, stored.guest)
-                .await?;
-        let source_bytes = tokio::fs::metadata(&file).await.map_err(internal)?.len();
-        let project_folder = file
-            .parent()
-            .expect("a conversation file has a project folder")
-            .to_owned();
-        let id = ready
-            .run(
-                &self.sources.spawner,
-                &environment,
-                ForkSource {
-                    project: project_folder,
-                    conversation: handle,
-                    entry: entry_id,
-                    title: params.name.unwrap_or_default(),
-                    bytes: source_bytes,
-                },
-            )
-            .await
-            .map_err(fork_failure)?;
-        Ok(ProviderSessionHandle {
-            resolved_model: None,
-            provider_session_id: id.clone(),
-            resume_handle: id,
-            spawned_version: params.source_version,
-            runtime_metadata: source.runtime_metadata,
+        let pending = PendingCopy::publish(
+            &self.sources,
+            stored.guest,
+            original.clone(),
+            handle,
+            through,
+            params.name.unwrap_or_default(),
+        )
+        .await?;
+        let id = pending.native();
+        let mut metadata = source.runtime_metadata;
+        metadata.extend(
+            crate::session::conversation_home::claude_conversation_home_metadata(&original),
+        );
+        Ok(ForkedSession {
+            handle: ProviderSessionHandle {
+                resolved_model: None,
+                provider_session_id: id.clone(),
+                resume_handle: id,
+                spawned_version: params.source_version,
+                runtime_metadata: metadata,
+            },
+            settlement: ForkSettlement::Staged(Box::new(move |committed| {
+                Box::pin(pending.finish(committed))
+            })),
         })
     }
 
@@ -456,18 +431,6 @@ impl ClaudeSessionEstablishment {
             )),
         }
     }
-}
-
-fn fork_failure(error: impl Error + Send + Sync + 'static) -> DriverError {
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        if let Some(AgentSdkRunError::Refused { message }) = source.downcast_ref() {
-            let words = message.clone();
-            return DriverError::Internal(ProviderFailureWords::over(&words, error));
-        }
-        cause = source.source();
-    }
-    internal(error)
 }
 
 // A fork answered by its fallback, `kind` leading Claude Code's or the daemon's words where any

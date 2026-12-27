@@ -1,7 +1,7 @@
 //! A person's message traced through the forks of a Claude Code conversation, and the point a fork
 //! keeps a conversation up to so it ends before one of its entries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -125,34 +125,31 @@ pub(crate) async fn read_claude_fork_point(
     file: &Path,
     entry_id: &str,
 ) -> io::Result<ClaudeForkPoint> {
-    // Each `progress` row met before the entry, with its parent.
-    let mut progress_parents: HashMap<String, Option<String>> = HashMap::new();
-    // The entry's parent once the entry is met.
-    let mut found: Option<Option<String>> = None;
-    // Matched by the entry's own uuid, the one the message's trace answers.
-    read_entries(file, |entry| {
-        if entry.uuid.as_deref() == Some(entry_id) {
-            found = Some(entry.parent_uuid);
-            return ControlFlow::Break(());
-        }
-        if entry.entry_type.as_deref() == Some("progress")
-            && let Some(uuid) = entry.uuid
-        {
-            progress_parents.insert(uuid, entry.parent_uuid);
-        }
-        ControlFlow::Continue(())
-    })
+    let mut links = super::chain::ChainLinks::default();
+    let mut found = false;
+    super::read_conversation_lines::<super::ConversationEntry>(
+        tokio::fs::File::open(file).await?,
+        file,
+        0,
+        |line| {
+            found |= line.entry.uuid.as_deref() == Some(entry_id);
+            links.record(line.entry, line.text);
+            ControlFlow::Continue(())
+        },
+    )
     .await?;
-    let Some(mut parent) = found else {
+    if !found {
         return Ok(ClaudeForkPoint::EntryMissing);
-    };
-    // Each row is taken out as it is passed, so a loop of `progress` rows ends.
-    while let Some(uuid) = &parent
-        && let Some(progress_parent) = progress_parents.remove(uuid)
-    {
-        parent = progress_parent;
     }
-    Ok(parent.map_or(ClaudeForkPoint::AtStart, ClaudeForkPoint::After))
+    let rows = links.through(Some(entry_id))?.rows;
+    Ok(rows
+        .into_iter()
+        .rev()
+        .skip(1)
+        .find(|row| !row.progress)
+        .map_or(ClaudeForkPoint::AtStart, |row| {
+            ClaudeForkPoint::After(row.id)
+        }))
 }
 
 // The uuid of the entry of the fork in `file` that copies entry `entry_uuid` of conversation

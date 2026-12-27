@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FALLBACK_ACTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
@@ -9,8 +10,36 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 
-use super::ResumeSessionParams;
+use super::{ProviderSessionHandle, ResumeSessionParams};
+use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+
+/// A new conversation and its provider's cleanup decision. Only a fully independent
+/// conversation may be purged if recording the fork fails.
+pub struct ForkedSession {
+    /// Identity to bind to the new session.
+    pub handle: ProviderSessionHandle,
+    /// What to do once the binding transaction finishes.
+    pub settlement: ForkSettlement,
+}
+
+/// Staged copies can reference files that still belong to the original.
+pub enum ForkSettlement {
+    /// The driver created an independent conversation.
+    PurgeOnFailure,
+    /// Settle just the published copy, passing whether the new binding committed.
+    Staged(Box<dyn FnOnce(bool) -> BoxFuture<'static, Result<(), DriverError>> + Send>),
+}
+
+impl ForkedSession {
+    /// A fork with no shared files or staging work.
+    pub fn independent(handle: ProviderSessionHandle) -> Self {
+        Self {
+            handle,
+            settlement: ForkSettlement::PurgeOnFailure,
+        }
+    }
+}
 
 /// The inclusive boundary and destination of a fork that leaves its source running.
 #[derive(Clone)]

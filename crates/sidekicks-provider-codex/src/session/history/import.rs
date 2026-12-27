@@ -7,6 +7,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
@@ -15,12 +16,12 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead, TurnPosition};
 use sidekicks_provider::driver::import::{
-    ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
-    StoredConversation,
+    ConversationListing, ConversationRead, ConversationReader, ConversationSource,
+    ImportedConversation, ImportedTurn, StoredConversation,
 };
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::GuestHome;
-use sidekicks_workspace::wsl::distribution_place;
+use sidekicks_workspace::wsl::{distribution_place, placed_path};
 
 use super::record::{RecordedItems, recorded_codex_item};
 use super::{CODEX_TURNS_PAGE_LIMIT, read_turns_page};
@@ -113,7 +114,8 @@ impl ConversationReader for CodexDriver {
                     .await?;
                 let before = listing.conversations.len();
                 let connection = held.service().connection()?;
-                list_personal_threads(&connection, guest.as_deref(), &mut listing).await?;
+                let home = placed_path(&held.service().home().codex_home).map_err(internal)?;
+                list_personal_threads(&connection, guest.as_deref(), &home, &mut listing).await?;
                 if listing.conversations.len() > before {
                     holds.push(held);
                 }
@@ -128,15 +130,24 @@ impl ConversationReader for CodexDriver {
     fn read_conversation(
         &self,
         request: ConversationRead,
-    ) -> BoxFuture<'_, Result<Vec<ImportedTurn>, DriverError>> {
+    ) -> BoxFuture<'_, Result<ImportedConversation, DriverError>> {
         Box::pin(async move {
             let request = &request;
             let read = |service: Arc<CodexService>| async move {
+                let home = placed_path(&service.home().codex_home).map_err(internal)?;
+                if let ConversationSource::Local { home: expected, .. } = &request.source
+                    && *expected != home
+                {
+                    return Err(internal(std::io::Error::from(
+                        std::io::ErrorKind::InvalidData,
+                    )));
+                }
                 let connection = service.connection()?;
-                self.read_import_turns(&connection, request).await
+                let turns = self.read_import_turns(&connection, request).await?;
+                Ok(ImportedConversation { home, turns })
             };
             match &request.source {
-                ConversationSource::Local(file) => {
+                ConversationSource::Local { file, .. } => {
                     let guest = match distribution_place(request.place.as_ref()) {
                         Some(place) => Some(match self.registry.import_guest(file) {
                             Some(guest) if &guest.place == place => guest,
@@ -167,6 +178,7 @@ impl ConversationReader for CodexDriver {
 async fn list_personal_threads(
     connection: &CodexAppServerConnection,
     guest: Option<&GuestHome>,
+    home: &PlacedPath,
     listing: &mut ConversationListing,
 ) -> Result<(), CodexError> {
     let host_path = |path: PathBuf| match guest {
@@ -192,6 +204,7 @@ async fn list_personal_threads(
                 };
                 if let Some(file) = thread.path {
                     listing.conversations.push(StoredConversation {
+                        home: home.clone(),
                         provider_session_id: thread.id,
                         directory: host_path(thread.cwd),
                         title: thread.name,

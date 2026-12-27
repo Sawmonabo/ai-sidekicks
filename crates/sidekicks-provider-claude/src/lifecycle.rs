@@ -29,7 +29,6 @@ use tokio_util::task::TaskTracker;
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
 use crate::account::credentials::ClaudeSignInReader;
-use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::requests::answers::ClaudeAnswerRules;
@@ -216,7 +215,7 @@ impl ClaudeDriver {
     }
 
     /// The driver over the shared services, starting every process from the installed build the
-    /// command names, whose reported versions the Agent SDK is fetched for, and handing each
+    /// command names, and handing each
     /// account folder the setup in the config folder the person's own environment names. Stores
     /// handles and does no I/O.
     pub(crate) fn new(services: &DriverServices) -> Self {
@@ -225,18 +224,12 @@ impl ClaudeDriver {
             services,
         ));
         let launcher = compose_claude_launcher(services, &own_setup);
-        let agent_sdk = Arc::new(ClaudeAgentSdkCalls::new(services));
-        let starts = Arc::new(ClaudeInstalledBuild::new(
-            Arc::clone(&launcher),
-            services,
-            Arc::clone(&agent_sdk),
-        ));
+        let starts = Arc::new(ClaudeInstalledBuild::new(Arc::clone(&launcher), services));
         Self::with_sign_in(
             services,
             starts,
             launcher,
             ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
-            agent_sdk,
             own_setup,
         )
     }
@@ -255,7 +248,6 @@ impl ClaudeDriver {
             starts,
             compose_claude_launcher(services, &own_setup),
             ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
-            Arc::new(ClaudeAgentSdkCalls::new(services)),
             own_setup,
         )
     }
@@ -267,7 +259,6 @@ impl ClaudeDriver {
         starts: Arc<dyn ClaudeProcessStarts>,
         launcher: Arc<ClaudeProcessLauncher>,
         sign_in: ClaudeSignInReader,
-        agent_sdk: Arc<ClaudeAgentSdkCalls>,
         own_setup: Arc<ClaudeOwnSetup>,
     ) -> Self {
         let usage_probe_models: Arc<ClaudeUsageProbeModels> = Arc::default();
@@ -307,7 +298,6 @@ impl ClaudeDriver {
                 },
             )),
             ports: Arc::clone(&services.ports),
-            agent_sdk,
         });
         let parts = Arc::new(OnceLock::new());
         let agents = Arc::new(AgentRuns::default());

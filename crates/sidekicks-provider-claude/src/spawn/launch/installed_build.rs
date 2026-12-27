@@ -5,7 +5,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +32,6 @@ use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeProbeFolders;
-use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::capabilities::read_claude_capabilities;
 use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::connectors::{ClaudeAccountServerProcess, ClaudeAccountServersReadRequest};
@@ -211,45 +209,24 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     fn stop_every_process(&self, deadline: Instant) -> BoxFuture<'_, ()>;
 }
 
-/// The build the configured command names, resolved at every start, run through one launcher, how
-/// each read of its version ends noted for the Agent SDK's calls.
+/// The build the configured command names, resolved at every start and run through one launcher.
 pub(crate) struct ClaudeInstalledBuild {
     launcher: Arc<ClaudeProcessLauncher>,
     command_search: Arc<ProviderCommandSearch>,
     home_folder: PathBuf,
     shell_lines: Arc<ShellLineReadingBound>,
-    agent_sdk: Arc<ClaudeAgentSdkCalls>,
 }
 
 impl ClaudeInstalledBuild {
     /// Finds the build through the driver's command search and checks one-turn shell calls
     /// under the same reading bound as live sessions.
-    pub(crate) fn new(
-        launcher: Arc<ClaudeProcessLauncher>,
-        services: &DriverServices,
-        agent_sdk: Arc<ClaudeAgentSdkCalls>,
-    ) -> Self {
+    pub(crate) fn new(launcher: Arc<ClaudeProcessLauncher>, services: &DriverServices) -> Self {
         Self {
             launcher,
             command_search: Arc::clone(&services.command_search),
             home_folder: services.home_folder.clone(),
             shell_lines: Arc::clone(&services.shell_lines),
-            agent_sdk,
         }
-    }
-
-    // Hands `step`, a step of a read of the build's version, back, noting its failure to the Agent
-    // SDK's calls.
-    fn note_failed_version_read<T, E: Error + 'static>(
-        &self,
-        native: bool,
-        step: Result<T, E>,
-    ) -> Result<T, E> {
-        step.inspect_err(|failure| {
-            if native {
-                self.agent_sdk.note_version_read_failure(failure);
-            }
-        })
     }
 
     // Start on the selected account or private probe store. Close on failed initialization.
@@ -356,18 +333,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>> {
         async move {
             let environment = request.spawn.legs.spawn_environment.clone();
-            let native = request.spawn.legs.guest.is_none();
-            let executable = self.note_failed_version_read(
-                native,
-                self.launcher
-                    .resolve_session_build(
-                        &self.command_search,
-                        &self.home_folder,
-                        request.spawn.legs.guest.as_ref(),
-                        environment,
-                    )
-                    .await,
-            )?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    request.spawn.legs.guest.as_ref(),
+                    environment,
+                )
+                .await?;
             let brought_up = bring_up_claude_process(&self.launcher, &executable, request).await?;
             let process = brought_up.process;
             match read_reported_version(&*process)
@@ -379,9 +353,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                         &executable.resolved_executable_path,
                         report,
                     );
-                    if native {
-                        self.agent_sdk.note_installed_version(&version.report).await;
-                    }
                     Ok(ClaudeStartedSession {
                         local_server_names: brought_up.local_server_names,
                         identity: process.identity(),
@@ -395,9 +366,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     })
                 }
                 Err(error) => {
-                    if native {
-                        self.agent_sdk.note_version_read_failure(&error);
-                    }
                     process.terminate().await;
                     Err(error.into())
                 }
@@ -598,17 +566,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async move {
             let native = guest.is_none();
-            let executable = self.note_failed_version_read(
-                native,
-                self.launcher
-                    .resolve_session_build(
-                        &self.command_search,
-                        &self.home_folder,
-                        guest.as_ref(),
-                        environment,
-                    )
-                    .await,
-            )?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    guest.as_ref(),
+                    environment,
+                )
+                .await?;
             // A passive guest must never create or inspect a working folder through the host.
             let rules = executable
                 .guest
@@ -619,35 +585,26 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 .ok_or_else(|| {
                     crate::lifecycle::internal(io::Error::from(io::ErrorKind::InvalidInput))
                 })?;
-            let short = self.note_failed_version_read(
-                native,
-                ClaudeShortProcess::start(
-                    &self.launcher,
-                    &executable,
-                    self.launcher
-                        .compose_isolated_read_arguments(&executable, None)
-                        .await?,
-                    working_folder,
+            let short = ClaudeShortProcess::start(
+                &self.launcher,
+                &executable,
+                self.launcher
+                    .compose_isolated_read_arguments(&executable, None)
+                    .await?,
+                working_folder,
+                None,
+                Some(ClaudeLaunchToken::for_probe(
+                    ClaudeProbeFolders::without_account(temporary.clone()),
                     None,
-                    Some(ClaudeLaunchToken::for_probe(
-                        ClaudeProbeFolders::without_account(temporary.clone()),
-                        None,
-                    )),
-                    None,
-                )
-                .await,
-            )?;
+                )),
+                None,
+            )
+            .await?;
             let read = async {
-                self.note_failed_version_read(
-                    native,
-                    short.initialize().await.map_err(ClaudeLaunchError::from),
-                )?;
-                let report = self.note_failed_version_read(
-                    native,
-                    read_reported_version(&*short.process)
-                        .await
-                        .map_err(DriverError::from),
-                )?;
+                short.initialize().await.map_err(ClaudeLaunchError::from)?;
+                let report = read_reported_version(&*short.process)
+                    .await
+                    .map_err(DriverError::from)?;
                 let version = SpawnedProviderVersionReading::new(
                     &executable.resolved_executable_path,
                     report,
@@ -657,7 +614,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                         .verify()
                         .await
                         .map_err(crate::lifecycle::internal)?;
-                    self.agent_sdk.note_installed_version(&version.report).await;
                 }
                 read_claude_capabilities(
                     &version,
