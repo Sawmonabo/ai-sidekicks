@@ -253,10 +253,12 @@ async fn an_immediate_move_opens_one_daemon_turn_without_a_persons_message() {
     let brief = brief();
     let delivery = timeout(
         WAIT,
-        fixture
-            .queue
-            .admission
-            .send_hand_over(fixture.session_id, target, Arc::clone(&brief)),
+        fixture.queue.admission.send_hand_over(
+            fixture.session_id,
+            target,
+            Arc::clone(&brief),
+            None,
+        ),
     )
     .await
     .expect("the start answers")

@@ -32,7 +32,9 @@ impl ProviderSessions {
         lead: SessionLead,
         provider_account_id: ProviderAccountId,
         hand_over: bool,
+        recovery: Option<&super::hand_over::RecoveryHandOver>,
     ) -> Result<(), ProviderSessionError> {
+        let recovery = recovery.map(|claim| (claim, lead.clone()));
         let agent_id = lead.agent_id;
         let (agent, unpicked) = self
             .deps
@@ -142,6 +144,11 @@ impl ProviderSessions {
             let observed = driver.observed_binding_for(&session_id, model.as_str());
             self.record_first_binding(session_id, target, unpicked, resolved, observed, input)
                 .await
+                .inspect_err(|_| self.deps.binding_cursors.forget_binding(&binding_id))
+        } else if let Some((claim, lead)) = recovery {
+            self.record_recovery_destination(session_id, &lead, claim, input)
+                .await
+                .map(|()| None)
                 .inspect_err(|_| self.deps.binding_cursors.forget_binding(&binding_id))
         } else {
             self.deps

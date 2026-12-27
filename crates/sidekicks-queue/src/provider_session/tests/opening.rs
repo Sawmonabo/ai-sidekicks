@@ -332,7 +332,7 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
                 .open(
                     opening.session_id,
                     opening.run_id,
-                    Some(OpeningTarget::HandOver(&target)),
+                    Some(OpeningTarget::HandOver(&target, None)),
                 )
                 .boxed(),
         )
@@ -430,7 +430,7 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
             .open(
                 opening.session_id,
                 opening.run_id,
-                Some(OpeningTarget::HandOver(&target)),
+                Some(OpeningTarget::HandOver(&target, None)),
             )
             .boxed(),
     )

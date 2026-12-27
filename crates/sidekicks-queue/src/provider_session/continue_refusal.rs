@@ -29,7 +29,7 @@ impl ProviderSessions {
             && let Some(ProviderSessionError::Driver(driver)) = failed.resume_refusal()
         {
             let target = match opening {
-                Some(OpeningTarget::HandOver(_)) => RecoveryTarget::SwitchDestination,
+                Some(OpeningTarget::HandOver(..)) => RecoveryTarget::SwitchDestination,
                 Some(OpeningTarget::Admitted(_)) | None => RecoveryTarget::Lead,
             };
             self.post_open_action(session_id, driver, target, origin)

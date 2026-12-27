@@ -1,14 +1,13 @@
 //! One answer, serialized against another resume or answer and guarded in the write itself.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::{
-    AgentRunControlResponse, AgentRunRecoveryRequestedPayload, AgentRunRecoveryResolvedPayload,
-    RunRecoveryChoice, RunRecoveryQuestion,
+    AgentRunControlResponse, AgentRunRecoveryRequestedPayload, RunRecoveryChoice,
+    RunRecoveryQuestion,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
@@ -17,15 +16,15 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_session::run::engine::undo::{RollbackCheckError, RollbackCompanions};
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_through, safe_run_version};
+use sidekicks_session::run::recovery::RecoveryRequest;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, run_statement};
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
-use super::history::RECOVERY_EVENT_TYPES;
-use super::{OpenQuestion, RecoveryDecisionError, RecoveryDecisions};
+use super::{ComparedRun, OpenQuestion, RecoveryDecisionError, RecoveryDecisions};
 
 /// The open question and its run, held until the provider act and the durable answer finish.
 pub struct RunRecoveryAnswer<'a> {
@@ -144,44 +143,22 @@ impl RunRecoveryAnswer<'_> {
         &self.question.payload
     }
 
-    /// The same undo key on every retry of this question, including across daemon restarts.
-    pub fn undo_key(&self) -> ClientUuid {
-        ClientUuid::new(self.question.id.clone()).expect("the session appender mints UUIDs")
+    /// Original event identity for an interrupted undo or hand-over.
+    pub fn request(&self) -> RecoveryRequest {
+        RecoveryRequest {
+            session_id: self.question.payload.session_id,
+            run_id: self.question.payload.run_id,
+            sequence: self.question.sequence,
+            id: ClientUuid::new(self.question.id.clone())
+                .expect("the session appender mints UUIDs"),
+        }
     }
 
-    // The run may have been interrupted by the undo before the cut. It is the unanswered event,
-    // not the run version, that must still be current in the rollback's transaction.
     fn settlement(&self) -> Result<RunWriteCompanions, RecoveryDecisionError> {
-        let session_id = self.question.payload.session_id;
-        let run_id = self.question.payload.run_id;
+        let request = self.request();
         let mut write = RunWriteCompanions::default();
-        write.statements.push(WriteStatement {
-            sql: Cow::Borrowed(
-                "SELECT 1 FROM session_events AS question
-                 WHERE question.session_id = ? AND question.run_id = ? AND question.sequence = ?
-                   AND question.id = ? AND question.type = ? AND NOT EXISTS (
-                     SELECT 1 FROM session_events AS later
-                      WHERE later.run_id = question.run_id AND later.sequence > question.sequence
-                        AND later.type IN (question.type, ?))",
-            ),
-            bindings: StatementBindings::Positional(vec![
-                session_id.text().as_str().to_owned().into(),
-                run_id.text().as_str().to_owned().into(),
-                self.question.sequence.into(),
-                self.question.id.clone().into(),
-                RECOVERY_EVENT_TYPES[0].to_owned().into(),
-                RECOVERY_EVENT_TYPES[1].to_owned().into(),
-            ]),
-            expected_row_count: Some(1),
-        });
-        write.preceding_events.push(SessionEventDraft::of_session(
-            session_id,
-            &SessionEvent::AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload {
-                session_id,
-                run_id,
-                choice: self.choice,
-            }),
-        )?);
+        write.statements.push(request.guard());
+        write.preceding_events.push(request.resolved(self.choice)?);
         Ok(write)
     }
 
@@ -213,9 +190,6 @@ impl RunRecoveryAnswer<'_> {
                 .resolve_terminal(providers, &self.question, self.choice, self.settlement()?)
                 .await;
         }
-        let Some(live) = &self.live else {
-            return Ok(());
-        };
         let hand_over = self.choice == RunRecoveryChoice::HandOver;
         let mut write = self.settlement()?;
         if hand_over {
@@ -223,10 +197,15 @@ impl RunRecoveryAnswer<'_> {
             write.preceding_events.clear();
         }
         let session_id = self.question.payload.session_id;
-        if self.choice == RunRecoveryChoice::KeepProvider {
+        let comparison = if hand_over || self.choice == RunRecoveryChoice::KeepProvider {
+            let run = match &self.live {
+                Some(live) => ComparedRun::Live(live),
+                None if hand_over => ComparedRun::InterruptedLead(&self.question),
+                None => return Err(RecoveryDecisionError::Stale),
+            };
             let (provider, params, prefix) = self
                 .service
-                .record_params(live, Some(&self.question))
+                .record_params(run, Some(&self.question))
                 .await?
                 .ok_or(RecoveryDecisionError::Stale)?;
             let driver = providers
@@ -239,6 +218,16 @@ impl RunRecoveryAnswer<'_> {
             if outcome.question.as_ref() != Some(&self.question.payload.question) {
                 return Err(RecoveryDecisionError::Stale);
             }
+            Some((provider, params, outcome))
+        } else {
+            None
+        };
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        if let Some((provider, params, outcome)) = comparison
+            && !hand_over
+        {
             let resolved = write
                 .preceding_events
                 .pop()
@@ -301,32 +290,8 @@ impl RunRecoveryAnswer<'_> {
         Ok(())
     }
 
-    /// Records the hand-over once the new conversation has accepted its brief.
-    pub async fn hand_over_sent(&self) -> Result<(), RecoveryDecisionError> {
-        let mut write = self.settlement()?;
-        let event = write
-            .preceding_events
-            .pop()
-            .expect("the settlement carries its answer");
-        self.service
-            .appender
-            .append(
-                event,
-                SessionEventLinkage {
-                    transactional_prelude: write.statements,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await?;
-        self.service.status.mark_run_settled(
-            &self.question.payload.session_id,
-            &self.question.payload.run_id,
-        );
-        Ok(())
-    }
-
-    /// Release recovery only when the cut's transaction settled this question.
-    pub fn undo_committed(self) {
+    /// Release recovery after the cut or hand-over committed this answer.
+    pub fn committed(&self) {
         self.service.status.mark_run_settled(
             &self.question.payload.session_id,
             &self.question.payload.run_id,

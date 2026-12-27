@@ -17,6 +17,7 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_queue::admission::QueueAdmission;
+use sidekicks_queue::provider_session::hand_over::RecoveryHandOver;
 use sidekicks_queue::service::undo::order::UndoService;
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
@@ -82,22 +83,60 @@ impl RunRecovery {
                 return self.undo_to_agreed(answer, device, consent).await;
             }
             RunRecoveryChoice::HandOver => {
-                let session_id = answer.question().session_id;
-                let (target, brief) = self
-                    .switches
-                    .recovery_brief(answer.question())
+                let position = answer.request();
+                let session_id = position.session_id;
+                let original = serde_json::to_value((&request, &device)).map_err(failed)?;
+                let digest = digest_canonical_json(&original).map_err(failed)?;
+                let sessions = &self.switches.sessions;
+                if sessions
+                    .reconcile_hand_over(session_id, Some((&position, &digest)))
                     .await
-                    .map_err(failed)?;
-                answer
-                    .settle(&self.switches.providers)
-                    .await
-                    .map_err(refusal)?;
-                let delivered = self
-                    .admission
-                    .send_hand_over(session_id, target, brief)
-                    .await
-                    .map_err(failed)?;
-                delivered.settled(answer.hand_over_sent().await.map_err(refusal), failed)?;
+                    .map_err(failed)?
+                    .is_none()
+                {
+                    let prepared = self
+                        .switches
+                        .recovery_brief(answer.question())
+                        .await
+                        .map_err(failed)?;
+                    answer
+                        .settle(&self.switches.providers)
+                        .await
+                        .map_err(refusal)?;
+                    let claim = RecoveryHandOver {
+                        request: position.clone(),
+                        digest: digest.clone(),
+                        source: prepared.source,
+                    };
+                    let delivery = self
+                        .admission
+                        .send_hand_over(session_id, prepared.target, prepared.brief, Some(claim))
+                        .await;
+                    match delivery {
+                        Ok(delivered) => delivered.settled(
+                            sessions
+                                .hand_over_sent(&position, &digest)
+                                .await
+                                .map_err(failed),
+                            failed,
+                        )?,
+                        Err(error) => {
+                            if sessions
+                                .reconcile_hand_over(session_id, Some((&position, &digest)))
+                                .await
+                                .map_err(failed)?
+                                .is_none()
+                            {
+                                return Err(failed(error));
+                            }
+                            tracing::warn!(
+                                error = &*error as &(dyn Error + 'static),
+                                "the provider received the recovery brief but its run could not start"
+                            );
+                        }
+                    }
+                }
+                answer.committed();
             }
             RunRecoveryChoice::KeepProvider | RunRecoveryChoice::ContinueProvider => {
                 answer
@@ -145,7 +184,7 @@ impl RunRecovery {
             .await
             .map_err(failed)?;
         let reviewed =
-            serde_json::to_value((answer.undo_key(), &target, &preview)).map_err(failed)?;
+            serde_json::to_value((answer.request().id, &target, &preview)).map_err(failed)?;
         Ok(AgentRunRecoveryPreviewResponse {
             target,
             preview,
@@ -176,7 +215,7 @@ impl RunRecovery {
                     session_id: answer.question().session_id,
                     target: review.target,
                     scope: SessionRestoreScope::ConversationAndFiles,
-                    client_idempotency_key: answer.undo_key(),
+                    client_idempotency_key: answer.request().id,
                     include_also_changed: if consent.include_also_changed {
                         preview.also_changed_by
                     } else {
@@ -204,7 +243,7 @@ impl RunRecovery {
             && restored.has_conversation()
         {
             // The cut and resolution committed together, even if the file half failed.
-            answer.undo_committed();
+            answer.committed();
         }
         Ok(AgentRunRecoveryResolveResponse::Undo {
             result: Box::new(result),

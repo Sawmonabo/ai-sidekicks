@@ -56,6 +56,7 @@ impl StartupRecovery {
         &self,
         session_id: SessionId,
         is_under_stop: bool,
+        hand_over: bool,
         interrupted: Option<&[InterruptedRequest]>,
         tally: &mut PassTally,
         stop: &CancellationToken,
@@ -69,6 +70,25 @@ impl StartupRecovery {
             .restart_settle
             .settle_interrupted(session_id, interrupted, None)
             .await?;
+        if hand_over && !is_under_stop {
+            // Do not let a resume displace the only binding that can prove delivery.
+            match self
+                .deps
+                .provider_sessions
+                .reconcile_hand_over(session_id, None)
+                .await
+            {
+                Ok(Some(run_id)) => status.mark_run_settled(&session_id, &run_id),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        error=&*error as &(dyn Error+'static),
+                        "the original recovery question still needs confirmation"
+                    );
+                }
+            }
+        }
         let resume = self
             .resume_session(session_id, is_under_stop, tally, stop)
             .await?;

@@ -110,6 +110,11 @@ pub enum RecoveryDecisionError {
     Stale,
 }
 
+enum ComparedRun<'a> {
+    Live(&'a LiveRun),
+    InterruptedLead(&'a OpenQuestion),
+}
+
 struct OpenQuestion {
     sequence: i64,
     id: String,
@@ -196,12 +201,18 @@ impl RecoveryDecisions {
     // even when its parent's runtime binding carried it.
     async fn record_params(
         &self,
-        live: &LiveRun,
+        run: ComparedRun<'_>,
         open: Option<&OpenQuestion>,
     ) -> Result<Option<(ProviderId, ReadRecordParams, RecoveryPrefix)>, RecoveryDecisionError> {
-        let session_id = live.run.session_id;
-        let run_id = live.run_id;
-        let is_lead = live.is_lead();
+        let (session_id, run_id, is_lead, interrupted) = match run {
+            ComparedRun::Live(live) => (live.run.session_id, live.run_id, live.is_lead(), false),
+            ComparedRun::InterruptedLead(question) => (
+                question.payload.session_id,
+                question.payload.run_id,
+                true,
+                true,
+            ),
+        };
         let comparison = open.and_then(|open| open.comparison.clone());
         let expected = open.map(|open| open.payload.provider.clone());
         let status = Arc::clone(&self.status);
@@ -214,12 +225,24 @@ impl RecoveryDecisions {
                     return Err(RecoveryDecisionError::Stale);
                 }
                 let runs = RunStateReader::new(reader);
-                let Some(resumed) = runs
-                    .list_live_run_resumes(&session_id)?
-                    .into_iter()
-                    .find(|run| run.run_id == run_id && !run.is_stopping)
-                else {
-                    return Ok(None);
+                let subagent_id = if interrupted {
+                    if !runs.read_run_parentage(&run_id)?.is_some_and(|row| {
+                        row.session_id == session_id
+                            && row.state == RunState::Interrupted
+                            && row.parent_run_id.is_none()
+                    }) {
+                        return Err(RecoveryDecisionError::Stale);
+                    }
+                    None
+                } else {
+                    let Some(resumed) = runs
+                        .list_live_run_resumes(&session_id)?
+                        .into_iter()
+                        .find(|run| run.run_id == run_id && !run.is_stopping)
+                    else {
+                        return Ok(None);
+                    };
+                    resumed.subagent_id
                 };
                 let (mut anchors, prefix) = read_conversation_anchors(
                     reader,
@@ -258,7 +281,7 @@ impl RecoveryDecisions {
                         run_id,
                         agent_id,
                         binding_id: bound.binding_id,
-                        subagent_id: resumed.subagent_id,
+                        subagent_id,
                         anchors: anchors.into(),
                     },
                     prefix,
@@ -352,7 +375,9 @@ impl RecoveryDecisions {
         let session_id = live.run.session_id;
         let _hold = self.runs.acquire(run_id).await;
         let open = self.open_question(session_id, run_id).await?;
-        let Some((provider, params, prefix)) = self.record_params(live, open.as_ref()).await?
+        let Some((provider, params, prefix)) = self
+            .record_params(ComparedRun::Live(live), open.as_ref())
+            .await?
         else {
             return Ok(false);
         };

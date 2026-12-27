@@ -37,8 +37,9 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
-use sidekicks_recovery::divergence::history::{RECOVERY_EVENT_TYPES, open_questions};
+use sidekicks_recovery::divergence::history::open_questions;
 use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::recovery::RECOVERY_EVENT_TYPES;
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
 };

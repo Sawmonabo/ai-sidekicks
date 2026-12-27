@@ -92,11 +92,11 @@ mod receipt_sessions;
 mod session;
 
 /// The statements the pass's own reads run: the failed passes since the last that succeeded, and
-/// the eight every-session listings of what the restart left (the live runs, which the settle at
+/// the nine every-session listings of what the restart left (the live runs, which the settle at
 /// the person's stop of the service reads too, the pending retries, the ended runs with an open
 /// turn, with an unresolved intervention, with a pending ask and with an open choice, the held
-/// plans, and the sessions holding background calls).
-pub const STARTUP_RECOVERY_STATEMENT_CAPACITY: usize = 9;
+/// plans, pending recovery briefs and the sessions holding background calls).
+pub const STARTUP_RECOVERY_STATEMENT_CAPACITY: usize = 10;
 
 // The failed passes since the last one that succeeded, read from the service's own session.
 static COUNT_FAILURES_SINCE_SUCCESS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -221,6 +221,8 @@ struct PassListing {
     current: BTreeSet<SessionId>,
     // Of those, the ones with a run still live past its queue, which refuse calls until settled.
     current_listed: BTreeSet<SessionId>,
+    // The opening receipts to check before resuming these destinations.
+    hand_overs: BTreeSet<SessionId>,
     // Exact rows at the startup barrier. A session without a live run can accept calls
     // before we reach it, and those new requests belong to the new daemon.
     interrupted: BTreeMap<SessionId, Vec<InterruptedRequest>>,
@@ -378,7 +380,14 @@ impl StartupRecovery {
                 .get(&session_id)
                 .map_or(&[][..], Vec::as_slice);
             let ending = self
-                .settle_session(session_id, is_under_stop, Some(requests), tally, stop)
+                .settle_session(
+                    session_id,
+                    is_under_stop,
+                    listing.hand_overs.contains(&session_id),
+                    Some(requests),
+                    tally,
+                    stop,
+                )
                 .await?;
             if is_under_stop {
                 stopped.push((session_id, ending));
@@ -404,7 +413,15 @@ impl StartupRecovery {
             }
             let is_under_stop = is_named(&session_id);
             let ending = self
-                .settle_session(session_id, is_under_stop, None, tally, stop)
+                .settle_session(
+                    session_id,
+                    is_under_stop,
+                    // The pending destination's run may have been missing until this rebuild.
+                    true,
+                    None,
+                    tally,
+                    stop,
+                )
                 .await?;
             if is_under_stop {
                 stopped.push((session_id, ending));
@@ -746,7 +763,7 @@ fn count_failures_since_success(reader: &Connection) -> rusqlite::Result<u64> {
 fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassListing> {
     let runs = RunStateReader::new(reader);
     let live_runs = runs.list_live_runs(None)?;
-    let listed: BTreeSet<SessionId> = live_runs
+    let mut listed: BTreeSet<SessionId> = live_runs
         .iter()
         .filter(|live_run| live_run.run.state != RunState::Queued)
         .map(|live_run| live_run.run.session_id)
@@ -755,6 +772,12 @@ fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassLis
         .iter()
         .map(|live_run| live_run.run.session_id)
         .collect();
+    let hand_overs: BTreeSet<_> =
+        sidekicks_queue::provider_session::hand_over::pending_sessions(reader)?
+            .into_iter()
+            .collect();
+    listed.extend(hand_overs.iter().copied());
+    sessions.extend(hand_overs.iter().copied());
     let mut interrupted: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for request in read_interrupted_requests(reader, None)? {
         sessions.insert(request.session_id);
@@ -779,6 +802,7 @@ fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassLis
     Ok(PassListing {
         current: sessions,
         current_listed: listed,
+        hand_overs,
         interrupted,
         ..PassListing::default()
     })

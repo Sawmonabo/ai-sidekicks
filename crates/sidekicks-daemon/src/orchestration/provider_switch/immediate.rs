@@ -91,6 +91,7 @@ impl ProviderSwitches {
                     hand_over.row.session_id,
                     hand_over.target.clone(),
                     Arc::clone(&hand_over.brief),
+                    None,
                 )
                 .await;
             let delivered = match sent {

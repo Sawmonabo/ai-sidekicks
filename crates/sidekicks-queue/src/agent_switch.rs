@@ -25,6 +25,7 @@ use sidekicks_provider::port::run_host::RunHostError;
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::recovery::RecoveryRequest;
 use sidekicks_session::run::start_request::{AfterDelivery, DaemonStopRefusal};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -35,6 +36,7 @@ use crate::delivery::QueueDelivery;
 use crate::error::QueueError;
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::provider_session::hand_over::RecoveryHandOver;
 
 /// A lead and the account its next process will run on, resolved before a move commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,6 +193,7 @@ struct OpeningGateway {
     sessions: Arc<ProviderSessions>,
     // Keep the exact attempt until the provider confirms whether it landed.
     params: Mutex<StartRunParams>,
+    recovery: Option<RecoveryRequest>,
 }
 
 /// Resolve after opening the destination. A retry after an unanswered send must
@@ -239,24 +242,7 @@ impl OpeningGateway {
                 params.opening.message_id,
             )
         };
-        let found = self
-            .driver
-            .find_taken_messages(FindTakenMessagesParams {
-                session_id,
-                run_id: Some(run_id),
-                message_ids: vec![id],
-            })
-            .await?;
-        match found.taken.as_slice() {
-            [taken] if *taken == id => Ok(true),
-            [] if found.unreadable.is_empty() => Ok(false),
-            [] => Err(DriverError::Internal(
-                "The provider could not confirm delivery.".into(),
-            )),
-            _ => Err(DriverError::Internal(
-                "The provider returned a receipt for another message.".into(),
-            )),
-        }
+        opening_received(self.driver.as_ref(), session_id, run_id, id).await
     }
 
     fn sent(&self) -> OpeningAnswer {
@@ -266,6 +252,33 @@ impl OpeningGateway {
                 .as_ref()
                 .and_then(RunDelivery::sent),
         )
+    }
+}
+
+/// Confirm the exact physical message or distinguish an authoritative absence
+/// from a provider record that cannot settle the send.
+pub(crate) async fn opening_received(
+    driver: &dyn ProviderDriver,
+    session_id: SessionId,
+    run_id: RunId,
+    id: QueueItemId,
+) -> Result<bool, DriverError> {
+    let found = driver
+        .find_taken_messages(FindTakenMessagesParams {
+            session_id,
+            run_id: Some(run_id),
+            message_ids: vec![id],
+        })
+        .await?;
+    match found.taken.as_slice() {
+        [taken] if *taken == id => Ok(true),
+        [] if found.unreadable.is_empty() => Ok(false),
+        [] => Err(DriverError::Internal(
+            "The provider could not confirm delivery.".into(),
+        )),
+        _ => Err(DriverError::Internal(
+            "The provider returned a receipt for another message.".into(),
+        )),
     }
 }
 
@@ -284,13 +297,35 @@ impl BriefTargetGateway for OpeningGateway {
                 Err(error) => return BriefSendOutcome::NotSent(Arc::new(error)),
             };
             params.origin = turn.brief.origin;
+            let binding = params.opening.binding_id.clone();
+            if let Some(request) = &self.recovery
+                && let Err(error) = self
+                    .sessions
+                    .hand_over_dispatch(request, &binding, true)
+                    .await
+            {
+                return BriefSendOutcome::NotSent(Arc::from(error));
+            }
             match self.driver.start_run(params).await {
                 Ok(()) => BriefSendOutcome::Sent,
                 Err(error @ DriverError::Unanswered(_)) => BriefSendOutcome::Uncertain {
                     cause: Arc::new(error),
                     retry_if_absent: !self.is_seed,
                 },
-                Err(error) => BriefSendOutcome::NotSent(Arc::new(error)),
+                Err(error) => {
+                    if let Some(request) = &self.recovery
+                        && let Err(failure) = self
+                            .sessions
+                            .hand_over_dispatch(request, &binding, false)
+                            .await
+                    {
+                        tracing::warn!(
+                            error = &*failure as &(dyn Error + 'static),
+                            "could not record refusal of the recovery brief"
+                        );
+                    }
+                    BriefSendOutcome::NotSent(Arc::new(error))
+                }
             }
         }
         .boxed()
@@ -298,6 +333,14 @@ impl BriefTargetGateway for OpeningGateway {
 
     fn find_brief(&self, _turn: &BriefTurn) -> BoxFuture<'_, Result<bool, BriefSendError>> {
         async move {
+            if let Some(request) = &self.recovery {
+                let binding = lock(&self.params).opening.binding_id.clone();
+                return self
+                    .sessions
+                    .hand_over_received(request, &binding)
+                    .await
+                    .map_err(BriefSendError::from);
+            }
             self.received()
                 .await
                 .map_err(|error| Arc::new(error) as BriefSendError)
@@ -316,6 +359,7 @@ pub(crate) async fn send_opening(
     sessions: Arc<ProviderSessions>,
     params: StartRunParams,
     is_seed: bool,
+    recovery: Option<&RecoveryHandOver>,
 ) -> Result<OpeningAnswer, QueueError> {
     let Some(brief) = brief else {
         let message = matches!(params.opening.item, RunOpeningItem::Message { .. });
@@ -325,6 +369,7 @@ pub(crate) async fn send_opening(
             driver,
             sessions,
             params: Mutex::new(params),
+            recovery: None,
         };
         for attempt in 0..=1 {
             let input = gateway.attempt().await?;
@@ -362,6 +407,7 @@ pub(crate) async fn send_opening(
         driver,
         sessions,
         params: Mutex::new(params),
+        recovery: recovery.map(|claim| claim.request.clone()),
     });
     let coordinator = BriefDeliveryCoordinator::new(gateway.clone());
     let target = coordinator.establish_target(&destination);

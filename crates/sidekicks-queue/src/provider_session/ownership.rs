@@ -52,6 +52,9 @@ impl ProviderSessions {
         leg: &RuntimeBinding,
         read: WriterRead,
     ) -> Result<ConversationWriter, ProviderSessionError> {
+        if self.hand_over_pending(session_id).await? {
+            return Ok(ConversationWriter::Diverged);
+        }
         let driver = self.deps.providers.lookup(&leg.provider_name)?;
         let writer = driver.conversation_writer(session_id, leg, read).await;
         if writer != ConversationWriter::Available

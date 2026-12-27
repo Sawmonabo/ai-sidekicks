@@ -29,6 +29,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::record_readers::filter_non_empty;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::{Instant, timeout_at};
 
@@ -603,16 +604,36 @@ impl CodexDriver {
         &self,
         params: ReadRecordParams,
     ) -> Result<RecordReading, DriverError> {
-        let inbound = self.sessions.slots.require_live(params.session_id)?;
-        let helper = params.subagent_id.as_ref().map(|id| id.as_str().to_owned());
-        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-            thread_id: helper.clone(),
-            reply,
-        })
-        .await?;
+        let session_id = params.session_id;
+        let (connection, thread_id) = if params.subagent_id.is_none()
+            && self.sessions.slots.describe_holder(session_id).is_none()
+        {
+            // A failed hand-over has already closed the interrupted lead. Recheck
+            // that exact conversation without adopting a turn or waking its helpers.
+            let leg = self
+                .read_session_leg(session_id)
+                .await?
+                .filter(|leg| leg.id == params.binding_id && leg.run_id == params.run_id)
+                .ok_or_else(|| no_live_session_refusal(session_id))?;
+            let (service, id) = self
+                .stored_conversation(session_id, leg)
+                .await?
+                .ok_or_else(|| no_live_session_refusal(session_id))?;
+            self.sessions.slots.check_free(session_id)?;
+            (service.connection()?, id)
+        } else {
+            let inbound = self.sessions.slots.require_live(session_id)?;
+            let helper = params.subagent_id.as_ref().map(|id| id.as_str().to_owned());
+            let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id: helper.clone(),
+                reply,
+            })
+            .await?;
+            (reading.connection?, helper.unwrap_or(reading.thread_id))
+        };
         read_codex_record_after(
-            &*reading.connection?,
-            helper.as_deref().unwrap_or(&reading.thread_id),
+            &connection,
+            &thread_id,
             params,
             &self.shell_lines,
             &self.shells.snapshot().line_shells,
@@ -632,6 +653,14 @@ impl CodexDriver {
         let Some(leg) = self.read_session_leg(session_id).await? else {
             return Ok(None);
         };
+        self.stored_conversation(session_id, leg).await
+    }
+
+    async fn stored_conversation(
+        &self,
+        session_id: SessionId,
+        leg: RuntimeBinding,
+    ) -> Result<Option<(Arc<CodexService>, String)>, DriverError> {
         let Some(thread_id) = leg.resume_handle else {
             return Ok(None);
         };

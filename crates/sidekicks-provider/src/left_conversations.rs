@@ -295,7 +295,7 @@ struct StoredAccountIdInvalidError;
 /// The statement recording `conversation`, written after the update that stamped binding
 /// `binding_id` with `left_at`; it adds nothing when that update changed no row, so it expects no
 /// row count.
-pub(crate) fn compose_left_conversation_insert(
+pub fn compose_left_conversation_insert(
     binding_id: &RuntimeBindingId,
     left_at: &str,
     conversation: &LeftConversation,

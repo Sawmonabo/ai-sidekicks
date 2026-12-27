@@ -25,6 +25,7 @@ pub mod pause;
 pub mod projection;
 pub mod provider_choice;
 pub mod read;
+pub mod recovery;
 pub mod refusals;
 pub mod restart;
 pub(crate) mod schema;

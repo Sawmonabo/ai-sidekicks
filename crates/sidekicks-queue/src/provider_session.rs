@@ -76,6 +76,7 @@ pub mod controls;
 mod crash_loop_restart;
 mod create;
 pub mod errors;
+pub mod hand_over;
 pub mod held_run_continue;
 pub mod held_tool_calls;
 mod kept_turns;
@@ -91,8 +92,8 @@ pub mod test_opening;
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
 /// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
 /// of the helpers a relaunch re-attaches. Auto memory also reads the switch, every binding of
-/// the session’s runs and the conversations it left.
-pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 11 + HELPER_REATTACH_STATEMENT_CAPACITY;
+/// the session’s runs and the conversations it left. Writer checks include pending recovery briefs.
+pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 12 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// A brief can open on a destination before the lead's binding changes.
 #[derive(Clone, Copy)]
@@ -100,7 +101,7 @@ pub(crate) enum OpeningTarget<'a> {
     /// The lead and payer admitted for the run.
     Admitted(&'a RunTarget),
     /// A switch or recovery that must deliver its brief on this destination.
-    HandOver(&'a RunTarget),
+    HandOver(&'a RunTarget, Option<&'a hand_over::RecoveryHandOver>),
 }
 
 /// Composes a session's opening from its lead, on the account given, which its create carries,
@@ -295,10 +296,10 @@ impl ProviderSessions {
         run_id: RunId,
         opening: Option<OpeningTarget<'_>>,
     ) -> Result<(), ProviderSessionError> {
-        let (target, hand_over) = match opening {
-            Some(OpeningTarget::Admitted(target)) => (Some(target), false),
-            Some(OpeningTarget::HandOver(target)) => (Some(target), true),
-            None => (None, false),
+        let (target, hand_over, recovery) = match opening {
+            Some(OpeningTarget::Admitted(target)) => (Some(target), false, None),
+            Some(OpeningTarget::HandOver(target, recovery)) => (Some(target), true, recovery),
+            None => (None, false, None),
         };
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
@@ -316,6 +317,29 @@ impl ProviderSessions {
             let provider = &lead.binding.provider_name;
             let opened_provider = self.opened_provider(session_id);
             let is_fresh = target.is_some_and(|target| target.is_fresh);
+            if let Some(claim) = recovery {
+                let driver = self.deps.providers.lookup(provider)?;
+                let source = &claim.source;
+                let (current, leg) = self
+                    .read_resume_source(session_id, None)
+                    .await?
+                    .ok_or(ProviderSessionError::NoConversation { session_id })?;
+                if !is_fresh
+                    || current != lead
+                    || leg.id != source.id
+                    || leg.resume_handle != source.resume_handle
+                    || leg.spawn_config.provider_account_id
+                        != source.spawn_config.provider_account_id
+                    || driver
+                        .conversation_home(&leg)
+                        .is_none_or(|home| driver.conversation_home(source).as_ref() != Some(&home))
+                    || opened_provider
+                        .as_ref()
+                        .is_some_and(|opened| opened != provider)
+                {
+                    return Err(ProviderSessionError::NoConversation { session_id });
+                }
+            }
             if hand_over && is_fresh {
                 // The recovery answer already compared the original record under
                 // its run lock. A new conversation cannot inherit that record.
@@ -381,7 +405,7 @@ impl ProviderSessions {
                     .await?;
                 self.bind_run(&hold, run_id, target).await?;
             } else {
-                self.create(session_id, run_id, lead, account, hand_over)
+                self.create(session_id, run_id, lead, account, hand_over, recovery)
                     .await?;
             }
             return Ok(());

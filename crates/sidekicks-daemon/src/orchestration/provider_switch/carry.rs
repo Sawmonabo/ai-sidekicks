@@ -15,6 +15,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::AgentRunRecoveryRequestedPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::ExportHandoverBriefParams;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, mint_runtime_binding_id};
 use sidekicks_queue::agent_switch::{
@@ -23,7 +24,7 @@ use sidekicks_queue::agent_switch::{
 use sidekicks_session::agents::hand_over::store_hand_over_brief;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, switch_failed_after};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
-use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -40,13 +41,24 @@ pub(crate) struct PendingHandOver {
     pub(super) brief: Arc<ComposedBrief>,
 }
 
+/// Keep the original agent on the same binding until the first delivery has settled.
+pub(crate) struct RecoveryBrief<'a> {
+    /// The original conversation, still guarded when the destination opens.
+    pub(crate) source: RuntimeBinding,
+    /// A fresh conversation on the original payer.
+    pub(crate) target: RunTarget,
+    /// The brief read from the original.
+    pub(crate) brief: Arc<ComposedBrief>,
+    _hold: KeyHold<'a, AgentId>,
+}
+
 impl ProviderSwitches {
     /// Prepares the same brief as a provider move, keeping the agent's current account. The
     /// incomplete conversation must never be resumed as the destination of this hand-over.
     pub(crate) async fn recovery_brief(
         &self,
         question: &AgentRunRecoveryRequestedPayload,
-    ) -> Result<(RunTarget, Arc<ComposedBrief>), Box<dyn Error + Send + Sync>> {
+    ) -> Result<RecoveryBrief<'_>, Box<dyn Error + Send + Sync>> {
         let session_id = question.session_id;
         let run_id = question.run_id;
         let row = self
@@ -57,10 +69,22 @@ impl ProviderSwitches {
                 )
             })
             .await?;
+        // A provider move can itself encounter recovery while holding this lock.
+        let hold = self
+            .locks
+            .try_acquire(row.agent_id)
+            .map_err(|_| "A provider change is already in progress.")?;
+        if row.pending_switch.is_some() || self.read_row(row.agent_id).await? != row {
+            return Err("The lead changed during recovery.".into());
+        }
         let (previous, account) = self.landing(&row, &row.binding).await?;
         let previous = previous
-            .filter(|_| row.binding.provider_name == question.provider)
+            .filter(|leg| leg.run_id == run_id && row.binding.provider_name == question.provider)
             .ok_or("the agent no longer has the conversation awaiting recovery")?;
+        self.providers
+            .lookup(&question.provider)?
+            .require_leg_writer(session_id, &previous, WriterRead::Current)
+            .await?;
         let window = row.binding.larger_window.map_or(0, SafeInt::get);
         let target = RunTarget {
             is_fresh: true,
@@ -70,8 +94,13 @@ impl ProviderSwitches {
             },
             account,
         };
-        let brief = self.compose_brief(&row, previous, &target, window).await?;
-        Ok((target, Arc::new(brief)))
+        let brief = self.compose_brief(&row, &previous, &target, window).await?;
+        Ok(RecoveryBrief {
+            _hold: hold,
+            source: previous,
+            target,
+            brief: Arc::new(brief),
+        })
     }
 
     /// Exports the old conversation once. Failure clears only this pending switch.
@@ -83,7 +112,7 @@ impl ProviderSwitches {
         target: RunTarget,
         window: u64,
     ) -> Result<SwitchSettlement, ProviderSwitchError> {
-        let brief = self.compose_brief(&row, previous, &target, window).await;
+        let brief = self.compose_brief(&row, &previous, &target, window).await;
         match brief {
             Ok(brief) => Ok(SwitchSettlement::Brief(Box::new(PendingHandOver {
                 row,
@@ -108,7 +137,7 @@ impl ProviderSwitches {
     async fn compose_brief(
         &self,
         row: &AgentRow,
-        previous: RuntimeBinding,
+        previous: &RuntimeBinding,
         target: &RunTarget,
         window: u64,
     ) -> Result<ComposedBrief, Box<dyn Error + Send + Sync>> {
@@ -118,7 +147,7 @@ impl ProviderSwitches {
             .sessions
             .compose_resume(
                 session_id,
-                &previous,
+                previous,
                 mint_runtime_binding_id(),
                 SessionLead {
                     agent_id: row.agent_id,
@@ -142,7 +171,7 @@ impl ProviderSwitches {
             &self.transcripts,
             ExportHandoverBriefParams {
                 session_id,
-                binding_id: previous.id,
+                binding_id: previous.id.clone(),
                 resume: resume.params,
             },
             after,

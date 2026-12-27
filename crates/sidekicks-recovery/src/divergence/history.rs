@@ -4,17 +4,11 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_session::run::recovery::RECOVERY_EVENT_TYPES;
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, SessionLogReadError, readable_event_sql,
 };
-
-/// Stored questions and answers, in the order expected by the question reader.
-pub const RECOVERY_EVENT_TYPES: [&str; 2] = [
-    SessionEventType::AgentRunRecoveryRequested.as_str(),
-    SessionEventType::AgentRunRecoveryResolved.as_str(),
-];
 
 static OPEN_QUESTIONS: LazyLock<String> = LazyLock::new(|| {
     format!(
