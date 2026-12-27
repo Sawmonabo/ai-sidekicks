@@ -413,6 +413,7 @@ impl UndoStops {
                                 &start.run_id,
                                 tool_call_id.as_str(),
                                 read_bound,
+                                start.opening_sequence.map(i64::from),
                             )?,
                             None => None,
                         };

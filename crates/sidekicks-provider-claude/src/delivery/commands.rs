@@ -18,6 +18,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::command::running_set::COMMAND_CALLS_KEPT;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::running_command_publisher::{
@@ -48,10 +49,6 @@ pub(crate) const CLAUDE_TOOL_SERVER_TASK_TYPE: &str = "mcp_task";
 
 /// The `task_type` of a workflow's task.
 const CLAUDE_WORKFLOW_TASK_TYPE: &str = "local_workflow";
-
-/// How many started calls' lines are kept for the task each starts; a call's task follows it at
-/// once, so only the newest few are ever looked up.
-const CLAUDE_COMMAND_CALLS_KEPT: usize = 64;
 
 /// The members of a `task_*` or `background_tasks_changed` frame the rows read.
 #[derive(Deserialize)]
@@ -355,7 +352,7 @@ impl ClaudeCommandTasks {
                 .and_then(|input| input.command)
                 .filter(|command| !command.is_empty());
             if let Some(command) = command {
-                if self.calls.len() == CLAUDE_COMMAND_CALLS_KEPT {
+                if self.calls.len() == COMMAND_CALLS_KEPT {
                     self.calls.pop_front();
                 }
                 self.calls.push_back((call_id.to_owned(), command));

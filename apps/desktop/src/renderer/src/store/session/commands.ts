@@ -51,6 +51,7 @@ export function opensCommand(row: ProjectedTranscriptRow, command: RunningComman
   if (row.commandEnd) return row.commandEnd.outputId === command.outputId;
   return (
     command.toolCallId !== undefined &&
+    command.openingSequence === row.sequence &&
     row.kind === "run" &&
     row.superseded === undefined &&
     canOpenCommand(row) &&

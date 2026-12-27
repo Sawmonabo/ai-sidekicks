@@ -72,6 +72,7 @@ impl RunningCommandSets {
             return false;
         }
         let mut row = CommandRow::new(start, RowState::Foreground, output_id);
+        row.opening_sequence = commands.openings.take(&row.start);
         row.shell = Some(ShellJob {
             control,
             phase: Phase::Pending,

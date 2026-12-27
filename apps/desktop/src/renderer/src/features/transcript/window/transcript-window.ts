@@ -204,8 +204,6 @@ class WindowAccumulation {
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
-  // A file edit may reuse an id before the previous background command ends.
-  readonly #commandOpenings = new Map<string, number>();
   readonly #callByApproval = new Map<
     string,
     { position: number; requestEventId: string; needsNewCall: boolean }
@@ -585,8 +583,7 @@ class WindowAccumulation {
   #pairCommand(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
     if (
       row.kind !== "run" ||
-      (row.type !== TOOL_CALL_OPENING_EVENT_TYPE &&
-        row.type !== "agent.command.ended" &&
+      (row.type !== "agent.command.ended" &&
         row.type !== "agent.toolCall.completed" &&
         row.type !== "agent.toolCall.failed")
     )
@@ -594,24 +591,28 @@ class WindowAccumulation {
     const callId = transcriptToolCallIdOf(row.category, row.payload);
     if (callId === undefined) return row;
     const key = callKey(row, row.runId, callId);
-    if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
-      if (canOpenCommand(row)) this.#commandOpenings.set(key, this.#rows.length);
-      return row;
-    }
     const command = row.type === "agent.command.ended";
     const result = command ? undefined : (row.payload as unknown as ToolActivityPayload);
+    const commandEnd = command ? (row.payload as unknown as AgentCommandEndedPayload) : undefined;
     const position = command
-      ? this.#commandOpenings.get(key)
+      ? this.#sessionTools.commandPosition(key, commandEnd?.openingSequence)
       : this.#sessionTools.positionOf(key, result?.taskId);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
-    if (command && !canOpenCommand(opening)) return row;
+    if (
+      command &&
+      (opening.commandEnd !== undefined ||
+        !canOpenCommand(opening) ||
+        opening.kind !== "run" ||
+        opening.runId !== row.runId ||
+        opening.epoch !== row.epoch ||
+        transcriptToolCallIdOf(opening.category, opening.payload) !== callId)
+    )
+      return row;
 
     // A command can report its full output before or after the provider's shortened copy.
     // The body keeps its source id for a large read while the opening keeps its fold and place.
-    const ending = command
-      ? (row.payload as unknown as AgentCommandEndedPayload)
-      : opening.commandEnd;
+    const ending = commandEnd ?? opening.commandEnd;
     const prior = opening.toolResult;
     const payload = result ?? prior?.payload;
     const keepOutput =
@@ -635,7 +636,6 @@ class WindowAccumulation {
       },
       row,
     );
-    if (ending) this.#commandOpenings.delete(key);
     if (payload && ending) this.#sessionTools.forget(key, position);
     return opening.sessionTool
       ? { ...row, hasSessionOpening: true }

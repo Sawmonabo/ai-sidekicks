@@ -93,15 +93,27 @@ static SELECT_MESSAGE_MOVE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The latest opening wins: a provider may reuse a call's key after a cut.
+/// A command can outlive a second opening of the same provider id.
+#[derive(Clone, Copy)]
+pub(crate) enum CallOccurrence {
+    /// An ordinary tool update follows the newest opening in the run.
+    Latest,
+    /// Use the command's committed opening or require an unambiguous call.
+    Command(Option<i64>),
+}
+
+/// The session event position carried on a paired command's ending.
+pub(crate) const COMMAND_OPENING_SEQUENCE: &str = "openingSequence";
+
 static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT sequence, payload FROM session_events AS event
   WHERE session_id = @session_id AND type = @type AND sequence < @before_sequence
     AND run_id = @run_id AND {}
     AND json_extract(payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') = @tool_call_id
+    AND (@opening IS NULL OR sequence = @opening)
   ORDER BY sequence DESC
-  LIMIT 1",
+  LIMIT 2",
         readable_event_sql("event")
     )
 });
@@ -254,9 +266,15 @@ where
         run_id: &RunId,
         tool_call_id: &str,
         before_sequence: i64,
+        occurrence: CallOccurrence,
     ) -> Result<Option<EpochPosition>, TurnAttributionError> {
-        let Some((opening_sequence, payload)) =
-            self.read_tool_call_opening(session_id, run_id, tool_call_id, before_sequence)?
+        let Some((opening_sequence, payload)) = self.read_tool_call_opening(
+            session_id,
+            run_id,
+            tool_call_id,
+            before_sequence,
+            occurrence,
+        )?
         else {
             return Ok(None);
         };
@@ -268,17 +286,24 @@ where
         }
     }
 
-    /// The sequence of the run's newest `agent.toolCall.invoked` row of the call `tool_call_id`
-    /// before `before_sequence`, or `None` when no such call opened.
+    /// The command's opening before the read bound. If the command started without a
+    /// committed position, require a unique readable invocation of this call.
     pub fn read_tool_call_opening_sequence(
         &self,
         session_id: &SessionId,
         run_id: &RunId,
         tool_call_id: &str,
         before_sequence: i64,
+        opening_sequence: Option<i64>,
     ) -> Result<Option<i64>, TurnAttributionError> {
         Ok(self
-            .read_tool_call_opening(session_id, run_id, tool_call_id, before_sequence)?
+            .read_tool_call_opening(
+                session_id,
+                run_id,
+                tool_call_id,
+                before_sequence,
+                CallOccurrence::Command(opening_sequence),
+            )?
             .map(|(sequence, _payload)| sequence))
     }
 
@@ -290,23 +315,31 @@ where
         run_id: &RunId,
         tool_call_id: &str,
         before_sequence: i64,
+        occurrence: CallOccurrence,
     ) -> Result<Option<ToolCallOpening>, TurnAttributionError> {
         let read_bound = session_read_bound(&self.read_damaged_from_sequence, session_id, None);
-        Ok(self
-            .reader
-            .prepare_cached(&SELECT_TOOL_CALL_OPENING_SQL)?
-            .query_row(
-                named_params! {
-                    "@session_id": session_id.text().as_str(),
-                    "@type": TOOL_CALL_OPENING_EVENT_TYPE,
-                    "@run_id": run_id.text().as_str(),
-                    "@tool_call_id": tool_call_id,
-                    "@before_sequence": before_sequence,
-                    "@read_bound": read_bound,
-                },
-                |row| Ok((row.get::<_, i64>(0)?, json_object_column(row, 1)?)),
-            )
-            .optional()?)
+        let opening = match occurrence {
+            CallOccurrence::Latest => None,
+            CallOccurrence::Command(sequence) => sequence,
+        };
+        let mut statement = self.reader.prepare_cached(&SELECT_TOOL_CALL_OPENING_SQL)?;
+        let mut rows = statement.query(named_params! {
+            "@opening": opening,
+            "@session_id": session_id.text().as_str(),
+            "@type": TOOL_CALL_OPENING_EVENT_TYPE,
+            "@run_id": run_id.text().as_str(),
+            "@tool_call_id": tool_call_id,
+            "@before_sequence": before_sequence,
+            "@read_bound": read_bound,
+        })?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let found = (row.get(0)?, json_object_column(row, 1)?);
+        if matches!(occurrence, CallOccurrence::Command(None)) && rows.next()?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(found))
     }
 
     /// The newest move after `after_sequence` of the person's message whose queue item is
@@ -508,9 +541,8 @@ impl SessionTurnAttribution {
     }
 
     // The turn a row of the run belongs to. The call's result, its error or the provider's move of
-    // it to the background ends the call's held opening, and a later one of those, a background
-    // call's close among them, reads the opening from the log; a command's ending, the call's one
-    // other row, reads the held opening and leaves it held.
+    // it to the background releases the held opening. A command ending uses the original
+    // position in the log, leaving a later use of the same call id in the fold.
     fn source_of<DamagedFrom>(
         &self,
         reads: &RunTurnReads<'_, DamagedFrom>,
@@ -526,7 +558,20 @@ impl SessionTurnAttribution {
         let Some(tool_call_id) = tool_call_id else {
             return Ok(stamped_source.unwrap_or(fold.standing));
         };
-        let held = if TOOL_CALL_CLOSING_EVENT_TYPES.contains(&event.event_type.as_str()) {
+        let occurrence =
+            if event.event_type.as_str() == SessionEventType::AgentCommandEnded.as_str() {
+                CallOccurrence::Command(
+                    event
+                        .payload
+                        .get(COMMAND_OPENING_SEQUENCE)
+                        .and_then(|value| value.as_i64()),
+                )
+            } else {
+                CallOccurrence::Latest
+            };
+        let held = if matches!(occurrence, CallOccurrence::Command(_)) {
+            None
+        } else if TOOL_CALL_CLOSING_EVENT_TYPES.contains(&event.event_type.as_str()) {
             fold.opened_tool_calls.remove(tool_call_id)
         } else {
             fold.opened_tool_calls.get(tool_call_id).copied()
@@ -540,6 +585,7 @@ impl SessionTurnAttribution {
                 run_id,
                 tool_call_id,
                 i64::from(event.sequence),
+                occurrence,
             )?
             .unwrap_or(fold.standing))
     }

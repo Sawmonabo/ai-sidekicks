@@ -62,7 +62,7 @@ use crate::run::refusals::{RunRefusal, ended_run_refusal};
 use crate::run::session_posture::SessionPostureSource;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriter};
 use crate::run::superseded::read_superseded_turns_guarded;
-use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
+use crate::transcript::turn_attribution::{CallOccurrence, RunTurnReads, TurnAttributionError};
 
 mod continued_lead;
 mod ending;
@@ -736,16 +736,14 @@ impl RunEngine {
             .await
     }
 
-    /// Whether `run_id`'s latest tool call `tool_call_id` in `session_id`'s log opened in a turn
-    /// an undo superseded, its late row arriving on the binding `binding_id`. A call of a run no
-    /// undo cut, one that opened in a kept turn and one with no opening in the log are kept, and
-    /// so is one whose binding has no row, which only a purged session leaves. Fails as the reads
-    /// do.
+    /// Whether an undo superseded this opening. Keep rows without a readable opening
+    /// or binding. Fails as the reads do.
     pub(crate) async fn read_tool_call_opening_turn(
         &self,
         session_id: SessionId,
         run_id: RunId,
         tool_call_id: String,
+        occurrence: CallOccurrence,
         binding_id: RuntimeBindingId,
     ) -> Result<ToolCallOpeningTurn, RunEngineError> {
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
@@ -758,15 +756,20 @@ impl RunEngine {
                     &run_id,
                 )
                 .map_err(TurnAttributionError::from)?;
-                // A run no undo cut supersedes nothing, so its row is kept without the opening's
-                // read; the guard still refuses it once a cut lands before its append.
+                // Until the first undo the guarded write can skip the opening lookup.
                 let kept = ToolCallOpeningTurn::Kept { no_newer_rollback };
                 if turns.cuts.is_empty() {
                     return Ok(kept);
                 }
                 let log_end = session_read_bound(&*read_damaged_from_sequence, &session_id, None);
                 let Some(opening) = RunTurnReads::new(reader, &*read_damaged_from_sequence)
-                    .read_tool_call_opening_before(&session_id, &run_id, &tool_call_id, log_end)?
+                    .read_tool_call_opening_before(
+                        &session_id,
+                        &run_id,
+                        &tool_call_id,
+                        log_end,
+                        occurrence,
+                    )?
                 else {
                     return Ok(kept);
                 };

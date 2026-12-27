@@ -13,7 +13,7 @@ export function RunningCommandRow(props: RunningCommandProps): React.JSX.Element
   const { row } = props;
   const { command } = row;
   const inTranscript = "renderTranscript" in props;
-  const hasControls = inTranscript || command.toolCallId === undefined;
+  const hasControls = inTranscript || command.openingSequence === undefined;
   const subject = (inTranscript && props.argument) || command.name;
   const name = command.waitingInForeground ? subject : <BackgroundMark>{subject}</BackgroundMark>;
   const actions = (

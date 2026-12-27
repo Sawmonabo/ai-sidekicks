@@ -51,6 +51,7 @@ use crate::run::inbound::work::RunWork;
 use crate::run::provider_choice::ProviderChoiceResolver;
 use crate::run::refusals::RunRefusal;
 use crate::transcript::reasoning::split_reasoning_text;
+use crate::transcript::turn_attribution::CallOccurrence;
 use crate::waiting_changes::waiting_changes_change_statement;
 
 mod absorb;
@@ -118,11 +119,10 @@ struct PendingAppend {
     piece_of: Option<PieceDelivery>,
 }
 
-// A run's row that lands after its run, with the tool call whose opening decides whether an undo
-// took it: the call's own, or the one that started its command.
+// Undo applies to the original invocation, even for a command that outlived its run.
 struct AfterRunAppend {
     binding_id: RuntimeBindingId,
-    opening: Option<(RunId, String)>,
+    opening: Option<(RunId, String, CallOccurrence)>,
     session_id: SessionId,
     event: SessionEvent,
     content: Option<String>,
@@ -157,8 +157,7 @@ struct PieceDelivery {
 // The prelude statement that refuses a piece's write once its run and every turn of it ended.
 const PIECE_RUN_LIVE_GUARD_INDEX: usize = 0;
 
-// The prelude statement that refuses an after-run row's write once a rollback of its run lands
-// that the read of its opening's turn did not take.
+// Refuse an after-run write if a rollback landed after reading the opening.
 const AFTER_RUN_ROLLBACK_GUARD_INDEX: usize = 0;
 
 /// The prelude statement that refuses a usage row's write where its sighting is not its request's
@@ -320,16 +319,13 @@ impl RunInboundDispatch {
         })
     }
 
-    // Appends a run's row that lands after its run, unless its tool call opened in a turn an undo
-    // superseded, which absorbs it as from before the cut, whatever its binding's cursor holds.
-    // The append carries a guard that refuses it once a rollback of the run lands that the read
-    // did not take, and the read then decides again; each refusal is a rollback the next read
-    // takes, so the loop ends with the run's rollbacks.
+    // Absorb a row whose opening was undone. Retry only for a new rollback between
+    // the opening read and the guarded write. Each retry sees the intervening cut.
     async fn append_after_run(
         &self,
         after_run: AfterRunAppend,
     ) -> Result<InboundOutcome, InboundDispatchError> {
-        let Some((run_id, tool_call_id)) = &after_run.opening else {
+        let Some((run_id, tool_call_id, occurrence)) = &after_run.opening else {
             return self.append(after_run.pending(None)).await;
         };
         loop {
@@ -339,6 +335,7 @@ impl RunInboundDispatch {
                     after_run.session_id,
                     *run_id,
                     tool_call_id.clone(),
+                    *occurrence,
                     after_run.binding_id.clone(),
                 )
                 .await?;
@@ -798,21 +795,20 @@ fn possible_source(attribution: DeliveryAttribution) -> Option<EpochPosition> {
     }
 }
 
-// The run and tool call whose opening places a row that lands after its run: a held call's close
-// or move to the background names its call, and a command's ending the call that started it.
-fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String)> {
+// A command keeps the original opening even after the provider reuses the call id.
+fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String, CallOccurrence)> {
     let (run_id, tool_call_id) = match row {
-        LateAppendableRow::AgentToolCallBackgrounded(payload) => {
-            (payload.run_id, Some(&payload.tool_call_id))
+        LateAppendableRow::AgentToolCallBackgrounded(call) => (call.run_id, &call.tool_call_id),
+        LateAppendableRow::AgentToolCallCompleted(call) => {
+            (call.run_id, call.tool_call_id.as_ref()?)
         }
-        LateAppendableRow::AgentToolCallCompleted(payload) => {
-            (payload.run_id, payload.tool_call_id.as_ref())
-        }
-        LateAppendableRow::AgentToolCallFailed(payload) => {
-            (payload.run_id, payload.tool_call_id.as_ref())
-        }
+        LateAppendableRow::AgentToolCallFailed(call) => (call.run_id, call.tool_call_id.as_ref()?),
         LateAppendableRow::AgentCommandEnded(payload) => {
-            (payload.run_id, payload.tool_call_id.as_ref())
+            return Some((
+                payload.run_id,
+                payload.tool_call_id.as_ref()?.as_str().to_owned(),
+                CallOccurrence::Command(payload.opening_sequence.map(i64::from)),
+            ));
         }
         LateAppendableRow::AgentMessageSent(_)
         | LateAppendableRow::AgentToolCallInvoked(_)
@@ -827,7 +823,11 @@ fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String)> {
         | LateAppendableRow::SessionContextCompacted(_)
         | LateAppendableRow::AgentTurnRerouted(_) => return None,
     };
-    Some((run_id, tool_call_id?.as_str().to_owned()))
+    Some((
+        run_id,
+        tool_call_id.as_str().to_owned(),
+        CallOccurrence::Latest,
+    ))
 }
 
 // Whether `event` is a reroute, whose leg goes with it so a session-long one can move the lead.

@@ -121,6 +121,8 @@ pub struct StopCommandParams {
 pub struct RunningCommandStart {
     /// Pinned when captured from the live set. Provider events carry native identity alone.
     pub output_id: Option<CommandOutputId>,
+    /// The committed opening paired to the captured command.
+    pub opening_sequence: Option<SafeInt<0>>,
     /// The provider that admitted the original start.
     pub provider: ProviderId,
     /// The executor process paired with the row, where known.
@@ -169,6 +171,7 @@ impl From<&CommandStart> for RunningCommandStart {
     fn from(start: &CommandStart) -> Self {
         Self {
             output_id: None,
+            opening_sequence: None,
             provider: start.provider.clone(),
             process_id: start.process_id.clone(),
             session_id: start.session_id,

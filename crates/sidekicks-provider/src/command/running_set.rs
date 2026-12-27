@@ -48,6 +48,7 @@ use self::feed::OutputRing;
 mod actions;
 mod drawing;
 mod feed;
+mod openings;
 mod refusals;
 pub mod shell;
 mod stop;
@@ -58,6 +59,7 @@ mod wrappers;
 pub(crate) use feed::RunningCommandFeed;
 #[cfg(test)]
 pub(crate) use feed::{next_sent_frame, next_sent_set_where};
+pub use openings::COMMAND_CALLS_KEPT;
 pub use refusals::{not_stopped, takes_no_input};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{
@@ -122,6 +124,7 @@ pub struct RunningCommandSets {
 
 struct SessionCommands {
     rows: Vec<CommandRow>,
+    openings: openings::Openings,
     unpaired: Vec<UnpairedWrapper>,
     /// Counts each change to the set as drawn, so a feed sends the set once per change it saw.
     commands_version: u64,
@@ -135,6 +138,7 @@ struct SessionCommands {
 struct CommandRow {
     // A provider can reuse a command id while a request for the old row is in flight.
     identity: CommandOutputId,
+    opening_sequence: Option<SafeInt<0>>,
     shell: Option<shell::ShellJob>,
     start: CommandStart,
     started: Instant,
@@ -353,6 +357,7 @@ impl RunningCommandSets {
     // output then starts.
     fn add_row(commands: &mut SessionCommands, start: CommandStart, state: RowState) {
         let mut row = CommandRow::new(start, state, mint_output_id());
+        row.opening_sequence = commands.openings.take(&row.start);
         commands.pair_waiting_wrapper(&mut row);
         commands.rows.push(row);
         commands.publish_commands();
@@ -391,6 +396,7 @@ impl RunningCommandSets {
             run_id: row.start.run_id,
             command_id: row.start.command_id,
             output_id: row.identity,
+            opening_sequence: row.opening_sequence,
             tool_call_id: row.start.tool_call_id,
             ending,
             exit_code,
@@ -416,6 +422,7 @@ impl CommandRow {
     fn new(start: CommandStart, state: RowState, identity: CommandOutputId) -> Self {
         Self {
             identity,
+            opening_sequence: None,
             shell: None,
             start,
             started: Instant::now(),
@@ -430,6 +437,7 @@ impl CommandRow {
     fn capture(&self) -> RunningCommandStart {
         RunningCommandStart {
             output_id: Some(self.identity),
+            opening_sequence: self.opening_sequence,
             ..RunningCommandStart::from(&self.start)
         }
     }
@@ -588,6 +596,7 @@ impl RunningCommandPublisher for RunningCommandSets {
             row.start.process_id = row.start.process_id.take().or(start.process_id);
             if is_linked {
                 row.start.tool_call_id = start.tool_call_id;
+                row.opening_sequence = commands.openings.take(&row.start);
                 row.start.can_move_to_background = start.can_move_to_background;
             }
             let is_moved = start.is_backgrounded && row.move_to_background();
@@ -680,6 +689,7 @@ impl RunningCommandPublisher for RunningCommandSets {
                         row.start.tool_call_id.is_none() && start.tool_call_id.is_some();
                     if is_linked {
                         row.start.tool_call_id = start.tool_call_id;
+                        row.opening_sequence = commands.openings.take(&row.start);
                     }
                     let is_moved =
                         scope == ReseedScope::BackgroundCommands && row.move_to_background();
@@ -715,6 +725,7 @@ impl Default for SessionCommands {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            openings: openings::Openings::default(),
             unpaired: Vec::new(),
             commands_version: 0,
             changed: watch::Sender::new(()),

@@ -54,7 +54,11 @@ impl ShellTools {
     ) -> Self {
         let answers = Arc::new(Answers::default());
         let commands = Arc::clone(&answers);
+        let openings = Arc::downgrade(&running);
         let changes = followers.follow_all(move |event| {
+            if let Some(running) = openings.upgrade() {
+                running.observe_command_event(event);
+            }
             let envelope = &event.envelope;
             if lock(&commands).is_empty() {
                 return Ok(());

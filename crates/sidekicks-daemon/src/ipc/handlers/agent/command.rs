@@ -229,10 +229,10 @@ impl CommandMethodSources {
         request: AgentCommandRequest,
     ) -> Result<AgentCommandLocation, HandlerError> {
         let session_id = request.session_id;
-        let opening = self
-            .running
-            .selected_command(&request)
-            .and_then(|row| row.tool_call_id.map(|call| (row.run_id, call)));
+        let opening = self.running.selected_command(&request).and_then(|row| {
+            row.tool_call_id
+                .map(|call| (row.run_id, call, row.opening_sequence))
+        });
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let sequence = self
             .pool
@@ -242,7 +242,7 @@ impl CommandMethodSources {
                     if !session_exists(reader, &session_id)? {
                         return Err(SessionReadError::Refused(session_not_found(&session_id)));
                     }
-                    let Some((run_id, call_id)) = opening else {
+                    let Some((run_id, call_id, position)) = opening else {
                         return Ok(None);
                     };
                     Ok(
@@ -251,12 +251,21 @@ impl CommandMethodSources {
                             &run_id,
                             call_id.as_str(),
                             i64::MAX,
+                            position.map(i64::from),
                         )?,
                     )
                 },
             )
             .await?
-            .filter(|_| self.running.selected_command(&request).is_some())
+            .filter(|sequence| {
+                self.running
+                    .selected_command(&request)
+                    .is_some_and(|current| {
+                        current
+                            .opening_sequence
+                            .is_none_or(|opening| i64::from(opening) == *sequence)
+                    })
+            })
             .ok_or_else(|| {
                 DomainError::new(
                     "This command has no opening in the session's transcript.",

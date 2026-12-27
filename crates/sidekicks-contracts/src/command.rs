@@ -87,6 +87,14 @@ pub struct RunningCommand {
     pub command_id: CommandId,
     /// The live output occurrence, valid until the command leaves the set.
     pub output_id: CommandOutputId,
+    /// The committed invocation in this session, when the command has been paired.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub opening_sequence: Option<SafeInt<0>>,
     /// Where the agent's last confirmed input appears in this output.
     #[serde(
         default,
@@ -373,6 +381,14 @@ with_machine_content_descriptor! {
         )]
         #[schemars(with = "ToolCallId")]
         pub tool_call_id: Option<ToolCallId>,
+        /// The committed invocation in this session, when the command has been paired.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SafeInt<0>")]
+        pub opening_sequence: Option<SafeInt<0>>,
         /// How it ended.
         pub ending: CommandEnding,
         /// The process's exit code.

@@ -12,6 +12,8 @@ use sidekicks_store::transcript::whole_patch::{
     OMITTED_PATCHES_PAYLOAD_KEY, PATCH_OUTPUT_PAYLOAD_KEY,
 };
 
+use super::turn_attribution::COMMAND_OPENING_SEQUENCE;
+
 const OPENING: &str = SessionEventType::AgentToolCallInvoked.as_str();
 const SESSION: &str = SessionEventType::SessionToolUpdated.as_str();
 const COMPLETED: &str = SessionEventType::AgentToolCallCompleted.as_str();
@@ -112,6 +114,13 @@ pub(crate) fn opening_sql(update: &str) -> String {
         "CASE WHEN json_valid({update}.payload) THEN (
          SELECT anchor.rowid FROM session_events AS anchor INDEXED BY {LABEL_INDEX}
           WHERE {indexed} AND anchor.type = '{OPENING}' AND {identity} AND {readable}
+            AND ({update}.type <> '{ENDED}' OR
+                CASE WHEN json_extract({update}.payload, '$.{COMMAND_OPENING_SEQUENCE}') IS NOT NULL
+                  THEN anchor.sequence = json_extract({update}.payload, '$.{COMMAND_OPENING_SEQUENCE}')
+                  ELSE NOT EXISTS (SELECT 1 FROM session_events AS prior INDEXED BY {LABEL_INDEX}
+                       WHERE {prior_index} AND prior.type = '{OPENING}' AND {prior_identity}
+                         AND prior.sequence <> anchor.sequence AND prior.sequence < {update}.sequence
+                         AND {prior_readable}) END)
             AND anchor.sequence <
               CASE WHEN {update}.type IN ('{COMPLETED}', '{FAILED}')
                      AND json_extract({update}.payload, '$.taskId') IS NOT NULL THEN (
@@ -123,6 +132,9 @@ pub(crate) fn opening_sql(update: &str) -> String {
                  ORDER BY held.sequence DESC LIMIT 1) ELSE {update}.sequence END
           ORDER BY anchor.sequence DESC LIMIT 1) END",
         indexed = indexed("anchor"),
+        prior_index = indexed("prior"),
+        prior_identity = same_call_sql("prior", "anchor"),
+        prior_readable = outside_skipped_ranges_sql("prior"),
         identity = same_call("anchor", update),
         readable = outside_skipped_ranges_sql("anchor"),
         held_index = indexed("held"),
@@ -134,7 +146,7 @@ pub(crate) fn opening_sql(update: &str) -> String {
 /// Read the word and server separately. A session's own word is authoritative, and a result
 /// without a word never displaces the one already reported on the opening.
 pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> String {
-    // Only a named task can close after a new call took the same id in the same epoch.
+    // A named task or a command with a committed opening can outlive a new use of its id.
     let reuse = format!(
         "(SELECT newer.rowid FROM session_events AS newer INDEXED BY {LABEL_INDEX}
            WHERE {indexed} AND newer.type = '{OPENING}' AND {identity} AND {readable}
@@ -200,7 +212,7 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
             // result, whichever arrived first. A patch list opening is never printed text.
             let command = latest(
                 &format!("update_row.type = '{ENDED}' AND length(update_row.content_payload) > 0"),
-                before,
+                "@read_bound",
             );
             format!(
                 "CASE

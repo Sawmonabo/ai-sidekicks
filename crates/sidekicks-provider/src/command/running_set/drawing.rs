@@ -29,6 +29,7 @@ pub(super) fn drawn_row(row: &CommandRow) -> RunningCommand {
     RunningCommand {
         command_id: row.start.command_id.clone(),
         output_id: row.identity,
+        opening_sequence: row.opening_sequence,
         input_echo: row.output.input_echo,
         run_id: row.start.run_id,
         tool_call_id: row.start.tool_call_id.clone(),
