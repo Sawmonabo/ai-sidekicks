@@ -6,7 +6,6 @@ import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
-import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -45,7 +44,7 @@ export function SessionSnapshots({
 function SnapshotList({ session }: { readonly session: SessionStore }): React.JSX.Element {
   const clock = useClock();
   const bridge = usePlatformBridge();
-  const prompt = useRestorePrompt(session, SNAPSHOTS);
+  const { restore, prompt } = useRestorePrompt(session, SNAPSHOTS);
   const locked = useConversationLock() !== undefined;
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -114,7 +113,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
               className="meridian-clickable-word"
               disabled={locked}
               onClick={() => {
-                void sessionRestore(session, bridge).begin({
+                void restore.begin({
                   location: SNAPSHOTS,
                   target: { kind: "snapshot", snapshotId },
                   scope: "conversationAndFiles",

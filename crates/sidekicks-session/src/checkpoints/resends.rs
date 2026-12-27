@@ -235,23 +235,63 @@ pub fn unstage_resend_statement(session_id: SessionId, undo_key: &ClientUuid) ->
     }
 }
 
-/// Only a pre-cut interruption returns here. A pending cut owns the edit
-/// until the file work and the corresponding completion settle together.
-pub fn read_staged_resends(connection: &Connection) -> rusqlite::Result<Vec<StagedResend>> {
-    connection
-        .prepare_cached(&format!(
-            "{} AND NOT {SENT}
-               AND NOT EXISTS (SELECT 1 FROM session_restores AS pending
+// A pending or completed restore owns its edit. Only a pre-cut interruption
+// with no receipt or admission can still return it to the draft here.
+const UNCLAIMED: &str = "NOT EXISTS (SELECT 1 FROM session_restores AS pending
                  WHERE pending.session_id = kept.session_id
                    AND pending.client_idempotency_key = kept.client_idempotency_key)
                AND NOT EXISTS (SELECT 1 FROM session_restore_cuts AS cut
                  WHERE cut.session_id = kept.session_id
-                   AND cut.client_idempotency_key = kept.client_idempotency_key)
-             ORDER BY created_at, rowid",
-            *STAGED_RESENDS_SQL
+                   AND cut.client_idempotency_key = kept.client_idempotency_key)";
+
+/// The original reservation. Its message is only read after acquiring the Undo lock.
+pub struct ReservedEdit {
+    /// The session whose current attempt must settle before we can claim its edit.
+    pub session_id: SessionId,
+    key: ClientUuid,
+    digest: Sha256Hex,
+}
+
+/// A live attempt can still release or commit its edit before the lock is acquired.
+pub fn read_staged_resends(connection: &Connection) -> rusqlite::Result<Vec<ReservedEdit>> {
+    connection
+        .prepare_cached(&format!(
+            "SELECT session_id, client_idempotency_key, restore_digest
+               FROM session_restore_resends AS kept
+              WHERE returned_at IS NULL AND NOT {SENT} AND {UNCLAIMED}
+              ORDER BY created_at, rowid"
         ))?
-        .query_map([], staged_row)?
+        .query_map([], |row| {
+            Ok(ReservedEdit {
+                session_id: text_column(row, 0, |text| SessionId::new(&text))?,
+                key: text_column(row, 1, ClientUuid::new)?,
+                digest: text_column(row, 2, |text| {
+                    Sha256Hex::new(text).ok_or(rusqlite::Error::InvalidQuery)
+                })?,
+            })
+        })?
         .collect()
+}
+
+impl ReservedEdit {
+    /// Recheck the exact reservation after the live attempt has released the session.
+    pub fn unclaimed(&self, reader: &Connection) -> rusqlite::Result<Option<StagedResend>> {
+        reader
+            .prepare_cached(&format!(
+                "{} AND session_id=?1 AND client_idempotency_key=?2 AND restore_digest=?3
+                 AND NOT {SENT} AND {UNCLAIMED}",
+                *STAGED_RESENDS_SQL
+            ))?
+            .query_row(
+                [
+                    self.session_id.text().as_str(),
+                    self.key.as_str(),
+                    self.digest.as_str(),
+                ],
+                staged_row,
+            )
+            .optional()
+    }
 }
 
 /// The edit still owned by this undo at completion. Its queue receipt is
@@ -297,7 +337,7 @@ pub fn is_resend_returned(
 
 /// Claim the original digest in the same transaction as a pre-cut draft return.
 pub fn interrupted_receipt_statement(
-    staged: &StagedResend,
+    reserved: &ReservedEdit,
     outcome: &SessionRestoreOutcome,
 ) -> WriteStatement {
     static INSERT: LazyLock<String> = LazyLock::new(|| {
@@ -307,15 +347,15 @@ pub fn interrupted_receipt_statement(
              SELECT session_id, client_idempotency_key, restore_digest, @outcome, {DATABASE_NOW_SQL}
              FROM session_restore_resends AS kept WHERE session_id=@session
                AND client_idempotency_key=@key AND returned_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM session_restore_cuts
-                   WHERE session_id=@session AND client_idempotency_key=@key)",
+               AND restore_digest=@digest AND NOT {SENT} AND {UNCLAIMED}",
         )
     });
     WriteStatement {
         sql: Cow::Borrowed(INSERT.as_str()),
         bindings: StatementBindings::Named(vec![
-            text_binding("@session", staged.session_id.text().as_str()),
-            text_binding("@key", staged.undo_key.as_str()),
+            text_binding("@session", reserved.session_id.text().as_str()),
+            text_binding("@key", reserved.key.as_str()),
+            text_binding("@digest", reserved.digest.as_str()),
             text_binding(
                 "@outcome",
                 &serde_json::to_string(outcome).expect("an outcome is JSON"),

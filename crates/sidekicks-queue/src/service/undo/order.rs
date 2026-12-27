@@ -26,7 +26,6 @@ use sidekicks_session::queue_store::CurrentLeadRun;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::retry::waits::RETRY_WAITS;
-use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use super::{ConversationCut, ConversationCutError, ProviderCut};
@@ -186,10 +185,6 @@ pub struct UndoService {
     queue: Arc<RunQueue>,
     interventions: Arc<InterventionService>,
     stops: UndoStops,
-    // One undo of a session at a time, so a second one reads its point and its key after the first.
-    undos: KeyedLock<SessionId>,
-    // Only a storage interruption wakes the daemon to revisit accepted grants.
-    interrupted: Notify,
 }
 
 // Only a live control can authorize new stops and a provider cut. A saved
@@ -248,8 +243,6 @@ impl UndoService {
             queue,
             interventions,
             stops,
-            undos: KeyedLock::new(),
-            interrupted: Notify::new(),
         }
     }
 }
@@ -349,7 +342,10 @@ async fn run_undo<Steps: UndoSteps>(
             Err(_) => false,
         };
         if !keep {
-            steps.unstage_resend(session_id, undo_key).await?;
+            steps
+                .unstage_resend(session_id, undo_key)
+                .await
+                .map_err(|error| UndoError::Unfinished(Box::new(error)))?;
         }
     }
     let selected = progress.selected;

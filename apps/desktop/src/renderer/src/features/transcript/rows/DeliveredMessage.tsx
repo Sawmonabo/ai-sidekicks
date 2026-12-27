@@ -4,8 +4,6 @@ import { useState, useSyncExternalStore } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
-import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { cloudTaskLinkOf, projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { CloudTaskRow } from "../cloud/CloudTaskRow.js";
@@ -19,8 +17,7 @@ export function DeliveredMessage({
 }: MessageRowProps & { readonly session: SessionStore }): React.JSX.Element {
   const { row } = card;
   const locked = useConversationLock() !== undefined;
-  const restore = sessionRestore(session, usePlatformBridge());
-  const prompt = useRestorePrompt(session, row.cursor);
+  const { restore, prompt } = useRestorePrompt(session, row.cursor);
   const [fork, setFork] = useState(false);
   const cloud = cloudTaskLinkOf(projectedPayload(row));
   const queueItem = projectedPayload(row)["queueItemId"];

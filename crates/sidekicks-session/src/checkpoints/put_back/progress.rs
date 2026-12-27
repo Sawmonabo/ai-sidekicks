@@ -284,10 +284,24 @@ impl CheckpointFiles {
         point: &Checkpoint,
         files: &mut PreparedFiles,
         progress: &dyn FileProgress,
+        deferred: bool,
     ) -> Result<FilesPutBack, PutBackError> {
         let failures = match self.resume(point, files, progress).await {
             Ok(failures) => failures,
             Err(error @ PutBackError::Unconfirmed(_)) => return Err(error),
+            // Both guest writers have retired. Give the stored plan a delayed
+            // recovery pass. An outstanding stage still needs reconciliation
+            // even if that pass also loses its final acknowledgment.
+            Err(error @ PutBackError::InterruptedReply(_))
+                if !deferred
+                    || files
+                        .batch
+                        .paths
+                        .iter()
+                        .any(|state| matches!(state, PathState::Pending(_, Some(_)))) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 let mut failures = vec![error.to_string()];
                 for (stored, state) in files.plan.versions.iter().zip(&files.batch.paths) {
@@ -364,9 +378,9 @@ impl CheckpointFiles {
         // acknowledgment. A second pass only visits unverified paths and
         // performs final storage verification, even if the last path was saved.
         let (recorded, result) = self.publish_batch(git, &plan, files, progress).await;
-        if !matches!(result, Err(PutBackError::InterruptedReply(_))) {
+        let Err(PutBackError::InterruptedReply(lost)) = result else {
             return result;
-        }
+        };
         // A release clears its stage, and a skip can be the first durable
         // answer. Either proves the guest began work. On resume, an earlier
         // reservation or completion also needs reconciliation.
@@ -378,16 +392,13 @@ impl CheckpointFiles {
                 )
             })
         {
-            return result;
+            // No progress to reconcile. Report the transport failure once.
+            return Err(lost.into());
         }
         if self.working_folder(point).await? != selected {
             return Err(PutBackError::NoCheckout);
         }
-        let (_, result) = self.publish_batch(git, &plan, files, progress).await;
-        match result {
-            Err(PutBackError::InterruptedReply(error)) => Err(PutBackError::Unconfirmed(error)),
-            result => result,
-        }
+        self.publish_batch(git, &plan, files, progress).await.1
     }
 
     async fn publish_batch(

@@ -8,7 +8,6 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
-import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
@@ -44,7 +43,7 @@ export function CloudTaskRow({
   const view = tasks.get(taskId);
   const task = view?.task;
   const location = `bringBack:${taskId}`;
-  const prompt = useRestorePrompt(session, location);
+  const { restore, prompt } = useRestorePrompt(session, location);
   const locked = useConversationLock() !== undefined;
   const [attempt, setAttempt] = useState(1);
   const [busy, setBusy] = useState(false);
@@ -192,7 +191,7 @@ export function CloudTaskRow({
             className="meridian-clickable-word"
             disabled={locked}
             onClick={() => {
-              void sessionRestore(session, bridge).begin({
+              void restore.begin({
                 location,
                 target: { kind: "bringBack", snapshotId: checkpoint },
                 scope: "files",

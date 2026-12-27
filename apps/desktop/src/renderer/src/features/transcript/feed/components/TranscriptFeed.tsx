@@ -169,7 +169,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     retriedItemFrom: queue.retriedItemFrom,
   });
   const { folds, transcriptWindow, viewport, history } = windows;
-  const restore = sessionRestore(props.sessionStore, bridge);
+  const restore = sessionRestore(props.sessionStore, bridge, clock);
   const resend = useSyncExternalStore(restore.subscribe, () => {
     const reading = restore.snapshot();
     return reading?.phase === "restoring" && reading.edit ? reading : undefined;

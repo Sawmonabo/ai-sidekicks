@@ -6,27 +6,29 @@ import { useSessionDirectory } from "#renderer/store/session/directory/useSessio
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { sessionDirectoryFeedFor } from "../list-feed.js";
-import { sessionRestore } from "../restore.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { sessionRestore, type SessionRestore } from "../restore.js";
 
-/** Keep the question at its entry point through a redraw, changed stops and a refused attempt. */
+/** Keep consent at its entry point. Only the session header owns an unconfirmed receipt. */
 export function useRestorePrompt(
   session: SessionStore,
-  location: string,
-): RestorePromptProps | undefined {
+  location: string | undefined,
+): { readonly restore: SessionRestore; readonly prompt: RestorePromptProps | undefined } {
   const bridge = usePlatformBridge();
-  const restore = sessionRestore(session, bridge);
+  const restore = sessionRestore(session, bridge, useBridgeClock());
   const reading = useSyncExternalStore(restore.subscribe, () => {
     const active = restore.snapshot();
-    return active?.location === location ? active : undefined;
+    const owner = active?.checkReceipt === undefined ? active?.location : undefined;
+    return owner === location ? active : undefined;
   });
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
-    (reading?.question?.preview.alsoChangedBy.length ?? 0) > 0,
+    location !== undefined && (reading?.question?.preview.alsoChangedBy.length ?? 0) > 0,
   );
   if (reading === undefined) {
-    return undefined;
+    return { restore, prompt: undefined };
   }
-  return {
+  const prompt: RestorePromptProps = {
     reading,
     sessionName: (id) => {
       const entry = listedSessionOf(directory, id);
@@ -38,4 +40,5 @@ export function useRestorePrompt(
       void restore.confirm(reading);
     },
   };
+  return { restore, prompt };
 }

@@ -45,6 +45,7 @@ import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { SessionFrame } from "./SessionFrame.js";
+import { UndoReceipt } from "./components/UndoReceipt.js";
 
 /** The stores and pane registry that belong to this session's window. */
 export type SessionScreenProps = Pick<
@@ -270,6 +271,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
 
   const frame = (
     <SessionFrame
+      headerStatus={props.sessionStore && <UndoReceipt session={props.sessionStore} />}
       reader={
         props.sessionStore === undefined ? null : (
           <ArtifactReader

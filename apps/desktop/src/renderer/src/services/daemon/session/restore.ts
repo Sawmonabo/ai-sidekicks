@@ -16,6 +16,8 @@ import { subscribeToSessionEventKinds } from "#renderer/store/session/events/sig
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
@@ -35,6 +37,7 @@ export class SessionRestore {
   readonly #changes = new Emitter<void>("session restore");
   readonly #sessionStore: SessionStore;
   readonly #bridge: PlatformBridge;
+  readonly #clock: Clock;
   #reading: RestoreReading | undefined;
   #preview: AbortController | undefined;
   #retry: SessionRestoreRequest | undefined;
@@ -45,7 +48,8 @@ export class SessionRestore {
   /** Watch changes to the active action. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
-  public constructor(sessionStore: SessionStore, bridge: PlatformBridge) {
+  public constructor(sessionStore: SessionStore, bridge: PlatformBridge, clock: Clock) {
+    this.#clock = clock;
     this.#sessionStore = sessionStore;
     this.#bridge = bridge;
   }
@@ -314,6 +318,7 @@ export class SessionRestore {
     const submission = callDaemon(this.#bridge, "session.restore", request);
     const { lifetime } = this.#sessionStore.composerRequests;
     const scope = new ReadScope();
+    const retries = new ReadRetries(this.#clock);
     let claimed = false;
     let interrupted = false;
     let disconnect: (() => void) | undefined;
@@ -321,9 +326,16 @@ export class SessionRestore {
     const receipt = Promise.withResolvers<DaemonReply<SessionRestoreOutcome> | undefined>();
     const dispose = (): void => receipt.resolve(undefined);
     const refresh = (): void => void check();
+    // A short interruption should recover quietly. Completion and reconnect
+    // still refresh this exact receipt after the timed reads are spent.
+    const unconfirmed = (failure: string, retryable: boolean): void => {
+      const retrying = retryable && retries.noteFailed(refresh) === "retrying";
+      this.#publish({ ...busy, checkReceipt: refresh, ...(retrying ? {} : { failure }) });
+    };
     const check = async (): Promise<void> => {
       if (scope.isAbandoned || lifetime.aborted) return;
       // A reconnect or completion supersedes an older outstanding lookup immediately.
+      retries.cancel();
       const round = scope.openRound();
       const reply = await callDaemon(this.#bridge, "session.restore.receipt", request, {
         signal: round.signal,
@@ -334,23 +346,21 @@ export class SessionRestore {
           receipt.resolve(reply);
           return;
         }
-        this.#publish({
-          ...busy,
-          failure: "Undo not confirmed",
-          checkReceipt: refresh,
-        });
+        unconfirmed(
+          "Undo not confirmed",
+          answerLost(reply) || reply.refusal.code === "session.restore.failed",
+        );
       } else if (reply.value.kind === "pending") {
         claimed = true;
         acceptEdit();
         release?.();
-        this.#publish({
-          ...busy,
-          ...(interrupted ? { failure: "Undo interrupted · Couldn't confirm the result" } : {}),
-          checkReceipt: refresh,
-        });
+        unconfirmed(
+          interrupted ? "Undo interrupted · Couldn't confirm the result" : "Undo not confirmed",
+          true,
+        );
       } else if (claimed && reply.value.kind === "absent") {
         // A later missing read cannot relinquish an edit the service already claimed.
-        this.#publish({ ...busy, failure: "Undo not confirmed", checkReceipt: refresh });
+        unconfirmed("Undo not confirmed", true);
       } else {
         receipt.resolve(
           reply.value.kind === "absent"
@@ -385,9 +395,11 @@ export class SessionRestore {
         ["session.restore.completed"],
         refresh,
       );
+      this.#publish({ ...busy, checkReceipt: refresh });
       refresh();
       return await receipt.promise;
     } finally {
+      retries.cancel();
       scope.abandon();
       lifetime.removeEventListener("abort", dispose);
       disconnect?.();
@@ -501,9 +513,16 @@ export class SessionRestore {
 
 const RESTORE = new HeldValueKey<SessionRestore>();
 
-/** The same transaction serves the session's messages, rewind menu and snapshots. */
-export function sessionRestore(sessionStore: SessionStore, bridge: PlatformBridge): SessionRestore {
-  return sessionStore.heldValues.valueOf(RESTORE, () => new SessionRestore(sessionStore, bridge));
+/** The session owns each press and its receipt checks even after its row disappears. */
+export function sessionRestore(
+  sessionStore: SessionStore,
+  bridge: PlatformBridge,
+  clock: Clock,
+): SessionRestore {
+  return sessionStore.heldValues.valueOf(
+    RESTORE,
+    () => new SessionRestore(sessionStore, bridge, clock),
+  );
 }
 
 /** Return the queue’s original words, files, picks and output speed to the session draft. */

@@ -563,8 +563,7 @@ impl UndoSteps for UndoService {
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         async move {
             self.queue
-                .writer
-                .write(vec![unstage_resend_statement(session_id, &undo_key)])
+                .save_restore(unstage_resend_statement(session_id, &undo_key))
                 .await?;
             Ok(())
         }

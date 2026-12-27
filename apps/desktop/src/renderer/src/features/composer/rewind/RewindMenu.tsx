@@ -12,7 +12,6 @@ import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
 import { useCanInterrupt } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
-import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { draftLineIn } from "../draft-line/caret.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
 import { readComposerTarget } from "../target.js";
@@ -119,8 +118,7 @@ function RewindChoices({
   const [failure, setFailure] = useState<string>();
   const [selected, setSelected] = useState<SentMessage>();
   const [requested, setRequested] = useState(false);
-  const prompt = useRestorePrompt(sessionStore, REWIND);
-  const restore = sessionRestore(sessionStore, bridge);
+  const { restore, prompt } = useRestorePrompt(sessionStore, REWIND);
   useEffect(() => {
     const controller = new AbortController();
     void readSentMessages(

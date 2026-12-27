@@ -66,6 +66,7 @@ struct RestoreFiles<'request> {
     service: &'request UndoService,
     files: &'request CheckpointFiles,
     request: &'request SessionRestoreRequest,
+    deferred: bool,
 }
 
 impl UndoFiles for RestoreFiles<'_> {
@@ -75,7 +76,7 @@ impl UndoFiles for RestoreFiles<'_> {
         cut: Option<&'a RecordedCut>,
     ) -> BoxFuture<'a, Result<Option<ResumedFiles>, UndoError>> {
         self.service
-            .resume_files(identity, self.request, self.files, cut)
+            .resume_files(identity, self.request, self.files, cut, self.deferred)
             .boxed()
     }
 
@@ -130,7 +131,7 @@ impl UndoFiles for RestoreFiles<'_> {
             };
             let apply = async move {
                 self.service
-                    .apply_files(self.files, identity, point, &mut plan)
+                    .apply_files(self.files, identity, point, &mut plan, false)
                     .await
             }
             .boxed();
@@ -246,10 +247,11 @@ impl UndoService {
                     service: &service,
                     files: &files,
                     request: &request,
+                    deferred: false,
                 };
                 run_undo(
                     &*service,
-                    &service.undos,
+                    &service.queue.undos,
                     &request,
                     device_id,
                     &files,
@@ -269,15 +271,17 @@ impl UndoService {
         &self,
         grant: &sidekicks_session::checkpoints::store::restores::AcceptedRestore,
         files: &CheckpointFiles,
+        deferred: bool,
     ) -> Result<SessionRestoreOutcome, UndoError> {
         let work = RestoreFiles {
             service: self,
             request: &grant.request,
+            deferred,
             files,
         };
         run_undo(
             self,
-            &self.undos,
+            &self.queue.undos,
             &grant.request,
             grant.device.clone(),
             &work,

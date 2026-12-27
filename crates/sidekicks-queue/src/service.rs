@@ -36,7 +36,7 @@ use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
-use sidekicks_session::checkpoints::resends::{bind_resend_statement, read_staged_resends};
+use sidekicks_session::checkpoints::resends::bind_resend_statement;
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::{
@@ -53,6 +53,7 @@ use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::lost_folder::LostFolderCheck;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -183,6 +184,9 @@ pub struct RunQueue {
     this: Weak<RunQueue>,
     // The releases settling once the session's hold is free.
     releases: TaskTracker,
+    // One lock covers a live Undo, its status read and either kind of recovery.
+    undos: KeyedLock<SessionId>,
+    interrupted_undo: Notify,
     // A limit release prepares its target outside the session lock. The next lock must
     // not start another dispatch while this one prepares or reacquires it.
     continuing_limits: KeyedLock<(RunId, i64)>,
@@ -323,6 +327,8 @@ impl RunQueue {
                 engine,
                 providers,
                 releases: provider_sessions.continues.writes.clone(),
+                undos: KeyedLock::new(),
+                interrupted_undo: Notify::new(),
                 provider_sessions,
                 read_damaged_from_sequence,
                 recorder,
@@ -705,7 +711,7 @@ impl RunQueue {
     /// failed, with why, every session tried; fails as the read of the sessions fails.
     pub async fn recover(&self) -> Result<Vec<(SessionId, QueueError)>, QueueError> {
         let read_damaged = Arc::clone(&self.read_damaged_from_sequence);
-        let (staged, unreleased, waiting, refused) = self
+        let (unreleased, waiting, refused) = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 let refused: Vec<_> = read_refused_session_ids(reader, &*read_damaged)?
@@ -718,19 +724,16 @@ impl RunQueue {
                     })
                     .collect();
                 Ok::<_, QueueError>((
-                    read_staged_resends(reader)?,
                     read_sessions_with_unreleased_interrupts(reader)?,
                     QueueItemReader::new(reader).list_sessions_with_unstarted_waiting()?,
                     refused,
                 ))
             })
             .await?;
+        // A pre-cut reservation owns only the draft. Its return cannot
+        // suppress reconciliation of unrelated messages already waiting.
+        let interrupted = self.return_interrupted_edits().await?;
         let mut failures = Vec::new();
-        for staged in staged {
-            if let Err(error) = self.return_interrupted_edit(&staged).await {
-                failures.push((staged.session_id, error));
-            }
-        }
         for session_id in unreleased {
             let (_hold, settled) = self.session_lock.hold_settled(session_id).await;
             if let Err(error) = settled {
@@ -773,6 +776,7 @@ impl RunQueue {
                 Err(_dropped) => failures.push((session_id, QueueError::DrainEnded)),
             }
         }
+        failures.extend(interrupted);
         Ok(failures)
     }
 

@@ -6,7 +6,6 @@ import type { RunNotices } from "./hooks/useRunNotices.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
-import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
@@ -55,7 +54,7 @@ function RecoveryChoice({
   const provider = providerNameOf(useProviderSections(), recovery.provider);
   const { question, runId } = recovery;
   const location = `recovery:${questionId}`;
-  const restore = useRestorePrompt(sessionStore, location);
+  const { restore: sessionUndo, prompt: restore } = useRestorePrompt(sessionStore, location);
   const preview = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => preview.current?.abort(), []);
   useDismissCompletionOnCard(runId);
@@ -77,7 +76,7 @@ function RecoveryChoice({
     if (choice === "undoToAgreed") {
       const controller = new AbortController();
       preview.current = controller;
-      const problem = await sessionRestore(sessionStore, bridge).beginRecovery(
+      const problem = await sessionUndo.beginRecovery(
         location,
         { runId, questionId },
         controller.signal,

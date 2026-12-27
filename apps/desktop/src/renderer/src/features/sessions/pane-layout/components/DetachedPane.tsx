@@ -21,6 +21,7 @@ import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
 import { ArtifactReader } from "../../components/ArtifactReader/ArtifactReader.js";
+import { UndoReceipt } from "../../components/UndoReceipt.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
 import { PaneBody } from "./PaneBody.js";
 
@@ -104,6 +105,9 @@ export function DetachedPane({
         >
           <ViewDismissalsContext value={dismissals.view}>
             <ConversationLockContext value={entry?.conversation}>
+              {address.kind === "inspector" &&
+                sessionStore &&
+                !isOnScreen(sessionStore.sessionId) && <UndoReceipt session={sessionStore} />}
               <RunningCommands
                 bridge={bridge}
                 sessionStore={showCommands ? sessionStore : undefined}

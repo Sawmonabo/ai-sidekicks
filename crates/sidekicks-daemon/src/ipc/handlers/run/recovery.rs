@@ -97,7 +97,7 @@ impl RunRecovery {
             } else {
                 None
             };
-            if let Err(error) = self.undo.recover_files(&grant, &self.files).await
+            if let Err(error) = self.undo.recover_files(&grant, &self.files, !startup).await
                 && (!self.undo.defer_interrupted(&error) || startup)
             {
                 tracing::warn!(%session, %error, "could not finish the interrupted restore");

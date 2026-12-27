@@ -115,7 +115,7 @@ impl UndoService {
         let Some(session) = session else {
             return Ok(None);
         };
-        let _one_undo = self.undos.acquire(session).await;
+        let _one_undo = self.queue.undos.acquire(session).await;
         let identity = RestoreIdentity::for_interrupt(session, stop.run, stop.id, &stop.device);
         if let Some(saved) = self.read_outcome(identity.clone()).await? {
             return Ok(message_from(saved, stop.version));

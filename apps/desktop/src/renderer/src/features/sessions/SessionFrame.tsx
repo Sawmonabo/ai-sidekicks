@@ -21,6 +21,7 @@ export interface SessionFrameProps {
   readonly composer: ReactNode;
   readonly resting?: boolean;
   readonly workingLine?: ReactNode;
+  readonly headerStatus?: ReactNode;
   readonly panes?: Omit<SessionPaneLayoutProps, "conversation" | "sessionId"> | undefined;
 }
 
@@ -41,6 +42,7 @@ export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
             draftShape={props.draftShape}
             controls={props.panes?.controls}
           />
+          {props.headerStatus}
         </ErrorBoundary>
       </div>
       <div className="meridian-session-screen__transcript">{props.transcript}</div>

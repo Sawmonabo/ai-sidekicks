@@ -8,6 +8,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreCompletedPayload, SessionRestoreFailure, SessionRestoreOutcome,
     SessionRestoreReceiptResponse, SessionRestoreRequest, SessionRestoreResendState,
@@ -17,10 +18,12 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_session::checkpoints::put_back::{CheckpointFiles, FileProgress, PreparedFiles};
+use sidekicks_session::checkpoints::put_back::{
+    CheckpointFiles, FileProgress, PreparedFiles, PutBackError,
+};
 use sidekicks_session::checkpoints::resends::{
-    StagedResend, interrupted_receipt_statement, read_staged_resend,
-    return_staged_resend_statements,
+    ReservedEdit, StagedResend, interrupted_receipt_statement, read_staged_resend,
+    read_staged_resends, return_staged_resend_statements,
 };
 use sidekicks_session::checkpoints::restore_cuts::{
     FilesPutBack, RecordedCut, retire_bring_back_statement, retire_cut_statements,
@@ -51,6 +54,15 @@ pub(super) fn database_busy(error: &(dyn Error + 'static)) -> bool {
         sqlite_error_code(error),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+fn storage_interrupted(error: &(dyn Error + 'static)) -> bool {
+    use rusqlite::ErrorCode;
+    database_busy(error)
+        || matches!(
+            sqlite_error_code(error),
+            Some(ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen)
+        )
 }
 
 /// Only a completed checkout can receive the edited turn.
@@ -95,26 +107,24 @@ impl FileProgress for SaveProgress<'_> {
 }
 
 impl UndoService {
-    /// Wake the grant reader after a temporary storage outage. Only the database
-    /// can supply an accepted identity. A permission or integrity failure
-    /// cannot be retried this way. Returns whether a retry was requested.
+    /// A retired writer with a lost reply can resume from its saved progress.
+    /// A still-live writer cannot. Temporary storage failures share this wakeup.
     pub fn defer_interrupted(&self, error: &(dyn Error + 'static)) -> bool {
-        use rusqlite::ErrorCode;
-        if database_busy(error)
-            || matches!(
-                sqlite_error_code(error),
-                Some(ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen)
+        if std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+            matches!(
+                cause.downcast_ref::<PutBackError>(),
+                Some(PutBackError::InterruptedReply(_))
             )
-        {
-            self.interrupted.notify_one();
+        }) {
+            self.queue.interrupted_undo.notify_one();
             return true;
         }
-        false
+        self.queue.defer_storage_failure(error)
     }
 
-    /// Follow storage only when an accepted restore could not settle. A later commit
-    /// may signal recovery. On an otherwise idle daemon the timer also covers a person
-    /// freeing disk space. The daemon reuses its startup grant and question checks.
+    /// Follow only interrupted work. A later commit may signal recovery. On an
+    /// idle daemon the timer also covers freeing disk space or guest recovery.
+    /// The daemon reuses its startup grant and question checks.
     pub fn follow_interrupted<Work>(
         self: &Arc<Self>,
         stop: CancellationToken,
@@ -128,11 +138,11 @@ impl UndoService {
             let mut failures = 0usize;
             loop {
                 // If no failure was reported during the last pass, go dormant.
-                if service.interrupted.notified().now_or_never().is_none() {
+                if service.queue.interrupted_undo.notified().now_or_never().is_none() {
                     failures = 0;
                     tokio::select! {
                         () = stop.cancelled() => return,
-                        () = service.interrupted.notified() => {}
+                        () = service.queue.interrupted_undo.notified() => {}
                     }
                 }
                 // Ignore the previous pass's own writes. Even a busy database cannot
@@ -154,6 +164,20 @@ impl UndoService {
                 {
                     return;
                 }
+                // The queue owns pre-cut reservations, including any handback
+                // interrupted at startup. Only committed grants need the daemon.
+                match service.queue.return_interrupted_edits().await {
+                    Ok(errors) => {
+                        for (session, error) in errors {
+                            if !storage_interrupted(&error) {
+                                tracing::warn!(%session, %error, "could not return the interrupted edit");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read interrupted edits");
+                    }
+                }
                 recover().await;
                 failures = failures.saturating_add(1);
             }
@@ -167,7 +191,7 @@ impl UndoService {
         request: &SessionRestoreRequest,
         device: &DeviceId,
     ) -> Result<SessionRestoreReceiptResponse, UndoError> {
-        let _one = self.undos.acquire(request.session_id).await;
+        let _one = self.queue.undos.acquire(request.session_id).await;
         let identity = RestoreIdentity::new(request, device, None);
         let receipt = self
             .queue
@@ -210,6 +234,7 @@ impl UndoService {
         identity: &RestoreIdentity,
         point: &Checkpoint,
         plan: &mut PreparedFiles,
+        deferred: bool,
     ) -> Result<FilesPutBack, QueueError> {
         if self.queue.releases.is_closed() {
             return Err(QueueError::Stopped);
@@ -220,7 +245,7 @@ impl UndoService {
         };
         let result = match self.queue.refuse_unchangeable(point.session_id).await {
             Ok(()) => files
-                .apply_files(point, plan, &progress)
+                .apply_files(point, plan, &progress, deferred)
                 .await
                 .map_err(|error| {
                     // An unconfirmed write still owns its accepted receipt and draft.
@@ -252,6 +277,7 @@ impl UndoService {
         request: &SessionRestoreRequest,
         files: &CheckpointFiles,
         cut: Option<&RecordedCut>,
+        deferred: bool,
     ) -> Result<Option<ResumedFiles>, UndoError> {
         let session = identity.session_id;
         let proof = identity.clone();
@@ -316,7 +342,7 @@ impl UndoService {
             }
         } else {
             let result = self
-                .apply_files(files, identity, point, &mut pending.plan)
+                .apply_files(files, identity, point, &mut pending.plan, deferred)
                 .await?;
             if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
                 tracing::warn!(%session, %error, "saving the file result with the final receipt");
@@ -372,13 +398,58 @@ impl RunQueue {
         }
     }
 
-    /// A restart before rollback leaves only the reserved edit. Return it with a final
-    /// receipt and notification so a repeated press can neither cut nor send it.
-    pub(in crate::service) async fn return_interrupted_edit(
+    fn defer_storage_failure(&self, error: &(dyn Error + 'static)) -> bool {
+        if !storage_interrupted(error) {
+            return false;
+        }
+        self.interrupted_undo.notify_one();
+        true
+    }
+
+    /// Startup and live recovery return only edits left without a cut or receipt.
+    pub(in crate::service) async fn return_interrupted_edits(
         &self,
-        staged: &StagedResend,
-    ) -> Result<(), QueueError> {
-        let session_id = staged.session_id;
+    ) -> Result<Vec<(SessionId, QueueError)>, QueueError> {
+        let reservations = match self
+            .pool
+            .read(ReadLength::Short, |reader| {
+                Ok::<_, QueueError>(read_staged_resends(reader)?)
+            })
+            .await
+        {
+            Ok(reservations) => reservations,
+            // A temporary scan failure cannot identify a specific session.
+            // Revisit every outstanding reservation when storage recovers.
+            Err(error) if self.defer_storage_failure(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut failures = Vec::new();
+        for reserved in reservations {
+            if self.releases.is_closed() {
+                break;
+            }
+            let session = reserved.session_id;
+            if let Err(error) = self.return_interrupted_edit(reserved).await {
+                self.defer_storage_failure(&error);
+                failures.push((session, error));
+            }
+        }
+        Ok(failures)
+    }
+
+    // Recheck the identity after the live attempt finishes. A matching
+    // reservation, draft return and receipt all commit or roll back together.
+    async fn return_interrupted_edit(&self, reserved: ReservedEdit) -> Result<(), QueueError> {
+        let session_id = reserved.session_id;
+        let _one = self.undos.acquire(session_id).await;
+        let (reserved, staged) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let staged = reserved.unclaimed(reader)?;
+                Ok::<_, QueueError>((reserved, staged))
+            })
+            .await?;
+        let Some(staged) = staged else { return Ok(()) };
         let failure = SessionRestoreFailure {
             code: RefusalCode::SessionRestoreFailed,
             reason: NonEmptyText::new(
@@ -407,8 +478,8 @@ impl RunQueue {
                 .complete_restore(
                     &staged.undo_key,
                     receipt.clone(),
-                    interrupted_receipt_statement(staged, &receipt.result),
-                    Some(staged),
+                    interrupted_receipt_statement(&reserved, &receipt.result),
+                    Some(&staged),
                 )
                 .await;
             let Err(error) = attempt else { return Ok(()) };
