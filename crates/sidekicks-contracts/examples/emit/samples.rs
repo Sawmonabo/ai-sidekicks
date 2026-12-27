@@ -471,6 +471,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
     samples.add(read::<AgentCommandWriteRequest>(json!({
         "sessionId": session_id,
         "commandId": "command-1",
+        "outputId": "0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5d",
         "endOfInput": true,
     })));
 }

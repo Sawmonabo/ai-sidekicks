@@ -22,7 +22,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_ipc::registry::{HandlerError, TransportId};
+use sidekicks_ipc::registry::TransportId;
 use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -35,19 +35,17 @@ use crate::command::channel::memory::ToolMemoryLimits;
 use crate::command::channel::records::NotedWrapperCall;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::waiting_checks::WaitingState;
-use crate::driver::capabilities::DriverCapabilityFlag;
-use crate::driver::registry::ProviderRegistry;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::running_command_publisher::{
     CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandPublisher,
-    RunningCommandStart, WriteCommandInputParams, command_act_unsupported,
+    RunningCommandStart,
 };
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
 use self::drawing::drawn_row;
 use self::feed::OutputRing;
-use self::refusals::not_in_foreground;
 
+mod actions;
 mod drawing;
 mod feed;
 mod refusals;
@@ -277,120 +275,25 @@ impl RunningCommandSets {
             .is_some_and(|commands| !commands.rows.is_empty() || !commands.unpaired.is_empty())
     }
 
-    /// The person's move to the background, carried out by the original driver, for a command
-    /// the agent waits on. Refused with `agent.command.notInForeground` for any other, with
-    /// `provider.capability.unsupported` where the provider cannot move it, and with the
-    /// provider's refusal.
-    pub async fn move_to_background(
-        &self,
-        providers: &ProviderRegistry,
-        session_id: SessionId,
-        command_id: &CommandId,
-    ) -> Result<(), HandlerError> {
-        let (shell, identity, start) = {
-            let sessions = self.lock();
-            let row = sessions
-                .get(&session_id)
-                .and_then(|commands| commands.row(command_id))
-                .filter(|row| row.is_started() && row.state == RowState::Foreground)
-                .ok_or_else(|| not_in_foreground(command_id))?;
-            if !row.start.can_move_to_background {
-                return Err(command_act_unsupported(command_id).into());
-            }
-            let shell = row.shell.as_ref().map(|job| Arc::clone(&job.control));
-            (shell, row.identity, RunningCommandStart::from(&row.start))
-        };
-        providers.check_capability(&start.provider, DriverCapabilityFlag::CommandBackground)?;
-        if let Some(shell) = shell {
-            shell.background();
-        } else if !providers
-            .lookup(&start.provider)?
-            .move_command_to_background(start)
-            .await?
-        {
-            return Err(not_in_foreground(command_id).into());
-        }
-        let mut sessions = self.lock();
-        if let Some(commands) = sessions.get_mut(&session_id)
-            && let Some(row) = commands.row_mut(command_id)
-            && identity == row.identity
-            && row.move_to_background()
-        {
-            commands.publish_commands();
-        }
-        Ok(())
-    }
-
-    /// The person's input: an open askpass prompt takes it as its answer, the end of input alone
-    /// answering it empty and every later prompt of the command at once; otherwise the starting
-    /// driver writes it to a command that takes input. Refused with `agent.command.takesNoInput`
-    /// for any other command, and with the provider's refusal.
-    pub async fn write(
-        &self,
-        providers: &ProviderRegistry,
-        session_id: SessionId,
-        command_id: &CommandId,
-        input: CommandInput,
-    ) -> Result<(), HandlerError> {
-        let (shell, command) = {
-            let mut sessions = self.lock();
-            let Some(commands) = sessions.get_mut(&session_id) else {
-                return Err(takes_no_input(command_id).into());
-            };
-            let Some(row) = commands.row_mut(command_id) else {
-                return Err(takes_no_input(command_id).into());
-            };
-            if matches!(row.state, RowState::Stopping { .. }) {
-                return Err(takes_no_input(command_id).into());
-            }
-            row.facts.echo_start = None;
-            if let Some(prompt) = row.facts.prompt.take() {
-                row.facts.is_input_ended = input.is_end_of_input;
-                prompt.answer.answer(input.text.unwrap_or_default());
-                commands.publish_commands();
-                return Ok(());
-            }
-            if !row.is_started() || !row.start.accepts_input {
-                return Err(takes_no_input(command_id).into());
-            }
-            (
-                row.shell.as_ref().map(|job| Arc::clone(&job.control)),
-                RunningCommandStart::from(&row.start),
-            )
-        };
-        if let Some(shell) = shell {
-            return shell.write(input).await;
-        }
-        providers
-            .lookup(&command.provider)?
-            .write_command_input(WriteCommandInputParams {
-                command,
-                text: input.text,
-                is_end_of_input: input.is_end_of_input,
-            })
-            .await?;
-        Ok(())
-    }
-
     /// Whether the original command is still held, including while an approval
     /// supplies its executor or a sandbox retry replaces it.
     pub fn has_running_command(&self, start: &RunningCommandStart) -> bool {
         self.lock()
             .get(&start.session_id)
-            .and_then(|commands| commands.row(&start.command_id))
-            .is_some_and(|row| start.same_command(&row.start))
+            .is_some_and(|commands| commands.rows.iter().any(|row| row.owns(start)))
     }
 
-    /// Capture the original command before waiting for any other session read.
+    /// Pin the unique command that matches the executor. The predicate runs under the set lock.
     pub fn command_start(
         &self,
         session_id: SessionId,
         command_id: &CommandId,
+        owner: impl Fn(&RunningCommandStart) -> bool,
     ) -> Option<RunningCommandStart> {
         self.lock()
             .get(&session_id)?
-            .row(command_id)
-            .map(|row| RunningCommandStart::from(&row.start))
+            .row(command_id, |row| owner(&row.capture()))
+            .map(CommandRow::capture)
     }
 
     /// Every command of `session_id`'s set, one whose stop is under way included, in start order.
@@ -444,25 +347,10 @@ impl RunningCommandSets {
         }
     }
 
-    fn update_row(
-        &self,
-        session_id: SessionId,
-        command_id: &CommandId,
-        change: impl FnOnce(&mut CommandRow),
-    ) {
-        let mut sessions = self.lock();
-        if let Some(commands) = sessions.get_mut(&session_id)
-            && let Some(row) = commands.row_mut(command_id)
-        {
-            change(row);
-            commands.publish_commands();
-        }
-    }
-
     // Adds a row for `start` in `state`, paired with a wrapper already waiting for it, whose
     // output then starts.
     fn add_row(commands: &mut SessionCommands, start: CommandStart, state: RowState) {
-        let mut row = CommandRow::new(start, state);
+        let mut row = CommandRow::new(start, state, mint_output_id());
         commands.pair_waiting_wrapper(&mut row);
         commands.rows.push(row);
         commands.publish_commands();
@@ -516,11 +404,15 @@ impl RunningCommandSets {
     }
 }
 
+/// Mint one opaque identity per admission, including a pending terminal lease.
+pub fn mint_output_id() -> CommandOutputId {
+    CommandOutputId::try_from(mint_uuid_v7()).expect("a minted UUID is a command output id")
+}
+
 impl CommandRow {
-    fn new(start: CommandStart, state: RowState) -> Self {
+    fn new(start: CommandStart, state: RowState, identity: CommandOutputId) -> Self {
         Self {
-            identity: CommandOutputId::try_from(mint_uuid_v7())
-                .expect("a minted UUID is a command output id"),
+            identity,
             shell: None,
             start,
             started: Instant::now(),
@@ -532,8 +424,24 @@ impl CommandRow {
         }
     }
 
+    fn capture(&self) -> RunningCommandStart {
+        RunningCommandStart {
+            output_id: Some(self.identity),
+            ..RunningCommandStart::from(&self.start)
+        }
+    }
+
+    fn owns(&self, target: &RunningCommandStart) -> bool {
+        // A shell reservation keeps its identity when its start mark sets the clock.
+        if self.shell.is_some() {
+            return target.output_id == Some(self.identity);
+        }
+        target.output_id.is_none_or(|id| self.identity == id) && target.same_command(&self.start)
+    }
+
     fn matches_start(&self, target: &RunningCommandStart) -> bool {
-        self.start.process_id == target.process_id
+        target.output_id.is_none_or(|id| self.identity == id)
+            && self.start.process_id == target.process_id
             && self.start.tool_call_id == target.tool_call_id
             && target.identifies(&self.start)
     }
@@ -642,9 +550,7 @@ impl RunningCommandPublisher for RunningCommandSets {
     fn publish_output(&self, start: &RunningCommandStart, data: String) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&start.session_id)
-            && let Some(index) = commands.index(&start.command_id)
-            && commands.rows[index].shell.is_none()
-            && commands.rows[index].matches_start(start)
+            && let Some(index) = commands.matching(start)
         {
             commands.publish_output(index, &data);
         }
@@ -653,9 +559,8 @@ impl RunningCommandPublisher for RunningCommandSets {
     fn observe_agent_input(&self, start: &RunningCommandStart, input: &str) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&start.session_id)
-            && let Some(row) = commands.row_mut(&start.command_id)
-            && row.matches_start(start)
-            && row.mark_input_echo(input)
+            && let Some(index) = commands.matching(start)
+            && commands.rows[index].mark_input_echo(input)
         {
             commands.publish_commands();
         }
@@ -664,7 +569,7 @@ impl RunningCommandPublisher for RunningCommandSets {
     fn command_started(&self, start: CommandStart) {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
-        if let Some(index) = commands.index(&start.command_id) {
+        if let Some(index) = commands.provider_index(&start) {
             if !commands.rows[index].accepts_update(&start) {
                 return;
             }
@@ -703,7 +608,10 @@ impl RunningCommandPublisher for RunningCommandSets {
     fn command_moved_to_background(&self, start: CommandStart) {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
-        match commands.row_mut(&start.command_id) {
+        match commands
+            .provider_index(&start)
+            .map(|index| &mut commands.rows[index])
+        {
             Some(row) if !row.accepts_update(&start) => {}
             Some(row) => {
                 if row.move_to_background() {
@@ -719,10 +627,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let Some(commands) = sessions.get_mut(&start.session_id) else {
             return;
         };
-        if let Some(index) = commands.index(&start.command_id)
-            && commands.rows[index].shell.is_none()
-            && commands.rows[index].matches_start(start)
-        {
+        if let Some(index) = commands.matching(start) {
             self.end_row(commands, index, RowEnd::Provider(end));
         }
     }
@@ -753,7 +658,7 @@ impl RunningCommandPublisher for RunningCommandSets {
                 };
             let is_listed = listed
                 .iter()
-                .any(|start| start.command_id == row.start.command_id);
+                .any(|start| start.command_id == row.start.command_id && row.accepts_update(start));
             if is_covered && !is_listed {
                 self.end_row(commands, index, RowEnd::Unlisted);
             } else {
@@ -761,7 +666,10 @@ impl RunningCommandPublisher for RunningCommandSets {
             }
         }
         for start in listed {
-            match commands.row_mut(&start.command_id) {
+            match commands
+                .provider_index(&start)
+                .map(|index| &mut commands.rows[index])
+            {
                 Some(row) if !row.accepts_update(&start) => {}
                 // A list of the background commands puts a listed one the agent waited on there.
                 Some(row) => {
@@ -814,24 +722,40 @@ impl Default for SessionCommands {
 
 impl SessionCommands {
     fn running_starts(&self) -> Vec<RunningCommandStart> {
+        self.rows.iter().map(CommandRow::capture).collect()
+    }
+
+    fn output_index(&self, output_id: CommandOutputId) -> Option<usize> {
+        self.rows.iter().position(|row| row.identity == output_id)
+    }
+
+    fn provider_index(&self, start: &CommandStart) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.shell.is_none()
+                && row.start.command_id == start.command_id
+                && row.start.run_id == start.run_id
+                && row.start.provider == start.provider
+                && row.start.binding_id == start.binding_id
+        })
+    }
+
+    fn matching(&self, start: &RunningCommandStart) -> Option<usize> {
         self.rows
             .iter()
-            .map(|row| RunningCommandStart::from(&row.start))
-            .collect()
+            .position(|row| row.shell.is_none() && row.matches_start(start))
     }
 
-    fn index(&self, command_id: &CommandId) -> Option<usize> {
-        self.rows
+    fn row(
+        &self,
+        command_id: &CommandId,
+        owner: impl Fn(&CommandRow) -> bool,
+    ) -> Option<&CommandRow> {
+        let mut rows = self
+            .rows
             .iter()
-            .position(|row| &row.start.command_id == command_id)
-    }
-
-    fn row(&self, command_id: &CommandId) -> Option<&CommandRow> {
-        self.index(command_id).map(|index| &self.rows[index])
-    }
-
-    fn row_mut(&mut self, command_id: &CommandId) -> Option<&mut CommandRow> {
-        self.index(command_id).map(|index| &mut self.rows[index])
+            .filter(|row| &row.start.command_id == command_id && owner(row));
+        let row = rows.next()?;
+        rows.next().is_none().then_some(row)
     }
 
     fn unpaired_mut(&mut self, party: PartyId) -> Option<&mut UnpairedWrapper> {

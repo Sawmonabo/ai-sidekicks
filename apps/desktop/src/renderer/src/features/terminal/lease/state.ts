@@ -12,7 +12,7 @@
 // given the same events, listing, shell and device it gives the same state, so a rebuild is
 // deterministic and a reconnect heals by re-running it.
 
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import type { CommandId, CommandOutputId } from "@ai-sidekicks/contracts/command";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import {
   TERMINAL_CONTROL_CHANGED_EVENT,
@@ -63,6 +63,7 @@ export interface TerminalLeaseState {
   readonly holderRunId: RunId | undefined;
   /** The run's command the wire named as the holder; the run's hold ends when it ends. */
   readonly holderCommandId: CommandId | undefined;
+  readonly holderOutputId: CommandOutputId | undefined;
 }
 
 /** A holder read off the shell list or the shell's scrollback, at its lease version. */
@@ -104,6 +105,7 @@ export const UNREAD_TERMINAL_LEASE: TerminalLeaseState = {
   holderDeviceId: null,
   holderRunId: undefined,
   holderCommandId: undefined,
+  holderOutputId: undefined,
 };
 
 /**
@@ -129,6 +131,7 @@ export function projectTerminalLease(
         holderDeviceId: transition.holderDeviceId,
         holderRunId: transition.holderRunId,
         holderCommandId: transition.holderCommandId,
+        holderOutputId: transition.holderOutputId,
         leaseVersion: transition.leaseVersion,
       };
     }
@@ -148,6 +151,7 @@ export function projectTerminalLease(
     holderDeviceId,
     holderRunId,
     holderCommandId,
+    holderOutputId: newest?.holderOutputId,
   };
 }
 
@@ -156,6 +160,7 @@ interface LeaseReading {
   readonly holderDeviceId: DeviceId | null;
   readonly holderRunId: RunId | undefined;
   readonly holderCommandId: CommandId | undefined;
+  readonly holderOutputId: CommandOutputId | undefined;
   readonly leaseVersion: number;
 }
 
@@ -164,6 +169,7 @@ function readListedLease(listed: ListedTerminalLease): LeaseReading {
     holderDeviceId: listed.holder?.holderDeviceId ?? null,
     holderRunId: listed.holder?.holderRunId,
     holderCommandId: listed.holder?.holderCommandId,
+    holderOutputId: listed.holder?.holderOutputId,
     leaseVersion: listed.leaseVersion,
   };
 }

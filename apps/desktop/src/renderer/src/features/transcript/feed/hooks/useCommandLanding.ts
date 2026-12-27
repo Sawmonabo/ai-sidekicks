@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import type { RunningCommand } from "@ai-sidekicks/contracts/command";
 import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import {
@@ -20,7 +20,7 @@ export function useCommandLanding(
   visit: string,
   readChildPage: ((afterCursor: EventCursor) => void) | undefined,
 ): CommandLanding & {
-  readonly locate: (id: CommandId | undefined) => void;
+  readonly locate: (command: RunningCommand | undefined) => void;
   readonly jumpToAsk: (message: SentMessage) => void;
   readonly stepAsk: (cursor: EventCursor | undefined, direction: "older" | "newer") => void;
 } {
@@ -29,16 +29,17 @@ export function useCommandLanding(
   const { value, publish } = useSubjectScopedState<CommandLanding>(store, visit, () => ({}));
   const scope = useReadScope(store, visit);
   const locate = useCallback(
-    (commandId: CommandId | undefined) => {
+    (command: RunningCommand | undefined) => {
       const round = scope.openRound();
       publish({});
-      if (commandId === undefined) return;
+      if (command === undefined) return;
       void callDaemon(
         bridge,
         "agent.command.locate",
         {
           sessionId: heldIdAsWireId<SessionId>(store.sessionId),
-          commandId,
+          commandId: command.commandId,
+          outputId: command.outputId,
         },
         { signal: round.signal },
       ).then((reply) => {

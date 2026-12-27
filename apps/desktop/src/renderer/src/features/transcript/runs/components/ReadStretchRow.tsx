@@ -54,7 +54,7 @@ export function ReadStretchRow({
           active?.length
             ? active.map((command) => (
                 <RunningCommandRow
-                  key={command.command.commandId}
+                  key={command.command.outputId}
                   row={command}
                   argument={command.command.name}
                   output={null}

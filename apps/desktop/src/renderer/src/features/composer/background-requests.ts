@@ -102,6 +102,7 @@ function findForegroundTargets(
       (command): AgentCommandBackgroundTarget => ({
         kind: "command",
         commandId: command.commandId,
+        outputId: command.outputId,
       }),
     );
   if (!foreground.canMoveHelpers) {

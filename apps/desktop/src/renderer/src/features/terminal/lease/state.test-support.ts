@@ -42,7 +42,10 @@ export function transitionEvent(
       ...(options.holderRunId === undefined ? {} : { holderRunId: options.holderRunId }),
       ...(options.holderCommandId === undefined
         ? {}
-        : { holderCommandId: options.holderCommandId }),
+        : {
+            holderCommandId: options.holderCommandId,
+            holderOutputId: "019b7b30-0280-79a4-8110-cca0117a0175",
+          }),
       previousHolderDeviceId,
       reason,
       leaseVersion: options.leaseVersion ?? sequence,

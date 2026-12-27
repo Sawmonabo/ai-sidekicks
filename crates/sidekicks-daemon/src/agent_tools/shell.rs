@@ -208,7 +208,7 @@ impl ShellTools {
             .running
             .running_starts(session)
             .iter()
-            .any(|row| row.command_id == id)
+            .any(|row| row.command_id == id && row.run_id == run)
         {
             return Err(duplicate());
         }

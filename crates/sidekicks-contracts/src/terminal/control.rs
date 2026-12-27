@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::command::CommandId;
+use crate::command::{CommandId, CommandOutputId};
 use crate::jsonrpc::streaming::SubscriptionId;
 use crate::method::methods;
 use crate::run::id::RunId;
@@ -27,14 +27,13 @@ use crate::wire::{Never, NullableSchema, True, nullable};
 /// How many times a shell's holder has changed; a shell opens at 0.
 pub type LeaseVersion = SafeInt<0>;
 
-/// A run holds a shell only through one of its running commands, so a hold names both or neither:
-/// a run without its command leaves nothing to stop, and a command without its run names no agent.
-fn run_hold_names_its_command(has_run: bool, has_command: bool) -> garde::Result {
-    if has_run == has_command {
+/// A run's hold names the run, its command and that occurrence's live output together.
+fn run_hold_names_its_command(has_run: bool, has_command: bool, has_output: bool) -> garde::Result {
+    if has_run == has_command && has_command == has_output {
         Ok(())
     } else {
         Err(garde::Error::new(
-            "a run's hold names the run and its holding command together",
+            "a run's hold names the run, command and live output together",
         ))
     }
 }
@@ -47,8 +46,9 @@ macro_rules! terminal_holder {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         #[garde(allow_unvalidated)]
         #[schemars(extend("dependentRequired" = {
-            "holderRunId": ["holderCommandId"],
+            "holderRunId": ["holderCommandId", "holderOutputId"],
             "holderCommandId": ["holderRunId"],
+            "holderOutputId": ["holderRunId"],
         }))]
         pub struct $name {
             $($extra)*
@@ -70,9 +70,17 @@ macro_rules! terminal_holder {
             )]
             #[schemars(with = "CommandId")]
             #[garde(custom(|command: &Option<CommandId>, (): &()| {
-                run_hold_names_its_command(self.holder_run_id.is_some(), command.is_some())
+                run_hold_names_its_command(self.holder_run_id.is_some(), command.is_some(), self.holder_output_id.is_some())
             }))]
             pub holder_command_id: Option<CommandId>,
+            /// Only a run's hold identifies a live command occurrence.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "CommandOutputId")]
+            pub holder_output_id: Option<CommandOutputId>,
         }
     };
 }
@@ -196,8 +204,9 @@ macro_rules! control_changed_payload {
         #[garde(allow_unvalidated)]
         #[garde(custom(|payload: &Self, (): &()| payload.names_its_run_hold_whole()))]
         #[schemars(extend("type" = "object", "dependentRequired" = {
-            "holderRunId": ["holderCommandId"],
+            "holderRunId": ["holderCommandId", "holderOutputId"],
             "holderCommandId": ["holderRunId"],
+            "holderOutputId": ["holderRunId"],
         }))]
         pub enum TerminalControlChangedPayload {$(
             $(#[doc = $doc])+
@@ -239,6 +248,14 @@ macro_rules! release_arms {
                 )]
                 #[schemars(with = "CommandId")]
                 holder_command_id: Option<CommandId>,
+                /// Only a run's hold identifies a live command occurrence.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "CommandOutputId")]
+                holder_output_id: Option<CommandOutputId>,
                 /// The device that held it before, or `null`.
                 #[serde(deserialize_with = "nullable")]
                 #[schemars(with = "NullableSchema<DeviceId>")]
@@ -264,6 +281,14 @@ macro_rules! release_arms {
                 )]
                 #[schemars(with = "Never")]
                 holder_command_id: Option<Never>,
+                /// Only a run's hold identifies a live command occurrence.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                holder_output_id: Option<Never>,
                 /// The device it was moved off.
                 previous_holder_device_id: DeviceId,
             }
@@ -290,6 +315,14 @@ macro_rules! release_arms {
                     )]
                     #[schemars(with = "Never")]
                     holder_command_id: Option<Never>,
+                    /// Only a run's hold identifies a live command occurrence.
+                    #[serde(
+                        default,
+                        skip_serializing_if = "Option::is_none",
+                        deserialize_with = "crate::wire::present"
+                    )]
+                    #[schemars(with = "Never")]
+                    holder_output_id: Option<Never>,
                     /// The holder the release ended.
                     previous_holder_device_id: DeviceId,
                 }
@@ -318,8 +351,13 @@ impl TerminalControlChangedPayload {
             Self::Taken {
                 holder_run_id,
                 holder_command_id,
+                holder_output_id,
                 ..
-            } => run_hold_names_its_command(holder_run_id.is_some(), holder_command_id.is_some()),
+            } => run_hold_names_its_command(
+                holder_run_id.is_some(),
+                holder_command_id.is_some(),
+                holder_output_id.is_some(),
+            ),
             Self::TakenByForce { .. }
             | Self::AutoReleasedDisconnect { .. }
             | Self::AutoReleasedPaneClosed { .. }

@@ -168,6 +168,9 @@ pub enum AgentCommandSubscribeFrame {
         /// The command.
         #[garde(skip)]
         command_id: CommandId,
+        /// The occurrence that printed this piece.
+        #[garde(skip)]
+        output_id: CommandOutputId,
         /// The exclusive byte offset reached by this piece. A slow reader may miss a prefix.
         #[garde(skip)]
         end_offset: SafeInt<0>,
@@ -189,6 +192,8 @@ pub struct AgentCommandRequest {
     pub session_id: SessionId,
     /// The command.
     pub command_id: CommandId,
+    /// The occurrence the person selected.
+    pub output_id: CommandOutputId,
 }
 
 /// The opening of a command, for a session window or a child run's forward page.
@@ -202,14 +207,14 @@ pub struct AgentCommandLocation {
     pub after_cursor: EventCursor,
 }
 
-/// The provider acknowledged the command's stop.
+/// The provider acknowledged the stop or the selected command is already gone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct AgentCommandStopResponse {
     /// The command.
     pub command_id: CommandId,
-    /// True once the provider acknowledged the stop.
+    /// True once the provider acknowledged the stop or the selected command is gone.
     pub stopped: True,
 }
 
@@ -228,6 +233,8 @@ pub enum AgentCommandBackgroundTarget {
     Command {
         /// The command.
         command_id: CommandId,
+        /// The occurrence the person selected.
+        output_id: CommandOutputId,
     },
     /// A provider's own helper the agent waits on: Ctrl+B in the helper's transcript.
     Helper {
@@ -282,6 +289,8 @@ pub struct AgentCommandWriteRequest {
     pub session_id: SessionId,
     /// The command.
     pub command_id: CommandId,
+    /// The occurrence the person selected.
+    pub output_id: CommandOutputId,
     /// The typed text.
     #[serde(
         default,
@@ -479,11 +488,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 };
 
 impl ListKey for RunningCommand {
-    type Key = CommandId;
-    const KEY_MEMBER: Option<&'static str> = Some("commandId");
+    type Key = CommandOutputId;
+    const KEY_MEMBER: Option<&'static str> = Some("outputId");
 
-    fn list_key(&self) -> CommandId {
-        self.command_id.clone()
+    fn list_key(&self) -> CommandOutputId {
+        self.output_id
     }
 
     fn validate_item(&self, parent: &mut dyn FnMut() -> garde::Path, report: &mut garde::Report) {

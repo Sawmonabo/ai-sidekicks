@@ -116,6 +116,7 @@ interface TerminalLeaseTransitionInput {
   readonly holderRunId?: string;
   /** The run's command holding the shell, named whenever the run is. */
   readonly holderCommandId?: string;
+  readonly holderOutputId?: string;
   readonly previousHolderDeviceId: string | null;
   readonly reason: TerminalControlChangedPayload["reason"];
   /** The shell's lease version after this transition: one more for every change of holder. */
@@ -137,7 +138,10 @@ function leaseTransitionEntry(transition: TerminalLeaseTransitionInput): ScriptE
       ...(transition.holderRunId === undefined ? {} : { holderRunId: transition.holderRunId }),
       ...(transition.holderCommandId === undefined
         ? {}
-        : { holderCommandId: transition.holderCommandId }),
+        : {
+            holderCommandId: transition.holderCommandId,
+            holderOutputId: transition.holderOutputId,
+          }),
       previousHolderDeviceId: transition.previousHolderDeviceId,
       reason: transition.reason,
       leaseVersion: transition.leaseVersion,
@@ -224,6 +228,7 @@ const TERMINAL_LEASE_SCRIPT: readonly ScriptEntry[] = [
     holderDeviceId: OWNER_ID,
     holderRunId: TERMINAL_AGENT_RUN_ID,
     holderCommandId: TERMINAL_AGENT_COMMAND_ID,
+    holderOutputId: "019b7b30-0280-79a4-8110-cca0117a0175",
     previousHolderDeviceId: null,
     reason: "taken",
   }),
@@ -263,6 +268,7 @@ const TERMINAL_LEASE_SCRIPT: readonly ScriptEntry[] = [
     holderDeviceId: OWNER_ID,
     holderRunId: TERMINAL_AGENT_RUN_ID,
     holderCommandId: TERMINAL_AGENT_NEXT_COMMAND_ID,
+    holderOutputId: "019b7b30-0280-79a4-8110-cca0117a0176",
     previousHolderDeviceId: OWNER_ID,
     reason: "taken",
   }),

@@ -4,8 +4,8 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{
-    AgentCommandEndedPayload, AgentCommandSubscribeFrame, CommandEnding, CommandId, ExitCode,
-    RunningCommand,
+    AgentCommandEndedPayload, AgentCommandRequest, AgentCommandSubscribeFrame, CommandEnding,
+    CommandId, ExitCode, RunningCommand,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -25,8 +25,8 @@ use super::{
     CommandEndingAppender, CommandInput, PromptAnswer, RunningCommandSets, WrapperCommand,
     next_sent_frame, next_sent_set_where,
 };
+use crate::command::channel::mint_party_id;
 use crate::command::channel::stop::StoppedCommandParties;
-use crate::command::channel::{PartyId, mint_party_id};
 use crate::command::waiting_checks::WaitingState;
 use crate::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -41,6 +41,7 @@ use crate::port::running_command_publisher::{
 };
 
 mod endings;
+mod input;
 
 const SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e";
 const RUN: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0f";
@@ -160,8 +161,22 @@ fn exit_code(code: i64) -> Option<ExitCode> {
 fn running(fixture: &Fixture, id: &str) -> RunningCommandStart {
     fixture
         .sets
-        .command_start(session(), &command(id))
+        .command_start(session(), &command(id), |_| true)
         .expect("running")
+}
+
+fn request(fixture: &Fixture, id: &str) -> AgentCommandRequest {
+    let command_id = command(id);
+    let output_id = fixture
+        .sets
+        .command_start(session(), &command_id, |_| true)
+        .and_then(|start| start.output_id)
+        .unwrap_or_else(super::mint_output_id);
+    AgentCommandRequest {
+        session_id: session(),
+        command_id,
+        output_id,
+    }
 }
 
 /// A command `id` running `name`.
@@ -257,7 +272,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         .expect("a command not running is stopped");
     let refused = fixture
         .sets
-        .move_to_background(&driver, session(), &command("absent"))
+        .move_to_background(&driver, request(&fixture, "absent"))
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -271,7 +286,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     };
     let refused = fixture
         .sets
-        .write(&driver, session(), &command("absent"), input.clone())
+        .write(&driver, request(&fixture, "absent"), input.clone())
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -301,6 +316,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         AgentCommandSubscribeFrame::Output {
             session_id: session(),
             command_id: command("stop-me"),
+            output_id: request(&fixture, "stop-me").output_id,
             end_offset: SafeInt::from_usize("tick".len()),
             full_output_available: true,
             data: "tick".to_owned(),
@@ -324,7 +340,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     assert_eq!(acts.asked(), ["stop"]);
     let refused = fixture
         .sets
-        .move_to_background(&driver, session(), &command("stop-me"))
+        .move_to_background(&driver, request(&fixture, "stop-me"))
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -417,7 +433,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.command_started(unmovable);
     let refused = fixture
         .sets
-        .move_to_background(&driver, session(), &command("unmovable"))
+        .move_to_background(&driver, request(&fixture, "unmovable"))
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -427,7 +443,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.command_started(start("unmoved", "npm test"));
     let refused = fixture
         .sets
-        .move_to_background(&unmoved_driver, session(), &command("unmoved"))
+        .move_to_background(&unmoved_driver, request(&fixture, "unmoved"))
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -438,12 +454,12 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         .command_started(start("move-me", "npm run dev"));
     fixture
         .sets
-        .move_to_background(&driver, session(), &command("move-me"))
+        .move_to_background(&driver, request(&fixture, "move-me"))
         .await
         .expect("moved");
     let refused = fixture
         .sets
-        .move_to_background(&driver, session(), &command("move-me"))
+        .move_to_background(&driver, request(&fixture, "move-me"))
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -455,7 +471,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     // does, and an open prompt's answer, masked by its kind, the end of input answering it empty.
     let refused = fixture
         .sets
-        .write(&driver, session(), &command("move-me"), input.clone())
+        .write(&driver, request(&fixture, "move-me"), input.clone())
         .await;
     assert_eq!(
         refusal_code(refused.expect_err("refused")),
@@ -468,7 +484,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.command_started(typed);
     fixture
         .sets
-        .write(&driver, session(), &command("typed"), input.clone())
+        .write(&driver, request(&fixture, "typed"), input.clone())
         .await
         .expect("written");
     assert_eq!(acts.asked().last(), Some(&"write"));
@@ -528,7 +544,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     };
     fixture
         .sets
-        .write(&driver, session(), &command("asking"), end_of_input)
+        .write(&driver, request(&fixture, "asking"), end_of_input)
         .await
         .expect("answered");
     assert_eq!(lock(&answered).as_deref(), Some(""));
@@ -547,7 +563,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     let before = acts.asked();
     let refused = fixture
         .sets
-        .write(&driver, session(), &command("typed"), input.clone())
+        .write(&driver, request(&fixture, "typed"), input.clone())
         .await
         .expect_err("a stopping command refuses input");
     assert_eq!(refusal_code(refused), RefusalCode::AgentCommandTakesNoInput);
@@ -695,6 +711,7 @@ async fn two_runs_of_one_command_each_settle_their_own_row() {
         AgentCommandSubscribeFrame::Output {
             session_id: session(),
             command_id: command("second"),
+            output_id: request(&fixture, "second").output_id,
             end_offset: SafeInt::from_usize("second's".len()),
             full_output_available: true,
             data: "second's".to_owned(),
@@ -824,69 +841,4 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
         .command_ended(&running(&fixture, "task-1"), end(Some(0), None));
     let (_, ending, _) = next_ending(&mut fixture).await;
     assert_eq!(ending.tool_call_id, Some(call));
-}
-
-// Fails when a prompt after the person ended the command's input opens again, so each of ssh's
-// retries raises a new prompt, or when an answer with text ends the prompts too. Mutations: the
-// ended-input check dropped from `prompt_opened`; `is_input_ended` set true on every answer.
-#[tokio::test]
-async fn after_the_input_ends_a_commands_later_prompts_answer_empty_at_once() {
-    let fixture = fixture();
-    let acts = Arc::new(DriverScript::default());
-    let driver = scripted_driver(&acts, true);
-    fixture.sets.command_started(start("push", "git push"));
-    let push_wrapper = mint_party_id();
-    fixture.sets.wrapper_started(
-        session(),
-        push_wrapper,
-        None,
-        WrapperCommand::Line("git push".to_owned()),
-        Weak::new(),
-    );
-    let answers = Arc::new(Mutex::new(Vec::new()));
-    let prompt = |askpass: PartyId| {
-        let answers = Arc::clone(&answers);
-        fixture.sets.prompt_opened(
-            session(),
-            push_wrapper,
-            askpass,
-            NonEmptyText::new("Enter passphrase: ".to_owned()).expect("text"),
-            true,
-            PromptAnswer::new(move |text| lock(&answers).push((askpass, text))),
-        );
-    };
-    let push = command("push");
-    let write = |text: Option<&str>, is_end_of_input: bool| {
-        fixture.sets.write(
-            &driver,
-            session(),
-            &push,
-            CommandInput {
-                device_id: DeviceId::new("device".to_owned()).expect("a device id"),
-                transport_id: TransportId(1),
-                text: text.map(str::to_owned),
-                is_end_of_input,
-            },
-        )
-    };
-    let [first, second, third] = std::array::from_fn(|_| mint_party_id());
-    prompt(first);
-    write(Some("wrong"), false).await.expect("answered");
-    prompt(second);
-    assert_eq!(
-        lock(&answers).len(),
-        1,
-        "a prompt after a typed answer stays open"
-    );
-    write(None, true).await.expect("answered");
-    prompt(third);
-    assert_eq!(
-        *lock(&answers),
-        [
-            (first, "wrong".to_owned()),
-            (second, String::new()),
-            (third, String::new())
-        ]
-    );
-    assert_eq!(acts.asked(), Vec::<&str>::new());
 }

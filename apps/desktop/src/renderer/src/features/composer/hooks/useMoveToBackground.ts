@@ -48,7 +48,7 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
       const foreground = read();
       moveToBackground(wireSessionId, foreground, ({ target }) => {
         if (target.kind === "command") {
-          commands.rows.find((row) => row.command.commandId === target.commandId)?.move();
+          commands.rows.find((row) => row.command.outputId === target.outputId)?.move();
           return;
         }
         const helper = foreground.children?.find(

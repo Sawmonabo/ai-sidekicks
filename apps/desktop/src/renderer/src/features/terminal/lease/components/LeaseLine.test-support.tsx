@@ -68,7 +68,7 @@ function LeaseLineWithTake(props: {
 }): React.JSX.Element {
   const [sessionStore] = useState(() => initializedStore(TAKE_TARGET.sessionId));
   const takeShell = useTakeShell(props.bridge, TAKE_TARGET, props.state.holderDeviceId);
-  const stopRun = useStopRun(props.bridge, TAKE_TARGET.sessionId, props.state.holderCommandId);
+  const stopRun = useStopRun(props.bridge, TAKE_TARGET.sessionId, props.state);
   return (
     <LeaseLine
       bridge={props.bridge}

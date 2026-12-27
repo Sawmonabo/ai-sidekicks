@@ -259,7 +259,7 @@ function ShellLeaseLine(props: {
     if (!accepted || lease.holderDeviceId === accepted.previous) return;
     if (accepted.focus() && lease.holder === "held-by-this-device") focusShell?.();
   }, [accepted, lease.holderDeviceId, lease.holder, focusShell]);
-  const stopRun = useStopRun(bridge, sessionId, lease.holderCommandId);
+  const stopRun = useStopRun(bridge, sessionId, lease);
   const deviceName = useDeviceName(
     lease.holder === "held-by-another-device" ? (lease.holderDeviceId ?? undefined) : undefined,
   );

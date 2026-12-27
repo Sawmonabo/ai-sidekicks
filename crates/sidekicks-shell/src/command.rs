@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::command::{CommandId, ExitCode};
+use sidekicks_contracts::command::{CommandId, CommandOutputId, ExitCode};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::command::running_set::shell::ShellCommandControl;
-use sidekicks_provider::command::running_set::{CommandInput, RunningCommandSets, takes_no_input};
+use sidekicks_provider::command::running_set::{
+    CommandInput, RunningCommandSets, mint_output_id, takes_no_input,
+};
 use sidekicks_provider::command::waiting_checks::WaitingChecks;
 use sidekicks_provider::driver::agent_tools::SHELL_ANSWER_CHARACTERS;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
@@ -49,6 +51,8 @@ pub struct ShellAnswer {
 pub struct ShellCommand {
     /// Identity and attribution on the running row.
     pub(crate) start: CommandStart,
+    /// The occurrence held through the lease, including before submission.
+    pub(crate) output_id: CommandOutputId,
     /// The shell that received this line.
     pub terminal_id: TerminalId,
     /// The level and run under which the caller was allowed to send this command.
@@ -87,6 +91,7 @@ impl ShellCommand {
     ) -> Arc<Self> {
         Arc::new(Self {
             start,
+            output_id: mint_output_id(),
             access,
             terminal_id: shell.terminal_id.clone(),
             shell: Arc::downgrade(shell),
@@ -142,9 +147,9 @@ impl ShellCommand {
 
     /// Registers the lease line's Stop target before the take is announced.
     pub(crate) fn reserve(self: &Arc<Self>) -> bool {
-        self.running
-            .upgrade()
-            .is_some_and(|running| running.reserve_shell(self.start.clone(), self.clone()))
+        self.running.upgrade().is_some_and(|running| {
+            running.reserve_shell(self.start.clone(), self.output_id, self.clone())
+        })
     }
 
     /// Commits a pending line to the shell at write admission, unless Stop or an idle
@@ -154,7 +159,7 @@ impl ShellCommand {
             || !self
                 .running
                 .upgrade()
-                .is_some_and(|running| running.submit_shell(self.start.session_id, self.id()))
+                .is_some_and(|running| running.submit_shell(self.start.session_id, self.output_id))
         {
             return Err(HandlerError::Canceled);
         }
@@ -289,7 +294,7 @@ impl ShellCommand {
         if let Some(running) = self.running.upgrade() {
             let _output = lock(&self.output);
             if !self.is_closed() {
-                running.shell_waiting(self.start.session_id, self.id(), waiting);
+                running.shell_waiting(self.start.session_id, self.output_id, waiting);
             }
         }
         self.foreground.store(waiting, Ordering::Release);
@@ -321,7 +326,7 @@ impl ShellCommand {
                     };
                     let size = shell.size();
                     output.screen = Some(CommandOutput::new(size.rows, size.columns));
-                    running.shell_started(self.start.session_id, self.id());
+                    running.shell_started(self.start.session_id, self.output_id);
                     let console = output
                         .console
                         .clone()
@@ -354,7 +359,7 @@ impl ShellCommand {
         let shell = self.shell.clone();
         let running = self.running.clone();
         let session = self.start.session_id;
-        let id = self.id().clone();
+        let id = self.output_id;
         WaitingChecks::start_shell(
             move |full| {
                 let shell = shell.upgrade();
@@ -372,7 +377,7 @@ impl ShellCommand {
             },
             move |reading| {
                 if let Some(running) = running.upgrade() {
-                    running.shell_input(session, &id, reading);
+                    running.shell_input(session, id, reading);
                 }
             },
         )
@@ -391,7 +396,7 @@ impl ShellCommand {
         screen.push(bytes);
         output.decoder.push(bytes, |text| {
             if !text.is_empty() {
-                running.shell_output(self.start.session_id, self.id(), text);
+                running.shell_output(self.start.session_id, self.output_id, text);
             }
         });
     }
@@ -406,7 +411,7 @@ impl ShellCommand {
         if let Some(running) = self.running.upgrade() {
             let session = self.start.session_id;
             std::mem::take(&mut output.decoder).finish(|text| {
-                running.shell_output(session, self.id(), text);
+                running.shell_output(session, self.output_id, text);
             });
             let text = if let Some(mut screen) = output.screen.take() {
                 let read = screen.read();
@@ -422,7 +427,7 @@ impl ShellCommand {
                 | ShellCommandEnd::PromptWithoutEnd
                 | ShellCommandEnd::ShellEnded => None,
             };
-            output.stopped = running.shell_ended(session, self.id(), code, text);
+            output.stopped = running.shell_ended(session, self.output_id, code, text);
         }
         self.ended.send_replace(Some(end));
         output.stopped

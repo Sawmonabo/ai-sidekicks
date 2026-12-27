@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   AGENT_COMMAND_NOT_IN_FOREGROUND_CODE,
   type AgentCommandBackgroundTarget,
-  type CommandId,
+  type CommandOutputId,
   type RunningCommand,
 } from "@ai-sidekicks/contracts/command";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
@@ -127,7 +127,7 @@ class SessionCommands {
   readonly #changes = new Emitter<void>("running commands");
   readonly #attempts = new GenerationLatch();
   readonly #helpers = new Map<string, HelperMove>();
-  #entries = new Map<CommandId, CommandEntry>();
+  #entries = new Map<CommandOutputId, CommandEntry>();
   #views = new WeakMap<object, CommandsInView>();
   #links: SessionChildRunLinksRead | undefined;
   #stop: (() => void) | undefined;
@@ -170,7 +170,7 @@ class SessionCommands {
     const announcements: { key: string; failure: CommandFailure }[] = [];
     const rows = Array.from(this.#entries.values(), (entry) => {
       if (entry.failure?.source === source) {
-        announcements.push({ key: "command-" + entry.command.commandId, failure: entry.failure });
+        announcements.push({ key: "command-" + entry.command.outputId, failure: entry.failure });
       }
       return this.#row(entry, source);
     });
@@ -212,15 +212,15 @@ class SessionCommands {
     const stop = followRunningCommands(this.#bridge, this.#sessionId, (frame) => {
       if (frame.kind === "output") {
         this.#entries
-          .get(frame.commandId)
+          .get(frame.outputId)
           ?.tail.append(frame.data, frame.endOffset, frame.fullOutputAvailable);
         return;
       }
-      const next = new Map<CommandId, CommandEntry>();
+      const next = new Map<CommandOutputId, CommandEntry>();
       for (const command of frame.kind === "commands" ? frame.commands : []) {
-        const held = this.#entries.get(command.commandId);
-        if (held === undefined || held.command.outputId !== command.outputId) {
-          next.set(command.commandId, { command, tail: new CommandTail() });
+        const held = this.#entries.get(command.outputId);
+        if (held === undefined) {
+          next.set(command.outputId, { command, tail: new CommandTail() });
           continue;
         }
         held.command = command;
@@ -228,7 +228,7 @@ class SessionCommands {
           this.#attempts.supersede(held, MOVE);
           if (held.failure?.action === MOVE) delete held.failure;
         }
-        next.set(command.commandId, held);
+        next.set(command.outputId, held);
       }
       for (const [id, held] of this.#entries) {
         if (next.get(id) !== held) held.tail.dispose();
@@ -298,10 +298,10 @@ class SessionCommands {
 
   #row(entry: CommandEntry, source: object): LiveCommand {
     const { command, tail } = entry;
-    const { commandId } = command;
-    const target = { sessionId: this.#sessionId, commandId };
+    const { commandId, outputId } = command;
+    const target = { sessionId: this.#sessionId, commandId, outputId };
     const perform = (action: string, send: () => Promise<DaemonReply<unknown>>): void => {
-      if (this.#entries.get(commandId) !== entry) return;
+      if (this.#entries.get(outputId) !== entry) return;
       const move = action === MOVE ? this.#attempts.claim(entry, MOVE) : undefined;
       if (action === MOVE && (!move || !entry.command.canMoveToBackground)) {
         move?.release();
@@ -319,7 +319,7 @@ class SessionCommands {
             !momentPassed(reply.refusal.code) &&
             latest.isCurrent &&
             (!move || move.isCurrent) &&
-            this.#entries.get(commandId) === entry
+            this.#entries.get(outputId) === entry
           ) {
             entry.failure = { action, source, words: refusedActWords(action, reply.refusal) };
             this.#publish();
@@ -334,7 +334,7 @@ class SessionCommands {
       tail,
       failure: entry.failure?.words,
       stop: () => perform("stop", () => callDaemon(this.#bridge, "agent.command.stop", target)),
-      move: () => perform(MOVE, () => this.#move({ kind: "command", commandId })),
+      move: () => perform(MOVE, () => this.#move({ kind: "command", commandId, outputId })),
       write: (input) =>
         perform("send input", () =>
           callDaemon(this.#bridge, "agent.command.write", { ...target, ...input }),

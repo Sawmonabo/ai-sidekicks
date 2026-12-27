@@ -3,7 +3,7 @@
 
 import { useCallback } from "react";
 
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import type { TerminalLeaseState } from "../state.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -24,29 +24,33 @@ export interface UseStopRunResult {
 export function useStopRun(
   bridge: PlatformBridge,
   sessionId: SessionId,
-  holderCommandId: CommandId | undefined,
+  { holderCommandId, holderOutputId }: TerminalLeaseState,
 ): UseStopRunResult | undefined {
   const { value, publish } = useSubjectScopedState<StopRunPhase>(
     bridge,
-    `${sessionId} ${holderCommandId ?? ""}`,
+    `${sessionId} ${holderCommandId ?? ""} ${holderOutputId ?? ""}`,
     () => IDLE_STOP_RUN,
   );
   const { isInFlight } = value;
   const stop = useCallback(() => {
-    if (holderCommandId === undefined || isInFlight) {
+    if (holderCommandId === undefined || holderOutputId === undefined || isInFlight) {
       return;
     }
     publish({ isInFlight: true, refusal: undefined });
-    void callDaemon(bridge, "agent.command.stop", { sessionId, commandId: holderCommandId }).then(
-      (reply) => {
-        publish({
-          isInFlight: false,
-          refusal: reply.status === "refused" ? reply.refusal : undefined,
-        });
-      },
-    );
-  }, [bridge, holderCommandId, isInFlight, publish, sessionId]);
-  return holderCommandId === undefined ? undefined : { ...value, stop };
+    void callDaemon(bridge, "agent.command.stop", {
+      sessionId,
+      commandId: holderCommandId,
+      outputId: holderOutputId,
+    }).then((reply) => {
+      publish({
+        isInFlight: false,
+        refusal: reply.status === "refused" ? reply.refusal : undefined,
+      });
+    });
+  }, [bridge, holderCommandId, holderOutputId, isInFlight, publish, sessionId]);
+  return holderCommandId === undefined || holderOutputId === undefined
+    ? undefined
+    : { ...value, stop };
 }
 
 // The held part of the result, without the press.

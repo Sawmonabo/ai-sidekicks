@@ -144,14 +144,14 @@ function leaseOf(
   if (payload === undefined) {
     return { holder: null, leaseVersion: 0 };
   }
-  const { holderDeviceId, holderRunId, holderCommandId, leaseVersion } = payload;
+  const { holderDeviceId, holderRunId, holderCommandId, holderOutputId, leaseVersion } = payload;
   const holder =
     holderDeviceId === null
       ? null
       : ({
           holderDeviceId,
           ...(holderRunId === undefined ? {} : { holderRunId }),
-          ...(holderCommandId === undefined ? {} : { holderCommandId }),
+          ...(holderCommandId === undefined ? {} : { holderCommandId, holderOutputId }),
         } as TerminalControlHolder);
   return { holder, leaseVersion: leaseVersion as number };
 }

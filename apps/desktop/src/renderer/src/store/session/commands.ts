@@ -46,9 +46,15 @@ export function canOpenCommand(row: ProjectedTranscriptRow): boolean {
   );
 }
 
-/** Match a live command to an eligible opening. After it ends only its own command id matches. */
+/** Match a live command to an eligible opening. An ending must name the same command and call. */
 export function opensCommand(row: ProjectedTranscriptRow, command: RunningCommand): boolean {
-  if (row.commandEnd) return row.commandEnd.commandId === command.commandId;
+  if (row.commandEnd) {
+    return (
+      row.commandEnd.commandId === command.commandId &&
+      row.commandEnd.runId === command.runId &&
+      row.commandEnd.toolCallId === command.toolCallId
+    );
+  }
   return (
     command.toolCallId !== undefined &&
     row.kind === "run" &&

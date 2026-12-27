@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::command::{CommandId, ExitCode};
+use sidekicks_contracts::command::{CommandOutputId, ExitCode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
@@ -60,14 +60,18 @@ impl RunningCommandSets {
     pub fn reserve_shell(
         &self,
         start: CommandStart,
+        output_id: CommandOutputId,
         control: Arc<dyn ShellCommandControl>,
     ) -> bool {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
-        if commands.row(&start.command_id).is_some() {
+        if commands.rows.iter().any(|row| {
+            row.identity == output_id
+                || (row.start.command_id == start.command_id && row.start.run_id == start.run_id)
+        }) {
             return false;
         }
-        let mut row = CommandRow::new(start, RowState::Foreground);
+        let mut row = CommandRow::new(start, RowState::Foreground, output_id);
         row.shell = Some(ShellJob {
             control,
             phase: Phase::Pending,
@@ -78,11 +82,11 @@ impl RunningCommandSets {
 
     /// Commits the line to the terminal under the same lock as Stop. A canceled command
     /// never reaches the shell.
-    pub fn submit_shell(&self, session: SessionId, command: &CommandId) -> bool {
+    pub fn submit_shell(&self, session: SessionId, command: CommandOutputId) -> bool {
         let mut sessions = self.lock();
         let Some(row) = sessions
             .get_mut(&session)
-            .and_then(|commands| commands.row_mut(command))
+            .and_then(|commands| commands.rows.iter_mut().find(|row| row.identity == command))
         else {
             return false;
         };
@@ -97,12 +101,12 @@ impl RunningCommandSets {
     }
 
     /// Publishes a reserved command at the shell's start mark, preserving an in-flight stop.
-    pub fn shell_started(&self, session: SessionId, command: &CommandId) {
+    pub fn shell_started(&self, session: SessionId, command: CommandOutputId) {
         let mut sessions = self.lock();
         let Some(commands) = sessions.get_mut(&session) else {
             return;
         };
-        let Some(index) = commands.index(command) else {
+        let Some(index) = commands.output_index(command) else {
             return;
         };
         let row = &mut commands.rows[index];
@@ -121,10 +125,10 @@ impl RunningCommandSets {
 
     /// Publishes only terminal bytes on this command, keeping provider events with the
     /// same id out of the shell's live tail.
-    pub fn shell_output(&self, session: SessionId, command: &CommandId, data: &str) {
+    pub fn shell_output(&self, session: SessionId, command: CommandOutputId, data: &str) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session)
-            && let Some(index) = commands.index(command)
+            && let Some(index) = commands.output_index(command)
             && commands.rows[index].shell.is_some()
         {
             commands.publish_output(index, data);
@@ -132,11 +136,12 @@ impl RunningCommandSets {
     }
 
     /// Updates the shell command's foreground state as calls start and stop waiting.
-    pub fn shell_waiting(&self, session: SessionId, command: &CommandId, waiting: bool) {
-        self.update_row(session, command, |row| {
-            if row.shell.is_none() {
-                return;
-            }
+    pub fn shell_waiting(&self, session: SessionId, command: CommandOutputId, waiting: bool) {
+        let mut sessions = self.lock();
+        if let Some(commands) = sessions.get_mut(&session)
+            && let Some(row) = commands.rows.iter_mut().find(|row| row.identity == command)
+            && row.shell.is_some()
+        {
             if let RowState::Stopping { was_foreground } = &mut row.state {
                 *was_foreground = waiting;
             } else {
@@ -146,19 +151,20 @@ impl RunningCommandSets {
                     RowState::Background
                 };
             }
-        });
+            commands.publish_commands();
+        }
     }
 
     /// Records a change in whether the shell job waits for input or echoes what it reads.
     pub fn shell_input(
         &self,
         session: SessionId,
-        command: &CommandId,
+        command: CommandOutputId,
         reading: sidekicks_platforms::InputWaitReading,
     ) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session)
-            && let Some(row) = commands.row_mut(command)
+            && let Some(row) = commands.rows.iter_mut().find(|row| row.identity == command)
             && row.shell.is_some()
         {
             let state = WaitingState {
@@ -176,7 +182,7 @@ impl RunningCommandSets {
     pub fn shell_ended(
         &self,
         session: SessionId,
-        command: &CommandId,
+        command: CommandOutputId,
         code: Option<ExitCode>,
         output: String,
     ) -> bool {
@@ -184,9 +190,12 @@ impl RunningCommandSets {
         let Some(commands) = sessions.get_mut(&session) else {
             return false;
         };
-        let Some(index) = commands.index(command) else {
+        let Some(index) = commands.output_index(command) else {
             return false;
         };
+        if commands.rows[index].shell.is_none() {
+            return false;
+        }
         let stopped = matches!(commands.rows[index].state, RowState::Stopping { .. });
         if stopped || commands.rows[index].is_started() {
             self.end_row(commands, index, RowEnd::Shell(code, output));

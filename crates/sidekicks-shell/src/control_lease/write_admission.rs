@@ -176,7 +176,7 @@ fn is_held_by(writer: &ShellWriter, holder: Option<&LeaseHolder>) -> bool {
         (
             ShellWriter::Run(run) | ShellWriter::Command { run, .. },
             Some(LeaseHolder::Run(hold)),
-        ) => hold.run_id == run.run_id && hold.command_id == run.command_id,
+        ) => hold.matches(run),
         (ShellWriter::Command { connection, .. }, Some(LeaseHolder::Device(hold))) => {
             hold.is_bound_to(connection)
         }

@@ -211,6 +211,7 @@ impl ShellInput {
             run: ShellLeaseRun {
                 run_id: command.run_id(),
                 command_id: command.id().clone(),
+                output_id: command.output_id,
             },
             connection,
         };

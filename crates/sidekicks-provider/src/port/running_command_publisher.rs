@@ -4,7 +4,7 @@
 //! whole output lands as its tool call's result.
 
 use serde_json::json;
-use sidekicks_contracts::command::{CommandId, ExitCode};
+use sidekicks_contracts::command::{CommandId, CommandOutputId, ExitCode};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -119,6 +119,8 @@ pub struct StopCommandParams {
 /// binding, even when another run now owns the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningCommandStart {
+    /// Pinned when captured from the live set. Provider events carry native identity alone.
+    pub output_id: Option<CommandOutputId>,
     /// The provider that admitted the original start.
     pub provider: ProviderId,
     /// The executor process paired with the row, where known.
@@ -166,6 +168,7 @@ impl RunningCommandStart {
 impl From<&CommandStart> for RunningCommandStart {
     fn from(start: &CommandStart) -> Self {
         Self {
+            output_id: None,
             provider: start.provider.clone(),
             process_id: start.process_id.clone(),
             session_id: start.session_id,

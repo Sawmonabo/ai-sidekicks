@@ -7,7 +7,9 @@ use std::io;
 use std::sync::{Arc, Weak};
 
 use jiff::Timestamp;
-use sidekicks_contracts::command::{CommandId, ExitCode};
+#[cfg(any(test, feature = "test-support"))]
+use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -172,13 +174,9 @@ impl RunningCommandSets {
         let Some(commands) = sessions.get_mut(&start.session_id) else {
             return false;
         };
-        let Some(index) = commands.index(&start.command_id) else {
+        let Some(index) = commands.matching(start) else {
             return false;
         };
-        let row = &commands.rows[index];
-        if row.shell.is_some() || !row.matches_start(start) {
-            return false;
-        }
         let mut row = commands.rows.remove(index);
         // First approval belongs to this Stop. Only a confirmed retry of an
         // ended process supersedes it.
@@ -199,7 +197,12 @@ impl RunningCommandSets {
     /// and once it ended.
     #[cfg(any(test, feature = "test-support"))]
     pub fn paired_wrapper(&self, session_id: SessionId, command_id: &CommandId) -> Option<PartyId> {
-        match self.lock().get(&session_id)?.row(command_id)?.wrapper {
+        match self
+            .lock()
+            .get(&session_id)?
+            .row(command_id, |_| true)?
+            .wrapper
+        {
             RowWrapper::Paired(party) => Some(party),
             RowWrapper::Waiting | RowWrapper::Ended => None,
         }
@@ -213,9 +216,7 @@ impl RunningCommandSets {
     ) -> Option<(Arc<CommandEndpoint>, PartyId)> {
         let sessions = self.lock();
         let commands = sessions.get(&start.session_id)?;
-        let row = commands
-            .row(&start.command_id)
-            .filter(|row| row.matches_start(start))?;
+        let row = &commands.rows[commands.matching(start)?];
         let RowWrapper::Paired(party) = row.wrapper else {
             return None;
         };

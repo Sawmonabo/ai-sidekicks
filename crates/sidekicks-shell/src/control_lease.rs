@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use serde_json::json;
-use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::command::{CommandId, CommandOutputId};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::run::id::RunId;
@@ -76,6 +76,8 @@ pub(crate) struct ShellLeaseRun {
     pub(crate) run_id: RunId,
     /// The command it holds the shell for.
     pub(crate) command_id: CommandId,
+    /// The command occurrence that took the lease.
+    pub(crate) output_id: CommandOutputId,
 }
 
 /// Who writes one frame to a shell: a device's connection, or an agent's run on this machine.
@@ -127,7 +129,16 @@ struct DeviceHold {
 struct RunHold {
     run_id: RunId,
     command_id: CommandId,
+    output_id: CommandOutputId,
     kept_aside: Option<DeviceHold>,
+}
+
+impl RunHold {
+    fn matches(&self, run: &ShellLeaseRun) -> bool {
+        self.run_id == run.run_id
+            && self.command_id == run.command_id
+            && self.output_id == run.output_id
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,8 +282,7 @@ impl ShellControlLease {
     ) -> Result<bool, DomainError> {
         self.decide(|shared, state| {
             if let Some(LeaseHolder::Run(hold)) = &state.holder
-                && hold.run_id == run.run_id
-                && hold.command_id == run.command_id
+                && hold.matches(run)
             {
                 return match &state.pending {
                     Some(pending) => Step::Join(pending.clone()),
@@ -293,6 +303,7 @@ impl ShellControlLease {
             let run_hold = LeaseHolder::Run(RunHold {
                 run_id: run.run_id,
                 command_id: run.command_id.clone(),
+                output_id: run.output_id,
                 kept_aside,
             });
             Step::Join(shared.change_holder(
@@ -377,7 +388,7 @@ impl ShellControlLease {
     /// hand-back broadcast's failure, nobody holding.
     pub(crate) async fn release_command(&self, run: &ShellLeaseRun) -> Result<(), DomainError> {
         self.release_run_hold(
-            |hold| hold.run_id == run.run_id && hold.command_id == run.command_id,
+            |hold| hold.matches(run),
             TerminalControlChangedReason::AutoReleasedCommandEnded,
         )
         .await
@@ -589,11 +600,13 @@ impl LeaseShared {
                 holder_device_id: hold.device_id.clone(),
                 holder_run_id: None,
                 holder_command_id: None,
+                holder_output_id: None,
             },
             LeaseHolder::Run(hold) => TerminalControlHolder {
                 holder_device_id: self.machine_device_id.clone(),
                 holder_run_id: Some(hold.run_id),
                 holder_command_id: Some(hold.command_id.clone()),
+                holder_output_id: Some(hold.output_id),
             },
         }
     }
@@ -619,6 +632,7 @@ impl LeaseShared {
                 holder_device_id: described.holder_device_id,
                 holder_run_id: described.holder_run_id,
                 holder_command_id: described.holder_command_id,
+                holder_output_id: described.holder_output_id,
             },
         )
     }
@@ -669,6 +683,7 @@ impl LeaseShared {
                     holder_device_id: holder.holder_device_id,
                     holder_run_id: holder.holder_run_id,
                     holder_command_id: holder.holder_command_id,
+                    holder_output_id: holder.holder_output_id,
                     previous_holder_device_id: previous_device,
                 }
             }
@@ -680,6 +695,7 @@ impl LeaseShared {
                     holder_device_id: next_device.expect("a forced take names its holder"),
                     holder_run_id: None,
                     holder_command_id: None,
+                    holder_output_id: None,
                     previous_holder_device_id: previous_device_of_release(),
                 }
             }
@@ -691,6 +707,7 @@ impl LeaseShared {
                     holder_device_id: None,
                     holder_run_id: None,
                     holder_command_id: None,
+                    holder_output_id: None,
                     previous_holder_device_id: previous_device_of_release(),
                 }
             }
@@ -702,6 +719,7 @@ impl LeaseShared {
                     holder_device_id: None,
                     holder_run_id: None,
                     holder_command_id: None,
+                    holder_output_id: None,
                     previous_holder_device_id: previous_device_of_release(),
                 }
             }
@@ -713,6 +731,7 @@ impl LeaseShared {
                     holder_device_id: next_device,
                     holder_run_id: None,
                     holder_command_id: None,
+                    holder_output_id: None,
                     previous_holder_device_id: previous_device_of_release(),
                 }
             }
@@ -724,6 +743,7 @@ impl LeaseShared {
                     holder_device_id: next_device,
                     holder_run_id: None,
                     holder_command_id: None,
+                    holder_output_id: None,
                     previous_holder_device_id: previous_device_of_release(),
                 }
             }

@@ -28,7 +28,7 @@ async fn a_commands_ending_lands_after_its_run_on_the_binding_it_started_on() {
     *lock(&bound) = binding("binding-b");
     sets.command_ended(
         &sets
-            .command_start(session(), &command("long"))
+            .command_start(session(), &command("long"), |_| true)
             .expect("running"),
         end(Some(0), None),
     );

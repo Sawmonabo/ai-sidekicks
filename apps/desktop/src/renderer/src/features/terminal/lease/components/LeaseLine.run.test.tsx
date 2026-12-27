@@ -8,7 +8,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
 
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import type { CommandId, CommandOutputId } from "@ai-sidekicks/contracts/command";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -40,6 +40,7 @@ const SESSION_ID = "019b7b30-0280-7c3d-8110-cca0117a0170" as SessionId;
 const RUN_ID = "019b7b30-0280-7bd1-8110-cca0117a0171" as RunId;
 const AGENT_ID = "019b7b30-0280-7bd1-8110-cca0117a0172";
 const COMMAND_ID = "command-1" as CommandId;
+const OUTPUT_ID = "019b7b30-0280-79a4-8110-cca0117a0175" as CommandOutputId;
 
 /** The run's hold, its machine this device's, as the fold reads it. */
 const HELD_BY_A_RUN: TerminalLeaseState = {
@@ -48,6 +49,7 @@ const HELD_BY_A_RUN: TerminalLeaseState = {
   holderDeviceId: "019b7b30-0280-79a4-8110-cca0117a0173" as DeviceId,
   holderRunId: RUN_ID,
   holderCommandId: COMMAND_ID,
+  holderOutputId: OUTPUT_ID,
 };
 
 /** A bridge recording each daemon call and handing the case the agent stream's delivery. */
@@ -113,7 +115,7 @@ function RunHeldLeaseLine(props: {
     outputSubscriptionId: "019b7b30-0280-7c3d-8110-cca0117a0174" as SubscriptionId,
   }));
   const takeShell = useTakeShell(props.bridge, target, HELD_BY_A_RUN.holderDeviceId);
-  const stopRun = useStopRun(props.bridge, SESSION_ID, HELD_BY_A_RUN.holderCommandId);
+  const stopRun = useStopRun(props.bridge, SESSION_ID, HELD_BY_A_RUN);
   return (
     <LeaseLine
       bridge={props.bridge}
@@ -157,7 +159,10 @@ describe("a running command's hold", () => {
       await Promise.resolve();
     });
     expect(calls.filter((call) => call.method === "agent.command.stop")).toStrictEqual([
-      { method: "agent.command.stop", params: { sessionId: SESSION_ID, commandId: COMMAND_ID } },
+      {
+        method: "agent.command.stop",
+        params: { sessionId: SESSION_ID, commandId: COMMAND_ID, outputId: OUTPUT_ID },
+      },
     ]);
   });
 });

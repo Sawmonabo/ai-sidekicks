@@ -12,7 +12,7 @@ export function RunningCommandList(props: {
   return (
     <>
       {props.rows.map((row) => (
-        <RunningCommandRow key={row.command.commandId} row={row} onShow={() => props.show(row)} />
+        <RunningCommandRow key={row.command.outputId} row={row} onShow={() => props.show(row)} />
       ))}
       {props.childRunId === undefined ? (
         <button className="meridian-clickable-word" type="button" onClick={props.stopAll}>

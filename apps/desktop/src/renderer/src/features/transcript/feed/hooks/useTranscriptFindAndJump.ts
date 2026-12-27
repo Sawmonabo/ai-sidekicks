@@ -4,7 +4,7 @@
 
 import { useContext, useCallback, useLayoutEffect, useRef } from "react";
 
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import type { RunningCommand } from "@ai-sidekicks/contracts/command";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { getWindow } from "@floating-ui/utils/dom";
@@ -39,7 +39,7 @@ export function useTranscriptFindAndJump(inputs: {
   readonly rowKeyByEventId: ReadonlyMap<string, string>;
   readonly rowsByKey: ReadonlyMap<string, ProjectedTranscriptRow>;
   readonly childRunId?: string | undefined;
-  readonly locate: (id: CommandId | undefined) => void;
+  readonly locate: (command: RunningCommand | undefined) => void;
   /** The unfurled window's system messages, whose line a match in one reads. */
   readonly systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>;
   /** The system messages whose summary is open, which a match reads too. */
@@ -94,10 +94,8 @@ export function useTranscriptFindAndJump(inputs: {
     () =>
       showCommand?.subscribe((request) => {
         if (request.childRunId !== childRunId) return;
-        const row =
-          rows.find((candidate) => candidate.commandEnd?.commandId === request.command.commandId) ??
-          rows.findLast((candidate) => opensCommand(candidate, request.command));
-        locate(row === undefined ? request.command.commandId : undefined);
+        const row = rows.findLast((candidate) => opensCommand(candidate, request.command));
+        locate(row === undefined ? request.command : undefined);
         if (row !== undefined) {
           showRow(row.id);
           focusTranscriptViewport();

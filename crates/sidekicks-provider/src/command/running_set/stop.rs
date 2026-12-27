@@ -36,13 +36,10 @@ impl RunningCommandSets {
             let Some(commands) = sessions.get_mut(&session_id) else {
                 return Ok(StoppedCommandParties::default());
             };
-            let Some(row) = commands
-                .row_mut(command_id)
-                .filter(|row| target.same_command(&row.start))
-            else {
+            let Some(row) = commands.rows.iter_mut().find(|row| row.owns(target)) else {
                 return Ok(StoppedCommandParties::default());
             };
-            if !target.identifies(&row.start) {
+            if row.shell.is_none() && !target.identifies(&row.start) {
                 return Err(not_stopped(command_id).into());
             }
             match row.state {
@@ -70,7 +67,7 @@ impl RunningCommandSets {
                         return Ok(stopped);
                     }
                     let shell = row.shell.as_ref().map(|job| Arc::clone(&job.control));
-                    let command = RunningCommandStart::from(&row.start);
+                    let command = row.capture();
                     commands.publish_commands();
                     Ok((answer, shell, command))
                 }
@@ -83,7 +80,6 @@ impl RunningCommandSets {
         let pending = PendingStop {
             sets: self,
             session_id,
-            command_id,
             answer,
         };
         let stopped = if let Some(shell) = shell {
@@ -106,11 +102,12 @@ impl RunningCommandSets {
                 // reply is in flight. Settle all waiters under the same lock
                 // that changes the attempt, without affecting its next Stop.
                 let sessions = self.lock();
-                if sessions
-                    .get(&session_id)
-                    .and_then(|commands| commands.row(command_id))
-                    .is_some_and(|row| target.same_command(&row.start) && !pending.owns(row))
-                {
+                if sessions.get(&session_id).is_some_and(|commands| {
+                    commands
+                        .rows
+                        .iter()
+                        .any(|row| row.owns(target) && !pending.owns(row))
+                }) {
                     HandlerError::from(not_stopped(command_id))
                 } else {
                     pending.answer.send_replace(Some(Ok(parties.clone())));
@@ -161,7 +158,6 @@ impl RunningCommandSets {
 struct PendingStop<'call> {
     sets: &'call RunningCommandSets,
     session_id: SessionId,
-    command_id: &'call CommandId,
     answer: watch::Sender<Option<StopAnswer>>,
 }
 
@@ -191,11 +187,11 @@ impl Drop for PendingStop<'_> {
         if matches!(*self.answer.borrow(), Some(Ok(_))) {
             return;
         }
-        self.sets
-            .update_row(self.session_id, self.command_id, |row| {
-                if self.owns(row) {
-                    row.clear_stop();
-                }
-            });
+        if let Some(commands) = self.sets.lock().get_mut(&self.session_id)
+            && let Some(row) = commands.rows.iter_mut().find(|row| self.owns(row))
+        {
+            row.clear_stop();
+            commands.publish_commands();
+        }
     }
 }

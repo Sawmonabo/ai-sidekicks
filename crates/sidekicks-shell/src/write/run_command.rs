@@ -191,6 +191,10 @@ async fn run_command(
     let run = ShellLeaseRun {
         run_id: request.run_id,
         command_id: request.command_id.clone(),
+        output_id: tracking.as_ref().map_or_else(
+            sidekicks_provider::command::running_set::mint_output_id,
+            |command| command.output_id,
+        ),
     };
     match lease
         .take_for_run(&run, || {

@@ -109,10 +109,7 @@ pub(crate) fn register_command_methods(
     registry.register::<AgentCommandStop, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&stop_sources);
         async move {
-            if let Some(start) = sources
-                .running
-                .command_start(request.session_id, &request.command_id)
-            {
+            if let Some(start) = sources.running.selected_command(&request) {
                 sources
                     .running
                     .stop(&sources.providers, &start, CommandStopCause::Person)
@@ -132,10 +129,20 @@ pub(crate) fn register_command_methods(
         let sources = Arc::clone(&background_sources);
         async move {
             match &request.target {
-                AgentCommandBackgroundTarget::Command { command_id } => {
+                AgentCommandBackgroundTarget::Command {
+                    command_id,
+                    output_id,
+                } => {
                     if let Err(error) = sources
                         .running
-                        .move_to_background(&sources.providers, request.session_id, command_id)
+                        .move_to_background(
+                            &sources.providers,
+                            AgentCommandRequest {
+                                session_id: request.session_id,
+                                command_id: command_id.clone(),
+                                output_id: *output_id,
+                            },
+                        )
                         .await
                     {
                         require_session(&sources.pool, request.session_id).await?;
@@ -183,8 +190,11 @@ pub(crate) fn register_command_methods(
                 .running
                 .write(
                     &sources.providers,
-                    request.session_id,
-                    &request.command_id,
+                    AgentCommandRequest {
+                        session_id: request.session_id,
+                        command_id: request.command_id,
+                        output_id: request.output_id,
+                    },
                     input,
                 )
                 .await
@@ -218,7 +228,7 @@ impl CommandMethodSources {
         request: AgentCommandRequest,
     ) -> Result<AgentCommandLocation, HandlerError> {
         let session_id = request.session_id;
-        let start = self.running.command_start(session_id, &request.command_id);
+        let start = self.running.selected_command(&request);
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let sequence = self
             .pool

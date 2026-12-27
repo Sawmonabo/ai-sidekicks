@@ -687,10 +687,9 @@ impl CodexExecRelay {
         let exit_code = end
             .and_then(|end| end.exit_code)
             .and_then(|code| ExitCode::new(i64::from(code)));
-        let Some(start) = sets
-            .command_start(command.session_id, &command_id)
-            .filter(|start| command.owns_start(start))
-        else {
+        let Some(start) = sets.command_start(command.session_id, &command_id, |start| {
+            command.owns_start(start)
+        }) else {
             return;
         };
         sets.command_ended(

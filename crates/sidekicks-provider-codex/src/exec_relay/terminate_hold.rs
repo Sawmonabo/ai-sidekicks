@@ -87,9 +87,9 @@ impl CodexExecRelay {
             .port()
             .zip(CommandId::new(call.to_owned()))
             .and_then(|(sets, command_id)| {
-                let start = sets
-                    .command_start(command.session_id, &command_id)
-                    .filter(|start| command.owns_start(start))?;
+                let start = sets.command_start(command.session_id, &command_id, |start| {
+                    command.owns_start(start)
+                })?;
                 sets.command_wrapper(&start)
             });
         let Some((channel, party)) = wrapper else {

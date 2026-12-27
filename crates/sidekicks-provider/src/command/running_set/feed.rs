@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{
-    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId, CommandInputEcho,
-    CommandOutputId,
+    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandInputEcho, CommandOutputId,
 };
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -47,7 +46,7 @@ pub struct RunningCommandFeed {
     // How far into each command's output this feed has read.
     cursors: HashMap<CommandOutputId, u64>,
     // The command whose output went last, so the next output frame goes to the one after it.
-    last_output: Option<CommandId>,
+    last_output: Option<CommandOutputId>,
 }
 
 impl RunningCommandFeed {
@@ -83,8 +82,7 @@ impl RunningCommandFeed {
         }
         let after = self
             .last_output
-            .as_ref()
-            .and_then(|command_id| commands.index(command_id))
+            .and_then(|id| commands.output_index(id))
             .map_or(0, |index| index + 1);
         let count = commands.rows.len();
         let row = (0..count)
@@ -97,10 +95,11 @@ impl RunningCommandFeed {
         let cursor = self.cursors.get(&row.identity).copied().unwrap_or(0);
         let data = row.output.read_from(cursor).to_owned();
         self.cursors.insert(row.identity, row.output.end());
-        self.last_output = Some(command_id.clone());
+        self.last_output = Some(row.identity);
         Some(AgentCommandSubscribeFrame::Output {
             session_id: self.session_id,
             command_id,
+            output_id: row.identity,
             end_offset: SafeInt::new(row.output.end()).expect("the output fits a wire byte count"),
             full_output_available: row.output.start == 0,
             data,
