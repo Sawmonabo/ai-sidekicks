@@ -1,6 +1,7 @@
 import type {
   ChangeRequestDetail,
   GitReviewSubmitRequest,
+  GitReviewSubmitResponse,
 } from "@ai-sidekicks/contracts/git/hosting";
 import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
 import type { ReviewNote, ReviewNoteSide } from "@ai-sidekicks/contracts/review-note";
@@ -35,6 +36,13 @@ export interface ReviewSession {
 /** The host facts and actions for the request whose diff is on screen. */
 export interface HostedReview extends ReviewSession {
   readonly request: ChangeRequestDetail;
+}
+
+/** Preserve the note locations the person saw even after posting removes the notes. */
+export interface SubmittedReview {
+  readonly response: GitReviewSubmitResponse;
+  readonly isComplete: boolean;
+  readonly locations: ReadonlyMap<string, string>;
 }
 
 /** The request and tip the reviewer saw when the form opened. */
@@ -131,6 +139,18 @@ export function noteLocation(note: ReviewNote): string {
   const path = note.side === "removed" ? (note.oldPath ?? note.path) : note.path;
   const range = note.startLine === undefined ? "" : `${note.startLine}–`;
   return `${path}:${range}${note.line}`;
+}
+
+/** Pair an answer with the notes at the send or recovery press. */
+export function submittedReview(
+  response: GitReviewSubmitResponse,
+  notes: readonly ReviewNote[],
+): SubmittedReview {
+  return {
+    response,
+    isComplete: response.verdictFailure === undefined && response.failures.length === 0,
+    locations: new Map(notes.map((note) => [note.noteId, noteLocation(note)])),
+  };
 }
 
 /** A hosted discussion without all three coordinates belongs in Conversation alone. */

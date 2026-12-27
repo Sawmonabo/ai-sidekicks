@@ -1,9 +1,5 @@
 import { useRef, useState } from "react";
-import type {
-  GitHostKind,
-  GitReviewSubmitResponse,
-  ReviewSubmitVerdict,
-} from "@ai-sidekicks/contracts/git/hosting";
+import type { GitHostKind, ReviewSubmitVerdict } from "@ai-sidekicks/contracts/git/hosting";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -15,10 +11,13 @@ import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine
 import { useNotesTransfer, useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
+  submittedReview,
+  type SubmittedReview,
   type HostedReview,
   type ReviewSession,
   type ReviewTarget,
 } from "../review.js";
+import { ReviewResult } from "./ReviewResult.js";
 import { HostingLink } from "./HostingLink.js";
 
 const VERDICTS = [
@@ -145,10 +144,7 @@ export function ReviewSend({
   );
   const [summary, setSummary] = useState(initialSummary);
   const retry = useRef<{ content: string; clientIdempotencyKey: string } | undefined>(undefined);
-  const [result, setResult] = useState<{
-    readonly response: GitReviewSubmitResponse;
-    readonly locations: ReadonlyMap<string, string>;
-  }>();
+  const [result, setResult] = useState<SubmittedReview>();
   const { pending, reading, run } = useReviewAct(review.session, target.requestUrl);
   const busy = pending || awaitingConfirmation;
   const approvalReason = request.viewerIsAuthor
@@ -169,7 +165,6 @@ export function ReviewSend({
     !busy &&
     !(verdict === "approve" && approvalReason) &&
     (verdict !== "comment" || summary.trim() !== "" || hasNotes);
-  const response = result?.response;
   return (
     <div className="meridian-review__send">
       <details>
@@ -236,17 +231,16 @@ export function ReviewSend({
                 }),
               (answer) => {
                 retry.current = undefined;
-                setResult({
-                  response: answer,
-                  locations: new Map(notes.map((note) => [note.noteId, noteLocation(note)])),
-                });
-                const complete =
-                  answer.verdictFailure === undefined && answer.failures.length === 0;
+                const submission = submittedReview(answer, notes);
+                setResult(submission);
                 if (answer.summaryPosted) setSummary("");
-                if (answer.verdictFailure === undefined && (answer.reviewUrl || complete)) {
+                if (
+                  answer.verdictFailure === undefined &&
+                  (answer.reviewUrl || submission.isComplete)
+                ) {
                   setVerdict("comment");
                 }
-                if (complete) posted();
+                if (submission.isComplete) posted();
               },
             );
           }}
@@ -260,20 +254,7 @@ export function ReviewSend({
           <HostingLink label="Check in browser" url={target.requestUrl} />
         </>
       )}
-      {response?.postedNoteIds.map((id) => (
-        <div key={id}>{result?.locations.get(id) ?? "Note"} · sent</div>
-      ))}
-      {response?.failures.map(({ noteId, reason }) => (
-        <div role="alert" key={noteId}>
-          {result?.locations.get(noteId) ?? "Note"} · {reason}
-        </div>
-      ))}
-      {response?.verdictFailure !== undefined && <div role="alert">{response.verdictFailure}</div>}
-      {response && response.failures.length === 0 && response.verdictFailure === undefined && (
-        <div role="status">
-          Review posted <HostingLink label="Open in browser" url={response.reviewUrl} />
-        </div>
-      )}
+      {result && <ReviewResult result={result} />}
     </div>
   );
 }

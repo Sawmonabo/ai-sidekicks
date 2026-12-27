@@ -1,6 +1,8 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -26,6 +28,8 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { LimitRow } from "./LimitRow.js";
 import { costLines, sessionLimits } from "./reading.js";
 import "./CostSection.css";
+
+const UNREADABLE_FILE = "Couldn't read";
 
 /** Show only committed receipt amounts, refreshing when a request is priced or a call ends. */
 export function CostSection({
@@ -122,15 +126,22 @@ export function CostSection({
           onTryAgain={state.retryStanding === "spent" ? refresh : undefined}
         />
       ) : null}
-      {unreadable ? (
-        <div role="status" className="meridian-cost__row">
-          <HoverLabel text={unreadable} textRole="visible-text">
-            <span className="meridian-cost__name">
-              Couldn't read <bdi>{unreadable}</bdi>
-            </span>
-          </HoverLabel>
-        </div>
-      ) : null}
+      <StandingContent isOpening={unreadable === undefined}>
+        {unreadable ? (
+          <AnnouncedLine
+            element="div"
+            className="meridian-cost__row"
+            words={`${UNREADABLE_FILE} ${unreadable}`}
+            politeness="assertive"
+          >
+            <HoverLabel text={unreadable} textRole="visible-text">
+              <span className="meridian-cost__name">
+                {UNREADABLE_FILE} <bdi>{unreadable}</bdi>
+              </span>
+            </HoverLabel>
+          </AnnouncedLine>
+        ) : null}
+      </StandingContent>
       {rows.map((row) =>
         row.heading ? (
           <h4 key={row.key}>{row.name}</h4>

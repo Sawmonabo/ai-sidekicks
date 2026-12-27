@@ -7,6 +7,8 @@
 
 import "./OutputHeightCut.css";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { byteFigurePart } from "#renderer/lib/figure-sentence.js";
 import { OUTPUT_CUT_FLOW_SHARE } from "./flow-cut.js";
 import { FullOutputControl, type FullOutputReading } from "./FullOutputControl.js";
@@ -65,19 +67,25 @@ export function OutputHeightCut(props: OutputHeightCutProps): React.JSX.Element 
           {props.children}
         </span>
       </pre>
-      {opening?.missingPrefix === "unavailable" ? (
-        <span role="status" data-copy-excluded="">
-          Earlier output isn't available while this command runs.
-        </span>
-      ) : opening && (cut.isCut || opening.missingPrefix !== undefined) ? (
-        <FullOutputControl
-          {...(liveByteLength === undefined
-            ? {}
-            : { measure: byteFigurePart("derived", liveByteLength) })}
-          reading={opening.missingPrefix ?? "rest"}
-          onPress={opening.open}
-        />
-      ) : null}
+      <StandingContent>
+        {opening?.missingPrefix === "unavailable" ? (
+          <span data-copy-excluded="">
+            <AnnouncedLine
+              element="span"
+              politeness="polite"
+              words="Earlier output isn't available while this command runs."
+            />
+          </span>
+        ) : opening && (cut.isCut || opening.missingPrefix !== undefined) ? (
+          <FullOutputControl
+            {...(liveByteLength === undefined
+              ? {}
+              : { measure: byteFigurePart("derived", liveByteLength) })}
+            reading={opening.missingPrefix ?? "rest"}
+            onPress={opening.open}
+          />
+        ) : null}
+      </StandingContent>
     </div>
   );
 }

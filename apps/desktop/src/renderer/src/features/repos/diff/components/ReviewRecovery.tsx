@@ -1,22 +1,28 @@
 import { useState } from "react";
 import type {
   GitReviewSubmitRequest,
-  GitReviewSubmitResponse,
   PendingReview,
   ReviewResolution,
 } from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
-import { noteLocation, type ReviewSession } from "../review.js";
+import {
+  noteLocation,
+  submittedReview,
+  type SubmittedReview,
+  type ReviewSession,
+} from "../review.js";
+import { ReviewResult } from "./ReviewResult.js";
 import { HostingLink } from "./HostingLink.js";
 
 /** A check can finish after the receipt leaves the live list. Keep its outcome on screen. */
-export interface RecoveredReview {
+export interface RecoveredReview extends SubmittedReview {
   readonly request: GitReviewSubmitRequest;
-  readonly response: GitReviewSubmitResponse;
 }
 
 /** Interrupted submissions belong to the session even if its branch or account changed. */
@@ -36,7 +42,6 @@ export function ReviewRecovery({
   const { session, sessionId, bridge } = review;
   const { pending, reading, run } = useReviewAct(session, sessionId);
   const [dismissed, setDismissed] = useState<string>();
-  const response = recovered?.response;
   return (
     <>
       {submissions.map((submission) => (
@@ -54,38 +59,37 @@ export function ReviewRecovery({
                   clientIdempotencyKey: request.clientIdempotencyKey,
                   ...(resolution === undefined ? {} : { resolution }),
                 }),
-              (answer) => record({ request, response: answer }),
+              (answer) => record({ request, ...submittedReview(answer, notes) }),
             );
           }}
         />
       ))}
       {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
-      {recovered && response && dismissed !== recovered.request.clientIdempotencyKey && (
-        <div className="meridian-review__card" role="status">
-          {response.reviewUrl ? "Publication confirmed" : "Nothing posted"}
-          {" · "}
-          <HostingLink label="Open in browser" url={recovered.request.requestUrl} />
-          {response.verdictFailure && <div>{response.verdictFailure}</div>}
-          {response.failures.map(({ noteId, reason }) => (
-            <div key={noteId}>
-              {notes.filter((note) => note.noteId === noteId).map(noteLocation)} · {reason}
-            </div>
-          ))}
-          {recovered.request.body && !response.summaryPosted && (
-            <>
-              <div>Unsent summary</div>
-              <div className="meridian-review__words">{recovered.request.body}</div>
-            </>
-          )}
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            onClick={() => setDismissed(recovered.request.clientIdempotencyKey)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      <StandingContent>
+        {recovered && dismissed !== recovered.request.clientIdempotencyKey && (
+          <div className="meridian-review__card">
+            <ReviewResult result={recovered} checkedUrl={recovered.request.requestUrl} />
+            {recovered.request.body && !recovered.response.summaryPosted && (
+              <>
+                <AnnouncedLine
+                  element="div"
+                  politeness="polite"
+                  words="Unsent summary"
+                  attempt={recovered.response}
+                />
+                <div className="meridian-review__words">{recovered.request.body}</div>
+              </>
+            )}
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              onClick={() => setDismissed(recovered.request.clientIdempotencyKey)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </StandingContent>
     </>
   );
 }

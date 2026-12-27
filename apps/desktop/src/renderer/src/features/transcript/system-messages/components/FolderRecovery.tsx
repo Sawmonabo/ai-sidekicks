@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
@@ -130,7 +131,9 @@ export function FolderRecovery(props: {
       {sessionStore === undefined ? null : (
         <PendingMove rowKey={rowKey} sessionStore={sessionStore} />
       )}
-      {line === undefined ? null : <span role="alert">{line}</span>}
+      {line === undefined ? null : (
+        <AnnouncedLine element="span" words={line} politeness="assertive" />
+      )}
       {chooser.picked === undefined ? null : (
         <AttachConfirm
           title={chooser.picked.name}
@@ -179,5 +182,7 @@ function PendingMove({
     });
     return () => request.abort();
   }, [bridge, sessionId, sentMessages, path, pending, rowKey]);
-  return error === undefined ? null : <span role="alert">{error}</span>;
+  return error === undefined ? null : (
+    <AnnouncedLine element="span" words={error} politeness="assertive" />
+  );
 }

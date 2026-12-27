@@ -12,6 +12,8 @@ import "./MachineBody.css";
 
 import { useContext, useEffect, useSyncExternalStore } from "react";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { byteFigurePart } from "#renderer/lib/figure-sentence.js";
 import { LARGE_BODY_ATTRIBUTE } from "../../copy/conversation-selection.js";
@@ -93,13 +95,20 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
   return (
     <div className="meridian-machine-body">
       {renderBodyText(props, kind, liveByteLength)}
-      {failure === undefined ? null : (
-        <p className="meridian-machine-body__problem" role="status">
-          {failure === "overPage"
-            ? "The background service couldn't format this much text at once."
-            : "The background service couldn't finish formatting this message."}
-        </p>
-      )}
+      <StandingContent>
+        {failure === undefined ? null : (
+          <AnnouncedLine
+            element="p"
+            className="meridian-machine-body__problem"
+            politeness="assertive"
+            words={
+              failure === "overPage"
+                ? "The background service couldn't format this much text at once."
+                : "The background service couldn't finish formatting this message."
+            }
+          />
+        )}
+      </StandingContent>
     </div>
   );
 }

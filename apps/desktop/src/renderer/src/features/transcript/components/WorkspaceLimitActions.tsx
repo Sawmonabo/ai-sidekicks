@@ -5,6 +5,7 @@ import type {
 import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
 import type { ReactNode } from "react";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useWorkspaceNudge } from "#renderer/services/provider-accounts/hooks/useWorkspaceNudge.js";
 
 /** A failed turn names the original workspace payer. Only members can notify an owner. */
@@ -42,12 +43,16 @@ export function WorkspaceEmail({
   const { state, send } = useWorkspaceNudge({ account, kind });
   const words = EMAIL[kind];
   return (
-    <span aria-live="polite">
+    <span>
       {state === "sent" || state === "cooldownActive" ? (
-        words[state]
+        <AnnouncedLine element="span" words={words[state]} politeness="polite" />
       ) : (
         <>
-          {state === "failed" && <>{words.failed} </>}
+          {state === "failed" && (
+            <>
+              <AnnouncedLine element="span" words={words.failed} politeness="assertive" />{" "}
+            </>
+          )}
           <button
             type="button"
             className="meridian-clickable-word"
