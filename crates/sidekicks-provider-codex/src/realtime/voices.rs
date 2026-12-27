@@ -8,6 +8,7 @@ use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::record_readers::{read_non_empty_string, read_non_empty_text};
+use tokio::time::{Instant, timeout_at};
 
 use crate::app_server_protocol::{
     ACCOUNT_VOICE_SETTINGS_READ_METHOD, AccountVoiceSettingsReadParams,
@@ -17,7 +18,8 @@ use crate::compaction::bound::project_may_override;
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::lifecycle::CodexDriver;
 use crate::service::command::catalog::CatalogLogin;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::service::command::changed_command_home;
+use crate::transport::connection::{CodexAppServerConnection, CodexRequests, read_codex_object};
 
 #[derive(Deserialize)]
 struct Reply {
@@ -33,34 +35,39 @@ pub(super) async fn selected_name(
 ) -> Option<NonEmptyText> {
     let service = driver.registry.live_account_service(account).await.ok()??;
     let connection = service.connection().ok()?;
+    let login = CatalogLogin::capture(&service, &connection).ok()?;
+    let deadline = Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT;
+    // A fresh sign-in can reuse the account ID while this service still carries the old login.
+    if service.uses_handed_login() {
+        timeout_at(deadline, login.verified_generation(&service, account, None))
+            .await
+            .ok()?
+            .ok()?;
+    }
     // A display read must decline a changed home without requesting a restart.
     let _read = service.hold_existing_payer(account, &connection).ok()?;
-    let unavailable = || {
-        service.personal_home_changed()
+    let verify = || {
+        if service.personal_home_changed()
             || service.is_coming_back()
             || service.dependencies().switching.held_login().is_some()
+            || !service.serves_account_on(account, &connection)
+        {
+            return Err(changed_command_home());
+        }
+        login.verify(&service)
     };
-    // A pinned payer can differ from the default. A fresh sign-in can reuse the same ID.
-    let login = CatalogLogin::capture(&service, &connection).ok()?;
-    if unavailable() {
-        return None;
-    }
-    let reply = connection
+    let reply = CodexRequests::checked(&connection, &verify)
         .request_within(
             ACCOUNT_VOICE_SETTINGS_READ_METHOD,
             &AccountVoiceSettingsReadParams {
                 spoken_language: None,
             },
-            CODEX_ACCOUNT_READ_TIMEOUT,
+            deadline.saturating_duration_since(Instant::now()),
         )
         .await
         .ok()?;
     let registered = driver.registry.live_account_service(account).await.ok()??;
-    if !Arc::ptr_eq(&service, &registered)
-        || login.verify(&service).is_err()
-        || !service.serves_account_on(account, &connection)
-        || unavailable()
-    {
+    if !Arc::ptr_eq(&service, &registered) || verify().is_err() {
         return None;
     }
     let Reply { selected, voices } = read_codex_object(reply.get())?;
