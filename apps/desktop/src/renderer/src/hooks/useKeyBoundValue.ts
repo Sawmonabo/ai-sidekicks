@@ -45,7 +45,8 @@ export function useKeyBoundValue<TKey extends object, TValue extends Subscribabl
   >(key, undefined, () => holder.valueIfCurrent(key));
 
   useEffect(() => {
-    const value = holder.acquire(key);
+    const value = holder.acquireIfLive(key);
+    if (value === undefined) return;
     // Rides the effect, so a discarded render activates nothing.
     activate(value);
     publishAcquiredValue(value);

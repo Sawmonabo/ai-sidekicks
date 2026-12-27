@@ -6,9 +6,9 @@
 // an effect or an event handler calls `acquire`, so a discarded render cannot dispose the
 // committed tree's value.
 
-/** What a holder needs of the value it owns: a way to end it once a different key supersedes it. */
+/** What a holder needs of the value it owns: a way to end it when its key expires or changes. */
 export interface KeyBoundValue {
-  /** Terminal. The value's key has been replaced and nothing more may reach it. */
+  /** Terminal. The value's key has ended and nothing more may reach it. */
   dispose(): void;
 }
 
@@ -18,11 +18,17 @@ export interface KeyBoundValue {
  */
 export class KeyBoundHolder<TKey extends object, TValue extends KeyBoundValue> {
   readonly #mint: (key: TKey) => TValue;
+  readonly #lifetime: ((key: TKey) => AbortSignal | undefined) | undefined;
+  #detach: (() => void) | undefined;
   #key: TKey | undefined;
   #value: TValue | undefined;
 
-  public constructor(mint: (key: TKey) => TValue) {
+  public constructor(
+    mint: (key: TKey) => TValue,
+    lifetime?: (key: TKey) => AbortSignal | undefined,
+  ) {
     this.#mint = mint;
+    this.#lifetime = lifetime;
   }
 
   /**
@@ -39,16 +45,39 @@ export class KeyBoundHolder<TKey extends object, TValue extends KeyBoundValue> {
    * run does not supersede the first's value.
    */
   public acquire(key: TKey): TValue {
+    const value = this.acquireIfLive(key);
+    if (value === undefined) throw new DOMException("The view closed.", "AbortError");
+    return value;
+  }
+
+  /** A late effect or event from an expired key must never displace the current owner. */
+  public acquireIfLive(key: TKey): TValue | undefined {
+    const signal = this.#lifetime?.(key);
+    if (signal?.aborted) return undefined;
     const held = this.valueIfCurrent(key);
-    if (held !== undefined) {
-      return held;
-    }
-    // Only a different key supersedes: an unmounting component disposes nothing, so a remount
-    // over the same key finds the value it left.
-    this.#value?.dispose();
+    if (held !== undefined) return held;
+
+    // A remount over the same key keeps its value. Only the host can end the key itself.
+    this.#release();
     const minted = this.#mint(key);
     this.#key = key;
     this.#value = minted;
+    if (signal) {
+      const release = () => {
+        if (this.#key === key) this.#release();
+      };
+      signal.addEventListener("abort", release, { once: true });
+      this.#detach = () => signal.removeEventListener("abort", release);
+    }
     return minted;
+  }
+
+  #release(): void {
+    this.#detach?.();
+    this.#detach = undefined;
+    const value = this.#value;
+    this.#value = undefined;
+    this.#key = undefined;
+    value?.dispose();
   }
 }

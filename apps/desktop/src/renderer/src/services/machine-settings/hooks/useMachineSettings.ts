@@ -41,7 +41,7 @@ export interface MachineSettingsBinding {
  *
  * The store is acquired in an effect and only read during render, because acquiring can
  * dispose the store a replaced bridge left behind. The effect has no teardown: the store
- * lives as long as the window. A page that renders before the effect settles gets the
+ * lives as long as its bridge. A page that renders before the effect settles gets the
  * unanswered snapshot, never a disposed store.
  */
 export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBinding {
@@ -65,13 +65,13 @@ export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBindi
       // Acquire rather than read: a press must move a store, and an event handler runs after
       // the passive effect that acquired it. The write never rejects: a refusal lands in the
       // snapshot.
-      void machineSettingsHolder.acquire(bridge).choose(member, value);
+      void machineSettingsHolder.acquireIfLive(bridge)?.choose(member, value);
     },
     retry: (member) => {
-      void machineSettingsHolder.acquire(bridge).retry(member);
+      void machineSettingsHolder.acquireIfLive(bridge)?.retry(member);
     },
     readAgain: () => {
-      machineSettingsHolder.acquire(bridge).readAgain();
+      machineSettingsHolder.acquireIfLive(bridge)?.readAgain();
     },
   };
 }

@@ -47,7 +47,9 @@ export function sessionActions({
     if (argument === "" || argument === "settings") {
       if (await controls?.apply("voice", argument)) return APPLIED;
     } else {
-      const result = voices.acquire(bridge).command(sessionId, argument);
+      const controller = voices.acquireIfLive(bridge);
+      if (!controller) return { status: "not-run" };
+      const result = controller.command(sessionId, argument);
       if (result) return (await result) ? APPLIED : { status: "not-run" };
     }
     return commandUnavailable(line.commandName, "This voice action isn’t available");

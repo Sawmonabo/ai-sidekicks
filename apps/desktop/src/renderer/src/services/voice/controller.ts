@@ -124,15 +124,18 @@ export class VoiceController {
             resolve(undefined);
           },
         });
-        this.#release = () => {
+        const close = () => {
           release();
           resolve(undefined);
         };
+        if (this.#disposed) close();
+        else this.#release = close;
       }),
     );
   }
 
   command(sessionId: SessionId, argument: string): Promise<boolean> | undefined {
+    if (this.#disposed) return Promise.resolve(false);
     if (argument === "tap" || argument === "hold") return this.#saveMode(sessionId, argument);
     const off = argument === "off";
     const requested = voiceKindForWord(argument);
@@ -187,6 +190,7 @@ export class VoiceController {
   }
 
   report(sessionId: SessionId, value: VoiceNotice, retry?: () => void): void {
+    if (this.#disposed) return;
     this.#retry = retry;
     this.#publish({ notice: { sessionId, value, retryable: !!retry } });
   }
@@ -218,6 +222,7 @@ export class VoiceController {
     this.#binding = press.binding;
     this.dismiss(press.sessionId);
     this.#publish({ press });
+    if (this.#disposed) return;
     try {
       if (press.kind === "call") {
         void this.#conversation(press).begin(press.mode);
@@ -254,7 +259,7 @@ export class VoiceController {
           if (this.#dictation !== recording) return;
           this.#dictation = undefined;
           this.#publish({ press: undefined, committed: "", interim: "" });
-          press.commit(words);
+          if (!this.#disposed) press.commit(words);
         },
       );
       this.#dictation = recording;
@@ -262,7 +267,7 @@ export class VoiceController {
     } catch (error) {
       this.#publish({ press: undefined });
       this.report(press.sessionId, captureFailure(error));
-      press.commit(undefined);
+      if (!this.#disposed) press.commit(undefined);
     }
   }
 
@@ -307,10 +312,15 @@ export class VoiceController {
   }
 
   dispose(): void {
+    if (this.#disposed) return;
     this.#disposed = true;
     this.#release?.();
     this.#release = undefined;
-    this.#move(IDLE.selection);
+    this.#close();
+    this.#reading = IDLE;
+    this.#level = 0;
+    this.#listeners.clear();
+    this.#meter.clear();
   }
 
   #queue(result: Promise<VoiceState | undefined>): void {
@@ -322,8 +332,8 @@ export class VoiceController {
   }
 
   async #saveMode(sessionId: SessionId, mode: VoiceMode): Promise<boolean> {
-    if (this.#disposed) return false;
-    const store = machineSettingsHolder.acquire(this.#bridge);
+    const store = machineSettingsHolder.acquireIfLive(this.#bridge);
+    if (!store) return false;
     store.start();
     if (store.snapshot().pendingMembers.has("voice")) {
       this.report(sessionId, { reason: "notice", words: "Waiting for voice settings" });
@@ -366,6 +376,7 @@ export class VoiceController {
   }
 
   #publish(change: Partial<VoiceReading>): void {
+    if (this.#disposed) return;
     this.#reading = { ...this.#reading, ...change };
     this.#listeners.emit();
   }
@@ -443,6 +454,7 @@ export class VoiceController {
 /** The one voice owner shared by the session and composer on this bridge. */
 export const voices: KeyBoundHolder<PlatformBridge, VoiceController> = new KeyBoundHolder(
   (bridge) => new VoiceController(bridge),
+  (bridge) => bridge.web?.view,
 );
 
 function sameBinding(left: VoiceBinding | undefined, right: VoiceBinding | undefined): boolean {
