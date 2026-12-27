@@ -3,10 +3,12 @@
 use std::io;
 use std::sync::Arc;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::build_record::{BuildChange, RecordedProviderBuild, write_observation};
@@ -120,37 +122,41 @@ impl Installations {
             .await?)
     }
 
-    /// Resolves an explicit path before it can replace the person's last working path.
+    /// Reads the command under the caller's launch policy. A lost guest refuses a path
+    /// edit before it can replace the last setting, even when returning to auto-detect.
     pub(in crate::ipc::handlers::driver) async fn inspect(
         &self,
         key: &Key,
         path: Option<String>,
-    ) -> Inspection {
+        check: CommandCheck<'_>,
+    ) -> Result<Inspection, HandlerError> {
         let login = self.environment.subscribe();
-        let result = self.read_command(key, path).await;
-        Inspection { result, login }
+        let descriptor = self.providers.descriptor(&key.0)?;
+        let result = if let Some(Place::Wsl(place)) = &key.1 {
+            match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
+                Ok(reading) => reading.into_build(),
+                Err(error) if matches!(check, CommandCheck::Requested) => Err(error),
+                Err(error) => {
+                    return Err(DomainError::new(
+                        "The distribution could not be reached.",
+                        RefusalCode::ProviderUnavailable,
+                    )
+                    .with_source(error)
+                    .into());
+                }
+            }
+        } else {
+            self.read_native_command(key, descriptor, path).await
+        };
+        Ok(Inspection { result, login })
     }
 
-    async fn read_command(
+    async fn read_native_command(
         &self,
         key: &Key,
+        descriptor: &ProviderDescriptor,
         path: Option<String>,
     ) -> io::Result<Option<CheckedBuild>> {
-        let descriptor = self
-            .providers
-            .descriptor(&key.0)
-            .map_err(io::Error::other)?;
-        if let Some(Place::Wsl(place)) = &key.1 {
-            return inspect(
-                &self.spawner,
-                place,
-                descriptor,
-                path.as_deref(),
-                CommandCheck::Requested,
-            )
-            .await?
-            .into_build();
-        }
         let Some(build) = self.resolve_native(key, descriptor, path).await? else {
             return Ok(None);
         };
@@ -209,7 +215,7 @@ impl Installations {
     ) -> Result<Option<Installed>, HandlerError> {
         let _guard = self.check_lock(key).lock_owned().await;
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
-        let build = self.inspect(key, path).await;
+        let build = self.inspect(key, path, CommandCheck::Requested).await?;
         self.commit_check(key, build, refresh || key.1.is_some())
             .await
     }
@@ -233,8 +239,8 @@ impl Installations {
     ) -> Result<Option<Installed>, HandlerError> {
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
         let login = self.environment.subscribe();
+        let descriptor = self.providers.descriptor(&key.0)?;
         let result = if let Some(Place::Wsl(place)) = &key.1 {
-            let descriptor = self.providers.descriptor(&key.0)?;
             match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
                 Ok(reading) => reading.into_build(),
                 Err(error) => {
@@ -262,7 +268,7 @@ impl Installations {
                 }
             }
         } else {
-            self.read_command(key, path).await
+            self.read_native_command(key, descriptor, path).await
         };
         let page = key.1.is_some() && matches!(check, CommandCheck::RunningDistribution);
         self.commit_check(key, Inspection { result, login }, page)

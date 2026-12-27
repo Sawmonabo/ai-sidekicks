@@ -21,7 +21,7 @@ import { useInstallation } from "./hooks/useInstallation.js";
 import { InstallationOutcome } from "./InstallationOutcome.js";
 import { commandVersion, installationWords, placeName } from "./place.js";
 
-/** A command belongs to exactly one provider and place. A stopped distribution needs a press. */
+/** A command belongs to exactly one provider and place. Saving the path also checks it. */
 export function CommandRow({
   section,
   reading,
@@ -59,7 +59,8 @@ export function CommandRow({
   const isUpdating = update.isStarting || update.frame?.state === "running";
   const isBusy = operation !== undefined || isUpdating || isInstalling;
   const value = draft ?? commandPath ?? "";
-  const changed = value !== (commandPath ?? "");
+  // Keep an unfinished edit if the distribution stops. Check starts it with the saved path.
+  const changed = !isStopped && value !== (commandPath ?? "");
   const checking = operation === "check" || operation === "save" || (isChecking && !changed);
 
   async function run(action: Operation): Promise<void> {
@@ -120,13 +121,17 @@ export function CommandRow({
         className="meridian-settings-page__action meridian-action-button"
         disabled={isBusy || checking}
         aria-busy={checking}
+        onMouseDown={(event) => {
+          // A changed path is checked as it saves. Let the click commit it once, without a blur.
+          if (changed && event.button === 0) event.preventDefault();
+        }}
         onClick={() => void run(changed ? "save" : "check")}
       >
-        {checking ? "Checking…" : changed ? "Save" : checkLabel}
+        {checking ? "Checking…" : checkLabel}
       </button>
     </HoverLabel>
   );
-  const path = !unavailable && (
+  const path = !unavailable && !isStopped && (
     <input
       className="meridian-form__input meridian-form__input--wire"
       aria-label={`${name} command ${label}`.trim()}
@@ -140,11 +145,14 @@ export function CommandRow({
         setFailure(undefined);
         setConfirmed(false);
       }}
+      onBlur={() => {
+        if (changed && !isBusy) void run("save");
+      }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
         if (event.key === "Enter" && changed) {
           event.preventDefault();
-          void run("save");
+          event.currentTarget.blur();
         }
         if (event.key === "Escape" && draft !== undefined) {
           event.stopPropagation();

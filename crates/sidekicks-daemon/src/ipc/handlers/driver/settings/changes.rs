@@ -24,6 +24,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, ListModelsParams,
 };
 use sidekicks_provider::installation::same_place;
+use sidekicks_provider::wsl::CommandCheck;
 use sidekicks_session::readings::context::ProviderCompactionStops;
 use tokio::sync::watch;
 
@@ -132,8 +133,9 @@ impl Changes {
                     .inspect(
                         &key,
                         command_path.as_ref().map(|path| path.as_str().to_owned()),
+                        CommandCheck::RunningDistribution,
                     )
-                    .await;
+                    .await?;
                 if command_path.is_some() && !matches!(checked.result, Ok(Some(_))) {
                     return Err(DomainError::new(
                         "This command could not run.",

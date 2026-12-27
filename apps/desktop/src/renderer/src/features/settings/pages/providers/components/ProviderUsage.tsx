@@ -50,16 +50,12 @@ export function ProviderUsage(props: {
   }
   return (
     <div className="meridian-accounts">
-      {accounts.some((account) => account.isDefault) ? (
+      {accounts.some((account) => account.isDefault) && (
         <p className="meridian-settings-page__aside">
           New sessions run on the account marked Default. A sidekick or a workflow step can be set
           to a specific account instead.
           {accounts.length > 1 &&
             " Running sessions switch at the next model request after pending tool calls finish."}
-        </p>
-      ) : (
-        <p className="meridian-settings-page__state meridian-settings-page__state--failed">
-          Set a default account to start new sessions with {section.name}.
         </p>
       )}
       <AccountList {...props} />
