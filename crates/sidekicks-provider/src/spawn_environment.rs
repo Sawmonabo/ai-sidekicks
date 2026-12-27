@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use sidekicks_contracts::machine::settings::{
     EnvironmentNameRefusalReason, EnvironmentRow, environment_name_refusal,
@@ -169,6 +170,38 @@ pub(crate) fn place_folder_first_on_search_path(
     folder: &str,
     rules: PathRules,
 ) {
+    place_on_search_path(environment, folder, rules, |old, separator| {
+        format!("{folder}{separator}{old}")
+    });
+}
+
+/// Append verified sandbox directories after the person's own commands. A directory
+/// containing a separator cannot be represented as a single PATH entry.
+pub fn append_sandbox_programs(
+    environment: &mut Vec<(String, String)>,
+    folders: &[PathBuf],
+    rules: PathRules,
+) {
+    for path in folders {
+        let Some(folder) = path
+            .to_str()
+            .filter(|text| !text.is_empty() && !text.contains(rules.search_path_separator()))
+        else {
+            tracing::warn!("sandbox directory cannot be included on the search path");
+            continue;
+        };
+        place_on_search_path(environment, folder, rules, |old, separator| {
+            format!("{old}{separator}{folder}")
+        });
+    }
+}
+
+fn place_on_search_path(
+    environment: &mut Vec<(String, String)>,
+    folder: &str,
+    rules: PathRules,
+    join: impl Fn(&str, char) -> String,
+) {
     let path_key = rules.environment_name_key("PATH");
     let mut is_path_set = false;
     for (name, value) in &mut *environment {
@@ -177,7 +210,7 @@ pub(crate) fn place_folder_first_on_search_path(
             *value = if value.is_empty() {
                 folder.to_owned()
             } else {
-                format!("{folder}{}{value}", rules.search_path_separator())
+                join(value, rules.search_path_separator())
             };
         }
     }
@@ -412,6 +445,7 @@ mod tests {
 
     /// A provider that sets, withholds and reserves names of its own.
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        command_sandbox_programs: &[],
         prepare_guest_folder: None,
         guest_inboxes: None,
         guest_calibration: None,

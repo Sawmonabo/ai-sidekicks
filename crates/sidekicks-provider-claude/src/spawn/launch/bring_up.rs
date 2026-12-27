@@ -447,7 +447,7 @@ pub(crate) fn compose_claude_session_start_permissions(
         },
         legs.execution_posture.as_ref(),
         legs.command_channel.as_deref(),
-        &legs.sandbox_memory_folders(),
+        &legs.sandbox_write_denials(),
         pre_approvals,
         git,
     )

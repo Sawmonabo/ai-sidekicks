@@ -49,6 +49,7 @@ pub(crate) mod process_containment;
 pub(crate) mod process_start;
 pub(crate) mod processes;
 pub(crate) mod running_program;
+pub(crate) mod sandbox_programs;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod scratch_volume;
 pub(crate) mod secret_pipe;

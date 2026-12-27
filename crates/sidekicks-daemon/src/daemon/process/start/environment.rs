@@ -61,6 +61,7 @@ impl DaemonProcess {
                 .await
                 .map_err(DaemonStartError::IsolatedData)?;
         }
+        crate::daemon::sandbox_programs::supply(&self.spawner, &data_folder).await;
         let bun = Arc::new(
             BunInstall::for_release(&tools_folder(&data_folder))
                 .map_err(DaemonStartError::BunClient)?,

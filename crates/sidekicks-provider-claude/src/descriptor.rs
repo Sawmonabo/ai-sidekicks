@@ -124,6 +124,10 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    command_sandbox_programs: &[
+        sidekicks_platforms::sandbox_programs::SandboxProgram::Socat,
+        sidekicks_platforms::sandbox_programs::SandboxProgram::Bubblewrap,
+    ],
     prepare_guest_folder: None,
     guest_inboxes: Some(crate::inbox::guest::serve),
     guest_calibration: None,

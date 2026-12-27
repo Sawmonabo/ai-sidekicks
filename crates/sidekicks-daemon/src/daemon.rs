@@ -25,6 +25,7 @@ pub(crate) mod release_version;
 pub(crate) mod repairing_socket;
 pub(crate) mod retention_methods;
 pub(crate) mod run_folder;
+pub(crate) mod sandbox_programs;
 pub mod schema;
 pub(crate) mod service_log;
 pub(crate) mod service_status;

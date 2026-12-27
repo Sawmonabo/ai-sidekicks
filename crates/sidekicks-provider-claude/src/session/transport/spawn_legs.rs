@@ -77,6 +77,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) credential_deny_paths: Vec<CredentialDenyPath>,
     /// An app directory selected independently of the account or provider's own key.
     pub(crate) project_notes: Option<Arc<sidekicks_provider::account::memory_import::ProjectNotes>>,
+    /// The executing machine's executable store. Commands may read it but never change it.
+    pub(crate) tools_folder: PathBuf,
     /// Both spellings of the shared notes folder, retained for sandbox denials even when off.
     pub(crate) memory_folders: Vec<PathBuf>,
     /// Each spelling of the working folder, whose files an agent edits at Sandboxed.

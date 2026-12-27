@@ -71,6 +71,7 @@ fn start(serving: &mut bool) -> io::Result<()> {
     let result = runtime.block_on(async {
         let spawner = Spawner::new(Handle::current())?;
         orphans.reap(spawner.clone())?;
+        super::sandbox_programs::supply(&spawner, &folders.data).await;
         let environment: Arc<[(String, String)]> = if let Some(home) = instance.isolated_home() {
             isolated_service_environment(home).into()
         } else {

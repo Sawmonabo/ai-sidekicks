@@ -29,7 +29,9 @@ use sidekicks_provider::driver::command_sandbox::{
     TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
 };
 use sidekicks_provider::driver::mcp_server::resources::McpProgramSandbox;
+use sidekicks_provider::spawn_environment::append_sandbox_programs;
 use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_store::data_folder::tools_folder;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -203,6 +205,7 @@ impl StepCommands for ClaudeDriver {
                     self.sources.person_settings_file(None).await,
                     self.sources.base_environment.snapshot(),
                     self.sources.spawner.clone(),
+                    tools_folder(&self.sources.data_folder),
                     program.as_ref(),
                 )
                 .await
@@ -246,6 +249,7 @@ impl StepCommands for GuestSteps {
                     files.user_settings,
                     environment,
                     services.spawner.clone(),
+                    tools_folder(&services.data_folder),
                     services.bun.as_ref(),
                 )
                 .await
@@ -260,12 +264,15 @@ impl Sandboxes {
         settings_file: PathBuf,
         environment: Arc<[(String, String)]>,
         spawner: Spawner,
+        tools: PathBuf,
         program: &dyn sidekicks_provider::port::bun_program::BunProgram,
     ) -> Result<SandboxCommand, SandboxError> {
         let is_server = matches!(request.input, SandboxInput::Stdio { .. });
         if is_server {
             request.environment = sandbox_environment(&environment);
         }
+        let folders = spawner.sandbox_program_folders(DESCRIPTOR.command_sandbox_programs);
+        append_sandbox_programs(&mut request.environment, &folders, PathRules::NATIVE);
         let policy = SandboxPolicy {
             network: Network::read(&settings_file).await?,
             roots: USES_BROKER.then(|| {
@@ -282,10 +289,12 @@ impl Sandboxes {
         } else {
             let bun = timeout(WRAP_TIMEOUT, program.bun_program()).await??;
             let records = Arc::clone(&self.records);
+            let mut launcher = sandbox_environment(&environment);
+            append_sandbox_programs(&mut launcher, &folders, PathRules::NATIVE);
             // Dropping an in-flight wrap must not abandon a spawn between intent and record.
             let runtime = tokio::spawn(start_runtime(
                 bun,
-                environment,
+                launcher,
                 records,
                 spawner,
                 !is_server && !USES_BROKER,
@@ -296,9 +305,9 @@ impl Sandboxes {
         };
         drop(runtimes);
         // An interrupted write would shut down the proxy other live servers still need.
-        tokio::spawn(
-            async move { timeout(WRAP_TIMEOUT, runtime.wrap(&policy.network, request)).await? },
-        )
+        tokio::spawn(async move {
+            timeout(WRAP_TIMEOUT, runtime.wrap(&policy.network, request, tools)).await?
+        })
         .await?
     }
 }
@@ -346,6 +355,7 @@ impl Runtime {
         self: Arc<Self>,
         network: &Network,
         request: SandboxRequest,
+        tools: PathBuf,
     ) -> Result<SandboxCommand, SandboxError> {
         let argv = request
             .argv
@@ -361,7 +371,7 @@ impl Runtime {
                 .collect::<Result<Vec<_>, _>>()?;
             Some(format!("exec {}", words.join(" ")))
         };
-        let mut deny_write = Vec::new();
+        let mut deny_write = vec![tools];
         let mut deny_read = Vec::new();
         if let SandboxInput::Stdio { deny_paths, .. } = &request.input {
             deny_read.extend(deny_paths.iter().map(|deny| &deny.path));
@@ -454,7 +464,7 @@ impl Runtime {
 
 async fn start_runtime(
     bun: PathBuf,
-    environment: Arc<[(String, String)]>,
+    environment: Vec<(String, String)>,
     records: Arc<dyn DaemonChildRecords>,
     spawner: Spawner,
     keep_warm: bool,
@@ -466,7 +476,7 @@ async fn start_runtime(
         .arg(&files.script)
         .current_dir(files.root.path())
         .env_clear()
-        .envs(sandbox_environment(&environment))
+        .envs(environment)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

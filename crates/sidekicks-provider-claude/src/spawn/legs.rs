@@ -36,7 +36,7 @@ use sidekicks_provider::spawn_environment::{
 };
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::data_folder::agent_memory_folder;
+use sidekicks_store::data_folder::{agent_memory_folder, tools_folder};
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeSessionAccount;
@@ -293,6 +293,10 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         credential_deny_paths: guest.map_or(credential_policy.deny_paths, |guest| {
             guest.deny_paths.clone()
         }),
+        tools_folder: tools_folder(guest.map_or_else(
+            || Path::new(&*services.data_folder),
+            |home| home.data.as_path(),
+        )),
         memory_folders: compose_claude_memory_folders(
             Path::new(&context.account_folders.config_folder),
             Path::new(&*services.data_folder),
@@ -349,13 +353,14 @@ impl ClaudeSpawnBoundLegs {
             .any(|memory| memory.active_folder().is_some())
     }
 
-    /// Commands cannot write any declared memory folder, even with the switch off.
-    pub(crate) fn sandbox_memory_folders(&self) -> Vec<PathBuf> {
+    /// Commands cannot replace sandbox programs or write declared notes, even with memory off.
+    pub(crate) fn sandbox_write_denials(&self) -> Vec<PathBuf> {
         let guest = self
             .guest
             .as_ref()
             .map(|home| (&home.place, home.mounted_data.as_path()));
         let mut folders = self.memory_folders.clone();
+        folders.push(self.tools_folder.clone());
         folders.extend(
             self.project_notes
                 .iter()

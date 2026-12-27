@@ -226,6 +226,8 @@ pub struct GuestHome {
     pub user_home: PathBuf,
     /// The local data folder on the distribution's disk.
     pub data: PathBuf,
+    /// This driver's verified sandbox fallbacks, resolved by this distribution's server.
+    pub sandbox_program_folders: Vec<PathBuf>,
     /// The distribution's override, if set, in its own path spelling.
     pub command: Option<String>,
     /// The scratch folder for processes in this distribution.
@@ -805,6 +807,7 @@ pub(super) async fn resolve(
         place,
         user_home: user_home.to_owned(),
         data: folders.data.clone(),
+        sandbox_program_folders: spawner.sandbox_program_folders(provider.command_sandbox_programs),
         mounted_data: folders.mounted_data.clone(),
         daemon_program: std::env::current_exe()?,
         no_browser_opener: sidekicks_platforms::NO_BROWSER_OPENER.to_owned(),

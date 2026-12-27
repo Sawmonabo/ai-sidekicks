@@ -121,6 +121,9 @@ pub mod written_name;
     reason = "each flag is one fact the driver declares about itself"
 )]
 pub struct ProviderDescriptor {
+    /// Fallback programs the provider can use in its own command sandbox.
+    pub command_sandbox_programs:
+        &'static [sidekicks_platforms::sandbox_programs::SandboxProgram],
     /// Prepares a service's working directory inside the selected distribution.
     pub prepare_guest_folder: Option<crate::wsl::PrepareGuestFolder>,
     /// Serves a driver's own session inboxes in the distribution that owns their sockets.

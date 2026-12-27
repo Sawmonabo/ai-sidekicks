@@ -520,13 +520,13 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
 /// The flag settings a session process is sent right after `initialize`, at the session's current
 /// `posture` and own rules, pre-approved what `pre_approvals` keeps: the whole permission rules,
 /// and the command sandbox at Sandboxed. Commands reach `command_channel` where one opened,
-/// and cannot write `memory_denials` regardless of any file grants.
+/// and cannot write `write_denials` regardless of any file grants.
 /// Fails as [`compose_claude_permissions`] does.
 pub(crate) fn compose_claude_start_permissions(
     request: &ClaudePermissionsRequest<'_>,
     posture: Option<&ExecutionPosture>,
     command_channel: Option<&ClaudeCommandChannel>,
-    memory_denials: &[PathBuf],
+    write_denials: &[PathBuf],
     pre_approvals: ClaudePreApprovals<'_>,
     git: Option<&ProtectedGitNames>,
 ) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
@@ -535,7 +535,7 @@ pub(crate) fn compose_claude_start_permissions(
     let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
     let sandbox = match pre_approvals {
         ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed)).then(|| {
-            compose_claude_sandbox_settings(writable_roots, command_channel, memory_denials, git)
+            compose_claude_sandbox_settings(writable_roots, command_channel, write_denials, git)
         }),
         // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
         ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
@@ -663,7 +663,7 @@ pub(crate) fn compose_claude_permissions(
 /// The command sandbox at Sandboxed, running each command it wraps unasked, writable in
 /// `writable_roots` and in `command_channel`'s folder, where the wrapper and askpass a command runs
 /// under write their records, but not in its requests folder, which only the daemon writes, nor in
-/// `memory_folders`, which the file tools alone write: sent in the flag settings right after a
+/// the protected tools and memory folders. Sent in the flag settings right after a
 /// process's `initialize`, at a live move into Sandboxed and at the launch of a process that
 /// continues a turn. `allowUnsandboxedCommands: false` leaves no escape from it and keeps a
 /// repository's own settings files from loosening it, the person's own user settings still opening
@@ -671,7 +671,7 @@ pub(crate) fn compose_claude_permissions(
 pub(crate) fn compose_claude_sandbox_settings(
     writable_roots: &[FilesystemPath],
     command_channel: Option<&ClaudeCommandChannel>,
-    memory_folders: &[PathBuf],
+    write_denials: &[PathBuf],
     git: Option<&ProtectedGitNames>,
 ) -> ClaudeSandboxSettings {
     let folder_text = |folder: &Path| folder.to_string_lossy().into_owned();
@@ -690,7 +690,7 @@ pub(crate) fn compose_claude_sandbox_settings(
             deny_write: command_channel
                 .map(|channel| folder_text(&channel.requests_folder()))
                 .into_iter()
-                .chain(memory_folders.iter().map(|folder| folder_text(folder)))
+                .chain(write_denials.iter().map(|folder| folder_text(folder)))
                 .chain(
                     git.into_iter()
                         .flat_map(ProtectedGitNames::protected_paths)

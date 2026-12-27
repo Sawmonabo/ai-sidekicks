@@ -1,0 +1,78 @@
+//! The Linux build embeds its own two static executables. WSL uses this same Linux build.
+
+use std::io;
+
+use crate::sandbox_programs::{Package, SandboxProgram};
+
+const PINS: &str = include_str!("../../../../tools/sandbox/programs/SHA256SUMS");
+const MUSL: (&str, &[u8]) = (
+    "musl.COPYRIGHT",
+    include_bytes!("../../../../vendor/musl/COPYRIGHT"),
+);
+
+macro_rules! packed {
+    ($file:literal) => {{
+        #[cfg(target_arch = "x86_64")]
+        let bytes = include_bytes!(concat!("../../../../tools/sandbox/programs/x86_64/", $file));
+        #[cfg(target_arch = "aarch64")]
+        let bytes = include_bytes!(concat!(
+            "../../../../tools/sandbox/programs/aarch64/",
+            $file
+        ));
+        bytes
+    }};
+}
+
+/// Restriction enabled means the administrator's path-specific AppArmor profile is needed.
+/// An absent switch is normal on kernels without this restriction.
+pub(crate) fn package(program: SandboxProgram) -> io::Result<Option<Package>> {
+    let key = format!("{}/{}", std::env::consts::ARCH, program.name());
+    let sha256 = PINS
+        .lines()
+        .filter_map(|line| line.split_once("  "))
+        .find_map(|(digest, path)| (path == key).then_some(digest))
+        .ok_or_else(|| io::Error::other("missing sandbox program checksum"))?;
+    Ok(Some(match program {
+        SandboxProgram::Socat => Package {
+            version: "1.8.1.3",
+            gzip: packed!("socat.gz"),
+            sha256,
+            notices: &[
+                (
+                    "COPYING",
+                    include_bytes!("../../../../vendor/socat/COPYING"),
+                ),
+                MUSL,
+            ],
+        },
+        SandboxProgram::Bubblewrap => {
+            match std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            {
+                Ok(value) if value.trim() != "0" => return Ok(None),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            Package {
+                version: "0.13.1",
+                gzip: packed!("bwrap.gz"),
+                sha256,
+                notices: &[
+                    (
+                        "COPYING",
+                        include_bytes!("../../../../vendor/bubblewrap/COPYING"),
+                    ),
+                    (
+                        "libcap.License",
+                        include_bytes!("../../../../vendor/libcap/License"),
+                    ),
+                    (
+                        "libcap.Copyright",
+                        include_bytes!("../../../../tools/sandbox/libcap-copyright.txt"),
+                    ),
+                    MUSL,
+                ],
+            }
+        }
+    }))
+}

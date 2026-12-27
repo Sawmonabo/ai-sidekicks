@@ -274,6 +274,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         on_callback_tool_call: None,
         on_mcp_server_status: None,
         credential_deny_paths: Vec::new(),
+        tools_folder: std::path::PathBuf::from("/private/tools"),
         memory_folders: Vec::new(),
         working_folders: Vec::new(),
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),

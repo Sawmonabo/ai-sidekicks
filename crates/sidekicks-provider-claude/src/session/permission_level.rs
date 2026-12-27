@@ -289,7 +289,7 @@ pub(crate) async fn move_claude_permission_level(
         ClaudeSandboxSend::On(compose_claude_sandbox_settings(
             posture.writable_roots(),
             legs.command_channel.as_deref(),
-            &legs.sandbox_memory_folders(),
+            &legs.sandbox_write_denials(),
             git.as_ref(),
         ))
     } else if launch_held.holds_sandbox() {

@@ -27,6 +27,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
+use sidekicks_provider::spawn_environment::append_sandbox_programs;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::time::Instant;
@@ -253,13 +254,21 @@ impl ClaudeProcessLauncher {
         if self.lock().stop_deadline.is_some() {
             return Err(ClaudeLaunchError::Stopping);
         }
+        // A live permission move cannot change the process environment. Include the
+        // provider's fallbacks at every level, resolved by the machine running it.
+        let local;
+        let (folders, rules) = if let Some(home) = &launch.guest {
+            (&home.sandbox_program_folders, PathRules::Posix)
+        } else {
+            local = self
+                .spawner
+                .sandbox_program_folders(crate::DESCRIPTOR.command_sandbox_programs);
+            (&local, PathRules::NATIVE)
+        };
+        append_sandbox_programs(&mut launch.environment, folders, rules);
         if let Some(telemetry) = self.prepare_account_home(&launch).await?
             && let ClaudeLaunchSettings::Daemon(settings) = &mut launch.settings
         {
-            let rules = launch
-                .guest
-                .as_ref()
-                .map_or(PathRules::NATIVE, |_| PathRules::Posix);
             settings.pin_to_account(&launch.environment, telemetry, rules);
         }
         let token = launch.token.get_or_insert_default();

@@ -235,8 +235,15 @@ Nobody types these. One program, `sidekicks-daemon`, is signed and shipped; the 
 | `sidekicks` | The person | The command line. |
 | `sidekicks-daemon` | The operating system, once `sidekicks daemon install` registers it | The background service and every mode above. |
 | `sidekicks-wake-helper` | macOS or Linux | The administrator-approved helper schedules wakes through IOKit or [Linux system timers](../operations/local-daemon-runbook.md#optional-wakes-on-linux). |
+| `socat` | Claude Code’s Linux sandbox and its network proxy | Relays network connections. |
+| `bwrap` | Claude Code’s Linux sandbox | Creates isolated namespaces for a command. |
 | `sidekicks-command-wrapper` | Claude Code (`CLAUDE_CODE_SHELL_PREFIX`), and Codex through the executor relay | A link to `sidekicks-daemon` that wraps each command an agent runs, so the service sees and controls it. |
 | `sidekicks-command-askpass` | git and ssh inside an agent's command (`GIT_ASKPASS`, `SSH_ASKPASS`) | A link to `sidekicks-daemon` that brings git's and ssh's password questions to the person. |
 | `sidekicks-git-askpass` | git, during a clone the service runs | A link to `sidekicks-daemon` that brings a clone's questions to the clone card. |
 
 A link's file name picks its mode, whatever folder it runs from, so each link runs the same signed program. The links live in the `bin` folder of the service's data folder (`~/.ai-sidekicks/bin`), never beside the program, whose folder sits inside the signed app and may not be writable. The service makes each link there at its start, in development and in a release alike, where one is missing, cannot be opened or opens another build: a hard link, a symbolic link where the system refuses a hard link for any reason, and on Windows a copy where it refuses a symbolic link too. A link a crashed start left half made is removed first, and one that cannot be removed is logged and left. A missing link the service cannot make fails its start; one that opens another build or cannot be opened, and cannot be made again, such as a copy a running command still holds on Windows, is logged and kept until the next start.
+
+On Linux the service keeps [verified sandbox programs](../../tools/sandbox/README.md) under
+`tools/<program>/<version>/` in its data folder. It adds each installed program’s `current`
+directory to the end of the Claude Code search path, so personal and system installations win.
+When AppArmor restricts unprivileged user namespaces, the service leaves `bwrap` to the system.

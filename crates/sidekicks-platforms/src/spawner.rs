@@ -3,12 +3,16 @@
 //! daemon.
 
 use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::sandbox_programs::SandboxProgram;
 
 /// How many jobs wait for the spawner thread before a caller waits for room.
 const JOB_CAPACITY: usize = 64;
@@ -26,8 +30,10 @@ enum Job {
 #[derive(Clone)]
 pub struct Spawner {
     jobs: mpsc::Sender<Job>,
+    /// Verified fallback folders, published before the daemon begins serving.
+    pub(crate) sandbox_programs: Arc<OnceLock<Vec<(SandboxProgram, PathBuf)>>>,
     /// WSL connections shared by all callers of this spawner.
-    pub(crate) distributions: std::sync::Arc<crate::wsl::Registry>,
+    pub(crate) distributions: Arc<crate::wsl::Registry>,
 }
 
 impl Spawner {
@@ -63,7 +69,8 @@ impl Spawner {
             })?;
         Ok(Self {
             jobs,
-            distributions: std::sync::Arc::default(),
+            sandbox_programs: Arc::default(),
+            distributions: Arc::default(),
         })
     }
 

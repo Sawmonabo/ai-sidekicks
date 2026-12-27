@@ -147,6 +147,7 @@ mod regular_write;
 mod relayed_terminal;
 mod run_folder;
 mod running_program;
+pub mod sandbox_programs;
 #[cfg(any(test, feature = "test-support"))]
 mod scratch_volume;
 pub mod service;
