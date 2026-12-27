@@ -9,7 +9,6 @@ use crate::event::envelope::EventEnvelope;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
-use crate::jsonrpc::streaming::stream_frame;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::Place;
@@ -38,6 +37,10 @@ use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::text::{BoundedText, FreeFormText, NulFreeText, branded_text};
 use crate::wire::{False, Never, True};
 use crate::workflow::definition::document::WorkflowDefinitionId;
+
+mod stream;
+
+pub use stream::{SessionEventSubscribeRequest, SessionStreamFrame};
 
 /// Where a session is in its lifecycle.
 #[derive(
@@ -277,24 +280,6 @@ pub struct SessionReadResponse {
     pub standing_events: Vec<SessionStandingEvent>,
 }
 
-/// The `session.event.subscribe` input: the session to follow and an `afterCursor` to catch up
-/// from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionEventSubscribeRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// Catch up from after this position.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "EventCursor")]
-    pub after_cursor: Option<EventCursor>,
-}
-
 /// A log event and the transcript updates it delivers at its cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -411,11 +396,6 @@ pub struct SessionStreamEndedRow {
     )]
     #[schemars(with = "BlockCutFailure")]
     pub block_cut_failure: Option<BlockCutFailure>,
-}
-
-stream_frame! {
-    /// Changes since the last frame or the log head the stream moved to.
-    pub enum SessionStreamFrame(SessionStreamChange, EventCursor);
 }
 
 /// The request of every verb that acts on one session and takes nothing else.

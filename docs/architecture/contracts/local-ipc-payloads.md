@@ -381,7 +381,8 @@ interface LocalSubscriptionParams {
 // over a stored record (session events, the transcript, run history) sends this tagged union,
 // `Change` being its stream's own change (the session stream's in `SessionStreamFrame`,
 // session-payloads.md; `RunStateStreamChange`, run-control-payloads.md); a feed over a current
-// state sends `{ changes }` with no `kind`.
+// state sends `{ changes }` with no `kind`. A resumed session stream can additionally mark
+// its last catch-up batch, including an empty one, as defined in SessionStreamFrame.
 type LocalSubscriptionFrame<Change> =
   // Changes only, never the whole record, one to STREAM_FRAME_MAX_CHANGES (50), and every change
   // carries its own cursor — which is what lets a consumer say where it got to without the

@@ -6,14 +6,24 @@ import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRecord, SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import type { TranscriptRunFacts } from "@ai-sidekicks/contracts/transcript/operations";
 
-import { worstDegradedCause, type SessionDegradedCause } from "./degradation.js";
+import {
+  isRaisedAgainOnReplay,
+  worstDegradedCause,
+  type SessionDegradedCause,
+} from "./degradation.js";
 import {
   emptyPartitions,
   type StoredEntity,
   type ProjectedSessionEvent,
 } from "./entities/vocabulary.js";
 import type { SessionPartitions } from "./entities/partitions.js";
+import { isRepairEdge } from "../reads/triggers.js";
 import { UNPLACED_CURSOR, type SequenceGap } from "./sequence-reconciler.js";
+
+/** The point the resumed subscription reached when this batch landed. */
+export interface SessionCatchUp {
+  readonly reachedHead: boolean;
+}
 
 /** One end of the transcript the store holds. */
 export interface TranscriptWindowEdge {
@@ -111,6 +121,8 @@ export interface SessionStoreState {
    * holds. The window keeps its rows and its cause until the replay passes them.
    */
   readonly isReplaying: boolean;
+  /** The latest resumed batch, by identity. A snapshot replaces this as well as the rows. */
+  readonly streamCatchUp?: SessionCatchUp;
   /**
    * Whether the newest read of this session failed. Set beside the worst cause because the
    * ladder keeps a worse cause standing over `read-failed`, yet the person must still be told
@@ -381,4 +393,36 @@ export function establishedState(input: {
     windowPlacementCount: input.windowPlacementCount + 1,
     revision: input.revision,
   };
+}
+
+/**
+ * `next` with a cause the stream raises again counted as it comes to stand: newly, or at a
+ * replay's swap, which ends a repair that failed on the same row and so is a new failure.
+ */
+export function countingRaisedAgainCause(
+  current: SessionStoreState,
+  next: SessionStoreState,
+  isSwap: boolean,
+): SessionStoreState {
+  const cause = next.degradedCause;
+  if (
+    cause === undefined ||
+    !isRaisedAgainOnReplay(cause) ||
+    (!isSwap && cause === current.degradedCause)
+  ) {
+    return next;
+  }
+  return { ...next, raisedAgainCauseCount: current.raisedAgainCauseCount + 1 };
+}
+
+/** Either the delivered frame's boundary or the snapshot that replaced a lost stream. */
+export function streamCatchUpBetween(
+  previous: SessionStoreState,
+  current: SessionStoreState,
+): SessionCatchUp | undefined {
+  if (current.streamCatchUp && current.streamCatchUp !== previous.streamCatchUp)
+    return current.streamCatchUp;
+  if (!current.isReplaying && isRepairEdge(previous.degradedCause, current.degradedCause))
+    return { reachedHead: true };
+  return undefined;
 }

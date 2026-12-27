@@ -254,7 +254,7 @@ export class SessionEventSubscriber {
    * the daemon does not admit, such as a hand-typed route address, has no stream to open, so it is
    * marked closed and not retained.
    */
-  #bindSession(sessionId: string): void {
+  #bindSession(sessionId: string, fromRead = false): void {
     if (this.#disposed || this.#bindingBySessionId.has(sessionId)) {
       return;
     }
@@ -275,6 +275,7 @@ export class SessionEventSubscriber {
       release: () => undefined,
       afterCursor,
       hasDelivered: false,
+      awaitingCatchUp: isResume && !fromRead,
       isReleased: false,
       openedAt: this.#clock.now(),
     };
@@ -286,9 +287,11 @@ export class SessionEventSubscriber {
       release = openObservedSubscription(this.#bridge.transportReconnect, () =>
         this.#bridge.daemon.subscribe(
           SESSION_EVENT_STREAM,
-          afterCursor === undefined
-            ? { sessionId: wireSessionId }
-            : { sessionId: wireSessionId, afterCursor },
+          {
+            sessionId: wireSessionId,
+            ...(afterCursor === undefined ? {} : { afterCursor }),
+            ...(binding.awaitingCatchUp ? { reportCatchUp: true } : {}),
+          },
           (
             frame: unknown,
             attachments: readonly Uint8Array[],
@@ -299,7 +302,6 @@ export class SessionEventSubscriber {
             if (binding.isReleased) {
               return;
             }
-            binding.hasDelivered = true;
             this.#deliver(sessionId, binding, frame, attachments, fileRefs);
           },
           (end) => {
@@ -356,7 +358,7 @@ export class SessionEventSubscriber {
       this.#releaseBinding(sessionId, binding);
     }
     this.#backoffBySessionId.get(sessionId)?.cancel();
-    this.#bindSession(sessionId);
+    this.#bindSession(sessionId, true);
   }
 
   /** The position the session's last read placed its window at, as the registry names it. */
@@ -413,6 +415,7 @@ export class SessionEventSubscriber {
     if (this.#disposed || this.#bindingBySessionId.get(sessionId) !== binding) {
       return;
     }
+    binding.isReleased = true;
     this.#bindingBySessionId.delete(sessionId);
     recordWireFact("subscription-ended", `session ${sessionId}: ${describeSubscriptionEnd(end)}`);
     if (
@@ -497,13 +500,17 @@ export class SessionEventSubscriber {
     // dropped without being counted as unreadable.
     const events = frame.events.filter((event) => event.sessionId === sessionId);
     this.#unreadableDeliveryCount += frame.unreadableEventCount;
-    if (this.#registry.has(sessionId)) {
-      this.#deliveredPositionBySessionId.set(sessionId, { cursor: frame.resumeCursor });
+    // An empty boundary advances neither the cursor nor the reconnect backoff.
+    if (frame.resumeCursor !== undefined) {
+      binding.hasDelivered = true;
+      if (this.#registry.has(sessionId)) {
+        this.#deliveredPositionBySessionId.set(sessionId, { cursor: frame.resumeCursor });
+      }
     }
-    if (events.length === 0) {
-      return;
-    }
-    const refusal = this.#registry.enqueue(sessionId, events);
+    const catchUp = binding.awaitingCatchUp ? { reachedHead: frame.caughtUp === true } : undefined;
+    if (catchUp?.reachedHead) binding.awaitingCatchUp = false;
+    if (events.length === 0 && !catchUp?.reachedHead) return;
+    const refusal = this.#registry.enqueue(sessionId, events, catchUp);
     if (refusal !== undefined) {
       this.#droppedAfterCloseCount += 1;
       recordWireFact("delivery-after-close", `session ${sessionId}: ${refusal.code}`);
@@ -563,6 +570,7 @@ interface StreamBinding {
   release: Unsubscribe;
   readonly afterCursor: EventCursor | undefined;
   hasDelivered: boolean;
+  awaitingCatchUp: boolean;
   isReleased: boolean;
   readonly openedAt: number;
 }

@@ -127,20 +127,30 @@ export function subscribeToScenario(
     // cursor. Only the beats this stream delivers are folded for their run stamps, as the
     // daemon's stamper is fed, each run seeded from the delivered log on first sight.
     let skippedCount = resumeAt;
+    let reportCatchUp = isWireRecord(request) && request["reportCatchUp"] === true;
     const attribution = new ScenarioTurnAttribution(() => engine.deliveredEvents());
-    return engine.subscribe(
+    const release = engine.subscribe(
       (events) => {
         const following = events.slice(skippedCount).map((event) => {
           const runStamp = attribution.attribute(event);
           return runStamp === undefined ? event : { ...event, runStamp };
         });
         skippedCount = 0;
-        for (const frame of composeScenarioSessionFrames(following)) {
-          deliver(frame);
+        const frames = composeScenarioSessionFrames(following);
+        for (const frame of frames) {
+          if (reportCatchUp && frame === frames.at(-1)) {
+            reportCatchUp = false;
+            deliver({ ...frame, kind: "caughtUp" });
+          } else deliver(frame);
         }
       },
       { catchUp: true },
     );
+    if (reportCatchUp) {
+      reportCatchUp = false;
+      deliver({ kind: "caughtUp", changes: [] });
+    }
+    return release;
   }
   return engine.subscribe((events) => {
     // One batch of beats is one run of frames on a run stream, as the daemon coalesces them.

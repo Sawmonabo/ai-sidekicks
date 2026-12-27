@@ -15,7 +15,12 @@ import {
   payloadOf,
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { CLOSED_WINDOW_EDGE, type SessionStoreState } from "#renderer/store/session/state.js";
+import {
+  CLOSED_WINDOW_EDGE,
+  streamCatchUpBetween,
+  type SessionCatchUp,
+  type SessionStoreState,
+} from "#renderer/store/session/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ChildRunDisclosure, ChildRunExpansion } from "../child-run-expansion.js";
 
@@ -105,7 +110,11 @@ export function useChildTranscript(
       return true;
     };
     append(store.snapshot().transcript);
-    const update = (state: SessionStoreState, arrivals: readonly ProjectedSessionEvent[]): void => {
+    const update = (
+      state: SessionStoreState,
+      arrivals: readonly ProjectedSessionEvent[],
+      catchUp?: SessionCatchUp,
+    ): void => {
       if (state.shape === undefined) return;
       const changed = append(arrivals);
       if (!store.snapshot().initialized) {
@@ -117,8 +126,13 @@ export function useChildTranscript(
           streamAfterCursor: state.streamAfterCursor,
           ...(events.length === 0 ? {} : { cursor: events.at(-1)!.sequence }),
         });
-      } else if (changed || arrivals === state.transcript) {
-        store.replaceWithLogEndPage("end", { events, runs: [], edge: CLOSED_WINDOW_EDGE });
+      } else if (
+        changed ||
+        arrivals === state.transcript ||
+        (catchUp?.reachedHead && store.snapshot().streamCatchUp?.reachedHead === false)
+      ) {
+        // A boundary can finish the child's earlier batch without another event of its own.
+        store.replaceWithLogEndPage("end", { events, runs: [], edge: CLOSED_WINDOW_EDGE }, catchUp);
       }
     };
     const current = parent.snapshot();
@@ -131,10 +145,11 @@ export function useChildTranscript(
           page.status === "expand-failed" ? page.retryAfterCursor : page.afterCursor,
         );
       }
+      const catchUp = streamCatchUpBetween(previous, state);
       if (!previous.initialized && state.initialized) {
         update(state, state.transcript);
-      } else if (state.lastAdmittedEvents !== previous.lastAdmittedEvents) {
-        update(state, state.lastAdmittedEvents);
+      } else if (state.lastAdmittedEvents !== previous.lastAdmittedEvents || catchUp) {
+        update(state, state.lastAdmittedEvents, catchUp);
       }
     });
   }, [parent, store, childRunId, childHandle, agentId, page, readPage]);

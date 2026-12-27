@@ -48,6 +48,7 @@ export class ViewportTailFollow {
    * once, so it ends a glide after arriving text.
    */
   public scrollToTail(caller: ScrollCaller): void {
+    if (caller === "follow-tail" && this.#virtualizerOptions.holdsTailLanding) return;
     const virtualizer = this.#virtualizer();
     if (virtualizer === undefined) {
       return;
@@ -116,6 +117,7 @@ export class ViewportTailFollow {
   public noteReadingMode(mode: ReadingMode): void {
     const wasFollowing = this.#isFollowingTail;
     this.#isFollowingTail = mode === "following";
+    if (!this.#isFollowingTail) this.#virtualizerOptions.cancelCatchUp();
     const virtualizer = this.#virtualizer();
     // `vetoesPrune` answers whether a programmatic glide is in flight: one that moved the reader
     // off the tail is a jump, whose own scroll replaced the library's.
@@ -140,6 +142,7 @@ export class ViewportTailFollow {
     const virtualizer = this.#virtualizer();
     if (
       this.#anchor.state.mode !== "following" ||
+      this.#virtualizerOptions.holdsTailLanding ||
       geometry === undefined ||
       virtualizer === undefined
     ) {

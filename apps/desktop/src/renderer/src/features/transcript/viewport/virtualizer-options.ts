@@ -12,7 +12,7 @@
 // rows already drawn near it rather than taking them down to draw them again. Each walk of the band
 // hands over the rows within its reach, whose command outputs the feed parses, and a row coming
 // into the band is drawn once it draws whole. A follower's tail growing with arriving text is
-// eased after rather than jumped to; every other write is placed at once.
+// eased after, as is a short catch-up after a reconnect. Other writes land directly.
 
 import type { Range, Rect, Virtualizer } from "@tanstack/virtual-core";
 
@@ -100,6 +100,7 @@ export class VirtualizerOptions {
   #drawnRowKeys: ReadonlySet<string> = new Set();
   /** The row the library last measured, whose size change its next adjustment answers. */
   #measuredIndex: number | undefined;
+  #catchUp: { readonly release: Unsubscribe; reachedHead: boolean } | undefined;
 
   /** The scroll container the library and the chokepoint both address. */
   public readonly getScrollElement = (): HTMLElement | null => this.#scrollContainer ?? null;
@@ -118,6 +119,7 @@ export class VirtualizerOptions {
     if (caller === undefined) {
       return;
     }
+    if (caller === "follow-tail" && this.holdsTailLanding) return;
     if (caller === "follow-tail" && this.#jumpCaller === undefined) {
       if (this.#easesArrivingText(writeOptions.adjustments !== undefined)) {
         return;
@@ -291,8 +293,45 @@ export class VirtualizerOptions {
     virtualizer.cancelScroll();
   }
 
+  /** Leave the follower in place across batches. The last one lands after its rows commit. */
+  public noteCatchUp(reachedHead: boolean): void {
+    this.#catchUp ??= { release: this.#scroll.holdFollow(), reachedHead };
+    this.#catchUp.reachedHead = reachedHead;
+  }
+
+  /** The reconnect owns the landing until all changes land or the reader moves away. */
+  public get holdsTailLanding(): boolean {
+    return this.#catchUp !== undefined || this.#scroll.isEasingToTail;
+  }
+
+  /** Release this hold alone. Other holds, such as a pane drag, still apply. */
+  public cancelCatchUp(): void {
+    this.#catchUp?.release();
+    this.#catchUp = undefined;
+  }
+
+  /** A short gap can glide. A long one, or reduced motion, places the new tail directly. */
+  public commitCatchUp(holdsRowJoiningView: (() => boolean) | undefined): void {
+    if (!this.#catchUp?.reachedHead || holdsRowJoiningView?.()) return;
+    this.cancelCatchUp();
+    if (!this.#isFollowing()) return;
+    const geometry = this.#scroll.geometry;
+    const tail = this.#scroll.maximumScrollTop();
+    if (!geometry || tail === undefined || tail <= geometry.scrollTop) return;
+    const view = this.#scrollContainer?.ownerDocument.defaultView;
+    if (
+      view &&
+      !prefersReducedMotion(view) &&
+      tail - geometry.scrollTop <= geometry.viewportHeight &&
+      this.#easeAfterTail("follow-tail")
+    )
+      return;
+    this.#scroll.glideTo("follow-tail", tail);
+  }
+
   /** Points the options at the box the chokepoint just took, or at nothing. */
   public bindScrollContainer(scrollContainer: HTMLElement | undefined): void {
+    if (!scrollContainer) this.cancelCatchUp();
     this.#scrollContainer = scrollContainer;
   }
 
@@ -319,8 +358,12 @@ export class VirtualizerOptions {
     ) {
       return false;
     }
+    return this.#easeAfterTail("follow-arriving-text");
+  }
+
+  #easeAfterTail(caller: "follow-tail" | "follow-arriving-text"): boolean {
     return this.#scroll.easeTo(
-      "follow-arriving-text",
+      caller,
       () => (this.#isFollowing() ? this.#scroll.maximumScrollTop() : undefined),
       ARRIVING_TEXT_GLIDE,
     );

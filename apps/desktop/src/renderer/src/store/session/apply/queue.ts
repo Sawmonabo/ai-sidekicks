@@ -15,6 +15,7 @@
 // outlives its pane.
 
 import { type Clock, type ScheduledHandle } from "#renderer/lib/clock.js";
+import type { SessionCatchUp } from "../state.js";
 import type { ProjectedSessionEvent } from "../entities/vocabulary.js";
 
 /**
@@ -24,7 +25,10 @@ import type { ProjectedSessionEvent } from "../entities/vocabulary.js";
 export const APPLY_FRAME_FALLBACK_MS = 16;
 
 /** The drain the queue performs. Exactly one call per frame that held events. */
-export type ApplyDrain = (events: readonly ProjectedSessionEvent[]) => void;
+export type ApplyDrain = (
+  events: readonly ProjectedSessionEvent[],
+  catchUp?: SessionCatchUp,
+) => void;
 
 /** Construction inputs for an `ApplyQueue`. */
 export interface ApplyQueueOptions {
@@ -45,6 +49,8 @@ export class ApplyQueue {
   readonly #drain: ApplyDrain;
   readonly #onDrainError: ((error: unknown) => void) | undefined;
   #buffer: ProjectedSessionEvent[] = [];
+  /** Only the newest recovery in this batch owns the landing. Live changes may follow it. */
+  #catchUp: SessionCatchUp | undefined;
   /** The frame a batch waits for, and the timeout that drains it if no frame comes first. */
   #armedHandles: readonly [ScheduledHandle, ScheduledHandle] | undefined;
   #drainCount = 0;
@@ -90,8 +96,8 @@ export class ApplyQueue {
   }
 
   /** Enqueue many. Still one drain. */
-  public enqueueAll(events: readonly ProjectedSessionEvent[]): void {
-    if (events.length === 0) {
+  public enqueueAll(events: readonly ProjectedSessionEvent[], catchUp?: SessionCatchUp): void {
+    if (events.length === 0 && !catchUp) {
       return;
     }
     if (this.#disposed) {
@@ -99,6 +105,7 @@ export class ApplyQueue {
       return;
     }
     this.#buffer.push(...events);
+    if (catchUp) this.#catchUp = catchUp;
     this.#arm();
   }
 
@@ -109,16 +116,19 @@ export class ApplyQueue {
    */
   public flush(): void {
     this.#disarm();
-    if (this.#buffer.length === 0) {
+    if (this.#buffer.length === 0 && !this.#catchUp) {
       return;
     }
     const batch = this.#buffer;
+    const catchUp = this.#catchUp;
+    this.#catchUp = undefined;
     this.#buffer = [];
     try {
-      this.#drain(batch);
+      this.#drain(batch, catchUp);
       this.#drainCount += 1;
     } catch (error) {
       this.#buffer = [...batch, ...this.#buffer];
+      this.#catchUp ??= catchUp;
       this.#failedDrainCount += 1;
       this.#onDrainError?.(error);
     }
@@ -130,6 +140,7 @@ export class ApplyQueue {
    */
   public discardPending(): void {
     this.#disarm();
+    this.#catchUp = undefined;
     this.#buffer = [];
   }
 

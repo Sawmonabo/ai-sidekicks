@@ -102,9 +102,9 @@ async fn event_subscribe_places_pieces_in_their_row_across_cut_frames_and_from_i
         (row_id.clone(), offset, json!(body))
     };
 
-    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE, false);
     let first = record
-        .read_after(&start, 64)
+        .read_changes(&start, 64)
         .await
         .expect("the frame reads");
     let kept = first.changes.len();
@@ -113,14 +113,15 @@ async fn event_subscribe_places_pieces_in_their_row_across_cut_frames_and_from_i
     assert_eq!(pieces_of(&first), (0..kept).map(placed).collect::<Vec<_>>());
     let last_cursor = first.changes[kept - 1].cursor.clone();
     let next = record
-        .read_after(&last_cursor, 64)
+        .read_changes(&last_cursor, 64)
         .await
         .expect("the frame reads");
     assert_eq!(pieces_of(&next)[0], placed(kept));
 
-    let opened_inside = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
+    let opened_inside =
+        SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE, false);
     let inside = opened_inside
-        .read_after(&first.changes[2].cursor, 1)
+        .read_changes(&first.changes[2].cursor, 1)
         .await
         .expect("the frame reads");
     assert_eq!(pieces_of(&inside), [placed(3)]);
@@ -171,9 +172,9 @@ async fn event_subscribe_sends_a_patch_bearing_completion_once_whole_and_no_part
         .await
         .expect("the session's start reads");
 
-    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE, false);
     let page = record
-        .read_after(&start, 64)
+        .read_changes(&start, 64)
         .await
         .expect("the frame reads");
     let [change] = page.changes.as_slice() else {
@@ -203,9 +204,9 @@ async fn event_subscribe_sends_each_rows_block_starts_and_a_failed_cut_fails_its
         .await
         .expect("the session's start reads");
 
-    let record = SessionEventRecord::new(Arc::clone(&log), session_id, stalling_parse);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, stalling_parse, false);
     let page = record
-        .read_after(&start, 64)
+        .read_changes(&start, 64)
         .await
         .expect("the frame reads");
     let [open, stalled, end] = page.changes.as_slice() else {
@@ -262,9 +263,9 @@ async fn event_subscribe_sends_a_message_rows_starts_once_across_a_plan_block_in
         .read_follow_start(session_id, FollowStart::StartOfLog)
         .await
         .expect("the session's start reads");
-    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE, false);
     let before = record
-        .read_after(&start, 64)
+        .read_changes(&start, 64)
         .await
         .expect("the frame reads");
     let read_between = window_starts(&database, session_id);
@@ -278,23 +279,24 @@ async fn event_subscribe_sends_a_message_rows_starts_once_across_a_plan_block_in
     .await;
     let between_cursor = &before.changes[1].cursor;
     let after = record
-        .read_after(between_cursor, 64)
+        .read_changes(between_cursor, 64)
         .await
         .expect("the frame reads");
-    let opened_between = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
+    let opened_between =
+        SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE, false);
     let inside = opened_between
-        .read_after(between_cursor, 64)
+        .read_changes(between_cursor, 64)
         .await
         .expect("the frame reads");
     let read_open = window_starts(&database, session_id);
     turn_end(&log, session_id, &run_id).await;
     let last_cursor = &after.changes[0].cursor;
     let ended = record
-        .read_after(last_cursor, 64)
+        .read_changes(last_cursor, 64)
         .await
         .expect("the frame reads");
     let inside_ended = opened_between
-        .read_after(last_cursor, 64)
+        .read_changes(last_cursor, 64)
         .await
         .expect("the frame reads");
     let read_ended = window_starts(&database, session_id);
@@ -369,11 +371,14 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
         .expect("the session's start reads");
     // The lead's creation, the pin, then the call.
     let through_task_list = encode_event_cursor(2).expect("a sequence is a cursor");
-    let record = SessionEventRecord::new(log, session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(log, session_id, MARKDOWN_PARSE, false);
 
-    let whole = record.read_after(&start, 64).await.expect("the page reads");
+    let whole = record
+        .read_changes(&start, 64)
+        .await
+        .expect("the page reads");
     let tail = record
-        .read_after(&whole.changes[whole.changes.len() - 1].cursor, 1)
+        .read_changes(&whole.changes[whole.changes.len() - 1].cursor, 1)
         .await
         .expect("the page reads");
 
@@ -455,9 +460,7 @@ async fn reply_piece(
 }
 
 /// Each change's piece, as its row's id, its offset and its inline text.
-fn pieces_of(
-    page: &RecordPage<EventCursor, SessionStreamChange>,
-) -> Vec<(String, u64, serde_json::Value)> {
+fn pieces_of(page: &SessionStreamPage) -> Vec<(String, u64, serde_json::Value)> {
     page.changes
         .iter()
         .map(|change| {
@@ -515,9 +518,7 @@ fn window_starts(database: &TestDatabase, session_id: SessionId) -> HashMap<Stri
 }
 
 /// Every start the changes of `page` send, by row id, in the order sent.
-fn streamed_starts(
-    page: &RecordPage<EventCursor, SessionStreamChange>,
-) -> HashMap<String, Vec<u32>> {
+fn streamed_starts(page: &SessionStreamPage) -> HashMap<String, Vec<u32>> {
     let mut starts: HashMap<String, Vec<u32>> = HashMap::new();
     for change in &page.changes {
         let (change, attachments) = wire_message(change);

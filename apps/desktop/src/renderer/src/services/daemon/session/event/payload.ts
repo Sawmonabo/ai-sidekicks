@@ -34,10 +34,12 @@ export interface SessionStreamFrameReading {
    */
   readonly isBehind: boolean;
   /**
-   * Where this frame leaves the stream: the cursor of its last change, readable or not, or the
-   * caught-up frame's newest cursor. A stream opened again after it resumes past this frame.
+   * The last change's cursor, readable or not, or the head on a behind frame. An empty
+   * catch-up has none and keeps the prior position.
    */
-  readonly resumeCursor: EventCursor;
+  readonly resumeCursor: EventCursor | undefined;
+  /** The last page owed on a resume, including an empty one. */
+  readonly caughtUp?: true;
 }
 
 /**
@@ -62,8 +64,8 @@ export function readSessionStreamFrame(
   }
   const events: ProjectedSessionEvent[] = [];
   let unreadableEventCount = 0;
-  // The service sends a changes frame only with at least one change.
-  let resumeCursor = delivered.changes[0].cursor;
+  // An empty catch-up leaves the stream's prior delivered position intact.
+  let resumeCursor: EventCursor | undefined;
   for (const change of delivered.changes) {
     resumeCursor = change.cursor;
     const event = projectSessionEvent(change.event, change.cursor, change.runStamp);
@@ -81,7 +83,13 @@ export function readSessionStreamFrame(
       ...(skippedBefore === undefined ? {} : { skippedBefore }),
     });
   }
-  return { events, unreadableEventCount, isBehind: false, resumeCursor };
+  return {
+    events,
+    unreadableEventCount,
+    isBehind: false,
+    resumeCursor,
+    ...(delivered.kind === "caughtUp" ? { caughtUp: true } : {}),
+  };
 }
 
 /**

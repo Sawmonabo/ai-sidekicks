@@ -137,6 +137,7 @@ interface SessionReadResponse {
 interface SessionEventSubscribeRequest {
   sessionId: SessionId;
   afterCursor?: EventCursor; // catch up from just after this position, then follow
+  reportCatchUp?: true; // mark the batch through the head at reconnect
 }
 // After acknowledgment $/subscription/notify carries events by id. Clients can cancel with
 // $/subscription/cancel. The daemon sends $/subscription/end with completed or refused and error.
@@ -144,26 +145,28 @@ type SubscriptionId = string & { readonly __brand: "SubscriptionId" }; // alloca
 interface SubscribeAcknowledgmentResponse {
   subscriptionId: SubscriptionId;
 }
-// Send the first change immediately on a quiet stream, then coalesce in cursor order. Keep only
-// the subscriber's cursor and read from the log as it can receive frames, without blocking the
-// writer. Past the lag threshold (Spec-006 §Required Behavior) send a behind frame, take a
-// session.read and transcript.read snapshot at latest and follow from head without scrolling.
-// On request, 32-bit color runs for completed code lines ride the next frame once ready. They
-// never delay text and replay computes them again. Files, diffs and history use highlight.read.
+// Send a quiet stream's first change immediately. Batch the rest in cursor order, reading
+// as the consumer can receive frames without blocking the writer. Past the lag threshold
+// (Spec-006), send behind and take a session.read and transcript.read snapshot at latest.
+// Keep the reader's place. A follower glides a short gap to the new end or lands directly
+// for reduced motion or a gap larger than the viewport. Optional 32-bit code line colors
+// never delay text. Replay computes them again. Files, diffs and history use highlight.read.
 type SessionStreamFrame =
   | {
-      kind: "changes";
-      // One to STREAM_FRAME_MAX_CHANGES under the page byte limit. Read the next frame at once.
-      // The transcript.read fold stamps run events with turn, epoch and supersession. At each
-      // agent.run.rolledBack, addSupersedingCut supersedes held rows above the lowest applicable
-      // cut at their epoch or later. Child runs include their summary as of this event.
-      // A reply or reasoning piece names its first event and UTF-8 byte offset to avoid repeats.
-      // It carries text (size only above the inline cap) and frozen block starts or cut failure.
-      // At turn end or rollback, endedRows finishes those blocks. Tool completions arrive whole
-      // once, with patches read separately through transcript.patch.list.
+      // Only reportCatchUp marks the batch reaching the first read's head as caughtUp.
+      // Only that batch may be empty (no visible events owed). Keep the cursor in that case.
+      // Behind supersedes this delivery. Read the next count- and byte-bounded frame at once.
+      kind: "changes" | "caughtUp";
+      // The transcript.read fold stamps run events with turn, epoch and supersession.
+      // agent.run.rolledBack supersedes held rows above the lowest cut at their epoch or later.
+      // Child runs carry their summary as of this event. Pieces name the first event and UTF-8
+      // byte offset, text (size above the inline cap) and block starts or cut failure.
+      // endedRows finishes blocks at turn end or rollback. Tool completions arrive whole once.
+      // Read patches separately through transcript.patch.list.
       changes: Array<{
         cursor: EventCursor;
         event: EventEnvelope;
+        skippedBefore?: number; // omitted task-list events before this delivered change
         runStamp?: TranscriptRunStamp;
         piece?: {
           rowId: string;
@@ -180,8 +183,7 @@ type SessionStreamFrame =
         }>;
       }>;
     }
-  // The frame with no changes that tells a subscriber it is behind: the session log's head, which
-  // the stream carries on from.
+  // Resume from the log's head after the snapshot.
   | { kind: "behind"; headCursor: EventCursor };
 
 // A session's shape, decided by its BINDING and carried as a stored discriminator — the `shape` column on

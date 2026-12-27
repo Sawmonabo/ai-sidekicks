@@ -165,8 +165,8 @@ export class OpenSessionEntry {
     this.applyQueue = new ApplyQueue({
       clock,
       // The only place a batch of wire events reaches the store: the chokepoint is structural.
-      drain: (events) => {
-        const outcome = this.store.applyBatch(events);
+      drain: (events, catchUp) => {
+        const outcome = this.store.applyBatch(events, catchUp);
         this.#boundOffScreenWindow();
         if (needsAuthoritativeRepull(outcome)) {
           // The outcome is the only notice a hole opened. Through the scheduler, so a lossy burst

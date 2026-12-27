@@ -6,6 +6,7 @@
 // on appended rows, are set here from the snapshot, so a follower's position is the library's own.
 
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import { streamCatchUpBetween } from "#renderer/store/session/state.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import type { VirtualItem } from "@tanstack/virtual-core";
@@ -158,6 +159,8 @@ export interface TranscriptViewportBinding {
 export interface UseTranscriptViewportOptions extends ViewportConditions {
   /** The live log whose new messages the tail control counts, even off its loaded window. */
   readonly messageStore?: SessionStore;
+  /** A row still preparing for this band must join before a reconnect can land. */
+  readonly holdsRowJoiningView?: () => boolean;
   /** A child holds its place when the pane turns to a sibling. */
   readonly childValues?: HeldValues | undefined;
   /** The clock every timer in this frame is minted through; fixed for the mount. */
@@ -282,10 +285,20 @@ export function useTranscriptViewport(
   useObserveDisplaySettings(controller);
   useHoldFollowWhilePaneEdgeDragged(controller);
   const { messageStore, childValues } = options;
+  // A final frame may carry only the boundary. Request a layout even without a row change.
+  const [, requestRecoveryLayout] = useState(0);
   useLayoutEffect(
     () =>
       messageStore?.readable.subscribe((state, before) => {
-        if (!before.initialized || controller.anchor.state.mode === "following") return;
+        if (!before.initialized) return;
+        if (controller.anchor.state.mode === "following") {
+          const batch = streamCatchUpBetween(before, state);
+          if (batch) {
+            controller.virtualizerOptions.noteCatchUp(batch.reachedHead);
+            if (batch.reachedHead) requestRecoveryLayout((revision) => revision + 1);
+          }
+          return;
+        }
         // The lead sees each envelope once. A child receives its own folded window instead.
         const isChild = childValues !== undefined;
         const arrivals = isChild ? state.transcript : state.lastAdmittedEvents;
@@ -437,6 +450,7 @@ export function useTranscriptViewport(
       return;
     }
     controller.commitPendingPositionHold(drawnRows);
+    controller.virtualizerOptions.commitCatchUp(options.holdsRowJoiningView);
     if (
       savedRow !== undefined &&
       restored.current !== controller &&

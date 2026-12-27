@@ -81,7 +81,7 @@ async function createResumeHarness(
     let isHeld = true;
     const release: Unsubscribe = passThrough((delivered) => {
       const frame = delivered as SessionStreamFrame;
-      if (frame.kind === "changes") {
+      if (frame.kind !== "behind") {
         for (const change of frame.changes) {
           sequencesDelivered.push(change.event.sequence);
           lastCursor = change.cursor;
@@ -178,8 +178,8 @@ describe("SessionEventSubscriber: a stream that ends while its session is open",
 
     expect(opens.map((open) => open.request)).toEqual([
       { sessionId: SESSION_ID },
-      { sessionId: SESSION_ID, afterCursor: firstCursor },
-      { sessionId: SESSION_ID, afterCursor: secondCursor },
+      { sessionId: SESSION_ID, afterCursor: firstCursor, reportCatchUp: true },
+      { sessionId: SESSION_ID, afterCursor: secondCursor, reportCatchUp: true },
     ]);
     engine.advance(PAST_EVERY_BEAT_MS);
     expect(sequencesDelivered).toEqual(engine.deliveredEvents().map((event) => event.sequence));
@@ -204,7 +204,7 @@ describe("SessionEventSubscriber: a stream that ends while its session is open",
 
     expect(opens.map((open) => open.request)).toEqual([
       { sessionId: SESSION_ID },
-      { sessionId: SESSION_ID },
+      { sessionId: SESSION_ID, reportCatchUp: true },
     ]);
     expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
 
@@ -231,7 +231,7 @@ describe("SessionEventSubscriber: a stream that ends while its session is open",
       engine.advance(RETRY_WAITS_MS[1]!);
       expect(opens.map((open) => open.request)).toEqual([
         { sessionId: SESSION_ID },
-        { sessionId: SESSION_ID },
+        { sessionId: SESSION_ID, reportCatchUp: true },
       ]);
       expect(registry.peek(SESSION_ID)?.snapshot().degradedCause).toBeUndefined();
 

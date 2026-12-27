@@ -21,6 +21,7 @@ import {
 } from "./open/entry.js";
 import type { RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import { isRaisedAgainOnReplay, type SessionDegradedCause } from "./degradation.js";
+import type { SessionCatchUp } from "./state.js";
 import type { SessionStore } from "./store.js";
 
 /** The origin every refusal this module raises names. */
@@ -144,12 +145,16 @@ export class SessionStoreRegistry {
    * session is not open: a late delivery for a just-closed session is ordinary, and a throw
    * would break the bridge's own subscription.
    */
-  public enqueue(sessionId: string, events: readonly ProjectedSessionEvent[]): Refusal | undefined {
+  public enqueue(
+    sessionId: string,
+    events: readonly ProjectedSessionEvent[],
+    catchUp?: SessionCatchUp,
+  ): Refusal | undefined {
     const entry = this.#entriesBySessionId.get(sessionId);
     if (entry === undefined) {
       return this.#sessionNotOpen(sessionId, "apply events to");
     }
-    entry.applyQueue.enqueueAll(events);
+    entry.applyQueue.enqueueAll(events, catchUp);
     return undefined;
   }
 

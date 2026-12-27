@@ -23,11 +23,7 @@ import {
 import { reportTripwire } from "#renderer/lib/tripwires/registry.js";
 import { AgentHueAllocator } from "#renderer/styles/agent-hue.js";
 import { foldAppliedBatch, type AppliedBatch } from "./apply/batch-fold.js";
-import {
-  isRaisedAgainOnReplay,
-  worstDegradedCause,
-  type SessionDegradedCause,
-} from "./degradation.js";
+import { worstDegradedCause, type SessionDegradedCause } from "./degradation.js";
 import {
   admitFullBody,
   foldEarlierWindowPage,
@@ -81,6 +77,8 @@ import {
 import {
   WHOLE_RESUME_POINT,
   admitsBaseState,
+  countingRaisedAgainCause,
+  type SessionCatchUp,
   establishedState,
   heldRowCursor,
   liveTailAfter,
@@ -403,7 +401,10 @@ export class SessionStore {
    * The apply chokepoint and the only writer of this store's state from the stream. A batch makes
    * a frame's worth of events one transition; `apply` adds no second write path.
    */
-  public applyBatch(events: readonly ProjectedSessionEvent[]): ApplyOutcome {
+  public applyBatch(
+    events: readonly ProjectedSessionEvent[],
+    catchUp?: SessionCatchUp,
+  ): ApplyOutcome {
     if (this.#applying) {
       this.#reentrantQueue.push(...events);
       reportTripwire(
@@ -438,6 +439,17 @@ export class SessionStore {
           replay.advance(folded.nextState);
         }
         committed = replay.hasPassedHeldRows ? this.#takeReplay(replay) : undefined;
+      }
+      if (catchUp) {
+        const previous = this.#store.getState();
+        // An empty final page can finish an earlier batch without adding another event.
+        if (committed || previous.streamCatchUp?.reachedHead === false) {
+          committed = {
+            ...(committed ?? previous),
+            streamCatchUp: catchUp,
+            revision: committed?.revision ?? previous.revision + 1,
+          };
+        }
       }
       if (committed !== undefined) {
         this.#store.setState(committed);
@@ -512,6 +524,7 @@ export class SessionStore {
   public replaceWithLogEndPage(
     logEnd: "start" | "end",
     page: TranscriptWindowPage,
+    catchUp?: SessionCatchUp,
   ): LogEndPageMerge {
     const { merge, nextState } = foldLogEndPage(
       this.#store.getState(),
@@ -520,7 +533,7 @@ export class SessionStore {
       this.#pageDependencies,
     );
     if (nextState !== undefined) {
-      this.#takePage(nextState, page);
+      this.#takePage(catchUp ? { ...nextState, streamCatchUp: catchUp } : nextState, page);
       recordStoreSize(this.#sessionId, nextState.transcript.length);
     }
     return merge;
@@ -876,24 +889,4 @@ function rowsThrough(
 ): readonly ProjectedSessionEvent[] {
   const end = transcript.findIndex((row) => row.sequence > sequence);
   return end === -1 ? transcript : transcript.slice(0, end);
-}
-
-/**
- * `next` with a cause the stream raises again counted as it comes to stand: newly, or at a
- * replay's swap, which ends a repair that failed on the same row and so is a new failure.
- */
-function countingRaisedAgainCause(
-  current: SessionStoreState,
-  next: SessionStoreState,
-  isSwap: boolean,
-): SessionStoreState {
-  const cause = next.degradedCause;
-  if (
-    cause === undefined ||
-    !isRaisedAgainOnReplay(cause) ||
-    (!isSwap && cause === current.degradedCause)
-  ) {
-    return next;
-  }
-  return { ...next, raisedAgainCauseCount: current.raisedAgainCauseCount + 1 };
 }

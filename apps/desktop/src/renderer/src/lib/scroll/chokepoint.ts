@@ -300,6 +300,11 @@ export class ScrollController {
     this.#easedGlide.stop();
   }
 
+  /** A follower is already easing to the tail. An immediate correction would cut it short. */
+  public get isEasingToTail(): boolean {
+    return this.#easedGlide.caller === "follow-tail";
+  }
+
   /** Whether an eased glide is under way. */
   public get isEasing(): boolean {
     return this.#easedGlide.isGliding;
