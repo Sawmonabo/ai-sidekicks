@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::personal::PersonalHooks;
-use crate::hooks::pause::targets::AIMED_TOOLS;
+use crate::hooks::pause::targets::COPY_TOOLS;
 use crate::service::command_line::{
     CODEX_HOOK_TIMEOUT, CodexHookCommands, TerminalServiceHooks, read_terminal_service_hooks,
     write_config_override,
@@ -90,7 +90,7 @@ impl ThreadHooks {
         })
     }
 
-    /// Inherit the verified terminal commands or send only a gate for messages to an agent.
+    /// Inherit the verified terminal commands or send only a gate for collaboration calls.
     /// Fails when this installation cannot supply or identify a required hook.
     pub(crate) async fn for_copy(
         service: &CodexService,
@@ -104,7 +104,7 @@ impl ThreadHooks {
         let rows = match terminal_commands(service)? {
             TerminalServiceHooks::NoHooks => Vec::new(),
             TerminalServiceHooks::Daemon(commands) => {
-                vec![commands.pre_tool_gate(format!("^({})$", AIMED_TOOLS.join("|")))]
+                vec![commands.pre_tool_gate(format!("^({})$", COPY_TOOLS.join("|")))]
             }
             TerminalServiceHooks::ProgramReplaced => {
                 return Err(refusal(

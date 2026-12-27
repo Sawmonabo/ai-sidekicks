@@ -810,10 +810,12 @@ fn compose_answer_text(held: &HeldRunContinue) -> String {
     compose_continuation_text(held, |helper| ask_codex_helper_again(helper.as_str()))
 }
 
-/// Asks the lead to continue the helper at its path or by id.
+/// Both tool generations accept the thread id. The operation that wakes an idle
+/// helper depends on the tools and messaging mode available to this particular turn.
 pub(crate) fn ask_codex_helper_again(target: &str) -> String {
     format!(
-        "Continue that helper with followup_task on {target}, so it goes on with everything it knew."
+        "Continue the existing helper with ID {target}. Use a native operation that wakes an \
+         idle helper. If none is available, report that and do not start a replacement."
     )
 }
 

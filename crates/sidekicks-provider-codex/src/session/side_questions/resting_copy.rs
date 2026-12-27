@@ -311,7 +311,7 @@ pub(crate) async fn fork_resting_copy(
     establishment
         .prepare_copy_launch(&mut settings, resume, call)
         .await?;
-    let (events, frames) = CodexDetachedFrames::new();
+    let (events, mut frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
@@ -351,6 +351,7 @@ pub(crate) async fn fork_resting_copy(
     service.register_side_question_thread(thread_id.clone(), resume.session_id, &registration)?;
     if hook.routes_copy() {
         service.confirm_copy_hook(&thread_id, &registration, &primary);
+        frames.copy_owner = Some(Arc::clone(&registration));
     }
     Ok((
         Arc::clone(&service),

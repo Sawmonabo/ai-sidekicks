@@ -158,7 +158,6 @@ impl NativeHelpers for ClaudeDriver {
     fn helper_followup(
         &self,
         subagent_id: &SubagentId,
-        _provider_path: Option<&str>,
         content: &MessageContent,
     ) -> MessageContent {
         compose_helper_followup(&ask_helper_again(subagent_id), content)

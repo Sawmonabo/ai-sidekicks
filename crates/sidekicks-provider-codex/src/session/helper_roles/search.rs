@@ -16,7 +16,7 @@ use crate::config_read::{
 };
 use crate::hooks::pause::targets::{
     CODEX_FOLLOWUP_TASK_TOOL, CODEX_RESUME_AGENT_TOOL, CODEX_SEND_INPUT_TOOL,
-    CODEX_SEND_MESSAGE_TOOL, helper_target, target_name,
+    CODEX_SEND_MESSAGE_TOOL, CODEX_SPAWN_TOOL, helper_target, target_name,
 };
 use crate::hooks::server::CodexHookInput;
 use crate::mcp::proxy::CodexProxy;
@@ -259,7 +259,7 @@ impl SearchCall {
     /// Only these calls can start a helper or bring one back from disk.
     pub(crate) fn read(input: &CodexHookInput) -> Option<Self> {
         match input.tool_name.as_deref()? {
-            "spawn_agent" => Some(Self::Spawn),
+            CODEX_SPAWN_TOOL => Some(Self::Spawn),
             CODEX_SEND_MESSAGE_TOOL
             | CODEX_FOLLOWUP_TASK_TOOL
             | CODEX_SEND_INPUT_TOOL

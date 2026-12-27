@@ -855,28 +855,23 @@ fn restore_helper(
     let is_gone = helper.answer() == ProviderTurnAnswer::Gone;
     let newest_turn = helper.newest_turn.filter(|_| !is_gone)?;
     let child = CodexChildRun {
-        mcp_generation: None,
         admission: Some(HelperAdmission::new(helper.run_id)),
         hook_turn_id: Some(newest_turn.id.clone()),
-        turn_cap: record
-            .thread_settings
-            .helper_definition(helper.role.as_deref())
-            .and_then(|agent| agent.turn_cap),
-        role: helper.role,
         bound: Some(CodexBoundChildRun {
             turn_number: helper.turn.map(|turn| turn.turn_number),
             child_run_id: helper.run_id,
             parent_run_id: helper.parent_run_id,
             start_row_event_id: None,
         }),
-        agent_id: binding.agent_id,
-        binding_id: binding.binding_id.clone(),
-        subagent_id: helper.subagent_id,
-        parent_tool_call_id: None,
-        parent_thread_id: helper
-            .parent_thread_id
-            .unwrap_or_else(|| record.thread_id.clone()),
-        multi_agent_version: helper.multi_agent_version,
+        ..record.restored_helper(
+            binding.binding_id.clone(),
+            helper.subagent_id,
+            helper.role,
+            helper
+                .parent_thread_id
+                .unwrap_or_else(|| record.thread_id.clone()),
+            helper.multi_agent_version,
+        )
     };
     bind_codex_helper_run(record, run_routes, thread_id.clone(), child);
     // A wait on its own helpers its running turn holds; no helper is remembered moved yet.

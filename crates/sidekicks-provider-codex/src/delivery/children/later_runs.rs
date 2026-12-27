@@ -1,6 +1,5 @@
-//! A Codex helper lives on past its run: a message a conversation sends it, by v2's
-//! `followup_task` or `send_message`, starts its next turn, which opens a new own run beneath the
-//! run that carried the message. Codex puts the message's `interacted` item on the sender's turn
+//! A Codex helper lives on past its run. A message can queue or wake it. Only its next
+//! turn opens an own run beneath the sender's. Codex puts `interacted` on the sender's turn
 //! only once its send returned, so the helper's turn can start first: that run then starts beneath
 //! the lead's and moves once as the item is read, or, with no one live lead run, opens then.
 
@@ -14,7 +13,8 @@ use sidekicks_provider::run::posture::RunDelivery;
 
 use super::{ChildRunLookup, CodexHelperStart};
 use crate::app_server_protocol::{
-    ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE, TURN_START_METHOD, TURN_STARTED_METHOD,
+    COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD,
+    SUB_AGENT_ACTIVITY_ITEM_TYPE, TURN_START_METHOD, TURN_STARTED_METHOD,
 };
 use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::CodexFrameDelivery;
@@ -34,51 +34,102 @@ use crate::thread::settings::CodexTurnStartParams;
 use crate::thread::view::{CodexThreadStatus, request_thread_reading};
 use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
 
-/// Whether an item is a message sent a helper: v2's `subAgentActivity` of kind `interacted`.
-pub(crate) fn is_codex_helper_message(item: &Map<String, Value>) -> bool {
-    item_type(item) == Some(SUB_AGENT_ACTIVITY_ITEM_TYPE)
-        && item.get("kind").and_then(Value::as_str) == Some(CODEX_INTERACTED_ACTIVITY_KIND)
+/// The sender and exact recipient of a native call. A receipt alone never starts a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HelperReceipt {
+    /// Codex's recipient thread.
+    pub(crate) thread: String,
+    /// The recipient path reported by the named-agent tools.
+    pub(crate) path: Option<String>,
+    /// The call on the sender's turn.
+    pub(crate) message: CodexHelperMessage,
+}
+
+impl HelperReceipt {
+    /// Both a queued message and a follow-up report the recipient after dispatch.
+    pub(crate) fn interaction(
+        item: &Map<String, Value>,
+        call: &str,
+        sender: &str,
+        carrier: &CodexRowRun,
+    ) -> Option<Self> {
+        if item_type(item) != Some(SUB_AGENT_ACTIVITY_ITEM_TYPE)
+            || read_non_empty_string(item, "kind") != Some(CODEX_INTERACTED_ACTIVITY_KIND)
+        {
+            return None;
+        }
+        Some(Self {
+            thread: read_non_empty_string(item, "agentThreadId")?.to_owned(),
+            path: Some(read_non_empty_string(item, "agentPath")?.to_owned()),
+            message: sent_message(call, sender, carrier),
+        })
+    }
+
+    /// V1 names the sender and a single receiver on its completed input call.
+    pub(crate) fn sent_input(
+        item: &Map<String, Value>,
+        call: &str,
+        sender: &str,
+        carrier: &CodexRowRun,
+    ) -> Option<Self> {
+        if item_type(item) != Some(COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
+            || read_non_empty_string(item, "tool") != Some("sendInput")
+            || read_non_empty_string(item, "status") != Some("completed")
+            || read_non_empty_string(item, "senderThreadId") != Some(sender)
+        {
+            return None;
+        }
+        let [Value::String(thread)] = item.get("receiverThreadIds")?.as_array()?.as_slice() else {
+            return None;
+        };
+        (!thread.trim().is_empty()).then(|| Self {
+            thread: thread.clone(),
+            path: None,
+            message: sent_message(call, sender, carrier),
+        })
+    }
+}
+
+fn sent_message(call: &str, sender: &str, carrier: &CodexRowRun) -> CodexHelperMessage {
+    CodexHelperMessage {
+        tool_call_id: Some(call.to_owned()),
+        sender_thread_id: sender.to_owned(),
+        carrier: carrier.clone(),
+    }
 }
 
 impl CodexFrameDelivery {
-    /// Reads the message `item`, the call `tool_call_id` that `sender_thread_id` sent a helper on
-    /// `carrier`, the run live on that conversation: a helper whose turn waits on it opens its own
-    /// run beneath `carrier`, one whose new own run started beneath the lead's moves beneath
-    /// `carrier` once, and a resting helper keeps it for its next turn. A helper still running
-    /// takes the message into the run it has.
+    /// Keep the actual sender for the next turn or correct its parent once. Only a
+    /// live sender's message to an unknown thread needs a lookup after restart.
     pub(crate) async fn note_helper_message(
         &self,
         record: &mut CodexSessionRecord,
-        item: &Map<String, Value>,
-        tool_call_id: &str,
-        sender_thread_id: &str,
-        carrier: &CodexRowRun,
-    ) {
-        let Some(helper_thread_id) = read_non_empty_string(item, "agentThreadId") else {
-            return;
-        };
-        let message = CodexHelperMessage {
-            tool_call_id: Some(tool_call_id.to_owned()),
-            sender_thread_id: sender_thread_id.to_owned(),
-            carrier: carrier.clone(),
+        receipt: HelperReceipt,
+        sender_turn: &str,
+    ) -> Option<Box<HelperReceipt>> {
+        let helper_thread_id = receipt.thread.as_str();
+        let method = if receipt.path.is_some() {
+            ITEM_STARTED_METHOD
+        } else {
+            ITEM_COMPLETED_METHOD
         };
         if record
             .delivery
             .waiting_helper_thread_ids
             .remove(helper_thread_id)
         {
-            self.open_own_run(record, helper_thread_id, message, ITEM_STARTED_METHOD)
+            self.open_own_run(record, helper_thread_id, receipt.message, method)
                 .await;
-            return;
+            return None;
         }
         if record
             .delivery
             .uncarried_helper_thread_ids
             .remove(helper_thread_id)
         {
-            self.correct_helper_parent(record, helper_thread_id, message)
+            self.correct_helper_parent(record, helper_thread_id, receipt.message, method)
                 .await;
-            return;
+            return None;
         }
         if record
             .delivery
@@ -88,8 +139,37 @@ impl CodexFrameDelivery {
             record
                 .delivery
                 .helper_message_by_thread_id
-                .insert(helper_thread_id.to_owned(), message);
+                .insert(receipt.thread, receipt.message);
+            return None;
         }
+        let sender = &receipt.message.sender_thread_id;
+        let row = &receipt.message.carrier;
+        if helper_thread_id == record.thread_id
+            || helper_thread_id == sender.as_str()
+            || record
+                .delivery
+                .child_run_by_thread_id
+                .contains_key(helper_thread_id)
+            || !is_carrier_live(record, &receipt.message)
+        {
+            return None;
+        }
+        let matches_turn = if sender == &record.thread_id {
+            record.active_turn_run(sender_turn) == Some(row.run_id)
+        } else {
+            record
+                .delivery
+                .child_run_by_thread_id
+                .get(sender)
+                .is_some_and(|child| {
+                    child.hook_turn_id.as_deref() == Some(sender_turn)
+                        && child
+                            .admission
+                            .as_ref()
+                            .is_some_and(|admission| admission.run_id == row.run_id)
+                })
+        };
+        matches_turn.then(|| Box::new(receipt))
     }
 
     /// Opens a new own run of the resting helper on `helper_thread_id` as its next turn starts:
@@ -435,6 +515,7 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         helper_thread_id: &str,
         message: CodexHelperMessage,
+        method: &str,
     ) {
         let Some(child) = record.delivery.child_run_by_thread_id.get(helper_thread_id) else {
             return;
@@ -453,7 +534,7 @@ impl CodexFrameDelivery {
             child_run_id: bound.child_run_id,
             parent_run_id: message.carrier.run_id,
         };
-        let outcome = self.send(record, correction, ITEM_STARTED_METHOD).await;
+        let outcome = self.send(record, correction, method).await;
         if !matches!(outcome, Some(InboundOutcome::Appended { .. })) {
             return;
         }

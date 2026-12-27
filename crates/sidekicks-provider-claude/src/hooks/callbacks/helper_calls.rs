@@ -9,7 +9,9 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::side_question_denial;
-use sidekicks_provider::driver::run_control::{HelperOpening, HelperStopReason, NativeHelperStart};
+use sidekicks_provider::driver::run_control::{
+    DaemonTurnBindingResolver, HelperOpening, HelperStopReason, NativeHelperStart,
+};
 use sidekicks_provider::driver::session_messages::target_unread_reason;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
@@ -36,6 +38,8 @@ use crate::session::transport::inbound::{ClaudeInboundRequestBody, ClaudeInbound
 /// A side question's copy checks messages against the same stops and pauses as the session.
 #[derive(Clone)]
 pub(crate) struct ClaudeMessageChecks {
+    /// A tool-enabled copy shares the session's helper allowance.
+    pub(crate) bindings: Arc<dyn DaemonTurnBindingResolver>,
     /// The session's agent tree, once registered.
     pub(crate) agent_tree_lookup: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
     /// Every session's pauses and stopped helpers.

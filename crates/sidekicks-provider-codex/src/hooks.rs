@@ -13,7 +13,7 @@ use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 
-use self::pause::targets::AIMED_TOOLS;
+use self::pause::targets::COPY_TOOLS;
 use self::server::{CodexHookEvent, HOOK_INPUT_UNREADABLE_REASON, failure_answer};
 use crate::lifecycle::CodexDriver;
 
@@ -58,7 +58,7 @@ impl HookCommandAnswering for CodexDriver {
                 && input
                     .get("tool_name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| AIMED_TOOLS.contains(&name));
+                    .is_some_and(|name| COPY_TOOLS.contains(&name));
             let Some(hook) = self.registry.hook_service(&origin, copy_thread, copy_gate) else {
                 return unavailable();
             };
@@ -74,7 +74,7 @@ impl HookCommandAnswering for CodexDriver {
                     .answer_command(
                         &hook.service,
                         &hook.connection,
-                        hook.copy.as_deref(),
+                        hook.copy.as_ref(),
                         event,
                         input,
                         &scope,

@@ -85,7 +85,7 @@ impl CodexHookTools {
         &self,
         service: &Arc<CodexService>,
         connection: &Arc<CodexAppServerConnection>,
-        copy: Option<&CancellationToken>,
+        copy: Option<&Arc<CancellationToken>>,
         event: CodexHookEvent,
         input: Map<String, Value>,
         token: &CancellationToken,
@@ -133,7 +133,7 @@ impl CodexHookTools {
             CodexCallOwner::Canceled => return String::new(),
         };
         if owner.is_side_question != copy.is_some()
-            || copy.is_some_and(CancellationToken::is_cancelled)
+            || copy.is_some_and(|owner| owner.is_cancelled())
             || root_conflicts(service, &input, owner.session_id)
         {
             return unavailable();
@@ -146,7 +146,7 @@ impl CodexHookTools {
         agent
             .as_deref()
             .unwrap_or(self)
-            .answer_tool(service, event, call, run, token)
+            .answer_tool(service, event, call, run, copy, token)
             .await
             .map_or_else(String::new, |answer| answer.to_hook_output(event))
     }
@@ -157,6 +157,7 @@ impl CodexHookTools {
         event: CodexHookEvent,
         call: CodexHookCall,
         run: Option<CodexHookRun>,
+        copy: Option<&Arc<CancellationToken>>,
         token: &CancellationToken,
     ) -> Option<CodexHookAnswer> {
         if let Some(CodexHookRun::Refused(run_id)) = run {
@@ -175,7 +176,7 @@ impl CodexHookTools {
             tokio::select! {
                 biased;
                 () = token.cancelled() => return None,
-                result = self.routes.reserve_helper(service, &input, run) => {
+                result = self.routes.reserve_helper(service, &input, run, copy) => {
                     if let Err(reason) = result {
                         return Some(CodexHookAnswer::Deny { reason });
                     }
@@ -440,7 +441,7 @@ impl HookToolServer for CodexSessionHookTools {
             if event == CodexHookEvent::PreToolUse {
                 return match self
                     .tools
-                    .answer_tool(&self.service, event, call, run, token)
+                    .answer_tool(&self.service, event, call, run, None, token)
                     .await
                 {
                     Some(answer) => HookToolAnswer::Answered(answer.to_hook_output(event)),

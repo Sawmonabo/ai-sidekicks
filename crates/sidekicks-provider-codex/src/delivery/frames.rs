@@ -194,6 +194,8 @@ pub(crate) struct CodexTurnMove {
 /// What one frame told the rest of the driver.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CodexFrameDispatch {
+    /// A native message to a helper missing from this connection after a restart.
+    pub(crate) helper_receipt: Option<Box<crate::delivery::children::later_runs::HelperReceipt>>,
     /// A tool finished on this conversation and turn. Its parallel calls may still be open.
     pub(crate) tool_finished: Option<(String, String)>,
     /// A context-window failure awaiting the cut on the session's task.
@@ -332,7 +334,10 @@ impl CodexFrameDelivery {
                 self.deliver_turn_completed(record, gate, frame, &mut dispatch)
                     .await;
             }
-            ITEM_STARTED_METHOD => self.deliver_item_started(record, &members).await,
+            ITEM_STARTED_METHOD => {
+                self.deliver_item_started(record, &members, &mut dispatch)
+                    .await;
+            }
             ITEM_COMPLETED_METHOD => {
                 self.deliver_item_completed(record, &members, &mut dispatch)
                     .await;

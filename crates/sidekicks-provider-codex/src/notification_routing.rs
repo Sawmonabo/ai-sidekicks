@@ -716,10 +716,15 @@ impl CodexSessionRouting {
         route: ThreadFrameRoute,
         routed: &mut CodexRoutedFrames,
     ) {
-        let dispatch = delivery
+        let mut dispatch = delivery
             .deliver(record, &mut self.gate, &frame.notification, route)
             .await;
+        let recipient = dispatch.helper_receipt.take();
         routed.dispatches.push(dispatch);
+        if let Some(receipt) = recipient {
+            // The recipient's held frames can include another message at the next depth.
+            routed.extend(Box::pin(self.restore_recipient(delivery, record, *receipt)).await);
+        }
     }
 }
 

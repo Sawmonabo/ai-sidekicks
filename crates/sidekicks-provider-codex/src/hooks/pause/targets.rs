@@ -35,8 +35,12 @@ pub(crate) const CODEX_SEND_INPUT_TOOL: &str = "multi_agent_v1send_input";
 /// Only V1's resume takes an `id`. The other calls take a `target`.
 pub(crate) const CODEX_RESUME_AGENT_TOOL: &str = "multi_agent_v1resume_agent";
 
-/// Collaboration calls a read-only copy must check before acting on the session's helpers.
-pub(crate) const AIMED_TOOLS: [&str; 7] = [
+/// Codex matches Agent as an alias, but serializes this spelling for both versions.
+pub(crate) const CODEX_SPAWN_TOOL: &str = "spawn_agent";
+
+/// Collaboration calls a read-only copy checks before starting or addressing a helper.
+pub(crate) const COPY_TOOLS: [&str; 8] = [
+    CODEX_SPAWN_TOOL,
     CODEX_SEND_MESSAGE_TOOL,
     CODEX_FOLLOWUP_TASK_TOOL,
     CODEX_INTERRUPT_AGENT_TOOL,
@@ -132,8 +136,7 @@ impl CodexRunPauses {
 // or empty, which Codex refuses itself, and the lead's path.
 fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
     let tool_name = input.tool_name.as_deref()?;
-    let is_aimed = AIMED_TOOLS.contains(&tool_name);
-    if !is_aimed {
+    if tool_name == CODEX_SPAWN_TOOL || !COPY_TOOLS.contains(&tool_name) {
         return None;
     }
     let call = read_codex_object::<Value>(input.tool_input.as_deref()?.get())?;
@@ -151,6 +154,23 @@ pub(crate) fn target_name<'a>(input: &CodexHookInput, call: &'a Value) -> Option
     call[field]
         .as_str()
         .filter(|target| !target.is_empty() && *target != ROOT_PATH)
+}
+
+/// A copy can address one of its own active helpers directly, by path or
+/// relative to the copy's root. These tasks have no durable agent-tree rows.
+pub(crate) fn copy_target_matches(target: &str) -> impl Fn(&str, Option<&str>) -> bool {
+    let (target, by_id) = match AimedTarget::parse(target.to_owned()) {
+        AimedTarget::Thread(id) => (id, true),
+        AimedTarget::Path(PathReference::Absolute(path)) => (path, false),
+        AimedTarget::Path(PathReference::Relative(id)) => (format!("{ROOT_PATH}/{id}"), false),
+    };
+    move |thread, path| {
+        if by_id {
+            target == thread
+        } else {
+            path == Some(target.as_str())
+        }
+    }
 }
 
 impl AimedTarget {
@@ -257,7 +277,9 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_provider::driver::hook_pauses::{HELD_TARGET_REASON, PausedRole};
     use sidekicks_provider::driver::test_registry::fixed_session_id;
-    use sidekicks_provider::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
+    use sidekicks_provider::port::agent_tree_lookup::{
+        AgentTreeHelper, AgentTreeLookup, HelperRecipient, RestingHelper,
+    };
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::sync::CancellationToken;
 
@@ -296,6 +318,13 @@ mod tests {
     }
 
     impl AgentTreeLookup for Tree {
+        fn resting_helper(
+            &self,
+            _recipient: HelperRecipient,
+        ) -> BoxFuture<'_, Result<Option<RestingHelper>, Box<dyn Error + Send + Sync>>> {
+            async { Ok(None) }.boxed()
+        }
+
         fn helper_by_subagent_id(
             &self,
             _session_id: SessionId,

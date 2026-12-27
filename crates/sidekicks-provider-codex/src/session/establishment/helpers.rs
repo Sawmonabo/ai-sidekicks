@@ -4,20 +4,26 @@
 //! A helper reopened after the adoption is registered on the session's service first, and one
 //! re-attached after a restart is then bound to its child run and registered in the session's
 //! routing, as an adoption restores a helper; a held helper's turn listed over at the adoption
-//! ends as the daemon's.
+//! ends as the daemon's. A later native message can also identify a cold helper
+//! Codex itself reloaded. Its first new turn goes through normal admission.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
+use crate::delivery::children::later_runs::HelperReceipt;
+use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
-use crate::notification_routing::CodexRoutedFrames;
+use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::run::routes::{CodexHelperRoute, CodexRunRoutes};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::errors::CodexError;
+use crate::session::establishment::adoption::registration::Reservation;
 use crate::session::history::read_codex_newest_turn;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
@@ -111,6 +117,37 @@ pub(crate) fn bind_codex_helper_run(
         .insert(thread_id, child);
 }
 
+impl CodexSessionRecord {
+    /// A restored conversation retains its role and limits. Only a live run can
+    /// supply an admission and a turn. No restore proves the inherited tool table.
+    pub(super) fn restored_helper(
+        &self,
+        binding_id: RuntimeBindingId,
+        subagent_id: SubagentId,
+        role: Option<String>,
+        parent_thread_id: String,
+        multi_agent_version: CodexMultiAgentVersion,
+    ) -> CodexChildRun {
+        CodexChildRun {
+            mcp_generation: None,
+            admission: None,
+            hook_turn_id: None,
+            turn_cap: self
+                .thread_settings
+                .helper_definition(role.as_deref())
+                .and_then(|agent| agent.turn_cap),
+            role,
+            bound: None,
+            agent_id: self.lead_agent_id,
+            binding_id,
+            subagent_id,
+            parent_tool_call_id: None,
+            parent_thread_id,
+            multi_agent_version,
+        }
+    }
+}
+
 /// Reattaches a helper to its existing run with the role, turn and model from the
 /// reopen reply. Previously metered usage stays charged. A known helper is left alone
 /// and a session without a binding cannot authorize a helper run. Returns held frames.
@@ -133,30 +170,24 @@ pub(crate) async fn restore_reattached_codex_helper(
     }
     if let Some(binding_id) = task.record.binding_id.clone() {
         let child = CodexChildRun {
-            mcp_generation: None,
             admission: Some(HelperAdmission::new(helper.run_id)),
             hook_turn_id: newest_turn.map(|turn| turn.id),
-            turn_cap: task
-                .record
-                .thread_settings
-                .helper_definition(role.as_deref())
-                .and_then(|agent| agent.turn_cap),
-            role,
             bound: Some(CodexBoundChildRun {
                 turn_number: None,
                 child_run_id: helper.run_id,
                 parent_run_id: helper.parent_run_id,
                 start_row_event_id: None,
             }),
-            agent_id: task.record.lead_agent_id,
-            binding_id,
-            subagent_id: helper.subagent_id,
-            parent_tool_call_id: None,
-            parent_thread_id: helper.parent_subagent_id.map_or_else(
-                || task.record.thread_id.clone(),
-                |parent| parent.as_str().to_owned(),
-            ),
-            multi_agent_version,
+            ..task.record.restored_helper(
+                binding_id,
+                helper.subagent_id,
+                role,
+                helper.parent_subagent_id.map_or_else(
+                    || task.record.thread_id.clone(),
+                    |parent| parent.as_str().to_owned(),
+                ),
+                multi_agent_version,
+            )
         };
         bind_codex_helper_run(
             task.record,
@@ -174,6 +205,96 @@ pub(crate) async fn restore_reattached_codex_helper(
             model,
         )
         .await
+}
+
+impl CodexSessionRouting {
+    /// Restore routing for a helper the provider contacted after restart. Its parent
+    /// can report a queued message too, so leave it resting until its own turn starts.
+    /// Never reopen the thread or inherit the ended run's tool or hook permissions.
+    pub(crate) async fn restore_recipient(
+        &mut self,
+        delivery: &CodexFrameDelivery,
+        record: &mut CodexSessionRecord,
+        receipt: HelperReceipt,
+    ) -> CodexRoutedFrames {
+        let HelperReceipt {
+            thread,
+            path,
+            message,
+        } = receipt;
+        let carrier = &message.carrier;
+        if self.is_metered_thread(&thread)
+            || self.gate().is_intended_close_signaled()
+            || carrier.session_id != record.session_id
+            || carrier.agent_id != record.lead_agent_id
+        {
+            return CodexRoutedFrames::default();
+        }
+        let Ok(connection) = record.service.connection() else {
+            return CodexRoutedFrames::default();
+        };
+        let Some((helper, prior)) = delivery
+            .dependencies
+            .run_routes
+            .resting_helper(carrier, &thread)
+            .await
+        else {
+            return CodexRoutedFrames::default();
+        };
+        if !record
+            .service
+            .registered_on(&record.inbound, &message.sender_thread_id)
+            || helper.subagent_id.as_str() != thread
+            || path
+                .as_ref()
+                .is_some_and(|target| Some(target) != helper.provider_path.as_ref())
+        {
+            return CodexRoutedFrames::default();
+        }
+        let Ok(_payer) = record
+            .service
+            .hold_existing_payer(&record.provider_account_id, &connection)
+        else {
+            return CodexRoutedFrames::default();
+        };
+        // A native reload attaches the listener. Claim only its queue, releasing any
+        // frames that arrived before the sender's receipt.
+        match Reservation::restore_helper(record, &connection, &thread) {
+            Ok(Some(reservation)) => reservation.commit(),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%thread, %error, "could not route the Codex message recipient");
+                return CodexRoutedFrames::default();
+            }
+        }
+        let child = record.restored_helper(
+            carrier.binding_id.clone(),
+            helper.subagent_id,
+            helper.role,
+            message.sender_thread_id.clone(),
+            if helper.provider_path.is_some() {
+                CodexMultiAgentVersion::V2
+            } else {
+                CodexMultiAgentVersion::V1
+            },
+        );
+        record
+            .delivery
+            .resting_helper_by_thread_id
+            .insert(thread.clone(), child);
+        record
+            .delivery
+            .helper_message_by_thread_id
+            .insert(thread.clone(), message);
+        self.restore_helper_thread(
+            delivery,
+            record,
+            thread,
+            prior,
+            helper.model.map(|model| model.as_str().to_owned()),
+        )
+        .await
+    }
 }
 
 /// Orders `helpers` so each comes after the listed helper whose run is its parent run, otherwise

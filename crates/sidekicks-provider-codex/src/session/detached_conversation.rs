@@ -51,6 +51,8 @@ struct QueuedFrame {
 
 /// The single ordered reader. Overflow ends intake but leaves queued usage readable.
 pub(crate) struct CodexDetachedReceiver {
+    /// Only a registered copy can launch helpers. A title has no such registration.
+    pub(super) copy_owner: Option<Arc<CancellationToken>>,
     frames: mpsc::Receiver<QueuedFrame>,
     overflow: CancellationToken,
 }
@@ -125,7 +127,11 @@ impl CodexDetachedFrames {
                 capacity: RequestCapacity::new(),
                 overflow: overflow.clone(),
             }),
-            CodexDetachedReceiver { frames, overflow },
+            CodexDetachedReceiver {
+                frames,
+                overflow,
+                copy_owner: None,
+            },
         )
     }
 }
@@ -182,6 +188,9 @@ pub(crate) async fn read_detached_turn(
             frames.check().ok()?;
             return Some(DetachedTurnRead { answer, turn: None });
         };
+        if let Some(owner) = &frames.copy_owner {
+            service.observe_copy_helpers(&meter.thread_id, owner, &method, &params);
+        }
         match read_thread_frame(meter, &method, &params) {
             CopyFrameReading::Reply(text) => answer = Some(text),
             CopyFrameReading::Usage(delta) => filing.file(*delta, service, folder).await,

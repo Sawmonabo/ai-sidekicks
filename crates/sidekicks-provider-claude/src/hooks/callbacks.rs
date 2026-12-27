@@ -49,7 +49,7 @@ use crate::tools::ClaudeAgentTools;
 mod copy;
 pub(crate) mod helper_calls;
 
-pub(crate) use copy::answer_copy_hook;
+pub(crate) use copy::{CopyHelpers, answer_copy_hook};
 
 // The subagent type Claude Code starts on the caller's own model and effort, whatever its call
 // names.

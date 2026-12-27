@@ -72,11 +72,9 @@ impl NativeHelpers for CodexDriver {
     fn helper_followup(
         &self,
         subagent_id: &SubagentId,
-        provider_path: Option<&str>,
         content: &MessageContent,
     ) -> MessageContent {
-        let target = provider_path.unwrap_or_else(|| subagent_id.as_str());
-        compose_helper_followup(&ask_codex_helper_again(target), content)
+        compose_helper_followup(&ask_codex_helper_again(subagent_id.as_str()), content)
     }
 }
 

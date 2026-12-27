@@ -32,8 +32,9 @@ use crate::delivery::streamed_blocks::{
 use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
-use crate::hooks::callbacks::{answer_claude_request, answer_copy_hook};
+use crate::hooks::callbacks::{CopyHelpers, answer_claude_request, answer_copy_hook};
 use crate::hooks::command_capture::ClaudeCommandOwner;
+use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeProcessOutput, ClaudeStreamFrame};
@@ -246,6 +247,14 @@ pub(crate) async fn run_claude_one_turn(
             };
         }
     };
+    let mut helpers = CopyHelpers::new(
+        request.message_checks.as_ref(),
+        brought_up
+            .settings_readback
+            .ultracode
+            .as_ref()
+            .is_some_and(|setting| setting.is_on),
+    );
     let process = brought_up.process;
     if let Some(apart_run) = apart_run {
         apart_run.serve(Arc::clone(&process) as Arc<dyn ClaudeProcessChannel>);
@@ -280,6 +289,7 @@ pub(crate) async fn run_claude_one_turn(
         while let Some((arrival, _)) = arrivals.recv().await {
             match arrival {
                 ClaudeShortProcessArrival::Frame(frame) => {
+                    helpers.observe(&frame.observation);
                     spend.read_frame(&frame.observation);
                     // A helper's commands are rows under the run too.
                     if let Some(apart_run) = apart_run {
@@ -296,21 +306,25 @@ pub(crate) async fn run_claude_one_turn(
                     if let Some(answer) = answer_copy_hook(
                         &asked.body,
                         &session_id,
-                        request.message_checks.as_ref(),
+                        &mut helpers,
                         shell_lines,
                         background_work,
                         apart_run.map(|run| (&*run.windows, process.identity())),
                     )
                     .await
                     {
-                        answer_claude_request(
+                        if !answer_claude_request(
                             &*process,
                             &session_id,
                             &provider_account_id,
                             asked.request_id,
                             &answer,
                         )
-                        .await;
+                        .await
+                            && matches!(answer, ClaudeHookAnswer::Pass)
+                        {
+                            helpers.withdraw(&asked.body);
+                        }
                         continue;
                     }
                     let context = ClaudeToolServerCallContext {

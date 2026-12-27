@@ -7,14 +7,21 @@ use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingResolver, HelperOpening, NativeHelperStart,
 };
-use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
+use sidekicks_provider::port::agent_tree_lookup::{
+    AgentTreeLookup, HelperRecipient, RestingHelper,
+};
+use sidekicks_provider::port::usage_sink::UsageSink;
+use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio_util::sync::CancellationToken;
 
 use super::{CodexHookRun, CodexRunRoutes, HookRegistration};
 use crate::DESCRIPTOR;
+use crate::delivery::rows::CodexRowRun;
 use crate::hooks::pause::targets::{helper_target, target_name};
 use crate::hooks::server::CodexHookInput;
 use crate::service::supervisor::CodexService;
@@ -24,6 +31,7 @@ use crate::transport::connection::read_codex_object;
 pub(super) struct HelperPorts {
     admission: Arc<PortRegistration<Arc<dyn DaemonTurnBindingResolver>>>,
     tree: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
+    usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
 }
 
 impl HelperPorts {
@@ -31,6 +39,7 @@ impl HelperPorts {
         Self {
             admission: Arc::clone(&ports.daemon_turn_bindings),
             tree: Arc::clone(&ports.agent_tree_lookup),
+            usage: Arc::clone(&ports.usage),
         }
     }
 }
@@ -50,6 +59,39 @@ fn unavailable() -> String {
 }
 
 impl CodexRunRoutes {
+    /// Look up a recipient missing from this actor's routes after restart. Only an
+    /// eligible helper on the sender's branch needs its prior spend restored.
+    pub(crate) async fn resting_helper(
+        &self,
+        sender: &CodexRowRun,
+        thread: &str,
+    ) -> Option<(RestingHelper, UsageAxisCounts)> {
+        let ports = self.helper_ports.as_ref()?;
+        let helper = ports
+            .tree
+            .port()?
+            .resting_helper(HelperRecipient {
+                session_id: sender.session_id,
+                provider: DESCRIPTOR.provider_id(),
+                sender: sender.run_id,
+                binding: sender.binding_id.clone(),
+                subagent_id: thread.to_owned(),
+            })
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%thread, %error, "could not read the Codex message recipient");
+            })
+            .ok()??;
+        let prior = read_prior_emitted(
+            &ports.usage,
+            DESCRIPTOR.provider_id(),
+            sender.session_id,
+            thread,
+        )
+        .await;
+        Some((helper, prior))
+    }
+
     /// Check only a call that passed the ordinary hook answers, including
     /// permission and pause. Recheck its exact caller after an awaited read.
     pub(crate) async fn reserve_helper(
@@ -57,6 +99,7 @@ impl CodexRunRoutes {
         service: &CodexService,
         input: &CodexHookInput,
         run: Option<CodexHookRun>,
+        copy: Option<&Arc<CancellationToken>>,
     ) -> Result<(), String> {
         let Some(call) = SearchCall::read(input) else {
             return Ok(());
@@ -72,8 +115,10 @@ impl CodexRunRoutes {
         else {
             return Ok(());
         };
-        let Some(CodexHookRun::Admitted(run)) = run else {
-            return Ok(());
+        let parent = match (run, copy) {
+            (Some(CodexHookRun::Admitted(run)), None) => Some(run),
+            (None, Some(_)) if input.owner.is_side_question => None,
+            _ => return Err(unavailable()),
         };
         let session = input.owner.session_id;
         let recipient = match call {
@@ -88,6 +133,11 @@ impl CodexRunRoutes {
                 let Some(target) = target_name(input, &args) else {
                     return Ok(());
                 };
+                if let Some(owner) = copy
+                    && service.copy_helper_active(&input.thread_id, owner, target)
+                {
+                    return Ok(());
+                }
                 let id = helper_target(
                     service,
                     ports.tree.port().map(Arc::as_ref),
@@ -102,7 +152,6 @@ impl CodexRunRoutes {
                 id
             }
         };
-        let turn = input.turn_id.as_deref().ok_or_else(unavailable)?;
         let call_id = input
             .tool_use_id
             .as_deref()
@@ -111,13 +160,21 @@ impl CodexRunRoutes {
         let place = gate
             .reserve_helper(NativeHelperStart {
                 session_id: session,
-                parent: Some(run),
+                parent,
                 call_id: call_id.to_owned(),
                 exempt_from_parallel_limit: false,
                 recipient: recipient.clone().map(|id| (DESCRIPTOR.provider_id(), id)),
             })
             .await
             .map_err(|refusal| refusal.message)?;
+        if let Some(owner) = copy {
+            return service
+                .keep_copy_opening(&input.thread_id, owner, session, call_id, place)
+                .then_some(())
+                .ok_or_else(unavailable);
+        }
+        let run = parent.ok_or_else(unavailable)?;
+        let turn = input.turn_id.as_deref().ok_or_else(unavailable)?;
         let mut routes = self.lock();
         if !matches!(routes.hook_registration(session, &input.thread_id, Some(turn)), HookRegistration::Ready(current) if current.run_id == run)
         {

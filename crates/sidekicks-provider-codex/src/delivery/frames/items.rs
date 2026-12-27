@@ -35,7 +35,7 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::children::ChildRunLookup;
 use crate::delivery::children::background::is_codex_wait_call;
-use crate::delivery::children::later_runs::is_codex_helper_message;
+use crate::delivery::children::later_runs::HelperReceipt;
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexItemRun, CodexTakenMessage,
 };
@@ -45,7 +45,7 @@ use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
     CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
     read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
-    read_codex_tool_trace, read_duration_ms,
+    read_codex_tool_trace, read_duration_ms, read_tool_failure_status,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
 use crate::run::steer::take_echoed_codex_steer;
@@ -68,6 +68,7 @@ impl CodexFrameDelivery {
         &self,
         record: &mut CodexSessionRecord,
         members: &Map<String, Value>,
+        dispatch: &mut CodexFrameDispatch,
     ) {
         let Some((item, item_id, thread_id)) = read_item_frame(members) else {
             return;
@@ -177,9 +178,10 @@ impl CodexFrameDelivery {
         if is_codex_spawn_call(&item) {
             record.note_spawn_call(&thread_id, &item_id, &run.row);
         }
-        // Read at its start only, since its end repeats it.
-        if is_codex_helper_message(&item) {
-            self.note_helper_message(record, &item, &item_id, &thread_id, &run.row)
+        // Codex emits the activity after sending. Its completion repeats it.
+        if let Some(receipt) = HelperReceipt::interaction(&item, &item_id, &thread_id, &run.row) {
+            dispatch.helper_receipt = self
+                .note_helper_message(record, receipt, &run.turn_id)
                 .await;
         }
         if let Some(row) = read_codex_tool_start_row(
@@ -353,6 +355,11 @@ impl CodexFrameDelivery {
                 }),
         };
         if let Some((row, started_at_ms)) = completed {
+            if let Some(turn) = turn_id.as_deref()
+                && let Some(receipt) = HelperReceipt::sent_input(&item, &item_id, &thread_id, &row)
+            {
+                dispatch.helper_receipt = self.note_helper_message(record, receipt, turn).await;
+            }
             let completed_at_ms = read_count(members, "completedAtMs").unwrap_or_else(now_ms);
             let duration_ms = read_duration_ms(&item, started_at_ms, Some(completed_at_ms));
             if let Some(command) = command {
@@ -523,7 +530,7 @@ impl CodexFrameDelivery {
                 .effects
                 .plan_proposed(run, &prose.text, turn_id, item_id);
         }
-        if item.get("status").and_then(Value::as_str) == Some("failed") {
+        if read_tool_failure_status(item).is_some() {
             self.dependencies
                 .run_routes
                 .release_helper_call(run.run_id, item_id);

@@ -318,12 +318,8 @@ pub trait NativeHelpers {
     }
 
     /// Asks the lead to send the person's words to the same helper on its next turn.
-    fn helper_followup(
-        &self,
-        subagent_id: &SubagentId,
-        provider_path: Option<&str>,
-        content: &MessageContent,
-    ) -> MessageContent;
+    fn helper_followup(&self, subagent_id: &SubagentId, content: &MessageContent)
+    -> MessageContent;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -335,7 +331,6 @@ impl NativeHelpers for super::contract::MockProviderDriver {
     fn helper_followup(
         &self,
         _subagent_id: &SubagentId,
-        _provider_path: Option<&str>,
         content: &MessageContent,
     ) -> MessageContent {
         content.clone()

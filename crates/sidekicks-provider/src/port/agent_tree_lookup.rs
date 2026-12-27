@@ -4,11 +4,14 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 
 /// One helper of a session's agent tree, as a driver's hook reads it.
@@ -30,8 +33,41 @@ pub struct AgentTreeHelper {
     pub own_run_stop_trigger: Option<StopTrigger>,
 }
 
+/// A provider message names its recipient on the sender's live binding.
+pub struct HelperRecipient {
+    /// The session containing both runs.
+    pub session_id: SessionId,
+    /// The provider that reported the message.
+    pub provider: ProviderId,
+    /// The sender's run, possibly another helper.
+    pub sender: RunId,
+    /// The binding carrying the message.
+    pub binding: RuntimeBindingId,
+    /// The recipient's native identity.
+    pub subagent_id: String,
+}
+
+/// The original identity of an ended helper. Carries no authority from its previous run.
+pub struct RestingHelper {
+    /// The provider's id for this helper.
+    pub subagent_id: SubagentId,
+    /// Its recorded path, where the provider assigns one.
+    pub provider_path: Option<String>,
+    /// Its original role, including the provider's own roles.
+    pub role: Option<String>,
+    /// Its recorded model for usage attribution.
+    pub model: Option<ProviderToken>,
+}
+
 /// The session's agent tree, registered through a `PortRegistration`.
 pub trait AgentTreeLookup: Send + Sync {
+    /// Resolve only an ended, continuable native helper of this conversation.
+    /// Fails if the committed branch or agent tree cannot be read.
+    fn resting_helper(
+        &self,
+        recipient: HelperRecipient,
+    ) -> BoxFuture<'_, Result<Option<RestingHelper>, Box<dyn Error + Send + Sync>>>;
+
     /// The helper `provider_name` named `subagent_id` in `session_id`, or `None` when the tree
     /// holds none. Fails when the read fails.
     fn helper_by_subagent_id(

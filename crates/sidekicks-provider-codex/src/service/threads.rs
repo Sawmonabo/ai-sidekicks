@@ -26,6 +26,8 @@ use crate::app_server_protocol::{
 use crate::session::inbound::CodexNotification;
 use crate::transport::connection::CodexAppServerConnection;
 
+mod copy;
+
 /// Lifecycle broadcasts every connection sees for every conversation on the service, the person's
 /// own, a throwaway title conversation and one a stopped daemon left loaded on a joined service
 /// among them; held only while a claim is open, and never a fault when no session holds the
@@ -66,6 +68,7 @@ struct CodexReleasedThread {
 // Routing starts at registration. The command gate opens only after Codex
 // confirms the hook on the copy, and expires with this particular registration.
 struct SideQuestionThread {
+    openings: Vec<copy::Opening>,
     owner: Arc<CancellationToken>,
     primary: Weak<CodexAppServerConnection>,
 }
@@ -236,6 +239,7 @@ impl CodexServiceThreads {
         self.side_question_threads.insert(
             thread_id,
             SideQuestionThread {
+                openings: Vec::new(),
                 owner,
                 primary: Weak::new(),
             },

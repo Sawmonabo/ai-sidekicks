@@ -12,7 +12,9 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_messages::{no_session_named, target_unread_reason};
 use sidekicks_provider::driver::test_registry::fixed_session_id;
-use sidekicks_provider::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
+use sidekicks_provider::port::agent_tree_lookup::{
+    AgentTreeHelper, AgentTreeLookup, HelperRecipient, RestingHelper,
+};
 use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, SessionDirectoryLookup};
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 
@@ -192,6 +194,13 @@ impl Helpers {
 }
 
 impl AgentTreeLookup for Helpers {
+    fn resting_helper(
+        &self,
+        _recipient: HelperRecipient,
+    ) -> BoxFuture<'_, Result<Option<RestingHelper>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+
     fn helper_by_subagent_id(
         &self,
         _session_id: SessionId,

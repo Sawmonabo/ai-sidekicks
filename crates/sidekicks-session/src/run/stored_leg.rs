@@ -243,7 +243,7 @@ pub fn selected_binding_guard(
 }
 
 /// Selects the newest binding for an agent on one provider within the caller's snapshot.
-pub(super) fn read_agent_runtime_binding(
+pub(crate) fn read_agent_runtime_binding(
     reader: &Connection,
     session_id: &SessionId,
     agent_id: &AgentId,

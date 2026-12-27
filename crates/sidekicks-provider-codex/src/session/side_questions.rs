@@ -612,6 +612,8 @@ impl CodexSideQuestion {
     // Reads one frame of the copy: its reply is kept, its usage metered, and its turn's end
     // answered.
     fn take_frame(&mut self, method: &str, params: &RawValue) -> CopyFrameTaken {
+        self.service
+            .observe_copy_helpers(&self.meter.thread_id, &self.stop, method, params);
         match self.meter.read_frame(method, params) {
             CopyFrameReading::Reply(text) => {
                 self.answer = Some(text);

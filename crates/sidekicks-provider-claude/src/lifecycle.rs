@@ -606,6 +606,7 @@ impl ClaudeDriver {
                     live: Arc::clone(&pricing),
                 },
                 ClaudeMessageChecks {
+                    bindings: Arc::clone(&run_start.bindings),
                     agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
                     pauses: Arc::clone(&pauses),
                 },

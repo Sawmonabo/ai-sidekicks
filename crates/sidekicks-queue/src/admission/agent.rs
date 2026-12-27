@@ -19,7 +19,6 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -30,6 +29,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_session::agent_tree::lookup::helper_owner;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agent_tree::{latest_child_run, live_bridge_runs};
 use sidekicks_session::agents::entry::compose_agent_entry;
@@ -86,13 +86,7 @@ pub(crate) fn helper_followup(
         child_handle: node.child_handle.clone(),
         child_run_id: node.own_run_id,
         through_lead: matches!(parent, HelperParent::Lead(_)),
-        instruction: driver
-            .helper_followup(
-                &node.subagent_id,
-                node.provider_path.as_ref().map(FreeFormText::as_str),
-                content,
-            )
-            .into(),
+        instruction: driver.helper_followup(&node.subagent_id, content).into(),
     })
 }
 
@@ -249,12 +243,12 @@ impl QueueAdmission {
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                let agents = RunAgentReader::new(reader);
-                let agent = agents.read_agent_binding(&session_id, &run_id)?;
-                if agent.binding.provider_name != provider {
+                let snapshot = reader.unchecked_transaction()?;
+                let reader = &snapshot;
+                let Some(agent_id) = helper_owner(reader, session_id, run_id, &provider, bound)?
+                else {
                     return Ok::<_, QueueError>(None);
-                }
-                let agent_id = agent.agent_id;
+                };
                 if read_session_lead(reader, &session_id, bound)?
                     .is_some_and(|lead| lead.agent_id == agent_id)
                 {
