@@ -2,6 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import { useEffect, useRef, useState } from "react";
 import type { WorkflowVersionChangeCounts } from "@ai-sidekicks/contracts/workflow/definition/versions";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -167,7 +168,8 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
   );
   return (
     <>
-      {!confirming && messages}
+      {/* Cancel moves the same read refusal out of the popup. Only a new attempt speaks. */}
+      {!confirming && <StandingContent>{messages}</StandingContent>}
       {stale ? (
         <p>Reopen the workflow to restore against the latest version.</p>
       ) : (
@@ -203,7 +205,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
               if (!open) setFailure(undefined);
             }}
           >
-            {messages}
+            {confirming && messages}
             <div className="meridian-workflow-line">
               <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
               {button}
