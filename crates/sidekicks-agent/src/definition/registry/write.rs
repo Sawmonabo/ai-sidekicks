@@ -20,7 +20,7 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::MAX_ATOMIC_FILE_NAME_BYTES;
+use sidekicks_platforms::{MAX_ATOMIC_FILE_NAME_BYTES, PathRules};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::sync::CancellationToken;
@@ -599,7 +599,8 @@ impl DefinitionRegistry {
         if withheld(folder, blocked, place.is_some()) {
             return Err(refused(AgentDefinitionRefusal::Unreadable));
         }
-        let stem = name.as_str().replace(['/', '\\', ':'], "-");
+        // Every created definition can be exported or copied to another system.
+        let stem = PathRules::Windows.safe_file_name(name.as_str());
         let mut number = 1_usize;
         let mut suffix = String::new();
         loop {

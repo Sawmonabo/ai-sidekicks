@@ -1,6 +1,7 @@
 //! A watch batch touches only the files it names. A removed directory or lost feed
 //! reconciles the corresponding subtree, without making directories in a checkout.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,29 @@ struct Revision {
     fields: AgentFileRecord,
     errors: Vec<ProviderLoadError>,
     old: Option<StoredDefinition>,
+}
+
+impl Revision {
+    // Keep a readable holder of this folded name ahead of a new contender.
+    // Repair fields retained from an unreadable file never reserve a name.
+    fn keeps_name(&self) -> bool {
+        self.errors.is_empty()
+            && self.old.as_ref().is_some_and(|old| {
+                old.load_errors.as_slice().is_empty()
+                    && (old.fields.name == self.fields.name
+                        || fold_name(old.fields.name.as_str())
+                            == fold_name(self.fields.name.as_str()))
+            })
+    }
+}
+
+/// Use the desktop's UTF-16 order for every file selection. Break ties between
+/// lossy names by their original spelling so enumeration order never decides.
+pub(super) fn path_order(left: &Path, right: &Path) -> Ordering {
+    left.to_string_lossy()
+        .encode_utf16()
+        .cmp(right.to_string_lossy().encode_utf16())
+        .then_with(|| left.as_os_str().cmp(right.as_os_str()))
 }
 
 /// Files of one format at one origin and scope.
@@ -189,8 +213,8 @@ impl Root {
                 files.push(path);
             }
         }
-        files.sort();
-        files.dedup();
+        files.sort_by(|left, right| path_order(left, right));
+        files.dedup_by(|left, right| left.as_os_str() == right.as_os_str());
         Ok(Collected { files, unavailable })
     }
 }
@@ -462,7 +486,7 @@ impl DefinitionRegistry {
                         })
                         .map(|row| row.source_path.clone()),
                 );
-                files.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
+                files.sort_by(|left, right| path_order(left, right));
                 files.dedup_by(|left, right| left.as_os_str() == right.as_os_str());
             }
             for path in files {
@@ -528,10 +552,13 @@ impl DefinitionRegistry {
         }
         // Keep the previous readable file first. Mark a colliding file for repair without
         // preventing the daemon from starting or hiding the other definitions.
-        revisions.sort_by_key(|revision| {
-            !revision.old.as_ref().is_some_and(|row| {
-                row.load_errors.as_slice().is_empty() && row.fields.name == revision.fields.name
-            })
+        revisions.sort_by(|left, right| {
+            right
+                .errors
+                .is_empty()
+                .cmp(&left.errors.is_empty())
+                .then_with(|| right.keeps_name().cmp(&left.keeps_name()))
+                .then_with(|| path_order(&left.path, &right.path))
         });
         let mut writes = Vec::new();
         for Revision {

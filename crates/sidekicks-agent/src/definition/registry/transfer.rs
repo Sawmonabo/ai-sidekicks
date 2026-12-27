@@ -29,6 +29,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio_util::sync::CancellationToken;
 
 use super::files::without_accounts;
+use super::scan::path_order;
 use super::source::{Edit, read_selected};
 use super::write::{after_rollback, check};
 use super::{DefinitionRegistry, internal, refused, store_error};
@@ -160,7 +161,7 @@ impl DefinitionRegistry {
                 paths.push(entry.path());
             }
         }
-        paths.sort();
+        paths.sort_by(|left, right| path_order(left, right));
         let providers = self.providers();
         let mut selected = Vec::new();
         let mut skipped = Vec::new();

@@ -8,6 +8,9 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 mod posix;
 pub(crate) mod windows;
@@ -24,6 +27,11 @@ pub enum PathRules {
 
 /// The end-of-input keystrokes for a local command terminal.
 pub const COMMAND_TERMINAL_END_OF_INPUT: &str = PathRules::NATIVE.terminal_end_of_input();
+
+static UNSAFE_FILE_CHARACTERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["*/:<>?\\|\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]|^[\s.~]|[\s.~]$"#)
+        .expect("invalid filename characters")
+});
 
 /// A word the system's command shell cannot be given exactly: on Windows a `\r` or `\n`, where
 /// `cmd.exe` ends the line.
@@ -48,6 +56,24 @@ impl PathRules {
             Self::Posix => stem.to_owned(),
             Self::Windows => format!("{stem}.exe"),
         }
+    }
+
+    /// Replace separators, unsafe characters and reserved names in an untrusted
+    /// label. Use Windows rules for files intended to travel between systems.
+    /// The caller chooses the fallback for a label that leaves no usable text.
+    pub fn safe_file_name(self, name: &str) -> String {
+        let stem = match self {
+            Self::Windows => name.trim_end_matches([' ', '.']).trim_end(),
+            Self::Posix => name,
+        };
+        let padded = format!("{}{}", stem, "_".repeat(name[stem.len()..].chars().count()));
+        let mut leaf = UNSAFE_FILE_CHARACTERS
+            .replace_all(padded.trim_matches('.'), "_")
+            .into_owned();
+        if self == Self::Windows && windows::reserved_file_name(&leaf) {
+            leaf.insert(0, '_');
+        }
+        leaf
     }
 
     /// Ends a console line with Ctrl+Z and Enter, or a POSIX terminal read with Ctrl+D.

@@ -4,7 +4,9 @@
 //! under `test`, a program's command line and its bound.
 
 use std::iter;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use typed_path::{Utf8WindowsPath, Utf8WindowsPrefix};
 
 use super::ShellWordRefused;
@@ -14,6 +16,19 @@ pub(crate) mod command_line;
 
 /// The separator Windows writes between a path's components.
 pub(super) const SEPARATOR: char = '\\';
+
+static RESERVED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)",
+        r"|^(?:desktop\.ini|thumbs\.db)$",
+    ))
+    .expect("reserved filenames")
+});
+
+/// Device names stay reserved even with an extension.
+pub(super) fn reserved_file_name(name: &str) -> bool {
+    RESERVED.is_match(name)
+}
 
 /// Whether `character` separates components; Windows reads `/` as `\`.
 pub(super) fn is_separator(character: char) -> bool {
