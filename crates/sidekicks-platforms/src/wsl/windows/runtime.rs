@@ -16,7 +16,6 @@ use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::text::BoundedText;
 use tokio::fs;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -24,7 +23,7 @@ use super::{capture_input, command, completed, decode, prepare_command, valid_na
 use crate::windows::file_system::hold_parents;
 use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
-use crate::wsl::channel::PendingMount;
+use crate::wsl::channel::{PendingScript, PendingSetup};
 use crate::wsl::client::{DistributionStopped, LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
@@ -49,9 +48,10 @@ struct Target<'a> {
     purpose: Purpose,
 }
 
-struct PrivateMount {
-    marker: MountChallenge,
-    pending: Option<PendingMount>,
+enum Mount<'a> {
+    Verify,
+    Create(&'a mut PendingSetup),
+    Remove(&'a str),
 }
 
 struct Source {
@@ -75,8 +75,9 @@ pub(in crate::wsl) async fn launch<T, F>(
     distribution: &Distribution,
     storage: &RuntimeConfig,
     policy: LaunchPolicy,
+    setup: &mut PendingSetup,
     handshake: impl Fn(PipeChild, String, ReleaseVersion, Arc<MountChallenge>) -> F,
-) -> io::Result<(T, Option<DaemonWslRollback>, Option<PendingMount>)>
+) -> io::Result<(T, Option<DaemonWslRollback>)>
 where
     F: Future<Output = io::Result<T>>,
 {
@@ -100,9 +101,12 @@ where
         .map_or("", |runtime| runtime.home.as_str());
     let profile = timeout(bound, prepare(target, &source, previous_home)).await??;
     let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
-    let action = if profile.mounted { "verify" } else { "mount" };
-    let PrivateMount { marker, pending } =
-        mount_private(target, &source, &profile, &mount, action, "").await?;
+    let action = if profile.mounted {
+        Mount::Verify
+    } else {
+        Mount::Create(setup)
+    };
+    let marker = mount_private(target, &source, &profile, &mount, action).await?;
     let marker = Arc::new(marker);
     let result = async {
         // Digest folders are immutable. Keep the last working record through every failed step,
@@ -142,9 +146,9 @@ where
         .await;
         match (attempt, previous) {
             (Ok((channel, current)), previous) => {
-                timeout(READY_DEADLINE, select(target, &current, previous)).await??;
+                timeout(READY_DEADLINE, select(target, &current, previous, setup)).await??;
                 if installed.as_ref() != Some(&current) {
-                    storage.store.record(place.clone(), current).await?;
+                    setup.replacement = Some(current);
                 }
                 Ok((channel, None))
             }
@@ -197,27 +201,16 @@ where
                     Arc::clone(&marker),
                 )
                 .await?;
-                timeout(READY_DEADLINE, select(target, previous, None)).await??;
+                timeout(READY_DEADLINE, select(target, previous, None, setup)).await??;
                 Ok((channel, Some(rollback)))
             }
         }
     }
     .await;
-    let result = result.and_then(|ready| {
-        if let Some(mut marker) = Arc::into_inner(marker) {
-            marker.close()?;
-        }
-        Ok(ready)
-    });
-    match result {
-        Ok((channel, rollback)) => Ok((channel, rollback, pending)),
-        Err(error) => {
-            if let Some(mount) = pending {
-                mount.settle(false).await?;
-            }
-            Err(error)
-        }
+    if let Some(mut marker) = Arc::into_inner(marker) {
+        marker.close()?;
     }
+    result
 }
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
@@ -247,6 +240,7 @@ async fn select(
     target: Target<'_>,
     current: &InstalledRuntime,
     previous: Option<&InstalledRuntime>,
+    setup: &mut PendingSetup,
 ) -> io::Result<()> {
     let folder = runtime_folder(current);
     let previous = previous.map(runtime_folder);
@@ -254,7 +248,14 @@ async fn select(
     if let Some(previous) = previous.as_deref() {
         parameters.push(previous);
     }
-    script(target, SELECT, &parameters).await?;
+    let child = script_child(target, &parameters, false).await?;
+    let command = setup.command.insert(PendingScript::new(child));
+    command
+        .exchange(SELECT.replace("\r\n", "\n").as_bytes(), b"selected")
+        .await?;
+    if let Some(mount) = &mut setup.mount {
+        mount.exchange(b"keep\n", b"kept").await?;
+    }
     Ok(())
 }
 
@@ -416,9 +417,13 @@ async fn mount_private(
     source: &Source,
     profile: &Profile,
     mount: &str,
-    action: &str,
-    removal_key: &str,
-) -> io::Result<PrivateMount> {
+    request: Mount<'_>,
+) -> io::Result<MountChallenge> {
+    let (action, removal_key) = match &request {
+        Mount::Verify => ("verify", ""),
+        Mount::Create(_) => ("mount", ""),
+        Mount::Remove(key) => ("unmount", *key),
+    };
     let data = PathBuf::from(&source.path);
     let parents = Arc::clone(&source.parents);
     let marker = tokio::task::spawn_blocking(move || {
@@ -463,57 +468,77 @@ async fn mount_private(
     )
     .await??;
     let script = MOUNT.replace("\r\n", "\n");
-    let pending = if action == "mount" {
-        Some(start_mount(target.spawner, child, script, Arc::clone(&source.parents)).await?)
+    if let Mount::Create(setup) = request {
+        setup.parents = Some(Arc::clone(&source.parents));
+        let pending = setup.mount.insert(PendingScript::new(child));
+        timeout(READY_DEADLINE, pending.exchange(script.as_bytes(), &[0])).await??;
     } else {
         let (status, bytes) =
             timeout(READY_DEADLINE, capture_input(child, script.as_bytes())).await??;
         completed(status, decode(&bytes))?;
-        None
-    };
-    Ok(PrivateMount { marker, pending })
+    }
+    Ok(marker)
 }
 
-// A dropped launch must close stdin and let the guest unmount before the Windows
-// job handle closes. The host drains this task even when the session disappears.
-async fn start_mount(
-    spawner: &Spawner,
-    mut child: PipeChild,
-    script: String,
-    parents: Arc<Vec<std::fs::File>>,
-) -> io::Result<PendingMount> {
-    let (ready, started) = oneshot::channel();
-    let (keep, decision) = oneshot::channel();
-    let host = crate::wsl::client::host(spawner)?;
-    let finished = host.mounts.spawn(async move {
-        let _parents = parents;
-        let mut first = [0];
-        let opening = timeout(READY_DEADLINE, async {
-            child.writer.write_all(script.as_bytes()).await?;
-            child.reader.read_exact(&mut first).await
-        })
-        .await;
-        let confirmed = matches!(opening, Ok(Ok(_)))
-            && first == [0]
-            && ready.send(()).is_ok()
-            && decision.await.is_ok();
-        let input: &[u8] = if confirmed { b"keep\n" } else { b"" };
-        let (status, bytes) = timeout(READY_DEADLINE, capture_input(child, input)).await??;
-        opening??;
-        if first != [0] {
-            return Err(invalid_data(decode(&[&first[..], &bytes].concat())));
+impl PendingScript {
+    fn new(child: PipeChild) -> Self {
+        Self {
+            child,
+            prefix: Vec::new(),
         }
-        let reply = completed(status, decode(&bytes))?;
-        if confirmed && reply != "kept" {
-            return Err(invalid_data("The WSL private mount was not retained."));
-        }
-        Ok(())
-    });
-    if started.await.is_err() {
-        finished.await??;
-        return Err(invalid_data("The WSL private mount did not start."));
     }
-    Ok(PendingMount { keep, finished })
+
+    // Keep a diagnostic intact when wsl.exe returns an error in place of
+    // a handshake, even if cancellation interrupts this read.
+    async fn exchange(&mut self, input: &[u8], reply: &[u8]) -> io::Result<()> {
+        self.child.writer.write_all(input).await?;
+        for byte in reply {
+            let received = self.child.reader.read_u8().await?;
+            self.prefix.push(received);
+            if received != *byte {
+                return Err(invalid_data("Unexpected WSL setup response."));
+            }
+        }
+        self.prefix.clear();
+        Ok(())
+    }
+}
+
+impl PendingSetup {
+    // Both children must receive the decision even if one fails. A closing
+    // launch sends EOF before waiting, keeping the Windows jobs and the
+    // verified data path alive until the scripts have run their EXIT handlers.
+    pub(in crate::wsl) async fn finish(self, accepted: bool) -> io::Result<Option<io::Error>> {
+        let drain = |script: Option<PendingScript>| async move {
+            let Some(PendingScript { child, mut prefix }) = script else {
+                return Ok(None);
+            };
+            let input: &[u8] = if accepted { b"commit\n" } else { b"" };
+            let (status, bytes) = timeout(READY_DEADLINE, capture_input(child, input)).await??;
+            prefix.extend(bytes);
+            if !accepted && let Some(message) = prefix.strip_suffix(b"\nwithdrawn") {
+                // The script refused setup but positively confirmed rollback.
+                // Preserve the diagnostic without blocking a later shutdown.
+                return Ok(completed(status, decode(message)).err());
+            }
+            let reply = completed(status, decode(&prefix))?;
+            if !accepted {
+                return Err(invalid_data("The WSL setup did not confirm cleanup."));
+            }
+            if reply != "done" {
+                return Err(invalid_data(
+                    "The accepted WSL setup did not confirm completion.",
+                ));
+            }
+            Ok::<_, io::Error>(None)
+        };
+        let (mount, command) = tokio::join!(drain(self.mount), drain(self.command));
+        drop(self.parents);
+        match (mount, command) {
+            (Err(mount), Err(command)) => Err(io::Error::other(format!("{mount}. {command}"))),
+            (mount, command) => Ok(mount?.or(command?)),
+        }
+    }
 }
 
 pub(in crate::wsl) async fn remove_storage(
@@ -588,9 +613,8 @@ pub(in crate::wsl) async fn remove_storage(
     }
     if profile.mounted {
         let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
-        mount_private(target, &source, &profile, &mount, "unmount", key)
+        mount_private(target, &source, &profile, &mount, Mount::Remove(key))
             .await?
-            .marker
             .close()?;
     }
     removal[args.len()] = key;

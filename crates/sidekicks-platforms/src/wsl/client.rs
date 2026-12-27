@@ -19,10 +19,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::channel::{Channel, PendingMount, handshake};
-use super::{
-    Availability, DRAIN, Distribution, Operation, READY_DEADLINE, RuntimeConfig, WslStream,
-};
+use super::channel::Channel;
+use super::{Availability, DRAIN, Distribution, Operation, RuntimeConfig, WslStream};
 use crate::Spawner;
 
 mod restart;
@@ -88,8 +86,6 @@ pub(super) struct Host {
     health: Mutex<Health>,
     inventory: Arc<AsyncMutex<Inventory>>,
     sessions: Mutex<HashMap<WslPlace, Arc<Session>>>,
-    #[cfg(windows)]
-    pub(super) mounts: tokio_util::task::TaskTracker,
     // A lost reply leaves only the exact server's retirement as evidence.
     unfinished: Mutex<HashMap<PathBuf, Vec<GuestWrites>>>,
 }
@@ -110,6 +106,7 @@ struct Health {
 struct Inventory {
     snapshot: Option<(Instant, Vec<Distribution>)>,
     unreported: bool,
+    cleanup_failure: Option<Arc<io::Error>>,
 }
 
 // One observed WSL 2 registration. Reusing a distribution name never reuses
@@ -150,8 +147,6 @@ pub fn configure(spawner: &Spawner, storage: RuntimeConfig) -> io::Result<()> {
             health: Mutex::default(),
             inventory: Arc::default(),
             sessions: Mutex::default(),
-            #[cfg(windows)]
-            mounts: tokio_util::task::TaskTracker::new(),
             unfinished: Mutex::default(),
         })
         .map_err(|_duplicate| io::Error::other("the WSL host is already configured"))
@@ -324,14 +319,21 @@ impl Host {
         }
         let store = Arc::clone(&self.storage.store);
         tokio::spawn(async move {
+            let mut failed = false;
             for session in retired {
-                drop(session.launching.lock().await);
+                if let Err(error) = session.launching.lock().await.check_cleanup() {
+                    cache.cleanup_failure = Some(Arc::new(error));
+                    failed = true;
+                }
             }
             if cache.unreported {
                 let (_, rows) = cache.snapshot.as_ref().expect("an observed inventory");
                 let places = rows.iter().map(|row| row.place.clone()).collect();
                 store.report(Availability::Inventory(places)).await?;
                 cache.unreported = false;
+            }
+            if failed && let Some(error) = &cache.cleanup_failure {
+                return Err(io::Error::other(Arc::clone(error)));
             }
             Ok(cache)
         })
@@ -683,6 +685,12 @@ pub(super) fn check_storage_removal(
         if !host.shutdown.is_cancelled() || !lock(&host.sessions).is_empty() {
             return Err(io::Error::other("the WSL runtime is still in use"));
         }
+        // A retired registration leaves the session table before its launch
+        // finishes unwinding. Its inventory hold still protects storage.
+        let inventory = host.inventory.try_lock().map_err(io::Error::other)?;
+        if let Some(error) = &inventory.cleanup_failure {
+            return Err(io::Error::other(Arc::clone(error)));
+        }
     }
     Ok(())
 }
@@ -704,20 +712,19 @@ pub async fn stop(spawner: &Spawner, remaining: Duration) -> io::Result<()> {
         if let Some(channel) = channel {
             channel.retire(spawner, &place, deadline).await?;
         }
-        let _launching = tokio::time::timeout_at(deadline, session.launching.lock()).await?;
+        let launching = timeout_at(deadline, session.launching.lock()).await?;
+        launching.check_cleanup()?;
         lock(&host.sessions).remove(&place);
         Ok::<_, io::Error>(())
     }))
     .await;
     results.into_iter().collect::<io::Result<()>>()?;
-    #[cfg(windows)]
-    {
-        host.mounts.close();
-        timeout_at(deadline, host.mounts.wait()).await?;
-    }
     // A removed registration can still own the last installation write.
     // Finish its inventory commit before handing storage to offline cleanup.
-    drop(timeout_at(deadline, host.lock_inventory()).await??);
+    let inventory = timeout_at(deadline, host.lock_inventory()).await??;
+    if let Some(error) = &inventory.cleanup_failure {
+        return Err(io::Error::other(Arc::clone(error)));
+    }
     Ok(())
 }
 
@@ -869,30 +876,5 @@ async fn connect_selected(
             Launch::Ready(channel) => return Ok(channel),
             Launch::Retry(guard) => restarts = guard,
         }
-    }
-}
-
-async fn launch(
-    spawner: &Spawner,
-    distribution: &Distribution,
-    storage: &RuntimeConfig,
-    policy: LaunchPolicy,
-) -> io::Result<(Channel, Option<DaemonWslRollback>, Option<PendingMount>)> {
-    let ready = |child, executable, version, marker| async move {
-        timeout(
-            READY_DEADLINE,
-            handshake(child, executable, version, marker),
-        )
-        .await?
-    };
-    #[cfg(windows)]
-    return super::windows::launch(spawner, distribution, storage, policy, ready).await;
-    #[cfg(not(windows))]
-    {
-        let _ = (spawner, distribution, storage, policy, ready);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "WSL requires Windows",
-        ))
     }
 }

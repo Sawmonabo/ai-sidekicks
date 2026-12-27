@@ -5,17 +5,20 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sidekicks_contracts::daemon::status::DaemonWslRollback;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use tokio::sync::OwnedMutexGuard;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{
     Availability, Channel, Distribution, DistributionStopped, Host, LaunchPolicy, NotAnswering,
-    Session, distribution_changed, host, launch, lock, running, stopping, within_budget,
+    Session, distribution_changed, host, lock, running, stopping, within_budget,
 };
 use crate::Spawner;
+use crate::wsl::channel::{PendingSetup, handshake};
+use crate::wsl::{READY_DEADLINE, RuntimeConfig};
 
 const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
 
@@ -24,6 +27,7 @@ pub(super) struct Restarts {
     completed: usize,
     next: Option<Instant>,
     exhausted: Option<Failure>,
+    cleanup_failure: Option<Arc<io::Error>>,
 }
 
 struct Failure {
@@ -49,29 +53,59 @@ pub(super) async fn attempt(
 ) -> io::Result<Launch> {
     let host = host(&spawner)?;
     let place = &distribution.place;
-    let start = launch(&spawner, &distribution, &host.storage, policy);
+    // Keep the setup pipes outside both cancellation selects. A timed-out
+    // caller never owns this attempt after its first poll.
+    let mut setup = PendingSetup::default();
+    let start = launch(&spawner, &distribution, &host.storage, policy, &mut setup);
     let result = tokio::select! {
         biased;
-        () = session.removed.cancelled() => return Err(distribution_changed()),
+        () = session.removed.cancelled() => Err(distribution_changed()),
         result = host.attempt(&spawner, start) => result,
     };
     let published: io::Result<_> = async {
-        let (channel, rollback, pending) = result?;
+        let (channel, rollback) = result?;
         let channel = Arc::new(channel);
         channel
-            .publish(place, running(&spawner), &session.channel, pending, || {
-                if host.shutdown.is_cancelled() {
-                    return Err(stopping());
-                }
-                if session.removed.is_cancelled() {
-                    return Err(distribution_changed());
-                }
-                Ok(())
-            })
+            .publish(
+                place,
+                &session.channel,
+                host.storage.store.as_ref(),
+                setup.replacement.take(),
+                || {
+                    if host.shutdown.is_cancelled() {
+                        return Err(stopping());
+                    }
+                    if session.removed.is_cancelled() {
+                        return Err(distribution_changed());
+                    }
+                    Ok(())
+                },
+            )
             .await?;
-        Ok((channel, rollback))
+        *lock(&session.rollback) = rollback;
+        Ok(channel)
     }
     .await;
+    #[cfg(windows)]
+    let published = match setup.finish(published.is_ok()).await {
+        Ok(None) => published,
+        Ok(Some(error)) => Err(error),
+        Err(error) => {
+            // Keep the outcome for shutdown and inventory retirement even if
+            // the original caller has stopped waiting for the launch.
+            let action = if published.is_ok() {
+                "The WSL runtime was accepted but setup did not finish"
+            } else {
+                "Could not confirm cleanup of the failed WSL launch"
+            };
+            let error = Arc::new(io::Error::other(format!(
+                "{action} in {}. {error}",
+                place.distro.as_str()
+            )));
+            restarts.cleanup_failure = Some(Arc::clone(&error));
+            return Err(io::Error::other(error));
+        }
+    };
     if host.shutdown.is_cancelled() {
         return Err(stopping());
     }
@@ -79,9 +113,9 @@ pub(super) async fn attempt(
         return Err(distribution_changed());
     }
     match published {
-        Ok((channel, rollback)) => {
+        Ok(channel) => {
             *restarts = Restarts::default();
-            *lock(&session.rollback) = rollback;
+            channel.advertise(place, running(&spawner))?;
             Ok(Launch::Ready(channel))
         }
         Err(error)
@@ -105,6 +139,13 @@ pub(super) async fn attempt(
 }
 
 impl Restarts {
+    pub(super) fn check_cleanup(&self) -> io::Result<()> {
+        match &self.cleanup_failure {
+            Some(error) => Err(io::Error::other(Arc::clone(error))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn exhausted(&self) -> bool {
         self.exhausted.is_some()
     }
@@ -184,5 +225,31 @@ impl Restarts {
             }
         }
         io::Error::other(message)
+    }
+}
+
+async fn launch(
+    spawner: &Spawner,
+    distribution: &Distribution,
+    storage: &RuntimeConfig,
+    policy: LaunchPolicy,
+    setup: &mut PendingSetup,
+) -> io::Result<(Channel, Option<DaemonWslRollback>)> {
+    let ready = |child, executable, version, marker| async move {
+        timeout(
+            READY_DEADLINE,
+            handshake(child, executable, version, marker),
+        )
+        .await?
+    };
+    #[cfg(windows)]
+    return crate::wsl::windows::launch(spawner, distribution, storage, policy, setup, ready).await;
+    #[cfg(not(windows))]
+    {
+        let _ = (spawner, distribution, storage, policy, setup, ready);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WSL requires Windows",
+        ))
     }
 }

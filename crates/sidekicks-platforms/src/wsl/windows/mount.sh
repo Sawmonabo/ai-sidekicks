@@ -8,6 +8,8 @@ target=$2
 uid=$3
 gid=$4
 marker=$5
+# A setup refusal and a failed unmount must remain distinguishable to the host.
+if [ "$6" = mount ]; then trap 'printf "\nwithdrawn"' EXIT; fi
 refuse() {
     echo "The WSL private mount could not be verified at $target."
     exit 1
@@ -18,6 +20,7 @@ rollback() {
     [ "$(stat -c '%d:%i' .)" = "$(stat -c '%d:%i' "$target")" ] || exit 1
     # The failed server may still hold a handle while its channel closes.
     umount -l . || exit 1
+    printf "\nwithdrawn"
 }
 command -v mountpoint >/dev/null
 cd -P "$target"
@@ -30,9 +33,9 @@ if ! mountpoint -q .; then
     [ "$(stat -c '%u:%a' .)" = "$uid:700" ] || refuse
     [ -z "$(ls -A .)" ] || refuse
     mount -t drvfs "$source" . -o "metadata,uid=$uid,gid=$gid,umask=077"
-    cd -P "$target"
     trap rollback EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    cd -P "$target"
 elif [ "$6" = mount ]; then
     refuse
 fi
@@ -50,12 +53,15 @@ if [ "$6" = unmount ]; then
     [ "$root_key:$owner_key" = "${8%%,*}" ] || refuse
     umount "./${target##*/}"
 elif [ "$6" = mount ]; then
-    # This must be the final compound command read from stdin. The host keeps
-    # the pipe open until it publishes the live channel for this distribution.
+    # Keep rollback armed through the acknowledgment. Losing the host before
+    # the command link and installation are accepted still closes this pipe.
     printf '\000'
     if IFS= read -r decision && [ "$decision" = keep ]; then
-        trap - EXIT
         printf kept
+        if IFS= read -r decision && [ "$decision" = commit ]; then
+            trap - EXIT
+            printf done
+        fi
     fi
     exit 0
 fi

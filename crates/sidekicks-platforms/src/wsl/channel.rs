@@ -13,8 +13,7 @@ use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, join};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -28,27 +27,23 @@ use crate::{PipeChild, ProcessRecord, Spawner};
 const READY_LIMIT: u64 = 64 * 1024;
 const PING_DEADLINE: Duration = Duration::from_secs(5);
 
-// Only a newly mounted drive has a decision pending. Dropping the sender
-// rolls it back in the host's tracked task, including on launch cancellation.
-pub(super) struct PendingMount {
-    pub(super) keep: oneshot::Sender<()>,
-    pub(super) finished: JoinHandle<io::Result<()>>,
+// The launch owner holds both guest scripts across the cancellable setup.
+// Only a new mount has a pending decision. A verified existing one stays put.
+#[derive(Default)]
+pub(super) struct PendingSetup {
+    #[cfg(windows)]
+    pub(super) mount: Option<PendingScript>,
+    #[cfg(windows)]
+    pub(super) command: Option<PendingScript>,
+    #[cfg(windows)]
+    pub(super) parents: Option<Arc<Vec<std::fs::File>>>,
+    pub(super) replacement: Option<super::InstalledRuntime>,
 }
 
-impl PendingMount {
-    // Send the decision during the slot swap. Only the acknowledgment waits.
-    pub(super) fn settle(self, published: bool) -> impl Future<Output = io::Result<()>> {
-        let sent = if published {
-            self.keep.send(())
-        } else {
-            drop(self.keep);
-            Ok(())
-        };
-        async move {
-            self.finished.await??;
-            sent.map_err(|()| io::ErrorKind::BrokenPipe.into())
-        }
-    }
+#[cfg(windows)]
+pub(super) struct PendingScript {
+    pub(super) child: PipeChild,
+    pub(super) prefix: Vec<u8>,
 }
 
 pub(super) struct Channel {
@@ -242,42 +237,44 @@ pub(super) async fn handshake(
 }
 
 impl Channel {
+    // Reserve the session slot after both guest acknowledgments. Readers stay
+    // on the launch lock until the accepted setup finishes draining.
     pub(super) async fn publish(
         self: &Arc<Self>,
         place: &WslPlace,
-        changes: &watch::Sender<Vec<WslPlace>>,
         slot: &Mutex<Option<Arc<Self>>>,
-        pending: Option<PendingMount>,
+        store: &dyn super::RuntimeStore,
+        replacement: Option<super::InstalledRuntime>,
         admit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        // Publish to the session under the same lock as shutdown and removal.
-        // Keep readers on the launch lock until the guest confirms retention.
-        let (published, completion) = {
+        let previous = {
             let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let published = admit().and_then(|()| {
-                let active = self.running.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
-                if !self.connected() {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                Ok((active, slot.replace(Arc::clone(self))))
-            });
-            let completion = pending.map(|mount| mount.settle(published.is_ok()));
-            (published, completion)
+            admit()?;
+            if !self.connected() || self.running.upgrade().is_none() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            slot.replace(Arc::clone(self))
         };
-        if let Some(completion) = completion
-            && let Err(error) = completion.await
+        // The store write is the acceptance point. It must finish even if
+        // shutdown or a removal races it. Both wait for this launch guard.
+        if let Some(runtime) = replacement
+            && let Err(error) = store.record(place.clone(), runtime).await
         {
-            if let Ok((_, previous)) = published {
-                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, self)) {
-                    *slot = previous;
-                }
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, self)) {
+                *slot = previous;
             }
             return Err(error);
         }
-        let (active, _) = published?;
-        // A server that exits after publication stays in the slot for retirement,
-        // but must never be advertised as a running guest.
+        Ok(())
+    }
+
+    pub(super) fn advertise(
+        &self,
+        place: &WslPlace,
+        changes: &watch::Sender<Vec<WslPlace>>,
+    ) -> io::Result<()> {
+        let active = self.running.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut running = active.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.connected() {
             return Err(io::ErrorKind::BrokenPipe.into());
