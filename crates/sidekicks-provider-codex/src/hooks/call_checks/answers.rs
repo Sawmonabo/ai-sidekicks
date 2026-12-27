@@ -17,7 +17,10 @@ use super::{
 };
 use crate::mcp::proxy::CodexProxy;
 use crate::session::errors::{CodexError, answer_delivery_failure};
-use crate::tools::{CODEX_BUILT_IN_TOOLS, CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexToolAccess};
+use crate::tools::{
+    CODEX_BUILT_IN_TOOLS, CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CODEX_WEB_SEARCH_TOOL,
+    CodexToolAccess,
+};
 
 const SERVER_REFUSAL: &str = "This Sidekick doesn’t have access to that tool server.";
 
@@ -47,10 +50,11 @@ impl ServerGrant {
         tool: &str,
         input: Option<&HookToolInput>,
     ) -> Result<Option<Self>, CodexHookAnswer> {
-        let name = if tool == CODEX_HOOK_SHELL_TOOL {
-            CODEX_COMMAND_TOOL
-        } else {
-            tool
+        let name = match tool {
+            CODEX_HOOK_SHELL_TOOL => CODEX_COMMAND_TOOL,
+            // Codex flattens the standalone search function's namespace and name at hooks.
+            "webrun" => CODEX_WEB_SEARCH_TOOL,
+            _ => tool,
         };
         let target = match name {
             // Resource reads lose the caller's thread id before reaching an MCP server.
