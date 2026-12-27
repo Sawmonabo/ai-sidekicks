@@ -13,7 +13,7 @@ use sidekicks_contracts::daemon::config::{
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_platforms::{ChildTree, ChildTreeOutput, Spawner};
+use sidekicks_platforms::{ChildTree, ChildTreeOutput, PathRules, Spawner};
 use sidekicks_provider::driver::child_records::{DaemonChildRecords, spawn_recorded_child};
 use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_store::data_folder::removal::RemovalRoot;
@@ -113,14 +113,13 @@ impl PackageTools for Tools {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ChildTreeOutput, PortError>> {
         async move {
-            for (name, value) in self.base_environment.snapshot().iter() {
-                if ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"]
-                    .iter()
-                    .any(|key| name.eq_ignore_ascii_case(key))
-                {
+            let environment = self.base_environment.snapshot();
+            for name in ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"] {
+                if let Some(value) = PathRules::NATIVE.environment_value(&environment, name) {
                     command.env(name, value);
                 }
             }
+            drop(environment);
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
