@@ -2,6 +2,7 @@
 //! compared. Both passkey and two-client enrollments record devices here.
 
 use jiff::Timestamp;
+use sidekicks_contracts::account::oauth::RECOVERY_PAIR_BYTES;
 use sidekicks_contracts::device::link::proof::{machine_link, valid_keys};
 use sidekicks_contracts::device::{
     AppVersion, DeviceLinkRedeemRequest, LinkHost, LinkRecipient, LinkStatement,
@@ -15,6 +16,13 @@ use crate::account::machine;
 use crate::account::token::issuer::FamilyOwner;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue, list_chain};
 
+/// The one already registered link selected from the proposed public pairs.
+pub(in crate::account) struct RegisteredLink {
+    pub(in crate::account) user: String,
+    pub(in crate::account) identity: Vec<u8>,
+    pub(in crate::account) channel: Vec<u8>,
+}
+
 /// A lost claim can use normal passkey authentication only for the exact active link.
 /// Never approve adding a key, replacing one or reopening a later removal.
 pub(in crate::account) fn recovery_owner(
@@ -23,13 +31,22 @@ pub(in crate::account) fn recovery_owner(
     previous: &TrustStatementHash,
     identity: &[u8],
     channel: &[u8],
-) -> Result<Option<String>, AccountStoreError> {
+    earlier: &[u8],
+) -> Result<Option<RegisteredLink>, AccountStoreError> {
     let Some(machine) = machine::registered_key(store, id)? else {
         return Ok(None);
     };
-    if machine.public_key != identity {
-        return Ok(None);
-    }
+    let submitted = if machine.public_key == identity {
+        channel
+    } else {
+        let Some(channel) = earlier.chunks_exact(RECOVERY_PAIR_BYTES).find_map(|pair| {
+            let (key, other) = pair.split_at(RECOVERY_PAIR_BYTES / 2);
+            (machine.public_key == key).then_some(other)
+        }) else {
+            return Ok(None);
+        };
+        channel
+    };
     let history = list_chain(store, &machine.user_id)?;
     for (index, entry) in history.iter().enumerate().rev() {
         match entry {
@@ -40,10 +57,16 @@ pub(in crate::account) fn recovery_owner(
                 channel_key: ChannelPublicKey::X25519 { public_key: other },
                 ..
             } if machine_id.as_str() == id => {
-                let matches = public_key.as_bytes().as_slice() == identity
-                    && other.as_bytes().as_slice() == channel
+                let signing = public_key.as_bytes().as_slice();
+                let transport = other.as_bytes().as_slice();
+                let matches = machine.public_key == signing
+                    && transport == submitted
                     && machine_link(&history, index, Some(previous));
-                return Ok(matches.then_some(machine.user_id));
+                return Ok(matches.then(|| RegisteredLink {
+                    user: machine.user_id,
+                    identity: machine.public_key,
+                    channel: transport.to_vec(),
+                }));
             }
             _ => {}
         }

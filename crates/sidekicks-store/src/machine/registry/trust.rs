@@ -1,6 +1,6 @@
 //! Each hosted account keeps its verified history across sign-outs. Read it in
 //! insertion order for the shared signature check. Append only at the head the
-//! check started from, in the same writer step as any new sign-in.
+//! check started from, in the same writer step as new pins or a new sign-in.
 
 use std::borrow::Cow;
 
@@ -79,7 +79,7 @@ const INSERT_STATEMENT: &str = "INSERT INTO trust_statements
     (relay_origin, user_id, statement_hash, previous_hash, kind, statement)
     SELECT @origin, @user, @hash, @previous, @kind, @statement
     FROM hosted_account
-    WHERE singleton = 1 AND relay_origin = @origin AND user_id = @user
+    WHERE singleton = 1 AND relay_origin = @origin AND user_id IS @owner
       AND @previous IS (SELECT statement_hash FROM trust_statements
         WHERE relay_origin = @origin AND user_id = @user ORDER BY position DESC LIMIT 1)";
 
@@ -114,6 +114,36 @@ impl TrustedSuffix {
         origin: &SiteOrigin,
         user: UserId,
     ) {
+        self.append(writes, origin, user, Some(user));
+    }
+
+    /// A rejoin selects pins before activating the account. The pin guard and this
+    /// append require the same signed-out owner and exactly the retained head.
+    pub(in crate::machine) fn append_rejoin(
+        &mut self,
+        writes: &mut Vec<WriteStatement>,
+        account: &AccountSelection,
+    ) {
+        self.append(
+            writes,
+            &account.expected_relay_origin,
+            account.expected_user_id,
+            None,
+        );
+        if let Some(last) = self.statements.last() {
+            self.after = Some(statement_hash(last));
+            self.statements.clear();
+        }
+    }
+
+    fn append(
+        &self,
+        writes: &mut Vec<WriteStatement>,
+        origin: &SiteOrigin,
+        user: UserId,
+        owner: Option<UserId>,
+    ) {
+        let owner = owner.map(|id| id.text());
         let mut previous = self.after.clone();
         for statement in &self.statements {
             let hash = statement_hash(statement);
@@ -126,6 +156,7 @@ impl TrustedSuffix {
                 bindings: StatementBindings::Named(vec![
                     text_binding("@origin", origin.as_str()),
                     text_binding("@user", user.text().as_str()),
+                    nullable_text_binding("@owner", owner.as_ref().map(|id| id.as_str())),
                     text_binding("@hash", hash.as_str()),
                     nullable_text_binding(
                         "@previous",

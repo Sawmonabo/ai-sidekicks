@@ -21,7 +21,7 @@ use crate::trust_statement::{
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::WebAddress;
 use crate::webauthn::ceremony::{Aaguid, AccessToken, AssertionResponse, RefreshToken};
-use crate::wire::base64::{Base64Array, Base64UrlText};
+use crate::wire::base64::{Base64Array, Base64Bytes, Base64UrlText};
 use crate::wire::literal;
 use crate::wire::text::{FreeFormText, pattern_text};
 
@@ -37,6 +37,18 @@ pub type OAuth32ByteValue = Base64UrlText<43, 43>;
 
 /// A PKCE verifier: 43 to 128 unreserved characters, which the service writes in base64url.
 pub type OAuthCodeVerifier = Base64UrlText<43, 128>;
+
+/// One earlier proposal's raw Ed25519 and X25519 public keys, in that order.
+pub const RECOVERY_PAIR_BYTES: usize = 32 + 32;
+
+/// Axum's 2 MiB form limit, reserving 8 KiB for the ordinary fields (including
+/// 448 name, platform and version characters at up to 12 escaped bytes each).
+/// Each three raw bytes can cost four base64 characters of three escaped bytes.
+pub const MAX_EARLIER_PROPOSALS: usize = (2 * 1024 * 1024 - 8192) / 12 * 3 / RECOVERY_PAIR_BYTES;
+
+/// Previously staged public pairs in one flat form field. The credential store
+/// retains the matching private halves until verified resolution.
+pub type OAuthEarlierProposals = Base64Bytes<{ MAX_EARLIER_PROPOSALS * RECOVERY_PAIR_BYTES }>;
 
 pattern_text! {
     /// A pushed authorization request's single-use handle: the RFC 9126 `urn` prefix and 32 random
@@ -118,6 +130,14 @@ pub struct OAuthPushedAuthorizationRequest {
     )]
     #[schemars(with = "TrustStatementHash")]
     pub previous_enrollment: Option<TrustStatementHash>,
+    /// Earlier candidates bound to that same enrollment, for a lost or canceled claim.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "OAuthEarlierProposals")]
+    pub earlier_proposals: Option<OAuthEarlierProposals>,
     /// The machine signing in.
     pub machine_id: MachineId,
     /// The machine's Ed25519 identity key, standard base64.

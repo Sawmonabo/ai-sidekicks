@@ -104,7 +104,7 @@ impl HostedSignIn {
         let Some(result) = grant
             .cancel
             .clone()
-            .run_until_cancelled(self.propose(grant, invitation))
+            .run_until_cancelled(self.propose(id, grant, invitation))
             .await
         else {
             return Ok(());
@@ -135,7 +135,10 @@ impl HostedSignIn {
             let DeviceLinkClaimResponse::Linked {
                 statement,
                 grant: pair,
-            } = grant.pairing_call::<DeviceLinkClaim>(&request).await?
+            } = grant
+                .pairing_call::<DeviceLinkClaim>(&request)
+                .await
+                .map_err(PairingFailure::outcome)?
             else {
                 continue;
             };
@@ -188,6 +191,7 @@ impl HostedSignIn {
 
     async fn propose(
         &self,
+        id: AccountSignInAttemptId,
         grant: &mut Grant,
         invitation: Invitation,
     ) -> Result<Comparison, Outcome> {
@@ -198,10 +202,15 @@ impl HostedSignIn {
                 _ => Failure::CredentialStoreUnavailable,
             })
         })?;
+        let session = self.session.lock().await;
+        if !session.is_current(id) || grant.cancel.is_cancelled() {
+            return Err(failed(Failure::Refused));
+        }
         let keys = grant
-            .enrollment(&self.services, keys, true)
+            .enrollment(&self.services, keys, Some(&invitation.pairing_id))
             .await
             .map_err(failed)?;
+        drop(session);
         let MachineIdentityKey::Ed25519 { public_key } = keys.identity_key;
         let mut proposal = DeviceLinkRedeemRequest {
             pairing_id: invitation.pairing_id,
@@ -220,16 +229,50 @@ impl HostedSignIn {
             app_version: self.services.app_version(),
             mac: Base64Array::new([0; 32]),
         };
-        if !valid_proposal(&proposal) {
-            return Err(failed(Failure::MachineKeyChanged));
-        }
-        let thumbprint = generated_text(grant.key.thumbprint());
-        let proof = proposal_proof(&invitation.secret, &proposal, &thumbprint);
-        proposal.mac = Base64Array::new(proof.finalize().into_bytes().into());
         if !self.revocations.send_pending().await {
             return Err(failed(Failure::CredentialStoreUnavailable));
         }
-        let comparison = grant.pairing_call::<DeviceLinkRedeem>(&proposal).await?;
+        let thumbprint = generated_text(grant.key.thumbprint());
+        let mut advanced = false;
+        let comparison = loop {
+            if !valid_proposal(&proposal) {
+                return Err(failed(Failure::MachineKeyChanged));
+            }
+            let proof = proposal_proof(&invitation.secret, &proposal, &thumbprint);
+            proposal.mac = Base64Array::new(proof.finalize().into_bytes().into());
+            match grant.pairing_call::<DeviceLinkRedeem>(&proposal).await {
+                Ok(comparison) => break comparison,
+                Err(PairingFailure::Retired) if !advanced => {
+                    let session = self.session.lock().await;
+                    if !session.is_current(id)
+                        || grant.cancel.is_cancelled()
+                        || session
+                            .due
+                            .is_none_or(|until| self.services.clock.now() >= until)
+                    {
+                        return Err(failed(Failure::Refused));
+                    }
+                    let current = grant
+                        .rejoin
+                        .as_ref()
+                        .ok_or_else(|| failed(Failure::Refused))?;
+                    let next = self
+                        .services
+                        .identity
+                        .next_rejoin(current, &proposal.pairing_id)
+                        .await
+                        .map_err(|_error| failed(Failure::CredentialStoreUnavailable))?;
+                    let MachineIdentityKey::Ed25519 { public_key } = &next.keys.identity_key;
+                    proposal.identity_key = IdentityPublicKey::Ed25519 {
+                        public_key: public_key.clone(),
+                    };
+                    proposal.channel_key = next.keys.channel_key.clone();
+                    grant.rejoin = Some(next);
+                    advanced = true;
+                }
+                Err(error) => return Err(error.outcome()),
+            }
+        };
         if comparison
             .machine_keys
             .as_slice()
@@ -254,21 +297,21 @@ impl HostedSignIn {
 
 impl Grant {
     // Both pairing routes admit an identical retry with the original key and a fresh proof.
-    async fn pairing_call<M: Method>(&self, request: &M::Params) -> Result<M::Result, Outcome> {
-        let mut retried = false;
-        loop {
-            match self.send_pairing::<M>(request).await {
-                Ok(result) => return Ok(result),
-                Err(RelayOAuthError::ConnectionFailed(_))
-                    if !retried && !self.cancel.is_cancelled() =>
-                {
-                    retried = true;
-                }
-                Err(RelayOAuthError::Procedure(RefusalCode::DeviceLinkExpired)) => {
-                    return Err(Outcome::LinkExpired {});
-                }
-                Err(error) => return Err(failed(error.reason())),
+    async fn pairing_call<M: Method>(
+        &self,
+        request: &M::Params,
+    ) -> Result<M::Result, PairingFailure> {
+        match self.send_pairing::<M>(request).await {
+            Err(RelayOAuthError::ConnectionFailed(_)) if !self.cancel.is_cancelled() => {
+                // A retry can recover only the original response, never start a new proposal.
+                self.send_pairing::<M>(request)
+                    .await
+                    .map_err(PairingFailure::Request)
             }
+            Err(RelayOAuthError::Procedure(RefusalCode::MachineKeyChanged)) => {
+                Err(PairingFailure::Retired)
+            }
+            result => result.map_err(PairingFailure::Request),
         }
     }
 
@@ -326,4 +369,21 @@ fn parse_link(link: LinkAddress) -> Result<(SiteOrigin, Invitation), DomainError
 
 fn failed(reason: Failure) -> Outcome {
     Outcome::LinkFailed { reason }
+}
+
+enum PairingFailure {
+    Retired,
+    Request(RelayOAuthError),
+}
+
+impl PairingFailure {
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::Retired => failed(Failure::MachineKeyChanged),
+            Self::Request(RelayOAuthError::Procedure(RefusalCode::DeviceLinkExpired)) => {
+                Outcome::LinkExpired {}
+            }
+            Self::Request(error) => failed(error.reason()),
+        }
+    }
 }

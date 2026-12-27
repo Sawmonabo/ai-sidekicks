@@ -5,11 +5,12 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
-use sidekicks_contracts::device::link::proof::{admits_machine, valid_proposal};
+use sidekicks_contracts::device::link::proof::{admits_machine, machine_link, valid_proposal};
 use sidekicks_contracts::device::{
     DeviceLinkClaimRequest, DeviceLinkClaimResponse, DeviceLinkPending, DeviceLinkRedeemRequest,
     DeviceLinkRedeemResponse, LinkRecipient,
 };
+use sidekicks_contracts::trust_statement::{IdentityPublicKey, MachineIdentityKey, TrustStatement};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use super::pairing::Pairing;
@@ -54,22 +55,27 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
             if row.statement.is_some() {
                 return Ok(Err(ControlPlaneRefusal::refuse_expired_link()));
             }
-            if let LinkRecipient::Machine { machine_id } = &request.recipient
-                && (machine::registered_key(store, machine_id.as_str())?.is_some()
-                    || !admits_machine(
-                        &list_chain(store, &row.user_id)?,
-                        machine_id.as_str(),
-                        request.previous_enrollment.as_ref(),
-                    ))
-            {
-                return Ok(Err(ControlPlaneRefusal::refuse_statement()));
-            }
             let Some(comparison) = row.comparison(store)? else {
                 return Ok(Err(ControlPlaneRefusal::refuse_statement()));
             };
             let Some(statement_head) = head(store, &row.user_id)? else {
                 return Ok(Err(ControlPlaneRefusal::refuse_statement()));
             };
+            let existing = row.pending()?;
+            if let LinkRecipient::Machine { machine_id } = &request.recipient {
+                let history = list_chain(store, &row.user_id)?;
+                let previous = request.previous_enrollment.as_ref();
+                if machine::registered_key(store, machine_id.as_str())?.is_some()
+                    || !admits_machine(&history, machine_id.as_str(), previous)
+                {
+                    return Ok(Err(ControlPlaneRefusal::refuse_statement()));
+                }
+                if matches!(existing, DeviceLinkPending::Waiting {})
+                    && retired_proposal(&history, machine_id.as_str(), &request)
+                {
+                    return Ok(Err(ControlPlaneRefusal::refuse_machine_key_changed()));
+                }
+            }
             let pairing_id = request.pairing_id.clone();
             let pending = DeviceLinkPending::Redeemed {
                 proposal: Box::new(request),
@@ -78,7 +84,7 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
                 machine_keys: comparison.machine_keys.clone(),
                 statement_head,
             };
-            let first = match row.pending()? {
+            let first = match existing {
                 DeviceLinkPending::Waiting {} => {
                     store.execute(
                         "UPDATE device_links SET proposal = ?2 WHERE pairing_id = ?1",
@@ -102,6 +108,40 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
         routes.pairings.changed(&id);
     }
     Ok(Json(response))
+}
+
+// Called only at an inactive id in the verified account history. A peer may have
+// removed a confirmed proposal before the claimant could receive it. Only a precise
+// match for that latest pair can invite one successor on the still-unused pairing.
+fn retired_proposal(
+    history: &[TrustStatement],
+    id: &str,
+    proposal: &DeviceLinkRedeemRequest,
+) -> bool {
+    let (
+        Some(previous),
+        IdentityPublicKey::Ed25519 {
+            public_key: proposed,
+        },
+    ) = (&proposal.previous_enrollment, &proposal.identity_key)
+    else {
+        return false;
+    };
+    for (index, statement) in history.iter().enumerate().rev() {
+        if let TrustStatement::MachineAdded {
+            machine_id,
+            identity_key: MachineIdentityKey::Ed25519 { public_key },
+            channel_key,
+            ..
+        } = statement
+            && machine_id.as_str() == id
+        {
+            return proposed == public_key
+                && channel_key == &proposal.channel_key
+                && machine_link(history, index, Some(previous));
+        }
+    }
+    false
 }
 
 /// Wait at most once per call. The proof was spent at admission, so the

@@ -428,15 +428,47 @@ pub(super) async fn verify_trust<T>(
         }
     }
     let installed = services.identity.key().await?;
-    let keys = match rejoin {
-        Some(candidate) if candidate.previous.keys == installed => candidate.keys.clone(),
-        Some(_) => return Err(TrustError::Invalid),
-        None => installed,
-    };
     let active = trusted
         .machines
         .iter()
         .find(|machine| machine.machine_id == machine_id);
+    let keys = match rejoin {
+        Some(candidate) if candidate.previous.keys == installed => {
+            // Each intervening peer enrollment for the same id must have used
+            // a locally proposed pair. Unconfirmed proposals may be skipped.
+            let mut proposals = candidate
+                .earlier
+                .iter()
+                .chain(std::iter::once(&candidate.keys));
+            let mut selected = None;
+            for statement in &statements[retained..=latest.position] {
+                if let TrustStatement::MachineAdded {
+                    machine_id: id,
+                    identity_key,
+                    channel_key,
+                    ..
+                } = statement
+                    && id == machine_id
+                {
+                    selected = Some(
+                        proposals
+                            .find(|pair| {
+                                &pair.identity_key == identity_key
+                                    && &pair.channel_key == channel_key
+                            })
+                            .ok_or(TrustError::Invalid)?,
+                    );
+                }
+            }
+            let selected = selected.ok_or(TrustError::Invalid)?;
+            if link.is_some() && selected != &candidate.keys {
+                return Err(TrustError::Invalid);
+            }
+            selected.clone()
+        }
+        Some(_) => return Err(TrustError::Invalid),
+        None => installed,
+    };
     let ended = match active {
         Some(machine)
             if machine.identity_key == &keys.identity_key

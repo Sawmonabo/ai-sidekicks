@@ -309,8 +309,10 @@ fn redeem_code<S: AccountStore>(
                 previous,
                 &row.identity_public_key,
                 &row.channel_public_key,
+                &[],
             )?
             .as_ref()
+            .map(|link| &link.user)
                 != Some(&user_id))
     {
         return refuse(OAuthErrorCode::InvalidGrant);

@@ -29,11 +29,13 @@ const SELECT_HOSTED_ACCOUNT_SQL: &str =
 
 const RECORD_HOSTED_SIGN_IN_SQL: &str =
     "INSERT INTO hosted_account (singleton, relay_origin, relay_spki, user_id, display_name)
-     VALUES (1, @relayOrigin, @relaySpki, @userId, @displayName)
+     SELECT 1, @relayOrigin, @relaySpki, @userId, @displayName
+     WHERE @head IS (SELECT statement_hash FROM trust_statements
+         WHERE relay_origin = @relayOrigin AND user_id = @userId ORDER BY position DESC LIMIT 1)
      ON CONFLICT(singleton) DO UPDATE SET
        user_id = excluded.user_id, display_name = excluded.display_name, signed_out_cause = NULL
      WHERE relay_origin = excluded.relay_origin AND relay_spki IS excluded.relay_spki
-       AND remote_cleanup_user IS NULL";
+       AND user_id IS NULL AND remote_cleanup_user IS NULL";
 
 const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
     "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause,
@@ -154,6 +156,10 @@ pub async fn record_hosted_sign_in(
     trust: TrustedSuffix,
 ) -> Result<HostedAccount, WriteError> {
     let mut bindings = identity_bindings(relay_origin, &user);
+    bindings.push(nullable_text_binding(
+        "@head",
+        trust.after.as_ref().map(|head| head.as_str()),
+    ));
     bindings.push(nullable_text_binding(
         "@relaySpki",
         relay_spki.as_ref().map(Sha256Hex::as_str),

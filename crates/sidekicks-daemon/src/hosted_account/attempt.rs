@@ -18,6 +18,7 @@ use sidekicks_contracts::account::sign_in::{
     AccountSignInResponse, AccountSignInState, AccountSignInStep, AccountSignInWay,
 };
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::device::PairingId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustName};
@@ -278,7 +279,7 @@ impl HostedSignIn {
             result => result,
         }
         .map_err(|_error| Failure::CredentialStoreUnavailable)?;
-        let keys = grant.enrollment(&self.services, keys, false).await?;
+        let keys = grant.enrollment(&self.services, keys, None).await?;
         let MachineIdentityKey::Ed25519 {
             public_key: identity_key,
         } = keys.identity_key;
@@ -299,6 +300,7 @@ impl HostedSignIn {
                 .rejoin
                 .as_ref()
                 .map(|item| item.previous.addition.clone()),
+            earlier_proposals: grant.rejoin.as_ref().and_then(Rejoin::earlier_proposals),
             identity_key,
             channel_key,
             machine_name: self.machine_name().await?,
@@ -537,7 +539,7 @@ impl HostedSignIn {
         grant: &Grant,
         user: AccountReadResponse,
         credentials: Credentials,
-        trust: VerifiedTrust<()>,
+        mut trust: VerifiedTrust<()>,
         deadline: Instant,
     ) -> Result<(), Failure> {
         let saving = tokio::select! {
@@ -586,19 +588,19 @@ impl HostedSignIn {
         };
         // Enqueuing the transaction commits the decision. Once queued it can finish even if
         // its waiter drops, so follow the receipt to completion before releasing the lock.
-        if let Some(rejoin) = &grant.rejoin {
-            let Some(head) = &trust.suffix.after else {
-                self.remove_incomplete(saving);
-                return Err(Failure::Refused);
-            };
-            if let Err(error) = self.services.identity.install_rejoin(rejoin, head).await {
-                self.remove_incomplete(saving);
-                tracing::error!(
-                    error = &error as &dyn std::error::Error,
-                    "the verified machine keys could not be installed"
-                );
-                return Err(Failure::CredentialStoreUnavailable);
-            }
+        if let Some(rejoin) = &grant.rejoin
+            && let Err(error) = self
+                .services
+                .identity
+                .install_rejoin(rejoin, &mut trust.suffix)
+                .await
+        {
+            self.remove_incomplete(saving);
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "the verified machine keys could not be installed"
+            );
+            return Err(Failure::CredentialStoreUnavailable);
         }
         let record = match record_hosted_sign_in(
             &self.services.machines,
@@ -665,7 +667,7 @@ impl Grant {
         &mut self,
         services: &HostedSignInStart,
         installed: MachinePublicKeys,
-        new_link: bool,
+        pairing: Option<&PairingId>,
     ) -> Result<MachinePublicKeys, Failure> {
         let previous = services
             .machines
@@ -674,7 +676,7 @@ impl Grant {
             .map_err(|_error| Failure::CredentialStoreUnavailable)?;
         self.rejoin = services
             .identity
-            .rejoin(previous, new_link)
+            .rejoin(previous, pairing)
             .await
             .map_err(|_error| Failure::CredentialStoreUnavailable)?;
         Ok(self
@@ -715,6 +717,7 @@ impl CodeGrant {
             let ChannelPublicKey::X25519 { public_key } = rejoin.previous.keys.channel_key;
             self.request.channel_key = public_key;
             self.request.previous_enrollment = None;
+            self.request.earlier_proposals = None;
             return grant.client.push(&grant.key, &self.request).await;
         }
         result

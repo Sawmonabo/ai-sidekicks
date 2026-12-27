@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use sidekicks_contracts::account::oauth::{
     OAuthErrorCode, OAuthErrorDescription, OAuthPushedAuthorizationRequest,
-    OAuthPushedAuthorizationResponse, OAuthRequestUri,
+    OAuthPushedAuthorizationResponse, OAuthRequestUri, RECOVERY_PAIR_BYTES,
 };
 use sidekicks_contracts::account::sign_in::AccountSignInSource;
 use url::{Host, Url};
@@ -141,20 +141,35 @@ fn record_pushed_request<S: AccountStore>(
     if !record_proof_jti(store, proof, now)? {
         return Ok(Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof)));
     }
-    if let Some(previous) = &form.previous_enrollment
-        && recovery_owner(
+    let mut identity = form.identity_key.as_bytes().to_vec();
+    let mut channel = form.channel_key.as_bytes().to_vec();
+    let earlier = form
+        .earlier_proposals
+        .as_ref()
+        .map(|keys| keys.decode())
+        .unwrap_or_default();
+    if !earlier.len().is_multiple_of(RECOVERY_PAIR_BYTES)
+        || (!earlier.is_empty() && form.previous_enrollment.is_none())
+    {
+        return Ok(Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidRequest)));
+    }
+    if let Some(previous) = &form.previous_enrollment {
+        let Some(link) = recovery_owner(
             store,
             form.machine_id.as_str(),
             previous,
-            form.identity_key.as_bytes(),
-            form.channel_key.as_bytes(),
+            &identity,
+            &channel,
+            &earlier,
         )?
-        .is_none()
-    {
-        return Ok(Err(OAuthRefusal::refuse_with(
-            OAuthErrorCode::InvalidGrant,
-            OAuthErrorDescription::MachineKeyChanged,
-        )));
+        else {
+            return Ok(Err(OAuthRefusal::refuse_with(
+                OAuthErrorCode::InvalidGrant,
+                OAuthErrorDescription::MachineKeyChanged,
+            )));
+        };
+        identity = link.identity;
+        channel = link.channel;
     }
     store.execute(
         "DELETE FROM authorization_requests WHERE expires_at < ?1 \
@@ -174,8 +189,8 @@ fn record_pushed_request<S: AccountStore>(
             SqlValue::Text(form.redirect_uri.as_str().to_owned()),
             SqlValue::Text(proof.jkt.clone()),
             SqlValue::Text(form.machine_id.as_str().to_owned()),
-            SqlValue::Blob(form.identity_key.as_bytes().to_vec()),
-            SqlValue::Blob(form.channel_key.as_bytes().to_vec()),
+            SqlValue::Blob(identity),
+            SqlValue::Blob(channel),
             SqlValue::Text(form.machine_name.as_str().to_owned()),
             SqlValue::Text(form.platform.as_str().to_owned()),
             SqlValue::Text(form.service_version.as_str().to_owned()),

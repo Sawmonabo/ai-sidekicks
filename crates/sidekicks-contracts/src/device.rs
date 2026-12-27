@@ -424,7 +424,7 @@ methods! {
             mutating: true,
             params: DeviceLinkRedeemRequest,
             result: DeviceLinkRedeemResponse,
-            refusals: [DeviceLinkExpired, DeviceStatementRefused],
+            refusals: [DeviceLinkExpired, DeviceStatementRefused, MachineKeyChanged],
         },
         /// Wait for this pairing's proposal without consuming it.
         DeviceLinkRead = query "device.link.read" {

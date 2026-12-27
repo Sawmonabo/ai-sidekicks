@@ -117,19 +117,26 @@ export class Invitation {
     )
       throw new Unverified();
     if (recipient.kind === "machine") {
-      // A removed computer's latest addition is named by its immediate successor.
+      // A lost claim can leave the recipient several removed peer links behind.
       const history = trust.after(null);
       if (!history || trust.machines.has(recipient.machineId)) throw new Unverified();
-      const latest = history.findLastIndex(
-        (entry) => entry.kind === "machine.added" && entry.machineId === recipient.machineId,
-      );
-      if (
-        latest < 0
-          ? proposal.previousEnrollment !== undefined
-          : !proposal.previousEnrollment ||
-            history[latest + 1]?.previousHash !== proposal.previousEnrollment
-      )
-        throw new Unverified();
+      let removed = false;
+      let found = false;
+      for (let position = history.length - 1; position >= 0; position--) {
+        const entry = history[position];
+        if (entry?.kind === "machine.removed" && entry.machineId === recipient.machineId)
+          removed = true;
+        if (entry?.kind !== "machine.added" || entry.machineId !== recipient.machineId) continue;
+        if (!removed || !proposal.previousEnrollment) throw new Unverified();
+        if (history[position + 1]?.previousHash === proposal.previousEnrollment) {
+          found = true;
+          break;
+        }
+        if (entry.signatures.length !== 1 || entry.signatures[0]?.signer === "passkey")
+          throw new Unverified();
+        removed = false;
+      }
+      if (found !== (proposal.previousEnrollment !== undefined)) throw new Unverified();
     } else if (proposal.previousEnrollment !== undefined) throw new Unverified();
     const raw = decoded(identityKey.publicKey);
     if (identityKey.algorithm === "ed25519") {

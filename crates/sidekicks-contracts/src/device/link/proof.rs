@@ -28,8 +28,8 @@ pub fn valid_proposal(request: &DeviceLinkRedeemRequest) -> bool {
         )
 }
 
-/// At a verified head a link may introduce a new id or follow the latest removed addition.
-/// An active id, a stale predecessor or a prior enrollment on another account cannot match.
+/// At a verified head, a link may introduce a new id or follow a removed addition.
+/// Each intervening enrollment must itself be a peer link followed by a removal.
 pub fn admits_machine(
     history: &[TrustStatement],
     id: &str,
@@ -41,8 +41,21 @@ pub fn admits_machine(
             TrustStatement::MachineRemoved { machine_id, .. } if machine_id.as_str() == id => {
                 removed = true;
             }
-            TrustStatement::MachineAdded { machine_id, .. } if machine_id.as_str() == id => {
-                return removed && previous == Some(&statement_hash(statement));
+            TrustStatement::MachineAdded {
+                machine_id,
+                signatures,
+                ..
+            } if machine_id.as_str() == id => {
+                if !removed || previous.is_none() {
+                    return false;
+                }
+                if previous == Some(&statement_hash(statement)) {
+                    return true;
+                }
+                if !peer_signed(signatures.as_slice()) {
+                    return false;
+                }
+                removed = false;
             }
             _ => {}
         }
@@ -65,10 +78,15 @@ pub fn machine_link(
     else {
         return false;
     };
+    peer_signed(signatures.as_slice())
+        && admits_machine(&history[..position], machine_id.as_str(), previous)
+}
+
+fn peer_signed(signatures: &[TrustStatementSignature]) -> bool {
     matches!(
-        signatures.as_slice(),
+        signatures,
         [TrustStatementSignature::Machine { .. } | TrustStatementSignature::Device { .. }]
-    ) && admits_machine(&history[..position], machine_id.as_str(), previous)
+    )
 }
 
 /// Refuse an identity that cannot verify statements or a channel key that cannot
