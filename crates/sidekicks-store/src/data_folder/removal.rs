@@ -95,9 +95,9 @@ impl RemovalRoot {
         self.bind(path, Selection::Existing)
     }
 
-    /// Hold a diagnostic folder, making any missing components private.
+    /// Hold a service folder, making any missing components private.
     /// Fail if the original data folder or any selected ancestor changed.
-    pub fn ensure_diagnostic_folder(&self, path: &Path) -> io::Result<StoredTree> {
+    pub fn ensure_private_folder(&self, path: &Path) -> io::Result<StoredTree> {
         self.bind(path, Selection::Ensure)
     }
 
@@ -145,27 +145,43 @@ impl RemovalRoot {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.verify()?;
-        let mut tree = StoredTree {
+        let tree = StoredTree {
             root: self.clone(),
             parents: Vec::new(),
             path: path.to_owned(),
             selected: None,
         };
-        let mut parent = self.path.clone();
+        tree.finish_binding(selection)
+    }
+}
+
+impl StoredTree {
+    // Resume at the last held ancestor. A replacement must not silently adopt
+    // another parent when it creates its new directory.
+    fn finish_binding(mut self, selection: Selection) -> io::Result<Self> {
+        let mut parent = self
+            .parents
+            .last()
+            .map_or_else(|| self.root.path.clone(), |(path, _)| path.clone());
+        let path = self.path.as_path();
+        let relative = path.strip_prefix(&parent).map_err(io::Error::other)?;
         for part in relative {
             let child = parent.join(part);
             let held = if let Some(existing) =
-                HeldFolder::open_stored(&self.path, &child).none_if_missing()?
+                HeldFolder::open_stored(&self.root.path, &child).none_if_missing()?
             {
                 if selection == Selection::New && child == path {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 existing
             } else if selection != Selection::Existing {
-                let previous = tree.parents.last().map_or(&self.held, |(_, held)| held);
+                let previous = self
+                    .parents
+                    .last()
+                    .map_or(&self.root.held, |(_, held)| held);
                 match previous.create_held_private_child(&parent, part) {
                     Err(error) if child != path && error.kind() == io::ErrorKind::AlreadyExists => {
-                        HeldFolder::open_stored(&self.path, &child)?
+                        HeldFolder::open_stored(&self.root.path, &child)?
                     }
                     result => result?,
                 }
@@ -173,18 +189,24 @@ impl RemovalRoot {
                 break;
             };
             if child == path {
-                tree.selected = Some(Arc::new(held));
+                self.selected = Some(Arc::new(held));
                 break;
             }
-            tree.parents.push((child.clone(), Arc::new(held)));
+            self.parents.push((child.clone(), Arc::new(held)));
             parent = child;
         }
-        tree.verify()?;
-        Ok(tree)
+        self.verify()?;
+        Ok(self)
     }
-}
 
-impl StoredTree {
+    /// Replace only this selected tree with a private, empty folder. Refuse
+    /// a displaced selection or a competing creation, even for an absent tree.
+    pub fn recreate(mut self) -> io::Result<Self> {
+        self.remove_selected()?;
+        self.verify()?;
+        self.finish_binding(Selection::New)
+    }
+
     /// The selected tree's name, whether or not it was present.
     pub fn path(&self) -> &Path {
         &self.path

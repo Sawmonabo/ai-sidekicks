@@ -128,7 +128,7 @@ impl Dump {
         if self.file.facts.size <= DUMP_WORK_UNIT_BYTES as u64 {
             return self.file.read(DUMP_WORK_UNIT_BYTES).map(DumpBytes::Memory);
         }
-        let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
+        let folder = data.ensure_private_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
         // Reserve a report temporary name. The fallback unlinks it before copying any data.
         let suffix = getrandom::u32().map_err(io::Error::other)? & 0x00ff_ffff;
         let temporary = format!("{}.{suffix:06x}.tmp", self.report_name().display());

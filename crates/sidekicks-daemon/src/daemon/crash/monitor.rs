@@ -248,7 +248,7 @@ pub(crate) fn serve_crash_monitor(
     let name = socket_name(socket.path())?;
     let path = data.path().join(CRASH_DUMPS_FOLDER_NAME);
     let dumps_folder = data
-        .ensure_diagnostic_folder(&path)
+        .ensure_private_folder(&path)
         .map_err(|source| CrashMonitorError::Folder { path, source })?;
     socket
         .require_vacant()
@@ -731,7 +731,7 @@ mod tests {
         let data = RemovalRoot::open(dumps_folder).expect("the scratch folder opens");
         DumpWriter {
             dumps_folder: data
-                .ensure_diagnostic_folder(&dumps_folder.join(super::CRASH_DUMPS_FOLDER_NAME))
+                .ensure_private_folder(&dumps_folder.join(super::CRASH_DUMPS_FOLDER_NAME))
                 .expect("the private dumps folder opens"),
             is_ended: Arc::new(AtomicBool::new(false)),
             panic: Mutex::new(Some(b"{}".to_vec())),

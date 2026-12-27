@@ -3,11 +3,12 @@
 //! same document again can retry just that node.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
@@ -16,10 +17,13 @@ use sidekicks_contracts::workflow::definition::versions::WorkflowCodePackageWarn
 use sidekicks_contracts::workflow::run::control::WorkflowCodePackagesNotLockedDetails;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::bounded_read::FileSnapshot;
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
-use super::CodePackages;
+use super::{CodePackages, publish};
 use crate::definitions::errors::DefinitionRefusal;
 use crate::engine::ports::{PortError, ScriptRuntime};
 use crate::kinds::code::Program;
@@ -202,49 +206,73 @@ impl CodePackages {
 
     async fn lock_program(&self, program: Program<'_>) -> Result<LockedPackages, PortError> {
         let cancel = CancellationToken::new();
-        let staging = tempfile::tempdir_in(self.data_folder.path())?;
-        let folder = staging.path();
+        let cache = self.prepare_cache(program.runtime).await?;
+        let path = self
+            .data_folder
+            .path()
+            .join(format!("packages-{}", mint_uuid_v7()));
+        let staging = self.data_folder.create_run(path).await?;
+        let result = self.resolve_lock(program, &staging, &cache, &cancel).await;
+        run_on_blocking_thread(move || staging.remove()).await?;
+        result
+    }
+
+    async fn resolve_lock(
+        &self,
+        program: Program<'_>,
+        folder: &StoredTree,
+        cache: &StoredTree,
+        cancel: &CancellationToken,
+    ) -> Result<LockedPackages, PortError> {
         program.write(folder).await?;
         let packages = match program.runtime {
-            ScriptRuntime::Bun => self.lock_bun(program, folder, &cancel).await?,
+            ScriptRuntime::Bun => self.lock_bun(program, folder, cache, cancel).await?,
             ScriptRuntime::Python => {
-                self.command(program.runtime, folder, &["python", "install"], &cancel)
-                    .await?;
                 self.command(
                     program.runtime,
-                    folder,
+                    Some(folder),
+                    cache,
+                    &["python", "install"],
+                    cancel,
+                )
+                .await?;
+                self.command(
+                    program.runtime,
+                    Some(folder),
+                    cache,
                     &["lock", "--script", "step.py", "--no-build"],
-                    &cancel,
+                    cancel,
                 )
                 .await?;
                 LockedPackages::Uv {
-                    lock: tokio::fs::read_to_string(folder.join("step.py.lock")).await?,
+                    lock: read_lock(folder, "step.py.lock").await?,
                 }
             }
         };
-        tokio::task::spawn_blocking(move || staging.close()).await??;
         Ok(packages)
     }
 
     async fn lock_bun(
         &self,
         program: Program<'_>,
-        folder: &Path,
+        folder: &StoredTree,
+        cache: &StoredTree,
         cancel: &CancellationToken,
     ) -> Result<LockedPackages, PortError> {
-        let BunImports { dependencies, .. } = self.scan_bun(program, folder, cancel).await?;
+        let BunImports { dependencies, .. } = self.scan_bun(program, folder, cache, cancel).await?;
         let lock = if dependencies.is_empty() {
             String::new()
         } else {
             write_manifest(folder, &dependencies).await?;
             self.command(
                 ScriptRuntime::Bun,
-                folder,
+                Some(folder),
+                cache,
                 &["install", "--lockfile-only", "--ignore-scripts"],
                 cancel,
             )
             .await?;
-            tokio::fs::read_to_string(folder.join("bun.lock")).await?
+            read_lock(folder, "bun.lock").await?
         };
         Ok(LockedPackages::Bun { lock })
     }
@@ -253,13 +281,15 @@ impl CodePackages {
     pub(super) async fn scan_bun(
         &self,
         program: Program<'_>,
-        folder: &Path,
+        folder: &StoredTree,
+        cache: &StoredTree,
         cancel: &CancellationToken,
     ) -> Result<BunImports, PortError> {
         let output = self
             .command(
                 ScriptRuntime::Bun,
-                folder,
+                Some(folder),
+                cache,
                 &["--no-install", "--eval", SCAN_IMPORTS, &program.file_name()],
                 cancel,
             )
@@ -301,19 +331,23 @@ impl Program<'_> {
         format!("step.{}", self.extension)
     }
 
-    /// Writes the literal source and any default package metadata. Fails on a write error.
-    pub(super) async fn write(self, folder: &Path) -> std::io::Result<()> {
-        let file = folder.join(self.file_name());
-        match self.runtime {
-            ScriptRuntime::Python if !self.source.lines().any(|line| line == "# /// script") => {
-                let with_header =
-                    format!("# /// script\n# dependencies = []\n# ///\n{}", self.source);
-                return tokio::fs::write(file, with_header).await;
-            }
-            ScriptRuntime::Bun => tokio::fs::write(folder.join("bunfig.toml"), "").await?,
-            ScriptRuntime::Python => {}
+    /// Source bytes as seen by the installer and interpreter.
+    pub(super) fn script(self) -> String {
+        if self.runtime == ScriptRuntime::Python
+            && !self.source.lines().any(|line| line == "# /// script")
+        {
+            format!("# /// script\n# dependencies = []\n# ///\n{}", self.source)
+        } else {
+            self.source.to_owned()
         }
-        tokio::fs::write(file, self.source).await
+    }
+
+    /// Writes the literal source and any default package metadata. Fails on a write error.
+    pub(super) async fn write(self, folder: &StoredTree) -> std::io::Result<()> {
+        if self.runtime == ScriptRuntime::Bun {
+            publish(folder, "bunfig.toml", "").await?;
+        }
+        publish(folder, self.file_name(), self.script()).await
     }
 }
 
@@ -326,13 +360,29 @@ impl LockedPackages {
     }
 }
 
+// Keep the package manager's complete lock. It must still belong to the
+// original private staging directory when the read finishes.
+async fn read_lock(folder: &StoredTree, name: &'static str) -> io::Result<String> {
+    let folder = folder.clone();
+    run_on_blocking_thread(move || {
+        let path = folder.path().join(name);
+        let lock = FileSnapshot::read_isolated(folder.held()?, &path, usize::MAX)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        folder.verify()?;
+        String::from_utf8(lock.bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    })
+    .await
+    .map_err(io::Error::from)
+}
+
 /// Writes a manifest with no scripts or trust overrides. Fails on a write error.
 pub(super) async fn write_manifest(
-    folder: &Path,
+    folder: &StoredTree,
     dependencies: &BTreeMap<String, String>,
 ) -> std::io::Result<()> {
     let manifest = json!({ "private": true, "dependencies": dependencies });
-    tokio::fs::write(folder.join("package.json"), manifest.to_string()).await
+    publish(folder, "package.json", manifest.to_string()).await
 }
 
 // Bun identifies each import. Split a registry package, optional version and optional subpath,

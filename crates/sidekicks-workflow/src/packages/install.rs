@@ -2,7 +2,8 @@
 //! a crash leaves a folder the next run knows to replace.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -16,12 +17,14 @@ use sidekicks_contracts::workflow::run::failures::{
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_platforms::{PerSystem, volume_free_bytes};
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_std::file::bounded_read::FileSnapshot;
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::{workflow_folder, workflow_run_folder};
 use tokio_util::sync::CancellationToken;
 
-use super::CodePackages;
 use super::locks::{LockedPackages, write_manifest};
+use super::{CodePackages, publish};
 use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{PortError, ScriptRuntime};
 use crate::kinds::code::Program;
@@ -62,6 +65,18 @@ pub(crate) struct Installation {
     pub(crate) temporary: tempfile::TempDir,
     /// The command to authorize before installing.
     pub(crate) argv: Vec<OsString>,
+}
+
+const COMPLETE: &str = ".complete";
+
+// Only an absent or incomplete installation can be rebuilt. Reject unsafe entries.
+fn matches_file(folder: &StoredTree, name: &str, expected: &[u8]) -> io::Result<bool> {
+    let file = folder.path().join(name);
+    match FileSnapshot::read_isolated(folder.held()?, &file, expected.len()) {
+        Ok(contents) => Ok(contents.is_some_and(|read| read.bytes == expected)),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 impl CodePackages {
@@ -145,16 +160,24 @@ impl CodePackages {
             guard = AttachedCall::prepare(caller, folder_lock) => guard?,
             () = cancel.cancelled() => return Err("package setup was canceled".into()),
         };
-        let folder = installation.folder.as_path();
-        let marker = folder.join(".complete");
+        let path = installation.folder.clone();
+        let root = self.data_folder.clone();
         let fingerprint = program.fingerprint();
-        if tokio::fs::read_to_string(&marker)
-            .await
-            .none_if_missing()?
-            .as_ref()
-            == Some(&fingerprint)
-            && tokio::fs::try_exists(folder.join(program.file_name())).await?
-        {
+        let file = program.file_name();
+        let source = program.script();
+        let (original, fingerprint, complete) = run_on_blocking_thread(move || {
+            let folder = root.select(&path)?;
+            let complete = folder.is_present()
+                && matches_file(&folder, COMPLETE, fingerprint.as_bytes())?
+                && matches_file(&folder, &file, source.as_bytes())?;
+            folder.verify()?;
+            Ok((folder, fingerprint, complete))
+        })
+        .await?;
+        if cancel.is_cancelled() {
+            return Err("package setup was canceled".into());
+        }
+        if complete {
             return Ok(());
         }
         let cache_lock = self.cache_lock(program.runtime).lock();
@@ -163,33 +186,49 @@ impl CodePackages {
             () = cancel.cancelled() => return Err("package setup was canceled".into()),
         };
         // A cache hit leaves admission to the actual process launch.
+        if cancel.is_cancelled() {
+            return Err("package setup was canceled".into());
+        }
         if let Some(caller) = caller {
             caller.admit()?;
         }
-        tokio::fs::remove_dir_all(folder).await.none_if_missing()?;
+        let cache = self.prepare_cache(program.runtime).await?;
+        if cancel.is_cancelled() {
+            return Err("package setup was canceled".into());
+        }
+        let folder = run_on_blocking_thread(move || original.recreate())
+            .await
+            .map_err(io::Error::from)?;
         let install = async {
-            tokio::fs::create_dir_all(folder).await?;
-            program.write(folder).await?;
+            program.write(&folder).await?;
             match packages {
                 LockedPackages::Bun { lock } => {
-                    self.install_bun(folder, program, lock, cancel).await?;
+                    self.install_bun(&folder, &cache, program, lock, cancel)
+                        .await?;
                 }
-                LockedPackages::Uv { lock } => self.install_python(folder, lock, cancel).await?,
+                LockedPackages::Uv { lock } => {
+                    self.install_python(&folder, &cache, lock, cancel).await?
+                }
             }
-            tokio::fs::write(marker, fingerprint).await?;
+            if cancel.is_cancelled() {
+                return Err("package setup was canceled".into());
+            }
+            publish(&folder, COMPLETE, fingerprint).await?;
             Ok::<_, PortError>(())
         }
         .await;
         if let Err(error) = install {
-            tokio::fs::remove_dir_all(folder)
+            run_on_blocking_thread(move || folder.remove())
                 .await
-                .none_if_missing()
                 .map_err(|cleanup| {
                     format!("{error}. Removing the partial install failed. {cleanup}")
                 })?;
             return Err(error);
         }
-        self.apply_cache_limit(program.runtime, cache_limit).await
+        self.apply_cache_limit(program.runtime, cache, cache_limit)
+            .await?;
+        run_on_blocking_thread(move || folder.verify()).await?;
+        Ok(())
     }
 
     /// The step's install refusal, including free space only after the tool reported no room.
@@ -243,27 +282,25 @@ impl CodePackages {
 
     async fn install_bun(
         &self,
-        folder: &Path,
+        folder: &StoredTree,
+        cache: &StoredTree,
         program: Program<'_>,
         lock: &str,
         cancel: &CancellationToken,
     ) -> Result<(), PortError> {
-        let scan = self.scan_bun(program, folder, cancel).await?;
+        let scan = self.scan_bun(program, folder, cache, cancel).await?;
         if scan.dependencies.is_empty() != lock.is_empty() {
             return Err("The Bun lock does not match the program's imports.".into());
         }
         write_manifest(folder, &scan.dependencies).await?;
-        tokio::fs::write(
-            folder.join("imports.json"),
-            serde_json::to_vec(&scan.imports)?,
-        )
-        .await?;
-        tokio::fs::write(folder.join("unpin.js"), UNPIN).await?;
+        publish(folder, "imports.json", serde_json::to_vec(&scan.imports)?).await?;
+        publish(folder, "unpin.js", UNPIN).await?;
         if !lock.is_empty() {
-            tokio::fs::write(folder.join("bun.lock"), lock).await?;
+            publish(folder, "bun.lock", lock.to_owned()).await?;
             self.command(
                 ScriptRuntime::Bun,
-                folder,
+                Some(folder),
+                cache,
                 &["install", "--frozen-lockfile"],
                 cancel,
             )
@@ -274,16 +311,18 @@ impl CodePackages {
 
     async fn install_python(
         &self,
-        folder: &Path,
+        folder: &StoredTree,
+        cache: &StoredTree,
         lock: &str,
         cancel: &CancellationToken,
     ) -> Result<(), PortError> {
         let python: PythonLock = toml::from_str(lock)?;
-        tokio::fs::write(folder.join("step.py.lock"), lock).await?;
+        publish(folder, "step.py.lock", lock.to_owned()).await?;
         let runtime = ScriptRuntime::Python;
         self.command(
             runtime,
-            folder,
+            Some(folder),
+            cache,
             &[
                 "export",
                 "--script",
@@ -297,14 +336,16 @@ impl CodePackages {
         .await?;
         self.command(
             runtime,
-            folder,
+            Some(folder),
+            cache,
             &["venv", "--python", &python.requires_python, ".venv"],
             cancel,
         )
         .await?;
         self.command(
             runtime,
-            folder,
+            Some(folder),
+            cache,
             &[
                 "pip",
                 "sync",

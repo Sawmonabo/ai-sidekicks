@@ -149,7 +149,7 @@ impl DayFiles {
 
 impl OpenDay {
     fn start(data: &RemovalRoot, path: &Path, day: Date) -> io::Result<Self> {
-        let folder = data.ensure_diagnostic_folder(path)?;
+        let folder = data.ensure_private_folder(path)?;
         let name = PathBuf::from(day_file_name(day));
         let original = folder
             .held()?

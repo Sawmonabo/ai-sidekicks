@@ -1,15 +1,17 @@
 //! The package tools shared by workflow saves, Code steps and Runtime settings. Each tool
 //! serializes changes to its own cache. Programs never run through the installer's port.
 
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-use sidekicks_platforms::ChildTreeOutput;
+use sidekicks_platforms::{ChildTreeOutput, RegularFileChange, ReplacementMode};
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -80,18 +82,29 @@ impl CodePackages {
         })
     }
 
+    async fn prepare_cache(&self, runtime: ScriptRuntime) -> io::Result<StoredTree> {
+        let root = self.data_folder.clone();
+        let path = self.cache_folder(runtime);
+        run_on_blocking_thread(move || root.ensure_private_folder(&path))
+            .await
+            .map_err(io::Error::from)
+    }
+
     // The daemon runs only these package-manager commands, in private folders with their own
     // configuration and caches. A program uses the separate step launcher after approval.
     async fn command(
         &self,
         runtime: ScriptRuntime,
-        folder: &Path,
+        folder: Option<&StoredTree>,
+        cache: &StoredTree,
         args: &[&str],
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, PortError> {
-        let scratch = self.data_folder.path().join("cache").join("build");
-        tokio::fs::create_dir_all(&scratch).await?;
-        let cache = self.cache_folder(runtime);
+        let root = self.data_folder.clone();
+        let scratch = run_on_blocking_thread(move || {
+            root.ensure_private_folder(&root.path().join("cache").join("build"))
+        })
+        .await?;
         let mut command = match runtime {
             ScriptRuntime::Bun => {
                 let mut command = Command::new(self.tools.bun().await?);
@@ -103,8 +116,8 @@ impl CodePackages {
                 };
                 command
                     .env_clear()
-                    .env("BUN_INSTALL_CACHE_DIR", &cache)
-                    .env("npm_config_devdir", cache.join("node-gyp"))
+                    .env("BUN_INSTALL_CACHE_DIR", cache.path())
+                    .env("npm_config_devdir", cache.path().join("node-gyp"))
                     .args(["--no-env-file", "--config=./bunfig.toml"])
                     .args(args);
                 command
@@ -113,7 +126,7 @@ impl CodePackages {
                 let mut command = Command::new(self.uv().await?);
                 command
                     .env_clear()
-                    .env("UV_CACHE_DIR", cache)
+                    .env("UV_CACHE_DIR", cache.path())
                     .env("UV_PYTHON_INSTALL_REGISTRY", "0")
                     .env("UV_PYTHON_INSTALL_BIN", "0")
                     .env(
@@ -131,10 +144,23 @@ impl CodePackages {
             }
         };
         command
-            .current_dir(folder)
-            .env("TMPDIR", &scratch)
-            .env("TMP", &scratch)
-            .env("TEMP", &scratch);
+            .current_dir(folder.map_or(self.data_folder.path(), StoredTree::path))
+            .env("TMPDIR", scratch.path())
+            .env("TMP", scratch.path())
+            .env("TEMP", scratch.path());
+        // Resolving either runtime can wait. Check the original directories
+        // again before the package manager gets any of their names.
+        let checked = folder.cloned();
+        let selected = cache.clone();
+        run_on_blocking_thread(move || {
+            scratch.verify()?;
+            selected.verify()?;
+            if let Some(work) = &checked {
+                work.verify()?;
+            }
+            Ok(())
+        })
+        .await?;
         let output = self.tools.run(command, cancel.clone()).await?;
         if !output.status.success() {
             let error = if output.stderr.is_empty() {
@@ -151,6 +177,35 @@ impl CodePackages {
         }
         Ok(output.stdout)
     }
+}
+
+// Installer inputs and the last completion marker are created exclusively in the
+// selected tree. Another occupant, link or displaced ancestor refuses the install.
+async fn publish(
+    folder: &StoredTree,
+    name: impl Into<PathBuf>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
+) -> io::Result<()> {
+    let folder = folder.clone();
+    let name = name.into();
+    run_on_blocking_thread(move || {
+        let published = folder.held()?.write_regular_file_while(
+            folder.path(),
+            &name,
+            ReplacementMode::Create(0o600),
+            |file| file.write_all(bytes.as_ref()),
+            || {
+                folder.verify()?;
+                Ok(RegularFileChange::Create)
+            },
+        )?;
+        if !published {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        folder.verify()
+    })
+    .await
+    .map_err(io::Error::from)
 }
 
 /// A test service that refuses a command before any program is started.

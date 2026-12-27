@@ -164,7 +164,7 @@ pub(crate) fn is_panic_record(name: &str) -> bool {
 
 // Publish only into the app's own reports folder and only under a fresh name.
 fn write_crash_record(data: &RemovalRoot, report: &str) -> std::io::Result<()> {
-    let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
+    let folder = data.ensure_private_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
     let record = folder.path().join(format!(
         "panic-{}-{}.txt",
         Timestamp::now().strftime(PANIC_TIME),

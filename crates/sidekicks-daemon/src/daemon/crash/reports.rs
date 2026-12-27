@@ -373,7 +373,7 @@ fn publish_report(
         return Ok(false);
     }
     let bytes = serde_json::to_vec(report)?;
-    let folder = data.ensure_diagnostic_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
+    let folder = data.ensure_private_folder(&data.path().join(CRASH_REPORTS_FOLDER_NAME))?;
     let name = dump.report_name();
     let prior = folder.held()?.open_isolated_file(folder.path(), &name)?;
     let mut permission = None;
