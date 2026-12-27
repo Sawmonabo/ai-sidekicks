@@ -38,6 +38,7 @@ use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::lifecycle_call::CodexRunningCommandReading;
 use crate::session::lifecycle_call::call_codex_lifecycle;
+use crate::transport::connection::CodexRequests;
 
 /// How long one write waits for the executor's answer before it is sent again.
 const WRITE_WAIT: Duration = Duration::from_secs(5);
@@ -69,14 +70,28 @@ impl CodexRunningCommandReading {
         start: &RunningCommandStart,
     ) -> Result<bool, CodexError> {
         let connection = self.connection?;
-        terminate_codex_running_command(
-            &connection,
+        let verify = || {
+            if driver.holds_attempt(start) {
+                Ok(())
+            } else {
+                Err(CodexError::Driver(not_stopped(&start.command_id).into()))
+            }
+        };
+        match terminate_codex_running_command(
+            CodexRequests::for_command(&connection, &verify),
             &self.thread_id,
             start.command_id.as_str(),
             self.terminal_process_id.as_deref(),
-            || driver.holds_attempt(start),
         )
         .await
+        {
+            Err(CodexError::Driver(DriverError::Refused(error)))
+                if error.code == RefusalCode::AgentCommandNotStopped =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
     }
 }
 
@@ -85,8 +100,10 @@ impl CodexDriver {
     // can reuse both native ids while the terminal list is in flight.
     fn holds_attempt(&self, start: &RunningCommandStart) -> bool {
         self.ports.command_output.port().is_some_and(|sets| {
-            sets.command_start(start.session_id, &start.command_id, |held| held == start)
-                .is_some()
+            sets.command_start(start.session_id, &start.command_id, |held| {
+                held.output_id == start.output_id && held.process_id == start.process_id
+            })
+            .is_some()
         })
     }
 

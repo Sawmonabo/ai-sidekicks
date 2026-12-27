@@ -48,6 +48,7 @@ pub(super) enum Dispatch<'a> {
 /// Keep the original selection through any wait on the writer or socket.
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
+    Command(&'a (dyn Fn() -> Result<(), CodexError> + Sync)),
     Folders(&'a LaunchFolders),
     Plugins(
         &'a CodexService,
@@ -105,6 +106,7 @@ impl Selection<'_> {
                 service.check_login_settings()?;
                 return service.check_personal_connection(connection);
             }
+            Self::Command(verify) => return verify(),
             Self::Folders(folders) => (Some(folders), None),
             Self::Pass { folders, hook, .. } => (folders, hook),
             Self::Home(held) => return held.verify().await,
@@ -161,6 +163,21 @@ impl<'a> From<&'a Arc<CodexAppServerConnection>> for CodexRequests<'a> {
 }
 
 impl<'a> CodexRequests<'a> {
+    /// Recheck the command attempt until its terminate request enters the socket queue.
+    pub(crate) fn for_command(
+        connection: &'a CodexAppServerConnection,
+        verify: &'a (dyn Fn() -> Result<(), CodexError> + Sync),
+    ) -> Self {
+        Self {
+            connection,
+            dispatch: Some(Dispatch::Guarded {
+                guards: &[],
+                selection: Some(Selection::Command(verify)),
+                on_queued: None,
+            }),
+        }
+    }
+
     /// Recheck the original source and destination while the writer owns the socket.
     pub(crate) fn for_plugins(
         connection: &'a CodexAppServerConnection,

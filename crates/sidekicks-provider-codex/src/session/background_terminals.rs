@@ -15,7 +15,9 @@ use crate::app_server_protocol::{
 use crate::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
 use crate::session::errors::CodexError;
 use crate::session::history::{ItemReading, find_turn_item};
-use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexPageCursors, CodexRequests, read_codex_object,
+};
 use crate::transport::diagnostics::CodexTeardownStep;
 
 /// The most pages one list read follows, so a cursor that never ends cannot spin the read.
@@ -55,10 +57,11 @@ struct TerminateReply {
 /// Every running process with its owning item when known. A malformed page,
 /// ambiguous process or unfinished list must keep the conversation open.
 /// Fails on a request error, a repeated cursor or a reply outside those bounds.
-pub(crate) async fn list_codex_running_commands(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn list_codex_running_commands<'a>(
+    connection: impl Into<CodexRequests<'a>>,
     thread_id: &str,
 ) -> Result<Vec<RunningCommand>, CodexError> {
+    let connection = connection.into();
     let mut commands = Vec::new();
     let mut processes = HashSet::new();
     let mut items = HashSet::new();
@@ -165,7 +168,7 @@ async fn end_matching_commands(
     }
     for (id, process) in matched {
         if let Err(error) =
-            terminate_codex_running_command(connection, thread_id, id, Some(process), || true).await
+            terminate_codex_running_command(connection.into(), thread_id, id, Some(process)).await
         {
             CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error);
         }
@@ -177,11 +180,10 @@ async fn end_matching_commands(
 /// positive answer confirms termination. A late item completion can still end the row.
 /// Fails as the list or terminate request fails.
 pub(crate) async fn terminate_codex_running_command(
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     thread_id: &str,
     item_id: &str,
     process_id: Option<&str>,
-    still_owned: impl FnOnce() -> bool,
 ) -> Result<bool, CodexError> {
     let commands = list_codex_running_commands(connection, thread_id).await?;
     // The item sent before approval may not have named a process yet. The
@@ -192,14 +194,11 @@ pub(crate) async fn terminate_codex_running_command(
     }) else {
         return Ok(false);
     };
-    if !still_owned() {
-        return Ok(false);
-    }
     terminate_process(connection, thread_id, &command.process_id).await
 }
 
 async fn end_command(connection: &CodexAppServerConnection, thread_id: &str, process_id: &str) {
-    if let Err(error) = terminate_process(connection, thread_id, process_id).await {
+    if let Err(error) = terminate_process(connection.into(), thread_id, process_id).await {
         CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error);
     }
 }
@@ -237,7 +236,7 @@ pub(crate) async fn close_codex_running_commands(
 /// `terminated`. Fails as the request fails, and with `CodexError::Transport` for a reply that
 /// names no `terminated`.
 async fn terminate_process(
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     thread_id: &str,
     process_id: &str,
 ) -> Result<bool, CodexError> {
