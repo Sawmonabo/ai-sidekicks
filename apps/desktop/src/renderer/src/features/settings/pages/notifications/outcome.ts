@@ -77,6 +77,7 @@ function failureReason(
   web: boolean,
   microsoft: boolean,
 ): string {
+  const smtp = outcome.smtpCode === undefined ? "" : ` (SMTP ${outcome.smtpCode})`;
   switch (outcome.result) {
     case "storeUnavailable":
       switch (outcome.cause) {
@@ -90,16 +91,16 @@ function failureReason(
           return web ? "the keychain could not be opened." : "secrets cannot be used right now.";
       }
     case "signInRefused":
-      return microsoft
+      return microsoft && outcome.smtpCode === undefined
         ? "the mail server refused the sign-in. Your organization may have turned off sending from other apps."
-        : "the mail server refused the sign-in. For Gmail and iCloud, use an app password.";
+        : `the mail server refused the sign-in${smtp}. For Gmail and iCloud, use an app password.`;
     case "notEncrypted":
-      return "the mail server would not encrypt the connection, so nothing was sent.";
+      return `the mail server would not encrypt the connection${smtp}, so nothing was sent.`;
     case "refused":
       if (web) return `the address answered ${outcome.httpStatus}.`;
       return outcome.stage === "address"
-        ? "the mail server would not take email from this address."
-        : "the mail server refused the message.";
+        ? `the mail server would not take email from this address${smtp}.`
+        : `the mail server refused the message${smtp}.`;
     case "timedOut":
       return web ? "the address did not answer in 15 seconds." : "the mail server did not answer.";
     case "unreachable":

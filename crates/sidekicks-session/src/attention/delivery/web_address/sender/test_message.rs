@@ -5,7 +5,7 @@
 use std::error::Error;
 
 use bytes::Bytes;
-use sidekicks_contracts::attention::{AttentionDeliveryOutcome, AttentionDeliveryTestResponse};
+use sidekicks_contracts::attention::AttentionDeliveryTestResponse;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::machine::local::read_local_machine;
 use uuid::Uuid;
@@ -87,14 +87,7 @@ impl WebAddressSender {
     ) -> Result<AttentionDeliveryTestResponse, WebAddressCallError> {
         let undelivered = self.read_outcomes().await?.web_address.undelivered;
         Ok(AttentionDeliveryTestResponse {
-            outcome: AttentionDeliveryOutcome {
-                at,
-                result: end.outcome.result,
-                cause: end.cause,
-                stage: None,
-                http_status: end.outcome.http_status,
-                undelivered,
-            },
+            outcome: end.into_outcome(at, undelivered),
         })
     }
 }

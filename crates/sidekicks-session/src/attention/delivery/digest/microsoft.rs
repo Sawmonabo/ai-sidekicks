@@ -131,7 +131,7 @@ impl EmailDigest {
             Ok(tokens) => tokens,
             Err(oauth::Failure::Refused) => {
                 self.mark_refused(recipient).await;
-                return Ok(MailResult::SignInRefused);
+                return Ok(MailResult::SignInRefused(None));
             }
             Err(oauth::Failure::Unreachable) => return Ok(MailResult::Unreachable),
             Err(oauth::Failure::TimedOut) => return Ok(MailResult::TimedOut),

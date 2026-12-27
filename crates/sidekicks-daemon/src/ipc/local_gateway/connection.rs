@@ -515,9 +515,11 @@ impl ConnectionReader {
             self.reply(refused(refusal), id, reserve.place.take());
             return;
         };
-        // Reserve the role before dispatch. Release it if every claim on this connection fails.
-        if request.machine_route.is_some()
-            && (!self.origin.is_local() || is_page_host_claim(&request.method))
+        let routed = request.machine_route.is_some();
+        let forwarded = !self.origin.is_local();
+        let claims_page_host = is_page_host_claim(&request.method);
+        if (routed && (forwarded || claims_page_host))
+            || ((routed || forwarded) && is_delivery_method(&request.method))
         {
             self.reply(
                 refused(DomainError::new(
@@ -529,7 +531,7 @@ impl ConnectionReader {
             );
             return;
         }
-        let claims_page_host = is_page_host_claim(&request.method);
+        // Reserve the role before dispatch. Release it if every claim on this connection fails.
         if claims_page_host {
             let claim = self
                 .services
@@ -740,6 +742,20 @@ fn method_contract(method: &str) -> Option<&'static MethodDescriptor> {
 /// a client sends it past the cap.
 fn is_slotless(method: &str) -> bool {
     method_contract(method).is_some_and(|descriptor| !descriptor.takes_call_slot)
+}
+
+// Only this computer manages its delivery destinations and credentials. Check both legs
+// before a selected machine can receive a request or a forwarded call can reach a sender.
+fn is_delivery_method(method: &str) -> bool {
+    matches!(
+        method
+            .strip_prefix("attention.")
+            .and_then(|name| name.split_once('.')),
+        Some((
+            "delivery" | "mailAccount" | "mailPassword" | "webAddress",
+            _
+        ))
+    )
 }
 
 /// Count routed writes until the selected machine admits them to its per-shell

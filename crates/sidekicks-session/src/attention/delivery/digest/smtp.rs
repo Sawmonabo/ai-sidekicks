@@ -17,7 +17,7 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::response::Response;
 use lettre::{Address, Message};
 use secrecy::{ExposeSecret as _, SecretString};
-use sidekicks_contracts::attention::AttentionDeliveryRefusalStage;
+use sidekicks_contracts::attention::AttentionDeliveryRefusalStage as Stage;
 use sidekicks_std::random_hex::random_hex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -35,8 +35,6 @@ use super::{DigestError, MailMessage, MailResult, Stamp};
 const COMMAND: Duration = Duration::from_secs(100);
 const BODY: Duration = Duration::from_mins(3);
 const FINAL_REPLY: Duration = Duration::from_mins(10);
-const ADDRESS_REFUSED: MailResult = MailResult::Refused(AttentionDeliveryRefusalStage::Address);
-const MESSAGE_REFUSED: MailResult = MailResult::Refused(AttentionDeliveryRefusalStage::Message);
 
 #[derive(Debug)]
 struct Encrypted(TlsStream<TcpStream>);
@@ -49,7 +47,7 @@ pub(super) async fn send(
     stamp: &mut Stamp,
 ) -> Result<MailResult, DigestError> {
     let Ok(address) = server.send_to.parse::<Address>() else {
-        return Ok(ADDRESS_REFUSED);
+        return Ok(MailResult::Refused(Stage::Address, None));
     };
     let id = format!("<{}@{}>", random_hex(16)?, address.domain());
     let Ok(mail) = Message::builder()
@@ -60,7 +58,7 @@ pub(super) async fn send(
         .header(ContentType::TEXT_PLAIN)
         .body(Body::new(message.body.clone()))
     else {
-        return Ok(MESSAGE_REFUSED);
+        return Ok(MailResult::Refused(Stage::Message, None));
     };
     let mut connection = match connect(server).await {
         Ok(connection) => connection,
@@ -90,7 +88,7 @@ async fn connect(server: &MailServer<'_>) -> Result<AsyncSmtpConnection, MailRes
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(server.host);
     let name =
-        ServerName::try_from(host.to_owned()).map_err(|_invalid| MailResult::NotEncrypted)?;
+        ServerName::try_from(host.to_owned()).map_err(|_invalid| MailResult::NotEncrypted(None))?;
     let authority = match host.parse::<std::net::Ipv6Addr>() {
         Ok(ip) => format!("[{ip}]:{}", server.port),
         Err(_) => format!("{host}:{}", server.port),
@@ -100,7 +98,7 @@ async fn connect(server: &MailServer<'_>) -> Result<AsyncSmtpConnection, MailRes
         .authority(authority)
         .path_and_query("/")
         .build()
-        .map_err(|_invalid| MailResult::NotEncrypted)?;
+        .map_err(|_invalid| MailResult::NotEncrypted(None))?;
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
     connector.set_connect_timeout(Some(COMMAND));
@@ -121,11 +119,11 @@ async fn connect(server: &MailServer<'_>) -> Result<AsyncSmtpConnection, MailRes
     let stream: Box<dyn AsyncTokioStream> = if server.port == 465 {
         let tls = sidekicks_std::tls::connector()
             .await
-            .map_err(|_config| MailResult::NotEncrypted)?;
+            .map_err(|_config| MailResult::NotEncrypted(None))?;
         let encrypted = timeout(COMMAND, tls.connect(name, stream))
             .await
             .map_err(|_elapsed| MailResult::TimedOut)?
-            .map_err(|_tls| MailResult::NotEncrypted)?;
+            .map_err(|_tls| MailResult::NotEncrypted(None))?;
         Box::new(Encrypted(encrypted))
     } else {
         Box::new(stream)
@@ -134,17 +132,18 @@ async fn connect(server: &MailServer<'_>) -> Result<AsyncSmtpConnection, MailRes
         exchange(AsyncSmtpConnection::connect_with_transport(stream, &hello)).await?;
     if server.port != 465 {
         if !connection.can_starttls() {
-            return Err(MailResult::NotEncrypted);
+            return Err(MailResult::NotEncrypted(None));
         }
         let tls = TlsParameters::new_rustls(host.to_owned())
-            .map_err(|_config| MailResult::NotEncrypted)?;
+            .map_err(|_config| MailResult::NotEncrypted(None))?;
         match timeout(COMMAND, connection.starttls(tls, &hello)).await {
             Ok(Ok(())) if connection.is_encrypted() => {}
             Ok(Err(error)) if connection.is_encrypted() => {
-                return Err(failure(&error, ADDRESS_REFUSED));
+                return Err(failure(&error, Stage::Address));
             }
+            Ok(Err(error)) => return Err(MailResult::NotEncrypted(error.status())),
             Err(_elapsed) => return Err(MailResult::TimedOut),
-            Ok(_) => return Err(MailResult::NotEncrypted),
+            Ok(Ok(())) => return Err(MailResult::NotEncrypted(None)),
         }
     }
     Ok(connection)
@@ -166,7 +165,7 @@ async fn envelope(
         .get_auth_mechanism(&mechanisms)
         .is_none()
     {
-        return Err(MailResult::SignInRefused);
+        return Err(MailResult::SignInRefused(None));
     }
     let credentials = Credentials::new(
         server.user_name.to_owned(),
@@ -174,21 +173,24 @@ async fn envelope(
     );
     match timeout(COMMAND, connection.auth(&mechanisms, &credentials)).await {
         Ok(Ok(reply)) if reply.has_code(235) => {}
-        Ok(Ok(_)) => return Err(MailResult::SignInRefused),
-        Ok(Err(error)) if error.is_permanent() => return Err(MailResult::SignInRefused),
-        Ok(Err(error)) => return Err(failure(&error, ADDRESS_REFUSED)),
+        Ok(Ok(reply)) => return Err(MailResult::SignInRefused(Some(reply.code()))),
+        Ok(Err(error)) if error.is_permanent() => {
+            return Err(MailResult::SignInRefused(error.status()));
+        }
+        Ok(Err(error)) => return Err(failure(&error, Stage::Address)),
         Err(_elapsed) => return Err(MailResult::TimedOut),
     }
     let sender = exchange(connection.command(Mail::new(Some(address.clone()), vec![]))).await?;
     if !sender.has_code(250) {
-        return Err(ADDRESS_REFUSED);
+        return Err(MailResult::Refused(Stage::Address, Some(sender.code())));
     }
     let recipient = exchange(connection.command(Rcpt::new(address, vec![]))).await?;
     if !(recipient.has_code(250) || recipient.has_code(251) || recipient.has_code(252)) {
-        return Err(ADDRESS_REFUSED);
+        return Err(MailResult::Refused(Stage::Address, Some(recipient.code())));
     }
-    if !exchange(connection.command(Data)).await?.has_code(354) {
-        return Err(ADDRESS_REFUSED);
+    let data = exchange(connection.command(Data)).await?;
+    if !data.has_code(354) {
+        return Err(MailResult::Refused(Stage::Address, Some(data.code())));
     }
     Ok(())
 }
@@ -197,7 +199,7 @@ async fn exchange<T>(command: impl Future<Output = Result<T, Error>>) -> Result<
     timeout(COMMAND, command)
         .await
         .map_err(|_elapsed| MailResult::TimedOut)?
-        .map_err(|error| failure(&error, ADDRESS_REFUSED))
+        .map_err(|error| failure(&error, Stage::Address))
 }
 
 // Lettre asks the iterator for its end after flushing the last body chunk, immediately before
@@ -225,23 +227,22 @@ async fn submit(connection: &mut AsyncSmtpConnection, body: &[u8], stamp: &Stamp
 fn finish(reply: Result<Response, Error>, stamp: &Stamp) -> MailResult {
     match reply {
         Ok(reply) if reply.has_code(250) => MailResult::Delivered,
-        Ok(_) => {
+        Ok(reply) => {
             stamp.release();
-            MESSAGE_REFUSED
+            MailResult::Refused(Stage::Message, Some(reply.code()))
         }
         Err(error) => {
             if error.status().is_some() {
                 stamp.release();
             }
-            failure(&error, MESSAGE_REFUSED)
+            failure(&error, Stage::Message)
         }
     }
 }
 
-fn failure(error: &Error, refused: MailResult) -> MailResult {
+fn failure(error: &Error, stage: Stage) -> MailResult {
     if let Some(status) = error.status() {
-        tracing::debug!(%status, "the outgoing mail server refused an exchange");
-        refused
+        MailResult::Refused(stage, Some(status))
     } else if error.is_timeout() {
         MailResult::TimedOut
     } else {

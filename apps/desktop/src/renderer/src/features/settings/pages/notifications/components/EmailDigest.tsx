@@ -2,7 +2,8 @@ import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSe
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useState, type ReactNode } from "react";
 import {
-  MICROSOFT_MAIL_HOSTS,
+  MAIL_DOMAIN_FILTER_PATTERN,
+  MICROSOFT_MAIL_HOST_PATTERN,
   type AttentionEmailDigestDelivery,
 } from "@ai-sidekicks/contracts/attention";
 import {
@@ -31,6 +32,8 @@ const PERIOD_LABELS: Readonly<Record<EmailDigestPeriod, string>> = {
 };
 
 const DEFAULTS = MACHINE_SETTINGS_DEFAULTS.notifications.emailDigest;
+const DOMAIN_FILTER = new RegExp(MAIL_DOMAIN_FILTER_PATTERN, "gu");
+const MICROSOFT_HOST = new RegExp(MICROSOFT_MAIL_HOST_PATTERN, "u");
 
 /** The service supplies the server directory and the saved mailbox's credential state. */
 export function EmailDigest(props: {
@@ -54,18 +57,13 @@ export function EmailDigest(props: {
     editing?.field === field ? editing.text : String(settings[field] ?? "");
   const sendTo = fieldValue("sendTo").trim();
   const mailServer = fieldValue("mailServer").trim();
-  const domain = sendTo
-    .slice(sendTo.lastIndexOf("@") + 1)
-    .replace(/[^a-zA-Z0-9.-]/g, "")
-    .toLowerCase();
+  const domain = sendTo.replace(DOMAIN_FILTER, "").toLowerCase();
   const known =
     delivery !== undefined && sendTo.includes("@") && delivery.knownMailDomains.includes(domain);
   const needsServer = delivery !== undefined && sendTo.includes("@") && !known;
-  const host = mailServer.toLowerCase().replace(/\.+$/, "");
   const microsoft = known
     ? delivery.microsoftMailDomains.includes(domain)
-    : needsServer &&
-      MICROSOFT_MAIL_HOSTS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+    : needsServer && MICROSOFT_HOST.test(mailServer);
   const {
     mailServer: serverControl,
     port,
@@ -180,6 +178,7 @@ export function EmailDigest(props: {
         {credentials &&
           (microsoft ? (
             <MailAccount
+              bridge={bridge}
               sendTo={sendTo}
               signIn={credentials.signIn}
               refresh={refresh}

@@ -39,12 +39,13 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::types::Value;
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::{
-    AttentionDeliveryChannel, AttentionDeliveryResult, AttentionDeliveryStoreUnavailableCause,
-    AttentionWebAddressState,
+    AttentionDeliveryChannel, AttentionDeliveryOutcome, AttentionDeliveryResult,
+    AttentionDeliveryStoreUnavailableCause, AttentionWebAddressState,
 };
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
@@ -503,7 +504,7 @@ impl WebAddressSender {
         // The retry waits its delay from the moment the try ended, not from when it began.
         let ended_at = self.now().1;
         self.write_own(
-            tried_statements(&due, &attempted_instant, &ended_at, end),
+            tried_statements(&due, attempted_instant, &ended_at, end),
             follow,
         )
         .await?;
@@ -632,6 +633,20 @@ impl InstantJob for WebAddressSender {
     }
 }
 
+impl TryEnd {
+    fn into_outcome(self, at: WireInstant, undelivered: SafeInt<0>) -> AttentionDeliveryOutcome {
+        AttentionDeliveryOutcome {
+            at,
+            result: self.outcome.result,
+            cause: self.cause,
+            stage: None,
+            smtp_code: None,
+            http_status: self.outcome.http_status,
+            undelivered,
+        }
+    }
+}
+
 // How a try whose secrets did not read ended: `storeUnavailable` with the cause, nothing posted.
 fn end_of_unread_secrets(unread: &SecretsReadError) -> TryEnd {
     tracing::info!(
@@ -683,18 +698,14 @@ fn end_of_post(posted: Result<PostOutcome, PostError>) -> TryEnd {
 // counted.
 fn tried_statements(
     due: &DueMessage,
-    attempted_at: &WireInstant,
+    attempted_at: WireInstant,
     ended_at: &WireInstant,
     end: TryEnd,
 ) -> Vec<WriteStatement> {
-    let outcome = end.outcome;
+    let outcome = end.into_outcome(attempted_at, SafeInt::ZERO);
     let mut statements = vec![attempt_outcome_statement(
         AttentionDeliveryChannel::WebAddress,
-        attempted_at,
-        outcome.result,
-        end.cause,
-        outcome.http_status,
-        None,
+        &outcome,
     )];
     let failed_tries =
         usize::try_from(due.attempt_count).expect("an attempt count is never negative");

@@ -6,17 +6,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use lettre::transport::smtp::response::Code as SmtpCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::{
     AttentionDeliveryChannel, AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
     AttentionDeliveryOutcome, AttentionDeliveryRefusalStage, AttentionDeliveryResult,
     AttentionDeliverySecret, AttentionDeliveryStoreUnavailableCause, AttentionDeliveryTestResponse,
-    AttentionEmailDigestDelivery, AttentionMailCredentials, AttentionMailSignIn,
+    AttentionMailCredentials, AttentionMailSignIn,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{EmailDigestSettings, MachineSettings};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::WallClock;
@@ -49,7 +50,7 @@ use crate::attention::read::AttentionReadError;
 
 mod cadence;
 mod lines;
-mod mail_server;
+pub(super) mod mail_server;
 mod message;
 mod microsoft;
 mod smtp;
@@ -115,11 +116,11 @@ pub enum DigestError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MailResult {
     Delivered,
-    Refused(AttentionDeliveryRefusalStage),
+    Refused(AttentionDeliveryRefusalStage, Option<SmtpCode>),
     Unreachable,
     TimedOut,
-    SignInRefused,
-    NotEncrypted,
+    SignInRefused(Option<SmtpCode>),
+    NotEncrypted(Option<SmtpCode>),
     StoreUnavailable(AttentionDeliveryStoreUnavailableCause),
 }
 
@@ -156,23 +157,11 @@ impl EmailDigest {
         tokio::spawn(Arc::clone(self).run(settings, stop))
     }
 
-    /// Returns the directory and last scheduled outcome even if this mailbox cannot be read.
-    /// Fails when the outcome cannot be read from storage.
-    pub async fn delivery(
+    /// Read only the credentials for the mailbox the caller reviewed.
+    pub(super) async fn credentials(
         &self,
         expected: &EmailDigestSettings,
-    ) -> Result<AttentionEmailDigestDelivery, DigestError> {
-        let credentials = self.credentials(expected).await;
-        let (known_mail_domains, microsoft_mail_domains) = mail_server::domains();
-        Ok(AttentionEmailDigestDelivery {
-            credentials,
-            known_mail_domains,
-            microsoft_mail_domains,
-            last_outcome: self.outcome().await?.last_outcome,
-        })
-    }
-
-    async fn credentials(&self, expected: &EmailDigestSettings) -> AttentionMailCredentials {
+    ) -> AttentionMailCredentials {
         let _held = self.secrets.lock().await;
         let Ok(settings) = self.settings().await else {
             return AttentionMailCredentials::SettingsUnavailable {};
@@ -354,14 +343,7 @@ impl EmailDigest {
 
     async fn record(&self, at: WireInstant, result: MailResult) -> Result<(), DigestError> {
         let outcome = result.outcome(at, SafeInt::ZERO);
-        let mut writes = vec![attempt_outcome_statement(
-            CHANNEL,
-            &outcome.at,
-            outcome.result,
-            outcome.cause,
-            None,
-            outcome.stage,
-        )];
+        let mut writes = vec![attempt_outcome_statement(CHANNEL, &outcome)];
         if result != MailResult::Delivered {
             writes.push(undelivered_count_statement(CHANNEL));
         }
@@ -409,29 +391,37 @@ impl From<DigestError> for HandlerError {
 
 impl MailResult {
     fn outcome(self, at: WireInstant, undelivered: SafeInt<0>) -> AttentionDeliveryOutcome {
-        let result = match self {
-            Self::Delivered => AttentionDeliveryResult::Delivered,
-            Self::Refused(_) => AttentionDeliveryResult::Refused,
-            Self::Unreachable => AttentionDeliveryResult::Unreachable,
-            Self::TimedOut => AttentionDeliveryResult::TimedOut,
-            Self::SignInRefused => AttentionDeliveryResult::SignInRefused,
-            Self::NotEncrypted => AttentionDeliveryResult::NotEncrypted,
-            Self::StoreUnavailable(_) => AttentionDeliveryResult::StoreUnavailable,
+        let (result, smtp_code) = match self {
+            Self::Delivered => (AttentionDeliveryResult::Delivered, None),
+            Self::Refused(_, code) => (AttentionDeliveryResult::Refused, code),
+            Self::Unreachable => (AttentionDeliveryResult::Unreachable, None),
+            Self::TimedOut => (AttentionDeliveryResult::TimedOut, None),
+            Self::SignInRefused(code) => (AttentionDeliveryResult::SignInRefused, code),
+            Self::NotEncrypted(code) => (AttentionDeliveryResult::NotEncrypted, code),
+            Self::StoreUnavailable(_) => (AttentionDeliveryResult::StoreUnavailable, None),
         };
+        let stage = if let Self::Refused(stage, _) = self {
+            Some(stage)
+        } else {
+            None
+        };
+        if let Some(status) = smtp_code {
+            tracing::debug!(%status, ?result, ?stage, "the outgoing mail server refused an exchange");
+        }
         AttentionDeliveryOutcome {
             at,
             result,
-            stage: if let Self::Refused(stage) = self {
-                Some(stage)
-            } else {
-                None
-            },
+            stage,
             cause: if let Self::StoreUnavailable(cause) = self {
                 Some(cause)
             } else {
                 None
             },
             http_status: None,
+            smtp_code: smtp_code.map(|code| {
+                BoundedInt::new(i64::from(u16::from(code)))
+                    .expect("SMTP reply codes start with 2, 3, 4 or 5")
+            }),
             undelivered,
         }
     }

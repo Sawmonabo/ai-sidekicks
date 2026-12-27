@@ -6,8 +6,8 @@
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::{
     AttentionDeliveryChannel, AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
-    AttentionDeliverySecret, AttentionWebAddressDelivery, AttentionWebAddressReading,
-    AttentionWebAddressSecretRotateResponse, AttentionWebAddressUpdateResponse,
+    AttentionDeliverySecret, AttentionWebAddressReading, AttentionWebAddressSecretRotateResponse,
+    AttentionWebAddressUpdateResponse,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::web_address::WebAddress;
@@ -161,23 +161,16 @@ impl WebAddressSender {
         Ok(())
     }
 
-    /// Preserve the last outcome even when the keychain cannot be opened. A database read
-    /// failure still prevents the delivery list from being read.
-    pub async fn delivery(&self) -> Result<AttentionWebAddressDelivery, WebAddressCallError> {
-        let held = self.lock_secrets().await;
-        let address = match self.address_host().await {
+    /// Read the address independently of the last attempt and the mail credentials.
+    pub(in crate::attention::delivery) async fn address(&self) -> AttentionWebAddressReading {
+        let _held = self.lock_secrets().await;
+        match self.address_host().await {
             Ok(Some(host)) => AttentionWebAddressReading::Saved { host },
             Ok(None) => AttentionWebAddressReading::Empty {},
             Err(refusal) => AttentionWebAddressReading::Unavailable {
                 cause: refusal.cause(),
             },
-        };
-        drop(held);
-        let outcomes = self.read_outcomes().await?;
-        Ok(AttentionWebAddressDelivery {
-            address,
-            last_outcome: outcomes.web_address.last_outcome,
-        })
+        }
     }
 
     async fn address_host(&self) -> Result<Option<NonEmptyText>, KeychainRefusal> {
@@ -193,7 +186,9 @@ impl WebAddressSender {
     }
 
     /// Both channels' outcome rows.
-    pub(super) async fn read_outcomes(&self) -> Result<DeliveryOutcomes, WebAddressCallError> {
+    pub(in crate::attention::delivery) async fn read_outcomes(
+        &self,
+    ) -> Result<DeliveryOutcomes, WebAddressCallError> {
         self.pool
             .read(ReadLength::Short, |connection| {
                 Ok::<_, WebAddressCallError>(read_delivery_outcomes(connection)?)

@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Deserialize;
-use sidekicks_contracts::attention::{AttentionDeliveryMissing, MICROSOFT_MAIL_HOSTS, MailDomain};
+use sidekicks_contracts::attention::{
+    AttentionDeliveryMissing, MAIL_DOMAIN_FILTER_PATTERN, MICROSOFT_MAIL_HOST_PATTERN, MailDomain,
+};
 use sidekicks_contracts::machine::settings::{EmailDigestSettings, MailboxChange};
 use sidekicks_contracts::wire::integer::Port;
 
@@ -157,7 +160,7 @@ pub(super) fn resolve(
 }
 
 /// The two directory views the page uses while an address is being typed.
-pub(super) fn domains() -> (Vec<MailDomain>, Vec<MailDomain>) {
+pub(in crate::attention::delivery) fn domains() -> (Vec<MailDomain>, Vec<MailDomain>) {
     let microsoft = SERVERS
         .iter()
         .filter(|(_, server)| is_microsoft(&server.host))
@@ -167,24 +170,15 @@ pub(super) fn domains() -> (Vec<MailDomain>, Vec<MailDomain>) {
 }
 
 fn domain_key(address: &str) -> Option<MailDomain> {
-    let domain = address
-        .rsplit_once('@')
-        .map_or(address, |(_, domain)| domain);
-    MailDomain::new(
-        domain
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(*ch, '.' | '-'))
-            .collect::<String>()
-            .to_ascii_lowercase(),
-    )
+    static FILTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(MAIL_DOMAIN_FILTER_PATTERN).expect("the mail domain filter is valid")
+    });
+    MailDomain::new(FILTER.replace_all(address, "").to_ascii_lowercase())
 }
 
 fn is_microsoft(server: &str) -> bool {
-    let host = server.trim_end_matches('.').to_ascii_lowercase();
-    MICROSOFT_MAIL_HOSTS.iter().any(|suffix| {
-        host == *suffix
-            || host
-                .strip_suffix(*suffix)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+    static HOST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(MICROSOFT_MAIL_HOST_PATTERN).expect("the Microsoft mail host pattern is valid")
+    });
+    HOST.is_match(server)
 }

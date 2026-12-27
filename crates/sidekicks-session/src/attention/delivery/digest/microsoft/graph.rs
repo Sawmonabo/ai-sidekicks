@@ -108,18 +108,20 @@ impl EmailDigest {
         Ok(match status {
             StatusCode::UNAUTHORIZED => {
                 self.mark_refused(recipient).await;
-                MailResult::SignInRefused
+                MailResult::SignInRefused(None)
             }
             StatusCode::FORBIDDEN => {
                 if requires_claims(response).await {
                     tracing::info!("the organization's access policy refused the mail request");
                 }
-                MailResult::SignInRefused
+                MailResult::SignInRefused(None)
             }
-            StatusCode::NOT_FOUND => MailResult::Refused(AttentionDeliveryRefusalStage::Address),
+            StatusCode::NOT_FOUND => {
+                MailResult::Refused(AttentionDeliveryRefusalStage::Address, None)
+            }
             StatusCode::TOO_MANY_REQUESTS => MailResult::Unreachable,
             _ if status.is_client_error() => {
-                MailResult::Refused(AttentionDeliveryRefusalStage::Message)
+                MailResult::Refused(AttentionDeliveryRefusalStage::Message, None)
             }
             _ => MailResult::Unreachable,
         })

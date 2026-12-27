@@ -4,17 +4,19 @@ import type { AttentionMailSignIn } from "@ai-sidekicks/contracts/attention";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { SignInAddress } from "#renderer/features/settings/components/SignInAddress.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useMailAccount } from "../hooks/useMailAccount.js";
 
 /** The sign-in field shown in place of a password when Microsoft handles the mail. */
 export function MailAccount(props: {
+  readonly bridge: PlatformBridge;
   readonly sendTo: string;
   readonly signIn: AttentionMailSignIn;
   readonly refresh: () => void;
   readonly disabled?: boolean | undefined;
   readonly onSignOut?: (() => void) | undefined;
 }): React.JSX.Element {
-  const account = useMailAccount(props.sendTo, props.refresh, props.onSignOut);
+  const account = useMailAccount(props.bridge, props.sendTo, props.refresh, props.onSignOut);
   const isPending = account.afterCursor !== undefined;
   const isSignedIn = props.signIn === "signedIn";
   const signInAvailable = !isPending && !isSignedIn && !props.disabled && !account.isBusy;

@@ -27,14 +27,15 @@ use crate::attention::projection::{binding, statement};
 static RECORD_ATTEMPT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO attention_delivery_outcomes
-    (channel, attempted_at, result, cause, http_status, undelivered, stage)
-  VALUES (@channel, @attempted_at, @result, @cause, @http_status, 0, @stage)
+    (channel, attempted_at, result, cause, http_status, undelivered, stage, smtp_code)
+  VALUES (@channel, @attempted_at, @result, @cause, @http_status, 0, @stage, @smtp_code)
   ON CONFLICT (channel) DO UPDATE SET
     attempted_at = excluded.attempted_at,
     result = excluded.result,
     cause = excluded.cause,
     stage = excluded.stage,
     http_status = excluded.http_status,
+    smtp_code = excluded.smtp_code,
     undelivered = CASE WHEN excluded.result = '{delivered}' THEN 0 ELSE undelivered END",
         delivered = <&'static str>::from(AttentionDeliveryResult::Delivered),
     )
@@ -48,7 +49,7 @@ const COUNT_UNDELIVERED_SQL: &str =
 const REMOVE_OUTCOME_SQL: &str = "DELETE FROM attention_delivery_outcomes WHERE channel = @channel";
 
 const READ_OUTCOMES_SQL: &str =
-    "SELECT channel, attempted_at, result, cause, http_status, undelivered, stage
+    "SELECT channel, attempted_at, result, cause, http_status, undelivered, stage, smtp_code
   FROM attention_delivery_outcomes";
 
 /// The outcome table's schema part, one row per channel.
@@ -59,6 +60,8 @@ pub(crate) fn delivery_outcome_schema_part() -> SchemaPart {
     let stages = sql_list_of_every::<AttentionDeliveryRefusalStage>();
     let email = <&'static str>::from(AttentionDeliveryChannel::EmailDigest);
     let refused = <&'static str>::from(AttentionDeliveryResult::Refused);
+    let sign_in_refused = <&'static str>::from(AttentionDeliveryResult::SignInRefused);
+    let not_encrypted = <&'static str>::from(AttentionDeliveryResult::NotEncrypted);
     let store_unavailable = <&'static str>::from(AttentionDeliveryResult::StoreUnavailable);
     SchemaPart::new(
         "attention_delivery_outcomes",
@@ -73,9 +76,13 @@ CREATE TABLE attention_delivery_outcomes (
   cause         TEXT CHECK(cause IN ({causes})),
   stage         TEXT CHECK(stage IN ({stages})),
   http_status   INTEGER CHECK(http_status BETWEEN 100 AND 599),
+  smtp_code     INTEGER CHECK(smtp_code BETWEEN 200 AND 599),
   undelivered   INTEGER NOT NULL DEFAULT 0 CHECK(undelivered >= 0),
   CHECK((attempted_at IS NULL) = (result IS NULL)),
   CHECK((channel = '{email}' AND result IS '{refused}') = (stage IS NOT NULL)),
+  CHECK(http_status IS NULL OR channel <> '{email}'),
+  CHECK(smtp_code IS NULL OR (channel = '{email}' AND result IS NOT NULL AND
+    result IN ('{refused}', '{sign_in_refused}', '{not_encrypted}'))),
   CHECK((result IS '{store_unavailable}') = (cause IS NOT NULL))
 ) STRICT;
 "
@@ -83,40 +90,43 @@ CREATE TABLE attention_delivery_outcomes (
     )
 }
 
-/// The write of `channel`'s attempt at `attempted_at`: how it ended, why the secret could not be
-/// used on a `storeUnavailable` one, and the address's HTTP status, if it answered; a delivery
-/// also clears the count of messages given up on.
+/// Records the attempt. The database owns the undelivered count and resets it on delivery.
 pub(crate) fn attempt_outcome_statement(
     channel: AttentionDeliveryChannel,
-    attempted_at: &WireInstant,
-    result: AttentionDeliveryResult,
-    cause: Option<AttentionDeliveryStoreUnavailableCause>,
-    http_status: Option<BoundedInt<100, 599>>,
-    stage: Option<AttentionDeliveryRefusalStage>,
+    outcome: &AttentionDeliveryOutcome,
 ) -> WriteStatement {
     statement(
         &RECORD_ATTEMPT_SQL,
         vec![
             channel_binding(channel),
-            binding(
-                "@attempted_at",
-                Value::Text(attempted_at.as_str().to_owned()),
-            ),
+            binding("@attempted_at", Value::Text(outcome.at.as_str().to_owned())),
             binding(
                 "@result",
-                Value::Text(<&'static str>::from(result).to_owned()),
+                Value::Text(<&'static str>::from(outcome.result).to_owned()),
             ),
             binding(
                 "@cause",
-                Value::from(cause.map(|cause| <&'static str>::from(cause).to_owned())),
+                Value::from(
+                    outcome
+                        .cause
+                        .map(|cause| <&'static str>::from(cause).to_owned()),
+                ),
             ),
             binding(
                 "@stage",
-                Value::from(stage.map(|stage| <&'static str>::from(stage).to_owned())),
+                Value::from(
+                    outcome
+                        .stage
+                        .map(|stage| <&'static str>::from(stage).to_owned()),
+                ),
             ),
             binding(
                 "@http_status",
-                Value::from(http_status.map(BoundedInt::get)),
+                Value::from(outcome.http_status.map(BoundedInt::get)),
+            ),
+            binding(
+                "@smtp_code",
+                Value::from(outcome.smtp_code.map(BoundedInt::get)),
             ),
         ],
     )
@@ -182,23 +192,15 @@ fn channel_outcome_of_row(
     let attempted_at: Option<WireInstant> = optional_text_column(row, 1, WireInstant::try_from)?;
     let last_outcome = match attempted_at {
         None => None,
-        Some(at) => {
-            let http_status = match row.get::<_, Option<i64>>(4)? {
-                None => None,
-                Some(status) => Some(
-                    BoundedInt::new(status)
-                        .ok_or(rusqlite::Error::IntegralValueOutOfRange(4, status))?,
-                ),
-            };
-            Some(AttentionDeliveryOutcome {
-                at,
-                result: text_column(row, 2, closed_word)?,
-                cause: optional_text_column(row, 3, closed_word)?,
-                stage: optional_text_column(row, 6, closed_word)?,
-                http_status,
-                undelivered,
-            })
-        }
+        Some(at) => Some(AttentionDeliveryOutcome {
+            at,
+            result: text_column(row, 2, closed_word)?,
+            cause: optional_text_column(row, 3, closed_word)?,
+            stage: optional_text_column(row, 6, closed_word)?,
+            http_status: reply_code(row, 4)?,
+            smtp_code: reply_code(row, 7)?,
+            undelivered,
+        }),
     };
     Ok((
         channel,
@@ -207,6 +209,17 @@ fn channel_outcome_of_row(
             undelivered,
         },
     ))
+}
+
+fn reply_code<const MIN: i64, const MAX: i64>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<BoundedInt<MIN, MAX>>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|code| {
+            BoundedInt::new(code).ok_or(rusqlite::Error::IntegralValueOutOfRange(index, code))
+        })
+        .transpose()
 }
 
 fn channel_binding(channel: AttentionDeliveryChannel) -> (std::borrow::Cow<'static, str>, Value) {

@@ -8,17 +8,17 @@ import { SESSION_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 
 /** The browser handoff and its completion belong to the address the person signed in for. */
 export function useMailAccount(
+  bridge: PlatformBridge,
   sendTo: string,
   refresh: () => void,
   onSignOut: (() => void) | undefined,
 ): MailAccount {
-  const bridge = usePlatformBridge();
   const refreshRef = useLatestRef(refresh);
   const { value, publish } = useSubjectScopedState<Attempt>(bridge, sendTo, () => ({}));
   const { afterCursor } = value;

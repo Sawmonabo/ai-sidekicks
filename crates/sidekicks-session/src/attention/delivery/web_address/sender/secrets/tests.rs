@@ -11,12 +11,13 @@ use rusqlite::OptionalExtension as _;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use sidekicks_contracts::attention::{
-    AttentionDeliveryChannel, AttentionDeliveryResult, AttentionDeliverySecret,
-    AttentionWebAddressReading,
+    AttentionDeliveryChannel, AttentionDeliveryOutcome, AttentionDeliveryResult,
+    AttentionDeliverySecret, AttentionWebAddressReading,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::CredentialStore;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
@@ -91,13 +92,20 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
 
     let entry = fixture.queue_message().await;
 
-    let listed = fixture.sender.delivery().await.expect("the list reads");
-    let AttentionWebAddressReading::Saved { host } = listed.address else {
+    let AttentionWebAddressReading::Saved { host } = fixture.sender.address().await else {
         panic!("the saved address is present");
     };
     assert_eq!(host.as_str(), "https://ntfy.sh");
+    let outcomes = fixture
+        .sender
+        .read_outcomes()
+        .await
+        .expect("the list reads");
     assert_eq!(
-        listed.last_outcome.map(|outcome| outcome.result),
+        outcomes
+            .web_address
+            .last_outcome
+            .map(|outcome| outcome.result),
         Some(AttentionDeliveryResult::Refused)
     );
     assert!(
@@ -147,12 +155,10 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
         "the rows go first"
     );
     assert!(
-        fixture
-            .sender
-            .delivery()
-            .await
-            .expect("the list reads")
-            .saved,
+        matches!(
+            fixture.sender.address().await,
+            AttentionWebAddressReading::Saved { .. }
+        ),
         "the address stays saved"
     );
 
@@ -184,8 +190,10 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
         fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
         0
     );
-    let listed = fixture.sender.delivery().await.expect("the list reads");
-    assert_eq!(listed.address, AttentionWebAddressReading::Empty {});
+    assert_eq!(
+        fixture.sender.address().await,
+        AttentionWebAddressReading::Empty {}
+    );
 }
 
 /// A keychain in memory that yields once in each write, so two calls interleave, and refuses the
@@ -373,12 +381,16 @@ impl Fixture {
                 statement(&MACHINE_VERSION_BUMP_SQL, Vec::new()),
                 attempt_outcome_statement(
                     AttentionDeliveryChannel::WebAddress,
-                    &WireInstant::try_from("2026-10-29T09:00:00.000Z".to_owned())
-                        .expect("an instant"),
-                    AttentionDeliveryResult::Refused,
-                    None,
-                    None,
-                    None,
+                    &AttentionDeliveryOutcome {
+                        at: WireInstant::try_from("2026-10-29T09:00:00.000Z".to_owned())
+                            .expect("an instant"),
+                        result: AttentionDeliveryResult::Refused,
+                        cause: None,
+                        stage: None,
+                        http_status: None,
+                        smtp_code: None,
+                        undelivered: SafeInt::ZERO,
+                    },
                 ),
             ])
             .await

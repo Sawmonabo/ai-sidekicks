@@ -54,8 +54,13 @@ ts_constants! {
     pub const ATTENTION_ID_MAX_LEN: usize = 256;
     /// The longest mail password or web address the daemon accepts.
     pub const ATTENTION_DELIVERY_SECRET_MAX_LEN: usize = 8192;
-    /// Domains whose outgoing service requires Microsoft sign-in.
-    pub const MICROSOFT_MAIL_HOSTS: [&str; 3] = ["office365.com", "outlook.com", "hotmail.com"];
+    /// Remove the prefix through the last @ and non-directory characters before lowercasing.
+    pub const MAIL_DOMAIN_FILTER_PATTERN: &str = r"^[\s\S]*@|[^a-zA-Z0-9.-]";
+    /// Microsoft mail hosts and subdomains, with ASCII case and optional trailing dots.
+    pub const MICROSOFT_MAIL_HOST_PATTERN: &str = concat!(
+        r"(?:^|\.)(?:[Oo][Ff][Ff][Ii][Cc][Ee]365|[Oo][Uu][Tt][Ll][Oo][Oo][Kk]|",
+        r"[Hh][Oo][Tt][Mm][Aa][Ii][Ll])\.[Cc][Oo][Mm]\.*$"
+    );
     /// Every attention trigger; a client never invents one.
     ATTENTION_TRIGGERS = AttentionTrigger::VARIANTS;
     /// Every attention severity.

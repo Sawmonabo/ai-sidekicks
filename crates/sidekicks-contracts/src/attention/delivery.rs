@@ -141,6 +141,13 @@ impl From<KeychainRefusalCause> for AttentionDeliveryStoreUnavailableCause {
     if outcome.stage.is_some() && outcome.result != AttentionDeliveryResult::Refused {
         return Err(garde::Error::new("only a refused email carries a stage"));
     }
+    let mail_refusal = outcome.stage.is_some() || matches!(
+        outcome.result,
+        AttentionDeliveryResult::SignInRefused | AttentionDeliveryResult::NotEncrypted
+    );
+    if outcome.smtp_code.is_some() && (outcome.http_status.is_some() || !mail_refusal) {
+        return Err(garde::Error::new("only a mail server refusal carries an SMTP code"));
+    }
     if outcome.cause.is_some() == (outcome.result == AttentionDeliveryResult::StoreUnavailable) {
         Ok(())
     } else {
@@ -151,6 +158,18 @@ impl From<KeychainRefusalCause> for AttentionDeliveryStoreUnavailableCause {
     "allOf" = [{
         "if": { "type": "object", "properties": { "stage": true }, "required": ["stage"] },
         "then": { "type": "object", "properties": { "result": { "const": "refused" } } }
+    }, {
+        "if": { "type": "object", "properties": { "smtpCode": true }, "required": ["smtpCode"] },
+        "then": {
+            "type": "object",
+            "properties": { "httpStatus": { "type": "null" } },
+            "anyOf": [
+                { "type": "object", "properties": { "stage": true }, "required": ["stage"] },
+                { "type": "object", "properties": {
+                    "result": { "enum": ["signInRefused", "notEncrypted"] }
+                } }
+            ]
+        }
     }],
     "if" = {
         "type": "object",
@@ -182,6 +201,14 @@ pub struct AttentionDeliveryOutcome {
     )]
     #[schemars(with = "AttentionDeliveryRefusalStage")]
     pub stage: Option<AttentionDeliveryRefusalStage>,
+    /// The rejected SMTP exchange's three-digit reply, without the server's text.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedInt<200, 599>")]
+    pub smtp_code: Option<BoundedInt<200, 599>>,
     /// The address's HTTP status, or `null`.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<BoundedInt<100, 599>>")]
@@ -207,14 +234,19 @@ pub enum AttentionWebAddressReading {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 #[garde(custom(|delivery: &Self, (): &()| {
-    if delivery.last_outcome.as_ref().is_some_and(|outcome| outcome.stage.is_some()) {
-        return Err(garde::Error::new("web addresses never carry a mail stage"));
+    if delivery.last_outcome.as_ref().is_some_and(|outcome|
+        outcome.stage.is_some() || outcome.smtp_code.is_some()) {
+        return Err(garde::Error::new("web addresses never carry a mail stage or SMTP code"));
     }
     Ok(())
 }))]
 #[schemars(extend(
     "allOf" = [{ "type": "object", "properties": { "lastOutcome": {
-        "not": { "type": "object", "properties": { "stage": true }, "required": ["stage"] }
+        "not": {
+            "type": "object",
+            "properties": { "stage": true, "smtpCode": true },
+            "anyOf": [{ "required": ["stage"] }, { "required": ["smtpCode"] }]
+        }
     } } }],
 ))]
 pub struct AttentionWebAddressDelivery {
