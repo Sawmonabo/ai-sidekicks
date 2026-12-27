@@ -111,10 +111,9 @@ pub(crate) async fn export_definition(
 /// time. Fails if the store cannot be read or the folder or a file cannot be written.
 pub fn export_library(
     reader: &Connection,
-    folder: &Path,
     stop: &CancellationToken,
+    mut write: impl FnMut(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), PortError> {
-    std::fs::create_dir(folder)?;
     let mut statement = reader
         .prepare("SELECT id FROM workflow_definitions WHERE deleted_at IS NULL ORDER BY id")?;
     let mut rows = statement.query([])?;
@@ -128,7 +127,10 @@ pub fn export_library(
             version: None,
         };
         let file = VersionFile::read(reader, &request, true)?;
-        file.write(&folder.join(format!("{definition_id}.json")))?;
+        write(
+            Path::new(&format!("{definition_id}.json")),
+            file.bytes.as_bytes(),
+        )?;
     }
     Ok(())
 }

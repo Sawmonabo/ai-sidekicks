@@ -117,6 +117,7 @@ fn follow_progress(
 
 fn start_refusal(refusal: DataExportStartRefusal, destination: FilesystemPath) -> HandlerError {
     match refusal {
+        DataExportStartRefusal::Erasing => erase_refusal(DataEraseRefusal::Running),
         DataExportStartRefusal::AlreadyRunning(job_id) => DomainError::new(
             "Another export is running. Follow it, or start again once it ends.",
             RefusalCode::DaemonDataExportAlreadyRunning,
@@ -141,7 +142,7 @@ fn start_refusal(refusal: DataExportStartRefusal, destination: FilesystemPath) -
 
 fn unknown_export() -> HandlerError {
     DomainError::new(
-        "That export is not one this service is running or ran since it started.",
+        "This service has no progress for that export.",
         RefusalCode::DaemonDataExportNotFound,
     )
     .into()
@@ -159,8 +160,14 @@ fn erase_failure(failure: DataEraseFailure) -> HandlerError {
 
 fn erase_refusal(refusal: DataEraseRefusal) -> HandlerError {
     match refusal {
+        DataEraseRefusal::Exporting(job_id) => DomainError::new(
+            "An export is running. Wait for it to finish or cancel it before erasing data.",
+            RefusalCode::DaemonDataExportAlreadyRunning,
+        )
+        .with_detail(DaemonDataExportAlreadyRunningDetails { job_id })
+        .into(),
         DataEraseRefusal::Running => DomainError::new(
-            "An erase is already running; nothing new starts.",
+            "An erase is already running.",
             RefusalCode::DaemonDataEraseRunning,
         )
         .into(),
@@ -244,7 +251,8 @@ mod tests {
             payloads: Arc::new(
                 PayloadStore::new(data.join("objects")).expect("the payload store opens"),
             ),
-            data_folder: data.clone(),
+            data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&data)
+                .expect("the test folder opens"),
         }));
         fs::write(
             data.join(SECRETS_PLACE_RECORD_FILE_NAME),
@@ -268,6 +276,7 @@ mod tests {
             Arc::clone(&has_erase_acted),
         );
         let erase = Arc::new(DataErase::new(DataEraseDeps {
+            jobs: Arc::clone(&exports.jobs),
             spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
                 .expect("spawner"),
             data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&data)

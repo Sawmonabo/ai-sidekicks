@@ -17,12 +17,11 @@
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::daemon::data::{
-    DaemonDataEraseResponse, DataEraseAccountFailure, DataEraseSignOutFailure,
+    DaemonDataEraseResponse, DataEraseAccountFailure, DataEraseSignOutFailure, DataExportJobId,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_platforms::Spawner;
@@ -38,6 +37,7 @@ use sidekicks_session::checkpoints::store::shadows::{
 };
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderRemoval;
 use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::data_folder::lock::DataFolderLock;
@@ -48,6 +48,7 @@ use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
 
+use super::export::{ExportJobs, wait_for_export_cleanup};
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::daemon::wsl::offline::{OfflineRuntimes, remove_installations};
 
@@ -70,6 +71,8 @@ type ResumeSignIns = Box<dyn FnOnce() + Send>;
 
 /// What the erase acts on.
 pub(crate) struct DataEraseDeps {
+    /// Admission shared with the running service's exports.
+    pub(crate) jobs: Arc<Mutex<ExportJobs>>,
     /// The running daemon's distribution channels.
     pub(crate) spawner: Spawner,
     /// The data folder.
@@ -99,6 +102,9 @@ pub(crate) struct DataEraseDeps {
 /// Why an erase did not start; nothing was erased by this call.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DataEraseRefusal {
+    /// An export is still reading the store.
+    #[error("an export is running")]
+    Exporting(DataExportJobId),
     /// An erase already runs, and erases everything.
     #[error("an erase is already running")]
     Running,
@@ -185,9 +191,34 @@ pub(crate) struct VolumeFolderLeft {
 /// The erase of everything the service keeps.
 pub(crate) struct DataErase {
     deps: DataEraseDeps,
-    is_running: AtomicBool,
     // Keep admission closed even if stopping fails after the caller has its answer.
     captures: OnceLock<KeyWriteHold<'static, PathBuf>>,
+}
+
+// Before the erase's answer, cancellation, refusal and unwinding must
+// all reopen admission. After that answer the service is shutting down.
+struct EraseHold(Option<Arc<Mutex<ExportJobs>>>);
+
+impl EraseHold {
+    fn acquire(jobs: &Arc<Mutex<ExportJobs>>) -> Result<Self, DataEraseRefusal> {
+        let mut state = lock(jobs);
+        if let Some(job) = state.running {
+            return Err(DataEraseRefusal::Exporting(job));
+        }
+        if state.erasing {
+            return Err(DataEraseRefusal::Running);
+        }
+        state.erasing = true;
+        Ok(Self(Some(Arc::clone(jobs))))
+    }
+}
+
+impl Drop for EraseHold {
+    fn drop(&mut self) {
+        if let Some(jobs) = &self.0 {
+            lock(jobs).erasing = false;
+        }
+    }
 }
 
 impl DataErase {
@@ -195,7 +226,6 @@ impl DataErase {
     pub(crate) fn new(deps: DataEraseDeps) -> Self {
         Self {
             deps,
-            is_running: AtomicBool::new(false),
             captures: OnceLock::new(),
         }
     }
@@ -204,7 +234,8 @@ impl DataErase {
     /// which signs every account out, removes the sessions' folders on other volumes and answers
     /// naming each account failure and each folder left, so the reply is written while the
     /// erase stops the work; a locked store raises its unlock prompt while the person is at the
-    /// screen. Fails with [`DataEraseRefusal::Running`] while an erase runs, and with
+    /// screen. Fails with [`DataEraseRefusal::Exporting`] while an export reads this store,
+    /// with [`DataEraseRefusal::Running`] while an erase runs, and with
     /// [`DataEraseRefusal::Keychain`] when the store is locked or cannot be used; this call then
     /// starts nothing. [`DataEraseFailure::AccountsBusy`] leaves the inventory untouched
     /// when account changes outlast their deadline. [`DataEraseFailure::CapturesBusy`]
@@ -215,9 +246,15 @@ impl DataErase {
     pub(crate) async fn begin(
         self: &Arc<Self>,
     ) -> Result<DaemonDataEraseResponse, DataEraseFailure> {
-        if self.is_running.load(Ordering::Acquire) {
-            return Err(DataEraseRefusal::Running.into());
-        }
+        let hold = EraseHold::acquire(&self.deps.jobs)?;
+        tokio::time::timeout(
+            DAEMON_STOP_DRAIN_BOUND,
+            wait_for_export_cleanup(&self.deps.data_folder),
+        )
+        .await
+        .map_err(|elapsed| {
+            DataEraseFailure::Storage(io::Error::new(io::ErrorKind::TimedOut, elapsed))
+        })?;
         self.deps
             .data_folder
             .verify()
@@ -227,19 +264,10 @@ impl DataErase {
             .check_for_erase()
             .await
             .map_err(DataEraseRefusal::from)?;
-        // Two erases sent together may both pass the check; only the first to get here starts.
-        if self.is_running.swap(true, Ordering::AcqRel) {
-            return Err(DataEraseRefusal::Running.into());
-        }
         let (answer, answered) = oneshot::channel();
         let erase = Arc::clone(self);
-        tokio::spawn(async move { erase.erase(answer).await });
-        // The erase answers before it stops anything, so one that ended without answering
-        // erased at most some folders on other volumes, and the next may run.
-        answered.await.map_err(|_ended| {
-            self.is_running.store(false, Ordering::Release);
-            DataEraseFailure::Ended
-        })?
+        tokio::spawn(async move { erase.erase(answer, hold).await });
+        answered.await.map_err(|_ended| DataEraseFailure::Ended)?
     }
 
     // No capture is refused while account changes settle. A capture may start
@@ -269,11 +297,11 @@ impl DataErase {
     }
 
     fn refuse(
-        &self,
+        hold: EraseHold,
         answer: oneshot::Sender<Result<DaemonDataEraseResponse, DataEraseFailure>>,
         failure: DataEraseFailure,
     ) {
-        self.is_running.store(false, Ordering::Release);
+        drop(hold);
         if let Err(Err(failure)) = answer.send(Err(failure)) {
             tracing::warn!(
                 error = &failure as &dyn Error,
@@ -287,17 +315,18 @@ impl DataErase {
     async fn erase(
         &self,
         answer: oneshot::Sender<Result<DaemonDataEraseResponse, DataEraseFailure>>,
+        mut hold: EraseHold,
     ) {
         if let Err(error) = storage::prepare(&self.deps.data_folder).await {
-            return self.refuse(answer, DataEraseFailure::Storage(error));
+            return Self::refuse(hold, answer, DataEraseFailure::Storage(error));
         }
         let captures = match self.close_admission().await {
             Ok(captures) => captures,
-            Err(error) => return self.refuse(answer, error),
+            Err(error) => return Self::refuse(hold, answer, error),
         };
         let mut response = self.sign_out_accounts().await;
         if let Err(error) = self.deps.data_folder.verify() {
-            return self.refuse(answer, DataEraseFailure::Storage(error));
+            return Self::refuse(hold, answer, DataEraseFailure::Storage(error));
         }
         (self.deps.revoke_hosted_account)().await;
         match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
@@ -327,9 +356,10 @@ impl DataErase {
             }
         }
         if let Err(error) = self.deps.data_folder.verify() {
-            return self.refuse(answer, DataEraseFailure::Storage(error));
+            return Self::refuse(hold, answer, DataEraseFailure::Storage(error));
         }
         self.captures.get_or_init(|| captures);
+        hold.0 = None;
         if answer.send(Ok(response)).is_err() {
             tracing::info!("the erase's caller left before its answer; the erase goes on");
         }

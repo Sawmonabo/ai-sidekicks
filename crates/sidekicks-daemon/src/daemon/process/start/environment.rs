@@ -74,17 +74,19 @@ impl DaemonProcess {
         prepare_run_folder(run_folder).await?;
         // Under the data folder's lock and before the socket binds, so no export runs meanwhile;
         // the folder is renamed aside here and removed once the socket serves.
-        let cut_short_export = set_aside_cut_short_export(&data_folder).await;
+        let root = self
+            .data_folder_lock
+            .as_ref()
+            .expect("the data folder is locked before preparing the environment")
+            .root();
+        let cut_short_export = set_aside_cut_short_export(root).await;
         let session_token = mint_session_token().map_err(DaemonStartError::SessionToken)?;
         self.crash_monitor = Some(CrashMonitor::start(
             &self.spawner,
             daemon_program,
             run_folder.folder_path.clone(),
             home_folder,
-            self.data_folder_lock
-                .as_ref()
-                .expect("the data folder is locked before preparing the environment")
-                .root(),
+            root,
         ));
         let shell_lines = Arc::new(ShellLineReadingBound::new(
             read_command_argument_limit().map_err(DaemonStartError::CommandArgumentLimit)?,

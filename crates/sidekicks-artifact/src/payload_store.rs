@@ -232,40 +232,81 @@ impl PayloadStore {
         size: SafeInt<0>,
     ) -> Result<String, ArtifactError> {
         let root = self.objects_folder.clone();
-        let path = self.object_path_of(content_hash);
         let expected = content_hash.clone();
         run_blocking(move || {
-            let folder = path.parent().expect("each payload has a fan-out folder");
-            let parent = HeldFolder::open_stored(&root, folder)?;
-            let (file, facts) = parent
-                .open_isolated_file(folder, Path::new(expected.hex()))?
-                .ok_or(io::ErrorKind::NotFound)?;
-            if facts.size != size.get() {
-                return Err(changed_payload());
+            let mut bytes = Vec::new();
+            if !copy_verified(&root, &expected, size.get(), &mut bytes)? {
+                return Err(io::ErrorKind::NotFound.into());
             }
-            // One byte beyond the manifest catches growth after the handle was checked.
-            let mut text = String::new();
-            let count = file.take(size.get() + 1).read_to_string(&mut text)?;
-            if u64::try_from(count).ok() != Some(size.get())
-                || ContentHash::of_sha256(&Sha256::digest(text.as_bytes())) != expected
-            {
-                return Err(changed_payload());
-            }
-            Ok(text)
+            String::from_utf8(bytes).map_err(|_| changed_payload())
         })
         .await?
         .map_err(ArtifactError::from)
     }
 
+    /// Stream a stored payload into an unpublished destination. Return false
+    /// only if the stored object was absent. Fail on any
+    /// changed size, digest, redirection or shared file. The caller must discard
+    /// incomplete output on error. Blocks on the file system.
+    pub fn copy_verified(
+        &self,
+        content_hash: &ContentHash,
+        size: u64,
+        output: &mut impl io::Write,
+    ) -> io::Result<bool> {
+        copy_verified(&self.objects_folder, content_hash, size, output)
+    }
+
     /// Where the payload stored under `content_hash` sits, `sha256/ab/abcd…` under the store's
     /// folder: the first two hex digits fan the payloads out over 256 folders.
     pub fn object_path_of(&self, content_hash: &ContentHash) -> PathBuf {
-        let hex = content_hash.hex();
-        self.objects_folder
-            .join(CONTENT_HASH_ALGORITHM)
-            .join(&hex[..2])
-            .join(hex)
+        object_path(&self.objects_folder, content_hash)
     }
+}
+
+fn object_path(root: &Path, hash: &ContentHash) -> PathBuf {
+    let hex = hash.hex();
+    root.join(CONTENT_HASH_ALGORITHM).join(&hex[..2]).join(hex)
+}
+
+fn copy_verified(
+    root: &Path,
+    expected: &ContentHash,
+    size: u64,
+    output: &mut impl io::Write,
+) -> io::Result<bool> {
+    let path = object_path(root, expected);
+    let folder = path.parent().expect("each payload has a fan-out folder");
+    let parent = match HeldFolder::open_stored(root, folder) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some((file, facts)) = parent.open_isolated_file(folder, Path::new(expected.hex()))? else {
+        return Ok(false);
+    };
+    if facts.size != size {
+        return Err(changed_payload());
+    }
+    let mut input = file.take(size.checked_add(1).ok_or_else(changed_payload)?);
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    let mut remaining = size;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(count as u64)
+            .ok_or_else(changed_payload)?;
+        hash.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+    }
+    if remaining != 0 || ContentHash::of_sha256(&hash.finalize()) != *expected {
+        return Err(changed_payload());
+    }
+    Ok(true)
 }
 
 fn changed_payload() -> io::Error {

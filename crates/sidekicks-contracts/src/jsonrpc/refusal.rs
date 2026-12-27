@@ -229,16 +229,15 @@ refusal_codes! {
     DaemonBackupFolderRefused = "daemon.backup.folderRefused" (FailedPrecondition, 409);
     /// Offline restore found no matching backup and changed nothing.
     DaemonBackupNotFound = "daemon.backup.notFound" (NotFound, 404);
-    /// `daemon.data.erase` while an erase runs; nothing new starts, since the running one erases
-    /// everything.
+    /// An erase or export start while an erase holds the store.
     DaemonDataEraseRunning = "daemon.data.eraseRunning" (FailedPrecondition, 409);
     /// `daemon.data.erase` refused before its answer, so nothing was erased: the keychain the erase
     /// must empty is locked or cannot be used. `data.fields.cause` is `locked` (drawn `Unlock the
     /// keychain, then try again.`) or `unavailable` (drawn `The keychain cannot be used right now.
     /// Nothing was erased.`).
     DaemonDataStoreUnavailable = "daemon.data.storeUnavailable" (Unavailable, 503);
-    /// `daemon.dataExport.start` while another export runs; `data.fields.jobId` names the running
-    /// one, whose progress the caller can follow instead.
+    /// An export or erase start while an export runs. `data.fields.jobId` names the job
+    /// the caller can follow or cancel.
     DaemonDataExportAlreadyRunning = "daemon.dataExport.alreadyRunning" (FailedPrecondition, 409);
     /// `daemon.dataExport.start` named a folder that already exists; an export writes only into a
     /// new folder.
@@ -248,8 +247,8 @@ refusal_codes! {
     /// writable. `data.fields.path` names the folder.
     DaemonDataExportDestinationNotWritable = "daemon.dataExport.destination.notWritable"
         (PermissionDenied, 403);
-    /// `daemon.dataExport.subscribe` or `daemon.dataExport.cancel` named a job this service does
-    /// not know: never started, or started before the service last restarted.
+    /// An export subscription or cancellation named a job outside the two latest jobs
+    /// started since the service last restarted.
     DaemonDataExportNotFound = "daemon.dataExport.notFound" (NotFound, 404);
     /// The daemon program's erase or restore mode found the data folder held, by a running service
     /// among others, so it changed nothing; it answers on its standard output, not the socket.

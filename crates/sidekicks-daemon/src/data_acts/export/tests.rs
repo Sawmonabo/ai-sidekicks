@@ -15,12 +15,14 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_session::transcript::test_log::TranscriptTestLog;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::events::session::read::HYDRATED_PAGE_TEXT_BYTES;
 use sidekicks_workspace::test_rows::insert_held_managed_mount;
 use tokio::sync::watch;
 
+use super::files::ExportFolder;
 use super::unfinished::{
     RUNNING_EXPORT_RECORD_FILE_NAME, UNFINISHED_MARKER_FILE_NAME, record_running_export,
     set_aside_cut_short_export,
@@ -79,7 +81,7 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
         )),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         payloads,
-        data_folder: store_folder.path().to_path_buf(),
+        data_folder: RemovalRoot::open(store_folder.path()).expect("the test folder opens"),
     });
     let outside = tempfile::tempdir().expect("the person's folder is made");
     let destination = outside.path().join("sidekicks-export");
@@ -361,11 +363,12 @@ async fn a_start_removes_a_cut_short_export_only_while_its_marker_is_in_it(
     let data_folder = tempfile::tempdir().expect("the data folder is made");
     let outside = tempfile::tempdir().expect("the person's folder is made");
     let destination = outside.path().join("sidekicks-export");
-    fs::create_dir(&destination).expect("the export's folder is made");
+    let folder = ExportFolder::create(&destination).expect("the export's folder is made");
+    let root = RemovalRoot::open(data_folder.path()).expect("the test folder opens");
     fs::write(destination.join("notes.txt"), "the person's own words")
         .expect("a file is written in the folder");
     let job_id = DataExportJobId::try_from(mint_uuid_v7()).expect("a minted UUID is a job id");
-    record_running_export(data_folder.path(), &destination, job_id)
+    record_running_export(&root, &folder, job_id)
         .await
         .expect("the export is recorded");
     if !is_marked {
@@ -373,7 +376,7 @@ async fn a_start_removes_a_cut_short_export_only_while_its_marker_is_in_it(
             .expect("the marker is removed");
     }
 
-    let set_aside = set_aside_cut_short_export(data_folder.path()).await;
+    let set_aside = set_aside_cut_short_export(&root).await;
     let is_name_free = !destination.exists();
     if let Some(set_aside) = set_aside {
         set_aside.remove().await;
@@ -495,7 +498,7 @@ fn exports_of(log: &TranscriptTestLog, store_folder: &Path) -> DataExports {
         payloads: Arc::new(
             PayloadStore::new(store_folder.join("objects")).expect("the payload store opens"),
         ),
-        data_folder: store_folder.to_path_buf(),
+        data_folder: RemovalRoot::open(store_folder).expect("the test folder opens"),
     })
 }
 

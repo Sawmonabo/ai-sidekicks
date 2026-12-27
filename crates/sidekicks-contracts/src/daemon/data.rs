@@ -255,6 +255,7 @@ methods! {
             result: DaemonDataExportStartResponse,
             refusals: [
                 DaemonDataExportAlreadyRunning,
+                DaemonDataEraseRunning,
                 DaemonDataExportDestinationAlreadyExists,
                 DaemonDataExportDestinationNotWritable,
             ],
@@ -279,7 +280,7 @@ methods! {
             mutating: true,
             params: EmptyPayload,
             result: DaemonDataEraseResponse,
-            refusals: [DaemonDataStoreUnavailable, DaemonDataEraseRunning],
+            refusals: [DaemonDataStoreUnavailable, DaemonDataEraseRunning, DaemonDataExportAlreadyRunning],
         },
     ];
 }

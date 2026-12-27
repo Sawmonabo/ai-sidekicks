@@ -40,9 +40,10 @@ use crate::errors::AgentDefinitionRefusal;
 /// distinguishes definitions with the same name in different projects and distributions.
 pub async fn export_library(
     pool: &DatabaseReadPool,
-    folder: &Path,
     stop: &CancellationToken,
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync + 'static,
 ) -> Result<(), HandlerError> {
+    let write = Arc::new(write);
     let mut after = String::new();
     while !stop.is_cancelled() {
         let Some(mut saved) = AgentDefinitionStore::next_for_export(pool, after)
@@ -53,13 +54,18 @@ pub async fn export_library(
         };
         after = saved.definition_id.text().as_str().to_owned();
         without_accounts(&mut saved.fields.bindings);
-        export_file(
-            folder.parent().unwrap_or(folder),
-            &folder.join(format!("{after}.md")),
-            &saved.fields,
-            stop,
-        )
+        let name = PathBuf::from(format!("{after}.md"));
+        let write = Arc::clone(&write);
+        let canceled = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let text = portable_text(&name, &saved.fields)?;
+            if !canceled.is_cancelled() {
+                write(&name, text.as_bytes()).map_err(internal)?;
+            }
+            Ok::<_, HandlerError>(())
+        })
         .await
+        .map_err(internal)?
         .map_err(export_error)?;
     }
     Ok(())
@@ -242,6 +248,17 @@ impl DefinitionRegistry {
     }
 }
 
+fn portable_text(
+    path: &Path,
+    fields: &crate::definition::file::AgentFileRecord,
+) -> Result<String, HandlerError> {
+    let text = new_file(path, fields, AgentDefinitionScope::Global).map_err(internal)?;
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(refused(AgentDefinitionRefusal::Unreadable));
+    }
+    Ok(text)
+}
+
 // Exports have no database record. Keep ownership only until the file is durable.
 async fn export_file(
     base: &Path,
@@ -250,10 +267,7 @@ async fn export_file(
     stop: &CancellationToken,
 ) -> Result<(), HandlerError> {
     check(stop)?;
-    let text = new_file(path, fields, AgentDefinitionScope::Global).map_err(internal)?;
-    if text.len() > MAX_MESSAGE_BYTES {
-        return Err(refused(AgentDefinitionRefusal::Unreadable));
-    }
+    let text = portable_text(path, fields)?;
     let base = base.to_owned();
     let path = path.to_owned();
     let stop = stop.clone();

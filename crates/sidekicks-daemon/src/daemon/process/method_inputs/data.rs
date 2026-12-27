@@ -77,15 +77,16 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
         Arc::clone(&accounts.sign_in),
     );
     let export_account = Arc::clone(&hosted_account);
+    let exports = Arc::new(DataExports::new(DataExportDeps {
+        hosted_account: Arc::new(move || export_account.export_account()),
+        reads: Arc::clone(reads),
+        read_damaged_from_sequence: Arc::clone(read_damaged_from_sequence),
+        payloads: Arc::clone(payloads),
+        data_folder: data_folder.clone(),
+    }));
     DataMethodsDeps {
-        exports: Arc::new(DataExports::new(DataExportDeps {
-            hosted_account: Arc::new(move || export_account.export_account()),
-            reads: Arc::clone(reads),
-            read_damaged_from_sequence: Arc::clone(read_damaged_from_sequence),
-            payloads: Arc::clone(payloads),
-            data_folder: data_folder.path().to_path_buf(),
-        })),
         erase: Arc::new(DataErase::new(DataEraseDeps {
+            jobs: Arc::clone(&exports.jobs),
             spawner,
             data_folder: data_folder.clone(),
             secret_items,
@@ -115,5 +116,6 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             close_data_folder,
             end_process: Arc::new(move || accept_stop(DaemonStopReason::Erase)),
         })),
+        exports,
     }
 }
