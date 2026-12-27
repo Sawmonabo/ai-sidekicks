@@ -30,6 +30,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::delivery::run_end::{seed_opening_ends, stop_message_ends_with_receipts};
+use sidekicks_queue::provider_session::held_run_continue::HeldContinueMessages;
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::interventions::store::{
     InterruptedRequest, read_interrupted_requests, settle_request_after_restart,
@@ -492,7 +493,11 @@ impl RestartSettle {
                 waiting.retain(|item| item.body.is_hand_off_seed());
             }
         }
-        let receipts = self.read_receipts(live_run, &waiting).await?;
+        let held = self
+            .deps
+            .delivery
+            .held_continue_messages(live_run.run.session_id);
+        let mut receipts = self.read_receipts(live_run, &waiting, &held).await?;
         match end {
             LiveRunsEnd::AfterRestart(provider_words) => {
                 let companions = seed_opening_ends(&waiting, run_id, &receipts.taken)?;
@@ -507,6 +512,9 @@ impl RestartSettle {
                     .await
             }
             LiveRunsEnd::AtStop => {
+                // A helper can have its words carried by the lead without any
+                // ordinary provider lookup of its own.
+                held.add_at_stop(run_id, &mut receipts);
                 engine
                     .settle_run_at_stop(live_run, stop_message_ends_with_receipts, &receipts, hold)
                     .await
@@ -519,12 +527,13 @@ impl RestartSettle {
         &self,
         live_run: &LiveRun,
         waiting: &[QueueItemRecord],
+        held: &HeldContinueMessages,
     ) -> Result<WaitingReceipts, RunEngineError> {
         if waiting.is_empty() {
             return Ok(WaitingReceipts::default());
         }
         let (session_id, run_id) = (live_run.run.session_id, live_run.run_id);
-        let Some(messages) = WaitingMessages::of(&self.deps.delivery, live_run, waiting) else {
+        let Some(messages) = WaitingMessages::of(held, live_run, waiting) else {
             return Ok(WaitingReceipts::default());
         };
         let driver =

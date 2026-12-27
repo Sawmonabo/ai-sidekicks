@@ -465,19 +465,14 @@ impl ProviderSessions {
                 .await);
         }
         // Kept before the driver runs, so a give-back it sends before it answers finds them.
-        if let Some(held) = params.held_run_continue.as_mut() {
+        let admission = if let Some(held) = params.held_run_continue.as_mut() {
             if let Some(words) = continued_words {
                 words.hand.get_or_init(|| minted_id.clone());
             }
-            self.hand_continue(&minted_id, session_id, held, claimed);
-        }
-        // Observe the transport without retaining the sender. An in-place
-        // worker may disappear after it queued the input but before replying.
-        let admission = params
-            .held_run_continue
-            .as_ref()
-            .and_then(|held| held.dispatch.as_ref())
-            .map(|dispatch| dispatch.admission());
+            self.hand_continue(&minted_id, session_id, held, claimed)
+        } else {
+            None
+        };
         // The helpers live before the driver runs, read here because the settle of its answer may
         // record each one ended; a stop in progress is never revived.
         let live_helper_runs: Vec<RunId> = params

@@ -14,7 +14,7 @@
 //! its messages for the lead's continue, which carries them as that run's words and has them
 //! delivered with it once the provider took it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -39,7 +39,7 @@ use crate::delivery::state::{
     HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
 };
 use crate::delivery::{DeliveryError, QueueDelivery, needs_speed_opening, reordered_of};
-use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
+use crate::provider_session::held_run_continue::{HeldContinueMessages, KeptMessages, KeptWords};
 use crate::read;
 use crate::recorder::QueueRecordError;
 
@@ -377,7 +377,7 @@ impl QueueDelivery {
 
     /// Queue keys owned by an outstanding continuation, including held
     /// helpers. Only the original hand can settle them.
-    pub fn held_continue_messages(&self, session_id: SessionId) -> HashSet<QueueItemId> {
+    pub fn held_continue_messages(&self, session_id: SessionId) -> HeldContinueMessages {
         self.shared
             .deps
             .provider_sessions

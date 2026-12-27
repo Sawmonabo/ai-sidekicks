@@ -11,6 +11,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::message_handing::PlanHandMoment;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_queue::delivery::QueueDelivery;
+use sidekicks_queue::provider_session::held_run_continue::HeldContinueMessages;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::engine::settle::WaitingReceipts;
 use sidekicks_session::run::read::LiveRun;
@@ -28,12 +29,11 @@ impl WaitingMessages {
     /// A held continuation owns its own receipts. A seed can be in flight only at
     /// start, since admission commits with the run entering `running`.
     pub(crate) fn of(
-        delivery: &QueueDelivery,
+        held: &HeldContinueMessages,
         live: &LiveRun,
         waiting: &[QueueItemRecord],
     ) -> Option<Self> {
         let (session_id, run_id) = (live.run.session_id, live.run_id);
-        let held = delivery.held_continue_messages(session_id);
         let mut messages = Vec::new();
         let mut builds = Vec::new();
         let mut seeds = Vec::new();

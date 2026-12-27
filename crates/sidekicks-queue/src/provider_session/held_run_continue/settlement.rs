@@ -1,6 +1,6 @@
 //! Exact hand ownership across the driver call, cancellation and late evidence.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::error::Error;
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -9,8 +9,9 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::ContinueGivenBackListener;
 use sidekicks_provider::driver::session_control::held_run_continue::{
-    ContinueDispatch, HeldRunContinue,
+    ContinueAdmission, ContinueDispatch, HeldRunContinue,
 };
+use sidekicks_session::run::engine::settle::WaitingReceipts;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{
@@ -18,16 +19,49 @@ use super::{
     ProviderSessions,
 };
 
+/// The messages owned by outstanding continuations in one session. A single
+/// provider write may carry several different runs' words.
+#[derive(Default)]
+pub struct HeldContinueMessages(HashMap<QueueItemId, (RunId, Option<bool>)>);
+
+impl HeldContinueMessages {
+    /// This queue id must stay out of ordinary provider lookups and retries.
+    pub fn contains(&self, id: &QueueItemId) -> bool {
+        self.0.contains_key(id)
+    }
+
+    /// At shutdown, merge only the original run's evidence. A confirmed
+    /// refusal can return to the draft. Unconfirmed writes cannot.
+    pub fn add_at_stop(&self, run: RunId, receipts: &mut WaitingReceipts) {
+        for (&id, &(owner, taken)) in &self.0 {
+            if owner != run {
+                continue;
+            }
+            match taken {
+                Some(true) => receipts.taken.push(id),
+                None => receipts.unreadable.push(id),
+                Some(false) => {}
+            }
+        }
+    }
+}
+
 impl ProviderSessions {
-    /// Continuation-owned messages must wait for the original hand's
-    /// receipt. Ordinary queue keys cannot establish their delivery.
-    pub(crate) fn held_continue_messages(&self, session_id: SessionId) -> HashSet<QueueItemId> {
-        lock(&self.continues.handed)
-            .values()
-            .filter(|held| held.session_id == session_id)
-            .flat_map(|held| &held.continued_messages)
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .collect()
+    /// Snapshot membership and disposition together. The driver's exact
+    /// receipt can precede the task that records the hand in the queue.
+    pub(crate) fn held_continue_messages(&self, session_id: SessionId) -> HeldContinueMessages {
+        let mut messages = HashMap::new();
+        let handed = lock(&self.continues.handed);
+        for held in handed.values().filter(|held| held.session_id == session_id) {
+            let taken = held
+                .taken
+                .then_some(true)
+                .or_else(|| held.admission.as_ref().and_then(ContinueAdmission::settled));
+            for (run, ids) in &held.continued_messages {
+                messages.extend(ids.iter().map(|id| (*id, (*run, taken))));
+            }
+        }
+        HeldContinueMessages(messages)
     }
 
     // A fresh proposed binding identifies this attempt, including in-place restarts.
@@ -37,11 +71,13 @@ impl ProviderSessions {
         session_id: SessionId,
         held: &mut HeldRunContinue,
         mut claimed: ClaimedContinue,
-    ) {
+    ) -> Option<ContinueAdmission> {
         let lead_run_id = held.lead_run_id;
         held.dispatch = self.continues.listener.get().map(|listener| {
             ContinueDispatch::new(session_id, lead_run_id, hand.clone(), listener.clone())
         });
+        // Observing progress must not keep an abandoned dispatch alive.
+        let admission = held.dispatch.as_ref().map(ContinueDispatch::admission);
         lock(&self.continues.handed).insert(
             hand.clone(),
             HandedContinue {
@@ -49,11 +85,13 @@ impl ProviderSessions {
                 lead_run_id,
                 claims: std::mem::take(&mut claimed.claims.marks),
                 taken: false,
+                admission: admission.clone(),
                 answered_runs: claimed.answered_runs,
                 continued_messages: claimed.continued_messages,
                 waits: claimed.waits,
             },
         );
+        admission
     }
 
     /// A timed-out hand can still be taken. Never restore it on uncertainty.

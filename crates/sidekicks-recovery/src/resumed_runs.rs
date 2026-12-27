@@ -227,7 +227,8 @@ impl ResumedRunsFinalize {
                     .map_err(ResumedRunsFinalizeError::from)
             })
             .await?;
-        let Some(messages) = WaitingMessages::of(delivery, live, &waiting) else {
+        let held = delivery.held_continue_messages(session_id);
+        let Some(messages) = WaitingMessages::of(&held, live, &waiting) else {
             return Ok((answered, None));
         };
         let receipts = messages.read(driver, Some(delivery)).await;

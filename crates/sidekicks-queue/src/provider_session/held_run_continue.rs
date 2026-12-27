@@ -25,7 +25,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::idle_sleep::KeptSchedule;
 use sidekicks_provider::driver::session_control::LiveRunResume;
 use sidekicks_provider::driver::session_control::held_run_continue::{
-    ContinueAnswer, ContinueEntry, HeldRunContinue,
+    ContinueAdmission, ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::questions::service::QuestionsService;
@@ -40,6 +40,8 @@ use crate::provider_session::errors::ProviderSessionError;
 use crate::service::RunQueue;
 
 mod settlement;
+
+pub use settlement::HeldContinueMessages;
 
 /// What an orphaned answers' read or write answers, or the error it failed with.
 pub type OrphanedAnswerFuture<'a, T> = BoxFuture<'a, Result<T, Box<dyn Error + Send + Sync>>>;
@@ -203,6 +205,7 @@ pub(super) struct HandedContinue {
     claims: Vec<ClaimedMark>,
     waits: Vec<ContinuedWait>,
     taken: bool,
+    admission: Option<ContinueAdmission>,
     answered_runs: Vec<(RunId, RunState, i64)>,
     continued_messages: Vec<(RunId, Vec<QueueItemId>)>,
 }
