@@ -135,7 +135,7 @@ pub fn is_contained_within(candidate: &Path, anchor: &Path) -> bool {
 }
 
 /// The portion of a resolved Linux path below a resolved root, before any host conversion.
-pub(crate) fn linux_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+pub fn linux_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     path.strip_prefix(root.trim_end_matches('/'))
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -163,7 +163,7 @@ pub fn checkout_path(place: Option<&Place>, root: &Path, relative: &Path) -> Opt
 }
 
 /// A distribution's resolved paths compare exactly, even on a Windows host.
-pub(crate) fn same_location(place: Option<&Place>, left: &Path, right: &Path) -> bool {
+pub fn same_location(place: Option<&Place>, left: &Path, right: &Path) -> bool {
     match place {
         Some(Place::Wsl(_)) => left.as_os_str() == right.as_os_str(),
         _ => components_equal(left, right),

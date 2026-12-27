@@ -41,6 +41,36 @@ pub(super) struct QueuedFire<T = Occurrence> {
     pub(super) fire: T,
 }
 
+/// Both queues retain a joined chain's root. Only a chain hold can open its question.
+pub(crate) enum QueuedStarts {
+    /// The chain counter stopped this start.
+    Held,
+    /// The machine is paused or the trigger has a waiting occurrence.
+    Deferred,
+}
+
+impl QueuedStarts {
+    /// The same key predicate selects each queue and its partial index.
+    pub(crate) fn keys(&self) -> &'static str {
+        match self {
+            Self::Held => "key GLOB 'chain:*'",
+            Self::Deferred => "(key GLOB 'start:*' OR key = 'waiting')",
+        }
+    }
+
+    /// A queued occurrence retains its original chain across pause, restart and release.
+    pub(crate) fn for_chain(&self, root: &str) -> String {
+        format!(
+            "EXISTS (SELECT 1 FROM workflow_node_state AS held
+               JOIN workflow_triggers AS trigger ON trigger.definition_id = held.definition_id
+                AND trigger.node_id = held.node_id AND trigger.enabled = 1
+              WHERE held.node_id <> '' AND {}
+                AND json_extract(held.value_json, '$.chain.chainRootRunId') = {root})",
+            self.keys()
+        )
+    }
+}
+
 impl QueuedFire {
     /// A token rotation alone leaves the saved workflow and its placement intact.
     pub(super) fn matches(&self, armed: &Armed) -> bool {

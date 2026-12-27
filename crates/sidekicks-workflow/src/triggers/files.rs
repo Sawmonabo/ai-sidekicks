@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
+use sidekicks_workspace::trust_envelope::{linux_suffix, same_location};
+use sidekicks_workspace::wsl::distribution_place;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
@@ -52,10 +55,9 @@ enum Kind {
 pub(super) struct Watch {
     reader: AbortHandle,
     capacity: Arc<Semaphore>,
-    root: PathBuf,
     patterns: Vec<String>,
     deadline: watch::Receiver<Instant>,
-    pending: BTreeMap<PathBuf, Observation>,
+    pending: BTreeMap<OsString, Observation>,
     pending_slots: usize,
     batch: Batch,
 }
@@ -71,12 +73,13 @@ enum Batch {
 pub(super) struct Change {
     id: WorkflowDefinitionId,
     reader: Id,
-    path: PathBuf,
+    path: OsString,
     observation: Observation,
 }
 
 struct Observation {
     kind: Kind,
+    relative: String,
     writer: FileObservation,
     // A repeated path keeps another slot only when it adds a distinct writer.
     slots: OwnedSemaphorePermit,
@@ -137,7 +140,7 @@ impl Watch {
         let mut watch = EventWatch::open(&spawner, place.as_ref(), path.clone())
             .await
             .map_err(|error| unavailable(error.to_string()))?;
-        let root = watch.root.clone();
+        let guest = distribution_place(place.as_ref()).is_some();
         let engine = Arc::clone(&services.engine);
         let capacity = Arc::new(Semaphore::new(PENDING_PATHS));
         let slots = Arc::clone(&capacity);
@@ -159,25 +162,35 @@ impl Watch {
                             continue;
                         }
                         for path in event.paths {
-                            if !path.starts_with(&watch.root) {
+                            // Windows Path components would split a literal guest backslash.
+                            let relative = if guest {
+                                path.to_str()
+                                    .zip(watch.root.to_str())
+                                    .and_then(|(path, root)| linux_suffix(path, root))
+                                    .map(|suffix| suffix.trim_start_matches('/').to_owned())
+                            } else {
+                                path.strip_prefix(&watch.root).ok().map(glob_path)
+                            };
+                            let Some(relative) = relative else {
                                 continue;
-                            }
+                            };
                             // The next observation can arrive when every slot is in the
                             // worker's batch. Extend its quiet period before waiting for space.
                             activity.send_replace(Instant::now() + QUIET);
-                            let writer = engine.observe_path(&path);
+                            let writer = engine.observe_path(place.as_ref(), &path);
                             let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
                                 return;
                             };
                             let observation = Observation {
                                 kind,
+                                relative,
                                 writer,
                                 slots: slot,
                             };
                             let change = Change {
                                 id,
                                 reader,
-                                path,
+                                path: path.into_os_string(),
                                 observation,
                             };
                             if changes.send(change).await.is_err() {
@@ -195,7 +208,11 @@ impl Watch {
                         watch = loop {
                             tokio::time::sleep(RETRY_AFTER).await;
                             match EventWatch::open(&spawner, place.as_ref(), path.clone()).await {
-                                Ok(next) if next.root == original => break next,
+                                Ok(next)
+                                    if same_location(place.as_ref(), &next.root, &original) =>
+                                {
+                                    break next;
+                                }
                                 Ok(_) => tracing::warn!(%id, "the watched directory changed"),
                                 Err(error) => tracing::warn!(
                                     %id, error = &error as &(dyn Error + 'static),
@@ -211,7 +228,6 @@ impl Watch {
         Ok(Self {
             reader,
             capacity,
-            root,
             patterns,
             deadline,
             pending: BTreeMap::new(),
@@ -220,7 +236,7 @@ impl Watch {
         })
     }
 
-    fn observe(&mut self, path: PathBuf, change: Observation) {
+    fn observe(&mut self, path: OsString, change: Observation) {
         if let Some(previous) = self.pending.get_mut(&path) {
             if change.kind != Kind::Change || previous.kind != Kind::Add {
                 previous.kind = change.kind;
@@ -251,8 +267,7 @@ pub(super) type Comparison = Result<Option<Occurrence>, PortError>;
 async fn compare(
     id: WorkflowDefinitionId,
     engine: Arc<WorkflowEngine>,
-    pending: BTreeMap<PathBuf, Observation>,
-    root: PathBuf,
+    pending: BTreeMap<OsString, Observation>,
     patterns: Vec<String>,
 ) -> Comparison {
     let at = WireInstant::now();
@@ -260,7 +275,7 @@ async fn compare(
     // observations and the original burst time across matcher retries.
     let entries = pending
         .into_iter()
-        .map(|(path, change)| (path, (change.kind, change.writer)))
+        .map(|(path, change)| (path, change.relative, change.kind, change.writer))
         .collect::<Vec<_>>();
     let mut mask = vec![false; entries.len()];
     let mut remaining = (0..entries.len())
@@ -268,21 +283,16 @@ async fn compare(
         .map(|start| (start, (start + BATCH).min(entries.len())))
         .rev()
         .collect::<Vec<_>>();
-    let mut batch = (entries, patterns, root);
+    let mut batch = (entries, patterns);
     let mut failed = Vec::new();
     let mut retrying = false;
     while let Some((start, end)) = remaining.pop() {
         let outcome;
         (batch, outcome) = tokio::task::spawn_blocking(move || {
-            let (entries, patterns, root) = &batch;
+            let (entries, patterns) = &batch;
             let paths = entries[start..end]
                 .iter()
-                .map(|(path, _)| {
-                    glob_path(
-                        path.strip_prefix(root)
-                            .expect("only paths under the watched root enter a batch"),
-                    )
-                })
+                .map(|(_, relative, _, _)| relative.clone())
                 .collect::<Vec<_>>();
             let result = matches(patterns, &paths);
             (batch, result)
@@ -303,7 +313,7 @@ async fn compare(
             Err(_) if !retrying => failed.push((start, end)),
             Err(reason) => {
                 tracing::error!(
-                    %id, path = %batch.0[start].0.display(), %reason,
+                    %id, path = %Path::new(&batch.0[start].0).display(), %reason,
                     "could not match this file after retrying, continuing with the other paths"
                 );
             }
@@ -315,7 +325,7 @@ async fn compare(
             remaining = std::mem::take(&mut failed);
         }
     }
-    let (entries, _, _) = batch;
+    let (entries, _) = batch;
     let selected = entries
         .into_iter()
         .zip(mask)
@@ -326,16 +336,15 @@ async fn compare(
     }
     let (files, observations): (Vec<_>, Vec<_>) = selected
         .into_iter()
-        .map(|(path, (event, observed))| {
+        .map(|(path, _, event, observed)| {
             (
                 json!({"path":path.to_string_lossy(),"event":event}),
                 observed,
             )
         })
         .unzip();
-    let mut fire = Occurrence::new(at, json!({"files": files}), WorkflowStartedBy::FileEvent {});
     // Keep the original writer candidates even after the short attribution window.
-    fire.chain = loop {
+    let (chain, stale) = loop {
         match engine.file_chain(&observations).await {
             Ok(chain) => break chain,
             Err(error) => {
@@ -347,6 +356,16 @@ async fn compare(
             }
         }
     };
+    let files = files
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, file)| (!stale.contains(&index)).then_some(file))
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut fire = Occurrence::new(at, json!({"files": files}), WorkflowStartedBy::FileEvent {});
+    fire.chain = chain;
     Ok(Some(fire))
 }
 
@@ -430,7 +449,6 @@ impl Worker {
                     armed.definition.id,
                     Arc::clone(&self.services.engine),
                     std::mem::take(&mut watch.pending),
-                    watch.root.clone(),
                     watch.patterns.clone(),
                 )));
             }

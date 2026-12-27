@@ -8,16 +8,18 @@ use std::time::Duration;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunChainPlace;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::json_list_value;
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
-use sidekicks_workspace::trust_envelope::{checkout_path, is_contained_at};
+use sidekicks_workspace::trust_envelope::{checkout_path, is_contained_at, same_location};
+use sidekicks_workspace::wsl::distribution_place;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -28,11 +30,15 @@ use crate::runs::ownership::workflow_owners_sql;
 const RETENTION: Duration = Duration::from_secs(1);
 
 static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
-    let owners = workflow_owners_sql("SELECT value, NULL, value FROM json_each(?1)");
+    // Direct steps name their workflow's session. Agent ids acquire one on the first hop.
+    let owners = workflow_owners_sql("SELECT key, value, key FROM json_each(?1)");
     format!(
         "WITH RECURSIVE {owners}
-         SELECT owners.origin, root.id, owners.chain_from_error
-           FROM owners JOIN workflow_runs AS root ON root.id = owners.chain_root_run_id
+         SELECT origins.origin, root.id, owners.chain_from_error
+           FROM origins LEFT JOIN owners ON owners.origin = origins.origin
+           LEFT JOIN workflow_runs AS root ON root.id = owners.chain_root_run_id
+          WHERE origins.session_id IS NOT NULL OR owners.id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM lost_owners WHERE origin = origins.origin)
           ORDER BY root.chain_run_count DESC, root.id"
     )
 });
@@ -50,6 +56,8 @@ struct Writes {
 
 struct Command {
     writer: String,
+    workflow_session: Option<SessionId>,
+    place: Option<Place>,
     // A direct edit names its exact path. A process also owns events outside its checkout.
     source: Source,
     changed: watch::Receiver<Option<Comparison>>,
@@ -57,9 +65,7 @@ struct Command {
 
 enum Source {
     Edit(PathBuf),
-    Process {
-        checkout: Option<(Option<Place>, PathBuf)>,
-    },
+    Process { checkout: Option<PathBuf> },
 }
 
 enum Comparison {
@@ -77,11 +83,9 @@ pub struct CommandWrites {
 }
 
 impl WorkflowFileWrites {
-    /// Records the exact target, including another edit of an already checkpointed path.
-    pub async fn agent_edit(&self, run_id: RunId, path: PathBuf) -> Result<(), PortError> {
-        self.begin(run_id.to_string(), Source::Edit(path.clone()))
-            .written();
-        self.save(&run_id.to_string(), None, &[path]).await
+    /// Keep the exact path in flight through capture and the tool's receipt.
+    pub fn agent_edit(&self, run_id: RunId, place: Option<Place>, path: PathBuf) -> CommandWrites {
+        self.begin(run_id.to_string(), None, place, Source::Edit(path))
     }
 
     /// Links the checkpointers to the workflow tables when the engine opens.
@@ -112,30 +116,67 @@ impl WorkflowFileWrites {
     ) -> CommandWrites {
         self.begin(
             run_id.to_string(),
+            None,
+            place,
             Source::Process {
-                checkout: Some((place, checkout)),
+                checkout: Some(checkout),
             },
         )
     }
 
     /// Watches only the approved destination while the replacement is in flight.
-    pub(crate) fn step_edit(&self, run_id: WorkflowRunId, path: &Path) -> CommandWrites {
-        self.begin(run_id.to_string(), Source::Edit(path.to_owned()))
+    pub(crate) fn step_edit<'step>(
+        &self,
+        session: SessionId,
+        run_id: WorkflowRunId,
+        place: Option<Place>,
+        path: PathBuf,
+        confirmed: &'step Mutex<Vec<PathBuf>>,
+    ) -> impl FnOnce(bool) + 'step {
+        let write = self.begin(
+            run_id.to_string(),
+            Some(session),
+            place,
+            Source::Edit(path.clone()),
+        );
+        move |written| {
+            if written {
+                write.written();
+                lock(confirmed).push(path);
+            } else {
+                write.unrun();
+            }
+        }
     }
 
     /// Opens a window for a daemon-launched process or a tool call.
     pub fn step_process(
         &self,
+        session: SessionId,
         run_id: WorkflowRunId,
-        checkout: Option<(Option<Place>, PathBuf)>,
+        place: Option<Place>,
+        checkout: Option<PathBuf>,
     ) -> CommandWrites {
-        self.begin(run_id.to_string(), Source::Process { checkout })
+        self.begin(
+            run_id.to_string(),
+            Some(session),
+            place,
+            Source::Process { checkout },
+        )
     }
 
-    fn begin(&self, writer: String, source: Source) -> CommandWrites {
+    fn begin(
+        &self,
+        writer: String,
+        workflow_session: Option<SessionId>,
+        place: Option<Place>,
+        source: Source,
+    ) -> CommandWrites {
         let (changed, receiver) = watch::channel(None);
         let command = Arc::new(Command {
             writer,
+            workflow_session,
+            place,
             source,
             changed: receiver,
         });
@@ -178,7 +219,7 @@ impl WorkflowFileWrites {
         }
     }
 
-    fn candidates(&self, path: &Path) -> Vec<Arc<Command>> {
+    fn candidates(&self, place: Option<&Place>, path: &Path) -> Vec<Arc<Command>> {
         let writes = lock(&self.0);
         let now = Instant::now();
         writes
@@ -187,6 +228,9 @@ impl WorkflowFileWrites {
             .filter(|(end, _)| *end > now)
             .map(|(_, command)| command)
             .chain(&writes.running)
+            .filter(|command| {
+                distribution_place(command.place.as_ref()) == distribution_place(place)
+            })
             .filter(|command| command.matches(path) != Some(false))
             .cloned()
             .collect()
@@ -195,12 +239,23 @@ impl WorkflowFileWrites {
 
 impl CommandWrites {
     /// Releases pending observations after the exact file replacement succeeded.
-    pub(crate) fn written(self) {
+    fn written(&self) {
         self.changed.send_replace(Some(Comparison::Written));
         self.writes.remember(Arc::clone(&self.command));
     }
 
-    /// The process never started. A notification that reached the watcher during setup is unrelated.
+    /// Saves a confirmed provider edit for Review. Fails if its mark cannot be stored.
+    pub async fn finish_edit(self) -> Result<(), PortError> {
+        let Source::Edit(path) = &self.command.source else {
+            return Err("The edit's destination is unavailable.".into());
+        };
+        self.written();
+        self.writes
+            .save(&self.command.writer, None, std::slice::from_ref(path))
+            .await
+    }
+
+    /// A known non-write cannot own a notification that reached the watcher during setup.
     pub fn unrun(&self) {
         self.changed.send_replace(Some(Comparison::Unrun));
         self.writes.remember(Arc::clone(&self.command));
@@ -213,7 +268,7 @@ impl CommandWrites {
         node: Option<&WorkflowNodeId>,
     ) -> Result<(), PortError> {
         let Source::Process {
-            checkout: Some((place, root)),
+            checkout: Some(root),
         } = &self.command.source
         else {
             return Err("The command's checkout is unavailable.".into());
@@ -221,7 +276,7 @@ impl CommandWrites {
         let paths = changes
             .iter()
             .map(|change| {
-                checkout_path(place.as_ref(), root, change.path())
+                checkout_path(self.command.place.as_ref(), root, change.path())
                     .ok_or("The command's changed file name is unreadable.")
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -239,13 +294,9 @@ impl CommandWrites {
 impl Drop for CommandWrites {
     fn drop(&mut self) {
         if self.changed.borrow().is_none() {
-            // Only a successful edit owns the path. An incomplete process comparison
-            // cannot prove an observed path was unrelated.
-            let result = match self.command.source {
-                Source::Edit(_) => Comparison::Unrun,
-                Source::Process { .. } => Comparison::Uncovered,
-            };
-            self.changed.send_replace(Some(result));
+            // A lost receipt can follow a committed write. Keep only trigger evidence,
+            // never a Review mark. An edit remains restricted to its exact destination.
+            self.changed.send_replace(Some(Comparison::Uncovered));
             self.writes.remember(Arc::clone(&self.command));
         }
     }
@@ -258,14 +309,14 @@ impl Command {
             return Some(false);
         }
         if let Source::Edit(target) = &self.source
-            && target != path
+            && !same_location(self.place.as_ref(), target, path)
         {
             return Some(false);
         }
         if let Source::Process { checkout } = &self.source
             && checkout
                 .as_ref()
-                .is_none_or(|(place, root)| !is_contained_at(place.as_ref(), path, root))
+                .is_none_or(|root| !is_contained_at(self.place.as_ref(), path, root))
         {
             return Some(true);
         }
@@ -308,33 +359,39 @@ impl FileObservation {
 
 impl WorkflowEngine {
     /// Keeps the batch's candidates past expiry of the one-second cache.
-    pub(crate) fn observe_path(&self, path: &Path) -> FileObservation {
+    pub(crate) fn observe_path(&self, place: Option<&Place>, path: &Path) -> FileObservation {
         let path = path.to_owned();
         FileObservation {
-            commands: self.file_writes.candidates(&path),
+            commands: self.file_writes.candidates(place, &path),
             path,
         }
     }
 
-    /// A watcher delivers one debounced batch. An active process delays only paths in its own
-    /// checkout and only if it could beat the best matching chain.
+    /// Prefer the largest live chain. If none matched, omit only paths whose producer
+    /// disappeared before comparison. Other changes in the burst can start their own chain.
     pub(crate) async fn file_chain(
         &self,
         paths: &[FileObservation],
-    ) -> Result<WorkflowRunChainPlace, PortError> {
-        let mut by_writer = HashMap::<String, Vec<(usize, Arc<Command>)>>::new();
+    ) -> Result<(WorkflowRunChainPlace, HashSet<usize>), PortError> {
+        let mut stale = HashSet::new();
+        let mut by_writer = HashMap::<&str, Vec<(usize, &Command)>>::new();
+        let mut sessions = HashMap::new();
         for (index, event) in paths.iter().enumerate() {
             for command in &event.commands {
+                let id = command.writer.as_str();
                 by_writer
-                    .entry(command.writer.clone())
-                    .or_default()
-                    .push((index, Arc::clone(command)));
+                    .entry(id)
+                    .or_insert_with(|| {
+                        sessions.insert(id, command.workflow_session);
+                        Vec::new()
+                    })
+                    .push((index, command));
             }
         }
         if by_writer.is_empty() {
-            return Ok(WorkflowRunChainPlace::Starts {});
+            return Ok((WorkflowRunChainPlace::Starts {}, stale));
         }
-        let writers = json_list_value(&by_writer.keys().collect::<Vec<_>>());
+        let writers = json_list_value(&sessions);
         let candidates = self
             .reloader
             .pool
@@ -344,38 +401,46 @@ impl WorkflowEngine {
                     .query_map([writers], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            WorkflowRunChainPlace::Joins {
-                                chain_root_run_id: text_column(row, 1, |text| {
-                                    WorkflowRunId::new(&text)
-                                })?,
-                                is_from_error: row.get(2)?,
-                            },
+                            optional_text_column(row, 1, |text| WorkflowRunId::new(&text))?,
+                            row.get::<_, Option<bool>>(2)?.unwrap_or(false),
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok::<_, PortError>(candidates)
             })
             .await?;
-        for (writer, chain) in candidates {
-            let Some(matching) = by_writer.remove(&writer) else {
+        for (writer, root, is_from_error) in candidates {
+            let Some(matching) = by_writer.remove(writer.as_str()) else {
                 continue;
             };
-            for (index, command) in &matching {
-                if command.matches(&paths[*index].path) == Some(true) {
-                    return Ok(chain);
-                }
+            let chain = root.map(|chain_root_run_id| WorkflowRunChainPlace::Joins {
+                chain_root_run_id,
+                is_from_error,
+            });
+            // A proven match wins before any unresolved comparison for this same writer.
+            if let Some(chain) = &chain
+                && matching
+                    .iter()
+                    .any(|(index, command)| command.matches(&paths[*index].path) == Some(true))
+            {
+                return Ok((chain.clone(), stale));
             }
             for (index, command) in matching {
                 let path = &paths[index].path;
-                let mut changes = command.changed.clone();
-                while changes.borrow_and_update().is_none() {
-                    changes.changed().await?;
+                if command.matches(path).is_none() {
+                    let mut changes = command.changed.clone();
+                    while changes.borrow_and_update().is_none() {
+                        changes.changed().await?;
+                    }
                 }
                 if command.matches(path) == Some(true) {
-                    return Ok(chain);
+                    if let Some(chain) = chain {
+                        return Ok((chain, stale));
+                    }
+                    stale.insert(index);
                 }
             }
         }
-        Ok(WorkflowRunChainPlace::Starts {})
+        Ok((WorkflowRunChainPlace::Starts {}, stale))
     }
 }

@@ -279,11 +279,8 @@ pub(crate) fn chain_starts_held_condition(root: &str) -> String {
     JOIN workflow_steps AS chain_step ON chain_step.workflow_run_id = chain_run.id
     WHERE chain_run.chain_root_run_id = {root}
       AND chain_step.status = '{waiting}' AND chain_step.wait_cause = '{chain}')
-    OR EXISTS (SELECT 1 FROM workflow_node_state AS held
-      JOIN workflow_triggers AS trigger ON trigger.definition_id = held.definition_id
-        AND trigger.node_id = held.node_id AND trigger.enabled = 1
-      WHERE held.node_id <> '' AND held.key GLOB 'chain:*'
-        AND json_extract(held.value_json, '$.chain.chainRootRunId') = {root}))",
+    OR {held})",
+        held = crate::triggers::QueuedStarts::Held.for_chain(root),
         waiting = <&'static str>::from(WorkflowStepStatus::Waiting),
         chain = <&'static str>::from(WorkflowWaitCause::Chain),
     )

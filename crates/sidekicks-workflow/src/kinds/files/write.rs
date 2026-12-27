@@ -89,27 +89,30 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
         Contents::Text(rendered(body))
     };
     let target = destination.target.clone();
-    let written = context.begin_file_write(target.clone());
-    if let Some(mut stream) = guest.take() {
+    let finish;
+    let result = if let Some(mut stream) = guest.take() {
         tokio::select! {
             () = context.cancel.cancelled() => return Err(failed("The write was canceled.")),
             result = send(&mut stream, contents) => result.map_err(failed)?,
         }
         check_running(context)?;
-        // EOF commits this transfer. Once sent, report what the guest actually did.
+        // EOF commits this transfer. A lost reply may follow a successful replacement.
+        finish = context.begin_file_write(target.clone());
         stream.shutdown().await.map_err(failed)?;
         stream
             .read_reply::<Result<(), String>>()
             .await
             .map_err(failed)?
-            .map_err(failed)?;
+            .map_err(failed)
     } else {
+        finish = context.begin_file_write(target.clone());
         destination
             .write(contents, context.cancel.clone())
             .await
-            .map_err(failed)?;
-    }
-    written();
+            .map_err(failed)
+    };
+    finish(result.is_ok());
+    result?;
     if !item.json.0.is_object() {
         item.json.0 = json!({"data": item.json.0.take()});
     }

@@ -55,6 +55,7 @@ mod paused;
 pub(crate) mod schedule;
 mod store;
 mod webhook;
+pub(crate) use paused::QueuedStarts;
 pub(crate) use store::{disarm_statements, trigger_config_hash};
 pub use webhook::intake::{
     SessionHookDelivery, SessionHookOutcome, SessionHooks, WebhookDeliveryId, WebhookDigest,

@@ -578,7 +578,7 @@ pub use recreate_link::recreate_link;
 pub use regular_file_open::{RegularFileOpen, ReplacementMode, check_isolated_file, is_path_gone};
 pub use regular_write::{
     CopyAccess, RegularFileChange, StageSelection, is_regular_write_stage,
-    replace_regular_file_while,
+    is_regular_write_stage_path, replace_regular_file_while,
 };
 pub use run_folder::{
     DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,

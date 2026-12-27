@@ -10,6 +10,7 @@ use sidekicks_provider::port::edit_checkpoint::{ConfirmedEdit, EditReceipt, Orig
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+use sidekicks_workflow::engine::files::CommandWrites;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::trust_envelope::is_contained_at;
@@ -134,6 +135,7 @@ pub(super) fn for_version(
     sequence: i64,
     version: CheckpointVersion,
     admission: Option<Admission>,
+    workflow_edit: Option<CommandWrites>,
 ) -> EditReceipt {
     let session_id = selected.request.session_id;
     let point = selected.point.clone();
@@ -151,6 +153,23 @@ pub(super) fn for_version(
     let data = service.data_folder.clone();
     Box::new(move |outcome| {
         Box::pin(async move {
+            // Start the retention window at the receipt, independent of Undo's disk checks.
+            if let Some(edit) = workflow_edit {
+                match outcome {
+                    ConfirmedEdit::Staged | ConfirmedEdit::Missing => edit.unrun(),
+                    ConfirmedEdit::Written { .. }
+                    | ConfirmedEdit::Copied
+                    | ConfirmedEdit::Removed => {
+                        if let Err(error) = edit.finish_edit().await {
+                            tracing::warn!(
+                                %session_id,
+                                error = &*error as &(dyn Error + 'static),
+                                "could not record the edit for workflow review"
+                            );
+                        }
+                    }
+                }
+            }
             // The tool can finish long after its pre-write admission ended.
             let Ok(_hold) = CaptureHold::session(&reads, data.path(), session_id).await else {
                 return;

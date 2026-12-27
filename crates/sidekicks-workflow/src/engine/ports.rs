@@ -129,13 +129,13 @@ pub type FinishProcessCapture =
 
 /// The session capture service for commands the workflow engine runs itself.
 pub trait ProcessCaptures: Send + Sync {
-    /// Captures the checkout and opens its attribution window until the returned call completes.
+    /// Opens the checkout's attribution window. Returns None if the run has no checkout.
     fn begin(
         &self,
         session_id: SessionId,
         step: WorkflowStepKey,
         writes: super::files::WorkflowFileWrites,
-    ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>>;
+    ) -> BoxFuture<'_, Result<Option<FinishProcessCapture>, PortError>>;
 }
 
 /// What a step the memory gate weighs runs, which sets its reservation.
@@ -713,7 +713,7 @@ impl ProcessCaptures for RefusingPorts {
         _: SessionId,
         _: WorkflowStepKey,
         _: super::files::WorkflowFileWrites,
-    ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>> {
+    ) -> BoxFuture<'_, Result<Option<FinishProcessCapture>, PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }
 }

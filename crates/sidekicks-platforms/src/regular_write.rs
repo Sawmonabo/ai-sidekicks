@@ -221,6 +221,20 @@ fn is_canonical_stage(name: &Path) -> bool {
     })
 }
 
+/// Identifies a regular write's temporary file or directory and its single staged payload.
+/// The path is relative to the watched folder, so a selected root is never mistaken for a stage.
+pub fn is_regular_write_stage_path(relative: &Path) -> bool {
+    let Some(name) = relative.file_name() else {
+        return false;
+    };
+    is_canonical_stage(Path::new(name))
+        || (name == STAGE_CONTENTS
+            && relative
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|parent| is_canonical_stage(Path::new(parent))))
+}
+
 /// Check the opened directory itself against any earlier selection, then its name.
 pub(crate) fn verify_parent(
     selected: Option<&HeldFolder>,

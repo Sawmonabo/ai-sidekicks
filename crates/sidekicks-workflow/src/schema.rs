@@ -30,6 +30,7 @@ use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::{sql_list_of, sql_list_of_every};
 
 use crate::runs::record::GOING_RUN_STATUSES_SQL;
+use crate::triggers::QueuedStarts;
 
 /// The workflow part of the daemon's schema: the definitions, versions, runs, owed removals,
 /// payloads a start stored before its run's row, the gate answers, the form drafts, the steps, the
@@ -45,6 +46,8 @@ pub fn schema_parts() -> SchemaParts {
 }
 
 fn workflow_schema_sql() -> String {
+    let held_keys = QueuedStarts::Held.keys();
+    let deferred_keys = QueuedStarts::Deferred.keys();
     let permission_levels = sql_list_of_every::<PermissionLevel>();
     let yolo = <&'static str>::from(PermissionLevel::Yolo);
     let background_browsers = sql_list_of_every::<WorkflowBackgroundBrowser>();
@@ -662,7 +665,10 @@ CREATE UNIQUE INDEX idx_workflow_node_state_start ON workflow_node_state(key)
   WHERE node_id <> '' AND key GLOB 'start:*';
 CREATE INDEX idx_workflow_node_state_chain
   ON workflow_node_state(json_extract(value_json, '$.chain.chainRootRunId'))
-  WHERE node_id <> '' AND key GLOB 'chain:*';
+  WHERE node_id <> '' AND {held_keys};
+CREATE INDEX idx_workflow_node_state_deferred_chain
+  ON workflow_node_state(json_extract(value_json, '$.chain.chainRootRunId'))
+  WHERE node_id <> '' AND {deferred_keys};
 
 -- ---------------------------------------------------------------------------
 -- workflow_secrets: one row per workflow secret, never its value.

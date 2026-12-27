@@ -11,7 +11,9 @@ use std::time::SystemTime;
 use ignore::WalkBuilder;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
-use sidekicks_platforms::{EntryIdentity, entry_changed_at, entry_identity, real_path};
+use sidekicks_platforms::{
+    EntryIdentity, entry_changed_at, entry_identity, is_regular_write_stage_path, real_path,
+};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::sync::mpsc;
@@ -35,6 +37,17 @@ fn queue(pending: &mut VecDeque<Event>, kind: EventKind, path: PathBuf) {
     } else {
         pending.push_back(Event::new(kind).add_path(path));
     }
+}
+
+// Apply the same selection during native delivery and reconciliation, before host conversion.
+// A single-file watch names its exact target, even if it resembles a staging name.
+fn watched_path(target: &Path, directory: bool, path: &Path) -> bool {
+    if !directory {
+        return path == target;
+    }
+    path.strip_prefix(target).is_ok_and(|relative| {
+        !relative.as_os_str().is_empty() && !is_regular_write_stage_path(relative)
+    })
 }
 
 #[derive(PartialEq)]
@@ -101,7 +114,7 @@ impl Snapshot {
                     continue;
                 }
             };
-            if entry.depth() == 0 {
+            if !watched_path(target, directory, entry.path()) {
                 continue;
             }
             match Stamp::read(entry.path()) {
@@ -263,9 +276,7 @@ impl Native {
         };
         self.rescan |= event.need_rescan();
         for (index, path) in event.paths.into_iter().enumerate() {
-            if (self.directory && (path == self.target || !path.starts_with(&self.target)))
-                || (!self.directory && path != self.target)
-            {
+            if !watched_path(&self.target, self.directory, &path) {
                 continue;
             }
             let kind = match event.kind {

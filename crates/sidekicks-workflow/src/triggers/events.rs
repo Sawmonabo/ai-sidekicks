@@ -67,7 +67,9 @@ static EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
             FROM eligible event
             LEFT JOIN owners source ON source.origin=event.rowid
             LEFT JOIN workflow_versions version ON version.id=source.workflow_version_id
-            WHERE event.workflow_run_id IS NULL OR source.id IS NOT NULL
+            WHERE (event.workflow_run_id IS NULL AND source.id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM lost_owners WHERE origin=event.rowid))
+               OR EXISTS (SELECT 1 FROM workflow_runs root WHERE root.id=source.chain_root_run_id)
             ORDER BY event.rowid",
         readable = outside_skipped_ranges_sql("event")
     )

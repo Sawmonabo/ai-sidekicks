@@ -390,13 +390,15 @@ pub(crate) struct StepContextParts {
 }
 
 impl StepContext {
-    /// Confirm the path for triggers and Review only after replacement succeeds.
-    pub(crate) fn begin_file_write(&self, path: PathBuf) -> impl FnOnce() + '_ {
-        let write = self.file_writes.step_edit(self.step.workflow_run_id, &path);
-        move || {
-            write.written();
-            lock(&self.written_paths).push(path);
-        }
+    /// A lost result keeps trigger evidence. Only a confirmed write earns a Review mark.
+    pub(crate) fn begin_file_write(&self, path: PathBuf) -> impl FnOnce(bool) + '_ {
+        self.file_writes.step_edit(
+            self.session_id,
+            self.step.workflow_run_id,
+            self.place.clone(),
+            path,
+            &self.written_paths,
+        )
     }
 
     /// Persists the step's paths in one write before reporting its outcome.
@@ -564,23 +566,22 @@ impl StepContext {
 
     /// Tracks changes while work runs, including a failed call or one that was canceled.
     pub(crate) async fn capture_process<T>(&self, work: impl std::future::Future<Output = T>) -> T {
-        let mut uncovered = None;
-        let finish = {
-            let run_id = self.step.workflow_run_id;
-            match self
-                .process_captures
-                .begin(self.session_id, self.step.clone(), self.file_writes.clone())
-                .await
-            {
-                Ok(finish) => Some(finish),
-                Err(error) => {
-                    self.write_log(&format!("File tracking failed. {error}"));
-                    // Without a baseline, attribute any contemporaneous change conservatively.
-                    uncovered = Some(self.file_writes.step_process(run_id, None));
-                    None
-                }
-            }
-        };
+        let finish = self
+            .process_captures
+            .begin(self.session_id, self.step.clone(), self.file_writes.clone())
+            .await
+            .unwrap_or_else(|error| {
+                self.write_log(&format!("File tracking failed. {error}"));
+                None
+            });
+        let uncovered = finish.is_none().then(|| {
+            self.file_writes.step_process(
+                self.session_id,
+                self.step.workflow_run_id,
+                self.place.clone(),
+                None,
+            )
+        });
         let answer = work.await;
         drop(uncovered);
         if let Some(finish) = finish

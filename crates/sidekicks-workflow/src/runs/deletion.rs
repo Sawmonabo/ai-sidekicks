@@ -90,13 +90,13 @@ pub const WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY: usize = 4;
 /// writer longer while other sessions' writes wait.
 const RUNS_PER_DELETE_WRITE: usize = 100;
 
-/// A finished run can still own a chain question, a path to an active descendant,
+/// A finished run can still own a queued start, a path to an active descendant,
 /// or the sole receipt and output a caller must rejoin after restart.
 pub(super) static NEEDED_BY_ANOTHER_RUN: LazyLock<String> = LazyLock::new(|| {
     format!(
         "(EXISTS (SELECT 1 FROM workflow_runs AS later
     WHERE later.chain_root_run_id = run.id AND later.id <> run.id AND NOT {finished})
-  OR (run.chain_root_run_id = run.id AND {held})
+  OR (run.chain_root_run_id = run.id AND ({held} OR {deferred}))
   OR EXISTS (SELECT 1 FROM workflow_runs AS borrower
     WHERE borrower.folder_run_id = run.id AND borrower.finished_at IS NULL)
   OR EXISTS ({descendants})
@@ -109,6 +109,7 @@ pub(super) static NEEDED_BY_ANOTHER_RUN: LazyLock<String> = LazyLock::new(|| {
       AND caller.finished_at IS NULL))",
         finished = finished_run_condition("later"),
         held = chain_starts_held_condition("run.id"),
+        deferred = crate::triggers::QueuedStarts::Deferred.for_chain("run.id"),
         descendants = unfinished_descendants_sql("run.id"),
     )
 });

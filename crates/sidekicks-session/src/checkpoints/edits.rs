@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::edit_checkpoint::{
@@ -141,16 +142,16 @@ impl EditCheckpoints {
             return None;
         };
         let root = path.as_os_str() == request.path.as_os_str();
-        if let Some(run_id) = selected.caller
-            && (!root || selected.root_noted.set(()).is_ok())
-            && let Err(error) = self.file_writes.agent_edit(run_id, path.clone()).await
-        {
-            tracing::warn!(
-                %session_id,
-                error = &*error as &(dyn Error + 'static),
-                "could not record the edit for workflow review"
-            );
-        }
+        let workflow_edit = selected
+            .caller
+            .filter(|_| !root || selected.root_noted.set(()).is_ok())
+            .map(|run_id| {
+                self.file_writes.agent_edit(
+                    run_id,
+                    request.distribution.clone().map(Place::Wsl),
+                    path.clone(),
+                )
+            });
         let mut pending = None;
         let mut admission = None;
         let (content, parent_real_path) = if let Some(checkout) = checkout {
@@ -229,8 +230,9 @@ impl EditCheckpoints {
             .expect("each committed version returns one integer sequence");
         // A staged call can withdraw only its own provisional row, even when
         // its copy failed. No receipt can upgrade an uncovered operation.
-        (keep && selected.caller.is_some())
-            .then(|| receipt::for_version(self, &selected, sequence, version, admission))
+        (keep && selected.caller.is_some()).then(|| {
+            receipt::for_version(self, &selected, sequence, version, admission, workflow_edit)
+        })
     }
 
     async fn keep(

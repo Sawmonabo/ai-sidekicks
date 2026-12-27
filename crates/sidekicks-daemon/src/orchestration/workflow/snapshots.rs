@@ -189,7 +189,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
         session_id: SessionId,
         step: sidekicks_contracts::workflow::run::step::record::WorkflowStepKey,
         writes: WorkflowFileWrites,
-    ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>> {
+    ) -> BoxFuture<'_, Result<Option<FinishProcessCapture>, PortError>> {
         Box::pin(async move {
             let run_id = step.workflow_run_id;
             let hold =
@@ -205,14 +205,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 })
                 .await?;
             let Some(checkout) = checkout else {
-                let window = writes.step_process(run_id, None);
-                let finish: FinishProcessCapture = Box::new(move || {
-                    Box::pin(async move {
-                        drop(window);
-                        Ok(())
-                    })
-                });
-                return Ok(finish);
+                return Ok(None);
             };
             let input = checkout.capture(
                 session_storage_folder(self.data_folder.path(), &session_id),
@@ -232,8 +225,10 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 .map_err(|step| format!("Could not capture files before the step ({step:?})."))?;
             input.source = before.source.clone();
             let window = writes.step_process(
+                session_id,
                 run_id,
-                Some((place.clone(), input.source.checkout_root.clone())),
+                place.clone(),
+                Some(input.source.checkout_root.clone()),
             );
             let captures = Arc::clone(&self.captures);
             let packing = Arc::clone(&self.packing);
@@ -274,7 +269,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                     .await?
                 })
             });
-            Ok(finish)
+            Ok(Some(finish))
         })
     }
 }
