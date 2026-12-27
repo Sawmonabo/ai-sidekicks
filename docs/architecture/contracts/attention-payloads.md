@@ -71,8 +71,9 @@ interface AttentionItem {
   // listed under `Earlier`, never counted and never withdrawn. A Notify step is one informational
   // entry with no event of its own. A provider's new build (`providerBuild`) is none of the four:
   // one informational entry per installation and build under `Earlier`, never counted, always `withheld` and
-  // carried by no notification, push, web-address message or digest line; its line opens that
-  // provider's section of Settings › Providers.
+  // excluded from OS banners, pushes, web-address messages and digests. Its line opens
+  // that provider's section of Settings › Providers. The active window uses the same ID
+  // to follow the update in one app toast, including the Update action on an offer.
   trigger:
     | "pendingApproval"
     | "pendingInput"

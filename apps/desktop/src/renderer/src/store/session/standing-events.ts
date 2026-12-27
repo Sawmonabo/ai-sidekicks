@@ -1,7 +1,7 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
-// change of provider binding and newest failed switch, pending changes, the latest worktree setup,
-// each distinct provider warning and the most recent provider update until the next user message.
+// change of provider binding and newest failed switch, pending changes, the latest worktree setup
+// and each distinct provider warning.
 // The window releases distant rows and the tail detaches, but these facts stand until a
 // newer event of the same kind and subject replaces them, so the store keeps the events and every
 // reader folds them as it would the log.
@@ -17,7 +17,6 @@ import {
 } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { TERMINAL_CONTROL_CHANGED_EVENT } from "@ai-sidekicks/contracts/terminal";
-import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { payloadOf, type ProjectedSessionEvent } from "./entities/vocabulary.js";
@@ -48,26 +47,10 @@ export const SESSION_CREATED_EVENT_KIND: Extract<SessionEventType, "session.crea
 export function mergeStandingEvents(
   held: readonly ProjectedSessionEvent[],
   events: readonly ProjectedSessionEvent[],
-  source: "page" | "stream" | "read" = "page",
 ): readonly ProjectedSessionEvent[] {
   let merged: ProjectedSessionEvent[] | undefined;
-  // A read omits a build notice once a message followed it. Older pages cannot reinstate it.
-  if (source === "read" && held.some(isBuildUpdate)) {
-    merged = held.filter((event) => !isBuildUpdate(event));
-  }
   let positions: Map<string, number> | undefined;
   for (const event of events) {
-    if (source === "stream" && event.kind === USER_MESSAGE_EVENT_TYPE) {
-      const current = merged ?? held;
-      const index = current.findIndex(isBuildUpdate);
-      if (index >= 0 && current[index]!.sequence < event.sequence) {
-        merged ??= [...held];
-        merged.splice(index, 1);
-        positions = undefined;
-      }
-      continue;
-    }
-    if (source === "page" && isBuildUpdate(event)) continue;
     const key = standingKey(event);
     if (key === undefined) continue;
     const current = merged ?? held;
@@ -88,10 +71,6 @@ export function mergeStandingEvents(
   return merged === undefined ? held : merged.sort((left, right) => left.sequence - right.sequence);
 }
 
-function isBuildUpdate(event: ProjectedSessionEvent): boolean {
-  return payloadOf(event, "session.notice.posted")?.kind === "providerUpdated";
-}
-
 function standingKey(event: ProjectedSessionEvent): string | undefined {
   const subject = standingSubjectOf(event);
   return subject === undefined ? undefined : event.kind + ":" + subject;
@@ -109,7 +88,6 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
       return readWireString(event.payload?.["terminalId"]) ?? UNNAMED_SUBJECT;
     case "session.notice.posted": {
       const notice = payloadOf(event, "session.notice.posted");
-      if (notice?.kind === "providerUpdated") return notice.kind;
       if (notice?.kind === "lowerCreditModelAnswered") return notice.kind;
       if (
         (notice?.kind === "usageNoticeChanged" || notice?.kind === "lowerCreditModelOffered") &&

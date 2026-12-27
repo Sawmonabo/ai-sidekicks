@@ -90,9 +90,8 @@ const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_worki
 // answers NULL, which the outer select drops. Each newest pick takes the newest readable row, so a
 // damaged or skipped newer one never hides the fact before it.
 //
-// The notices that stand: the latest usage card, the newest build move until the next message, and each distinct
-// provider warning, whose count the session keeps. A crash loop, a restart and an ignored settings
-// file are rows of the conversation, read from the log like any row.
+// The latest usage card and each distinct provider warning stand. A build
+// move is session history only. The installation reports it to the desktop.
 static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     let worktree_created = SessionEventType::WorktreeCreated.as_str();
     let readable_tree = readable_event_sql("tree");
@@ -101,12 +100,9 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     let run_queued = SessionEventType::AgentRunQueued.as_str();
     let binding_changed = SessionEventType::AgentProviderBindingChanged.as_str();
     let notice_posted = SessionEventType::SessionNoticePosted.as_str();
-    let message_sent = SessionEventType::UserMessageSent.as_str();
     let readable_lease = readable_event_sql("lease");
     let readable_binding = readable_event_sql("binding");
     let readable_usage = readable_event_sql("usage");
-    let readable_updated = readable_event_sql("updated");
-    let readable_sent = readable_event_sql("sent");
     let readable_warning = readable_event_sql("warning");
     format!(
         "SELECT sequence FROM (
@@ -147,18 +143,6 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
        AND json_extract(payload, '$.inheritedFromParent') IS NULL
        AND {readable_usage}
      GROUP BY json_extract(payload, '$.kind')
-    UNION ALL
-    SELECT MAX(sequence)
-      FROM session_events AS updated
-     WHERE session_id = @session_id AND type = '{notice_posted}'
-       AND json_extract(payload, '$.kind') = 'providerUpdated'
-       AND {readable_updated}
-       AND NOT EXISTS (
-             SELECT 1
-               FROM session_events AS sent
-              WHERE sent.session_id = @session_id AND sent.type = '{message_sent}'
-                AND sent.sequence > updated.sequence
-                AND {readable_sent})
     UNION ALL
     SELECT MAX(sequence)
       FROM session_events AS warning

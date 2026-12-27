@@ -648,7 +648,7 @@ export class SessionStore {
     });
     this.#waitingOnPersonRegister.admit(transcript);
     const standingEvents = mergeStandingEvents(
-      mergeStandingEvents(current.standingEvents, baseState.standingEvents ?? [], "read"),
+      mergeStandingEvents(current.standingEvents, baseState.standingEvents ?? []),
       transcript,
     );
     const { partitions, isProjectionFailed } = this.#projectedPartitions(
@@ -746,7 +746,7 @@ export class SessionStore {
       waitingChangesRead: window.waitingChangesRead,
       partitions: admitKeptRunFacts(point.partitions, window.partitions),
       // A replay under way lacks what the window took since it started and what the read carried.
-      standingEvents: mergeStandingEvents(source.standingEvents, window.standingEvents, "read"),
+      standingEvents: mergeStandingEvents(source.standingEvents, window.standingEvents),
       transcript,
       // The stream sends again what follows the checkpoint, so only the stretches before it stay.
       releasedStretches: releasedStretchesHeldIn(source.releasedStretches, transcript),
@@ -878,7 +878,7 @@ function withStandingEvents(
   state: SessionStoreState,
   events: readonly ProjectedSessionEvent[],
 ): SessionStoreState {
-  const standingEvents = mergeStandingEvents(state.standingEvents, events, "read");
+  const standingEvents = mergeStandingEvents(state.standingEvents, events);
   return standingEvents === state.standingEvents ? state : { ...state, standingEvents };
 }
 

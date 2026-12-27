@@ -646,7 +646,6 @@ impl ProviderDescriptor {
             provider: self.provider_id(),
             from_version: change.from_version.clone(),
             to_version: change.to_version.clone(),
-            release_notes_address: self.release_notes_for(&change.to_version),
         }
     }
 

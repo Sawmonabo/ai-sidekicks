@@ -239,13 +239,16 @@ impl Installations {
                         .update
                         .subscribe();
                     let outcome = updates.settled_update(&key).await?;
+                    let provider = key.0.clone();
                     let mut jobs = lock(&updates.jobs);
                     let job = jobs.entry(key).or_default();
-                    if matches!(observed.has_changed(), Ok(false))
-                        && job.update.borrow().is_none()
-                        && outcome.is_some()
+                    if matches!(observed.has_changed(), Ok(false)) && job.update.borrow().is_none()
                     {
-                        job.update.send_replace(outcome);
+                        // An explicit empty replay distinguishes a new command from
+                        // a subscription whose first delivery has yet to arrive.
+                        job.update.send_replace(Some(
+                            outcome.unwrap_or(ProviderInstallUpdateProgress::Cleared { provider }),
+                        ));
                     }
                     let feed = progress(&job.update);
                     Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))

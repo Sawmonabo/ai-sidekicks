@@ -6,6 +6,7 @@ import { toReadableStore, type ReadableStore } from "../readable-store.js";
 
 /** Each app source has one current event, even when all windows are closed. */
 export type AppToastSource =
+  | `provider-update:${string}`
   | "window-layout"
   | "keyboard-map"
   | "keyboard-read"
@@ -48,6 +49,7 @@ export class ToastQueue {
 
   /** Remove a condition once its source reports that it has ended. */
   public withdraw(source: AppToastSource): void {
+    if (source.startsWith("provider-update:")) this.#dismissed.delete(source);
     this.#remove((item) => "source" in item && item.source === source);
   }
 
@@ -124,7 +126,9 @@ export class ToastQueue {
   }
 
   public markAnnounced(toast: WindowToast): void {
+    if (this.#announced.has(toast)) return;
     this.#announced.add(toast);
+    if ("source" in toast) toast.onDisplayed?.();
   }
 
   #remove(match: (toast: WindowToast) => boolean): void {
@@ -142,6 +146,7 @@ interface AppToast extends ToastContent {
   readonly source: AppToastSource;
   readonly revision: string | number;
   readonly shownOnPage?: (route: AppRoute) => boolean;
+  readonly onDisplayed?: () => void;
 }
 
 /** A local result stays with its originating window. An app event follows focus. */
@@ -166,6 +171,11 @@ function sameContent(left: ToastContent, right: ToastContent): boolean {
     sameWords(left, right) &&
     left.ink === right.ink &&
     left.leaving.kind === right.leaving.kind &&
-    left.act === right.act
+    (left.act === right.act ||
+      (left.act?.kind === "action" &&
+        right.act?.kind === "action" &&
+        left.act.label === right.act.label &&
+        left.act.onAct === right.act.onAct &&
+        left.act.isBusy === right.act.isBusy))
   );
 }

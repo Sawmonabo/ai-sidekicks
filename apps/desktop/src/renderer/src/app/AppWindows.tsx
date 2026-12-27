@@ -52,6 +52,7 @@ import { useWindowDiagnostics } from "./hooks/useWindowDiagnostics.js";
 import { useWindowStores } from "./hooks/useWindowStores.js";
 import { useSafeStartToast } from "./hooks/useSafeStartToast.js";
 import { useSettingsFileToasts } from "./hooks/useSettingsFileToasts.js";
+import { useProviderUpdateToasts } from "./hooks/useProviderUpdateToasts.js";
 import { AppWindow, type AppStores } from "./AppWindow.js";
 
 /** What the bootstrap hands the app once the bridge has resolved. */
@@ -209,6 +210,13 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   }, [bridge, windowStores, draftStore, sessionStoreRegistry, sizesReady]);
   useSafeStartToast(windowStores.toasts, layout);
   useSettingsFileToasts(windowStores.toasts, machineSettings, appearance);
+  useProviderUpdateToasts(
+    bridge,
+    hasAppAnswered,
+    providerSections.state,
+    windowStores,
+    uiStateStore,
+  );
 
   return (
     <DefinitionOrderContext.Provider value={order}>

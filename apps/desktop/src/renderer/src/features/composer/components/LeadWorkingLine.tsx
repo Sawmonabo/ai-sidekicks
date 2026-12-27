@@ -3,14 +3,10 @@ import { useContext, useMemo, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useRunControlFeedback } from "../run/controls/hooks/useRunControlFeedback.js";
 import { useFasterModelRetry } from "../run/controls/hooks/useFasterModelRetry.js";
 import type { RunNotices } from "../run/hooks/useRunNotices.js";
 import { useProviderRetry } from "../run/hooks/useProviderRetry.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
 import { toolDisplayName, toolLabelOf } from "#renderer/lib/tool-labels.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
@@ -52,7 +48,7 @@ import {
 import type { RunControlDispatchState } from "../run/controls/hooks/useRunControlDispatch.js";
 import { inFlightKeyFor } from "../run/controls/keys.js";
 import { QuestionCount, useQuestionForMessage } from "../question-card/QueuedQuestions.js";
-import { providerNotices } from "../provider-notices.js";
+import { providerWarnings } from "../provider-notices.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WorkingLine } from "./WorkingLine.js";
@@ -69,9 +65,8 @@ export function LeadWorkingLine(
   const { connection } = useMainProcessState(props.frameStore);
   const stage = connection.kind === "unreported" ? "answered" : serviceBootStageOf(connection);
   const question = useQuestionForMessage();
-  const sections = useProviderSections();
   const standing = useSessionStore(sessionStore, selectStandingEvents);
-  const { warnings, update } = useMemo(() => providerNotices(standing), [standing]);
+  const warnings = useMemo(() => providerWarnings(standing), [standing]);
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
@@ -230,7 +225,6 @@ export function LeadWorkingLine(
   if (
     stage === "answered" &&
     question === undefined &&
-    update === undefined &&
     warnings.length === 0 &&
     providerSwitch === undefined &&
     activity === undefined &&
@@ -243,15 +237,6 @@ export function LeadWorkingLine(
   }
   return (
     <>
-      {update === undefined ? null : (
-        <div className="meridian-working-line__update">
-          {providerNameOf(sections, update.provider)} updated ·{" "}
-          <WireFigure value={update.fromVersion} /> → <WireFigure value={update.toVersion} /> ·{" "}
-          <ReleaseNotesButton
-            onOpen={() => bridge.native.openExternal(update.releaseNotesAddress)}
-          />
-        </div>
-      )}
       <WorkingLine
         connectionStage={stage}
         questionCount={question === undefined ? undefined : <QuestionCount />}

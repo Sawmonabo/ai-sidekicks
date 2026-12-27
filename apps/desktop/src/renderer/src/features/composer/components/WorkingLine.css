@@ -93,13 +93,6 @@
   overflow-wrap: anywhere;
 }
 
-.meridian-working-line__update {
-  padding: var(--meridian-space-2) var(--meridian-space-4);
-  font-size: var(--meridian-text-xs);
-  color: var(--meridian-text-faint);
-  overflow-wrap: anywhere;
-}
-
 .meridian-composer-popover.meridian-composer-working-menu {
   --meridian-clickable-word-color: var(--meridian-text-muted);
   display: flex;

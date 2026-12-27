@@ -11,22 +11,16 @@ export interface ProviderWarning {
   readonly id: string;
 }
 
-/** Session notices that stay above the composer even when a turn is idle. */
-export function providerNotices(events: readonly ProjectedSessionEvent[]): {
-  readonly warnings: readonly ProviderWarning[];
-  readonly update: ProviderUpdate | undefined;
-} {
+/** Distinct provider warnings stay above the composer while a turn is idle. */
+export function providerWarnings(
+  events: readonly ProjectedSessionEvent[],
+): readonly ProviderWarning[] {
   const warnings: ProviderWarning[] = [];
-  let update: ProviderUpdate | undefined;
   for (const event of events) {
     const notice = payloadOf(event, "session.notice.posted");
     if (notice?.kind === "providerWarning") {
       warnings.push({ notice, timestamp: event.occurredAt, id: event.id });
-    } else if (notice?.kind === "providerUpdated") {
-      update = notice;
     }
   }
-  return { warnings, update };
+  return warnings;
 }
-
-type ProviderUpdate = Extract<SessionNoticePostedPayload, { kind: "providerUpdated" }>;

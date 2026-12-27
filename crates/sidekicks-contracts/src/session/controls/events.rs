@@ -32,7 +32,6 @@ use crate::session::id::SessionId;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::voice::VoiceKind;
-use crate::web_address::HttpsAddress;
 use crate::wire::True;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
@@ -385,8 +384,7 @@ pub enum SessionNotice {
         /// Whether its next turns plan or build.
         session_mode: SessionMode,
     },
-    /// The session moved to the provider's new build, both versions as the provider reports them;
-    /// drawn as a faint line above the composer until the next message is sent, never a row.
+    /// The session resumed on a new build. This records the actual move for audit.
     ProviderUpdated {
         /// The session.
         session_id: SessionId,
@@ -396,8 +394,6 @@ pub enum SessionNotice {
         from_version: ProviderVersion,
         /// The version it runs.
         to_version: ProviderVersion,
-        /// The provider's official release notes for this build.
-        release_notes_address: HttpsAddress<{ usize::MAX }>,
     },
     /// A provider process a crash ended the session's turn on, or its crash loop stopped, runs
     /// again, brought back by the daemon's own restart, the next send's start or the person's

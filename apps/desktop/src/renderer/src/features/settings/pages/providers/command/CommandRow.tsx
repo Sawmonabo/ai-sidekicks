@@ -6,7 +6,7 @@ import {
   type ProviderPlaceRequest,
   type ProviderSection,
 } from "@ai-sidekicks/contracts/provider/settings";
-import { PROVIDER_INSTALL_STREAM, PROVIDER_UPDATE_STREAM } from "#shared/daemon/streams.js";
+import { providerInstalls, providerUpdates } from "#renderer/services/daemon/installation.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -49,8 +49,8 @@ export function CommandRow({
     }),
     [provider, windows, distro],
   );
-  const install = useInstallation(PROVIDER_INSTALL_STREAM, request);
-  const update = useInstallation(PROVIDER_UPDATE_STREAM, request);
+  const install = useInstallation(providerInstalls, request);
+  const update = useInstallation(providerUpdates, request);
   const [draft, setDraft] = useState<string>();
   const [operation, setOperation] = useState<Operation>();
   const [failure, setFailure] = useState<{ action: string; refusal: ExtendedRefusal }>();
