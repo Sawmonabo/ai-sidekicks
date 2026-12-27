@@ -30,9 +30,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
-use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
 use sidekicks_session::driver_resolution::resolve_admitted_account;
@@ -48,8 +46,6 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
-use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::tool_call::AttachedReceipt;
@@ -168,36 +164,9 @@ impl RunQueue {
                 binding.provider_account_id.clone(),
             )
             .await?;
-            let permission_level = if request.permission_level == PermissionLevel::Reviewed {
-                let lead = driver
-                    .read_lead(LeadReadParams {
-                        requested_level: Some(request.permission_level),
-                        place: deps
-                            .pool
-                            .read(ReadLength::Short, move |reader| {
-                                Ok::<_, PortError>(read_session_place(reader, &session_id)?)
-                            })
-                            .await?,
-                        provider_account_id: account.clone(),
-                        working_folder: Some(request.working_folder.clone()),
-                        model_id: Some(binding.model_id.clone()),
-                        larger_window: binding.larger_window,
-                        auto_compact_percent: None,
-                    })
-                    .await?
-                    .response;
-                StartingLevel::confirmed_level(
-                    request.permission_level,
-                    &lead.modes,
-                    lead.sandbox_unavailable_reason.is_none(),
-                )
-                .ok_or_else(|| permission_level_not_offered(request.permission_level))?
-            } else {
-                request.permission_level
-            };
             let run_id = RunId::try_from(mint_uuid_v7())?;
             let message_id = QueueItemId::try_from(mint_uuid_v7())?;
-            let opening = WorkflowAgentOpening {
+            let mut opening = WorkflowAgentOpening {
                 step: request.step,
                 message_id,
                 working_folder: FilesystemPath::new(
@@ -207,7 +176,7 @@ impl RunQueue {
                         .into_string()
                         .map_err(|_path| "the workflow directory is not Unicode")?,
                 )?,
-                permission_level,
+                permission_level: request.permission_level,
                 helpers: params.helpers,
                 output_schema: params.output_schema,
                 timeout_ms: params.timeout_ms,
@@ -221,6 +190,7 @@ impl RunQueue {
                     scope.tools.as_deref(),
                 )
                 .await?;
+            opening.permission_level = prepared_level(&prepared);
             if let Some(caller) = scope.caller {
                 admission.workflow_caller(session_id, caller)?;
             }
@@ -735,6 +705,15 @@ impl AgentRun {
     }
 }
 
+fn prepared_level(prepared: &SessionProviderOpening) -> PermissionLevel {
+    prepared
+        .create_params
+        .execution_posture
+        .as_ref()
+        .expect("a workflow opening always sets its execution posture")
+        .permission_level()
+}
+
 impl AgentStepRun for AgentRun {
     fn admission(&self) -> watch::Receiver<Option<AdmissionOutcome>> {
         lock(&self.admitted).clone()
@@ -748,7 +727,13 @@ impl AgentStepRun for AgentRun {
         Box::pin(async move {
             self.turn.signals.wait_started().await?;
             Ok(AgentStepStart {
-                permission_level: self.turn.opening.permission_level,
+                permission_level: self
+                    .turn
+                    .prepared
+                    .get()
+                    .map_or(self.turn.opening.permission_level, |prepared| {
+                        prepared_level(prepared)
+                    }),
             })
         })
     }

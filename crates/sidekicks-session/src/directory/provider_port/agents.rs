@@ -89,17 +89,19 @@ impl super::SessionDirectoryProviderPort {
                 } else {
                     None
                 };
+                let folder = super::read_run_folder_on(reader, session_id, Some(workflow))?;
                 let (place, project_rows) = if let Some(root) = &root {
                     (
                         root.place.clone(),
                         read_mount_environment_rows(reader, root.repo_mount_id)?,
                     )
+                } else if let Some(folder) = &folder {
+                    (folder.place.clone(), Vec::new())
                 } else {
                     (read_working_folder(reader, &session_id)?.place, Vec::new())
                 };
                 let workspace = sidekicks_provider::driver::agent_run::AgentWorkspace {
-                    working_folder: super::read_run_folder_on(reader, session_id, Some(workflow))?
-                        .map(|folder| folder.path),
+                    working_folder: folder.map(|folder| folder.path),
                     project: root.clone(),
                     place,
                     project_rows,

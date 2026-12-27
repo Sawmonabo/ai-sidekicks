@@ -11,10 +11,13 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_session::agent_tree::agent_queue_handle;
@@ -57,8 +60,41 @@ impl QueueAdmission {
             )
             .await?;
         let session = &mut prepared.create_params;
+        let working_folder = PathBuf::from(opening.working_folder.as_str());
+        // The session may have been created on another mount. Ask about the workspace
+        // selected for this step, including when restoring or starting a helper.
+        let requested = opening.permission_level;
+        let level = if requested == PermissionLevel::Reviewed {
+            let workspace = prepared
+                .workspace
+                .as_ref()
+                .ok_or("the workflow workspace is unavailable")?;
+            let lead = self
+                .deps
+                .providers
+                .lookup(&prepared.provider)?
+                .read_lead(LeadReadParams {
+                    requested_level: Some(requested),
+                    place: workspace.place.clone(),
+                    provider_account_id: session.provider_account_id.clone(),
+                    working_folder: Some(working_folder.clone()),
+                    model_id: Some(session.model.clone()),
+                    larger_window: session.larger_window,
+                    auto_compact_percent: None,
+                })
+                .await?
+                .response;
+            StartingLevel::confirmed_level(
+                requested,
+                &lead.modes,
+                lead.sandbox_unavailable_reason.is_none(),
+            )
+            .ok_or_else(|| permission_level_not_offered(requested))?
+        } else {
+            requested
+        };
         session.execution_posture = Some(compose_execution_posture(
-            opening.permission_level,
+            level,
             prepared.git_folder.clone(),
         ));
         session.output_schema = opening.output_schema.as_ref().map(|schema| {
@@ -68,7 +104,6 @@ impl QueueAdmission {
                 .map(|(name, value)| (name.clone(), value.0.clone()))
                 .collect()
         });
-        let working_folder = PathBuf::from(opening.working_folder.as_str());
         let allowed = check_agent_tools(
             &self.deps.pool,
             &self.deps.providers,
