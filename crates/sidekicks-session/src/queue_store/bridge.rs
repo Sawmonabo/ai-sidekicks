@@ -94,6 +94,23 @@ pub fn is_open(
         )
 }
 
+/// A bridge task requires an open handle. A standalone agent can have no
+/// handle at all, which is distinct from an explicit close.
+/// Fails on a database read error.
+pub fn can_reattach(
+    reader: &Connection,
+    session_id: SessionId,
+    agent_id: AgentId,
+    has_task: bool,
+) -> rusqlite::Result<bool> {
+    if is_open(reader, session_id, agent_id)? {
+        return Ok(true);
+    }
+    Ok(!has_task && !reader
+        .prepare("SELECT 1 FROM agent_bridge_handles WHERE session_id = ?1 AND bridged_agent_id = ?2")?
+        .exists([session_id.text().as_str(), agent_id.text().as_str()])?)
+}
+
 /// Close idle and working handles in the session's closing transaction, keeping earlier closes.
 pub(crate) fn end_session(session_id: SessionId) -> WriteStatement {
     WriteStatement {

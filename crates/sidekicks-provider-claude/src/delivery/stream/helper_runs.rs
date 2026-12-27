@@ -228,7 +228,7 @@ impl ClaudeDeliveryStream {
                     },
                 };
                 match self.send(session, child, Some("system/task_started")).await {
-                    Some(InboundOutcome::ChildRunStarted { run_id }) => (Some(run_id), None),
+                    Some(InboundOutcome::ChildRunStarted { run_id, .. }) => (Some(run_id), None),
                     Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
                         (Some(run_id), Some(reason))
                     }

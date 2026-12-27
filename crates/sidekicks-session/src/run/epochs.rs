@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use lru::LruCache;
 use serde_json::{Map, Value};
@@ -115,6 +116,9 @@ pub enum EpochCursorError {
 #[derive(Clone, Debug)]
 struct BindingCursor {
     binding: EpochBinding,
+    // An independent route and any child still delivering on this binding
+    // can outlive the run. A relaunch has its own delivery lifetime.
+    delivery: Arc<()>,
     // The open generation's pair; its position moves at each of the person's messages the run
     // takes.
     current: EpochPosition,
@@ -162,6 +166,7 @@ impl ExecutionEpochs {
         start: EpochPosition,
     ) -> Result<(), EpochCursorError> {
         let cursor = BindingCursor {
+            delivery: Arc::new(()),
             current: start,
             frozen_at: None,
             closed_generations: Vec::new(),
@@ -186,9 +191,26 @@ impl ExecutionEpochs {
         };
         let cursor = BindingCursor {
             binding,
+            delivery: Arc::new(()),
             ..predecessor.clone()
         };
         self.insert_cursor(cursor)
+    }
+
+    /// Keep this binding eligible for delivery when a newer turn opens. A
+    /// session close or explicit failure still removes it unconditionally.
+    pub(crate) fn hold_delivery(
+        &mut self,
+        id: &RuntimeBindingId,
+    ) -> Result<Arc<()>, EpochCursorError> {
+        Ok(Arc::clone(&self.cursor_mut(id)?.delivery))
+    }
+
+    /// Whether a route or child still uses this cursor.
+    pub(crate) fn delivering(&self, id: &RuntimeBindingId) -> bool {
+        self.cursors
+            .get(id)
+            .is_some_and(|cursor| Arc::strong_count(&cursor.delivery) > 1)
     }
 
     /// Drops a binding's cursor once the binding has ended and delivers nothing more; one with no

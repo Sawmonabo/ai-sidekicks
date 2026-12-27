@@ -50,6 +50,10 @@ impl AgentRunDriver for CodexDriver {
             .boxed()
     }
 
+    fn needs_helper_resume(&self, agent_id: AgentId) -> bool {
+        self.agents.live(agent_id).is_none()
+    }
+
     fn agent_process_id(&self, agent_id: AgentId) -> Option<u32> {
         self.agent_process_id(agent_id)
     }

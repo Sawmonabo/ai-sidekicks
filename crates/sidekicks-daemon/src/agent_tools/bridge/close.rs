@@ -138,14 +138,13 @@ impl AgentBridge {
 
     // After release, the daemon owns the close through the handle write.
     async fn close(&self, peer: &Peer, cancel: &AppendCancellation) -> BridgeResult<bool> {
-        if !self
-            .queue()?
-            .admission()
-            .release_bridge(peer.session_id, peer.handle.bridged_agent_id, Some(cancel))
+        let admission = self.queue()?.admission();
+        let Some(_transition) = admission
+            .release_bridge(peer.session_id, peer.handle.bridged_agent_id, cancel)
             .await?
-        {
+        else {
             return Ok(false);
-        }
+        };
         close_bridge_handle(
             &self.writer,
             peer.session_id,

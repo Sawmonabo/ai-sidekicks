@@ -29,6 +29,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_session::agent_tree::lookup::helper_owner;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agent_tree::{
@@ -46,6 +47,7 @@ use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::start_request::{
     DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
 };
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -123,6 +125,9 @@ pub(crate) enum AgentOpening<'a> {
     Message(RecoveryOrigin),
     /// A new turn admitted for a reviewer override.
     Approval(&'a str),
+    /// Reattach this ended run's exact conversation under the queue's existing
+    /// account and transition holds. Only its native helper will receive a turn.
+    Helper(&'a RuntimeBinding),
 }
 
 /// A person's message has a delivery receipt. A reviewer override has only its own press.
@@ -319,9 +324,27 @@ impl QueueAdmission {
             .is_some_and(|driver| driver.has_held_helper(run_id)))
     }
 
-    /// Releases the bridge's last binding. Returns false only when the caller lost authority
-    /// before the release, and fails if the driver cannot close its conversation.
+    /// Prevent a resting helper from reopening the conversation until the caller
+    /// records the close. A busy transition refuses before release. A canceled
+    /// caller gets no hold and the driver keeps its binding.
     pub async fn release_bridge(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+        cancel: &AppendCancellation,
+    ) -> Result<Option<KeyHold<'_, SessionId>>, QueueError> {
+        let transition = self
+            .deps
+            .provider_sessions
+            .try_hold_existing(session_id)
+            .await?;
+        Ok(self
+            .release_binding(session_id, agent_id, Some(cancel))
+            .await?
+            .then_some(transition))
+    }
+
+    async fn release_binding(
         &self,
         session_id: SessionId,
         agent_id: AgentId,
@@ -353,7 +376,7 @@ impl QueueAdmission {
             .filter_map(|&(session, agent)| (session == session_id).then_some(agent))
             .collect();
         for agent in agents {
-            if let Err(error) = self.release_bridge(session_id, agent, None).await {
+            if let Err(error) = self.release_binding(session_id, agent, None).await {
                 tracing::error!(
                     %session_id,
                     agent_id = %agent,
@@ -362,6 +385,30 @@ impl QueueAdmission {
                 );
             }
         }
+    }
+
+    // Bind before releasing the old owner so the provider never loses a held conversation.
+    async fn retain_conversation(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        run_id: RunId,
+        driver: &Arc<dyn ProviderDriver>,
+    ) -> Result<(), DriverError> {
+        let previous = self
+            .lock()
+            .bridges
+            .get_mut(&(session, agent))
+            .and_then(|held| {
+                held.replace(BridgeBinding {
+                    run_id,
+                    driver: Arc::clone(driver),
+                })
+            });
+        if let Some(previous) = previous.filter(|binding| binding.run_id != run_id) {
+            previous.driver.close_agent_run(previous.run_id).await?;
+        }
+        Ok(())
     }
 
     /// Releases the reservation even when a bridge keeps the provider's conversation open.
@@ -791,21 +838,14 @@ impl AgentStart {
                 opening,
             )
             .await?;
-        // Bind the new run before releasing the old one so the provider always has an owner.
-        let previous = self
-            .admission
-            .lock()
-            .bridges
-            .get_mut(&(self.session_id, self.agent.agent_id))
-            .and_then(|held| {
-                held.replace(BridgeBinding {
-                    run_id: self.run_id,
-                    driver: Arc::clone(&self.driver),
-                })
-            });
-        if let Some(previous) = previous.filter(|binding| binding.run_id != self.run_id) {
-            previous.driver.close_agent_run(previous.run_id).await?;
-        }
+        self.admission
+            .retain_conversation(
+                self.session_id,
+                self.agent.agent_id,
+                self.run_id,
+                &self.driver,
+            )
+            .await?;
         let session = &prepared.create_params;
         let step_bound = read_step_bound(&deps.pool, self.session_id).await?;
         for grant in self.grants() {

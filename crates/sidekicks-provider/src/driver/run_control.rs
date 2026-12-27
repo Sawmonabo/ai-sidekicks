@@ -628,20 +628,25 @@ pub struct NativeHelperStart {
 /// tree owns active helpers, including those recovered after a restart.
 pub trait HelperOpening: std::fmt::Debug + Send + Sync {}
 
+/// A place held until the helper enters the tree, or no place when there is no cap.
+pub type HelperReservation = Result<Option<Box<dyn HelperOpening>>, DomainError>;
+
 /// Applies the same explicit limits to native and direct starts.
 pub trait HelperAdmission: Send + Sync {
     /// Refuses a start outside the caller's allowance. A message to a running
     /// helper needs no place. Drop the place if this call will no longer start.
-    fn reserve_helper(
-        &self,
-        start: NativeHelperStart,
-    ) -> BoxFuture<'_, Result<Option<Box<dyn HelperOpening>>, DomainError>>;
+    fn reserve_helper(&self, start: NativeHelperStart) -> BoxFuture<'_, HelperReservation>;
 }
 
 /// Opens the binding of a turn the daemon starts on a session itself; the run queue serves it.
 pub trait DaemonTurnBindingResolver: Send + Sync {
     /// The gate for native calls while an explicit delegation limit is set.
     fn helper_admission(&self) -> Option<&dyn HelperAdmission>;
+
+    /// Reserve an idle helper before consuming a one-use approval. Only called by
+    /// override_denial under the session queue hold, never for running injections.
+    fn reserve_approved_helper(&self, start: NativeHelperStart)
+    -> BoxFuture<'_, HelperReservation>;
 
     /// The binding on the requested provider and the session's lead agent. A provider move
     /// leaves the original caller with `NoProviderSession`. Under

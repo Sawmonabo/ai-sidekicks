@@ -32,7 +32,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
-    DaemonTurnProcess, InterruptRunRequest,
+    DaemonTurnProcess, HelperReservation, InterruptRunRequest, NativeHelperStart,
 };
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
@@ -715,6 +715,13 @@ impl DaemonTurnBindingResolver for QueueAdmission {
         &self,
     ) -> Option<&dyn sidekicks_provider::driver::run_control::HelperAdmission> {
         self.deps.engine.delegation_limits().map(|_| self as _)
+    }
+
+    fn reserve_approved_helper(
+        &self,
+        start: NativeHelperStart,
+    ) -> BoxFuture<'_, HelperReservation> {
+        self.reserve_native(start, super::delegation::NativeRequest::Approval)
     }
 
     fn open_daemon_turn_binding(

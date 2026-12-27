@@ -11,7 +11,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::run_control::{HelperAdmission, HelperOpening, NativeHelperStart};
+use sidekicks_provider::driver::run_control::{
+    HelperAdmission, HelperOpening, HelperReservation, NativeHelperStart,
+};
 use sidekicks_session::agent_tree::read::delegation::{Capacity, ChildStart, child_capacity};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
@@ -37,13 +39,27 @@ impl Drop for Opening {
     }
 }
 
+/// The approval driver runs inside the queue's serialized press. A native
+/// tool call or a discussion asks for a place from outside the hold.
+pub(super) enum NativeRequest {
+    Call,
+    Approval,
+}
+
 impl HelperAdmission for QueueAdmission {
-    fn reserve_helper(
+    fn reserve_helper(&self, start: NativeHelperStart) -> BoxFuture<'_, HelperReservation> {
+        self.reserve_native(start, NativeRequest::Call)
+    }
+}
+
+impl QueueAdmission {
+    pub(super) fn reserve_native(
         &self,
         start: NativeHelperStart,
-    ) -> BoxFuture<'_, Result<Option<Box<dyn HelperOpening>>, DomainError>> {
+        request: NativeRequest,
+    ) -> BoxFuture<'_, HelperReservation> {
         Box::pin(async move {
-            match self.reserve_native_start(start).await {
+            match self.reserve_native_start(start, request).await {
                 Ok(place) => Ok(place),
                 Err(QueueError::Refused(reason)) => Err(reason),
                 Err(error) => {
@@ -59,20 +75,28 @@ impl HelperAdmission for QueueAdmission {
             }
         })
     }
-}
 
-impl QueueAdmission {
     async fn reserve_native_start(
         &self,
         start: NativeHelperStart,
+        request: NativeRequest,
     ) -> Result<Option<Box<dyn HelperOpening>>, QueueError> {
-        let hold = self
-            .deps
-            .session_lock
-            .hold_checked(start.session_id)
-            .await?;
+        let session_id = start.session_id;
+        let _hold = match request {
+            NativeRequest::Call => Some(self.deps.session_lock.hold_checked(session_id).await?),
+            NativeRequest::Approval => {
+                if self.reached_limit(session_id).await?.is_some() {
+                    return Err(DomainError::new(
+                        "This session has reached its spending limit.",
+                        RefusalCode::DaemonLimitExceeded,
+                    )
+                    .into());
+                }
+                None
+            }
+        };
         if !self
-            .needs_place(&hold, ChildStart::Native(start.clone()))
+            .needs_place(session_id, ChildStart::Native(start.clone()))
             .await?
         {
             return Ok(None);
@@ -99,7 +123,7 @@ impl QueueAdmission {
         parent: RunId,
         target: Option<AgentId>,
     ) -> Result<(), QueueError> {
-        self.needs_place(hold, ChildStart::Direct { parent, target })
+        self.needs_place(*hold.key(), ChildStart::Direct { parent, target })
             .await?;
         Ok(())
     }
@@ -110,19 +134,19 @@ impl QueueAdmission {
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        self.needs_place(hold, ChildStart::Restart(run_id)).await?;
+        self.needs_place(*hold.key(), ChildStart::Restart(run_id))
+            .await?;
         Ok(())
     }
 
     async fn needs_place(
         &self,
-        hold: &KeyHold<'_, SessionId>,
+        session_id: SessionId,
         start: ChildStart,
     ) -> Result<bool, QueueError> {
         let Some(limits) = self.deps.engine.delegation_limits() else {
             return Ok(false);
         };
-        let session_id = *hold.key();
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
         let pending = lock(&self.native_starts)
             .iter()

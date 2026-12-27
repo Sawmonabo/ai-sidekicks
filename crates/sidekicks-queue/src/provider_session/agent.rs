@@ -159,18 +159,33 @@ impl ProviderSessions {
         working_folder: PathBuf,
         source: AgentOpening<'_>,
     ) -> Result<RuntimeBindingId, PortError> {
-        let (origin, expected_handle) = match source {
-            AgentOpening::Message(origin) => (origin, None),
-            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle)),
+        let (origin, expected_handle, reattach) = match source {
+            AgentOpening::Message(origin) => (origin, None, None),
+            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle), None),
+            AgentOpening::Helper(leg) => (
+                RecoveryOrigin::RunStart,
+                Some(
+                    leg.resume_handle
+                        .as_deref()
+                        .ok_or("the agent cannot resume")?,
+                ),
+                Some(leg),
+            ),
         };
         let mut session = opening.create_params.clone();
         let session_id = session.session_id;
         let account = session.provider_account_id.clone();
         let provider = opening.provider.clone();
-        let account_hold = self
-            .hold_start_account_free(session_id, provider.clone(), account.clone())
-            .await?;
-        let transition = self.hold_start(session_id).await?;
+        // A helper reattaches inside run_with_lead_free. Never wait again for a
+        // provider switch or a session transition while holding the queue.
+        let holds = if reattach.is_none() {
+            let account = self
+                .hold_start_account_free(session_id, provider.clone(), account.clone())
+                .await?;
+            Some((self.hold_start(session_id).await?, account))
+        } else {
+            None
+        };
         let contract_version = self
             .deps
             .providers
@@ -190,6 +205,7 @@ impl ProviderSessions {
             && !resume.as_ref().is_some_and(|leg| {
                 leg.resume_handle.as_deref() == Some(handle)
                     && leg.spawn_config.provider_account_id == account
+                    && reattach.is_none_or(|saved| leg.id == saved.id && leg.run_id == run_id)
             })
         {
             return Err("the agent's approved conversation is no longer available".into());
@@ -197,29 +213,39 @@ impl ProviderSessions {
         let resume = resume.and_then(stored_agent_handle);
         // The level may have changed while the account was busy. The transition
         // hold now keeps this opening stable while its process is selected.
-        let posture = self
-            .deps
-            .execution_postures
-            .resolved_posture_for(&run_id)
-            .ok_or(ProviderSessionError::NoPosture { session_id })?;
+        if reattach.is_none() {
+            session.execution_posture = self.deps.execution_postures.resolved_posture_for(&run_id);
+        }
+        if session.execution_posture.is_none() {
+            return Err(ProviderSessionError::NoPosture { session_id }.into());
+        }
         let configuration = agent.resolved_configuration.as_ref();
         let binding_id = mint_runtime_binding_id();
         let cursors = &self.deps.binding_cursors;
-        cursors
-            .open_binding(
-                session_id,
-                binding_id.clone(),
-                run_id,
-                provider.clone(),
-                account.clone(),
+        let unrecorded = if let Some(leg) = reattach {
+            Some(
+                cursors
+                    .open_relaunch(session_id, leg, binding_id.clone())
+                    .await?,
             )
-            .await?;
-        session.execution_posture = Some(posture);
+        } else {
+            cursors
+                .open_binding(
+                    session_id,
+                    binding_id.clone(),
+                    run_id,
+                    provider.clone(),
+                    account.clone(),
+                )
+                .await?;
+            None
+        };
         session.on_mcp_server_status =
             (opening.function_legs_for)(&binding_id).on_mcp_server_status;
         let spawn_config = spawn_config_of(&session);
         let params = OpenAgentRunParams {
             run_id,
+            delivery: cursors.hold_agent_delivery(&binding_id)?,
             name: agent.name.clone(),
             binding_id: binding_id.clone(),
             session,
@@ -240,8 +266,10 @@ impl ProviderSessions {
             Ok(handle) => handle,
             Err(error) => {
                 cursors.forget_binding(&binding_id);
-                drop(transition);
-                drop(account_hold);
+                if reattach.is_some() {
+                    return Err(error.into());
+                }
+                drop(holds);
                 self.post_open_action(
                     session_id,
                     &error,
@@ -257,6 +285,8 @@ impl ProviderSessions {
             driver.close_agent_run(run_id).await?;
             return Err("the agent opened a different conversation".into());
         }
+        // The epoch continues on the original run. Record today's composed
+        // settings so a later redial cannot restore withdrawn access.
         if let Err(unrecorded) = cursors
             .record_opened_binding(CreateRuntimeBindingInput {
                 id: binding_id.clone(),
@@ -279,7 +309,13 @@ impl ProviderSessions {
                 }
             });
         }
-        driver.settle_agent(agent.agent_id).await?;
+        drop(unrecorded);
+        if let Err(error) = driver.settle_agent(agent.agent_id).await {
+            if reattach.is_some() {
+                driver.close_agent_run(run_id).await?;
+            }
+            return Err(error.into());
+        }
         Ok(binding_id)
     }
 }

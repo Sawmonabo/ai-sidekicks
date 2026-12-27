@@ -1,6 +1,7 @@
 //! One press follows its recorded conversation. A resting independent agent needs its own
 //! admitted turn, with the press as its opening instead of a queued message from the person.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_approval::reviewer_denials::{
@@ -14,16 +15,21 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::ports::LeadWake;
+use sidekicks_provider::driver::ports::{GoalConversation, LeadWake};
 use sidekicks_provider::driver::run_control::{DaemonTurnBinding, DenialOverrideOutcome};
-use sidekicks_provider::runtime_binding::store::read_binding;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
+use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
+use sidekicks_session::queue_store::bridge;
+use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{
-    AgentStart, ChildRunScope, DriverError, ExecutionPosture, PortError, QueueAdmission,
-    QueueError, ReadLength, RunId, RunStateReader, live_child_runs, read_run_provider,
-    session_read_bound,
+    AgentOpening, AgentStart, ChildRunProvenance, ChildRunScope, DriverError, ExecutionPosture,
+    ObservedBinding, PortError, QueueAdmission, QueueError, QueueItemReader, ReadLength,
+    RunAgentReader, RunId, RunStateReader, compose_agent_entry, helper_owner, live_child_runs,
+    read_run_provider, session_read_bound,
 };
+use crate::provider_session::errors::ProviderSessionError;
 use crate::recorder::session_agent_queued;
 use crate::service::RunQueue;
 
@@ -54,7 +60,12 @@ impl RunQueue {
             .spawn(async move {
                 records
                     .override_denial(&request, |press| async move {
-                        if press.params.independent.is_some() {
+                        if let Some(owner) = &press.params.independent
+                            && press.params.helper_parent.is_some()
+                            && press.driver.needs_helper_resume(owner.agent_id)
+                        {
+                            queue.reopen_for_helper(press).await.map_err(approval_error)
+                        } else if press.params.independent.is_some() {
                             queue
                                 .admission()
                                 .approve_agent(press)
@@ -76,6 +87,71 @@ impl RunQueue {
             .await
             .map_err(|error| DenialOverrideError::Driver(DriverError::Internal(Box::new(error))))?
     }
+
+    // Reserve memory and the original payer before taking the queue hold. Existing
+    // takes the provider and transition holds without waking the session lead.
+    async fn reopen_for_helper(
+        &self,
+        press: ApprovalDispatch,
+    ) -> Result<DenialOverrideOutcome, QueueError> {
+        let admission = self.admission();
+        let deps = &admission.deps;
+        let session_id = press.params.session_id;
+        let unavailable = || session_process_unavailable(session_id);
+        let owner = press.params.independent.as_ref().ok_or_else(unavailable)?;
+        let original = owner.binding_id.clone();
+        let provider = deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(read_binding(reader, &original)?.map(|leg| leg.provider_name))
+            })
+            .await?
+            .ok_or_else(unavailable)?;
+        let leg = read_agent_leg(
+            &deps.pool,
+            &*deps.read_damaged_from_sequence,
+            session_id,
+            owner.agent_id,
+            provider,
+        )
+        .await
+        .map_err(ProviderSessionError::from)?
+        .filter(|leg| {
+            leg.resume_handle == press.params.resume_handle
+                && leg
+                    .resume_handle
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_empty())
+                && leg.spawn_config.provider_account_id == press.params.account
+        })
+        .ok_or_else(unavailable)?;
+        if !Arc::ptr_eq(&press.driver, &deps.providers.lookup(&leg.provider_name)?) {
+            return Err(unavailable().into());
+        }
+        let _place = if press
+            .driver
+            .starts_agent_process(owner.agent_id, press.params.account.clone(), None)
+            .await
+        {
+            Some(
+                admission
+                    .wait_for_start(session_id, &leg.provider_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let leg = Arc::new(leg);
+        self.run_with_lead_free(
+            session_id,
+            LeadWake::Existing(GoalConversation::Independent(Arc::clone(&leg))),
+            |account| async move {
+                let _account = account;
+                admission.resume_helper_owner(press, &leg).await
+            },
+        )
+        .await?
+    }
 }
 
 fn approval_error(error: QueueError) -> DriverError {
@@ -87,6 +163,144 @@ fn approval_error(error: QueueError) -> DriverError {
 }
 
 impl QueueAdmission {
+    // The parent stays ended. Reattach its selected conversation on the original
+    // account and let the driver's normal helper admission create the only turn.
+    async fn resume_helper_owner(
+        &self,
+        mut press: ApprovalDispatch,
+        leg: &RuntimeBinding,
+    ) -> Result<DenialOverrideOutcome, QueueError> {
+        let session = press.params.session_id;
+        let unavailable = || session_process_unavailable(session);
+        let owner = press.params.independent.as_mut().ok_or_else(unavailable)?;
+        let id = owner.agent_id;
+        let original = owner.run_id;
+        let denied = press.params.run_id;
+        let run = leg.run_id;
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session, None);
+        let provider = leg.provider_name.clone();
+        let account = press.params.account.clone();
+        let (agent, task) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let reader = &reader.unchecked_transaction()?;
+                let agents = RunAgentReader::new(reader);
+                let agent = agents.read_agent_binding(&session, &run)?;
+                let task = QueueItemReader::new(reader).bridge_task(&session, &original)?;
+                if agent.agent_id != id
+                    || agent.pending_switch.is_some()
+                    || helper_owner(reader, session, denied, &provider, bound)? != Some(id)
+                    || agents.read_admitted_account(&session, &run)? != account
+                    || !bridge::can_reattach(reader, session, id, task.is_some())?
+                    || !live_child_runs(reader, session, id, bound, ChildRunScope::Conversation)?
+                        .is_empty()
+                    || !RunStateReader::new(reader)
+                        .read_run_parentage(&run)?
+                        .is_some_and(|parent| {
+                            parent.session_id == session
+                                && parent.state.is_terminal()
+                                && matches!(
+                                    parent.reached_by,
+                                    Some(
+                                        ChildRunProvenance::BridgeRun
+                                            | ChildRunProvenance::WorkflowStep
+                                    )
+                                )
+                        })
+                {
+                    return Err(session_process_unavailable(session).into());
+                }
+                Ok::<_, QueueError>((agent, task))
+            })
+            .await?;
+        if agent.binding.provider_name != leg.provider_name
+            || agent
+                .binding
+                .provider_account_id
+                .as_ref()
+                .is_some_and(|account| account != &press.params.account)
+            || !press.driver.needs_helper_resume(id)
+        {
+            return Err(unavailable().into());
+        }
+        let sessions = &self.deps.provider_sessions;
+        require_desktop_writer(
+            session,
+            sessions
+                .prepare_leg(session, leg, WriterRead::Current)
+                .await?,
+        )?;
+        let dispatch = self
+            .prepare_dispatch(
+                session,
+                compose_agent_entry(agent, ObservedBinding::default()),
+                Some(press.params.account.clone()),
+                task.as_ref(),
+                None,
+                None,
+            )
+            .await?;
+        let grant = task.as_ref().and_then(|task| task.grant.as_deref());
+        if let Some(grant) = grant {
+            grant.verify_opening(&dispatch.agent, &dispatch.prepared.create_params)?;
+        }
+        owner.run_id = run;
+        owner.binding_id = sessions
+            .open_agent(
+                press.driver.as_ref(),
+                run,
+                &dispatch.agent,
+                &dispatch.prepared,
+                dispatch.working_folder,
+                AgentOpening::Helper(leg),
+            )
+            .await
+            .map_err(QueueError::AgentStart)?;
+        // A lost answer to a preflight read has no approval in flight. Only
+        // the native request binds the press to this serving process.
+        let bound = Arc::new(AtomicBool::new(false));
+        let dispatched = Arc::clone(&bound);
+        let bind = press.params.bind_recipient;
+        press.params.bind_recipient = Arc::new(move |process| {
+            bind(process);
+            dispatched.store(true, Ordering::Release);
+        });
+        let answer = async {
+            sessions.refuse_stopping(session)?;
+            if let Some(grant) = grant {
+                grant.verify_live(
+                    &self.deps.providers,
+                    press.driver.as_ref(),
+                    session,
+                    &dispatch.agent,
+                )?;
+            }
+            press
+                .driver
+                .override_denial(press.params)
+                .await
+                .map_err(QueueError::from)
+        }
+        .await;
+        if answer.is_ok()
+            || (matches!(answer, Err(QueueError::Driver(DriverError::Unanswered(_))))
+                && bound.load(Ordering::Acquire))
+        {
+            // This is only a process lifetime. Never mint a caller's bridge handle.
+            self.lock().bridges.entry((session, id)).or_default();
+            if let Err(error) = self
+                .retain_conversation(session, id, run, &press.driver)
+                .await
+            {
+                tracing::warn!(%session, %error, "closing a superseded agent binding failed");
+            }
+        } else {
+            press.driver.close_agent_run(run).await?;
+        }
+        answer
+    }
+
     // Serialize the choice with other sends, then let the recorded run keep its place
     // while it waits for budget, memory, the provider and the start gates.
     async fn approve_agent(

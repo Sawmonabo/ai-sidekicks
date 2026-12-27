@@ -286,6 +286,9 @@ pub enum InboundOutcome {
     },
     /// The subagent's run started.
     ChildRunStarted {
+        /// Keeps this child's deliveries on the original cursor even when
+        /// the parent has moved on to another binding.
+        delivery: std::sync::Arc<()>,
         /// Its run.
         run_id: RunId,
     },

@@ -161,6 +161,7 @@ impl RunInboundDispatch {
                 subagent,
                 approval,
             } => {
+                let delivery = self.lock_epochs().hold_delivery(&binding.id)?;
                 let started = match approval {
                     Some(approval) => {
                         self.engine
@@ -175,7 +176,7 @@ impl RunInboundDispatch {
                 };
                 match started {
                     Some(SubagentRunStart::Running(run_id)) => {
-                        InboundOutcome::ChildRunStarted { run_id }
+                        InboundOutcome::ChildRunStarted { run_id, delivery }
                     }
                     Some(SubagentRunStart::Refused(run_id, reason)) => {
                         InboundOutcome::ChildRunRefused { run_id, reason }

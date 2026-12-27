@@ -11,7 +11,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
-    DaemonTurnProcess,
+    DaemonTurnProcess, HelperReservation, NativeHelperStart,
 };
 use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
@@ -41,6 +41,13 @@ impl DaemonTurnBindingResolver for OpeningBindings {
         &self,
     ) -> Option<&dyn sidekicks_provider::driver::run_control::HelperAdmission> {
         self.bindings.helper_admission()
+    }
+
+    fn reserve_approved_helper(
+        &self,
+        start: NativeHelperStart,
+    ) -> BoxFuture<'_, HelperReservation> {
+        self.bindings.reserve_approved_helper(start)
     }
 
     fn open_daemon_turn_binding(

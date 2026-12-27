@@ -60,6 +60,12 @@ pub trait AgentRunDriver {
         opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool>;
 
+    /// Whether this driver can restore an absent independent conversation
+    /// solely to deliver a native helper's approval.
+    fn needs_helper_resume(&self, _agent_id: AgentId) -> bool {
+        false
+    }
+
     /// The live process to measure for this agent, when the driver can observe one.
     fn agent_process_id(&self, agent_id: AgentId) -> Option<u32>;
 }
@@ -145,6 +151,8 @@ pub struct OpenAgentRunParams {
     pub name: ToolName,
     /// The run to route to this conversation.
     pub run_id: RunId,
+    /// Keeps deliveries on this route attributable until the route is released.
+    pub delivery: Arc<()>,
     /// The binding the run starts under.
     pub binding_id: RuntimeBindingId,
     /// The root prepared for this run.
@@ -470,6 +478,7 @@ struct Conversation<Parts> {
 // Each run keeps the handle passed to its binding writer. A later opening of
 // the same agent can return a different thread before this run's first turn.
 struct AgentBinding {
+    _delivery: Arc<()>,
     agent_id: AgentId,
     binding_id: RuntimeBindingId,
     handle: Arc<ProviderSessionHandle>,
@@ -518,6 +527,7 @@ impl<Parts> AgentRuns<Parts> {
             session,
             name,
             run_id,
+            delivery,
             binding_id,
             goal,
             working_folder,
@@ -590,6 +600,7 @@ impl<Parts> AgentRuns<Parts> {
         routes.runs.insert(
             run_id,
             AgentBinding {
+                _delivery: delivery,
                 agent_id,
                 binding_id,
                 handle: opened,

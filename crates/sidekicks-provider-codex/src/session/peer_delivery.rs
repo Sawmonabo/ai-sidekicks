@@ -22,7 +22,8 @@ use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
 use sidekicks_provider::driver::run_control::{
-    DaemonTurnBindingResolver, DaemonTurnProcess, RunToolBoundary, SteerTurnEndedError,
+    DaemonTurnBindingResolver, DaemonTurnProcess, NativeHelperStart, RunToolBoundary,
+    SteerTurnEndedError,
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -488,6 +489,21 @@ impl CodexPeerDelivery {
     ) -> Result<(), CodexError> {
         if let Some(pending) = target.pending.take() {
             let words = target.words()?;
+            let _place = self
+                .dependencies
+                .daemon_turn_bindings
+                .reserve_approved_helper(NativeHelperStart {
+                    session_id: target.conversation.session_id,
+                    parent: target.conversation.parent_run_id,
+                    call_id: pending.denied.text().as_str().to_owned(),
+                    recipient: Some((
+                        DESCRIPTOR.provider_id(),
+                        target.conversation.thread_id.clone(),
+                    )),
+                    exempt_from_parallel_limit: false,
+                })
+                .await
+                .map_err(|reason| CodexError::Driver(reason.into()))?;
             return target
                 .conversation
                 .start_helper(IdleHelperInput::Approved(words, pending, target.event))

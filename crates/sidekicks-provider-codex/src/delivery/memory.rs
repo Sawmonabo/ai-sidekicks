@@ -101,6 +101,9 @@ pub(crate) struct CodexBoundChildRun {
 /// observe that lifetime but cannot extend it into the helper's next run.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HelperAdmission {
+    /// An admitted child can outlive its parent's binding. Keep that cursor
+    /// through the child's final lifecycle delivery, independently of hooks.
+    pub(crate) delivery: Option<Arc<()>>,
     /// The run accepted by the engine.
     pub(crate) run_id: RunId,
     lifetime: Arc<()>,
@@ -111,6 +114,7 @@ impl HelperAdmission {
     pub(crate) fn new(run_id: RunId) -> Self {
         Self {
             run_id,
+            delivery: None,
             lifetime: Arc::new(()),
         }
     }

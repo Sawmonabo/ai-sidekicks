@@ -47,7 +47,7 @@ use sidekicks_provider::driver::ports::{
 };
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
-    DaemonTurnProcess,
+    DaemonTurnProcess, HelperReservation, NativeHelperStart,
 };
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::driver::test_registry::new_agent_id;
@@ -573,6 +573,13 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
         &self,
     ) -> Option<&dyn sidekicks_provider::driver::run_control::HelperAdmission> {
         None
+    }
+
+    fn reserve_approved_helper(
+        &self,
+        _start: NativeHelperStart,
+    ) -> BoxFuture<'_, HelperReservation> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     fn open_daemon_turn_binding(

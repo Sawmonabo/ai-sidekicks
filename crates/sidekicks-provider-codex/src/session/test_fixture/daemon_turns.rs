@@ -12,7 +12,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
-    DaemonTurnProcess,
+    DaemonTurnProcess, HelperReservation, NativeHelperStart,
 };
 use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -75,6 +75,13 @@ impl DaemonTurnBindingResolver for TestDaemonTurnBindings {
         &self,
     ) -> Option<&dyn sidekicks_provider::driver::run_control::HelperAdmission> {
         None
+    }
+
+    fn reserve_approved_helper(
+        &self,
+        _start: NativeHelperStart,
+    ) -> BoxFuture<'_, HelperReservation> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     fn open_daemon_turn_binding(

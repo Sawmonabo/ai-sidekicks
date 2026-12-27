@@ -280,6 +280,7 @@ impl InboundDispatch for RecordingRunEngine {
                 match lock(&self.refused_child_runs).pop_front() {
                     Some((run_id, reason)) => InboundOutcome::ChildRunRefused { run_id, reason },
                     None => InboundOutcome::ChildRunStarted {
+                        delivery: std::sync::Arc::new(()),
                         run_id: new_run_id(),
                     },
                 },

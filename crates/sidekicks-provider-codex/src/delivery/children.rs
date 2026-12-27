@@ -376,6 +376,10 @@ impl CodexFrameDelivery {
         // the only frame we observed before it rested was the completion.
         child.hook_turn_id = turn_id.map(str::to_owned);
         let was_admitted = child.admission.is_some();
+        let _delivery = child
+            .admission
+            .as_mut()
+            .and_then(|admission| admission.delivery.take());
         if completion.is_err() {
             child.admission = None;
         }
@@ -547,8 +551,10 @@ impl CodexFrameDelivery {
         child.admission = None;
         let mut turn_number = None;
         let child_run_id = match self.send(record, start, method).await {
-            Some(InboundOutcome::ChildRunStarted { run_id }) => {
-                child.admission = Some(HelperAdmission::new(run_id));
+            Some(InboundOutcome::ChildRunStarted { run_id, delivery }) => {
+                let mut admission = HelperAdmission::new(run_id);
+                admission.delivery = Some(delivery);
+                child.admission = Some(admission);
                 turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
                     self.dependencies.engine.as_ref(),
                     run_id,

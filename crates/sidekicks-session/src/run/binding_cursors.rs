@@ -385,6 +385,13 @@ impl RunBindingCursors {
         Ok(())
     }
 
+    /// A driver's independent route can still deliver on an ended run's
+    /// conversation. Hold its cursor until the route goes away. Fails if the
+    /// session or binding has already closed.
+    pub fn hold_agent_delivery(&self, id: &RuntimeBindingId) -> Result<Arc<()>, EpochCursorError> {
+        lock(&self.epochs).hold_delivery(id)
+    }
+
     /// Records the row of a binding `open_binding` opened; when the write fails, forgets its
     /// cursor and fails with the store's error.
     pub async fn record_opened_binding(
@@ -710,12 +717,18 @@ impl RunBindingCursors {
         let session = sessions.open(session_id)?;
         let mut epochs = lock(&self.epochs);
         for ended_run_id in std::mem::take(&mut session.ended_run_ids) {
-            // The lead can still continue on its last binding while an unrelated child runs.
-            if !is_lead
-                && session
-                    .current_binding
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == ended_run_id)
+            // Held independent conversations and native children can still
+            // receive frames, even after the lead has opened a newer turn.
+            let delivering = session
+                .binding_ids_by_run
+                .get(&ended_run_id)
+                .is_some_and(|ids| ids.iter().any(|id| epochs.delivering(id)));
+            if delivering
+                || (!is_lead
+                    && session
+                        .current_binding
+                        .as_ref()
+                        .is_some_and(|(current, _)| *current == ended_run_id))
             {
                 session.ended_run_ids.insert(ended_run_id);
             } else {
