@@ -137,7 +137,11 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const exitCode = status.state === "exited" ? status.exitCode : output.exitCode;
   const hasExited = exitCode !== undefined;
   const isWriteEnabled =
-    !readOnly && canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited;
+    !readOnly &&
+    canTypeIntoShell(lease.holder) &&
+    output.isFollowing &&
+    !output.inputBlocked &&
+    !hasExited;
   const appearanceRefusal = useShellAppearance(
     bridge,
     { sessionId, terminalId },
@@ -170,6 +174,14 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
           shell={shell}
           outputSubscriptionId={outputSubscriptionId}
           lease={lease}
+        />
+      )}
+      {isShown && output.inputBlocked && !hasExited && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-terminal-pane__paste-line"
+          words="Couldn't queue input · Typing paused until the terminal catches up"
+          politeness="assertive"
         />
       )}
       {!isShown || !pasteEndedLine.isShown ? null : (

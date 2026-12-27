@@ -12,6 +12,8 @@
 // A write refused while no pane follows is kept for the next pane that does. A shell found gone
 // lets go of what waits, of the kept refusal and of what is still to come.
 
+import { TERMINAL_WRITE_MAX_BYTES } from "@ai-sidekicks/contracts/terminal";
+import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 
@@ -32,10 +34,13 @@ export class ShellInputBinding {
   #bound: OpenedInput | undefined;
   /** The inputs closed that may still hand something back, until each is told `closed`. */
   readonly #closing = new Set<OpenedInput["token"]>();
-  /** What waits to be sent, oldest first: what came back, then what was typed. */
-  #held: UnsentShellInput[] = [];
-  /** How many of `#held`, at its head, were handed back. */
-  #handedBackCount = 0;
+  /** Returned writes already accepted by the transport always precede new input. */
+  readonly #returned: UnsentShellInput[] = [];
+  readonly #held: UnsentShellInput[] = [];
+  // Reserve at most one wire write for new input while the stream is unavailable.
+  #remaining: number = TERMINAL_WRITE_MAX_BYTES;
+  #blocked = false;
+  #onBlocked: ((blocked: boolean) => void) | undefined;
   /** Whether a pane follows the shell's output. */
   #isFollowed = false;
   #isGone = false;
@@ -74,6 +79,7 @@ export class ShellInputBinding {
       !this.#isFollowed &&
       this.#stopSending === undefined &&
       this.#closing.size === 0 &&
+      this.#returned.length === 0 &&
       this.#held.length === 0 &&
       this.#keptRefusal === undefined
     );
@@ -84,7 +90,12 @@ export class ShellInputBinding {
    * while no pane followed first. A stream the binding opened to send what waited is let go, its
    * bound input closing as a stream's end closes it, and what waits goes on the pane's stream.
    */
-  public follow(onRefusal: (refusal: Refusal | undefined) => void): void {
+  public follow(
+    onRefusal: (refusal: Refusal | undefined) => void,
+    onBlocked: (blocked: boolean) => void,
+  ): void {
+    this.#onBlocked = onBlocked;
+    onBlocked(this.#blocked);
     this.#isFollowed = true;
     this.#onRefusal = onRefusal;
     const keptRefusal = this.#keptRefusal;
@@ -151,9 +162,10 @@ export class ShellInputBinding {
    */
   public dropHeld(): boolean {
     this.#isGone = true;
-    const hadHeld = this.#held.length > 0;
-    this.#held = [];
-    this.#handedBackCount = 0;
+    const hadHeld = this.#held.length + this.#returned.length > 0;
+    this.#held.length = 0;
+    this.#returned.length = 0;
+    this.#resumeInput();
     this.#keptRefusal = undefined;
     this.#closing.clear();
     this.#settle();
@@ -169,6 +181,7 @@ export class ShellInputBinding {
   public close(stopFollowing: () => void): void {
     this.#isFollowed = false;
     this.#onRefusal = undefined;
+    this.#onBlocked = undefined;
     const bound = this.#bound;
     this.#bound = undefined;
     stopFollowing();
@@ -178,12 +191,41 @@ export class ShellInputBinding {
     this.#settle();
   }
 
-  #send(typed: UnsentShellInput): void {
-    if (this.#isGone) return;
-    if (this.#bound !== undefined && this.#closing.size === 0 && this.#held.length === 0) {
+  #send(typed: Exclude<UnsentShellInput, { kind: "queued" }>): void {
+    if (this.#isGone || this.#blocked) return;
+    const text = typed.kind === "keys" ? typed.data : typed.text;
+    if (!text) return;
+    if (
+      this.#bound !== undefined &&
+      this.#closing.size === 0 &&
+      this.#held.length === 0 &&
+      this.#returned.length === 0
+    ) {
       sendHeld(this.#bound.input, typed);
-    } else {
-      this.#held.push(typed);
+      return;
+    }
+    // A paste is one gesture. Never queue a prefix or let a later Enter overtake it.
+    if (!this.#reserve(text)) {
+      this.#blocked = true;
+      this.#onBlocked?.(true);
+      return;
+    }
+    this.#held.push(typed);
+  }
+
+  #reserve(text: string): boolean {
+    if (text.length > this.#remaining) return false;
+    const bytes = measureUtf8ByteLength(text);
+    if (bytes > this.#remaining) return false;
+    this.#remaining -= bytes;
+    return true;
+  }
+
+  #resumeInput(): void {
+    this.#remaining = TERMINAL_WRITE_MAX_BYTES;
+    if (this.#blocked) {
+      this.#blocked = false;
+      this.#onBlocked?.(false);
     }
   }
 
@@ -212,16 +254,30 @@ export class ShellInputBinding {
     if (this.#isGone || (token !== this.#bound?.token && !this.#closing.has(token))) {
       return;
     }
-    this.#held.splice(this.#handedBackCount, 0, unsent);
-    this.#handedBackCount += 1;
+    this.#returned.push(unsent);
+    // These bytes were accepted before the gap. Keep all of them even if they
+    // exceed the offline allowance, and stop accepting more until they drain.
+    if (unsent.kind === "queued") {
+      for (const write of unsent.writes) {
+        if (!this.#reserve(write.data)) {
+          this.#remaining = 0;
+          break;
+        }
+      }
+    } else if (!this.#reserve(unsent.kind === "keys" ? unsent.data : unsent.text)) {
+      this.#remaining = 0;
+    }
   }
 
   /** Sends what is held, in order, once a subscription is bound and no closed input is pending. */
   #flushHeld(): void {
     const bound = this.#bound;
     if (bound !== undefined && this.#closing.size === 0) {
-      this.#handedBackCount = 0;
-      for (const held of this.#held.splice(0)) {
+      const returned = this.#returned.splice(0);
+      const typed = this.#held.splice(0);
+      this.#resumeInput();
+      for (const held of returned) sendHeld(bound.input, held);
+      for (const held of typed) {
         sendHeld(bound.input, held);
       }
     }
@@ -237,7 +293,7 @@ export class ShellInputBinding {
     if (this.#isFollowed || this.#closing.size > 0) {
       return;
     }
-    if (this.#held.length > 0) {
+    if (this.#held.length + this.#returned.length > 0) {
       if (this.#stopSending === undefined) {
         // An immediate open can drain the queue before followOutput returns its disposer.
         let endedOnOpen = false;

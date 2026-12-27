@@ -47,6 +47,8 @@ export interface ShellOutput {
    * while it is opened again; what is typed meanwhile waits for the new subscription.
    */
   readonly isFollowing: boolean;
+  /** A key or paste could not fit while waiting for the output subscription. */
+  readonly inputBlocked: boolean;
   /** Whether the feed's first frame, the shell's output and who holds it, has arrived. */
   readonly hasOutput: boolean;
   /** A replay may carry a newer holder than the list. Keep no replay bytes in React. */
@@ -114,17 +116,24 @@ export function useShellOutput(bridge: PlatformBridge, subject: ShellOutputSubje
           declareFlow(paused);
         }
       });
-      inputBinding.follow((refusal) => {
-        if (isLinkLoss(refusal)) return;
-        // A write taken clears only a write's refusal; a size or flow refusal stands.
-        publish((current) =>
-          refusal !== undefined
-            ? { ...current, refusal, refusedCall: "write" }
-            : current.refusedCall === "write"
-              ? { ...current, refusal: undefined, refusedCall: undefined }
-              : current,
-        );
-      });
+      inputBinding.follow(
+        (refusal) => {
+          if (isLinkLoss(refusal)) return;
+          // A write taken clears only a write's refusal; a size or flow refusal stands.
+          publish((current) =>
+            refusal !== undefined
+              ? { ...current, refusal, refusedCall: "write" }
+              : current.refusedCall === "write"
+                ? { ...current, refusal: undefined, refusedCall: undefined }
+                : current,
+          );
+        },
+        (inputBlocked) => {
+          publish((current) =>
+            current.inputBlocked === inputBlocked ? current : { ...current, inputBlocked },
+          );
+        },
+      );
       inputBindingRef.current = inputBinding;
       let hasFrame = false;
       const stopFollowing = followShellOutput(bridge, shell, (delivery) => {
@@ -214,6 +223,7 @@ export function useShellOutput(bridge: PlatformBridge, subject: ShellOutputSubje
     outputSubscriptionId,
     isFollowing,
     hasOutput,
+    inputBlocked: value.inputBlocked,
     lease: value.lease,
     exitCode: value.exitCode,
     refusal,
@@ -230,7 +240,13 @@ export function useShellOutput(bridge: PlatformBridge, subject: ShellOutputSubje
  */
 interface ShellOutputState extends Pick<
   ShellOutput,
-  "outputSubscriptionId" | "isFollowing" | "hasOutput" | "refusal" | "lease" | "exitCode"
+  | "outputSubscriptionId"
+  | "isFollowing"
+  | "inputBlocked"
+  | "hasOutput"
+  | "refusal"
+  | "lease"
+  | "exitCode"
 > {
   readonly refusedCall: "write" | "resize" | "flowControl" | "reopen" | undefined;
 }
@@ -238,6 +254,7 @@ interface ShellOutputState extends Pick<
 const UNOPENED_SHELL_OUTPUT: ShellOutputState = {
   outputSubscriptionId: undefined,
   isFollowing: false,
+  inputBlocked: false,
   hasOutput: false,
   lease: undefined,
   exitCode: undefined,
