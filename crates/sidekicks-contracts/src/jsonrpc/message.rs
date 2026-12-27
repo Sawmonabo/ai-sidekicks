@@ -167,6 +167,15 @@ impl JsonRpcError {
         }
     }
 
+    /// Invalid JSON has no request envelope and therefore no domain refusal.
+    pub fn parse_error(message: String) -> Self {
+        Self {
+            code: framing_code(JsonRpcErrorCode::ParseError),
+            message,
+            data: None,
+        }
+    }
+
     /// A failure inside whoever answers: `-32603` with `message` and no `data`.
     pub fn internal(message: String) -> Self {
         Self {

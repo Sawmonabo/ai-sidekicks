@@ -11,18 +11,16 @@ use std::error::Error;
 use serde_json::error::Category;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
-use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::jsonrpc::issue::{Issue, IssuePathSegment, received_issues, rule_issues};
 use sidekicks_contracts::jsonrpc::message::{
-    JsonRpcError, JsonRpcErrorData, JsonRpcId, JsonRpcMessage, MessageError,
+    JsonRpcError, JsonRpcId, JsonRpcMessage, MessageError,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::event_cursor::SessionEventCursorUnresolvable;
 use sidekicks_contracts::transcript::content::BodyReadOffsetRefused;
 use sidekicks_contracts::wire::AnyValue;
-use sidekicks_contracts::wire::integer::SafeSignedInt;
-use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_store::events::log_service::{EventLogFollowError, EventLogReadError};
 
 use crate::domain_error::{DomainError, refusal_fields};
@@ -106,20 +104,17 @@ pub(crate) fn json_rpc_error_of(failure: CallFailure) -> JsonRpcError {
         // serde's own message can quote the JSON, so each kind answers fixed words.
         CallFailure::Message(MessageError::Json(error)) => match error.classify() {
             Category::Syntax | Category::Eof => {
-                json_rpc_error(JsonRpcErrorCode::ParseError, UNPARSABLE_MESSAGE, None)
+                JsonRpcError::parse_error(UNPARSABLE_MESSAGE.to_owned())
             }
             Category::Data | Category::Io => envelope_invalid(),
         },
         CallFailure::Message(MessageError::NotAMessage) => envelope_invalid(),
         CallFailure::MessageTooLarge { limit, observed } => {
             let fields = refusal_fields(json!({ "limit": limit, "observed": observed }));
-            json_rpc_error(
-                RefusalCode::ConnectionMessageTooLarge.json_rpc_code(),
+            refusal(
+                RefusalCode::ConnectionMessageTooLarge,
                 MESSAGE_TOO_LARGE,
-                Some(refusal_data(
-                    RefusalCode::ConnectionMessageTooLarge,
-                    Some(fields),
-                )),
+                Some(fields),
             )
         }
     }
@@ -127,11 +122,7 @@ pub(crate) fn json_rpc_error_of(failure: CallFailure) -> JsonRpcError {
 
 /// The answer to JSON that is no JSON-RPC 2.0 message: `request.envelopeInvalid`, with no fields.
 fn envelope_invalid() -> JsonRpcError {
-    json_rpc_error(
-        RefusalCode::RequestEnvelopeInvalid.json_rpc_code(),
-        NOT_A_MESSAGE,
-        Some(refusal_data(RefusalCode::RequestEnvelopeInvalid, None)),
-    )
+    refusal(RefusalCode::RequestEnvelopeInvalid, NOT_A_MESSAGE, None)
 }
 
 /// The error response of one dispatch failure.
@@ -139,40 +130,21 @@ fn map_dispatch_error(error: DispatchError) -> JsonRpcError {
     let message = error.to_string();
     match error {
         DispatchError::Remote(error) => *error,
-        DispatchError::MethodNotFound => json_rpc_error(
-            RefusalCode::RequestMethodNotFound.json_rpc_code(),
-            &message,
-            Some(refusal_data(RefusalCode::RequestMethodNotFound, None)),
-        ),
-        DispatchError::ParamsInvalid(refusal) => {
-            let issues = match received_issues(refusal) {
-                Ok(issues) => issues.into_iter().map(capped_issue).collect(),
-                Err(check_error) => return internal_failure(&check_error),
-            };
-            json_rpc_error(
-                RefusalCode::RequestParamsInvalid.json_rpc_code(),
-                &message,
-                Some(issue_refusal_data(
-                    RefusalCode::RequestParamsInvalid,
-                    issues,
-                )),
-            )
+        DispatchError::MethodNotFound => {
+            refusal(RefusalCode::RequestMethodNotFound, &message, None)
         }
-        DispatchError::Refused(refusal) => {
-            if refusal.source.is_some() {
+        DispatchError::ParamsInvalid(error) => match received_issues(error) {
+            Ok(issues) => issue_refusal(RefusalCode::RequestParamsInvalid, &message, issues),
+            Err(error) => internal_failure(&error),
+        },
+        DispatchError::Refused(error) => {
+            if error.source.is_some() {
                 tracing::warn!(
-                    error = &refusal as &(dyn Error + 'static),
+                    error = &error as &(dyn Error + 'static),
                     "A refusal carries a failure underneath"
                 );
             }
-            json_rpc_error(
-                refusal.code.json_rpc_code(),
-                &message,
-                Some(refusal_data(
-                    refusal.code,
-                    refusal.detail.map(|detail| *detail),
-                )),
-            )
+            refusal(error.code, &message, error.detail.map(|detail| *detail))
         }
         DispatchError::Canceled => JsonRpcError::request_canceled(),
         DispatchError::Internal(fault) => internal_failure(&*fault),
@@ -181,27 +153,24 @@ fn map_dispatch_error(error: DispatchError) -> JsonRpcError {
                 error = &report as &(dyn Error + 'static),
                 "The daemon's answer breaks its contract"
             );
-            let issues = rule_issues(&report, &value)
-                .into_iter()
-                .map(capped_issue)
-                .collect();
-            json_rpc_error(
-                RefusalCode::RequestResultInvalid.json_rpc_code(),
+            issue_refusal(
+                RefusalCode::RequestResultInvalid,
                 &message,
-                Some(issue_refusal_data(
-                    RefusalCode::RequestResultInvalid,
-                    issues,
-                )),
+                rule_issues(&report, &value),
             )
         }
     }
+}
+
+fn sanitized_message(message: &str) -> String {
+    cap_text(redact_paths(message), ERROR_MESSAGE_MAX_LEN)
 }
 
 /// The answer to a fault inside the daemon: `-32603` with its sanitized message and no `data`,
 /// logged once.
 fn internal_failure(fault: &(dyn Error + 'static)) -> JsonRpcError {
     tracing::error!(error = fault, "A call failed inside the daemon");
-    json_rpc_error(JsonRpcErrorCode::InternalError, &fault.to_string(), None)
+    JsonRpcError::internal(sanitized_message(&fault.to_string()))
 }
 
 /// `issue` as the wire carries it: its path, already at most the contracts' step cap, cut before
@@ -230,63 +199,33 @@ fn capped_issue(issue: Issue) -> Issue {
     }
 }
 
-/// The `data` of a `request.paramsInvalid` or `request.resultInvalid` refusal: `{issues}`, built
-/// past the sanitizer since each issue already holds its caps, or no fields when the list is empty.
-fn issue_refusal_data(code: RefusalCode, issues: Vec<Issue>) -> JsonRpcErrorData {
+/// An issue already carries its own path and size caps. Passing it through the ordinary
+/// field sanitizer could replace one of its path segments with a truncation marker.
+fn issue_refusal(code: RefusalCode, message: &str, issues: Vec<Issue>) -> JsonRpcError {
     let fields = (!issues.is_empty()).then(|| {
-        let issues = serde_json::to_value(issues).expect("an issue is plain text and lists");
-        Record::new(BTreeMap::from([("issues".to_owned(), AnyValue(issues))]))
+        let capped: Vec<_> = issues.into_iter().map(capped_issue).collect();
+        let issues = serde_json::to_value(capped).expect("an issue is plain text and lists");
+        JsonRecord::new(BTreeMap::from([("issues".to_owned(), AnyValue(issues))]))
             .expect("the member issues is no prototype key")
     });
-    JsonRpcErrorData {
-        refusal: code.as_str().to_owned(),
-        category: code.category(),
-        fields,
-    }
+    JsonRpcError::refusal(code, sanitized_message(message), fields)
 }
 
-/// A refusal's `data`: its code, and its fields once sanitized.
-fn refusal_data(code: RefusalCode, fields: Option<Map<String, Value>>) -> JsonRpcErrorData {
+/// Apply the daemon's redaction and size limits before framing a local refusal.
+fn refusal(code: RefusalCode, message: &str, fields: Option<Map<String, Value>>) -> JsonRpcError {
     // The person must find the config file that does not load, and these paths are the provider's
     // own report of its layers, never text from its words.
     let path_kept_member =
         (code == RefusalCode::McpServerConfigFileInvalid).then_some(CONFIG_FILES_MEMBER);
-    JsonRpcErrorData {
-        refusal: code.as_str().to_owned(),
-        category: code.category(),
-        fields: fields.map(|fields| {
-            let members: BTreeMap<String, AnyValue> = sanitize_fields(fields, path_kept_member)
-                .into_iter()
-                .map(|(key, value)| (key, AnyValue(value)))
-                .collect();
-            Record::new(members).expect("the sanitizer leaves out the member __proto__")
-        }),
-    }
-}
-
-/// A JSON-RPC error with `message` sanitized.
-fn json_rpc_error(
-    code: JsonRpcErrorCode,
-    message: &str,
-    data: Option<JsonRpcErrorData>,
-) -> JsonRpcError {
-    JsonRpcError {
-        code: SafeSignedInt::new(i64::from(code.code()))
-            .expect("a JSON-RPC error code is a safe integer"),
-        message: cap_text(redact_paths(message), ERROR_MESSAGE_MAX_LEN),
-        data,
-    }
-}
-
-/// A refusal's fields made safe to send: strings path-redacted and capped, and objects, arrays,
-/// depth and the whole walk held to their caps, each cut marked where it falls. The strings under
-/// the top-level member `path_kept_member` are capped and keep their paths.
-fn sanitize_fields(
-    fields: Map<String, Value>,
-    path_kept_member: Option<&str>,
-) -> Map<String, Value> {
-    let mut budget = FIELDS_MAX_NODES;
-    sanitize_members(fields, 0, &mut budget, true, path_kept_member)
+    let fields = fields.map(|fields| {
+        let mut budget = FIELDS_MAX_NODES;
+        let members = sanitize_members(fields, 0, &mut budget, true, path_kept_member)
+            .into_iter()
+            .map(|(key, value)| (key, AnyValue(value)))
+            .collect();
+        JsonRecord::new(members).expect("the sanitizer leaves out the member __proto__")
+    });
+    JsonRpcError::refusal(code, sanitized_message(message), fields)
 }
 
 fn sanitize_value(value: Value, depth: usize, budget: &mut usize, redacts_paths: bool) -> Value {
