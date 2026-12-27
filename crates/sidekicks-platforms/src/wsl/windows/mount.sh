@@ -51,7 +51,7 @@ if [ "$6" = unmount ]; then
     umount "./${target##*/}"
 elif [ "$6" = mount ]; then
     # This must be the final compound command read from stdin. The host keeps
-    # the pipe open until the handshake, CLI selection and store write finish.
+    # the pipe open until it publishes the live channel for this distribution.
     printf '\000'
     if IFS= read -r decision && [ "$decision" = keep ]; then
         trap - EXIT

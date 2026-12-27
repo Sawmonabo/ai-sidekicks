@@ -203,9 +203,10 @@ impl ServiceUpdate {
 
     /// Download to disposable files on the same volume. Fail on a network,
     /// write, progress or checksum error without touching the running service.
+    /// Progress identifies each WSL library, or None for the service itself.
     pub async fn prepare(
         self,
-        mut report: impl FnMut(DownloadProgress) -> io::Result<()>,
+        mut report: impl FnMut(Option<RuntimeLibrary>, DownloadProgress) -> io::Result<()>,
     ) -> Result<PreparedUpdate, UpdateError> {
         let Self {
             client,
@@ -224,7 +225,8 @@ impl ServiceUpdate {
             Ok::<_, io::Error>((installation, temporary, staged))
         })
         .await??;
-        let download = download_artifact(&client, &artifact, temporary, &mut report).await?;
+        let download =
+            download_artifact(&client, &artifact, temporary, |step| report(None, step)).await?;
         let release = Release {
             version,
             digest: artifact.sha256,
@@ -232,8 +234,14 @@ impl ServiceUpdate {
         };
         let archives = if let Some((pair, glibc, musl)) = staged {
             Some(RuntimePair {
-                glibc: download_artifact(&client, &pair.glibc, glibc, &mut report).await?,
-                musl: download_artifact(&client, &pair.musl, musl, &mut report).await?,
+                glibc: download_artifact(&client, &pair.glibc, glibc, |step| {
+                    report(Some(RuntimeLibrary::Glibc), step)
+                })
+                .await?,
+                musl: download_artifact(&client, &pair.musl, musl, |step| {
+                    report(Some(RuntimeLibrary::Musl), step)
+                })
+                .await?,
             })
         } else {
             None
@@ -275,7 +283,7 @@ async fn download_artifact(
     client: &reqwest::Client,
     artifact: &ReleaseManifestArtifact,
     temporary: File,
-    report: &mut impl FnMut(DownloadProgress) -> io::Result<()>,
+    report: impl FnMut(DownloadProgress) -> io::Result<()>,
 ) -> Result<File, UpdateError> {
     let expected =
         ExpectedDigest::sha256_hex(artifact.sha256.as_str()).ok_or(UpdateError::Manifest)?;

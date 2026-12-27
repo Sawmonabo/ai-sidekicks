@@ -313,12 +313,14 @@ impl Installation {
         })
     }
 
-    // Only a previous receipt can establish ownership of a superseded archive.
-    fn prune_archives(&self, candidate: &Release) {
+    // Retire superseded files before replacing their only ownership record.
+    // The new receipt covers both the current and candidate pairs even if the
+    // program rename then fails.
+    fn prune_archives(&self, candidate: &Release) -> io::Result<()> {
         let Some(snapshot) = &self.receipt else {
-            return;
+            return Ok(());
         };
-        let old = Receipt::read(snapshot).expect("the selected receipt was checked");
+        let old = Receipt::read(snapshot)?;
         for pair in [old.previous.archives, old.candidate.archives]
             .into_iter()
             .flatten()
@@ -327,18 +329,16 @@ impl Installation {
                 if self.current.uses_archive(&digest) || candidate.uses_archive(&digest) {
                     continue;
                 }
-                if let Err(error) = self.existing_archive(&digest).and_then(|archive| {
-                    archive
-                        .as_ref()
-                        .map_or(Ok(()), |file| self.remove_archive(file))
-                }) {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "could not remove the superseded WSL runtime archive"
-                    );
+                if let Some(archive) = self.existing_archive(&digest)? {
+                    self.verify()?;
+                    if !snapshot.matches_isolated(&self.folder, &self.parent().join(RECEIPT))? {
+                        return Err(changed());
+                    }
+                    self.remove_archive(&archive)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn remove_archive(&self, archive: &ArchiveFile) -> io::Result<()> {
@@ -405,6 +405,7 @@ impl PreparedUpdate {
                 }
             }
             installation.replace(&installation.original, &download, &release.digest, || {
+                installation.prune_archives(&release)?;
                 for (archive, _) in &published {
                     installation.folder.verify_record_target(
                         installation.parent(),
@@ -435,7 +436,6 @@ impl PreparedUpdate {
                 }
             }
         })?;
-        installation.prune_archives(&release);
         Ok(InstalledUpdate {
             installation,
             identity,

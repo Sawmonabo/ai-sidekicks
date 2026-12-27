@@ -13,7 +13,8 @@ use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, join};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -27,11 +28,35 @@ use crate::{PipeChild, ProcessRecord, Spawner};
 const READY_LIMIT: u64 = 64 * 1024;
 const PING_DEADLINE: Duration = Duration::from_secs(5);
 
+// Only a newly mounted drive has a decision pending. Dropping the sender
+// rolls it back in the host's tracked task, including on launch cancellation.
+pub(super) struct PendingMount {
+    pub(super) keep: oneshot::Sender<()>,
+    pub(super) finished: JoinHandle<io::Result<()>>,
+}
+
+impl PendingMount {
+    // Send the decision during the slot swap. Only the acknowledgment waits.
+    pub(super) fn settle(self, published: bool) -> impl Future<Output = io::Result<()>> {
+        let sent = if published {
+            self.keep.send(())
+        } else {
+            drop(self.keep);
+            Ok(())
+        };
+        async move {
+            self.finished.await??;
+            sent.map_err(|()| io::ErrorKind::BrokenPipe.into())
+        }
+    }
+}
+
 pub(super) struct Channel {
     sender: SendRequest<Bytes>,
     control: AsyncMutex<WslStream>,
     ping: Arc<AsyncMutex<PingPong>>,
     driver: AbortOnDropHandle<()>,
+    ready: AtomicBool,
     disconnected: CancellationToken,
     exited: CancellationToken,
     clean_exit: Arc<AtomicBool>,
@@ -203,6 +228,7 @@ pub(super) async fn handshake(
         control: AsyncMutex::new(control),
         ping: Arc::new(AsyncMutex::new(ping)),
         driver,
+        ready: AtomicBool::new(false),
         running,
         clean_exit,
         disconnected,
@@ -216,20 +242,47 @@ pub(super) async fn handshake(
 }
 
 impl Channel {
-    pub(super) fn publish(
-        &self,
+    pub(super) async fn publish(
+        self: &Arc<Self>,
         place: &WslPlace,
         changes: &watch::Sender<Vec<WslPlace>>,
-        install: impl FnOnce() -> io::Result<()>,
+        slot: &Mutex<Option<Arc<Self>>>,
+        pending: Option<PendingMount>,
+        admit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let active = self.running.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        // Publish to the session under the same lock as shutdown and removal.
+        // Keep readers on the launch lock until the guest confirms retention.
+        let (published, completion) = {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let published = admit().and_then(|()| {
+                let active = self.running.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+                if !self.connected() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok((active, slot.replace(Arc::clone(self))))
+            });
+            let completion = pending.map(|mount| mount.settle(published.is_ok()));
+            (published, completion)
+        };
+        if let Some(completion) = completion
+            && let Err(error) = completion.await
+        {
+            if let Ok((_, previous)) = published {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, self)) {
+                    *slot = previous;
+                }
+            }
+            return Err(error);
+        }
+        let (active, _) = published?;
+        // A server that exits after publication stays in the slot for retirement,
+        // but must never be advertised as a running guest.
         let mut running = active.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.is_live() {
+        if !self.connected() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        // An early exit must not displace the previous launch. Install only
-        // once ready, releasing the caller's slot lock before waking readers.
-        install()?;
+        self.ready.store(true, Ordering::Release);
         *running = Some(Running {
             place: place.clone(),
             changes: changes.clone(),
@@ -239,6 +292,10 @@ impl Channel {
     }
 
     pub(super) fn is_live(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.connected()
+    }
+
+    fn connected(&self) -> bool {
         !self.disconnected.is_cancelled() && !self.driver.is_finished()
     }
 
@@ -280,7 +337,7 @@ impl Channel {
     }
 
     async fn stop(&self, spawner: &Spawner, place: &WslPlace, deadline: Instant) -> io::Result<()> {
-        if self.is_live() {
+        if self.connected() {
             let drain = async {
                 let mut control = self.control.lock().await;
                 control.reply(&Control::Stop).await?;

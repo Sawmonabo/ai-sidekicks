@@ -17,7 +17,6 @@ use sidekicks_contracts::wire::text::BoundedText;
 use tokio::fs;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -25,6 +24,7 @@ use super::{capture_input, command, completed, decode, prepare_command, valid_na
 use crate::windows::file_system::hold_parents;
 use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
+use crate::wsl::channel::PendingMount;
 use crate::wsl::client::{DistributionStopped, LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
@@ -54,11 +54,6 @@ struct PrivateMount {
     pending: Option<PendingMount>,
 }
 
-struct PendingMount {
-    keep: oneshot::Sender<()>,
-    finished: JoinHandle<io::Result<()>>,
-}
-
 struct Source {
     // The mount and its proof must name the same private folder the access check saw.
     parents: Arc<Vec<std::fs::File>>,
@@ -81,7 +76,7 @@ pub(in crate::wsl) async fn launch<T, F>(
     storage: &RuntimeConfig,
     policy: LaunchPolicy,
     handshake: impl Fn(PipeChild, String, ReleaseVersion, Arc<MountChallenge>) -> F,
-) -> io::Result<(T, Option<DaemonWslRollback>)>
+) -> io::Result<(T, Option<DaemonWslRollback>, Option<PendingMount>)>
 where
     F: Future<Output = io::Result<T>>,
 {
@@ -208,18 +203,21 @@ where
         }
     }
     .await;
-    if let Some(PendingMount { keep, finished }) = pending {
-        if result.is_ok() {
-            let _ = keep.send(());
-        } else {
-            drop(keep);
+    let result = result.and_then(|ready| {
+        if let Some(mut marker) = Arc::into_inner(marker) {
+            marker.close()?;
         }
-        finished.await??;
+        Ok(ready)
+    });
+    match result {
+        Ok((channel, rollback)) => Ok((channel, rollback, pending)),
+        Err(error) => {
+            if let Some(mount) = pending {
+                mount.settle(false).await?;
+            }
+            Err(error)
+        }
     }
-    if let Some(mut marker) = Arc::into_inner(marker) {
-        marker.close()?;
-    }
-    result
 }
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
@@ -466,7 +464,7 @@ async fn mount_private(
     .await??;
     let script = MOUNT.replace("\r\n", "\n");
     let pending = if action == "mount" {
-        Some(start_mount(target.spawner, child, script).await?)
+        Some(start_mount(target.spawner, child, script, Arc::clone(&source.parents)).await?)
     } else {
         let (status, bytes) =
             timeout(READY_DEADLINE, capture_input(child, script.as_bytes())).await??;
@@ -482,11 +480,13 @@ async fn start_mount(
     spawner: &Spawner,
     mut child: PipeChild,
     script: String,
+    parents: Arc<Vec<std::fs::File>>,
 ) -> io::Result<PendingMount> {
     let (ready, started) = oneshot::channel();
     let (keep, decision) = oneshot::channel();
     let host = crate::wsl::client::host(spawner)?;
     let finished = host.mounts.spawn(async move {
+        let _parents = parents;
         let mut first = [0];
         let opening = timeout(READY_DEADLINE, async {
             child.writer.write_all(script.as_bytes()).await?;

@@ -68,8 +68,8 @@ impl Default for Job {
 }
 
 impl Installations {
-    // Stopping or rejoining an admitted job must still work if discovery has since
-    // failed, the guest was removed, or Windows gained or lost its place label.
+    // An explicit destination can still stop or rejoin an admitted job after
+    // discovery fails or the guest disappears. Omitted places need validation.
     fn job_key(
         &self,
         jobs: &HashMap<Key, Job>,
@@ -77,6 +77,7 @@ impl Installations {
     ) -> Result<Key, HandlerError> {
         self.providers.descriptor(&request.provider)?;
         if wsl::CAN_HOST
+            && request.place.is_some()
             && let Some((key, _)) = jobs.iter().find(|((provider, place), job)| {
                 *provider == request.provider
                     && same_place(place.as_ref(), request.place.as_ref())

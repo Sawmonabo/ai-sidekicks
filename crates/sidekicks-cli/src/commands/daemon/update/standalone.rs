@@ -20,6 +20,7 @@ use sidekicks_contracts::daemon::idle_restart::{
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_platforms::service::{SERVICE_MISMATCH, packaged_service_update, scheduled_service};
+use sidekicks_platforms::wsl::RuntimeLibrary;
 use sidekicks_platforms::{
     CtrlCListener, DaemonInstance, EntryIdentity, PinnedProcess, ServiceOwner, entry_identity,
     pin_identified_process, read_verified_helper_arguments, real_path, service_registration,
@@ -107,7 +108,7 @@ pub(super) fn run(
         let mut last = None;
         let prepared = interruptible(ctrl_c, async {
             Ok(update
-                .prepare(|step| download_progress(progress, &mut last, step))
+                .prepare(|library, step| download_progress(progress, &mut last, library, step))
                 .await?)
         })
         .await?;
@@ -418,19 +419,31 @@ fn waiting(output: &mut impl Write, work: DaemonWorkInFlight) -> io::Result<()> 
 fn download_progress(
     output: &mut impl Write,
     last: &mut Option<u64>,
+    library: Option<RuntimeLibrary>,
     step: DownloadProgress,
 ) -> io::Result<()> {
+    let download = match library {
+        None => "the service",
+        Some(RuntimeLibrary::Glibc) => "the WSL runtime for glibc",
+        Some(RuntimeLibrary::Musl) => "the WSL runtime for musl",
+    };
     match step {
         DownloadProgress::Receiving { bytes, total } => {
             if let Some(size) = total.filter(|size| *size > 0) {
                 let percent = (bytes * 100 / size).min(100);
                 if *last != Some(percent) {
-                    writeln!(output, "Downloading… {percent}%")?;
+                    writeln!(output, "Downloading {download}… {percent}%")?;
                     *last = Some(percent);
                 }
+            } else if library.is_some() && last.is_none() {
+                writeln!(output, "Downloading {download}…")?;
+                *last = Some(0);
             }
             Ok(())
         }
-        DownloadProgress::Verifying => writeln!(output, "Verifying the service download…"),
+        DownloadProgress::Verifying => {
+            *last = None;
+            writeln!(output, "Verifying {download}…")
+        }
     }
 }

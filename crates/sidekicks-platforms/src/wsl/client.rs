@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::channel::{Channel, handshake};
+use super::channel::{Channel, PendingMount, handshake};
 use super::{
     Availability, DRAIN, Distribution, Operation, READY_DEADLINE, RuntimeConfig, WslStream,
 };
@@ -877,7 +877,7 @@ async fn launch(
     distribution: &Distribution,
     storage: &RuntimeConfig,
     policy: LaunchPolicy,
-) -> io::Result<(Channel, Option<DaemonWslRollback>)> {
+) -> io::Result<(Channel, Option<DaemonWslRollback>, Option<PendingMount>)> {
     let ready = |child, executable, version, marker| async move {
         timeout(
             READY_DEADLINE,

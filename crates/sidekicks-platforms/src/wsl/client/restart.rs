@@ -55,21 +55,23 @@ pub(super) async fn attempt(
         () = session.removed.cancelled() => return Err(distribution_changed()),
         result = host.attempt(&spawner, start) => result,
     };
-    let published = result.and_then(|(channel, rollback)| {
+    let published: io::Result<_> = async {
+        let (channel, rollback, pending) = result?;
         let channel = Arc::new(channel);
-        channel.publish(place, running(&spawner), || {
-            let mut slot = lock(&session.channel);
-            if host.shutdown.is_cancelled() {
-                return Err(stopping());
-            }
-            if session.removed.is_cancelled() {
-                return Err(distribution_changed());
-            }
-            *slot = Some(Arc::clone(&channel));
-            Ok(())
-        })?;
+        channel
+            .publish(place, running(&spawner), &session.channel, pending, || {
+                if host.shutdown.is_cancelled() {
+                    return Err(stopping());
+                }
+                if session.removed.is_cancelled() {
+                    return Err(distribution_changed());
+                }
+                Ok(())
+            })
+            .await?;
         Ok((channel, rollback))
-    });
+    }
+    .await;
     if host.shutdown.is_cancelled() {
         return Err(stopping());
     }
