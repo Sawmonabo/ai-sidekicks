@@ -15,7 +15,8 @@
 // settings page, a message in the same session, `Browse plugins` and a definition under Sidekicks,
 // a file in a skill folder) keeps the screen and what it holds.
 
-import { Fragment } from "react";
+import { useContext } from "react";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { ScreenNotice } from "#renderer/components/ScreenNotice/ScreenNotice.js";
@@ -34,6 +35,7 @@ export interface AppRouterProps {
  * Throws when a route has no registered screen, which is a composition defect.
  */
 export function AppRouter(props: AppRouterProps): React.JSX.Element {
+  const providers = useContext(ProviderSectionsContext);
   const { context } = props;
   const { route } = context;
 
@@ -51,7 +53,20 @@ export function AppRouter(props: AppRouterProps): React.JSX.Element {
     throw new Error(`no screen is registered for the ${route.kind} route`);
   }
   // Keyed so a different subject unmounts the previous screen's state.
-  return <Fragment key={screenSubjectKey(route)}>{descriptor.render(context)}</Fragment>;
+  // Scope stale labels to the editor and its hidden library. Other screens keep the
+  // ordinary refusal boundary. Keep the same tree when moving into and out of a draft.
+  const editing =
+    (route.kind === "sidekicks" && route.definition !== undefined) ||
+    (route.kind === "skills" && route.folder !== undefined) ||
+    (route.kind === "workflows" && route.tab === "builder");
+  return (
+    <ProviderSectionsContext
+      key={screenSubjectKey(route)}
+      value={editing && providers ? { ...providers, editing } : providers}
+    >
+      {descriptor.render(context)}
+    </ProviderSectionsContext>
+  );
 }
 
 /**

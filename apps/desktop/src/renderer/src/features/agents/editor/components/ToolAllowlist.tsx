@@ -12,7 +12,10 @@ import {
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  useDraftProviderRetry,
+  useProviderSections,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CallbackTools } from "../../definitions/callback-tools/components/CallbackTools.js";
 
 /** The provider's defaults and an explicit empty allowlist have different meanings at spawn. */
@@ -20,7 +23,8 @@ export function ToolAllowlist(props: {
   readonly value: string[] | null;
   readonly onChange: ((names: string[] | null) => void) | undefined;
 }): React.JSX.Element {
-  const { value, onChange } = props;
+  const { value } = props;
+  const onChange = useDraftProviderRetry() ? undefined : props.onChange;
   const [choosing, setChoosing] = useState(false);
   const exact = value !== null && (choosing || value.length > 0);
   const selected = value ?? [];

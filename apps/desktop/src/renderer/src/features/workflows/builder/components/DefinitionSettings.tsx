@@ -13,7 +13,10 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  useDraftProviderRetry,
+  useProviderSections,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { ActionButton } from "../../components/ActionButton.js";
@@ -35,6 +38,7 @@ export function DefinitionSettings(props: {
   const { saved, document, change, setting } = editing;
   const { bridge } = location.sources;
   const sections = useProviderSections();
+  const providerRetry = useDraftProviderRetry();
   const { settings } = useMachineSettings(bridge);
   const [tag, setTag] = useState("");
   const tagChoices = useId();
@@ -174,7 +178,12 @@ export function DefinitionSettings(props: {
       <SettingPicker
         name="Provider"
         glyph="plug"
-        disabled={saved === undefined || provider.state.kind === "sending" || sections.length === 0}
+        disabled={
+          !!providerRetry ||
+          saved === undefined ||
+          provider.state.kind === "sending" ||
+          sections.length === 0
+        }
         value={saved?.provider}
         choices={sections.map(({ provider, name }) => ({ value: provider, label: name }))}
         change={provider.take}

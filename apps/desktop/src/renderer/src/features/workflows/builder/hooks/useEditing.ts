@@ -1,3 +1,4 @@
+import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { FieldSample } from "../fields.js";
 import { clearMissingAgents } from "../agents.js";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
@@ -396,7 +397,8 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       setSaving(false);
     }
   }
-  const complete = !saving && unfinished.size === 0;
+  const providerRetry = useDraftProviderRetry();
+  const complete = !(hasAgent && providerRetry) && !saving && unfinished.size === 0;
   const canSave = complete && unsaved !== undefined;
   const canRetryPackages =
     complete &&

@@ -1,3 +1,4 @@
+import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useEffect, useMemo } from "react";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { ProviderLeadReadRequest } from "@ai-sidekicks/contracts/provider/driver/methods";
@@ -46,6 +47,7 @@ export function AgentField(props: {
   const { registry, agents } = props.inspection.editing;
   const { field, params, reading } = props;
   const { sections } = reading;
+  const providerRetry = useDraftProviderRetry();
   const { selected, binding, general, providerName, saved, issue, loadError } = agentChoice(
     agents,
     field,
@@ -57,7 +59,8 @@ export function AgentField(props: {
     ),
   )?.provider;
   const defaultProvider = general ? initialProvider : selected?.bindings.default.providerName;
-  const prefill = general && providerName === undefined ? initialProvider : undefined;
+  const prefill =
+    !providerRetry && general && providerName === undefined ? initialProvider : undefined;
   const latest = useLatestRef({ params, binding, update: props.update });
   useEffect(() => {
     if (prefill === undefined) return;
@@ -184,7 +187,7 @@ export function AgentField(props: {
   const ready = general || (selected !== undefined && !loadError?.sourceUnavailable);
   const project = props.inspection.editing.document.trigger?.params["project"];
   return (
-    <fieldset>
+    <fieldset inert={!!providerRetry} disabled={!!providerRetry}>
       <legend>
         {field.label}
         {field.required === true ? " *" : ""}

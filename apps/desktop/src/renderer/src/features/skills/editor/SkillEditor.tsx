@@ -60,6 +60,7 @@ export function SkillEditor({
           (entry) => entry.path === refusedPath || entry.originalPath === refusedPath,
         );
   const saveHeld =
+    !!editor.providerRetry ||
     editor.isSaving ||
     preview.isReading ||
     editor.isStale ||
@@ -103,6 +104,9 @@ export function SkillEditor({
         className="meridian-skills-scroll"
         inert={editor.isLeaving || editor.isSaving}
       >
+        {editor.providerRetry && (
+          <CatalogFailure words="Couldn't load providers" retry={editor.providerRetry} />
+        )}
         {unavailable &&
           (state.status === "reading" ? (
             <LoadingNotice clock={clock} title="Loading…" />
@@ -271,7 +275,8 @@ export function SkillEditor({
             <SkillAvailability
               skill={skill}
               {...(editor.isDirty ? { draft } : {})}
-              scansVisible={!editor.isStale && !unavailable}
+              isPending={!!editor.providerRetry}
+              scansVisible={!editor.providerRetry && !editor.isStale && !unavailable}
               name={draft.name}
               availability={editor.availability}
               forms={preview.forms}

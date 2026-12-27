@@ -16,8 +16,8 @@ import { SharedFeed, type Feed, type FeedFold } from "../shared-feed.js";
  */
 export type ProviderSectionsState =
   | { readonly status: "reading" }
-  | ({ readonly status: "served"; readonly sections: readonly ProviderSection[] } & ProviderPlaces)
-  | { readonly status: "failed" };
+  | ServedProviders
+  | { readonly status: "failed"; readonly last?: ServedProviders };
 
 /**
  * One delivery on the provider feed: the whole list, one provider's whole section as it now
@@ -54,6 +54,11 @@ export class ProviderSectionsStore extends SharedFeed<
   }
 }
 
+interface ServedProviders extends ProviderPlaces {
+  readonly status: "served";
+  readonly sections: readonly ProviderSection[];
+}
+
 interface ProviderPlaces {
   readonly stoppedDistributions?: readonly WslPlace[];
 }
@@ -63,7 +68,12 @@ function stateAfter(
   state: ProviderSectionsState,
   frame: ProviderSectionsFrame,
 ): ProviderSectionsState {
-  if (frame.kind === "lost") return { status: "failed" };
+  if (frame.kind === "lost") {
+    // Keep labels only for a mounted editor. A new bridge starts with a new fold.
+    const last =
+      state.status === "served" ? state : state.status === "failed" ? state.last : undefined;
+    return last ? { status: "failed", last } : { status: "failed" };
+  }
   const places =
     frame.stoppedDistributions === undefined
       ? {}

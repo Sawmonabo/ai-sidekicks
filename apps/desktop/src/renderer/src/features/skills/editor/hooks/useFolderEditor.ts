@@ -10,7 +10,10 @@ import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js
 import { skillRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  useDraftProviderRetry,
+  useProviderSections,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { folderLabel } from "../../folder.js";
@@ -30,6 +33,7 @@ export function useFolderEditor(
 ): FolderEditor {
   const bridge = usePlatformBridge();
   const sections = useProviderSections();
+  const providerRetry = useDraftProviderRetry();
   const [held, setHeld] = useState<FolderDraft>();
   const [newPath, setNewPath] = useState(SKILL_ENTRY_PATH);
   const [failure, setFailure] = useState<ExtendedRefusal>();
@@ -133,6 +137,7 @@ export function useFolderEditor(
 
   async function save(): Promise<void> {
     if (
+      providerRetry ||
       isSaving ||
       isReadOnly ||
       preview.isReading ||
@@ -201,6 +206,7 @@ export function useFolderEditor(
     isSaving,
     isStale,
     preview,
+    providerRetry,
     availability,
     setAvailability,
     nameError,
@@ -228,6 +234,7 @@ interface FolderEditor {
   readonly isReadOnly: boolean;
   readonly isSaving: boolean;
   readonly isStale: boolean;
+  readonly providerRetry: (() => void) | undefined;
   readonly preview: ReturnType<typeof useNamePreview>;
   readonly availability: readonly SkillProviderAvailability[];
   readonly setAvailability: (choice: SkillProviderAvailability) => void;

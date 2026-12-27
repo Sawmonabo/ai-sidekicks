@@ -1,3 +1,5 @@
+import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -121,6 +123,7 @@ export function WorkflowEditor(props: {
   const { panel, setPanel } = launchRun;
   const starting = launchRun.state.kind === "sending";
   const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
+  const providerRetry = useDraftProviderRetry();
   const runnable =
     trigger !== undefined &&
     !starting &&
@@ -228,6 +231,7 @@ export function WorkflowEditor(props: {
   }
   const failures = (
     <>
+      {providerRetry && <CatalogFailure words="Couldn't load providers" retry={providerRetry} />}
       {editing.failure !== undefined && <strong role="alert">{editing.failure}</strong>}
       {editing.draftFailure !== undefined && <strong role="alert">{editing.draftFailure}</strong>}
     </>
