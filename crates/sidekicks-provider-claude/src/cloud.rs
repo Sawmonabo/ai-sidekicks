@@ -10,14 +10,16 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::cloud::{
     CloudAccountNotEntitledReason, CloudSession, CloudSessionKind, CloudSessionState, CloudTaskId,
+    CloudWorkKind,
 };
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::account::credential_home::is_account_home;
 use sidekicks_provider::cloud::terminal::{CloudCommand, CloudTerminal};
-use sidekicks_provider::cloud::{CloudEntitlement, CloudPrompt, CloudSessions, CloudSubmission};
+use sidekicks_provider::cloud::{
+    CloudEntitlement, CloudOperation, CloudPrompt, CloudSessions, CloudSubmission, CloudTarget,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
@@ -68,9 +70,7 @@ impl CloudSessions for ClaudeSpawnSources {
         prompt: CloudPrompt,
     ) -> BoxFuture<'_, Result<CloudSession, DriverError>> {
         async move {
-            let guest = self.read_guest(Some(prompt.session_id), Some(&prompt.account)).await?;
-            let environment = self.account_read_environment(&prompt.account, guest.as_deref()).await?;
-            let mut command = self.cloud_command(terminal, guest.as_ref(), environment, prompt.folder, &[
+            let (mut command, _, _) = self.cloud_command(terminal, &prompt.target, CloudOperation::Submit(CloudWorkKind::Session), prompt.folder, &[
                 &format!("--cloud={}", prompt.prompt.as_str()),
             ]).await?;
             // A registration or trust prompt must never be answered on the person's behalf.
@@ -89,7 +89,7 @@ impl CloudSessions for ClaudeSpawnSources {
                 .ok_or_else(|| command_failure(&output, "Claude Code did not return a cloud session."))?;
             Ok(CloudSession {
                 kind: CloudSessionKind::Value,
-                session_id: prompt.session_id,
+                session_id: prompt.target.session_id,
                 task_id: receipt.task_id,
                 title,
                 url: receipt.url,
@@ -102,22 +102,17 @@ impl CloudSessions for ClaudeSpawnSources {
     fn pull(
         &self,
         terminal: CloudTerminal,
-        session_id: SessionId,
-        account: ProviderAccountId,
+        target: CloudTarget,
         task: CloudTaskId,
         worktree: PathBuf,
     ) -> BoxFuture<'_, Result<String, DriverError>> {
         async move {
-            let guest = self.read_guest(Some(session_id), Some(&account)).await?;
-            let environment = self
-                .account_read_environment(&account, guest.as_deref())
-                .await?;
             let requested = mint_uuid_v7().to_string();
-            let mut command = self
+            let (mut command, guest, environment) = self
                 .cloud_command(
                     terminal,
-                    guest.as_ref(),
-                    environment.clone(),
+                    &target,
+                    CloudOperation::Pull,
                     worktree,
                     &[
                         &format!("--teleport={}", task.as_str()),
@@ -149,19 +144,29 @@ impl ClaudeSpawnSources {
     async fn cloud_command(
         &self,
         terminal: CloudTerminal,
-        guest: Option<&Arc<GuestHome>>,
-        environment: Vec<(String, String)>,
+        target: &CloudTarget,
+        operation: CloudOperation,
         folder: PathBuf,
         arguments: &[&str],
-    ) -> Result<CloudCommand, DriverError> {
-        let (executable, settings) = self.terminal_command(guest, environment).await?;
-        terminal
+    ) -> Result<(CloudCommand, Option<Arc<GuestHome>>, Vec<(String, String)>), DriverError> {
+        let guest = self
+            .read_guest(Some(target.session_id), Some(&target.account))
+            .await?;
+        let environment = self
+            .account_read_environment(&target.account, guest.as_deref())
+            .await?;
+        let (executable, settings) = self
+            .terminal_command(guest.as_ref(), environment.clone())
+            .await?;
+        target.verify(&executable, operation)?;
+        let command = terminal
             .open(
                 executable,
                 compose_claude_subcommand_arguments(&settings, arguments),
                 folder,
             )
-            .await
+            .await?;
+        Ok((command, guest, environment))
     }
 
     /// Resolve the installed program and account settings for a provider-owned terminal.

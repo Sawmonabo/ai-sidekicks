@@ -27,6 +27,7 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, place_column, text_column,
 };
 
+use crate::cloud::CloudCommands;
 use crate::driver::schema::printed_version_bound;
 
 mod command;
@@ -50,11 +51,11 @@ pub const MARKER_ETAG_MAX_LEN: usize = 1024;
 const UPSERT_CHECK_SQL: &str = "
   INSERT INTO provider_place_readings (
     provider_name, place, installation_state, raw_version, parsed_version, latest_version,
-    resolved_path, execution, checked_at, command_path, marker_source, can_update)
+    resolved_path, execution, checked_at, command_path, marker_source, can_update, cloud_commands)
   VALUES (
     @provider_name, coalesce(@place, ''), @installation_state, @raw_version, @parsed_version,
     @latest_version, @resolved_path, @execution, @checked_at, @command_path, @marker_source,
-    @can_update)
+    @can_update, @cloud_commands)
   ON CONFLICT (provider_name, place)
     DO UPDATE SET installation_state  = excluded.installation_state,
                   can_update          = excluded.can_update,
@@ -70,6 +71,7 @@ const UPSERT_CHECK_SQL: &str = "
                   command_path        = excluded.command_path,
                   resolved_path       = excluded.resolved_path,
                   execution           = excluded.execution,
+                  cloud_commands      = excluded.cloud_commands,
                   checked_at          = excluded.checked_at";
 
 const UPDATE_MARKER_SQL: &str = "
@@ -84,14 +86,14 @@ const DELETE_PLACE_SQL: &str = "
 const SELECT_READINGS_SQL: &str = "
   SELECT nullif(place, ''), installation_state, raw_version, parsed_version, latest_version,
          resolved_path, execution, checked_at, marker_etag, marker_build, command_path,
-         marker_source, can_update
+         marker_source, can_update, cloud_commands
     FROM provider_place_readings
    WHERE provider_name = ?1";
 
 const SELECT_READING_SQL: &str = "
   SELECT nullif(place, ''), installation_state, raw_version, parsed_version, latest_version,
          resolved_path, execution, checked_at, marker_etag, marker_build, command_path,
-         marker_source, can_update
+         marker_source, can_update, cloud_commands
     FROM provider_place_readings
    WHERE provider_name = ?1 AND place = coalesce(?2, '')";
 
@@ -130,12 +132,39 @@ pub struct StoredPlaceReading {
     pub installation: ProviderInstallation,
     /// The file the command resolved to; `None` unless installed.
     pub target: Option<CommandTarget>,
+    /// Commands verified for this exact installation. None if help was inconclusive.
+    pub cloud_commands: Option<CloudCommands>,
     /// When the place was last checked.
     pub checked_at: WireInstant,
     /// The marker's last answer; `None` until it answered once.
     pub marker: Option<MarkerAnswer>,
     /// The release source whose ETag and available version can be reused.
     pub marker_source: Option<String>,
+}
+
+/// The help result from a previous check in this place, reusable only for the same build.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct CheckedCloud {
+    target: CommandTarget,
+    version: Option<ProviderVersion>,
+    commands: Option<CloudCommands>,
+}
+
+impl StoredPlaceReading {
+    /// A failed help read can be retried on an explicit check, never on a passive refresh.
+    pub fn checked_cloud(self, explicit: bool) -> Option<CheckedCloud> {
+        let ProviderInstallation::Installed { raw_version, .. } = self.installation else {
+            return None;
+        };
+        if explicit && self.cloud_commands.is_none() {
+            return None;
+        }
+        Some(CheckedCloud {
+            target: self.target?,
+            version: raw_version,
+            commands: self.cloud_commands,
+        })
+    }
 }
 
 // An installation as its stored columns: the arm's tag and the versions it carries.
@@ -201,6 +230,7 @@ pub fn record_check(
     place: Option<&Place>,
     installation: &ProviderInstallation,
     target: Option<&CommandTarget>,
+    cloud_commands: Option<CloudCommands>,
     marker_source: Option<&str>,
     checked_at: &WireInstant,
 ) -> WriteStatement {
@@ -235,6 +265,12 @@ pub fn record_check(
                 Value::from(target.map(|target| target.execution.to_vec())),
             ),
             nullable_text_binding("@marker_source", marker_source),
+            nullable_text_binding(
+                "@cloud_commands",
+                cloud_commands
+                    .map(|commands| serde_json::to_string(&commands).expect("only flags and tags"))
+                    .as_deref(),
+            ),
             text_binding("@checked_at", checked_at.as_str()),
         ]),
         expected_row_count: Some(1),
@@ -415,6 +451,8 @@ CREATE TABLE provider_place_readings (
   command_path         TEXT,
   resolved_path        TEXT,
   execution            BLOB CHECK(length(execution) = 32),
+  cloud_commands       TEXT CHECK(cloud_commands IS NULL OR
+                             (execution IS NOT NULL AND json_valid(cloud_commands))),
   marker_source        TEXT,
   checked_at           TEXT NOT NULL,
   -- The latest-version marker's last `ETag` and the build it named, NULL until it answered once.
@@ -479,6 +517,7 @@ fn reading_of_row(provider: &ProviderId, row: &Row<'_>) -> rusqlite::Result<Stor
         target,
         checked_at: text_column(row, 7, WireInstant::try_from)?,
         marker_source: row.get(11)?,
+        cloud_commands: optional_text_column(row, 13, |text| serde_json::from_str(&text))?,
         marker,
     })
 }

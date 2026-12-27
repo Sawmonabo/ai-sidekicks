@@ -18,8 +18,8 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::install_table::ProviderCommandLookup;
 use sidekicks_provider::driver::session_control::ProviderBuildTarget;
 use sidekicks_provider::installation::{
-    CheckedBuild, CommandTarget, StoredPlaceReading, installation_environment, read_build,
-    read_place_reading, record_check, record_update,
+    CheckedBuild, CheckedCloud, CommandTarget, StoredPlaceReading, installation_environment,
+    read_build, read_place_reading, record_check, record_update,
 };
 use sidekicks_provider::spawned_version::resolve_provider_executable;
 use sidekicks_provider::wsl::{CommandCheck, inspect};
@@ -132,8 +132,21 @@ impl Installations {
     ) -> Result<Inspection, HandlerError> {
         let login = self.environment.subscribe();
         let descriptor = self.providers.descriptor(&key.0)?;
+        let cloud = self
+            .stored(key)
+            .await?
+            .and_then(|prior| prior.checked_cloud(matches!(check, CommandCheck::Requested)));
         let result = if let Some(Place::Wsl(place)) = &key.1 {
-            match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
+            match inspect(
+                &self.spawner,
+                place,
+                descriptor,
+                path.as_deref(),
+                check,
+                cloud,
+            )
+            .await
+            {
                 Ok(reading) => reading.into_build(),
                 Err(error) if matches!(check, CommandCheck::Requested) => Err(error),
                 Err(error) => {
@@ -146,7 +159,7 @@ impl Installations {
                 }
             }
         } else {
-            self.read_native_command(key, descriptor, path).await
+            self.read_native_command(key, descriptor, path, cloud).await
         };
         Ok(Inspection { result, login })
     }
@@ -156,13 +169,21 @@ impl Installations {
         key: &Key,
         descriptor: &ProviderDescriptor,
         path: Option<String>,
+        cloud: Option<CheckedCloud>,
     ) -> io::Result<Option<CheckedBuild>> {
         let Some(build) = self.resolve_native(key, descriptor, path).await? else {
             return Ok(None);
         };
-        read_build(&self.spawner, build, descriptor, &self.home, &self.data)
-            .await
-            .map(Some)
+        read_build(
+            &self.spawner,
+            build,
+            descriptor,
+            &self.home,
+            &self.data,
+            cloud,
+        )
+        .await
+        .map(Some)
     }
 
     /// Resolves a native override or searches the provider’s command names in order.
@@ -240,8 +261,21 @@ impl Installations {
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
         let login = self.environment.subscribe();
         let descriptor = self.providers.descriptor(&key.0)?;
+        let cloud = self
+            .stored(key)
+            .await?
+            .and_then(|prior| prior.checked_cloud(false));
         let result = if let Some(Place::Wsl(place)) = &key.1 {
-            match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
+            match inspect(
+                &self.spawner,
+                place,
+                descriptor,
+                path.as_deref(),
+                check,
+                cloud,
+            )
+            .await
+            {
                 Ok(reading) => reading.into_build(),
                 Err(error) => {
                     if !sidekicks_platforms::wsl::is_live(&self.spawner, place) {
@@ -268,7 +302,7 @@ impl Installations {
                 }
             }
         } else {
-            self.read_native_command(key, descriptor, path).await
+            self.read_native_command(key, descriptor, path, cloud).await
         };
         let page = key.1.is_some() && matches!(check, CommandCheck::RunningDistribution);
         self.commit_check(key, Inspection { result, login }, page)
@@ -352,6 +386,9 @@ impl Installations {
             key.1.as_ref(),
             &installation,
             target,
+            installed
+                .as_ref()
+                .and_then(|current| current.build.cloud_commands),
             source,
             &checked_at,
         );

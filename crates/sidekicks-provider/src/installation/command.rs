@@ -1,8 +1,9 @@
 //! A command check and an installer both run where their provider lives.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio_util::sync::CancellationToken;
 
-use super::{CommandTarget, UpdateReading, UpdateSource};
+use super::{CheckedCloud, CommandTarget, UpdateReading, UpdateSource};
+use crate::cloud::{CloudCommands, CloudHelp};
 use crate::command_search::version::{VersionProgram, runtime_environment, version_arguments};
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
@@ -34,6 +36,8 @@ pub struct CheckedBuild {
     pub target: CommandTarget,
     /// Selected links, launcher and execution files for this check's local or guest watch.
     pub watch_paths: Vec<PathBuf>,
+    /// Operations confirmed by this build, absent when help was unavailable.
+    pub cloud_commands: Option<CloudCommands>,
     version_output: Option<ProviderVersion>,
     // Native lookup may prepend the service's PATH. Guests use their login PATH.
     #[serde(skip)]
@@ -124,6 +128,7 @@ pub async fn read_build(
     descriptor: &ProviderDescriptor,
     home: &Path,
     data: &Path,
+    previous: Option<CheckedCloud>,
 ) -> io::Result<CheckedBuild> {
     let target = CommandTarget::capture(&selected)?;
     let program = selected.program;
@@ -131,11 +136,95 @@ pub async fn read_build(
     let lookup_path = program.lookup_path();
     let watch_paths = program.watch_paths();
     let folder = program.folder.clone();
-    let worker = spawner.clone();
-    let queued = std::sync::Arc::clone(&program);
-    let native = descriptor.command.native_program;
     let arguments = version_arguments(&(descriptor.command.version_arguments)());
-    let mut environment = build.environment.clone();
+    let output = inspect_output(
+        spawner,
+        &program,
+        descriptor,
+        build.environment.clone(),
+        arguments,
+    )
+    .await?;
+    let version = parse_cli_version_report(descriptor, std::str::from_utf8(&output).ok());
+    let cloud_commands = if let Some(prior) =
+        previous.filter(|prior| prior.target == target && prior.version == version.raw_version)
+    {
+        prior.commands
+    } else if let Some(read) = descriptor.command.cloud_help {
+        let help = |topic: Option<&str>| {
+            let mut args: Vec<OsString> = (descriptor.command.version_arguments)()
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            args.extend(topic.map(OsString::from));
+            args.push("--help".into());
+            inspect_output(
+                spawner,
+                &program,
+                descriptor,
+                build.environment.clone(),
+                args,
+            )
+        };
+        let inspect = async {
+            let root = String::from_utf8(help(None).await?).map_err(io::Error::other)?;
+            match read(&root) {
+                CloudHelp::Known(commands) => Ok(commands),
+                CloudHelp::Topic { name, read } => {
+                    let detail =
+                        String::from_utf8(help(Some(name)).await?).map_err(io::Error::other)?;
+                    Ok::<_, io::Error>(read(&detail))
+                }
+            }
+        };
+        match inspect.await {
+            Ok(commands) => Some(commands),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    provider = descriptor.id,
+                    "the installed command's cloud help could not be read"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let native = descriptor.command.native_program;
+    let update = UpdateReading::read(
+        spawner,
+        descriptor,
+        home,
+        data,
+        &build.environment,
+        &target,
+        version.parsed_version.as_deref(),
+    )
+    .await;
+    let worker = spawner.clone();
+    tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
+    Ok(CheckedBuild {
+        target,
+        watch_paths,
+        lookup_path,
+        update,
+        folder,
+        cloud_commands,
+        version_output: version.raw_version,
+    })
+}
+
+async fn inspect_output(
+    spawner: &Spawner,
+    program: &Arc<VersionProgram>,
+    descriptor: &ProviderDescriptor,
+    mut environment: Vec<(String, String)>,
+    arguments: Vec<OsString>,
+) -> io::Result<Vec<u8>> {
+    let worker = spawner.clone();
+    let queued = Arc::clone(program);
+    let native = descriptor.command.native_program;
     let cancel = CancellationToken::new();
     let _withdraw = cancel.clone().drop_guard();
     let output = run_child_to_end(
@@ -163,27 +252,7 @@ pub async fn read_build(
             output.status
         )));
     }
-    let version = parse_cli_version_report(descriptor, std::str::from_utf8(&output.stdout).ok());
-    let update = UpdateReading::read(
-        spawner,
-        descriptor,
-        home,
-        data,
-        &build.environment,
-        &target,
-        version.parsed_version.as_deref(),
-    )
-    .await;
-    let worker = spawner.clone();
-    tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
-    Ok(CheckedBuild {
-        target,
-        watch_paths,
-        lookup_path,
-        update,
-        folder,
-        version_output: version.raw_version,
-    })
+    Ok(output.stdout)
 }
 
 /// The command that must still match before an installer can update it.

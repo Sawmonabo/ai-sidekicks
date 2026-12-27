@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::cloud::{
-    CloudBringBack, CloudSession, CloudTaskApplyResponse, CloudTaskAttempt,
+    CloudBringBack, CloudSession, CloudTaskApplyRequest, CloudTaskApplyResponse, CloudTaskAttempt,
     CloudTaskAttemptRequest, CloudTaskCheckpointedPayload, CloudTaskDiffReadResponse,
     CloudTaskReported, CloudTaskRevision, CloudTaskState, CloudTaskUpdatedPayload, CloudWork,
 };
@@ -25,7 +25,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeRetireRequest};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::cloud::ProviderCloudTasks;
+use sidekicks_provider::cloud::{CloudOperation, ProviderCloudTasks};
 use sidekicks_session::checkpoints::after_images::{
     PendingPatchCopies, complete_patch, record_patch,
 };
@@ -120,8 +120,20 @@ impl CloudMethods {
             return Err(not_ready().into());
         };
         let task_id = request.task_id;
+        let target = self
+            .poller
+            .store
+            .target(
+                task.session_id,
+                task.provider.clone(),
+                account,
+                CloudOperation::Diff,
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(cloud_unavailable)?;
         let diff = driver
-            .diff(task.session_id, account, task_id.clone(), attempt)
+            .diff(target, task_id.clone(), attempt)
             .await
             .map_err(|error| unavailable(&task.provider, error))?;
         Ok(CloudTaskDiffReadResponse {
@@ -134,9 +146,15 @@ impl CloudMethods {
     /// Applies a ready attempt or pulls a conversation into a new session.
     pub(super) async fn apply(
         &self,
-        request: CloudTaskAttemptRequest,
+        selection: CloudTaskApplyRequest,
     ) -> Result<CloudTaskApplyResponse, HandlerError> {
+        let request = selection.target;
         let (account, work, revision) = self.work(request.task_id.clone(), WorkUse::Apply).await?;
+        if selection.revision != revision {
+            return Err(apply_failed(
+                "The task changed. Check it before bringing it back.",
+            ));
+        }
         let task = match work {
             CloudWork::Task(task) => task,
             CloudWork::FailedTask(_) => return Err(not_ready().into()),
@@ -474,6 +492,18 @@ impl CloudMethods {
         else {
             return Err(not_ready().into());
         };
+        let target = self
+            .poller
+            .store
+            .target(
+                session.session_id,
+                session.provider.clone(),
+                account.clone(),
+                CloudOperation::Pull,
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(cloud_unavailable)?;
         let repository = self
             .folder(session.session_id)
             .await?
@@ -506,8 +536,7 @@ impl CloudMethods {
             let local_id = driver
                 .pull(
                     self.terminal.clone(),
-                    session.session_id,
-                    account.clone(),
+                    target,
                     session.task_id,
                     worktree.fs_root.clone(),
                 )
@@ -540,6 +569,13 @@ impl CloudMethods {
             session_id: result?,
         })
     }
+}
+
+fn cloud_unavailable() -> DomainError {
+    DomainError::new(
+        "The installed provider doesn’t offer this cloud action.",
+        RefusalCode::ProviderUnavailable,
+    )
 }
 
 fn stored_path(path: &Path) -> Result<FilesystemPath, HandlerError> {

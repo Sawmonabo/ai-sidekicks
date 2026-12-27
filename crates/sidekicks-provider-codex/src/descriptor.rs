@@ -12,6 +12,7 @@ use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
     LinuxSystemFolder, MacosSystemFolder, SystemFolder, SystemFolders, WindowsSystemFolder,
 };
+use sidekicks_provider::cloud::{CloudCommands, CloudHelp};
 use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
@@ -176,6 +177,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         native_program: Some(crate::native_program::prepare_native_program),
         version_token: |text| text.strip_prefix("codex-cli "),
         version_arguments: Vec::new,
+        cloud_help: Some(cloud_help),
         read_update: Some(crate::self_update::read_update),
         windows: Some(ProviderCommandLookup {
             names: &["codex"],
@@ -349,6 +351,34 @@ fn read_codex_channel_version(body: &[u8]) -> Result<ProviderVersion, LatestVers
 #[derive(Deserialize)]
 struct CodexChannelRelease {
     tag_name: String,
+}
+
+// The interactive --cloud option addresses a thread. Only the task subcommand has attempts.
+fn cloud_help(help: &str) -> CloudHelp {
+    if has_command(help, "cloud") {
+        CloudHelp::Topic {
+            name: "cloud",
+            read: |topic| CloudCommands::Tasks {
+                submit: has_command(topic, "exec"),
+                list: has_command(topic, "list"),
+                diff: has_command(topic, "diff"),
+            },
+        }
+    } else {
+        CloudHelp::Known(CloudCommands::Tasks {
+            submit: false,
+            list: false,
+            diff: false,
+        })
+    }
+}
+
+fn has_command(help: &str, name: &str) -> bool {
+    help.lines()
+        .skip_while(|line| line.trim() != "Commands:")
+        .skip(1)
+        .take_while(|line| line.starts_with(' '))
+        .any(|line| line.split_ascii_whitespace().next() == Some(name))
 }
 
 /// Codex's descriptor for its own id, `None` for any other: the lookup the driver's tests hand an

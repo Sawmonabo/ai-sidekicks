@@ -34,6 +34,7 @@ pub(super) struct CloudStart {
     read_bound: Arc<DamagedFromSequenceReader>,
     followers: Arc<SessionEventFollowers>,
     providers: Arc<ProviderRegistry>,
+    installations: tokio::sync::watch::Receiver<()>,
     accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     shell_start: CommandLine,
     scheduler: Arc<Scheduler>,
@@ -53,6 +54,7 @@ impl CloudStart {
             read_bound: Arc::clone(&start.database.read_damaged_from_sequence),
             followers: Arc::clone(&start.database.followers),
             providers: Arc::clone(&start.providers.registry),
+            installations: start.providers.ports.installation_changes.subscribe(),
             accounts: Arc::clone(&start.providers.ports.provider_accounts),
             shell_start: shell_mode(start.daemon_program.to_path_buf())?,
             scheduler: Arc::clone(&start.scheduler),
@@ -76,6 +78,7 @@ impl CloudStart {
             self.store,
             Arc::clone(&session.appender),
             self.providers,
+            self.installations,
             self.scheduler,
             self.stop,
         );

@@ -1,6 +1,7 @@
 //! Reads of the cloud projection. A task not yet listed supplies its submission to the poll,
 //! but has no state to show.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
@@ -8,7 +9,7 @@ use serde::de::DeserializeOwned;
 use sidekicks_contracts::cloud::{
     CloudEnvironmentLabel, CloudEnvironmentListResponse, CloudTaskCheckpointedPayload, CloudTaskId,
     CloudTaskReported, CloudTaskRevision, CloudTaskState, CloudTaskSubmission,
-    CloudTaskSubscribeFrame, CloudWork,
+    CloudTaskSubscribeFrame, CloudTaskView, CloudWork,
 };
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -21,11 +22,16 @@ use sidekicks_contracts::wire::integer::count_bound;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::database::statement::place_value;
 use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
+
+use super::{CloudCommands, CloudOperation, CloudTarget};
+use crate::driver::registry::ProviderRegistry;
+use crate::installation::read_place_reading;
 
 /// The task and frame, two label reads, two polling reads, three recovery reads and Undo.
 pub const CLOUD_STORE_STATEMENT_CAPACITY: usize = 10;
@@ -120,6 +126,40 @@ pub struct PendingTask {
 }
 
 impl CloudStore {
+    /// Authorize a command only in the work's own place. The driver rechecks the resolved
+    /// program before launch. A missing reading or missing action never starts a process.
+    pub async fn target(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+        account: ProviderAccountId,
+        operation: CloudOperation,
+    ) -> Result<Option<CloudTarget>, CloudReadError> {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let place = command_place(reader, &session_id)?;
+                let Some(reading) = read_place_reading(reader, &provider, place.as_ref())? else {
+                    return Ok(None);
+                };
+                let (Some(command), Some(commands)) = (reading.target, reading.cloud_commands)
+                else {
+                    return Ok(None);
+                };
+                let distribution = match place {
+                    Some(Place::Wsl(guest)) => Some(guest),
+                    None | Some(Place::Windows(_)) => None,
+                };
+                Ok(commands.supports(operation).then_some(CloudTarget {
+                    session_id,
+                    account,
+                    command,
+                    distribution,
+                    commands,
+                }))
+            })
+            .await
+    }
+
     /// The task and its account, or none for an unknown id. Fails on a database read error.
     pub async fn task(&self, id: CloudTaskId) -> Result<Option<StoredTask>, CloudReadError> {
         self.reads
@@ -245,15 +285,58 @@ impl CloudStore {
     pub async fn frame(
         &self,
         session_id: SessionId,
+        providers: Arc<ProviderRegistry>,
     ) -> Result<CloudTaskSubscribeFrame, CloudReadError> {
         self.reads
             .read(ReadLength::Short, move |reader| {
+                let place = command_place(reader, &session_id)?;
+                let mut available: HashMap<ProviderId, Option<CloudCommands>> = HashMap::new();
                 let tasks = reader
                     .prepare_cached(
-                        "SELECT work FROM cloud_tasks
+                        "SELECT work, revision, bring_back_claim IS NOT NULL FROM cloud_tasks
                     WHERE session_id = ? AND work IS NOT NULL ORDER BY submitted_at, message_id",
                     )?
-                    .query_map([session_id.text().as_str()], |row| json_column(row, 0))?
+                    .query_map([session_id.text().as_str()], |row| {
+                        let task: CloudWork = json_column(row, 0)?;
+                        let provider = match &task {
+                            CloudWork::Task(task) => &task.provider,
+                            CloudWork::Session(task) => &task.provider,
+                            CloudWork::FailedTask(task) => &task.provider,
+                        };
+                        let commands = match available.entry(provider.clone()) {
+                            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let registered = providers.drivers().any(|(id, driver)| {
+                                    id == provider && driver.cloud_tasks().is_some()
+                                });
+                                *entry.insert(if registered {
+                                    read_place_reading(reader, provider, place.as_ref())?
+                                        .and_then(|row| row.cloud_commands)
+                                } else {
+                                    None
+                                })
+                            }
+                        };
+                        let pending: bool = row.get(2)?;
+                        let supports = |action| commands.is_some_and(|set| set.supports(action));
+                        let can_read_diff = matches!(&task, CloudWork::Task(report)
+                            if report.state == CloudTaskState::Ready)
+                            && supports(CloudOperation::Diff);
+                        let can_bring_back = !pending
+                            && match &task {
+                                CloudWork::Task(report) => {
+                                    can_read_diff && report.bring_back.is_none()
+                                }
+                                CloudWork::Session(_) => supports(CloudOperation::Pull),
+                                CloudWork::FailedTask(_) => false,
+                            };
+                        Ok(CloudTaskView {
+                            task,
+                            revision: text_column(row, 1, CloudTaskRevision::new)?,
+                            can_read_diff,
+                            can_bring_back,
+                        })
+                    })?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(CloudTaskSubscribeFrame { session_id, tasks })
             })
@@ -350,6 +433,11 @@ impl CloudStore {
             })
             .await
     }
+}
+
+// Native checks share one row even when the session carries the Windows display label.
+fn command_place(reader: &Connection, session: &SessionId) -> rusqlite::Result<Option<Place>> {
+    Ok(read_session_place(reader, session)?.filter(|place| matches!(place, Place::Wsl(_))))
 }
 
 /// Only a current local result can authorize Undo, including after a partial restore.

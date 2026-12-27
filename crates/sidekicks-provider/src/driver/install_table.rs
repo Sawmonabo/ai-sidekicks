@@ -26,6 +26,8 @@ pub struct ProviderCommand {
     pub native_program: Option<ResolveNativeProgram>,
     /// Arguments before `--version` on every discovery and installation read.
     pub version_arguments: fn() -> Vec<String>,
+    /// Identify the provider's own cloud commands from the selected build's help.
+    pub cloud_help: Option<fn(&str) -> crate::cloud::CloudHelp>,
     /// Removes the provider's exact label from one line of `--version` output.
     /// A bare semantic version needs no label.
     pub version_token: fn(&str) -> Option<&str>,

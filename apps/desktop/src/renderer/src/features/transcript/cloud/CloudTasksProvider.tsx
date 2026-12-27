@@ -1,5 +1,5 @@
 import { createContext, useMemo } from "react";
-import type { CloudTaskSubscribeFrame, CloudWork } from "@ai-sidekicks/contracts/cloud";
+import type { CloudTaskSubscribeFrame, CloudTaskView } from "@ai-sidekicks/contracts/cloud";
 import { CLOUD_TASK_STREAM } from "#shared/daemon/streams.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -12,7 +12,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { SharedFeeds, type Feed } from "#renderer/store/shared-feed.js";
 
 interface CloudTasks {
-  readonly tasks: ReadonlyMap<string, CloudWork>;
+  readonly tasks: ReadonlyMap<string, CloudTaskView>;
   readonly refusal: Refusal | undefined;
 }
 
@@ -54,7 +54,7 @@ export function CloudTasksProvider({
       return undefined;
     }
     const feed = session.heldValues.valueOf(TASKS, () => (onFrame) => {
-      let tasks: ReadonlyMap<string, CloudWork> = new Map();
+      let tasks: ReadonlyMap<string, CloudTaskView> = new Map();
       return openReopeningSubscription({
         signal: bridge.transportReconnect,
         subject: CLOUD_TASK_STREAM,
@@ -69,7 +69,7 @@ export function CloudTasksProvider({
           ),
         onFrame: (payload) => {
           const frame = payload as CloudTaskSubscribeFrame;
-          tasks = new Map(frame.tasks.map((task) => [task.taskId, task]));
+          tasks = new Map(frame.tasks.map((view) => [view.task.taskId, view]));
           onFrame({ tasks, refusal: undefined });
         },
         onReopenRefusal: (refusal) => onFrame({ tasks, refusal }),

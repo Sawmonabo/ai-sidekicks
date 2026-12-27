@@ -462,6 +462,7 @@ impl Installations {
                 key.1.as_ref(),
                 &stored.installation,
                 stored.target.as_ref(),
+                stored.cloud_commands,
                 Some(address),
                 &stored.checked_at,
             ));

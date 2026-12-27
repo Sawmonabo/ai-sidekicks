@@ -462,6 +462,7 @@ mod tests {
             native_program: None,
             version_token: |text| text.strip_prefix("tool "),
             version_arguments: Vec::new,
+            cloud_help: None,
             read_update: None,
             windows: None,
             unix: None,

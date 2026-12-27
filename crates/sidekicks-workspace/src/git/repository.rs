@@ -18,9 +18,15 @@ pub async fn has_github_remote(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
+    allow_start: bool,
 ) -> io::Result<bool> {
     if let Some(Place::Wsl(place)) = place {
         let request = crate::wsl::Request(crate::wsl::Work::GithubRemote(root.into()));
+        if !allow_start {
+            return sidekicks_platforms::wsl::request_if_running(git.spawner(), place, &request)
+                .await?
+                .ok_or_else(|| io::ErrorKind::NotConnected.into());
+        }
         return sidekicks_platforms::wsl::request(git.spawner(), place, &request).await;
     }
     let entry = root.join(GIT_ENTRY_NAME);

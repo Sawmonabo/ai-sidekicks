@@ -41,19 +41,22 @@ export function CloudTaskRow({
     throw new Error("A cloud task needs its transcript to open the diff.");
   }
   const { tasks, refusal } = useSharedFeedsState(cloudTaskFeeds, context.feed);
-  const task = tasks.get(taskId);
+  const view = tasks.get(taskId);
+  const task = view?.task;
   const location = `bringBack:${taskId}`;
   const prompt = useRestorePrompt(session, location);
   const locked = useConversationLock() !== undefined;
   const [attempt, setAttempt] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{
+    readonly revision: string | undefined;
+    readonly message: string;
+  }>();
   const applied = task?.kind === "task" ? task.bringBack : null;
   const checkpoint =
     applied === null || applied.outcome === "error" ? undefined : applied.snapshotId;
-  const canApply =
-    task?.kind === "session" || (task?.state === "ready" && checkpoint === undefined);
-  const ready = task?.state === "ready";
+  const canApply = view?.canBringBack === true && refusal === undefined;
+  const ready = task?.state === "ready" && view?.canReadDiff === true && refusal === undefined;
   const url = task?.url ?? link.submission?.url;
   const unavailable =
     refusal === undefined ? undefined : refusalCause(refusal.code, undefined, refusal.detail);
@@ -65,28 +68,28 @@ export function CloudTaskRow({
         : `Cloud task · ${applied?.outcome === "applied" ? STATE.applied : STATE[task.state]}`;
 
   async function apply(): Promise<void> {
-    if (!canApply || busy) {
+    if (!canApply || busy || locked || view === undefined) {
       return;
     }
     setBusy(true);
     setFailure(undefined);
     const reply = await callDaemon(bridge, "cloud.task.apply", {
-      taskId,
-      ...(task?.kind === "task" ? { attempt } : {}),
+      target: { taskId, ...(task?.kind === "task" ? { attempt } : {}) },
+      revision: view.revision,
     });
     setBusy(false);
     if (reply.status === "refused") {
       const { code, reason, detail } = reply.refusal;
-      setFailure(refusalCause(code, reason, detail));
+      setFailure({ revision: view.revision, message: refusalCause(code, reason, detail) });
     } else if (reply.value.kind === "session") {
       destinations.openSession(reply.value.sessionId);
     } else if (reply.value.bringBack.outcome === "error") {
-      setFailure(reply.value.bringBack.message);
+      setFailure({ revision: view.revision, message: reply.value.bringBack.message });
     }
   }
 
   const error =
-    failure ??
+    (failure?.revision === view?.revision ? failure?.message : undefined) ??
     unavailable ??
     (applied?.outcome === "error"
       ? applied.message
@@ -104,7 +107,9 @@ export function CloudTaskRow({
             onClick={() => {
               void bridge.native
                 .openExternal(url)
-                .catch(() => setFailure("Couldn't open the task page"));
+                .catch(() =>
+                  setFailure({ revision: view?.revision, message: "Couldn't open the task page" }),
+                );
             }}
           >
             Open on {new URL(url).hostname}
@@ -157,7 +162,7 @@ export function CloudTaskRow({
         {canApply ? (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || locked}
             className="meridian-clickable-word"
             onClick={() => {
               void apply();

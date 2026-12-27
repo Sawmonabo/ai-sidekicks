@@ -275,6 +275,7 @@ impl Installations {
                 descriptor,
                 path.as_deref(),
                 target.map_or(CommandCheck::RunningServer, CommandCheck::Watch),
+                None,
             )
             .await
             {
@@ -294,11 +295,16 @@ impl Installations {
             .await;
             match resolved {
                 Ok(Some((_, identity))) if target == Some(&identity) => return Ok(true),
-                Ok(Some((build, _))) => {
-                    read_build(&self.spawner, build, descriptor, &self.home, &self.data)
-                        .await
-                        .map(Some)
-                }
+                Ok(Some((build, _))) => read_build(
+                    &self.spawner,
+                    build,
+                    descriptor,
+                    &self.home,
+                    &self.data,
+                    None,
+                )
+                .await
+                .map(Some),
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             }

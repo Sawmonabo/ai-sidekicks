@@ -111,6 +111,8 @@ CREATE TABLE provider_place_readings (
   command_path         TEXT,                      -- the selected command before following links
   resolved_path        TEXT,                      -- the command's real path, NULL unless installed
   execution            BLOB CHECK(length(execution) = 32),
+  cloud_commands       TEXT CHECK(cloud_commands IS NULL OR
+                             (execution IS NOT NULL AND json_valid(cloud_commands))),
   marker_source        TEXT,                      -- release channel or package marker URL
   checked_at           TEXT NOT NULL,
   marker_etag          TEXT,                      -- the latest-version marker's last ETag, NULL until it answered once

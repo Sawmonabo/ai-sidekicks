@@ -71,6 +71,8 @@ pub enum Request {
         command: Option<String>,
         /// A watch only needs a version if this file changed.
         previous: Option<Box<crate::installation::CommandTarget>>,
+        /// A previous help reading for this distribution. The guest rechecks its build.
+        cloud: Option<Box<crate::installation::CheckedCloud>>,
     },
     /// Check for a runnable build without executing it or preparing a launch.
     CheckCommand {
@@ -279,12 +281,14 @@ pub async fn serve(
             provider,
             command,
             previous,
+            cloud,
         } => {
             let reading = command::read_command(
                 spawner,
                 descriptor(&provider)?,
                 command,
                 previous.as_deref(),
+                cloud.map(|checked| *checked),
             )
             .await
             .unwrap_or_else(|error| CommandReading::Failed(error.to_string()));

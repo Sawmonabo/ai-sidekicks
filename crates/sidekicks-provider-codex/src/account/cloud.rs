@@ -9,12 +9,13 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use sidekicks_contracts::cloud::{
     CloudAccountNotEntitledReason, CloudEnvironmentLabel, CloudTaskAttempt, CloudTaskId,
+    CloudWorkKind,
 };
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::cloud::{
-    CloudAttempts, CloudEntitlement, CloudPrompt, CloudSubmission, ListedTask, TaskPage, TaskReport,
+    CloudAttempts, CloudEntitlement, CloudOperation, CloudPrompt, CloudSubmission, CloudTarget,
+    ListedTask, TaskPage, TaskReport,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
@@ -89,8 +90,8 @@ impl CloudAttempts for CodexAccountLegs {
             arguments.push("-".to_owned());
             let text = self
                 .run_cloud(
-                    prompt.session_id,
-                    &prompt.account,
+                    prompt.target,
+                    CloudOperation::Submit(CloudWorkKind::Task),
                     arguments,
                     Some((git_folder, prompt.prompt.as_str().as_bytes().to_vec())),
                 )
@@ -103,8 +104,7 @@ impl CloudAttempts for CodexAccountLegs {
 
     fn list(
         &self,
-        session_id: SessionId,
-        account: ProviderAccountId,
+        target: CloudTarget,
         environment: Option<CloudEnvironmentLabel>,
         cursor: Option<String>,
     ) -> BoxFuture<'_, Result<TaskPage, DriverError>> {
@@ -121,7 +121,7 @@ impl CloudAttempts for CodexAccountLegs {
                 arguments.push(format!("--cursor={cursor}"));
             }
             let text = self
-                .run_cloud(session_id, &account, arguments, None)
+                .run_cloud(target, CloudOperation::List, arguments, None)
                 .await?;
             let page: Page = serde_json::from_str(&text)
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -155,15 +155,14 @@ impl CloudAttempts for CodexAccountLegs {
 
     fn diff(
         &self,
-        session_id: SessionId,
-        account: ProviderAccountId,
+        target: CloudTarget,
         task: CloudTaskId,
         attempt: CloudTaskAttempt,
     ) -> BoxFuture<'_, Result<String, DriverError>> {
         async move {
             self.run_cloud(
-                session_id,
-                &account,
+                target,
+                CloudOperation::Diff,
                 vec![
                     "diff".to_owned(),
                     format!("--attempt={}", attempt.get()),
@@ -181,11 +180,12 @@ impl CloudAttempts for CodexAccountLegs {
 impl CodexAccountLegs {
     async fn run_cloud(
         &self,
-        session_id: SessionId,
-        account: &ProviderAccountId,
+        target: CloudTarget,
+        operation: CloudOperation,
         arguments: Vec<String>,
         submission: Option<(PathBuf, Vec<u8>)>,
     ) -> Result<String, DriverError> {
+        let account = &target.account;
         let admission = self.dependencies.admit_command(account)?;
         let homes = self
             .account_home_lock
@@ -198,7 +198,27 @@ impl CodexAccountLegs {
         let (folders, kind) =
             resolve_codex_account_folders(&self.dependencies.provider_accounts, account).await?;
         let mut home = CommandHome::selected(folders, kind, admission);
-        let guest = self.registry.session_guest(session_id, account).await?;
+        let guest = match (operation, target.distribution()) {
+            // Task lists refresh in the background. Never boot a distribution to poll it.
+            (CloudOperation::List, Some(place)) => {
+                let deps = &self.dependencies;
+                Some(
+                    sidekicks_provider::wsl::account_guest(
+                        &deps.spawner,
+                        &deps.command_search,
+                        &crate::DESCRIPTOR,
+                        sidekicks_provider::wsl::GuestTarget::Running(place),
+                        Some((account, &deps.account_registry)),
+                    )
+                    .await?,
+                )
+            }
+            _ => {
+                self.registry
+                    .session_guest(target.session_id, account)
+                    .await?
+            }
+        };
         let folder = ReadFolder::create(
             &self.dependencies.data_folder,
             guest
@@ -213,6 +233,7 @@ impl CodexAccountLegs {
             // and diagnostic log stay on the disk where the command runs.
             let dependencies = &self.dependencies;
             let executable = home.executable(dependencies, guest.as_ref()).await?;
+            target.verify(&executable, operation)?;
             let mut switches = home_exec_switches(&home.target.kind);
             switches.push("cloud".to_owned());
             switches.extend(arguments);

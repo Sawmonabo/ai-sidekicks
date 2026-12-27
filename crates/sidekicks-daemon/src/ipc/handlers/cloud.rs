@@ -34,7 +34,7 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_provider::cloud::store::{BringBackCutoff, CloudReadError, PollGroup};
 use sidekicks_provider::cloud::terminal::CloudTerminal;
-use sidekicks_provider::cloud::{CloudPrompt, ProviderCloudTasks};
+use sidekicks_provider::cloud::{CloudOperation, CloudPrompt, CloudTarget, ProviderCloudTasks};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{
@@ -80,7 +80,7 @@ pub(crate) struct CloudMethods {
 
 struct Destination {
     provider: ProviderId,
-    account: ProviderAccountId,
+    target: CloudTarget,
     folder: SessionWorkingFolder,
     cloud: ProviderCloudTasks,
 }
@@ -107,7 +107,7 @@ pub(crate) fn register_cloud(
     registry.register::<CloudTaskAvailabilityRead, _>(move |request, _: HandlerContext| {
         let methods = Arc::clone(&availability);
         async move {
-            Ok(match methods.access(request.session_id).await? {
+            Ok(match methods.access(request.session_id, false).await? {
                 Access::Chat | Access::Unsupported(_) => CloudTaskAvailability::Absent {},
                 Access::Denied(reason) => reason,
                 Access::Allowed(destination) => CloudTaskAvailability::Available {
@@ -173,6 +173,7 @@ pub(crate) fn register_cloud(
                             && matches!(
                                 change.envelope.event_type(),
                                 SessionEventType::CloudTaskUpdated
+                                    | SessionEventType::CloudTaskCheckpointed
                                     | SessionEventType::SessionRestoreCompleted
                             )
                         {
@@ -181,11 +182,22 @@ pub(crate) fn register_cloud(
                         Ok(())
                     });
                     let store = methods.poller.store.clone();
-                    outlet.send(store.frame(session).await.map_err(internal)?);
+                    let providers = Arc::clone(&methods.poller.providers);
+                    let mut installations = methods.poller.installations.clone();
+                    installations.mark_unchanged();
+                    outlet.send(
+                        store
+                            .frame(session, Arc::clone(&providers))
+                            .await
+                            .map_err(internal)?,
+                    );
                     let updates = tokio::spawn(async move {
                         loop {
-                            changed.notified().await;
-                            match store.frame(session).await {
+                            tokio::select! {
+                                () = changed.notified() => {},
+                                result = installations.changed() => if result.is_err() { break; },
+                            }
+                            match store.frame(session, Arc::clone(&providers)).await {
                                 Ok(frame) => outlet.send(frame),
                                 Err(error) => {
                                     outlet.fail(internal(error));
@@ -280,7 +292,7 @@ impl CloudMethods {
             .await?)
     }
 
-    async fn access(&self, session: SessionId) -> Result<Access, HandlerError> {
+    async fn access(&self, session: SessionId, submitting: bool) -> Result<Access, HandlerError> {
         let folder = self.folder(session).await?;
         if folder.shape != SessionShape::Project {
             return Ok(Access::Chat);
@@ -296,6 +308,20 @@ impl CloudMethods {
             return Ok(Access::Unsupported(provider));
         };
         let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
+        let Some(target) = self
+            .poller
+            .store
+            .target(
+                session,
+                provider.clone(),
+                account.clone(),
+                CloudOperation::Submit(cloud.kind()),
+            )
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(Access::Unsupported(provider));
+        };
         let mode = self
             .accounts
             .require_port()
@@ -314,13 +340,20 @@ impl CloudMethods {
             && driver.requires_github_remote()
         {
             let found = match &folder.repository {
-                Some(repository) if repository.vcs_type == VcsType::Git => has_github_remote(
+                Some(repository) if repository.vcs_type == VcsType::Git => match has_github_remote(
                     &self.bring_back.git,
                     folder.place.as_ref(),
                     &repository.repository_root,
+                    submitting,
                 )
                 .await
-                .map_err(internal)?,
+                {
+                    Ok(found) => found,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                        return Ok(Access::Unsupported(provider));
+                    }
+                    Err(error) => return Err(internal(error)),
+                },
                 _ => false,
             };
             if !found {
@@ -331,7 +364,7 @@ impl CloudMethods {
         }
         Ok(Access::Allowed(Destination {
             provider,
-            account,
+            target,
             folder,
             cloud,
         }))
@@ -343,10 +376,10 @@ impl CloudMethods {
     ) -> Result<CloudEnvironmentListResponse, HandlerError> {
         let Access::Allowed(Destination {
             provider,
-            account,
+            target,
             cloud: ProviderCloudTasks::Tasks(driver),
             ..
-        }) = self.access(session).await?
+        }) = self.access(session, false).await?
         else {
             return Ok(CloudEnvironmentListResponse {
                 project_label: None,
@@ -356,11 +389,14 @@ impl CloudMethods {
         let mut response = self
             .poller
             .store
-            .labels(session, account.clone())
+            .labels(session, target.account.clone())
             .await
             .map_err(internal)?;
+        if !target.supports(CloudOperation::List) {
+            return Ok(response);
+        }
         let page = driver
-            .list(session, account, None, None)
+            .list(target, None, None)
             .await
             .map_err(|error| unavailable(&provider, error))?;
         for label in page.tasks.into_iter().filter_map(|task| task.environment) {
@@ -409,11 +445,11 @@ impl CloudMethods {
     ) -> Result<CloudTaskStartResponse, HandlerError> {
         let session = request.session_id;
         let Destination {
-            account,
+            target,
             provider,
             folder,
             cloud,
-        } = match self.access(session).await? {
+        } = match self.access(session, true).await? {
             Access::Chat => {
                 return Err(DomainError::new(
                     "Only a project session can send to the cloud.",
@@ -446,9 +482,9 @@ impl CloudMethods {
             Access::Allowed(destination) => destination,
         };
         let message = MessageText::new(request.prompt.as_str().to_owned()).map_err(internal)?;
+        let account = target.account.clone();
         let prompt = CloudPrompt {
-            session_id: session,
-            account: account.clone(),
+            target,
             prompt: request.prompt,
             folder: folder.working_folder.ok_or_else(|| {
                 DomainError::new(
@@ -555,7 +591,7 @@ impl CloudMethods {
             .await
             .map_err(internal)?;
         if let Some(group) = group {
-            self.poller.arm(group).await?;
+            self.poller.arm(group).await;
         }
         Ok(CloudTaskStartResponse { task_id })
     }

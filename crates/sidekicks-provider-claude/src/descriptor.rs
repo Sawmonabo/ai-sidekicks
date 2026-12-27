@@ -11,6 +11,7 @@ use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
     LinuxSystemFolder, MacosSystemFolder, SystemFolder, SystemFolders, WindowsSystemFolder,
 };
+use sidekicks_provider::cloud::{CloudCommands, CloudHelp};
 use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
@@ -160,6 +161,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &CLAUDE_BUILT_IN_TOOLS,
     command: ProviderCommand {
+        cloud_help: Some(cloud_help),
         native_program: None,
         version_token: |text| text.strip_suffix(" (Claude Code)"),
         version_arguments: || {
@@ -389,6 +391,20 @@ const fn updated_by_claude(kind: ProviderInstallKind) -> InstallKindUpdate {
 fn read_claude_channel_version(body: &[u8]) -> Result<ProviderVersion, LatestVersionReadError> {
     let text = std::str::from_utf8(body).map_err(LatestVersionReadError::NotText)?;
     read_marker_version(text.trim())
+}
+
+fn cloud_help(help: &str) -> CloudHelp {
+    let offered = |flag: &str| {
+        help.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(flag)
+                .is_some_and(|suffix| suffix.starts_with(' '))
+        })
+    };
+    CloudHelp::Known(CloudCommands::Sessions {
+        submit: offered("--cloud"),
+        pull: offered("--teleport"),
+    })
 }
 
 /// Claude Code's descriptor for its own id, `None` for any other: the lookup the driver's tests

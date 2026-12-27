@@ -275,8 +275,9 @@ pub(crate) async fn resolve_claude_build(
         environment,
         home_folder,
     )
-    .await
-    .map(|selected| selected.executable)
+    .await?
+    .into_launch()
+    .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 /// Resolves the distribution's installed command with the same update policy as native reads.

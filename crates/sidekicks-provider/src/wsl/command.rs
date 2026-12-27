@@ -180,10 +180,12 @@ pub async fn inspect(
     provider: &ProviderDescriptor,
     command: Option<&str>,
     check: CommandCheck<'_>,
+    cloud: Option<installation::CheckedCloud>,
 ) -> io::Result<CommandReading> {
     let request = Request::Inspect {
         provider: provider.provider_id(),
         command: command.map(str::to_owned),
+        cloud: cloud.map(Box::new),
         previous: match check {
             CommandCheck::Watch(target) => Some(Box::new(target.clone())),
             _ => None,
@@ -395,7 +397,7 @@ pub async fn read_build(
     provider: &ProviderDescriptor,
     command: Option<String>,
 ) -> io::Result<Option<CheckedBuild>> {
-    read_command(spawner, provider, command, None)
+    read_command(spawner, provider, command, None, None)
         .await?
         .into_build()
 }
@@ -407,6 +409,7 @@ pub(super) async fn read_command(
     provider: &ProviderDescriptor,
     command: Option<String>,
     previous: Option<&CommandTarget>,
+    cloud: Option<installation::CheckedCloud>,
 ) -> io::Result<CommandReading> {
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
@@ -426,7 +429,7 @@ pub(super) async fn read_command(
         return Ok(CommandReading::Unchanged);
     }
     let checked =
-        installation::read_build(spawner, build, provider, user_home(&login)?, data).await?;
+        installation::read_build(spawner, build, provider, user_home(&login)?, data, cloud).await?;
     Ok(CommandReading::Checked(Some(Box::new(checked))))
 }
 

@@ -68,6 +68,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         native_program: None,
         version_token: |text| text.strip_prefix("tool "),
         version_arguments: Vec::new,
+        cloud_help: None,
         read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-a"],
@@ -170,6 +171,7 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         native_program: None,
         version_token: |text| text.strip_prefix("tool "),
         version_arguments: Vec::new,
+        cloud_help: None,
         read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-b"],

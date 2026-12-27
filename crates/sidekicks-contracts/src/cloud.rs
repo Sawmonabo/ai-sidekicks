@@ -346,6 +346,20 @@ pub struct CloudEnvironmentListResponse {
     pub labels: Vec<CloudEnvironmentLabel>,
 }
 
+/// A stored report with the actions the submitting installation can perform now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudTaskView {
+    /// History survives changes to the installed provider.
+    pub task: CloudWork,
+    /// Compare at the start of a bring-back, including after a release or Undo.
+    pub revision: CloudTaskRevision,
+    /// The provider can read the selected attempt.
+    pub can_read_diff: bool,
+    /// The provider can bring this work back and no previous claim blocks it.
+    pub can_bring_back: bool,
+}
+
 /// The session's whole set of cloud work, sent first on subscribing and again on each change, so a
 /// subscriber never composes changes into a set of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -355,7 +369,7 @@ pub struct CloudTaskSubscribeFrame {
     /// The session.
     pub session_id: SessionId,
     /// Its cloud work.
-    pub tasks: Vec<CloudWork>,
+    pub tasks: Vec<CloudTaskView>,
 }
 
 /// `cloud.task.read`: the cloud work to read.
@@ -383,6 +397,17 @@ pub struct CloudTaskAttemptRequest {
     )]
     #[schemars(with = "CloudTaskAttempt")]
     pub attempt: Option<CloudTaskAttempt>,
+}
+
+/// Bring back the exact report the person chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct CloudTaskApplyRequest {
+    /// The selected task and attempt.
+    pub target: CloudTaskAttemptRequest,
+    /// The observed task revision.
+    pub revision: CloudTaskRevision,
 }
 
 /// The attempt's diff as the provider prints it, for the review pane to show read-only.
@@ -530,7 +555,7 @@ methods! {
         /// Brings cloud work back.
         CloudTaskApply = mutation "cloud.task.apply" {
             mutating: true,
-            params: CloudTaskAttemptRequest,
+            params: CloudTaskApplyRequest,
             result: CloudTaskApplyResponse,
             refusals: [
                 CloudTaskNotFound,
@@ -561,9 +586,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CloudWorkKind>(),
         Definition::read::<CloudTaskAvailability>(),
         Definition::read::<CloudEnvironmentListResponse>(),
+        Definition::read::<CloudTaskView>(),
         Definition::read::<CloudTaskSubscribeFrame>(),
         Definition::read::<CloudTaskReadRequest>(),
         Definition::read::<CloudTaskAttemptRequest>(),
+        Definition::read::<CloudTaskApplyRequest>(),
         Definition::read::<CloudTaskDiffReadResponse>(),
         Definition::read::<CloudTaskApplyResponse>(),
         Definition::read::<CloudTaskCheckpointedPayload>(),

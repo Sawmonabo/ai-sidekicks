@@ -1,5 +1,5 @@
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CloudTaskAvailability, CloudWorkKind } from "@ai-sidekicks/contracts/cloud";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -12,6 +12,7 @@ import {
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
@@ -45,9 +46,10 @@ export function useCloudMessage(
   const clock = useClock();
   const locked = useConversationLock() !== undefined;
   const { sessionId, composerRequests } = sessionStore;
+  const sections = useContext(ProviderSectionsContext)?.state;
   const { state } = useWindowTriggeredRead(
     bridge.transportReconnect,
-    bridge,
+    sections ?? bridge,
     sessionId,
     () =>
       new PushDrivenRead<CloudTaskAvailability>({

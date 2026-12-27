@@ -116,7 +116,7 @@ pub async fn serve(
         Work::GithubRemote(path) => {
             require_absolute(&path)?;
             stream
-                .reply(&crate::git::repository::has_github_remote(git, None, &path).await?)
+                .reply(&crate::git::repository::has_github_remote(git, None, &path, false).await?)
                 .await
         }
         Work::PatchIndex(path) => {
