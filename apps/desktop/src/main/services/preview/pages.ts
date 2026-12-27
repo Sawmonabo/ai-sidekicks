@@ -43,11 +43,12 @@ export class PreviewPages implements BrowserPlacementBridge {
       const client = connection.kind === "connected" ? options.link.client : undefined;
       if (this.#client === client) return;
       const epoch = ++this.#epoch;
-      this.#client = client;
-      if (!client) {
+      if (this.#client) {
+        this.#client = undefined;
         for (const page of this.#pages.values()) page.debugger.disconnect();
-        return;
       }
+      if (!client) return;
+      this.#client = client;
       void this.#connect(client, epoch).catch(() => {
         if (epoch === this.#epoch)
           options.onFailure("Couldn’t connect Preview to the background service.");
@@ -196,6 +197,12 @@ export class PreviewPages implements BrowserPlacementBridge {
       copyLink: this.#options.copyLink,
       keyboard: this.#options.keyboard,
       client: () => this.#client,
+      sessionPages: () =>
+        [...this.#pages.values()]
+          .filter((view) =>
+            sessionId === undefined ? view.pageId === pageId : view.sessionId === sessionId,
+          )
+          .map((view) => view.debugger),
       onConditions: (reading) => {
         this.#options.windows.forwardPreviewConditions(reading);
       },

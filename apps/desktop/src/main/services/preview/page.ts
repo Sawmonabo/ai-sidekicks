@@ -30,6 +30,7 @@ interface PageOptions {
   readonly keyboard: KeyboardInputRules;
   readonly pageId: PreviewPageId;
   readonly sessionId: SessionId | undefined;
+  readonly sessionPages: () => readonly PageDebugger[];
   readonly partition: Session;
   readonly client: () => MainDaemonClient | undefined;
   readonly onFailure: (message: string) => void;
@@ -74,6 +75,8 @@ export class HostedPage {
     this.debugger = new PageDebugger({
       contents,
       pageId,
+      sessionId,
+      sessionPages: options.sessionPages,
       client,
       onFailure,
       bounds: () => this.#pageBounds(),
