@@ -49,21 +49,23 @@ pub(crate) fn read_user<S: AccountStore>(
 pub(super) async fn read_account<S: SharedAccountStore, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    SignedInUser { user_id }: SignedInUser,
+    caller: SignedInUser,
     ReceivedJson(EmptyPayload {}): ReceivedJson<EmptyPayload>,
 ) -> Result<Json<AccountReadResponse>, ControlPlaneRefusal> {
-    let outcome = routes
-        .store
-        .run_step(move |store| -> RouteOutcome<AccountReadResponse> {
-            Ok(read_user(store, &user_id)?
-                .map(|user| AccountReadResponse {
-                    user_id: user.id,
-                    display_name: user.display_name,
-                })
-                .ok_or(ControlPlaneRefusal::Unauthenticated(
-                    AuthenticationFault::TokenInvalid,
-                )))
-        })
+    let outcome = caller
+        .run_step(
+            &routes.store,
+            move |store, caller| -> RouteOutcome<AccountReadResponse> {
+                Ok(read_user(store, &caller.claims.user_id)?
+                    .map(|user| AccountReadResponse {
+                        user_id: user.id,
+                        display_name: user.display_name,
+                    })
+                    .ok_or(ControlPlaneRefusal::Unauthenticated(
+                        AuthenticationFault::TokenInvalid,
+                    )))
+            },
+        )
         .await;
     settle(request_id.as_deref(), outcome).map(Json)
 }
@@ -73,29 +75,26 @@ pub(super) async fn read_account<S: SharedAccountStore, V, L>(
 pub(super) async fn update_name<S: SharedAccountStore, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    SignedInUser { user_id }: SignedInUser,
+    caller: SignedInUser,
     ReceivedJson(request): ReceivedJson<AccountNameUpdateRequest>,
 ) -> Result<Json<AccountNameUpdateResponse>, ControlPlaneRefusal> {
     let clock = routes.clock;
-    let outcome = routes
-        .store
-        .run_step(move |store| -> RouteOutcome<AccountNameUpdateResponse> {
-            if read_user(store, &user_id)?.is_none() {
-                return Ok(Err(ControlPlaneRefusal::Unauthenticated(
-                    AuthenticationFault::TokenInvalid,
-                )));
-            }
-            let updated_at =
-                WireInstant::from_timestamp(clock()?).expect("the clock reads a four-digit year");
-            store.execute(
-                "UPDATE users SET display_name = ?1 WHERE id = ?2",
-                &[
-                    SqlValue::Text(request.display_name.into_string()),
-                    SqlValue::Text(user_id),
-                ],
-            )?;
-            Ok(Ok(AccountNameUpdateResponse { updated_at }))
-        })
+    let outcome = caller
+        .run_step(
+            &routes.store,
+            move |store, caller| -> RouteOutcome<AccountNameUpdateResponse> {
+                let updated_at = WireInstant::from_timestamp(clock()?)
+                    .expect("the clock reads a four-digit year");
+                store.execute(
+                    "UPDATE users SET display_name = ?1 WHERE id = ?2",
+                    &[
+                        SqlValue::Text(request.display_name.into_string()),
+                        SqlValue::Text(caller.claims.user_id.clone()),
+                    ],
+                )?;
+                Ok(Ok(AccountNameUpdateResponse { updated_at }))
+            },
+        )
         .await;
     settle(request_id.as_deref(), outcome).map(Json)
 }

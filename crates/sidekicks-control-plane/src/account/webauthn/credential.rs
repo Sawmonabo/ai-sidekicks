@@ -12,8 +12,8 @@ use sidekicks_contracts::trust_statement::{CoseAlgorithm, PasskeyId, PlatformDes
 use sidekicks_contracts::webauthn::ceremony::{Aaguid, Transports};
 use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevokeRequest;
 
-use crate::account::AccountRoutes;
 use crate::account::webauthn::verifier::RegisteredPasskey;
+use crate::account::{AccountRoutes, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
@@ -144,15 +144,13 @@ pub(crate) async fn revoke_passkey<S, V, L>(
 where
     S: SharedAccountStore,
 {
-    let SignedInUser { user_id } = caller;
-    routes
-        .store
-        .run_step(move |store| revoke_credential(store, request.passkey_id.as_str(), &user_id))
-        .await
-        .map_err(|error| {
-            let request_id = request_id.map(|Extension(request_id)| request_id);
-            ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
-        })?;
+    let outcome = caller
+        .run_step(&routes.store, move |store, caller| {
+            revoke_credential(store, request.passkey_id.as_str(), &caller.claims.user_id)?;
+            Ok(Ok(()))
+        })
+        .await;
+    settle(request_id.as_deref(), outcome)?;
     Ok(Json(EmptyPayload {}))
 }
 

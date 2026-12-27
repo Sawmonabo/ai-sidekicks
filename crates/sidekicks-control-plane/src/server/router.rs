@@ -14,8 +14,10 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_PROOF_ALGORITHM};
 use sidekicks_contracts::jsonrpc::issue::Issue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::rate_limiter::RateLimitResponse;
 
+use crate::account::token::issuer::AccessClaims;
 use crate::server::log_internal_failure;
 
 /// What a caller reads for a failure inside the relay; the failure itself goes to the log.
@@ -86,8 +88,10 @@ pub enum AuthenticationFault {
 /// The account a signed-in route's caller proved it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedInUser {
-    /// The user's id, the access token's subject.
-    pub user_id: String,
+    /// Signed facts rechecked at the committing step, including family and key binding.
+    pub(crate) claims: AccessClaims,
+    /// The machine bound to the family, absent for a device's own passkey sign-in.
+    pub(crate) machine_id: Option<MachineId>,
 }
 
 /// A router state that can tell who signed a request in: the access token in `Authorization:

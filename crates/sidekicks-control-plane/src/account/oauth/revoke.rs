@@ -38,20 +38,17 @@ where
             .store
             .run_step(move |store| {
                 revoke_family(store, &refresh.family_id, FamilyRevokeReason::SignOut, now)
-                    .map(|ended| ended.then_some(refresh.family_id))
             })
             .await
     } else if let Ok(access) = verify_access_token(&settings.token_keys, token) {
         routes
             .store
-            .run_step(move |store| revoke_access_token(store, &access, now).map(|()| None))
+            .run_step(move |store| revoke_access_token(store, &access, now))
             .await
     } else {
-        Ok(None)
+        Ok(())
     };
-    // The family this revoke ended, for the streams open under it.
-    let _ended_family_id: Option<String> = revoked
-        .map_err(|error| OAuthRefusal::refuse_internal_failure(request_id.as_ref(), &error))?;
+    revoked.map_err(|error| OAuthRefusal::refuse_internal_failure(request_id.as_ref(), &error))?;
     let mut response = ().into_response();
     add_no_store(&mut response);
     Ok(response)

@@ -134,14 +134,18 @@ where
                 (ChallengeOwner::Page(&creation.request_uri), user)
             }
             RegistrationCaller::SignedIn(caller) => {
-                // A token of an account that is gone signs no one in.
-                let Some(user) = read_user(store, &caller.user_id)? else {
+                if !caller.authorized(store)? {
+                    return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                        AuthenticationFault::TokenInvalid,
+                    )));
+                }
+                let Some(user) = read_user(store, &caller.claims.user_id)? else {
                     return Ok(Err(ControlPlaneRefusal::Unauthenticated(
                         AuthenticationFault::TokenInvalid,
                     )));
                 };
 
-                for listed in list_credentials(store, &caller.user_id)? {
+                for listed in list_credentials(store, &caller.claims.user_id)? {
                     let transports = match listed.transports {
                         Some(text) => {
                             serde_json::from_str(&text).map_err(AccountStoreError::from)?
@@ -156,7 +160,7 @@ where
                 }
 
                 (
-                    ChallengeOwner::User(&caller.user_id),
+                    ChallengeOwner::User(&caller.claims.user_id),
                     UserEntity {
                         id: user.identity_ref,
                         name: user.display_name.clone(),
@@ -212,23 +216,22 @@ where
     V: PasskeyVerifier,
 {
     let now = (routes.clock)()?;
-    let user_id = caller.user_id;
     let transaction_id = request.transaction_id;
-    let challenge = routes
-        .store
-        .run_step({
-            let user_id = user_id.clone();
-            move |store| {
-                read_challenge(
-                    store,
-                    &transaction_id,
-                    Ceremony::Registration,
-                    ChallengeOwner::User(&user_id),
-                    now,
-                )
-            }
+    let challenge = caller
+        .run_step(&routes.store, move |store, caller| {
+            Ok(Ok(read_challenge(
+                store,
+                &transaction_id,
+                Ceremony::Registration,
+                ChallengeOwner::User(&caller.claims.user_id),
+                now,
+            )?))
         })
         .await?;
+    let challenge = match challenge {
+        Ok(challenge) => challenge,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let Some(challenge) = challenge else {
         return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
     };
@@ -244,13 +247,14 @@ where
     // Read after the verifier's wait, so a challenge that expired during it is not consumed.
     let now = (routes.clock)()?;
     let transports = request.response.response.transports;
-    let step = move |store: &S::Store| -> RouteOutcome<RegisteredPasskey> {
+    let step = move |store: &S::Store, caller: &SignedInUser| -> RouteOutcome<RegisteredPasskey> {
+        let user_id = &caller.claims.user_id;
         let is_consumed = consume_challenge(
             store,
             &challenge,
             &transaction_id,
             Ceremony::Registration,
-            ChallengeOwner::User(&user_id),
+            ChallengeOwner::User(user_id),
             now,
         )?;
         if !is_consumed {
@@ -259,10 +263,10 @@ where
         let Some(passkey) = verdict else {
             return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
         };
-        if !insert_credential(store, &user_id, &passkey, transports.as_ref(), None, now)? {
+        if !insert_credential(store, user_id, &passkey, transports.as_ref(), None, now)? {
             return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
         }
         Ok(Ok(passkey))
     };
-    routes.store.run_step(step).await
+    caller.run_step(&routes.store, step).await
 }

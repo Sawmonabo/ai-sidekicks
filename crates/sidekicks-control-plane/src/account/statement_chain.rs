@@ -28,7 +28,7 @@ use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
 pub(crate) async fn open_chain<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    SignedInUser { user_id }: SignedInUser,
+    caller: SignedInUser,
     ReceivedJson(request): ReceivedJson<AccountChainOpenRequest>,
 ) -> Result<Json<EmptyPayload>, ControlPlaneRefusal>
 where
@@ -38,6 +38,10 @@ where
     let request_id = request_id.map(|Extension(request_id)| request_id);
     let settings = routes.read_settings(request_id.as_ref())?;
     let machine = request.machine_added;
+    if caller.machine_id.as_ref() != Some(&machine.machine_id) {
+        return Err(ControlPlaneRefusal::refuse_statement());
+    }
+    let user_id = caller.claims.user_id.clone();
     let passkey = request.passkey_added;
     let MachineIdentityKey::Ed25519 { public_key } = &machine.identity_key;
     let parameters = [
@@ -54,32 +58,34 @@ where
         .map_err(|error| {
             ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
         })?;
-    let outcome = routes
-        .store
-        .run_step(move |store: &S::Store| -> RouteOutcome<EmptyPayload> {
-            let opening = store.query::<serde_json::Value>(
-                "SELECT 1 FROM trust_statements WHERE user_id = ?1 AND previous_hash IS NULL",
-                &parameters[..1],
-            )?;
-            if !opening.is_empty() {
-                return Ok(Err(ControlPlaneRefusal::refuse_open_chain()));
-            }
-            if !verified
-                || store
-                    .query::<serde_json::Value>(
-                        "SELECT m.machine_id FROM machines m JOIN webauthn_credentials c \
+    let outcome = caller
+        .run_step(
+            &routes.store,
+            move |store, _| -> RouteOutcome<EmptyPayload> {
+                let opening = store.query::<serde_json::Value>(
+                    "SELECT 1 FROM trust_statements WHERE user_id = ?1 AND previous_hash IS NULL",
+                    &parameters[..1],
+                )?;
+                if !opening.is_empty() {
+                    return Ok(Err(ControlPlaneRefusal::refuse_open_chain()));
+                }
+                if !verified
+                    || store
+                        .query::<serde_json::Value>(
+                            "SELECT m.machine_id FROM machines m JOIN webauthn_credentials c \
                          ON m.user_id = c.user_id WHERE m.user_id = ?1 AND m.machine_id = ?2 \
                          AND m.public_key = ?3 AND c.credential_id = ?4 \
                          AND c.public_key = ?5 AND c.cose_algorithm = ?6",
-                        &parameters,
-                    )?
-                    .is_empty()
-            {
-                return Ok(Err(ControlPlaneRefusal::refuse_statement()));
-            }
-            append_verified(store, &user_id, None, &statements)?;
-            Ok(Ok(EmptyPayload {}))
-        })
+                            &parameters,
+                        )?
+                        .is_empty()
+                {
+                    return Ok(Err(ControlPlaneRefusal::refuse_statement()));
+                }
+                append_verified(store, &user_id, None, &statements)?;
+                Ok(Ok(EmptyPayload {}))
+            },
+        )
         .await;
     settle(request_id.as_ref(), outcome).map(Json)
 }
@@ -148,20 +154,17 @@ pub(crate) async fn list_statements<S, V, L>(
 where
     S: SharedAccountStore,
 {
-    let request_id = request_id.map(|Extension(request_id)| request_id);
-    let SignedInUser { user_id } = caller;
-    let listed = routes
-        .store
-        .run_step(move |store| match after {
-            None => list_chain(store, &user_id).map(Some),
-            Some(after) => list_statements_after(store, &user_id, &after),
+    let outcome = caller
+        .run_step(&routes.store, move |store, caller| {
+            let user_id = &caller.claims.user_id;
+            let statements = match after {
+                None => Some(list_chain(store, user_id)?),
+                Some(after) => list_statements_after(store, user_id, &after)?,
+            };
+            Ok(statements
+                .map(|statements| DeviceStatementListResponse { statements })
+                .ok_or_else(ControlPlaneRefusal::refuse_unknown_statement))
         })
-        .await
-        .map_err(|error| {
-            ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
-        })?;
-    let Some(statements) = listed else {
-        return Err(ControlPlaneRefusal::refuse_unknown_statement());
-    };
-    Ok(Json(DeviceStatementListResponse { statements }))
+        .await;
+    settle(request_id.as_deref(), outcome).map(Json)
 }

@@ -50,9 +50,8 @@ const AUTHORIZATION_CODE_GRANT: &str = "authorization_code";
 /// The refresh grant's `grant_type`.
 const REFRESH_TOKEN_GRANT: &str = "refresh_token";
 
-/// What a token step answers: its reply or the route's refusal, with any family it ended, or a
-/// failure that becomes the logged 500.
-type TokenStepOutcome<T> = Result<(Result<T, OAuthRefusal>, Option<String>), TokenIssueError>;
+/// A reply or refusal commits the step. An internal failure rolls it back.
+type TokenStepOutcome<T> = Result<Result<T, OAuthRefusal>, TokenIssueError>;
 
 /// Issues a pair for the grant the form names; a missing `grant_type` is `invalid_request` and
 /// another one `unsupported_grant_type`.
@@ -82,7 +81,7 @@ where
         ProofForm::TokenRequest,
     );
     let grant_type = pairs.find("grant_type").map(str::to_owned);
-    let (outcome, _ended_family_id) = match grant_type.as_deref() {
+    let outcome = match grant_type.as_deref() {
         Some(AUTHORIZATION_CODE_GRANT) => {
             let form: OAuthAuthorizationCodeRequest = pairs.read().await?;
             let addition = if let Ok(proof) = &proof {
@@ -100,9 +99,8 @@ where
             routes
                 .store
                 .run_step(move |store: &S::Store| -> TokenStepOutcome<Response> {
-                    let (reply, ended) =
-                        redeem_code(store, &settings, &form, proof, addition, now)?;
-                    Ok((reply.map(|reply| Json(reply).into_response()), ended))
+                    let reply = redeem_code(store, &settings, &form, proof, addition, now)?;
+                    Ok(reply.map(|reply| Json(reply).into_response()))
                 })
                 .await
         }
@@ -120,7 +118,7 @@ where
                 .run_step(move |store: &S::Store| -> TokenStepOutcome<Response> {
                     if !record_proof_jti(store, &proof, now)? {
                         let refusal = OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof);
-                        return Ok((Err(refusal), None));
+                        return Ok(Err(refusal));
                     }
                     Ok(
                         match trade_refresh_token(store, &settings.token_keys, &presented, now)? {
@@ -131,12 +129,9 @@ where
                                     expires_in: read_access_token_lifetime(),
                                     refresh_token: pair.refresh_token,
                                 };
-                                (Ok(Json(reply).into_response()), None)
+                                Ok(Json(reply).into_response())
                             }
-                            RefreshTrade::Refused {
-                                description,
-                                ended_family_id,
-                            } => (Err(refuse_grant(description)), ended_family_id),
+                            RefreshTrade::Refused { description } => Err(refuse_grant(description)),
                         },
                     )
                 })
@@ -247,7 +242,7 @@ fn redeem_code<S: AccountStore>(
     addition: Option<MachineAddedStatement>,
     now: Timestamp,
 ) -> TokenStepOutcome<OAuthAuthorizationCodeResponse> {
-    let refuse = |error| Ok((Err(OAuthRefusal::refuse(error)), None));
+    let refuse = |error| Ok(Err(OAuthRefusal::refuse(error)));
     let rows: Vec<PushedRequest> = store.query(
         "SELECT redirect_uri, code_challenge, dpop_jkt, machine_id, identity_public_key, \
          machine_name, platform, service_version, approved_user_id, approved_prior_key, \
@@ -260,9 +255,9 @@ fn redeem_code<S: AccountStore>(
     };
     if let Some(family_id) = row.issued_family_id {
         // A code presented again: the sign-in it made may have been stolen, so it ends.
-        let ended = revoke_family(store, &family_id, FamilyRevokeReason::CodeReuse, now)?;
+        revoke_family(store, &family_id, FamilyRevokeReason::CodeReuse, now)?;
         let refusal = OAuthRefusal::refuse(OAuthErrorCode::InvalidGrant);
-        return Ok((Err(refusal), ended.then_some(family_id)));
+        return Ok(Err(refusal));
     }
     let (Some(user_id), Some(code_expires_at)) = (row.approved_user_id, row.code_expires_at) else {
         return refuse(OAuthErrorCode::InvalidGrant);
@@ -272,7 +267,7 @@ fn redeem_code<S: AccountStore>(
     }
     let proof = match proof {
         Ok(proof) => proof,
-        Err(fault) => return Ok((Err(refuse_proof(fault)), None)),
+        Err(fault) => return Ok(Err(refuse_proof(fault))),
     };
     if !record_proof_jti(store, &proof, now)? || proof.jkt != row.dpop_jkt {
         return refuse(OAuthErrorCode::InvalidDpopProof);
@@ -339,10 +334,9 @@ fn redeem_code<S: AccountStore>(
     }
     let replacing = enrolled.is_some_and(|machine| machine.public_key != row.identity_public_key);
     let changed = || {
-        Ok((
-            Err(refuse_grant(Some(OAuthErrorDescription::MachineKeyChanged))),
-            None,
-        ))
+        Ok(Err(refuse_grant(Some(
+            OAuthErrorDescription::MachineKeyChanged,
+        ))))
     };
     if addition.is_none() && head.is_some() {
         let Some(MachineIdentityKey::Ed25519 { public_key }) =
@@ -399,19 +393,16 @@ fn redeem_code<S: AccountStore>(
             SqlValue::Text(pair.family_id.clone()),
         ],
     )?;
-    Ok((
-        Ok(OAuthAuthorizationCodeResponse {
-            access_token: pair.access_token,
-            token_type: OAuthTokenTypeDpop::Value,
-            expires_in: read_access_token_lifetime(),
-            refresh_token: pair.refresh_token,
-            sidekicks_user_id: user.id,
-            sidekicks_display_name: user.display_name,
-            sidekicks_first_passkey: first_passkey,
-            sidekicks_machine_added: addition,
-        }),
-        None,
-    ))
+    Ok(Ok(OAuthAuthorizationCodeResponse {
+        access_token: pair.access_token,
+        token_type: OAuthTokenTypeDpop::Value,
+        expires_in: read_access_token_lifetime(),
+        refresh_token: pair.refresh_token,
+        sidekicks_user_id: user.id,
+        sidekicks_display_name: user.display_name,
+        sidekicks_first_passkey: first_passkey,
+        sidekicks_machine_added: addition,
+    }))
 }
 
 fn end_old_sign_ins<S: AccountStore>(

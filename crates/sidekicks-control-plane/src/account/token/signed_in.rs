@@ -8,15 +8,15 @@ use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use jiff::Timestamp;
-use serde::Deserialize;
 use sidekicks_contracts::dpop::DPOP_AUTHORIZATION_SCHEME;
 
-use crate::account::AccountRoutes;
+use super::refresh_family::{LiveFamily, live_family};
 use crate::account::token::dpop_proof::{
     CheckedProof, ProofForm, check_dpop_proof, record_proof_jti,
 };
 use crate::account::token::issuer::{AccessClaims, TokenRefusal, verify_access_token};
-use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
+use crate::account::{AccountRoutes, RouteOutcome};
+use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore};
 use crate::server::router::{
     AuthenticationFault, ControlPlaneRefusal, RequestId, SignedInCheck, SignedInUser,
 };
@@ -31,25 +31,24 @@ impl<S: SharedAccountStore, V, L> SignedInCheck for AccountRoutes<S, V, L> {
         let store = self.store.clone();
         async move {
             let (claims, proof, now) = checked?;
-            let user_id = claims.user_id.clone();
-            let fault = store
+            store
                 .run_step(move |store| {
-                    if is_revoked(store, &claims)? {
-                        return Ok(Some(AuthenticationFault::TokenInvalid));
-                    }
+                    let Some(family) = access_family(store, &claims)? else {
+                        return Ok(Err(AuthenticationFault::TokenInvalid));
+                    };
                     if !record_proof_jti(store, &proof, now)? {
-                        return Ok(Some(AuthenticationFault::ProofInvalid));
+                        return Ok(Err(AuthenticationFault::ProofInvalid));
                     }
-                    Ok::<_, AccountStoreError>(None)
+                    Ok::<_, AccountStoreError>(Ok(SignedInUser {
+                        claims,
+                        machine_id: family.machine_id,
+                    }))
                 })
                 .await
                 .map_err(|error| {
                     ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
-                })?;
-            match fault {
-                Some(fault) => Err(ControlPlaneRefusal::Unauthenticated(fault)),
-                None => Ok(SignedInUser { user_id }),
-            }
+                })?
+                .map_err(ControlPlaneRefusal::Unauthenticated)
         }
     }
 }
@@ -97,26 +96,47 @@ fn read_dpop_token(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case(DPOP_AUTHORIZATION_SCHEME) && !token.is_empty()).then_some(token)
 }
 
-// The token's `jti` or its sign-in's family was revoked, or its account is gone. An account's
-// deletion takes its revoked families with it, so the `users` row keeps its tokens out.
-fn is_revoked<S: AccountStore>(
+fn access_family<S: AccountStore>(
     store: &S,
     claims: &AccessClaims,
-) -> Result<bool, AccountStoreError> {
-    #[derive(Deserialize)]
-    struct Revocation {
-        revoked: i64,
+) -> Result<Option<LiveFamily>, AccountStoreError> {
+    live_family(
+        store,
+        &claims.family_id,
+        &claims.user_id,
+        &claims.jkt,
+        Some(&claims.jti),
+    )
+}
+
+impl SignedInUser {
+    /// Check the exact sign-in again inside the step that uses it. A route may have
+    /// waited for a body or a verifier since admission. Never spend the proof twice.
+    pub(in crate::account) fn authorized<S: AccountStore>(
+        &self,
+        store: &S,
+    ) -> Result<bool, AccountStoreError> {
+        Ok(access_family(store, &self.claims)?
+            .is_some_and(|family| family.machine_id == self.machine_id))
     }
 
-    let revocation: Vec<Revocation> = store.query(
-        "SELECT EXISTS (SELECT 1 FROM revoked_jtis WHERE jti = ?1) \
-         OR EXISTS (SELECT 1 FROM revoked_token_families WHERE family_id = ?2) \
-         OR NOT EXISTS (SELECT 1 FROM users WHERE id = ?3) AS revoked",
-        &[
-            SqlValue::Text(claims.jti.clone()),
-            SqlValue::Text(claims.family_id.clone()),
-            SqlValue::Text(claims.user_id.clone()),
-        ],
-    )?;
-    Ok(revocation.iter().any(|row| row.revoked != 0))
+    /// Run a signed-in account operation only while its grant remains live in this
+    /// transaction. An ended grant returns a refusal. A store error aborts the step.
+    pub(in crate::account) async fn run_step<S: SharedAccountStore, T: Send + 'static>(
+        &self,
+        store: &S,
+        action: impl FnOnce(&S::Store, &Self) -> RouteOutcome<T> + Send + 'static,
+    ) -> RouteOutcome<T> {
+        let caller = self.clone();
+        store
+            .run_step(move |store| {
+                if !caller.authorized(store)? {
+                    return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                        AuthenticationFault::TokenInvalid,
+                    )));
+                }
+                action(store, &caller)
+            })
+            .await
+    }
 }

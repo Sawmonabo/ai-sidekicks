@@ -6,6 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sidekicks_contracts::account::oauth::OAuthErrorDescription;
 use sidekicks_contracts::account::sign_in::UNUSED_SIGN_IN_DAYS;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::account::token::issuer::{
@@ -57,12 +58,10 @@ impl FamilyRevokeReason {
 pub(crate) enum RefreshTrade {
     /// A new pair of the family.
     Traded(TokenPair),
-    /// `invalid_grant`, naming its cause where one is known, with the family the trade ended.
+    /// `invalid_grant`, naming its cause where one is known.
     Refused {
         /// The cause the reply names.
         description: Option<OAuthErrorDescription>,
-        /// The family this presentation revoked, if it ended one.
-        ended_family_id: Option<String>,
     },
 }
 
@@ -71,13 +70,46 @@ struct RevokedFamily {
     reason: FamilyRevokeReason,
 }
 
+/// The enrollment and rotation state of a currently authorized token family.
 #[derive(Deserialize)]
-struct LiveFamily {
+pub(super) struct LiveFamily {
+    /// The enrolled machine, absent for a passkey sign-in on a device.
+    pub(super) machine_id: Option<MachineId>,
     current_jti: String,
     previous_jti: Option<String>,
     issued_at: i64,
     rotated_at: Option<i64>,
     last_traded_at: Option<i64>,
+}
+
+/// Check the same durable sign-in for access and refresh. Its row must still exist,
+/// belong to the token's user and key, and name a current enrollment when machine-bound.
+/// A listed access token stays unusable even while its family remains live.
+pub(super) fn live_family<S: AccountStore>(
+    store: &S,
+    family_id: &str,
+    user_id: &str,
+    jkt: &str,
+    access_jti: Option<&str>,
+) -> Result<Option<LiveFamily>, AccountStoreError> {
+    Ok(store
+        .query(
+            "SELECT f.machine_id, f.current_jti, f.previous_jti, f.issued_at, f.rotated_at, \
+                f.last_traded_at FROM refresh_token_families f \
+         JOIN users u ON u.id = f.user_id \
+         WHERE f.family_id = ?1 AND f.user_id = ?2 AND f.cnf_jkt = ?3 \
+           AND NOT EXISTS (SELECT 1 FROM revoked_token_families WHERE family_id = ?1) \
+           AND NOT EXISTS (SELECT 1 FROM revoked_jtis WHERE jti = ?4) \
+           AND (f.machine_id IS NULL OR EXISTS (SELECT 1 FROM machines m \
+                WHERE m.user_id = f.user_id AND m.machine_id = f.machine_id))",
+            &[
+                SqlValue::Text(family_id.to_owned()),
+                SqlValue::Text(user_id.to_owned()),
+                SqlValue::Text(jkt.to_owned()),
+                access_jti.map_or(SqlValue::Null, |jti| SqlValue::Text(jti.to_owned())),
+            ],
+        )?
+        .pop())
 }
 
 /// Trades the opened refresh token `presented` at `now` inside the caller's step: every read and
@@ -96,22 +128,22 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
     if let Some(revoked) = revoked.first() {
         return Ok(RefreshTrade::Refused {
             description: describe_revoke_reason(revoked.reason),
-            ended_family_id: None,
         });
     }
-    let live: Vec<LiveFamily> = store.query(
-        "SELECT current_jti, previous_jti, issued_at, rotated_at, last_traded_at \
-         FROM refresh_token_families WHERE family_id = ?1 AND user_id = ?2",
-        &[family_id, SqlValue::Text(presented.user_id.clone())],
-    )?;
-    let Some(live) = live.into_iter().next() else {
+    let Some(live) = live_family(
+        store,
+        &presented.family_id,
+        &presented.user_id,
+        &presented.jkt,
+        None,
+    )?
+    else {
         // An account's delete takes its families' rows with it, so a gone account names itself.
         let user = read_user(store, &presented.user_id)?;
         return Ok(RefreshTrade::Refused {
             description: user
                 .is_none()
                 .then_some(OAuthErrorDescription::AccountDeleted),
-            ended_family_id: None,
         });
     };
     let last_used = live.last_traded_at.unwrap_or(live.issued_at);
@@ -124,7 +156,6 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
         )?;
         return Ok(RefreshTrade::Refused {
             description: Some(OAuthErrorDescription::UnusedSignIn),
-            ended_family_id: Some(presented.family_id.clone()),
         });
     }
     if presented.jti == live.current_jti {
@@ -173,18 +204,17 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
     )?;
     Ok(RefreshTrade::Refused {
         description: Some(OAuthErrorDescription::ReusedSignIn),
-        ended_family_id: Some(presented.family_id.clone()),
     })
 }
 
 /// Ends the live family `family_id` for `reason` at `now` inside the caller's step: its row is
-/// deleted and its revoked row written. `false` when no live family had that id.
+/// deleted and its revoked row written. An already ended family stays ended.
 pub(crate) fn revoke_family<S: AccountStore>(
     store: &S,
     family_id: &str,
     reason: FamilyRevokeReason,
     now: Timestamp,
-) -> Result<bool, AccountStoreError> {
+) -> Result<(), AccountStoreError> {
     #[derive(Deserialize)]
     struct Ended {
         user_id: String,
@@ -195,7 +225,7 @@ pub(crate) fn revoke_family<S: AccountStore>(
         &[SqlValue::Text(family_id.to_owned())],
     )?;
     let Some(ended) = ended.into_iter().next() else {
-        return Ok(false);
+        return Ok(());
     };
     store.execute(
         "INSERT INTO revoked_token_families (family_id, user_id, revoked_at, reason) \
@@ -207,7 +237,7 @@ pub(crate) fn revoke_family<S: AccountStore>(
             SqlValue::Text(reason.as_str().to_owned()),
         ],
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// The cause a refused trade names for a family revoked as `reason`; a sign-out names none.

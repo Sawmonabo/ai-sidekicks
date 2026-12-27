@@ -5,10 +5,9 @@
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use serde::Deserialize;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 
-use crate::account::AccountRoutes;
+use crate::account::{AccountRoutes, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
@@ -36,32 +35,20 @@ pub(crate) async fn delete_account<S, V, L>(
 where
     S: SharedAccountStore,
 {
-    let request_id = request_id.map(|Extension(request_id)| request_id);
-    let SignedInUser { user_id } = caller;
-    // The families this delete ended, for the streams open under them.
-    let _ended_family_ids = routes
-        .store
-        .run_step(move |store| erase_user(store, &user_id))
-        .await
-        .map_err(|error| {
-            ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
-        })?;
+    let outcome = caller
+        .run_step(&routes.store, |store, caller| {
+            erase_user(store, &caller.claims.user_id)?;
+            Ok(Ok(()))
+        })
+        .await;
+    settle(request_id.as_deref(), outcome)?;
     Ok(Json(EmptyPayload {}))
 }
 
-// Deletes every row that names `user_id`, its live families among them, and the user's own row;
-// answers the families it ended.
-fn erase_user<S: AccountStore>(store: &S, user_id: &str) -> Result<Vec<String>, AccountStoreError> {
-    #[derive(Deserialize)]
-    struct Family {
-        family_id: String,
-    }
-
+// All access, refresh and queued signed operations consult these same family rows.
+// Removing the rows in the account step ends every grant, including after restart.
+fn erase_user<S: AccountStore>(store: &S, user_id: &str) -> Result<(), AccountStoreError> {
     let user = SqlValue::Text(user_id.to_owned());
-    let families: Vec<Family> = store.query(
-        "SELECT family_id FROM refresh_token_families WHERE user_id = ?1",
-        std::slice::from_ref(&user),
-    )?;
     store.execute(
         "DELETE FROM authorization_requests WHERE approved_user_id = ?1",
         std::slice::from_ref(&user),
@@ -73,8 +60,5 @@ fn erase_user<S: AccountStore>(store: &S, user_id: &str) -> Result<Vec<String>, 
         )?;
     }
     store.execute("DELETE FROM users WHERE id = ?1", &[user])?;
-    Ok(families
-        .into_iter()
-        .map(|Family { family_id }| family_id)
-        .collect())
+    Ok(())
 }
