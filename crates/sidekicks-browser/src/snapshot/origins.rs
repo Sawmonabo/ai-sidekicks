@@ -1,29 +1,51 @@
-//! A committed security principal survives frame removal. Only Chromium's exact storage key
-//! can identify the partition or authorize a child to export unpartitioned origin data.
-
-use std::collections::HashSet;
+//! Retain enough information to clear a frame even if it detaches before the key lookup.
+//! Only Chromium's exact storage key can authorize a child to export origin data.
 
 use serde_json::{Value, json};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_std::mutex_lock::lock;
 
-use super::Snapshots;
-use crate::cdp::{Connection, Result, field};
-use crate::site_data::Visit;
+use super::{FrameTree, Snapshots};
+use crate::cdp::Connection;
+use crate::site_data::{Visit, domain};
+
+fn schemeful_site(origin: &SiteOrigin) -> Option<String> {
+    let url = url::Url::parse(origin.as_str()).ok()?;
+    Some(format!("{}://{}", url.scheme(), domain(url.host_str()?)))
+}
+
+impl FrameTree {
+    pub(super) fn principal(&mut self, frame: &Value, session: &str) -> Option<Visit> {
+        let main = self.root.as_deref()? == session && frame["parentId"].is_null();
+        let origin = frame["securityOrigin"]
+            .as_str()
+            .filter(|_| frame.get("unreachableUrl").is_none())
+            .and_then(|origin| SiteOrigin::new(origin.to_owned()));
+        if main {
+            self.top_site = origin.as_ref().and_then(schemeful_site);
+        }
+        let origin = origin?;
+        // Blink serializes a persistent third-party key with its schemeful top site (^0),
+        // or just the cross-site ancestor bit (^31) when nested back on the top site.
+        // Clearing also covers the first-party key. Neither candidate grants write access.
+        let partition = self.top_site.as_ref().filter(|_| !main).map(|site| {
+            if schemeful_site(&origin).as_ref() == Some(site) {
+                format!("{}/^31", origin.as_str())
+            } else {
+                format!("{}/^0{site}", origin.as_str())
+            }
+        });
+        let visit = Visit {
+            origin,
+            first_party: main,
+            partition,
+        };
+        self.committed.insert(visit.clone());
+        Some(visit)
+    }
+}
 
 impl Visit {
-    pub(super) fn committed(frame: &Value, first_party: bool) -> Option<Self> {
-        if frame.get("unreachableUrl").is_some() {
-            return None;
-        }
-        let origin = SiteOrigin::new(frame["securityOrigin"].as_str()?.to_owned())?;
-        Some(Self {
-            origin,
-            first_party,
-            partition: None,
-        })
-    }
-
     fn from_key(key: &str) -> Option<Self> {
         let (origin, partition) = if let Some((origin, _)) = key.split_once("/^") {
             (origin, Some(key.to_owned()))
@@ -46,25 +68,23 @@ impl Snapshots {
     }
 
     /// Recheck outstanding frames at the next navigation or synchronization boundary.
-    /// Detached documents retain only the trusted security origin captured on commit.
-    pub(crate) async fn origins(
+    pub(crate) async fn resolve_origins(
         &self,
         connection: &Connection,
         session: &str,
         reconcile: bool,
-    ) -> Result<Vec<Visit>> {
-        let (mut visits, pending) = {
+    ) {
+        let pending = {
             let mut tree = lock(&self.frames);
-            let visits = std::mem::take(&mut tree.committed);
             let mut pending = Vec::new();
             for (id, frame) in &mut tree.frames {
                 if std::mem::take(&mut frame.storage_pending) || (reconcile && frame.storage_retry)
                 {
-                    frame.storage_retry = false;
+                    frame.storage_retry = frame.storage.is_some();
                     pending.push(id.clone());
                 }
             }
-            (visits, pending)
+            pending
         };
         for frame in pending {
             let params = json!({"frameId":frame});
@@ -89,7 +109,7 @@ impl Snapshots {
             }
             match response {
                 Ok(reply) => {
-                    let Some(visit) = Visit::from_key(field(&reply, "storageKey")?) else {
+                    let Some(visit) = reply["storageKey"].as_str().and_then(Visit::from_key) else {
                         continue;
                     };
                     let mut tree = lock(&self.frames);
@@ -101,30 +121,43 @@ impl Snapshots {
                             .is_none_or(|v| v.origin == visit.origin)
                     {
                         current.storage = Some(visit.clone());
+                        current.storage_retry = false;
                     }
-                    visits.insert(visit);
+                    tree.committed.insert(visit);
                 }
                 Err(error) => {
                     // Opaque frames have no serializable key. A live web frame may instead
                     // have raced a target swap. Retry on the next synchronization.
-                    if let Some(current) = lock(&self.frames).frames.get_mut(&frame)
-                        && current.storage.is_some()
-                    {
-                        current.storage_retry = true;
-                    }
                     tracing::debug!(error = error.as_ref(), "No storage key for this frame");
                 }
             }
         }
-        Ok(visits.into_iter().collect())
     }
 
-    /// Keys still in use after a clear remain eligible for another clear or save.
-    pub(crate) fn live_origins(&self) -> HashSet<Visit> {
-        lock(&self.frames)
-            .frames
-            .values()
-            .filter_map(|frame| frame.storage.clone())
-            .collect()
+    /// Keep the journal intact through a failed or canceled database write.
+    pub(crate) fn commits(&self) -> Vec<Visit> {
+        lock(&self.frames).committed.iter().cloned().collect()
+    }
+
+    /// Acknowledge only the batch just persisted. New documents may have arrived since.
+    pub(crate) fn persisted(&self, batch: &[Visit]) {
+        let mut tree = lock(&self.frames);
+        for visit in batch {
+            tree.committed.remove(visit);
+        }
+    }
+
+    /// A live frame can write again without navigating after a clear.
+    pub(crate) fn retain_open(&self, cleared: &std::collections::HashSet<&str>) {
+        let mut tree = lock(&self.frames);
+        let FrameTree {
+            frames, committed, ..
+        } = &mut *tree;
+        committed.extend(
+            frames
+                .values()
+                .filter_map(|frame| frame.storage.clone())
+                .filter(|visit| cleared.contains(visit.origin.as_str())),
+        );
     }
 }

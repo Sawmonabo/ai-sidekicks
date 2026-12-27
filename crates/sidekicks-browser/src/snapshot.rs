@@ -59,6 +59,7 @@ pub(crate) struct Snapshots {
 #[derive(Default)]
 struct FrameTree {
     root: Option<String>,
+    top_site: Option<String>,
     committed: HashSet<Visit>,
     frames: HashMap<String, Frame>,
     next: u64,
@@ -143,13 +144,7 @@ impl FrameTree {
         }
         // Capture the committed security principal synchronously. A subsequent redirect
         // or detach can remove this document before a debugger command returns.
-        let principal = self
-            .root
-            .as_ref()
-            .and_then(|root| Visit::committed(page, main && root == session));
-        if let Some(visit) = &principal {
-            self.committed.insert(visit.clone());
-        }
+        let principal = self.principal(page, session);
         let frame = self.frame(id, session, main);
         frame.reset(session, None);
         frame.storage_pending = page.get("unreachableUrl").is_none();
@@ -170,14 +165,12 @@ impl FrameTree {
         let Some(id) = page["id"].as_str() else {
             return;
         };
-        if let Some(frame) = self.frames.get_mut(id) {
+        if let Some(frame) = self.frames.get(id) {
             // An out-of-process page can attach before its initial frame tree arrives.
             if frame.storage.is_none()
-                && let Some(root) = &self.root
-                && let Some(principal) =
-                    Visit::committed(page, root == session && page["parentId"].is_null())
+                && let Some(principal) = self.principal(page, session)
             {
-                self.committed.insert(principal.clone());
+                let frame = self.frames.get_mut(id).expect("existing frame");
                 frame.storage = Some(principal);
                 frame.storage_pending = true;
             }

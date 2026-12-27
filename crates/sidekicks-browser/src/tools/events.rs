@@ -380,9 +380,9 @@ impl Events {
                 .is_some_and(|bound| !bound.host.is_cancelled())
     }
 
-    /// Resolve the root debugger only while its original host lifetime is current.
+    /// A live target can still write storage after its host loses access to page tools.
     pub(crate) fn debugger(&self) -> Option<(Arc<Connection>, &str)> {
-        if !self.available() {
+        if self.closed.is_cancelled() {
             return None;
         }
         Some((self.connection.upgrade()?, &self.session))

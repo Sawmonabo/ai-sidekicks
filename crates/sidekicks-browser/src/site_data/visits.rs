@@ -106,11 +106,11 @@ impl Store {
     }
 
     /// A secondary visit leaves the persistent owner intact until the copy succeeds.
-    pub(crate) async fn visit(&self, profile: &Profile, origins: Vec<Visit>) -> Result<()> {
+    pub(crate) async fn visit(&self, profile: Option<&Profile>, origins: &[Visit]) -> Result<()> {
         if origins.is_empty() {
             return Ok(());
         }
-        let secondary = profile.secondary().is_some();
+        let secondary = profile.is_some_and(|profile| profile.secondary().is_some());
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
@@ -126,8 +126,8 @@ impl Store {
                 bindings: StatementBindings::Named(vec![
                     text_binding("@at", WireInstant::now().as_str()),
                     json_list_binding("@origins", &origins),
-                    nullable_text_binding("@owner", (!secondary).then(|| profile.id())),
-                    nullable_text_binding("@secondary", secondary.then(|| profile.id())),
+                    nullable_text_binding("@owner", profile.filter(|_| !secondary).map(Profile::id)),
+                    nullable_text_binding("@secondary", profile.filter(|_| secondary).map(Profile::id)),
                 ]),
                 expected_row_count: None,
             }, WriteStatement {

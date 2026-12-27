@@ -6,8 +6,8 @@ use std::sync::{Arc, Weak};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use super::{Profile, Visit, desktop::Host};
-use crate::cdp::{Connection, Result};
+use super::{Profile, desktop::Host};
+use crate::cdp::Result;
 use crate::host::Browser;
 use crate::page_link::PageLink;
 use crate::tools::events::Events;
@@ -27,11 +27,8 @@ impl<L: PageLink + 'static> Browser<L> {
                     continue;
                 }
                 let browser = Browser { inner };
-                let host = browser.inner.data.owner.lock().await;
-                if !events.available() {
-                    break;
-                }
-                if let Err(error) = browser.collect_commits(&host, &events, false).await {
+                let mut host = browser.inner.data.owner.lock().await;
+                if let Err(error) = browser.collect_commits(&mut host, &events, false).await {
                     tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
                 }
             }
@@ -46,66 +43,69 @@ impl<L: PageLink + 'static> Browser<L> {
         documents
     }
 
-    async fn collect_commits(&self, host: &Host, events: &Events, reconcile: bool) -> Result<()> {
-        let Some((connection, session)) = events.debugger() else {
-            return Ok(());
-        };
-        let visits = events
-            .snapshots
-            .origins(&connection, session, reconcile)
-            .await?;
-        if events.available() {
-            self.publish_visits(host, &connection, visits).await?;
-        }
-        Ok(())
-    }
-
-    async fn publish_visits(
+    async fn collect_commits(
         &self,
-        host: &Host,
-        connection: &Arc<Connection>,
-        visits: Vec<Visit>,
+        host: &mut Host,
+        events: &Events,
+        reconcile: bool,
     ) -> Result<()> {
+        let debugger = events.debugger();
+        if let Some((connection, session)) = &debugger {
+            events
+                .snapshots
+                .resolve_origins(connection, session, reconcile)
+                .await;
+        }
+        let visits = events.snapshots.commits();
         if visits.is_empty() {
             return Ok(());
         }
-        match self.inner.relay.link.transport_id() {
-            Some(owner)
+        // The last debugger reference can disappear during the write. Preserve accounting
+        // outside the target until SQLite confirms it, without retaining its export rights.
+        host.pending.extend(visits.iter().cloned());
+        let current = debugger.filter(|_| events.available());
+        match (self.inner.relay.link.transport_id(), current) {
+            (Some(owner), Some((connection, _)))
                 if host.active == Some(owner)
                     && matches!(&connection.profile, Profile::Desktop) =>
             {
-                self.inner.pages.visit(&Profile::Desktop, visits).await?;
+                self.inner
+                    .pages
+                    .visit(Some(&Profile::Desktop), &visits)
+                    .await?;
             }
-            None if !matches!(&connection.profile, Profile::Desktop) => {
-                self.inner.browsers.visit(connection, visits).await?;
+            (None, Some((connection, _))) if !matches!(&connection.profile, Profile::Desktop) => {
+                self.inner.browsers.visit(&connection, &visits).await?;
             }
-            _ => {}
+            _ => self.inner.pages.visit(None, &visits).await?,
+        }
+        events.snapshots.persisted(&visits);
+        for visit in visits {
+            host.pending.remove(&visit);
         }
         Ok(())
     }
 
-    /// A save or clear can race a pending observer. Drain the same journal while holding authority.
-    pub(super) async fn reconcile_frames(&self, host: &Host) -> Result<()> {
+    /// A save or clear can race a pending observer. Drain the same journal under the owner lock.
+    pub(super) async fn reconcile_frames(&self, host: &mut Host) -> Result<()> {
         for events in self.documents() {
             self.collect_commits(host, &events, true).await?;
         }
+        if !host.pending.is_empty() {
+            let visits = host.pending.iter().cloned().collect::<Vec<_>>();
+            self.inner.pages.visit(None, &visits).await?;
+            host.pending.clear();
+        }
         Ok(())
     }
 
-    /// A cleared live document can immediately write again without any navigation event.
-    /// Keep only its current keys, excluding historical partitions and closed frames.
-    pub(super) async fn retain_open(&self, host: &Host, cleared: &HashSet<&str>) -> Result<()> {
+    /// A superseded host can still have live documents writing to its old partitions.
+    pub(super) fn retain_open(&self, host: &mut Host, cleared: &HashSet<&str>) {
         for events in self.documents() {
-            if let Some((connection, _)) = events.debugger() {
-                let visits = events
-                    .snapshots
-                    .live_origins()
-                    .into_iter()
-                    .filter(|visit| cleared.contains(visit.origin.as_str()))
-                    .collect();
-                self.publish_visits(host, &connection, visits).await?;
+            if events.debugger().is_some() {
+                events.snapshots.retain_open(cleared);
+                host.pending.extend(events.snapshots.commits());
             }
         }
-        Ok(())
     }
 }

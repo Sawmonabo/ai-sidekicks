@@ -392,17 +392,16 @@ impl Browsers {
     pub(crate) async fn visit(
         &self,
         connection: &Arc<Connection>,
-        visits: Vec<crate::site_data::Visit>,
+        visits: &[crate::site_data::Visit],
     ) -> Result<()> {
-        let active = self.active().await?;
-        if active
+        let active = self.active.lock().await;
+        let current = active
             .iter()
             .flatten()
-            .any(|browser| Arc::ptr_eq(&browser.connection, connection) && !browser.stale())
-        {
-            self.pages.visit(&connection.profile, visits).await?;
-        }
-        Ok(())
+            .any(|browser| Arc::ptr_eq(&browser.connection, connection) && !browser.stale());
+        self.pages
+            .visit(current.then_some(&connection.profile), visits)
+            .await
     }
 
     async fn primary_locked(

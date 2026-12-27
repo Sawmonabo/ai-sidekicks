@@ -161,8 +161,12 @@ impl SiteData {
     }
 }
 
-fn domain(host: &str) -> &str {
+/// Match Chromium’s site boundary, including literal hosts without a registry.
+pub(crate) fn domain(host: &str) -> &str {
     let host = host.trim_start_matches('.');
+    if host.parse::<std::net::Ipv4Addr>().is_ok() || host.contains(':') {
+        return host;
+    }
     psl::domain_str(host).unwrap_or(host)
 }
 
@@ -369,11 +373,11 @@ impl<L: PageLink + 'static> Browser<L> {
 
     /// Preserve the same desktop's authority if a prepared quit is later canceled.
     pub async fn carry(&self, owner: u64) -> Result<PreviewPageSiteDataCarryResponse> {
-        let held = self.inner.data.owner.lock().await;
+        let mut held = self.inner.data.owner.lock().await;
         self.inner.relay.link.page_lifetime(Some(owner))?;
         // Main asks even when Preview has never used this partition.
         if held.active == Some(owner) {
-            self.reconcile_frames(&held).await?;
+            self.reconcile_frames(&mut held).await?;
             let mut visits = Vec::new();
             for entry in self.inner.data.sign_ins.lock().await.values() {
                 if entry.owner == Some(owner) && !entry.closed.is_cancelled() {
@@ -383,7 +387,10 @@ impl<L: PageLink + 'static> Browser<L> {
                     visits.extend(entry.origins.visits(true));
                 }
             }
-            self.inner.pages.visit(&Profile::Desktop, visits).await?;
+            self.inner
+                .pages
+                .visit(Some(&Profile::Desktop), &visits)
+                .await?;
             storage::leave(self, owner).await?;
         }
         Ok(PreviewPageSiteDataCarryResponse {
@@ -392,9 +399,9 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     async fn clear_sites(&self, origin: Option<&SiteOrigin>, cookies_only: bool) -> Result<()> {
-        let host = self.inner.data.owner.lock().await;
+        let mut host = self.inner.data.owner.lock().await;
         if !cookies_only {
-            self.reconcile_frames(&host).await?;
+            self.reconcile_frames(&mut host).await?;
         }
         let domain = origin.map(site).transpose()?;
         let mut origins = Vec::new();
@@ -509,6 +516,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     return Err("Could not clear all sign-in data.".into());
                 }
             }
+            self.retain_open(&mut host, &cleared);
             self.inner
                 .pages
                 .writer
@@ -524,7 +532,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     expected_row_count: None,
                 }])
                 .await?;
-            self.retain_open(&host, &cleared).await?;
+            self.reconcile_frames(&mut host).await?;
             let mut entries = self.inner.data.sign_ins.lock().await;
             for (id, entry) in sign_ins {
                 if entry.closed.is_cancelled() {
@@ -586,6 +594,8 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             Vec::new()
         };
+        self.reconcile_frames(&mut *self.inner.data.owner.lock().await)
+            .await?;
         let visits = self.inner.pages.visits(None).await?;
         let sizes = storage::usage(self, &visits, owner, inspector.as_ref()).await?;
         for ((origin, last_used_at), bytes) in visits.into_iter().zip(sizes) {
@@ -785,7 +795,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     .is_none_or(|owner| self.inner.relay.link.transport_id() == Some(owner));
             self.inner
                 .pages
-                .visit(profile, entry.origins.visits(complete))
+                .visit(Some(profile), &entry.origins.visits(complete))
                 .await?;
             close?;
             if entry.origins.incomplete.is_cancelled() {

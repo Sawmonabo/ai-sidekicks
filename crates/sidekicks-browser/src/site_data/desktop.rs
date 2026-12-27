@@ -1,12 +1,13 @@
 //! A transport can disappear during a canceled save. The running desktop's partition survives.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
-use super::{statement, storage};
+use super::{Visit, statement, storage};
 use crate::cdp::Result;
 use crate::host::Browser;
 use crate::page_link::PageLink;
@@ -15,6 +16,8 @@ use crate::pages::Refusal;
 #[derive(Default)]
 pub(super) struct Host {
     pub(super) active: Option<u64>,
+    /// Unacknowledged accounting survives the last reference to a departing target.
+    pub(super) pending: HashSet<Visit>,
     registration: Option<Registration>,
 }
 
@@ -68,6 +71,8 @@ impl<L: PageLink + 'static> Browser<L> {
         if previous.active == Some(owner) {
             return Ok(());
         }
+        self.inner.relay.link.page_lifetime(Some(owner))?;
+        self.reconcile_frames(&mut previous).await?;
         let registration = previous
             .registration
             .as_ref()
