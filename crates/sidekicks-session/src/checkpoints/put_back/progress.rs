@@ -363,9 +363,15 @@ impl CheckpointFiles {
         // Keep the same checkout hold and frozen selection across a lost
         // acknowledgment. A second pass only visits unverified paths and
         // performs final storage verification, even if the last path was saved.
-        let result = self.publish_batch(git, &plan, files, progress).await;
-        if !matches!(result, Err(PutBackError::InterruptedReply(_)))
-            || !files.batch.paths.iter().any(|state| {
+        let (recorded, result) = self.publish_batch(git, &plan, files, progress).await;
+        if !matches!(result, Err(PutBackError::InterruptedReply(_))) {
+            return result;
+        }
+        // A release clears its stage, and a skip can be the first durable
+        // answer. Either proves the guest began work. On resume, an earlier
+        // reservation or completion also needs reconciliation.
+        if !recorded
+            && !files.batch.paths.iter().any(|state| {
                 matches!(
                     state,
                     PathState::Pending(_, Some(_)) | PathState::Restored(_)
@@ -377,7 +383,8 @@ impl CheckpointFiles {
         if self.working_folder(point).await? != selected {
             return Err(PutBackError::NoCheckout);
         }
-        match self.publish_batch(git, &plan, files, progress).await {
+        let (_, result) = self.publish_batch(git, &plan, files, progress).await;
+        match result {
             Err(PutBackError::InterruptedReply(error)) => Err(PutBackError::Unconfirmed(error)),
             result => result,
         }
@@ -389,7 +396,7 @@ impl CheckpointFiles {
         plan: &FilePlan,
         files: &mut PreparedFiles,
         progress: &dyn FileProgress,
-    ) -> Result<Vec<String>, PutBackError> {
+    ) -> (bool, Result<Vec<String>, PutBackError>) {
         let (tx, mut rx) = mpsc::channel(1);
         let reporter = Reporter(tx);
         let batch = files.batch.clone();
@@ -424,18 +431,19 @@ impl CheckpointFiles {
                 .map_err(PutBackError::from)
         };
         tokio::pin!(applying);
-        let mut failed = None;
+        let mut saved = None;
         loop {
             tokio::select! {
-                result = &mut applying => return match failed {
-                    Some(error) => Err(PutBackError::Unconfirmed(error)),
-                    None => result,
+                result = &mut applying => return match saved {
+                    Some(Err(error)) => (false, Err(PutBackError::Unconfirmed(error))),
+                    Some(Ok(())) => (true, result),
+                    None => (false, result),
                 },
                 Some((change, reply)) = rx.recv() => {
-                    if failed.is_none() {
-                        failed = files.record(change, progress).await.err();
+                    if !matches!(saved, Some(Err(_))) {
+                        saved = Some(files.record(change, progress).await);
                     }
-                    let _ = reply.send(failed.is_none());
+                    let _ = reply.send(matches!(saved, Some(Ok(()))));
                 }
             }
         }
