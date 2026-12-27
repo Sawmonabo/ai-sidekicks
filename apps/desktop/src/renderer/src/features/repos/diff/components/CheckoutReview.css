@@ -34,6 +34,10 @@
 .meridian-review__facts > * + * {
   margin-block-start: var(--meridian-space-2);
 }
+.meridian-review__heading {
+  margin: 0;
+  font-size: inherit;
+}
 .meridian-review__facts summary,
 .meridian-review__card summary {
   cursor: pointer;

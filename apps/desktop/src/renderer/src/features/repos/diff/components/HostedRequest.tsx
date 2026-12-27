@@ -6,7 +6,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import {
   CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION,
-  CHANGE_REQUEST_STATE_PRESENTATION,
+  requestStatePresentation,
   CHECK_STATUS_PRESENTATION,
   MERGEABILITY_PRESENTATION,
   NO_REVIEWER_VERDICT_COPY,
@@ -39,7 +39,9 @@ export function HostedRequest({
     request;
   const [opened, setOpened] = useState<string>();
   const words = requestWords(kind);
-  const summary = request.description?.split("\n", 1)[0];
+  const summary = request.description?.trim().split(/\r?\n/u, 1)[0];
+  const verdicts = new Map(reviews.map(({ reviewer, verdict }) => [reviewer, verdict]));
+  const pending = new Set(requestedReviewers);
   const unresolved = threads.filter((thread) => thread.state === "open").length;
   const lines = useMemo(() => threads.map(threadLine), [threads]);
   const anchors = useHunkLines(diff, lines);
@@ -51,7 +53,7 @@ export function HostedRequest({
           url={request.url}
         />
         <bdi>{request.title}</bdi>
-        <Status label={state} status={CHANGE_REQUEST_STATE_PRESENTATION[state]} />
+        <Status label={state} status={requestStatePresentation(state, words.name)} />
         {request.isDraft && <Chip label="draft" />}
         {mergeable && (
           <Status
@@ -76,28 +78,40 @@ export function HostedRequest({
         </span>
         <bdi>{request.author}</bdi>
       </div>
-      {request.description && (
-        <details>
-          <summary className="meridian-review__summary">{summary || "Description"}</summary>
+      {summary && (
+        <details className="meridian-review__card">
+          <summary className="meridian-review__summary">
+            Description · <bdi>{summary}</bdi>
+          </summary>
           <div className="meridian-review__words">{request.description}</div>
         </details>
       )}
-      <div className="meridian-review__line">
-        <b>Reviews</b>
-        {reviews.length === 0 && NO_REVIEWER_VERDICT_COPY}
-        {reviews.map(({ reviewer, verdict }) => (
-          <span key={reviewer}>
-            {reviewer}{" "}
-            <Status
-              label={verdict === "changesRequested" ? "changes requested" : verdict}
-              status={REVIEWER_VERDICT_PRESENTATION[verdict]}
-            />
-          </span>
-        ))}
-        {requestedReviewers.map((name) => (
-          <span key={name}>{name} · requested</span>
-        ))}
-      </div>
+      {verdicts.size === 0 ? (
+        <div>{NO_REVIEWER_VERDICT_COPY}</div>
+      ) : (
+        <section>
+          <h3 className="meridian-review__heading">Reviews</h3>
+          {Array.from(verdicts, ([reviewer, verdict]) => (
+            <div className="meridian-review__line" key={reviewer}>
+              <bdi>{reviewer}</bdi>
+              <Status
+                label={verdict === "changesRequested" ? "changes requested" : verdict}
+                status={REVIEWER_VERDICT_PRESENTATION[verdict]}
+              />
+            </div>
+          ))}
+        </section>
+      )}
+      {pending.size > 0 && (
+        <section>
+          <h3 className="meridian-review__heading">Review requested</h3>
+          {Array.from(pending, (name) => (
+            <div key={name}>
+              <bdi>{name}</bdi>
+            </div>
+          ))}
+        </section>
+      )}
       {checks.length > 0 && (
         <details open={checks.some((check) => check.status === "failure")}>
           <summary>Checks · {checks.length}</summary>

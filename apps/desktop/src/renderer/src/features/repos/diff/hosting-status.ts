@@ -24,13 +24,20 @@ export interface StatusPresentation {
 /**
  * Total over `ChangeRequestState` by construction.
  */
-export const CHANGE_REQUEST_STATE_PRESENTATION: Readonly<
-  Record<ChangeRequestState, StatusPresentation>
-> = {
-  open: { tone: "neutral", meaning: "The pull request is open on the host" },
-  merged: { tone: "neutral", meaning: "The pull request has been merged" },
-  closed: { tone: "attention", meaning: "The pull request was closed without merging" },
-};
+export function requestStatePresentation(
+  state: ChangeRequestState,
+  name: string,
+): StatusPresentation {
+  const request = name.toLowerCase();
+  switch (state) {
+    case "open":
+      return { tone: "neutral", meaning: `The ${request} is open on the host` };
+    case "merged":
+      return { tone: "neutral", meaning: `The ${request} has been merged` };
+    case "closed":
+      return { tone: "attention", meaning: `The ${request} was closed without merging` };
+  }
+}
 
 /**
  * Total over `ChangeRequestMergeability` by construction; an unsettled answer is absent.
