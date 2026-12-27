@@ -82,10 +82,12 @@ pub(super) async fn send(
 }
 
 async fn connect(server: &MailServer<'_>) -> Result<AsyncSmtpConnection, MailResult> {
+    // Stripping brackets from a DNS name could change the mail service chosen in Settings.
     let host = server
         .host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
+        .filter(|host| host.parse::<IpAddr>().is_ok())
         .unwrap_or(server.host);
     let name =
         ServerName::try_from(host.to_owned()).map_err(|_invalid| MailResult::NotEncrypted(None))?;
