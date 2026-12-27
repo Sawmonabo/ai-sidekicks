@@ -1,7 +1,8 @@
 //! Commit the selected recipient's original queue entry and receipt together.
 //! Terminal writers have no local log, so reserve their id before handing off.
 
-use sidekicks_contracts::session::peer::send::PeerMessage;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::peer::send::{PeerMessage, PeerRoute};
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
 };
@@ -14,6 +15,32 @@ use super::{
     Binding, Delivery, Endpoint, MessageSource, PeerReceipt, SendContext, SessionMessageService,
     SessionSendError, State, digest, encode, failed, peers, scoped_id,
 };
+
+impl SendContext {
+    /// Bind the incoming route before either dispatch or receipt recovery.
+    pub(super) fn peer(
+        source: SessionId,
+        local: SessionId,
+        route: PeerRoute,
+        terminal: bool,
+        sender_name: String,
+        target_name: String,
+    ) -> Self {
+        Self {
+            source: MessageSource::Remote(source),
+            target_session_id: local,
+            sender_name,
+            target_name,
+            selected_conversation: route.target.conversation,
+            is_terminal_target: terminal,
+            run_id: None,
+            tool_call_id: None,
+            waiting: false,
+            composer_mentions: None,
+            composer_attachments: Vec::new(),
+        }
+    }
+}
 
 impl SessionMessageService {
     /// A repeated request can read the first result, even after the recipient
@@ -75,19 +102,14 @@ impl SessionMessageService {
         let mut accepted = self
             .accept_peer_files(endpoint, &message, target, &cancel)
             .await?;
-        let context = SendContext {
-            source: MessageSource::Remote(scoped_id(&endpoint.machine, endpoint.key, route.source)),
-            target_session_id: local,
-            sender_name: format!("{} on {}", message.name, endpoint.name),
-            target_name: target.label(),
-            selected_conversation: route.target.conversation,
-            is_terminal_target: terminal,
-            run_id: None,
-            tool_call_id: None,
-            waiting: false,
-            composer_mentions: None,
-            composer_attachments: Vec::new(),
-        };
+        let context = SendContext::peer(
+            scoped_id(&endpoint.machine, endpoint.key, route.source),
+            local,
+            route,
+            terminal,
+            format!("{} on {}", message.name, endpoint.name),
+            target.label(),
+        );
         let delivery = SessionMessageDelivery {
             target: if terminal {
                 SessionMessageTarget::Terminal(local.to_string())
@@ -115,8 +137,8 @@ impl SessionMessageService {
                 files: message.files,
                 outgoing: false,
                 terminal,
-                terminal_provider: None,
-                terminal_conversation: None,
+                terminal_provider: terminal.then(|| target.provider.clone()),
+                terminal_conversation: target.native_id().filter(|_| terminal).map(str::to_owned),
                 terminal_call: None,
                 terminal_level: None,
                 reply_id: route.message_id,

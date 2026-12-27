@@ -2,7 +2,8 @@
 //! never supplies message text or authorizes a read of the latest turn.
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::peer::stop::PeerTurn;
-use sidekicks_provider::driver::session_messages::TerminalTurn;
+use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
+use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReadingPublisher;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::messaging::paused_queue::{read_message_receipt, receiver_opening};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -11,6 +12,20 @@ use super::{
     Delivery, PeerReceipt, ReadLength, SessionMessageService, SessionMessageUpdatedPayload,
     SessionSendError, SessionWaitEnd, State,
 };
+
+// A turn alone proves receipt, never that this prompt opened it. Only a
+// Delivered or Replied state can authorize reading this turn's answer.
+fn terminal_turn(row: &Delivery, record: &str) -> Result<TerminalTurn, SessionSendError> {
+    let turn: TerminalTurn = serde_json::from_str(record).map_err(super::encode)?;
+    if turn.reference != row.local
+        || row.binding.route.target.conversation != Some(row.local)
+        || row.binding.terminal_provider.as_ref() != Some(&turn.provider)
+        || row.binding.terminal_conversation.as_ref() != Some(&turn.conversation)
+    {
+        return Err(SessionSendError::Denied);
+    }
+    Ok(turn)
+}
 
 impl SessionMessageService {
     /// Only a recorded terminal turn can supply the answer after a restart.
@@ -30,19 +45,83 @@ impl SessionMessageService {
         if latest.finished {
             return Ok(());
         }
-        let state = if latest.terminal_turn.is_some() {
-            State::Delivered
+        let binding = &latest.binding;
+        if binding.outgoing
+            || !binding.terminal
+            || binding.route != row.binding.route
+            || binding.pin != row.binding.pin
+            || binding.machine != row.binding.machine
+            || binding.route.target.conversation != Some(latest.local)
+        {
+            return Err(SessionSendError::Denied);
+        }
+        let turn = latest
+            .terminal_turn
+            .as_deref()
+            .map(|record| terminal_turn(&latest, record))
+            .transpose()?;
+        let (state, record) = if latest.terminal_state == Some(State::Delivered) {
+            // The driver already distinguished an opening from a steer.
+            (State::Delivered, latest.terminal_turn.clone())
         } else {
-            State::NotDelivered
-        };
-        self.write_private(vec![
-            super::peers::progress(
-                &id.to_string(),
+            let provider = binding
+                .terminal_provider
+                .as_ref()
+                .ok_or(SessionSendError::Denied)?;
+            let driver = self.directory.providers.lookup(provider)?;
+            let context = super::SendContext::peer(
+                binding.peer,
+                latest.local,
+                binding.route,
                 true,
-                Some(state),
-                latest.terminal_turn.as_deref(),
-            )
-            .map_err(super::encode)?,
+                binding.peer.to_string(),
+                latest.local.to_string(),
+            );
+            // A driver can publish a later observation while the first read is returning.
+            if !self.states.restore_peer_terminal(&latest, context) {
+                return Ok(());
+            }
+            let result = driver
+                .terminal_message_receipt(latest.local, id, true, turn)
+                .await;
+            let result = match result {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    self.states.close(&id.to_string());
+                    tracing::warn!(%id, %error, "could not confirm a peer terminal receipt");
+                    return Ok(());
+                }
+            };
+            match result {
+                SessionMessageReceipt::Unconfirmed => return Ok(()),
+                SessionMessageReceipt::OpeningUnconfirmed { .. } => {
+                    // An immediate observation and later evidence use the same ordered path.
+                    if let Some(reading) = result.reading(id.to_string(), true) {
+                        self.publish(reading);
+                    }
+                    return Ok(());
+                }
+                SessionMessageReceipt::Absent if latest.terminal_turn.is_some() => return Ok(()),
+                SessionMessageReceipt::Absent => (State::NotDelivered, None),
+                SessionMessageReceipt::Delivered { turn_record } => {
+                    if let Some(record) = &turn_record {
+                        let verified = terminal_turn(&latest, record)?;
+                        if latest
+                            .terminal_turn
+                            .as_ref()
+                            .is_some_and(|observed| observed != &verified.as_record())
+                        {
+                            return Err(SessionSendError::Denied);
+                        }
+                    }
+                    (State::Delivered, turn_record)
+                }
+            }
+        };
+        self.states.close(&id.to_string());
+        self.write_private(vec![
+            super::peers::progress(&id.to_string(), true, Some(state), record.as_deref())
+                .map_err(super::encode)?,
         ])
         .await
     }
@@ -80,10 +159,7 @@ impl SessionMessageService {
                 && matches!(state, State::Delivered | State::Replied)
                 && let Some(turn) = &row.terminal_turn
             {
-                let terminal: TerminalTurn = serde_json::from_str(turn).map_err(super::encode)?;
-                if terminal.reference != row.local {
-                    return Err(SessionSendError::Denied);
-                }
+                let terminal = terminal_turn(row, turn)?;
                 let end = self
                     .directory
                     .providers

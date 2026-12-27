@@ -260,22 +260,27 @@ impl SendStates {
         context: SendContext,
         terminal: Option<&TerminalCaller>,
     ) -> bool {
+        self.register(
+            delivery.message_id.to_string(),
+            OpenSend {
+                context,
+                terminal: terminal.map(|caller| Box::new(caller.into())),
+                message: matches!(&delivery.kind, SessionMessageKind::Message { .. }),
+                run_id: None,
+                peer_turn_number: None,
+                turn_record: None,
+                state: None,
+                previous: None,
+            },
+        )
+    }
+
+    fn register(&self, id: String, send: OpenSend) -> bool {
         let mut open = self.lock();
-        let std::collections::hash_map::Entry::Vacant(entry) =
-            open.entry(delivery.message_id.to_string())
-        else {
+        let std::collections::hash_map::Entry::Vacant(entry) = open.entry(id) else {
             return false;
         };
-        entry.insert(OpenSend {
-            context,
-            terminal: terminal.map(|caller| Box::new(caller.into())),
-            message: matches!(&delivery.kind, SessionMessageKind::Message { .. }),
-            run_id: None,
-            peer_turn_number: None,
-            turn_record: None,
-            state: None,
-            previous: None,
-        });
+        entry.insert(send);
         true
     }
 
@@ -497,22 +502,37 @@ impl SendStates {
         run_id: Option<RunId>,
         turn_record: Option<String>,
     ) -> bool {
-        let mut open = self.lock();
-        let std::collections::hash_map::Entry::Vacant(entry) = open.entry(send.message_id.clone())
-        else {
-            return false;
-        };
-        entry.insert(OpenSend {
-            context,
-            terminal: None,
-            message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
-            run_id,
-            peer_turn_number: send.receiver_turn_number,
-            turn_record,
-            state: Some(send.state),
-            previous: None,
-        });
-        true
+        self.register(
+            send.message_id.clone(),
+            OpenSend {
+                context,
+                terminal: None,
+                message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
+                run_id,
+                peer_turn_number: send.receiver_turn_number,
+                turn_record,
+                state: Some(send.state),
+                previous: None,
+            },
+        )
+    }
+
+    /// A private peer receipt has no message event. Keep the original sender,
+    /// target and any observed turn while the driver verifies the opening.
+    pub(super) fn restore_peer_terminal(&self, row: &Delivery, context: SendContext) -> bool {
+        self.register(
+            row.binding.route.message_id.to_string(),
+            OpenSend {
+                context,
+                terminal: None,
+                message: true,
+                run_id: None,
+                peer_turn_number: None,
+                turn_record: row.terminal_turn.clone(),
+                state: row.terminal_state,
+                previous: None,
+            },
+        )
     }
 
     /// Close a failed handoff.
