@@ -386,7 +386,7 @@ fn redeem_code<S: AccountStore>(
              VALUES (?1, ?2, ?3, 'ed25519', ?4, ?5, ?6, ?7) \
              ON CONFLICT(machine_id) DO UPDATE SET public_key = excluded.public_key, \
              platform = excluded.platform, service_version = excluded.service_version, \
-             remote_control = 0, applied_statement_head = NULL",
+             remote_control = 0, applied_statement_head = NULL, forwarding_region = NULL",
             &[
                 SqlValue::Text(row.machine_id.clone()),
                 SqlValue::Text(user_id.clone()),

@@ -30,8 +30,10 @@ const ACCESS_TOKEN_SCOPE: &str = "session:read session:write run:create";
 /// The control plane's token keys, parsed once when its router is built: the `k4.secret` key that
 /// signs access tokens, its public half, and the `k4.local` key that seals refresh tokens.
 pub struct TokenKeys {
-    signing: AsymmetricSecretKey<V4>,
-    verifying: AsymmetricPublicKey<V4>,
+    /// Signing authority shared with the account's connection-token issuer.
+    pub(super) signing: AsymmetricSecretKey<V4>,
+    /// Public half used to verify issued tokens.
+    pub(super) verifying: AsymmetricPublicKey<V4>,
     encryption: SymmetricKey<V4>,
 }
 
@@ -241,7 +243,8 @@ pub(crate) fn open_refresh_token(
 
 // Claims start empty: `Claims::new()` reads the system clock and adds `nbf` and an hour's `exp`.
 // Both tokens of a pair carry its `family`, so revoking the sign-in reaches its access tokens too.
-fn build_claims(
+/// Build the account and sign-in claims shared by issued tokens.
+pub(super) fn build_claims(
     user_id: &str,
     jkt: &str,
     jti: &str,
@@ -292,8 +295,8 @@ fn read_jkt(claims: &Claims) -> Result<String, TokenRefusal> {
         .ok_or(TokenRefusal::Invalid)
 }
 
-// PASETO's times are RFC 3339 strings with `Z`.
-fn write_instant(at: Timestamp) -> String {
+/// PASETO's times are RFC 3339 strings with `Z`.
+pub(super) fn write_instant(at: Timestamp) -> String {
     at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 

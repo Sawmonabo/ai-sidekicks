@@ -88,6 +88,7 @@ CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   machine_id       TEXT,
+  device_id        TEXT CHECK(device_id IS NULL OR machine_id IS NULL),
   cnf_jkt          TEXT NOT NULL,
   current_jti      TEXT NOT NULL,
   previous_jti     TEXT,
@@ -165,6 +166,7 @@ CREATE TABLE machines (
   service_version    TEXT NOT NULL,
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
   applied_statement_head TEXT,
+  forwarding_region TEXT,
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;

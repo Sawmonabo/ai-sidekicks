@@ -90,7 +90,12 @@ methods! {
             mutating: true,
             params: RelayNegotiationRequest,
             result: RelayNegotiationResponse,
-            refusals: [MachineKeyChanged, MachinePermissionDenied, MachineRemoteControlOff],
+            refusals: [
+                MachineKeyChanged,
+                MachinePermissionDenied,
+                MachineRemoteControlOff,
+                RelayConnectionFailed,
+            ],
         },
     ];
 }

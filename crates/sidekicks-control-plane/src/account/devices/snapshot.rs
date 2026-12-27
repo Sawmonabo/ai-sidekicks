@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sidekicks_contracts::account::methods::ExportedDevice;
 use sidekicks_contracts::device::{DeviceEntry, DeviceListSnapshot, MachineEntry, PasskeyEntry};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::trust_statement::{
@@ -51,6 +52,19 @@ impl Presence {
 }
 
 impl List {
+    fn link(&self, row: &ExportedDevice) -> Result<&Link, AccountStoreError> {
+        self.links
+            .get(&row.device_id)
+            .filter(|link| {
+                link.key == row.identity_key && link.revoked.is_some() == row.revoked_at.is_some()
+            })
+            .ok_or_else(|| {
+                AccountStoreError::Row(serde::de::Error::custom(
+                    "stored device does not match its verified link",
+                ))
+            })
+    }
+
     fn read(store: &impl AccountStore, user: &str) -> Result<Self, AccountStoreError> {
         let mut list = Self::default();
         let rows = map_chain(store, user, |hash, statement| (hash, statement))?;
@@ -114,6 +128,21 @@ impl List {
     }
 }
 
+/// Require the device row to match the current key in the signed chain before opening a relay.
+pub(in crate::account) fn is_linked(
+    store: &impl AccountStore,
+    user: &str,
+    id: &DeviceId,
+) -> Result<bool, AccountStoreError> {
+    let Some(row) = read_devices(store, user)?
+        .into_iter()
+        .find(|row| row.device_id == *id)
+    else {
+        return Ok(false);
+    };
+    Ok(List::read(store, user)?.link(&row)?.revoked.is_none())
+}
+
 /// Resolve an acknowledgement in the same ordering used to show pending revocations.
 /// A hash outside this enrollment is unknown. Retries and late arrivals never regress it.
 pub(in crate::account) fn advances(
@@ -174,13 +203,7 @@ pub(super) fn read_snapshot(
     }
     let mut devices = Vec::new();
     for row in read_devices(store, user)? {
-        let Some(link) = list.links.get(&row.device_id).filter(|link| {
-            link.key == row.identity_key && link.revoked.is_some() == row.revoked_at.is_some()
-        }) else {
-            return Err(AccountStoreError::Row(serde::de::Error::custom(
-                "stored device does not match its verified link",
-            )));
-        };
+        let link = list.link(&row)?;
         let mut pending = Vec::new();
         if let Some(revoked) = link.revoked {
             for machine in &progress {

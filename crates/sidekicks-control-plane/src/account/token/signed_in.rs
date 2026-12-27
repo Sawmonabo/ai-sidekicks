@@ -43,6 +43,7 @@ impl<S: SharedAccountStore, V, L> SignedInCheck for AccountRoutes<S, V, L> {
                     Ok::<_, AccountStoreError>(Ok(SignedInUser {
                         claims,
                         machine_id: family.machine_id,
+                        device_id: family.device_id,
                     }))
                 })
                 .await
@@ -117,8 +118,9 @@ impl SignedInUser {
         &self,
         store: &S,
     ) -> Result<bool, AccountStoreError> {
-        Ok(access_family(store, &self.claims)?
-            .is_some_and(|family| family.machine_id == self.machine_id))
+        Ok(access_family(store, &self.claims)?.is_some_and(|family| {
+            family.machine_id == self.machine_id && family.device_id == self.device_id
+        }))
     }
 
     /// Run a signed-in account operation only while its grant remains live in this

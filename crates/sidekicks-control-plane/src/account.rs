@@ -20,6 +20,7 @@ use sidekicks_contracts::machine::registration::{
     MachineStatementAcknowledge,
 };
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::relay::negotiation::RelayNegotiate;
 use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
     WebAuthnRegistrationOptionsIssue, WebAuthnRegistrationVerify,
@@ -53,6 +54,7 @@ mod export;
 mod machine;
 mod oauth;
 mod records;
+pub(crate) mod relay;
 pub mod settings;
 mod statement_chain;
 pub mod token;
@@ -165,6 +167,7 @@ where
         (_, machine_register),
         (_, machine_acknowledge),
         (_, device_subscribe),
+        (_, negotiate),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -229,7 +232,8 @@ where
         )
         .route(&machine_register, post(machine::register::<S, V, L>))
         .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
-        .route(&device_subscribe, post(devices::subscribe::<S, V, L>));
+        .route(&device_subscribe, post(devices::subscribe::<S, V, L>))
+        .route(&negotiate, post(relay::negotiate::<S, V, L>));
     router.with_state(routes)
 }
 
@@ -245,7 +249,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 22] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 23] {
     [
         (
             MethodFilter::POST,
@@ -293,6 +297,7 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 22] {
             route_path::<MachineStatementAcknowledge>(),
         ),
         (MethodFilter::POST, route_path::<DeviceSubscribe>()),
+        (MethodFilter::POST, route_path::<RelayNegotiate>()),
     ]
 }
 

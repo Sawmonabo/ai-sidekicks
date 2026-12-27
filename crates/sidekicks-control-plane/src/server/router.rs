@@ -17,6 +17,8 @@ use sidekicks_contracts::jsonrpc::issue::Issue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::rate_limiter::RateLimitResponse;
+use sidekicks_contracts::relay::RelayConnectionFailureReason;
+use sidekicks_contracts::trust_statement::DeviceId;
 
 use crate::account::token::issuer::AccessClaims;
 use crate::server::log_internal_failure;
@@ -62,6 +64,8 @@ pub enum ControlPlaneRefusal {
     BodyTooLarge,
     /// A sign-in route over its limit: the 429 body and its `Retry-After`.
     RateLimited(RateLimitResponse),
+    /// The target has no forwarding object to accept this connection.
+    MachineUnreachable,
     /// A caller not signed in or whose `DPoP` proof is refused: a 401 with its `WWW-Authenticate`
     /// challenge.
     Unauthenticated(AuthenticationFault),
@@ -93,6 +97,8 @@ pub struct SignedInUser {
     pub(crate) claims: AccessClaims,
     /// The machine bound to the family, absent for a device's own passkey sign-in.
     pub(crate) machine_id: Option<MachineId>,
+    /// The family's confirmed device link, absent on a machine or before linking.
+    pub(crate) device_id: Option<DeviceId>,
 }
 
 /// A router state that can tell who signed a request in: the access token in `Authorization:
@@ -271,6 +277,14 @@ impl IntoResponse for ControlPlaneRefusal {
                 response.headers_mut().insert(RETRY_AFTER, retry_after);
                 response
             }
+            Self::MachineUnreachable => build_refusal_response(
+                RefusalCode::RelayConnectionFailed,
+                "The relay cannot reach this computer.",
+                Map::from_iter([(
+                    "reason".to_owned(),
+                    json!(RelayConnectionFailureReason::Unreachable),
+                )]),
+            ),
             Self::Unauthenticated(fault) => {
                 let (code, message, error) = fault.describe();
                 let scheme = DPOP_AUTHORIZATION_SCHEME;

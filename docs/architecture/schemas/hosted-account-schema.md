@@ -146,6 +146,7 @@ CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,              -- a UUID
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   machine_id       TEXT,                          -- set by machine sign-in, required to register or enable that machine
+  device_id        TEXT CHECK(device_id IS NULL OR machine_id IS NULL), -- set only by a confirmed device link
   cnf_jkt          TEXT NOT NULL,                 -- the thumbprint of the DPoP key the family is bound to
   current_jti      TEXT NOT NULL,                 -- the one refresh token of the family that may still be traded
   previous_jti     TEXT,                          -- the token the last trade replaced, traded again within 30 s of rotated_at for a copy of current_jti
@@ -271,6 +272,7 @@ CREATE TABLE machines (
   service_version    TEXT NOT NULL,               -- the service's semver version, as registered
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
   applied_statement_head TEXT,                    -- last head this enrollment acknowledged after local verification
+  forwarding_region TEXT,                         -- continent of the last authenticated Worker listener, cleared on key replacement
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;

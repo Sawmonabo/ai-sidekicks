@@ -7,6 +7,7 @@ use serde::Deserialize;
 use sidekicks_contracts::account::oauth::OAuthErrorDescription;
 use sidekicks_contracts::account::sign_in::UNUSED_SIGN_IN_DAYS;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::account::devices::{Change, Changes};
@@ -76,6 +77,8 @@ struct RevokedFamily {
 pub(super) struct LiveFamily {
     /// The enrolled machine, absent for a passkey sign-in on a device.
     pub(super) machine_id: Option<MachineId>,
+    /// Only confirmation of a link can bind a device to a passkey sign-in.
+    pub(super) device_id: Option<DeviceId>,
     current_jti: String,
     previous_jti: Option<String>,
     issued_at: i64,
@@ -95,14 +98,17 @@ pub(super) fn live_family<S: AccountStore>(
 ) -> Result<Option<LiveFamily>, AccountStoreError> {
     Ok(store
         .query(
-            "SELECT f.machine_id, f.current_jti, f.previous_jti, f.issued_at, f.rotated_at, \
-                f.last_traded_at FROM refresh_token_families f \
+            "SELECT f.machine_id, f.device_id, f.current_jti, f.previous_jti, f.issued_at, \
+                f.rotated_at, f.last_traded_at FROM refresh_token_families f \
          JOIN users u ON u.id = f.user_id \
          WHERE f.family_id = ?1 AND f.user_id = ?2 AND f.cnf_jkt = ?3 \
            AND NOT EXISTS (SELECT 1 FROM revoked_token_families WHERE family_id = ?1) \
            AND NOT EXISTS (SELECT 1 FROM revoked_jtis WHERE jti = ?4) \
            AND (f.machine_id IS NULL OR EXISTS (SELECT 1 FROM machines m \
-                WHERE m.user_id = f.user_id AND m.machine_id = f.machine_id))",
+                WHERE m.user_id = f.user_id AND m.machine_id = f.machine_id)) \
+           AND (f.device_id IS NULL OR EXISTS (SELECT 1 FROM devices d \
+                WHERE d.user_id = f.user_id AND d.device_id = f.device_id \
+                AND d.revoked_at IS NULL))",
             &[
                 SqlValue::Text(family_id.to_owned()),
                 SqlValue::Text(user_id.to_owned()),
