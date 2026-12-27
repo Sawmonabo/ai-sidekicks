@@ -150,8 +150,13 @@ impl CodexSessionRouting {
     ) -> CodexRoutedFrames {
         self.accountant
             .establish_thread(thread_id.clone(), establishment);
-        // A new or resumed conversation reports its servers' startups afresh.
+        // A resumed connection can attach after the servers have already settled.
         record.mcp_server_startups = CodexMcpServerStartups::default();
+        if matches!(establishment, ThreadBaseEstablishment::Resume { .. })
+            && let Some(producer) = &record.on_mcp_server_status
+        {
+            servers::list_mcp_servers(record, producer).await;
+        }
         let released = self.router.register_session_thread(thread_id);
         let mut routed = CodexRoutedFrames::default();
         for frame in released {

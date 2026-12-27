@@ -49,7 +49,7 @@ pub(super) async fn report_mcp_server_startup(
     let proxy = record.mcp_proxy().cloned();
     let apps = active_apps(record);
     let startups = &mut record.mcp_server_startups;
-    let mut has_round_settled = false;
+    let mut finished = false;
     for mut emission in read.emissions.into_iter().flat_map(|emission| {
         if emission.server_name.as_str() == APPS_SERVER {
             apps.iter()
@@ -72,8 +72,12 @@ pub(super) async fn report_mcp_server_startup(
         let key = (emission.server_name.clone(), scope.clone());
         if emission.reading == McpServerReading::Observed(McpServerStatus::Starting) {
             startups.round.insert(key);
-        } else if startups.round.remove(&key) {
-            has_round_settled = startups.round.is_empty();
+        } else {
+            // A reconnect can report just the outcome. Several apps may share
+            // this one notice, so reconcile once after processing them all.
+            let tracked = startups.round.remove(&key);
+            finished |=
+                tracked || emission.reading != McpServerReading::Observed(McpServerStatus::Unknown);
         }
         let readings = startups
             .readings
@@ -98,15 +102,17 @@ pub(super) async fn report_mcp_server_startup(
             [],
         );
     }
-    if has_round_settled {
-        list_settled_mcp_servers(record, &producer).await;
+    if finished && record.mcp_server_startups.round.is_empty() {
+        list_mcp_servers(record, &producer).await;
     }
 }
 
-// Lists the servers of the session's conversation with their tools on its service and hands each
-// to `producer` with the status and text its newest startup reported, so the list adds only the
-// tools; a list that fails is logged, the leg keeping what its startups reported.
-async fn list_settled_mcp_servers(record: &CodexSessionRecord, producer: &McpServerStatusProducer) {
+/// Refresh the bound thread's tools, preserving status and text from any startup
+/// notices for the same registrations. A failed read clears unverified hints.
+pub(super) async fn list_mcp_servers(
+    record: &CodexSessionRecord,
+    producer: &McpServerStatusProducer,
+) {
     let listed = match record.service.connection() {
         Ok(connection) => {
             list_codex_mcp_server_statuses(&connection, &record.thread_id, &active_apps(record))
