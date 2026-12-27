@@ -100,6 +100,13 @@ impl McpMutationService {
             tool_change: None,
             has_secret_args: None,
         };
+        // Order different presses on this binding before a slow declaration read can
+        // overtake sign-out or an edit. The command ends before the browser returns.
+        let _binding_hold = self
+            .parts
+            .binding_locks
+            .acquire(intent.binding.clone())
+            .await;
         receipts.begin(&intent).await.map_err(store_unavailable)?;
         match act().await {
             Ok(McpCommandAnswer { served, saved }) => {

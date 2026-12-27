@@ -228,7 +228,10 @@ async fn a_target_read_carries_its_bindings_environment_rows(
             environment_rows: every_project_rows.clone(),
             ..MachineSettings::default()
         })
-        .read(&binding)
+        .read(
+            &binding,
+            crate::mutation::receipts::tests::idempotency_key(),
+        )
         .await
         .expect("the target reads");
 
@@ -276,7 +279,14 @@ async fn a_sign_in_is_refused_not_found_first_then_for_a_metadata_address_not_ht
 ) {
     let sources = test_sources(vec![Arc::new(driver_declaring(declarations))]).await;
 
-    let Err(HandlerError::Refused(refusal)) = sources.target_reads().read(&binding).await else {
+    let Err(HandlerError::Refused(refusal)) = sources
+        .target_reads()
+        .read(
+            &binding,
+            crate::mutation::receipts::tests::idempotency_key(),
+        )
+        .await
+    else {
         panic!("the sign-in is refused");
     };
 

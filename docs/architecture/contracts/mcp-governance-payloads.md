@@ -647,8 +647,8 @@ interface McpRegistryArgumentMembers {
 
 // ---- The status notice and the event payload mirror (Spec-005 §MCP Governance) ----
 // Each embeds the PATH-FREE binding identity via intersection with McpServerBindingAuditRef
-// (provider, scope, serverName) — never the raw scopeRef (see the audit-ref comment above); the
-// status notice also carries the binding's path-free serverBindingId, which places it on its row. A
+// (provider, scope, serverName) and serverBindingId, which places it on its row.
+// Neither includes the raw scopeRef (see the audit-ref comment above). A
 // status change is a live notice on mcp.subscribe and is written to no log; a settled sign-in is a
 // durable row, and Spec-024 forbids filesystem paths in both.
 type McpServerStatusChangedNotice = McpServerBindingAuditRef & {
@@ -667,6 +667,8 @@ type McpServerStatusChangedNotice = McpServerBindingAuditRef & {
   bindingId?: string; // REQUIRED for origins "sessionFeed" and "sessionEnded" — the Plan-003 runtime-binding leg key (opaque daemon-minted id), attributing the transition to its legs[] entry when one binding backs several legs in the same session; on "sessionEnded" the leg that left, `status` then the aggregate over the legs that remain, so the page drops that leg and reads nothing again; ABSENT for "machineProbe" (no leg observed). The Rust type holds the conditionality (a type where the arms allow, else a garde check)
 };
 type McpServerSignInCompletedPayload = McpServerBindingAuditRef & {
+  serverBindingId: McpServerBindingId;
+  clientIdempotencyKey: string; // the key of the sign-in press being settled
   outcome: "success" | "failure"; // 'failure' IS the asynchronous completion-failure channel (Spec-024 §OAuth Orchestration — launch failures are errors, completion failures are events)
   failureReason?: string; // sanitized — never tokens, authorization codes, or URLs with embedded secrets
   initiatingSessionId?: SessionId;

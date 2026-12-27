@@ -426,6 +426,7 @@ pub(crate) fn server_name() -> McpServerName {
 /// A user binding of the server at `base`.
 pub(crate) fn addressed_target(base: &str) -> SignInTarget {
     SignInTarget {
+        client_idempotency_key: crate::mutation::receipts::tests::idempotency_key(),
         binding: McpServerBindingRef::User {
             provider: provider(),
             server_name: server_name(),

@@ -23,6 +23,7 @@ use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfig
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -130,6 +131,7 @@ impl SignInTargetReads {
     pub(crate) async fn read(
         &self,
         binding: &McpServerBindingRef,
+        client_idempotency_key: ClientUuid,
     ) -> Result<SignInTargetRead, HandlerError> {
         let unsupported = |reason| {
             HandlerError::Refused(
@@ -287,6 +289,7 @@ impl SignInTargetReads {
         Ok(SignInTargetRead {
             is_native: declaration.native_signed_in.is_some(),
             target: SignInTarget {
+                client_idempotency_key,
                 binding: binding.clone(),
                 server,
                 root_folder,

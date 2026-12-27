@@ -55,7 +55,11 @@ export interface McpChangeSettlement {
 /** Each control holds only its own latest request and settlement. */
 export type McpMutationOutcome =
   | { readonly kind: "idle" }
-  | { readonly kind: "sending"; readonly binding: McpServerBindingRef }
+  | {
+      readonly kind: "sending";
+      readonly binding: McpServerBindingRef;
+      readonly clientIdempotencyKey?: string | undefined;
+    }
   | {
       readonly kind: "settled" | "serverSent";
       readonly binding: McpServerBindingRef;
@@ -66,9 +70,14 @@ export type McpMutationOutcome =
       readonly binding: McpServerBindingRef;
       readonly failedLegs: readonly McpServerLegStatus[];
     }
-  | { readonly kind: "signInPageOpened"; readonly binding: McpServerBindingRef }
+  | {
+      readonly kind: "signInPageOpened";
+      readonly binding: McpServerBindingRef;
+      readonly clientIdempotencyKey: string;
+    }
   | {
       readonly kind: "browserUnavailable";
+      readonly clientIdempotencyKey: string;
       readonly binding: McpServerBindingRef;
       readonly address: string;
     }

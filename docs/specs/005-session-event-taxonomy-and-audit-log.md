@@ -461,7 +461,7 @@ MCP server sign-in events, governed by [Spec-024](./024-mcp-server-configuration
 
 | Type | Description | Payload |
 | --- | --- | --- |
-| `mcp.server.signIn.completed` | A provider OAuth login flow for a server completed. | `{provider, scope, serverName, outcome: 'success' \| 'failure', failureReason?, initiatingSessionId?}` |
+| `mcp.server.signIn.completed` | A sign-in to a tool server completed. | `{provider, scope, serverName, serverBindingId, clientIdempotencyKey, outcome: 'success' \| 'failure', failureReason?, initiatingSessionId?}` |
 
 > See [API Payload Contracts](../architecture/contracts/api-payload-contracts.md) for typed payload definitions.
 

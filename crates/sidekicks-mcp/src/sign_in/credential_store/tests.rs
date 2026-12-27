@@ -36,7 +36,7 @@ async fn a_refused_save_keeps_the_sign_in_held_before_it() {
     let store = custody.attempt_credential_store(
         &digest,
         &address,
-        custody.sign_out_generation(&digest),
+        custody.generation(&digest),
         None,
         None,
     );
@@ -77,7 +77,7 @@ async fn a_sign_in_begun_before_a_sign_out_is_never_kept() {
     let begun_before = custody.attempt_credential_store(
         &digest,
         &address,
-        custody.sign_out_generation(&digest),
+        custody.generation(&digest),
         None,
         None,
     );
@@ -99,13 +99,7 @@ async fn a_sign_in_begun_before_a_sign_out_is_never_kept() {
     assert!(!custody.signed_in_servers().borrow().contains(&digest));
 
     custody
-        .attempt_credential_store(
-            &digest,
-            &address,
-            custody.sign_out_generation(&digest),
-            None,
-            None,
-        )
+        .attempt_credential_store(&digest, &address, custody.generation(&digest), None, None)
         .save(credentials("test-access-token-3"))
         .await
         .expect("a sign-in begun after the sign-out is kept");
@@ -288,13 +282,7 @@ async fn digest_of(custody: &SignInCustody, address: &McpServerAddress) -> Serve
 async fn keep(custody: &Arc<SignInCustody>, address: &McpServerAddress, access_token: &str) {
     let digest = digest_of(custody, address).await;
     custody
-        .attempt_credential_store(
-            &digest,
-            address,
-            custody.sign_out_generation(&digest),
-            None,
-            None,
-        )
+        .attempt_credential_store(&digest, address, custody.generation(&digest), None, None)
         .save(credentials(access_token))
         .await
         .expect("the sign-in is kept");

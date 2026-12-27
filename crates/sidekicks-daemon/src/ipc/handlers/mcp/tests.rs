@@ -253,6 +253,7 @@ async fn sign_in_completed(log: &EventLogService, server_name: &str) {
     let completed = serde_json::from_value(json!({
         "type": "mcp.server.signIn.completed",
         "payload": {
+            "clientIdempotencyKey": sidekicks_contracts::wire::id::mint_uuid_v7().to_string(),
             "serverBindingId":"0".repeat(64),
             "provider": "provider-a",
             "scope": "user",

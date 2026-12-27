@@ -228,6 +228,8 @@ pub enum McpBindingStoreUnavailableCause {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerSignInCompletedPayload {
+    /// The original sign-in press, distinguishing successive attempts on the same row.
+    pub client_idempotency_key: crate::wire::id::ClientUuid,
     /// The exact inventory row, including its project, distribution or provider account.
     pub server_binding_id: crate::mcp::server::McpServerBindingId,
     /// The provider.

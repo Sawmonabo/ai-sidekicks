@@ -114,10 +114,7 @@ impl SignInService {
         digest: &ServerAddressDigest,
     ) -> Result<(), KeychainRefusal> {
         let held = self.custody.sign_out(digest).await?;
-        if let Some(attempt) = self.take_attempt(digest, None) {
-            attempt.end();
-        }
-        self.end_provider_flow(digest, None);
+        self.end_replaced(digest);
         if let Some(held) = held {
             let address = held.server_address.clone();
             revoke_on_task(

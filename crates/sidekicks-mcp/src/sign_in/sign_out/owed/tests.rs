@@ -127,7 +127,7 @@ async fn a_refused_keychain_leaves_the_removal_landed_and_its_sign_out_owed() {
     assert!(is_held(&harness, &server).await);
     assert_eq!(records(&removal.owed).await, [digest]);
 
-    removal.owed.settle_owed_sign_outs().await;
+    removal.owed.settle_owed_generation().await;
 
     assert!(!is_held(&harness, &server).await);
     assert_eq!(received_revocations(&server).await.len(), 1);
@@ -198,7 +198,7 @@ async fn no_row_or_keychain_account_holds_a_signed_in_address() {
         .attempt_credential_store(
             &digest,
             &secret_address,
-            custody.sign_out_generation(&digest),
+            custody.generation(&digest),
             None,
             None,
         )
@@ -239,7 +239,7 @@ async fn no_row_or_keychain_account_holds_a_signed_in_address() {
     let mut stored = Vec::new();
     for table in [
         "mcp_server_bindings",
-        "mcp_server_owed_sign_outs",
+        "mcp_server_owed_generation",
         "mcp_server_admitted_clients",
     ] {
         let mut statement = connection

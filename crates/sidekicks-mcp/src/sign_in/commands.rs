@@ -73,7 +73,10 @@ impl McpSignInCommands {
                 &request,
                 &binding,
                 || async {
-                    let read = self.targets.read(&binding).await?;
+                    let read = self
+                        .targets
+                        .read(&binding, request.idempotency_key().clone())
+                        .await?;
                     let authorization_url = if read.is_native {
                         self.sign_ins
                             .launch_native(&read.target, &read.provider_accounts)
@@ -136,7 +139,7 @@ impl McpSignInCommands {
                         let native = Arc::clone(&driver)
                             .native_mcp_sign_in(&binding)
                             .ok_or_else(unsupported)?;
-                        self.sign_ins.end_native_flow(&binding, &account);
+                        self.sign_ins.end_native_flow(&binding, &account).await;
                         native.sign_out_native(account, binding.clone()).await?;
                         driver.reread_live_mcp_statuses().await;
                     } else {

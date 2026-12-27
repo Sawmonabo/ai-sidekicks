@@ -17,7 +17,7 @@
 //!   listener closes. A driver whose descriptor says no is told its provider's own listener takes
 //!   the return, and no listener is bound for it.
 //! - **The completion.** A completed flow's credentials are kept as the server's sign-in, which
-//!   marks it signed in, unless the server was signed out since the flow began; the provider is
+//!   marks it signed in, unless a later sign-in or sign-out replaced the flow; the provider is
 //!   recorded as the client the server admits, the sign-in kept or not, since the server admitted
 //!   it, and the completion event is appended. A failed one records no provider, clears the mark
 //!   that the daemon's own client did not finish, so the next press reaches the own client again,
@@ -42,6 +42,7 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::web_address::WebAddress;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
@@ -60,9 +61,10 @@ use crate::oauth::redirect_receiver::{
 };
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::completion_event::{SignInFailureReason, append_sign_in_completed};
-use crate::sign_in::credential_store::SignOutGeneration;
+use crate::sign_in::credential_store::SignInGeneration;
 use crate::sign_in::registration::SignInClient;
-use crate::sign_in::service::{AddressedServer, ProviderAccounts, SignInService, SignInTarget};
+use crate::sign_in::service::attempt::{LaunchEnded, SignInPress};
+use crate::sign_in::service::{ProviderAccounts, SignInService, SignInTarget};
 
 /// What a driver's flow came to: its credentials or its failure, or `None` when it was ended
 /// first.
@@ -132,10 +134,9 @@ struct RunningFlow {
     provider: ProviderId,
     // The `client_id` the server's owner issued, where the entry names one.
     owner_client_id: Option<String>,
-    flow_id: u64,
+    client_idempotency_key: ClientUuid,
     stop: CancellationToken,
-    // The server's sign-outs when the flow began; a later one keeps the flow's sign-in out.
-    since: SignOutGeneration,
+    generation: SignInGeneration,
 }
 
 // The owner of a provider flow's receiver: it hands the browser's first return to the driver and
@@ -208,11 +209,8 @@ impl SignInService {
             }
         }
         let digest = native_flow_key(&target.binding, account);
-        self.end_provider_flow(&digest, None);
-        match self
-            .run_provider_flow(target, server, &digest, None, accounts, true)
-            .await?
-        {
+        let press = self.begin_press(target, server, &digest).await;
+        match self.run_provider_flow(&press, None, accounts, true).await? {
             ProviderFlowStart::Opened(url) => Ok(url),
             ProviderFlowStart::NoneAdmits {
                 failure: Some(error),
@@ -222,12 +220,14 @@ impl SignInService {
     }
 
     /// Ends the account's open browser flow before signing out.
-    pub(super) fn end_native_flow(
+    pub(super) async fn end_native_flow(
         &self,
         binding: &McpServerBindingRef,
         account: &ProviderAccountId,
     ) {
-        self.end_provider_flow(&native_flow_key(binding, account), None);
+        let digest = native_flow_key(binding, account);
+        self.custody.begin_attempt(&digest).await;
+        self.end_replaced(&digest);
     }
 
     /// Runs a provider's own flow to sign in to `target`'s `server`, the provider the server
@@ -239,22 +239,21 @@ impl SignInService {
     /// `http:` or `https:` address, the flow ended and its listener closed first.
     pub(super) async fn run_provider_flow(
         self: &Arc<Self>,
-        target: &SignInTarget,
-        server: &AddressedServer,
-        digest: &ServerAddressDigest,
+        press: &SignInPress<'_>,
         admitted_provider: Option<ProviderId>,
         provider_accounts: &ProviderAccounts,
         is_native: bool,
     ) -> Result<ProviderFlowStart, McpRefusal> {
+        let target = press.target;
+        let server = press.server;
+        let digest = press.digest;
         let failed =
             |source: Box<dyn std::error::Error + Send + Sync>| McpRefusal::ServerSignInFailed {
                 binding: Box::new(target.binding.clone()),
                 source,
             };
-        let since = self.custody.sign_out_generation(digest);
         let stop = self.revocations.token().child_token();
-        let flow_id = self
-            .keep_provider_flow(digest, stop.clone().drop_guard())
+        self.keep_provider_flow(press, stop.clone().drop_guard())
             .map_err(|error| failed(Box::new(error)))?;
         let binding_provider = McpBindingKey::of(&target.binding).provider;
         let mut candidates: Vec<(ProviderId, Arc<dyn ProviderDriver>)> = self
@@ -296,7 +295,7 @@ impl SignInService {
                         {
                             Ok(bound) => bound,
                             Err(error) => {
-                                self.end_provider_flow(digest, Some(flow_id));
+                                self.end_provider_flow(digest, press.generation);
                                 return Err(failed(Box::new(error)));
                             }
                         }
@@ -349,13 +348,18 @@ impl SignInService {
                 }
             }));
             // The address comes first; a closed channel means the driver ended without one.
-            if let Ok(browser_url) = opened.await {
+            let opening = opened.await;
+            if stop.is_cancelled() || self.custody.generation(digest) != press.generation {
+                self.end_provider_flow(digest, press.generation);
+                return Err(failed(Box::new(LaunchEnded)));
+            }
+            if let Ok(browser_url) = opening {
                 // A driver can name a page of any scheme: its flow ends and its listener closes
                 // before the refusal.
                 let Some(page) = WebAddress::new(browser_url.as_str()) else {
                     drop(flow);
                     drop(listener);
-                    self.end_provider_flow(digest, Some(flow_id));
+                    self.end_provider_flow(digest, press.generation);
                     return Err(McpRefusal::ServerSignInUnsupported {
                         binding: Box::new(target.binding.clone()),
                         reason: McpServerSignInUnsupportedReason::UnusableMetadata,
@@ -371,9 +375,9 @@ impl SignInService {
                         .owner_client
                         .as_ref()
                         .and_then(|owner| owner.client_id.clone()),
-                    flow_id,
+                    client_idempotency_key: target.client_idempotency_key.clone(),
                     stop,
-                    since,
+                    generation: press.generation,
                 };
                 // A driver whose provider's own listener takes the return gave it up already.
                 let daemon_receiver = browser_return
@@ -395,12 +399,12 @@ impl SignInService {
                 Ok(None) => ProviderFlowError::Ended,
                 Err(error) => ProviderFlowError::TaskFailed(error),
             };
-            self.end_provider_flow(digest, Some(flow_id));
+            self.end_provider_flow(digest, press.generation);
             return Ok(ProviderFlowStart::NoneAdmits {
                 failure: Some(failure),
             });
         }
-        self.end_provider_flow(digest, Some(flow_id));
+        self.end_provider_flow(digest, press.generation);
         Ok(ProviderFlowStart::NoneAdmits { failure: None })
     }
 
@@ -411,14 +415,12 @@ impl SignInService {
     /// client carries.
     pub(super) async fn answer_other_client(
         self: &Arc<Self>,
-        target: &SignInTarget,
-        server: &AddressedServer,
-        digest: &ServerAddressDigest,
+        press: &SignInPress<'_>,
         client: SignInClient,
         provider_accounts: &ProviderAccounts,
         tried: &mut ProviderFlowsTried,
     ) -> ControlFlow<Result<WebAddress, SignInLaunchError>, OAuthClientConfig> {
-        let binding = Box::new(target.binding.clone());
+        let binding = Box::new(press.target.binding.clone());
         let (admitted_provider, refusal_if_none_admits) = match client {
             SignInClient::OwnClient(own_client) => return ControlFlow::Continue(own_client),
             SignInClient::Unsupported { reason } => {
@@ -445,14 +447,7 @@ impl SignInService {
             ProviderFlowsTried::NoneAdmitted(failure) => failure,
             ProviderFlowsTried::No => {
                 match self
-                    .run_provider_flow(
-                        target,
-                        server,
-                        digest,
-                        admitted_provider,
-                        provider_accounts,
-                        false,
-                    )
+                    .run_provider_flow(press, admitted_provider, provider_accounts, false)
                     .await
                 {
                     Ok(ProviderFlowStart::Opened(browser_url)) => {
@@ -508,18 +503,25 @@ impl SignInService {
             let stop = running.stop.clone();
             tokio::select! {
                 () = stop.cancelled() => {}
-                () = async {
-                    let end = flow.await;
-                    if let Some(service) = service.upgrade() {
+                end = flow => {
+                    // Once a credential write starts, let it finish under the custody lock.
+                    if let Some(service) = service.upgrade()
+                        && service.owns_flow(&running)
+                    {
                         service.settle_flow(&running, end, &outcome).await;
                     }
-                } => {}
+                }
             }
             forward.park(receiver);
             if let Some(service) = service.upgrade() {
-                service.end_provider_flow(&running.digest, Some(running.flow_id));
+                service.end_provider_flow(&running.digest, running.generation);
             }
         });
+    }
+
+    fn owns_flow(&self, running: &RunningFlow) -> bool {
+        !running.stop.is_cancelled()
+            && self.custody.generation(&running.digest) == running.generation
     }
 
     // Settles the flow by how it ended: keeps a completed flow's sign-in, appends the one
@@ -568,7 +570,16 @@ impl SignInService {
         {
             driver.reread_live_mcp_statuses().await;
         }
-        if let Err(error) = append_sign_in_completed(&self.events, &running.binding, failure).await
+        if !self.owns_flow(running) {
+            return;
+        }
+        if let Err(error) = append_sign_in_completed(
+            &self.events,
+            &running.binding,
+            &running.client_idempotency_key,
+            failure,
+        )
+        .await
         {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
@@ -615,17 +626,18 @@ impl SignInService {
             .attempt_credential_store(
                 &running.digest,
                 &running.address,
-                running.since,
+                running.generation,
                 None,
                 takeover.client_secret.clone(),
             )
             .signing_in_as_owner_client(is_owner_client.then_some(&running.binding))
             .save(stored_credentials(takeover, SystemTime::now()))
             .await;
-        if let Err(error) = self
-            .admitted_clients
-            .record_admitted_provider(&running.digest, &running.provider)
-            .await
+        if self.owns_flow(running)
+            && let Err(error) = self
+                .admitted_clients
+                .record_admitted_provider(&running.digest, &running.provider)
+                .await
         {
             // The next press finds the provider's flow again.
             tracing::warn!(

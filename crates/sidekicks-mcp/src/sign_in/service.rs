@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -43,8 +43,10 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::web_address::WebAddress;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::contract::sign_in::McpSignInCallback;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+#[cfg(test)]
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -53,7 +55,6 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::errors::{McpRefusal, SignInLaunchError};
 use crate::oauth::dpop_proof::DpopKey;
 use crate::oauth::pushed_authorization::{AuthorizationRequestEndpoints, PushedAuthorizationError};
-use crate::oauth::redirect_receiver::{ATTEMPT_LIFETIME, RedirectListener, RedirectReceiver};
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::admitted_client::AdmittedClientStore;
 use crate::sign_in::authorization_page::{
@@ -65,13 +66,16 @@ use crate::sign_in::oauth_http_client::{
     ServerOAuthHttpClient,
 };
 use crate::sign_in::provider_flow::{ProviderFlowStart, ProviderFlowsTried};
-use crate::sign_in::redemption::{AttemptRedemption, ExpectedIssuer};
+use crate::sign_in::redemption::ExpectedIssuer;
 use crate::sign_in::registration::{
     RelayAddress, SignInClient, choose_client, classify_pushed_authorization_refusal,
 };
 use crate::sign_in::server::OwnerClientSecretReads;
 use crate::sign_in::service::redirect::SignInRedirect;
 
+use self::attempt::Attempts;
+
+pub(super) mod attempt;
 mod redirect;
 
 /// The metadata field (RFC 9449 §5.1) listing the proof algorithms the server takes.
@@ -100,6 +104,8 @@ pub(super) enum NamedMetadataError {
 /// The binding a sign-in is asked for and how its server is reached.
 #[derive(Clone)]
 pub(crate) struct SignInTarget {
+    /// The original command key returned on completion.
+    pub(crate) client_idempotency_key: ClientUuid,
     /// The binding: its provider, scope and server name name the sign-in to a person and on the
     /// completion event.
     pub(crate) binding: McpServerBindingRef,
@@ -182,38 +188,6 @@ pub struct SignInService {
     pub(super) revocations: DropGuard,
 }
 
-/// The open attempts by the server's digest: the daemon's own client's, and the providers' flows,
-/// each kept by its id beside the guard that stops it.
-#[derive(Default)]
-pub(super) struct Attempts {
-    by_server: HashMap<ServerAddressDigest, SignInAttempt>,
-    pub(super) provider_flows: HashMap<ServerAddressDigest, (u64, DropGuard)>,
-    next_id: u64,
-    is_closed: bool,
-}
-
-/// One attempt waiting for the browser's return; dropping it closes its listener and stops its
-/// timer. Every attempt kept is the daemon's own client's.
-pub(super) struct SignInAttempt {
-    id: u64,
-    /// The binding, which the completion event names.
-    pub(super) binding: McpServerBindingRef,
-    /// The digest the server's sign-in is kept under.
-    pub(super) digest: ServerAddressDigest,
-    /// The manager holding the client, the code verifiers, the attempt's credential store (the
-    /// attempt's key saved with the tokens) and the server's OAuth client (the key and nonce
-    /// slots).
-    pub(super) manager: Arc<AuthorizationManager>,
-    // The serving receiver, whose callbacks the attempt's redemption answers.
-    _receiver: RedirectReceiver,
-    /// The `state` the browser's return carries, which the code's exchange is keyed by.
-    pub(super) expected_state: String,
-    /// The one more page asking for no scope, where the daemon picked the scopes and no return
-    /// has taken it yet.
-    pub(super) scope_retry: Option<ScopeRetry>,
-    _timer: DropGuard,
-}
-
 /// The authorization one attempt waits on: its manager, the `state` and issuer its return must
 /// carry, and its one retry with no scope where it has one.
 struct AttemptAuthorization {
@@ -225,19 +199,6 @@ struct AttemptAuthorization {
     expected_issuer: ExpectedIssuer,
     /// The one more page asking for no scope, where the daemon picked the scopes.
     scope_retry: Option<ScopeRetry>,
-}
-
-/// Why a launch that finished after the daemon's stop began opened nothing.
-#[derive(Debug, thiserror::Error)]
-#[error("the daemon is stopping, so no sign-in opens")]
-pub(super) struct SignInServiceClosed;
-
-impl SignInAttempt {
-    /// Ends the attempt, closing its listener and stopping its timer, and answers its server's
-    /// digest.
-    pub(super) fn end(self) -> ServerAddressDigest {
-        self.digest
-    }
 }
 
 impl AddressedServer {
@@ -329,13 +290,7 @@ impl SignInService {
             .digest(&server.address)
             .await
             .map_err(|error| SignInLaunchError::from(McpRefusal::from(error)))?;
-        let since = self.custody.sign_out_generation(&digest);
-        // A press that replaces a waiting attempt tries the same client again, so it marks nothing.
-        if let Some(replaced) = self.take_attempt(&digest, None) {
-            replaced.end();
-        }
-        self.end_provider_flow(&digest, None);
-
+        let press = self.begin_press(target, server, &digest).await;
         let http_client = Arc::new(self.pools.server_client(&server.address));
         let mut manager = AuthorizationManager::new_with_oauth_http_client(
             server.address.as_str(),
@@ -414,7 +369,7 @@ impl SignInService {
         let mut tried = ProviderFlowsTried::No;
         if matches!(client, SignInClient::OwnClientUnfinished) {
             match self
-                .run_provider_flow(target, server, &digest, None, provider_accounts, false)
+                .run_provider_flow(&press, None, provider_accounts, false)
                 .await?
             {
                 ProviderFlowStart::Opened(browser_url) => return Ok(browser_url),
@@ -451,14 +406,7 @@ impl SignInService {
             drop(listener.take());
         }
         let own_client = match self
-            .answer_other_client(
-                target,
-                server,
-                &digest,
-                client,
-                provider_accounts,
-                &mut tried,
-            )
+            .answer_other_client(&press, client, provider_accounts, &mut tried)
             .await
         {
             ControlFlow::Break(answer) => return answer,
@@ -496,7 +444,7 @@ impl SignInService {
                 .attempt_credential_store(
                     &digest,
                     &server.address,
-                    since,
+                    press.generation,
                     dpop_key,
                     client_secret.clone(),
                 )
@@ -521,14 +469,7 @@ impl SignInService {
                 drop(listener);
                 let client = classify_pushed_authorization_refusal(refusal);
                 return match self
-                    .answer_other_client(
-                        target,
-                        server,
-                        &digest,
-                        client,
-                        provider_accounts,
-                        &mut tried,
-                    )
+                    .answer_other_client(&press, client, provider_accounts, &mut tried)
                     .await
                 {
                     ControlFlow::Break(answer) => answer,
@@ -558,8 +499,7 @@ impl SignInService {
             client_secret,
         });
         self.open_attempt(
-            target,
-            digest,
+            &press,
             AttemptAuthorization {
                 manager: Arc::new(manager),
                 expected_state: page.expected_state,
@@ -598,166 +538,6 @@ impl SignInService {
                 }
             }
         });
-    }
-
-    /// Ends every open attempt, every provider's flow, every revocation still running, the
-    /// start's seed and every settle of the owed sign-outs for the daemon's stop, each attempt
-    /// closing its listener and appending nothing, and opens none after. A mark that does not keep
-    /// is logged, since the stop goes on.
-    pub async fn close(&self) {
-        self.revocations.token().cancel();
-        let ended: Vec<SignInAttempt> = {
-            let mut attempts = lock(&self.attempts);
-            attempts.is_closed = true;
-            attempts.provider_flows.clear();
-            attempts
-                .by_server
-                .drain()
-                .map(|(_, attempt)| attempt)
-                .collect()
-        };
-        let servers: Vec<ServerAddressDigest> = ended.into_iter().map(SignInAttempt::end).collect();
-        for server in servers {
-            self.mark_unfinished_logged(&server).await;
-        }
-    }
-
-    /// Keeps `flow`, the guard that stops a provider's flow for the server `digest` names, ending
-    /// any flow kept there before, and answers the flow's id. Fails once the daemon's stop has
-    /// begun, `flow` dropped.
-    pub(super) fn keep_provider_flow(
-        &self,
-        digest: &ServerAddressDigest,
-        flow: DropGuard,
-    ) -> Result<u64, SignInServiceClosed> {
-        let (id, replaced) = {
-            let mut attempts = lock(&self.attempts);
-            if attempts.is_closed {
-                return Err(SignInServiceClosed);
-            }
-            let id = attempts.next_id;
-            attempts.next_id += 1;
-            let replaced = attempts.provider_flows.insert(digest.clone(), (id, flow));
-            (id, replaced)
-        };
-        drop(replaced);
-        Ok(id)
-    }
-
-    /// Ends the provider's flow kept for the server `digest` names, only when it is flow `id` if
-    /// one is named.
-    pub(super) fn end_provider_flow(&self, digest: &ServerAddressDigest, id: Option<u64>) {
-        let ended = {
-            let mut attempts = lock(&self.attempts);
-            let is_named = attempts
-                .provider_flows
-                .get(digest)
-                .is_some_and(|(kept, _flow)| id.is_none_or(|id| *kept == id));
-            if is_named {
-                attempts.provider_flows.remove(digest)
-            } else {
-                None
-            }
-        };
-        drop(ended);
-    }
-
-    // Keeps the attempt, its receiver serving and its timer started, ending with no mark any
-    // attempt a racing launch kept for the same server, a press of its own. Fails once the daemon's
-    // stop has begun, the attempt dropped.
-    fn open_attempt(
-        self: &Arc<Self>,
-        target: &SignInTarget,
-        digest: ServerAddressDigest,
-        authorization: AttemptAuthorization,
-        listener: RedirectListener,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let AttemptAuthorization {
-            manager,
-            expected_state,
-            expected_issuer,
-            scope_retry,
-        } = authorization;
-        let replaced = {
-            let mut attempts = lock(&self.attempts);
-            if attempts.is_closed {
-                return Err(Box::new(SignInServiceClosed));
-            }
-            let id = attempts.next_id;
-            attempts.next_id += 1;
-            let redemption =
-                AttemptRedemption::new(Arc::downgrade(self), digest.clone(), id, expected_issuer);
-            let attempt = SignInAttempt {
-                id,
-                binding: target.binding.clone(),
-                digest: digest.clone(),
-                manager,
-                _receiver: listener.receive(expected_state.clone(), Arc::new(redemption)),
-                expected_state,
-                scope_retry,
-                _timer: self.start_timer(digest.clone(), id),
-            };
-            attempts.by_server.insert(digest, attempt)
-        };
-        if let Some(replaced) = replaced {
-            replaced.end();
-        }
-        Ok(())
-    }
-
-    // Ends the attempt `id` at `digest`'s server once its life is over, unless it ended first.
-    fn start_timer(self: &Arc<Self>, digest: ServerAddressDigest, id: u64) -> DropGuard {
-        let stop = CancellationToken::new();
-        let stopped = stop.clone();
-        let service: Weak<Self> = Arc::downgrade(self);
-        tokio::spawn(async move {
-            tokio::select! {
-                () = stopped.cancelled() => {}
-                () = tokio::time::sleep(ATTEMPT_LIFETIME) => {
-                    let Some(service) = service.upgrade() else {
-                        return;
-                    };
-                    if let Some(expired) = service.take_attempt(&digest, Some(id)) {
-                        service.mark_unfinished_logged(&expired.end()).await;
-                    }
-                }
-            }
-        });
-        stop.drop_guard()
-    }
-
-    /// Runs `change` on attempt `id`, the one kept for the server `digest` names, answering what it
-    /// answers, or `None` where that attempt is no longer kept.
-    pub(super) fn change_attempt<T>(
-        &self,
-        digest: &ServerAddressDigest,
-        id: u64,
-        change: impl FnOnce(&mut SignInAttempt) -> Option<T>,
-    ) -> Option<T> {
-        lock(&self.attempts)
-            .by_server
-            .get_mut(digest)
-            .filter(|attempt| attempt.id == id)
-            .and_then(change)
-    }
-
-    /// Takes the attempt kept for the server `digest` names, only when it is attempt `id` if one
-    /// is named.
-    pub(super) fn take_attempt(
-        &self,
-        digest: &ServerAddressDigest,
-        id: Option<u64>,
-    ) -> Option<SignInAttempt> {
-        let mut attempts = lock(&self.attempts);
-        let is_named = attempts
-            .by_server
-            .get(digest)
-            .is_some_and(|attempt| id.is_none_or(|id| attempt.id == id));
-        if is_named {
-            attempts.by_server.remove(digest)
-        } else {
-            None
-        }
     }
 
     /// Marks that the daemon's own client did not finish at the server `digest` names, logging a

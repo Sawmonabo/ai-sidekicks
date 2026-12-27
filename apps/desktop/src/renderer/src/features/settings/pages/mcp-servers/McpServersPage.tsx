@@ -135,7 +135,7 @@ export function McpServersPage(props: {
   } = inventory;
   useEffect(
     () =>
-      signIns.subscribe(({ serverBindingId, outcome, failureReason }) => {
+      signIns.subscribe(({ serverBindingId, clientIdempotencyKey, outcome, failureReason }) => {
         publishOutcomes((held) => {
           const key = signInOutcomeKeyOf(serverBindingId);
           const current = held.get(key);
@@ -145,6 +145,7 @@ export function McpServersPage(props: {
             current?.kind !== "sending"
           )
             return held;
+          if (current.clientIdempotencyKey !== clientIdempotencyKey) return held;
           const next = new Map(held);
           if (outcome === "success") next.delete(key);
           else
@@ -185,9 +186,10 @@ export function McpServersPage(props: {
   const sendChange = (
     key: string,
     binding: McpServerBindingRef,
-    send: () => Promise<SettledMcpMutationOutcome>,
+    send: (isCurrent: () => boolean) => Promise<SettledMcpMutationOutcome>,
+    clientIdempotencyKey?: string,
   ): void => {
-    const request: McpMutationOutcome = { kind: "sending", binding };
+    const request: McpMutationOutcome = { kind: "sending", binding, clientIdempotencyKey };
     recordOutcome(key, request);
     // A browser completion can arrive before the request to open the browser settles.
     const finish = (result: McpMutationOutcome): void => {
@@ -195,7 +197,16 @@ export function McpServersPage(props: {
         held.get(key) === request ? new Map(held).set(key, result) : held,
       );
     };
-    send().then(
+    // Check the committed visit and request before opening a browser outside the page.
+    const isCurrent = (): boolean => {
+      let current = false;
+      publishOutcomes((held) => {
+        current = held.get(key) === request;
+        return held;
+      });
+      return current;
+    };
+    send(isCurrent).then(
       (settled) => {
         finish(settled);
         // No guard needed: a superseded read is already disposed, and a disposed read
@@ -242,23 +253,33 @@ export function McpServersPage(props: {
   // The service answers the sign-in page's address and the system browser is handed it; the
   // sign-in itself then finishes in the browser, outside this press.
   const signIn = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
-    sendChange(signInOutcomeKeyOf(id), binding, async () => {
-      const { authorizationUrl } = await operations.sendSignIn({
-        ...binding,
-        clientIdempotencyKey: mintKey(),
-      });
-      if (authorizationUrl === undefined) {
-        // A reused key's saved answer carries no address; each press mints its own, so the
-        // service started nothing new for this one.
-        return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
-      }
-      try {
-        await bridge.native.openExternal(authorizationUrl);
-        return { kind: "signInPageOpened", binding };
-      } catch {
-        return { kind: "browserUnavailable", binding, address: authorizationUrl };
-      }
-    });
+    const clientIdempotencyKey = mintKey();
+    sendChange(
+      signInOutcomeKeyOf(id),
+      binding,
+      async (isCurrent) => {
+        const { authorizationUrl } = await operations.sendSignIn({
+          ...binding,
+          clientIdempotencyKey,
+        });
+        if (authorizationUrl === undefined || !isCurrent()) {
+          // A replay has no address. A superseded press no longer owns its page.
+          return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
+        }
+        try {
+          await bridge.native.openExternal(authorizationUrl);
+          return { kind: "signInPageOpened", binding, clientIdempotencyKey };
+        } catch {
+          return {
+            kind: "browserUnavailable",
+            binding,
+            clientIdempotencyKey,
+            address: authorizationUrl,
+          };
+        }
+      },
+      clientIdempotencyKey,
+    );
   };
   const signOut = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
     sendChange(signInOutcomeKeyOf(id), binding, async () => {

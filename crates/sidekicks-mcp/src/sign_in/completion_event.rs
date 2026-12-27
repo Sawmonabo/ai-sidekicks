@@ -9,6 +9,7 @@ use sidekicks_contracts::mcp::governance::{
     McpServerSignInCompletedPayload, McpServerSignInOutcome,
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::contract::sign_in::ProviderSignInFailure;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -50,10 +51,12 @@ impl SignInFailureReason {
 pub(crate) async fn append_sign_in_completed(
     appender: &SessionEventAppender,
     binding: &McpServerBindingRef,
+    client_idempotency_key: &ClientUuid,
     failure: Option<SignInFailureReason>,
 ) -> Result<(), SessionEventEmitError> {
     let key = McpBindingKey::of(binding);
     let payload = McpServerSignInCompletedPayload {
+        client_idempotency_key: client_idempotency_key.clone(),
         server_binding_id: key.server_binding_id(),
         provider: key.provider,
         scope: key.scope,

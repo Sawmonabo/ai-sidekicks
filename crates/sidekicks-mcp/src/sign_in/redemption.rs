@@ -7,9 +7,9 @@
 //! - **No scope, once.** The first error a callback that passes carries, where the daemon picked
 //!   the scopes, sends the browser on to a new page asking for no scope; the attempt keeps waiting
 //!   on that page's `state`.
-//! - **Settling.** A callback that passes takes the attempt out of the server's open attempts, so
-//!   a new launch no longer ends it. An error settles it as a failure the daemon's own client did
-//!   not finish, so the next press goes to a provider's flow; a code is exchanged through the
+//! - **Settling.** A callback claims the authorization once. A newer launch or sign-out can
+//!   still retire its receiver and prevent the save. An error marks the daemon's own client
+//!   unfinished so the next press goes to a provider's flow. A code is exchanged through the
 //!   attempt's manager, which keeps the tokens through the attempt's credential store, marking the
 //!   server signed in. Either way the attempt appends its one completion event and the browser is
 //!   sent to its result page; the attempt, and with it the listener, goes once that page has been
@@ -23,11 +23,13 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::oauth::redirect_receiver::{
     AuthorizationResponse, CallbackAnswer, REDEMPTION_BOUND, RedirectCallback,
-    RedirectCallbackOwner, ResultPage,
+    RedirectCallbackOwner, RedirectReceiver, ResultPage,
 };
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::completion_event::{SignInFailureReason, append_sign_in_completed};
-use crate::sign_in::service::{SignInAttempt, SignInService};
+use crate::sign_in::credential_store::SignInGeneration;
+use crate::sign_in::service::SignInService;
+use crate::sign_in::service::attempt::SignInAttempt;
 
 /// The issuer a callback must name (RFC 9207), as the server's metadata gave it at the launch.
 #[derive(Clone, Debug)]
@@ -41,11 +43,10 @@ pub(crate) struct ExpectedIssuer {
 pub(crate) struct AttemptRedemption {
     service: Weak<SignInService>,
     digest: ServerAddressDigest,
-    attempt_id: u64,
+    generation: SignInGeneration,
     expected_issuer: ExpectedIssuer,
-    // The settled attempt, kept until the receiver is done with its result page: dropping the
-    // attempt drops the receiver, which before its answer is written would cut the browser off.
-    settled: Mutex<Option<SignInAttempt>>,
+    // Keep the receiver through the result page so its answer reaches the browser.
+    settled: Mutex<Option<RedirectReceiver>>,
 }
 
 impl ExpectedIssuer {
@@ -71,18 +72,18 @@ impl ExpectedIssuer {
 }
 
 impl AttemptRedemption {
-    /// The owner of attempt `attempt_id`, kept by `service` under `digest`, whose
+    /// The owner of attempt `generation`, kept by `service` under `digest`, whose
     /// callbacks must name `expected_issuer`.
     pub(crate) fn new(
         service: Weak<SignInService>,
         digest: ServerAddressDigest,
-        attempt_id: u64,
+        generation: SignInGeneration,
         expected_issuer: ExpectedIssuer,
     ) -> Self {
         Self {
             service,
             digest,
-            attempt_id,
+            generation,
             expected_issuer,
             settled: Mutex::new(None),
         }
@@ -95,7 +96,8 @@ impl AttemptRedemption {
     // which settles the return as the failure it carried.
     async fn restart_without_scopes(&self, service: &SignInService) -> Option<CallbackAnswer> {
         let (manager, retry) =
-            service.change_attempt(&self.digest, self.attempt_id, |attempt| {
+            service.change_attempt(&self.digest, self.generation, |attempt| {
+                let attempt = attempt.as_mut()?;
                 Some((Arc::clone(&attempt.manager), attempt.scope_retry.take()?))
             })?;
         let page = match retry.open_page(&manager).await {
@@ -109,8 +111,8 @@ impl AttemptRedemption {
             }
         };
         let expected_state = page.expected_state.clone();
-        service.change_attempt(&self.digest, self.attempt_id, |attempt| {
-            attempt.expected_state = expected_state;
+        service.change_attempt(&self.digest, self.generation, |attempt| {
+            attempt.as_mut()?.expected_state = expected_state;
             Some(())
         })?;
         tracing::info!(
@@ -141,15 +143,23 @@ impl RedirectCallbackOwner for AttemptRedemption {
             {
                 return answer;
             }
-            let Some(attempt) = service.take_attempt(&self.digest, Some(self.attempt_id)) else {
+            let Some(attempt) = service.change_attempt(&self.digest, self.generation, Option::take)
+            else {
                 return CallbackAnswer::Reject;
             };
             // Settled on a task of its own, so a browser that leaves mid-exchange still gets its
             // sign-in kept and its one event appended.
-            let settling = tokio::spawn(settle(service, attempt, callback));
+            let settling = tokio::spawn(settle(
+                Arc::clone(&service),
+                self.digest.clone(),
+                self.generation,
+                attempt,
+                callback,
+            ));
             match settling.await {
-                Ok((page, attempt)) => {
-                    *lock(&self.settled) = Some(attempt);
+                Ok(None) => CallbackAnswer::Reject,
+                Ok(Some((page, receiver))) => {
+                    *lock(&self.settled) = Some(receiver);
                     CallbackAnswer::Page(page)
                 }
                 Err(error) => {
@@ -157,6 +167,8 @@ impl RedirectCallbackOwner for AttemptRedemption {
                         error = &error as &(dyn std::error::Error + 'static),
                         "an MCP sign-in's settling task failed"
                     );
+                    *lock(&self.settled) =
+                        service.finish_attempt(&self.digest, self.generation, false);
                     CallbackAnswer::Page(ResultPage::NotFinished)
                 }
             }
@@ -166,26 +178,35 @@ impl RedirectCallbackOwner for AttemptRedemption {
 
 // Settles the taken attempt on `callback`: redeems a code, or marks that the daemon's own client
 // did not finish on an error, appends the one completion event, and answers the result page with
-// the attempt to keep.
+// the receiver to keep. A replaced attempt answers nothing.
 async fn settle(
     service: Arc<SignInService>,
+    digest: ServerAddressDigest,
+    generation: SignInGeneration,
     attempt: SignInAttempt,
     callback: RedirectCallback,
-) -> (ResultPage, SignInAttempt) {
+) -> Option<(ResultPage, RedirectReceiver)> {
     let failure = match callback.response {
-        AuthorizationResponse::Error { error, .. } => {
-            tracing::info!(
-                error_code = error.as_str(),
-                "the authorization server sent an MCP sign-in back with an error"
-            );
-            service.mark_unfinished_logged(&attempt.digest).await;
+        AuthorizationResponse::Error { .. } => {
+            tracing::info!("the authorization server sent an MCP sign-in back with an error");
             Some(SignInFailureReason::CallbackCarriedError)
         }
         AuthorizationResponse::Code(code) => redeem(&attempt, &code, callback.issuer.as_deref())
             .await
             .err(),
     };
-    if let Err(error) = append_sign_in_completed(&service.events, &attempt.binding, failure).await {
+    let receiver = service.finish_attempt(&digest, generation, false)?;
+    if matches!(failure, Some(SignInFailureReason::CallbackCarriedError)) {
+        service.mark_unfinished_logged(&digest).await;
+    }
+    if let Err(error) = append_sign_in_completed(
+        &service.events,
+        &attempt.binding,
+        &attempt.client_idempotency_key,
+        failure,
+    )
+    .await
+    {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
             "an MCP sign-in's completion event was not appended"
@@ -195,7 +216,7 @@ async fn settle(
         None => ResultPage::SignedIn,
         Some(_) => ResultPage::NotFinished,
     };
-    (page, attempt)
+    Some((page, receiver))
 }
 
 // Exchanges `code` for tokens through the attempt's manager, which checks `issuer` once more and

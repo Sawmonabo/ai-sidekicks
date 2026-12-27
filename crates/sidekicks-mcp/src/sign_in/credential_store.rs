@@ -15,8 +15,8 @@
 //! The custody also keeps the set of servers, by digest, that hold a sign-in, written under each
 //! server's lock by the save that keeps a sign-in, by every removal and by the start's seed from
 //! the items the keychain files, which marks only a server not yet read or written. That keeps a
-//! sign-in that is gone out of the set. A sign-out counts on the server, and an attempt's save
-//! that began before the latest sign-out is refused, so a racing sign-in cannot undo it.
+//! sign-in that is gone out of the set. Each new sign-in and successful sign-out advances the
+//! server's generation under its custody lock. Only the latest attempt can save.
 //!
 //! Each server has one renewal hold, which every renewal of its sign-in takes before its custody,
 //! so two renewals never cross; a sign-out takes none and removes the sign-in at once. A renewal's
@@ -115,20 +115,19 @@ pub(crate) enum SignInCustodyError {
     },
 }
 
-// Why an attempt's save was refused: the server was signed out after the attempt began.
+// Why an attempt's save was refused: the attempt was replaced or the server signed out.
 #[derive(Debug, thiserror::Error)]
-#[error("the MCP server was signed out while this sign-in ran, so it was not kept")]
-struct SignedOutSince;
+#[error("a later sign-in or sign-out replaced this MCP sign-in")]
+struct SignInSuperseded;
 
 // Why a renewal's save was refused: the sign-in it renewed was signed out or replaced first.
 #[derive(Debug, thiserror::Error)]
 #[error("the MCP server's sign-in was signed out or replaced while it renewed, so it was not kept")]
 struct RenewedSignInGone;
 
-/// How many times a server was signed out, read when a sign-in begins: its save is refused once
-/// the server has been signed out again.
+/// A server's current sign-in attempt, invalidated by the next sign-in or successful sign-out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SignOutGeneration(u64);
+pub(crate) struct SignInGeneration(u64);
 
 /// Every server's sign-in custody over the one keychain service the sign-ins are filed under,
 /// shared by every credential store so each server's item is read once per daemon life.
@@ -146,15 +145,15 @@ pub struct SignInCustody {
     pub(super) renewals: KeyedLock<ServerAddressDigest>,
 }
 
-// One server's custody: its keychain account, its digest, what was last read or kept there, how
-// many sign-outs it had and the sign-in a refused renewal received, until it is taken for
+// One server's custody: its keychain account, its digest, what was last read or kept there, its
+// sign-in generation and the sign-in a refused renewal received, until it is taken for
 // revocation.
 // The state's lock is held across the keychain call, so a read and a write on one server never
 // cross, and the count only moves under it.
 struct ServerCustody {
     account: ServerAddressDigest,
     held: tokio::sync::Mutex<HeldState>,
-    sign_outs: AtomicU64,
+    generation: AtomicU64,
     refused_renewal: Mutex<Option<Arc<HeldSignIn>>>,
 }
 
@@ -183,8 +182,8 @@ enum SecretsOnSave {
     },
     // A sign-in attempt's own, which replace the held ones.
     Attempt {
-        // The server's sign-outs when the attempt began; a later one refuses the save.
-        since: SignOutGeneration,
+        // Only the current generation may save the attempt.
+        since: SignInGeneration,
         // The server's address as its binding declares it, kept in the item.
         server_address: McpServerAddress,
         // Its proof key, or none for a bearer sign-in.
@@ -294,10 +293,16 @@ impl SignInCustody {
             .send_if_modified(|servers| servers.insert(digest.clone()));
     }
 
-    /// How many times the server `digest` names has been signed out, which a sign-in beginning
-    /// now hands to [`SignInCustody::attempt_credential_store`].
-    pub(crate) fn sign_out_generation(&self, digest: &ServerAddressDigest) -> SignOutGeneration {
-        SignOutGeneration(self.server(digest).sign_outs.load(Ordering::Acquire))
+    /// Reserves the next launch at `digest` in the same order as saves and sign-outs.
+    pub(super) async fn begin_attempt(&self, digest: &ServerAddressDigest) -> SignInGeneration {
+        let server = self.server(digest);
+        let _hold = server.held.lock().await;
+        SignInGeneration(server.generation.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// The generation a listener or provider flow must still own to settle.
+    pub(crate) fn generation(&self, digest: &ServerAddressDigest) -> SignInGeneration {
+        SignInGeneration(self.server(digest).generation.load(Ordering::Acquire))
     }
 
     /// The credential store of the server at `address`, whose digest is `digest`, for its held
@@ -321,12 +326,12 @@ impl SignInCustody {
     /// began at `since`: its save replaces the held sign-in whole, keeping `address`, `dpop_key`,
     /// the attempt's own key (the one the attempt's OAuth client signs with), or none for a bearer
     /// sign-in, and `client_secret`, the secret the server issued the attempt's client, or none
-    /// for a public client. The save is refused when the server was signed out after `since`.
+    /// for a public client. Another sign-in or sign-out after `since` refuses the save.
     pub(crate) fn attempt_credential_store(
         self: &Arc<Self>,
         digest: &ServerAddressDigest,
         address: &McpServerAddress,
-        since: SignOutGeneration,
+        since: SignInGeneration,
         dpop_key: Option<Arc<DpopKeyScalar>>,
         client_secret: Option<SecretString>,
     ) -> McpCredentialStore {
@@ -371,7 +376,7 @@ impl SignInCustody {
             }
         };
         self.forget(&server, &mut state).await?;
-        server.sign_outs.fetch_add(1, Ordering::AcqRel);
+        server.generation.fetch_add(1, Ordering::AcqRel);
         Ok(held)
     }
 
@@ -388,7 +393,7 @@ impl SignInCustody {
         self.attempt_credential_store(
             &digest,
             address,
-            self.sign_out_generation(&digest),
+            self.generation(&digest),
             dpop_key,
             client_secret,
         )
@@ -464,7 +469,7 @@ impl SignInCustody {
                     Arc::new(ServerCustody {
                         account: digest.clone(),
                         held: tokio::sync::Mutex::new(HeldState::Unread),
-                        sign_outs: AtomicU64::new(0),
+                        generation: AtomicU64::new(0),
                         refused_renewal: Mutex::new(None),
                     })
                 }),
@@ -674,8 +679,10 @@ impl CredentialStore for McpCredentialStore {
                 owner_client_binding,
                 authorization_server_metadata_url,
             } => {
-                if self.server.sign_outs.load(Ordering::Acquire) != since.0 {
-                    return Err(AuthError::CredentialStoreError(SignedOutSince.to_string()));
+                if self.server.generation.load(Ordering::Acquire) != since.0 {
+                    return Err(AuthError::CredentialStoreError(
+                        SignInSuperseded.to_string(),
+                    ));
                 }
                 HeldSignIn {
                     grant: Some(mint_uuid_v7()),
