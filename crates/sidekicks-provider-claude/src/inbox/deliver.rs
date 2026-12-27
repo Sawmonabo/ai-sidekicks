@@ -121,13 +121,24 @@ pub(crate) async fn deliver_claude_session_message(
     driver: &ClaudeDriver,
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
+    let terminal = match &delivery.target {
+        SessionMessageTarget::Hosted(_) => None,
+        SessionMessageTarget::Terminal(reference) => driver.terminal_receiver(reference).await?,
+    };
+    let mut attachments = Cow::Borrowed(delivery.attachments.as_slice());
+    if let Some(guest) = terminal.as_ref().and_then(|session| session.guest.as_ref()) {
+        guest
+            .home
+            .terminal_attachments(&driver.sources.data_folder, attachments.to_mut())
+            .map_err(crate::lifecycle::internal)?;
+    }
     let (body, sender_level, hop_chain) = match &delivery.kind {
         SessionMessageKind::Message {
             body,
             sender_level,
             hop_chain,
         } => (
-            message_with_files(body, &delivery.attachments),
+            message_with_files(body, &attachments),
             *sender_level,
             hop_chain.as_slice(),
         ),
@@ -233,25 +244,18 @@ pub(crate) async fn deliver_claude_session_message(
                 .await
                 .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))
         }
-        SessionMessageTarget::Terminal(provider_session_id) => {
-            match driver.terminal_receiver(provider_session_id).await? {
-                Some(session) => {
-                    let daemon_inbox = inboxes
-                        .receipt_address(session.guest.as_ref().map(|guest| &guest.home.place))
-                        .await
-                        .map_err(crate::lifecycle::internal)?;
-                    let receiver = ClaudeInboxReceiver::Terminal(&session);
-                    deliver_claude_peer_message(
-                        daemon_inbox.as_str(),
-                        peer_replies,
-                        receiver,
-                        &message,
-                    )
+        SessionMessageTarget::Terminal(_) => match terminal {
+            Some(session) => {
+                let daemon_inbox = inboxes
+                    .receipt_address(session.guest.as_ref().map(|guest| &guest.home.place))
                     .await
-                }
-                None => Err(ClaudeInboxDeliveryError::Gone),
+                    .map_err(crate::lifecycle::internal)?;
+                let receiver = ClaudeInboxReceiver::Terminal(&session);
+                deliver_claude_peer_message(daemon_inbox.as_str(), peer_replies, receiver, &message)
+                    .await
             }
-        }
+            None => Err(ClaudeInboxDeliveryError::Gone),
+        },
     };
     match written {
         Ok(ClaudeInboxSent { reply_wait }) => {

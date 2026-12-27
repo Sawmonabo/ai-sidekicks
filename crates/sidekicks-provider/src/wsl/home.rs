@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::ProviderCommandPathValues;
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -711,6 +712,25 @@ impl GuestHome {
     /// The host spelling of a guest path, for readers which open a file from the daemon.
     pub fn host_path(&self, path: &Path) -> PathBuf {
         wsl::host_path(Some(&self.place), path)
+    }
+
+    /// A terminal can belong to a guest even without a hosted session record. Translate
+    /// only files staged on this host. Preserve guest paths and local tool references.
+    pub fn terminal_attachments(
+        &self,
+        data_folder: &Path,
+        files: &mut [FilesystemPath],
+    ) -> io::Result<()> {
+        let sessions = sidekicks_store::data_folder::session_storage_root(data_folder);
+        for file in files {
+            let path = Path::new(file.as_str());
+            if path.starts_with(&sessions) {
+                let mounted = self.mounted_path(data_folder, path)?;
+                *file = FilesystemPath::new(mounted.to_string_lossy().into_owned())
+                    .map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
     }
 
     /// The path to a shared daemon file inside this distribution.

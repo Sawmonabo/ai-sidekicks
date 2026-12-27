@@ -151,7 +151,6 @@ impl CodexServiceRegistry {
         readings: &TerminalReadings,
         tasks: &TaskTracker,
     ) -> Result<SessionMessageSent, DriverError> {
-        let message = delivery;
         let Some((service, native)) = self.terminal_service_for_thread(thread_id, None).await?
         else {
             return Ok(given_up(thread_id));
@@ -164,6 +163,12 @@ impl CodexServiceRegistry {
         let window_left = TERMINAL_RECONNECT_WINDOW.saturating_sub(away.unwrap_or_default());
         if window_left.is_zero() {
             return Ok(given_up(thread_id));
+        }
+        let mut message = delivery;
+        if let Some(guest) = &service.dependencies().guest {
+            guest
+                .terminal_attachments(self.data_folder(), &mut message.attachments)
+                .map_err(crate::lifecycle::internal)?;
         }
         let message_id = message.message_id.to_string();
         let dispatch = if away.is_some() {
