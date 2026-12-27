@@ -114,7 +114,7 @@ impl Element<'_> {
         .await;
         let result = match movement {
             Ok((to, Some(data))) => {
-                return drop_at(page, self.admission, &to, &data, Some(release)).await;
+                return drop_at(page, self.admission, &to, &data, Some(release), || Ok(())).await;
             }
             Ok((to, None)) => {
                 release.parameters = Some(mouse_event(&to, "mouseReleased", "left", 1, 0));
@@ -134,6 +134,7 @@ pub(super) async fn drop_at(
     point: &Value,
     data: &Value,
     native: Option<Cleanup>,
+    accepted: impl FnOnce() -> Result<()> + Send,
 ) -> Result<()> {
     let event = |phase: &str| json!({"type":phase, "x":point["x"], "y":point["y"],"data":data});
     let method = "Input.dispatchDragEvent";
@@ -169,7 +170,7 @@ pub(super) async fn drop_at(
         page.commands(Some(admission))
             .send(method, event("dragOver"))
             .await?;
-        cancel.end(event("drop"), Some(admission)).await
+        cancel.end(event("drop"), Some(admission), accepted).await
     }
     .await;
     cancel.finish().await?;

@@ -158,6 +158,9 @@ impl Guest {
                 .await
             }
             wsl::loopback::Request::SERVICE => wsl::loopback::serve(arguments, stream).await,
+            sidekicks_browser::tools::uploads::Request::SERVICE => {
+                sidekicks_browser::tools::uploads::serve(arguments, stream).await
+            }
             sidekicks_browser::dev_servers::ReadListeners::SERVICE => {
                 sidekicks_browser::dev_servers::serve(
                     arguments,

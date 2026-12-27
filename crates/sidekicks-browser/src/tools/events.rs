@@ -173,7 +173,7 @@ impl Modal {
         self,
         page: &Page,
         args: &Value,
-        paths: &[String],
+        uploads: super::uploads::Uploads,
         admission: &super::Admission<'_>,
         output: &mut super::Output,
     ) -> Result<watch::Sender<Registration>> {
@@ -183,7 +183,8 @@ impl Modal {
             Self::Dialog => "No dialog visible",
             Self::Chooser => "No file chooser visible",
         })?;
-        let (session, identity, method, params) = {
+        let staged = !uploads.copies.is_empty();
+        let (session, identity, method, params, accept) = {
             let held = opening.borrow();
             held.check(admission)?;
             let (method, params) = match self {
@@ -194,20 +195,28 @@ impl Modal {
                         .ok_or("The chooser has no file input.")?;
                     (
                         "DOM.setFileInputFiles",
-                        json!({"files":paths, "backendNodeId":node}),
+                        json!({"files":uploads.paths, "backendNodeId":node}),
                     )
                 }
             };
-            (held.session.clone(), held.identity, method, params)
+            let accept = page
+                .input_owner()
+                .files
+                .retain_on_accept(held.params["frameId"].as_str(), uploads.copies)?;
+            (held.session.clone(), held.identity, method, params, accept)
         };
         let mut answered = None;
         page.connection
             .call_checked(Some(&session), method, params, Some(admission), || {
-                answered = Some(
-                    lock(slot)
-                        .take_if(|entry| entry.borrow().identity == identity)
-                        .ok_or(super::Expired)?,
-                );
+                let mut pending = lock(slot);
+                if pending
+                    .as_ref()
+                    .is_none_or(|entry| entry.borrow().identity != identity)
+                {
+                    return Err(super::Expired.into());
+                }
+                accept()?;
+                answered = pending.take();
                 Ok(())
             })
             .await?;
@@ -221,7 +230,11 @@ impl Modal {
             }
             Self::Chooser => output.code(format_args!(
                 "await fileChooser.setFiles({});",
-                serde_json::to_string(paths)?
+                if staged {
+                    args["paths"].to_string()
+                } else {
+                    serde_json::to_string(&uploads.paths)?
+                }
             )),
         }
         Ok(answered.expect("an accepted answer owns its opening"))

@@ -458,7 +458,7 @@ pub(super) async fn perform(
     page: &Page,
     name: &str,
     args: &Value,
-    paths: &[String],
+    uploads: super::uploads::Uploads,
     admission: &Admission<'_>,
 ) -> Result<String> {
     match name {
@@ -560,8 +560,12 @@ pub(super) async fn perform(
                 .flatten()
                 .map(|(mime, value)| json!({"mimeType":mime,"data":value}))
                 .collect::<Vec<_>>();
-            let data = json!({"items":items,"files":paths,"dragOperationsMask":1});
-            drag::drop_at(page, admission, point, &data, None).await?;
+            let data = json!({"items":items,"files":uploads.paths,"dragOperationsMask":1});
+            let accept = page
+                .input_owner()
+                .files
+                .retain_on_accept(Some(&element.reference.frame), uploads.copies)?;
+            drag::drop_at(page, admission, point, &data, None, accept).await?;
             "drop()".to_owned()
         }
         "browser_drag" => {

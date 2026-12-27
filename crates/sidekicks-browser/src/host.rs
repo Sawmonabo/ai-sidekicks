@@ -103,6 +103,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .parent()
                 .expect("browser data folder")
                 .to_owned(),
+            launch.spawner.clone(),
         );
         let release = crate::pages::release::Release::new(launch.headroom, launch.stop.clone());
         let pages = Arc::new(Store::new(pool, writer));

@@ -82,6 +82,42 @@ impl Selection {
 }
 
 impl Files {
+    fn document(&self, frame: &str) -> Arc<Document> {
+        Arc::clone(
+            lock(&self.documents)
+                .entry(frame.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(Document {
+                        ended: self.closed.child_token(),
+                        files: Mutex::default(),
+                    })
+                }),
+        )
+    }
+
+    /// Keep guest copies only after the debugger accepts them, until this frame navigates.
+    /// Reject delivery if the frame closed during dispatch.
+    pub(crate) fn retain_on_accept(
+        &self,
+        frame: Option<&str>,
+        copies: Vec<Scratch>,
+    ) -> Result<impl FnOnce() -> Result<()> + Send + use<>> {
+        let document = if copies.is_empty() {
+            None
+        } else {
+            Some(self.document(frame.ok_or(Refusal::NoPage)?))
+        };
+        Ok(move || {
+            if let Some(document) = document {
+                if document.ended.is_cancelled() {
+                    return Err(Refusal::NoPage.into());
+                }
+                lock(&document.files).extend(copies);
+            }
+            Ok(())
+        })
+    }
+
     /// Bind this host page to its original staging scope.
     pub(crate) fn attach(
         &self,
@@ -144,17 +180,7 @@ impl Files {
     }
 
     async fn new_file(&self, device: &DeviceInput, name: &str) -> Result<PathBuf> {
-        let area = self.area()?.clone();
-        let leaf = clean_name(name);
-        let result: Result<PathBuf> = tokio::task::spawn_blocking(move || {
-            let scratch = area.scratch()?;
-            let file = scratch.path.join(leaf);
-            scratch.room(0)?;
-            std::fs::File::create_new(&file)?;
-            scratch.keep();
-            Ok(file)
-        })
-        .await?;
+        let result = self.area()?.new_staged_file(name, 0).await;
         if let Err(error) = &result
             && error
                 .downcast_ref::<std::io::Error>()
@@ -162,7 +188,9 @@ impl Files {
         {
             self.canceled(device, name);
         }
-        result
+        let (scratch, path, _) = result?;
+        scratch.keep();
+        Ok(path)
     }
 
     async fn saved(
@@ -182,6 +210,24 @@ impl Files {
 }
 
 impl Area {
+    /// Create a private file for one picker, preserving the staging reserve.
+    pub(crate) async fn new_staged_file(
+        &self,
+        name: &str,
+        size: u64,
+    ) -> Result<(Scratch, PathBuf, std::fs::File)> {
+        let area = self.clone();
+        let leaf = clean_name(name);
+        tokio::task::spawn_blocking(move || {
+            let scratch = area.scratch()?;
+            let path = scratch.path.join(leaf);
+            scratch.room(size)?;
+            let file = std::fs::File::create_new(&path)?;
+            Ok((scratch, path, file))
+        })
+        .await?
+    }
+
     /// Report only to the viewer that initiated the write.
     pub(crate) fn low_disk(&self, device: &DeviceInput, name: &str) {
         if let Some(watching) = device.watching.upgrade()
@@ -227,15 +273,7 @@ pub(crate) fn observe(
             let Some(node) = params["backendNodeId"].as_u64() else {
                 return Ok(true);
             };
-            let frame = crate::cdp::field(params, "frameId")?.to_owned();
-            let document = Arc::clone(lock(&owner.files.documents).entry(frame).or_insert_with(
-                || {
-                    Arc::new(Document {
-                        ended: owner.files.closed.child_token(),
-                        files: Mutex::default(),
-                    })
-                },
-            ));
+            let document = owner.files.document(crate::cdp::field(params, "frameId")?);
             let mode = if params["mode"] == "selectMultiple" {
                 Mode::SelectMultiple
             } else {

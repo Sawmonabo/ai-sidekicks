@@ -5,6 +5,7 @@ pub(crate) mod actions;
 pub(crate) mod events;
 pub(crate) mod network;
 mod output;
+pub mod uploads;
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -19,9 +20,8 @@ use sidekicks_contracts::preview::page::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::Spawner;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_workspace::working_folder::read_working_folder;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -93,9 +93,15 @@ impl Cleanup {
     }
 
     // An accepted drop finishes the drag. A refused drop still owes dragCancel.
-    async fn end(&mut self, params: Value, admission: Option<&Admission<'_>>) -> Result<Value> {
+    async fn end(
+        &mut self,
+        params: Value,
+        admission: Option<&Admission<'_>>,
+        accepted: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<Value> {
         self.connection
             .call_checked(Some(&self.session), self.method, params, admission, || {
+                accepted()?;
                 self.parameters = None;
                 Ok(())
             })
@@ -106,7 +112,7 @@ impl Cleanup {
     // Drop only has to recover an abandoned future or unsubmitted release.
     async fn finish(mut self) -> Result<Value> {
         if let Some(params) = self.parameters.clone() {
-            self.end(params, None).await
+            self.end(params, None, || Ok(())).await
         } else {
             Ok(Value::Null)
         }
@@ -367,14 +373,16 @@ pub fn builtins() -> impl Iterator<Item = &'static Tool> {
 pub(crate) struct AgentTools {
     /// The daemon root containing the private storage of each session.
     pub(crate) data_folder: PathBuf,
+    spawner: Spawner,
     changed: OnceLock<Arc<dyn Fn(SessionId) + Send + Sync>>,
 }
 
 impl AgentTools {
     /// Retains the storage root without opening a browser.
-    pub(crate) fn new(data_folder: PathBuf) -> Self {
+    pub(crate) fn new(data_folder: PathBuf, spawner: Spawner) -> Self {
         Self {
             data_folder,
+            spawner,
             changed: OnceLock::new(),
         }
     }
@@ -747,19 +755,21 @@ impl<L: PageLink + 'static> Browser<L> {
             }
             "browser_snapshot" | "browser_navigate" | "browser_navigate_back" => {}
             _ => {
-                let paths = if args["paths"].is_array() {
-                    admission.wait(self.uploads(id, &args["paths"])).await??
+                let uploads = if (name == "browser_drop"
+                    || matches!(modal, Some(events::Modal::Chooser)))
+                    && let Some(paths) = args["paths"].as_array().filter(|files| !files.is_empty())
+                {
+                    admission.wait(self.uploads(page, id, paths)).await??
                 } else {
-                    Vec::new()
+                    uploads::Uploads::default()
                 };
                 admission.check()?;
                 if let Some(modal) = modal {
                     _answered = modal
-                        .answer(page, &args, &paths, admission, &mut output)
+                        .answer(page, &args, uploads, admission, &mut output)
                         .await?;
                 } else {
-                    let action = actions::perform(page, name, &args, &paths, admission).await;
-                    output.code(action?);
+                    output.code(actions::perform(page, name, &args, uploads, admission).await?);
                 }
             }
         }
@@ -807,35 +817,6 @@ impl<L: PageLink + 'static> Browser<L> {
             }
         }
         Ok(output.finish())
-    }
-
-    async fn uploads(&self, id: SessionId, paths: &Value) -> Result<Vec<String>> {
-        let folder = self
-            .inner
-            .pages
-            .pool
-            .read(ReadLength::Short, move |connection| -> Result<_> {
-                read_working_folder(connection, &id)?
-                    .working_folder
-                    .ok_or_else(|| "The session has no working folder.".into())
-            })
-            .await?;
-        let root = tokio::fs::canonicalize(folder).await?;
-        let mut files = Vec::new();
-        for path in paths.as_array().into_iter().flatten() {
-            let file =
-                tokio::fs::canonicalize(root.join(path.as_str().ok_or("Invalid upload path.")?))
-                    .await?;
-            if !file.starts_with(&root) {
-                return Err("The upload path is outside the session's working folder.".into());
-            }
-            files.push(
-                file.to_str()
-                    .ok_or("The upload path is not UTF-8.")?
-                    .to_owned(),
-            );
-        }
-        Ok(files)
     }
 
     async fn tabs(
