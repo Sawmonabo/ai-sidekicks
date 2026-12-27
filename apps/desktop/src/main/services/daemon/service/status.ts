@@ -49,25 +49,19 @@ export class ServiceStatus {
     return this.#login?.denied ? { reason: "turnedOffInLoginItems" } : undefined;
   }
 
-  /** Observe the login pane on activation only. A later Stop still blocks a new start. */
-  public watchLogin(
-    current: () => boolean,
-    canStart: () => boolean,
-    changed: () => void,
-  ): (() => void) | undefined {
+  /** A promotion or activation may change the owner. A later Stop still blocks a start. */
+  public refreshLogin(current: () => boolean, canStart: () => boolean, changed: () => void): void {
     const login = this.#login;
-    return login?.onActive(() => {
-      if (!current()) return;
-      void login
-        .observe(() => current() && canStart())
-        .then(
-          () => {
-            if (current()) changed();
-          },
-          (failure: unknown) =>
-            this.#logWarning("Could not read Login Items. " + describeFailure(failure)),
-        );
-    });
+    if (!login || !current()) return;
+    void login
+      .observe(() => current() && canStart())
+      .then(
+        () => {
+          if (current()) changed();
+        },
+        (failure: unknown) =>
+          this.#logWarning("Could not read Login Items. " + describeFailure(failure)),
+      );
   }
 
   public async readSetting(): Promise<void> {

@@ -266,12 +266,13 @@ function startApplication(
 
   if ("log" in mainLogOpening) mainLogOpening.log.dropPastKeeping();
   let isBannerOnly = launchArguments.includes(BANNER_ARGUMENT);
-  let startConsole: (() => void) | undefined;
+  let startConsole: ((promoted: boolean) => void) | undefined;
   const openConsole = (): void => {
+    const promoted = isBannerOnly;
     isBannerOnly = false;
     const start = startConsole;
     startConsole = undefined;
-    start?.();
+    start?.(promoted);
   };
   // Apply the kept scheme before anything paints and listen for links before ready so a second
   // launch or a link arriving during startup is held until the console document reads it.
@@ -552,7 +553,8 @@ function startApplication(
 
       // A daemon launch reads and settles the same feed without a renderer. A second, ordinary
       // launch or a click can arrive before or after ready and opens the console exactly once.
-      startConsole = () => {
+      startConsole = (promoted) => {
+        if (promoted && fixtureLaunch === undefined) supervisor.refreshLogin();
         updates.setAutomatic(automatic);
         // Sampled before the hidden window, which starts the load being timed.
         const probeStartedAt = Date.now();

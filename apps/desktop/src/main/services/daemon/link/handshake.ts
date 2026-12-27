@@ -1,8 +1,8 @@
 import { setTimeout as pause } from "node:timers/promises";
 import { HANDSHAKE_DEADLINE_MS } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
-import type {
-  DaemonRepairingDetails,
-  DaemonRepairProgress,
+import {
+  DAEMON_REPAIRING_CODE,
+  type DaemonRepairingDetails,
 } from "@ai-sidekicks/contracts/daemon/recovery";
 import {
   CONNECTION_UNAVAILABLE_CODE,
@@ -12,6 +12,8 @@ import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { ClientHelperHandshake, ClientHelperLinkState } from "../client/messages.js";
 import type { ClientHelperConnectOutcome, ClientHelperProcess } from "../client/process.js";
+import type { ServiceStatus } from "../service/status.js";
+import type { DaemonSupervisorOptions } from "../service/supervision.js";
 import { describeExit, type StartedService } from "../service/start.js";
 import { NOT_CONNECTED_MESSAGE } from "./status.js";
 
@@ -26,18 +28,42 @@ export function mayHaveLostReply(refusal: JsonRpcError): boolean {
   return isConnectionUnavailable(refusal) && (reason === undefined || reason === "unreachable");
 }
 
-/** The count a repairing handshake carries in its refusal. */
-export function repairProgressOf(refusal: JsonRpcError): DaemonRepairProgress | undefined {
-  const fields: unknown = refusal.data?.fields;
-  return (fields as DaemonRepairingDetails | undefined)?.progress;
+/** Only a missing socket warrants a launch. A busy or repairing listener gets the
+ * client's normal handshake wait, even when it stops listening during that wait. */
+export async function connectOrStart(
+  { helper, startService }: Pick<DaemonSupervisorOptions, "helper" | "startService">,
+  repairing: (details: DaemonRepairingDetails) => void,
+  launch: (
+    start: NonNullable<DaemonSupervisorOptions["startService"]>,
+  ) => Promise<ClientHelperConnectOutcome>,
+): Promise<ClientHelperConnectOutcome> {
+  const probe = await helper.connect(false);
+  if (!("error" in probe)) return probe;
+  if (probe.isNotListening) return startService ? launch(startService) : probe;
+  if (probe.error.data?.type === DAEMON_REPAIRING_CODE) {
+    const fields: unknown = probe.error.data.fields;
+    repairing((fields ?? {}) as DaemonRepairingDetails);
+  }
+  return helper.connect(true);
 }
 
 /** Cancel the client's startup wait if the launched service exits before its handshake. */
 export async function waitForStartedService(
   helper: Pick<ClientHelperProcess, "connect" | "closeLink">,
   started: StartedService | undefined,
+  status: ServiceStatus,
+  quitting: () => boolean,
 ): Promise<ClientHelperConnectOutcome> {
-  if (started === undefined) return helper.connect(true);
+  if (!started) {
+    const waited = await helper.connect(true);
+    if (!("error" in waited) || !waited.isNotListening || waited.cannotStart !== undefined)
+      return waited;
+    // An accepted task can still be creating the pipe. Give it one more handshake
+    // unless the service recorded a failure or the app is quitting.
+    const cannotStart = await status.cannotStart();
+    if (cannotStart !== undefined) return { ...waited, cannotStart };
+    return quitting() ? waited : helper.connect(true);
+  }
   try {
     return await Promise.race([
       helper.connect(true),
@@ -62,22 +88,23 @@ export async function isLinkedProcessRunning(
   return sameProcess(found, identity);
 }
 
-/** Only a same-release, compatible responder can open the desktop. */
-export function requiresRestart(handshake: ClientHelperHandshake): boolean {
-  return handshake.restartOnly || !handshake.initializeResponse.compatible;
+/** The decision for a single verified connection, before it reaches any window. */
+export interface LinkAdmission {
+  readonly handshake: ClientHelperHandshake;
+  readonly action: "attach" | "mismatch" | "takeover";
 }
 
-/** One link and the service process it reaches, when known. */
-export interface CurrentLink {
-  readonly identity: ProcessIdentity | undefined;
-  readonly isReconnecting?: true;
-}
+/** Keep the admitted handshake until its socket is lost. */
+export type CurrentLink =
+  | (ClientHelperHandshake & { readonly isReconnecting?: false })
+  | { readonly verifiedProcess: ProcessIdentity | undefined; readonly isReconnecting: true };
 
 /** The latest socket while startup observes the login setting. Native admission
  * has already checked its responder. A loss invalidates the earlier answer. */
 export class OpeningLink {
   #current: ClientHelperHandshake | "lost" | undefined;
   #checking: AbortController | undefined;
+  #loginChanged = false;
 
   public update(state: ClientHelperLinkState): void {
     if (state === "quiet" || state === "open") return;
@@ -85,9 +112,44 @@ export class OpeningLink {
     this.#current = typeof state === "object" ? state.reopened : "lost";
   }
 
+  /** A promotion can arrive while the new service is still reporting startup. */
+  public loginChanged(): void {
+    this.#loginChanged = true;
+  }
+
+  public requireCurrent(handshake: ClientHelperHandshake): void {
+    if (this.#current && this.#current !== handshake) throw new Error(NOT_CONNECTED_MESSAGE);
+  }
+
+  /** Ownership belongs to this responder. A change during either check invalidates it. */
+  public async admit(
+    initial: ClientHelperHandshake,
+    { helper, loginAgent }: Pick<DaemonSupervisorOptions, "helper" | "loginAgent">,
+    canStart: () => boolean,
+    version?: string,
+  ): Promise<LinkAdmission> {
+    if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
+    const handshake = this.#current ?? initial;
+    if (handshake.restartOnly || !handshake.initializeResponse.compatible)
+      return { handshake, action: "mismatch" };
+    let ready = false;
+    let takeover: boolean;
+    do {
+      this.#loginChanged = false;
+      takeover = loginAgent ? await loginAgent.recheckTakeover(canStart) : false;
+      this.requireCurrent(handshake);
+      if (version && !ready && !takeover) {
+        await this.#waitUntilReady(helper, handshake, version);
+        this.requireCurrent(handshake);
+        ready = true;
+      }
+    } while (this.#loginChanged);
+    return { handshake, action: takeover ? "takeover" : "attach" };
+  }
+
   /** The socket opens before startup recovery can fail. Count each lost attempt,
    * accepting only a running response from this exact, still-admitted link. */
-  public async waitUntilReady(
+  async #waitUntilReady(
     helper: Pick<ClientHelperProcess, "call">,
     handshake: ClientHelperHandshake,
     version: string,
@@ -112,11 +174,6 @@ export class OpeningLink {
       await pause(delay, undefined, { signal });
       delay = Math.min(1_000, delay * 2);
     }
-  }
-
-  public current(initial: ClientHelperHandshake): ClientHelperHandshake {
-    if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
-    return this.#current ?? initial;
   }
 }
 

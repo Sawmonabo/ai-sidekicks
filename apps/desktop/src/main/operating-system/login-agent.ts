@@ -14,6 +14,7 @@ const SERVICE = { type: "agentService", serviceName: DAEMON_LAUNCHD_LABEL + ".pl
 const REGISTERED_BUILD = DAEMON_LAUNCHD_LABEL + ".registeredBuild";
 
 type LoginOperation = "observe" | "recheck" | "start";
+type LoginResult = StartedService | "takeover" | undefined;
 
 /** Serialize starts and observations, including a return from System Settings during startup. */
 export class MacLoginAgent implements LoginAgent {
@@ -25,7 +26,6 @@ export class MacLoginAgent implements LoginAgent {
   #setting: NonNullable<LoginAgentState["whileSignedOut"]> | undefined;
   #sessionRequested = false;
   #denied = false;
-  #takeoverPending = false;
 
   public constructor(
     helper: Pick<ClientHelperProcess, "loginAgent" | "wasStopped">,
@@ -47,10 +47,6 @@ export class MacLoginAgent implements LoginAgent {
     return this.#denied;
   }
 
-  public get takeoverPending(): boolean {
-    return this.#takeoverPending;
-  }
-
   public onActive(refresh: () => void): () => void {
     app.on("did-become-active", refresh);
     return () => {
@@ -58,22 +54,20 @@ export class MacLoginAgent implements LoginAgent {
     };
   }
 
-  public async recheckTakeover(canStart: () => boolean): Promise<void> {
-    await this.#schedule("recheck", canStart);
+  public async recheckTakeover(canStart: () => boolean): Promise<boolean> {
+    return (await this.#schedule("recheck", canStart)) === "takeover";
   }
 
   public async observe(canStart: () => boolean): Promise<void> {
     await this.#schedule("observe", canStart);
   }
 
-  public start(canStart: () => boolean): Promise<StartedService | undefined> {
-    return this.#schedule("start", canStart);
+  public async start(canStart: () => boolean): Promise<StartedService | undefined> {
+    const started = await this.#schedule("start", canStart);
+    return started === "takeover" ? undefined : started;
   }
 
-  #schedule(
-    operation: LoginOperation,
-    canStart: () => boolean,
-  ): Promise<StartedService | undefined> {
+  #schedule(operation: LoginOperation, canStart: () => boolean): Promise<LoginResult> {
     const next = this.#serial.then(() => this.#apply(operation, canStart));
     this.#serial = next.then(
       () => undefined,
@@ -82,25 +76,23 @@ export class MacLoginAgent implements LoginAgent {
     return next;
   }
 
-  async #apply(
-    operation: LoginOperation,
-    canStart: () => boolean,
-  ): Promise<StartedService | undefined> {
-    if (operation === "recheck" && !this.#takeoverPending) return;
+  async #apply(operation: LoginOperation, canStart: () => boolean): Promise<LoginResult> {
+    if (operation === "recheck" && (!this.#openForPerson() || !canStart())) return;
     const start = operation === "start";
     const session = start && this.#sessionRequested;
     if (operation !== "recheck") this.#sessionRequested = false;
     const inspect = operation === "observe" || session;
     const state = await this.#helper.loginAgent(inspect ? "inspect" : "prepare");
-    if (!state?.commandLine) this.#takeoverPending = false;
     if (!state) return;
     try {
-      // A system service or another registration may have replaced the agent
-      // while the link was down. Never carry its pending restart to that owner.
+      // A retry or reopened link may be the first contact with a CLI agent.
+      // Read only the current registration. Never register or launch on this path.
       if (operation === "recheck") {
-        this.#takeoverPending =
-          state.commandLine && state.running && !state.disabled && (await this.#mayStart(canStart));
-        return;
+        if (!state.commandLine || !state.running || state.disabled || this.#denied) return;
+        await buildIdentity(this.#program);
+        if (!(await this.#mayStart(canStart))) return;
+        await this.#requireAgent();
+        return "takeover";
       }
       const previous = this.#setting;
       if (state.whileSignedOut !== null) this.#setting = state.whileSignedOut;
@@ -108,7 +100,6 @@ export class MacLoginAgent implements LoginAgent {
       const installed =
         state.whileSignedOut === "on" || state.whileSignedOut === "turnedOffInLoginItems";
       if (installed) {
-        this.#takeoverPending = false;
         const current = status();
         if (current === "enabled" || current === "requires-approval") unregister();
         await this.#consent(false);
@@ -141,19 +132,12 @@ export class MacLoginAgent implements LoginAgent {
       if (!start && !state.commandLine && !removed) return;
       if (!this.#openForPerson() || !(await this.#mayStart(canStart))) return;
       // A lost socket alone does not prove that unregistering is safe.
-      if (state.running && !state.commandLine) return;
+      if (state.running) return;
       const build = await buildIdentity(this.#program);
       if (!(await this.#mayStart(canStart))) return;
       if (state.commandLine) {
-        const next = status();
-        if (next === "not-found") throw new Error("The app’s login agent is missing.");
-        if (next === "requires-approval") return await this.#refuse();
-        // Bootout stops the service. Leave a live agent to the supervisor's
-        // idle restart, then select the registration again on the next start.
-        this.#takeoverPending = true;
-        if (state.running) return;
+        await this.#requireAgent();
         await this.#helper.loginAgent("retire");
-        this.#takeoverPending = false;
         if (!(await this.#mayStart(canStart))) return;
       }
       let current = status();
@@ -183,13 +167,18 @@ export class MacLoginAgent implements LoginAgent {
     }
   }
 
+  async #requireAgent(): Promise<void> {
+    const next = status();
+    if (next === "not-found") throw new Error("The app’s login agent is missing.");
+    if (next === "requires-approval") return this.#refuse();
+  }
+
   async #refuse(): Promise<never> {
     await this.#consent(true);
     throw new Error(DAEMON_LOGIN_ITEMS_DISABLED);
   }
 
   async #consent(denied: boolean): Promise<void> {
-    if (denied) this.#takeoverPending = false;
     this.#denied = denied;
     await this.#helper.loginAgent(denied ? "denied" : "allowed");
   }
