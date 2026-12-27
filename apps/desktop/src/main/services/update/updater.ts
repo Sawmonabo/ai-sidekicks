@@ -39,6 +39,7 @@ export class AppUpdates {
   readonly #userData = app.getPath("userData");
   #record: UpdateRecord | undefined;
   #recovering = false;
+  #stopRecoveryWatch: (() => void) | undefined;
   #pending: string | undefined;
   #state: UpdateState = { status: "idle" };
   #feed: AppUpdater | undefined;
@@ -201,6 +202,8 @@ export class AppUpdates {
   }
 
   async #finishInstall(record: UpdateRecord, desktop: DesktopInstall): Promise<void> {
+    this.#stopRecoveryWatch?.();
+    this.#stopRecoveryWatch = undefined;
     try {
       if (this.#feed) this.#show({ status: "restarting" });
       this.#record = await finishInstall(record, desktop, this.#options.system);
@@ -221,6 +224,16 @@ export class AppUpdates {
         message: describeFailure(failure),
       });
       this.#show({ status: "error", step: "restart" });
+      // Retry in the service cover starts the supervisor directly. Settle this
+      // same install when its verified link opens, without requesting a start.
+      if (
+        app.getVersion() === record.latest.version &&
+        desktop.link.state.connection.kind !== "connected"
+      ) {
+        this.#stopRecoveryWatch = desktop.link.subscribe(({ connection }) => {
+          if (connection.kind === "connected") void this.#finishInstall(record, desktop);
+        });
+      }
     }
   }
 

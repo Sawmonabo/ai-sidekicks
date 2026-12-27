@@ -56,7 +56,7 @@ import {
 import type { ChildWindowOpener } from "./navigation.js";
 import { applyWindowMode, bringWindowForward, type RevealState } from "./reveal.js";
 import { WindowActions, type WindowCommand } from "./actions.js";
-import { saveDocument, prepareDocuments, pauseEditing } from "./saving.js";
+import { saveDocument, WindowHandoff, pauseEditing } from "./saving.js";
 import { reportLoadFailure } from "./load-failure/recovery.js";
 
 /** What the registry is built over. */
@@ -110,6 +110,7 @@ export class OpenWindows {
   #overlay: { icon: NativeImage | null; description: string } | undefined;
   /** Windows whose document is gone or going, closing while a new console document reopens them. */
   readonly #closingWithTheirDocument = new Set<OpenWindow>();
+  readonly #handoff = new WindowHandoff();
   readonly #crashes = new RendererCrashes();
   /** The hidden window, which holds the console document; `undefined` until start has built it. */
   #hiddenWindow: RendererWindow | undefined;
@@ -204,7 +205,7 @@ export class OpenWindows {
     // window goes, which a quit already under way does not need asked again.
     app.on("window-all-closed", () => undefined);
     app.on("activate", () => {
-      if (!this.#isQuitting && this.#windows.length === 0) {
+      if (!this.#closing && this.#windows.length === 0) {
         this.#reopenWindowUsedLast();
       }
     });
@@ -231,10 +232,7 @@ export class OpenWindows {
     hiddenWindow.baseWindow.close();
   }
 
-  /**
-   * Keeps the menu-bar icon for the app's life. A click on it shows the window used last, as
-   * a second launch does, and reopens it where it was when none is open.
-   */
+  /** Keep the menu-bar icon for the app’s life and reopen the last window on a click. */
   public installMenuBarIcon(menuBarIcon: Pick<Tray, "on">): void {
     this.#menuBarIcon = menuBarIcon;
     this.#menuBarIcon.on("click", () => {
@@ -242,10 +240,7 @@ export class OpenWindows {
     });
   }
 
-  /**
-   * The window a person sees with `windowId`, the frame name it was opened under, or `undefined`
-   * when none is open.
-   */
+  /** Find an open window by its frame name. */
   public windowWithId(windowId: string): BaseWindow | undefined {
     return this.#windows.find((openWindow) => openWindow.windowId === windowId)?.rendererWindow
       .baseWindow;
@@ -270,10 +265,7 @@ export class OpenWindows {
     this.#defaultSizes = sizes;
   }
 
-  /**
-   * Hands the console document the machine's region and clock after a change, and every console
-   * document loaded later too, since a reload or a rebuilt window starts from start's switches.
-   */
+  /** Forward the latest navigation when the console begins listening. */
   public announceMachineClock(clock: MachineClock): void {
     this.#machineClock = clock;
     this.#sendToConsoleDocument(MACHINE_CLOCK_CHANNEL, clock);
@@ -291,7 +283,7 @@ export class OpenWindows {
    * where the request opens is the console document's call. During a quit nothing opens.
    */
   public requestNavigation(request: NavigationRequest): void {
-    if (this.#isQuitting || this.#quitPending?.()) return;
+    if (this.#closing) return;
     this.#heldNavigationRequest = request;
     const hiddenWindow = this.#hiddenWindow;
     if (hiddenWindow === undefined) {
@@ -320,10 +312,13 @@ export class OpenWindows {
     return held;
   }
 
+  get #closing(): boolean {
+    return this.#isQuitting || this.#handoff.held || this.#quitPending?.() === true;
+  }
+
   get #canDeliver(): boolean {
     return (
-      !this.#isQuitting &&
-      !this.#quitPending?.() &&
+      !this.#closing &&
       !this.#isRecoveryPending &&
       !this.#isConsoleDocumentBeingReplaced &&
       !(import.meta.env.DEV && this.#pendingReload)
@@ -365,7 +360,7 @@ export class OpenWindows {
     // A quit, another navigation or crash recovery can take over while saves finish.
     const canReload = (): boolean =>
       this.#hiddenWindow === hidden &&
-      !this.#isQuitting &&
+      !this.#closing &&
       !this.#isRecoveryPending &&
       !this.#isConsoleDocumentBeingReplaced &&
       !this.#closingWithTheirDocument.has(child) &&
@@ -402,7 +397,7 @@ export class OpenWindows {
 
   /** File > New window can also reopen the app after its load-failure page was closed. */
   public requestWindowAction(action: WindowCommand): void {
-    if (this.#isQuitting || this.#quitPending?.()) return;
+    if (this.#closing) return;
     if (action === "new" && !this.#hiddenWindow) this.#rebuildHiddenWindow();
     this.windowActions.deliver(action);
   }
@@ -414,7 +409,9 @@ export class OpenWindows {
     waitMs: number,
     carry: () => Promise<void>,
   ): Promise<() => void> {
-    return prepareDocuments(
+    if (this.#handoff.held || (import.meta.env.DEV && this.#pendingReload))
+      return Promise.reject(new Error("The desktop is already closing or reloading."));
+    return this.#handoff.prepare(
       this.#windows,
       () => (this.windowActions.ready ? this.#hiddenWindow?.view.webContents : undefined),
       signal,
@@ -429,12 +426,9 @@ export class OpenWindows {
     return this.#hiddenWindow !== undefined && this.#hiddenWindow.view.webContents === webContents;
   }
 
-  /**
-   * A second launch carrying no link, or a menu-bar icon click: the window used last comes forward,
-   * or, with none open, the console document opens it again. During a quit nothing opens.
-   */
+  /** On a second launch or menu-bar click, raise or reopen the last window. */
   public showWindowUsedLast(): void {
-    if (this.#isQuitting) {
+    if (this.#closing) {
       return;
     }
     const lastUsed = this.#windows[0];
@@ -457,11 +451,7 @@ export class OpenWindows {
     }
   }
 
-  /**
-   * The hidden window again, with start's switches and the console window used last now, its load
-   * a safe start or not as `reload` says; nothing before start has built it. The old hidden window
-   * closes once the new one is built.
-   */
+  /** Rebuild the hidden window with the original switches before closing the old one. */
   #rebuildHiddenWindow(reload: RendererReload = "restore"): void {
     if (this.#hiddenWindowArguments === undefined) {
       return;
@@ -616,8 +606,12 @@ export class OpenWindows {
   /** Main's answer to the console document's `window.open` under one frame name. */
   #openChildWindow: ChildWindowOpener = (frameName, inactive = false) => {
     const placeKey = placeKeyForFrameName(frameName);
-    if (placeKey === undefined) return undefined;
+    if (placeKey === undefined || this.#closing) return undefined;
     return (handedWebContents) => {
+      if (this.#closing) {
+        handedWebContents.close();
+        return handedWebContents;
+      }
       const passive = inactive && paneKindOfPlaceKey(placeKey) !== undefined;
       const frame = this.#frameFor(placeKey, passive);
       const rendererWindow = adoptRendererChild(frame, handedWebContents);
@@ -627,10 +621,7 @@ export class OpenWindows {
     };
   };
 
-  /**
-   * The frame a window under `placeKey` opens in: its kept place on screen, or, with none, centered
-   * or cascaded off the window used last.
-   */
+  /** Use the saved bounds or open centered or cascaded from the last window. */
   #frameFor(placeKey: string, passive: boolean): WindowFrame {
     const place = this.#places.get(placeKey);
     return {
