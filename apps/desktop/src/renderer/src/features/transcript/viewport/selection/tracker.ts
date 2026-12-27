@@ -16,8 +16,8 @@
 //   - A clamped end is the record's own end to the reader: a drag, a shift-click or a shift-press
 //     that extends the browser's selection from it keeps the record's end. A shift-press that
 //     would move a clamped end draws that end's row first and moves the end from where it is.
-//   - A change the reader makes that leaves a caret (a click on text or empty space, focus moving
-//     into a text field) clears the record, as it clears the browser's own selection.
+//   - A caret clears the record except in the same view's message box. There Copy still needs
+//     the selected rows, but rewriting the browser's selection would steal the caret.
 //   - Select All with focus in the log selects the whole conversation, its start to its end, held
 //     nowhere and written clamped: the browser's own would select only the rows drawn.
 //   - Text arriving in a row the browser's selection ends in replaces the text node an end sits
@@ -97,6 +97,7 @@ export class ViewportSelectionTracker {
   #scrollContainer: HTMLElement | undefined;
   #listening: AbortController | undefined;
   #selection: RowSelection | undefined;
+  #heldForCopy: HTMLTextAreaElement | undefined;
   /** The end of the record the browser's anchor stands for: where the reader started it. */
   #anchorSide: RecordSide = "start";
   /** The ends the reader put outside the scroller, where the browser's selection keeps them. */
@@ -302,7 +303,20 @@ export class ViewportSelectionTracker {
 
   /** The reader's selection as recorded, or `undefined` when there is none in this viewport. */
   public get selection(): RowSelection | undefined {
+    const line = this.#heldForCopy;
+    if (line && line.ownerDocument.activeElement !== line) return undefined;
     return this.#selection;
+  }
+
+  /** Keep the original ends available to Copy until the person edits or leaves the draft. */
+  public holdForDraftCopy(line: HTMLTextAreaElement | undefined): void {
+    if (line && this.#selection) {
+      this.#heldForCopy = line;
+      this.#pendingExtension = undefined;
+      this.#publish(undefined);
+    } else if (this.#heldForCopy) {
+      this.#clearSelection();
+    }
   }
 
   /**
@@ -323,6 +337,13 @@ export class ViewportSelectionTracker {
     if (browserSelection === null || this.#isShown(browserSelection)) {
       return;
     }
+    if (
+      this.#heldForCopy &&
+      this.selection &&
+      (browserSelection.isCollapsed || !scrollContainer.contains(browserSelection.anchorNode))
+    )
+      return;
+    this.#heldForCopy = undefined;
     const recorded = this.#selection;
     const extended =
       recorded === undefined
@@ -518,6 +539,7 @@ export class ViewportSelectionTracker {
    * when an end now stands at a different drawn row, or none. Answers whether it wrote.
    */
   #writeRecord(options?: { readonly onlyWhenMoved: boolean }): boolean {
+    if (this.#heldForCopy) return false;
     const selection = this.#selection;
     const scrollContainer = this.#scrollContainer;
     const browserSelection = scrollContainer?.ownerDocument.getSelection() ?? null;
@@ -586,7 +608,7 @@ export class ViewportSelectionTracker {
    */
   #extendClampedEnd(event: KeyboardEvent): void {
     const selection = this.#selection;
-    if (selection === undefined || event.defaultPrevented) {
+    if (selection === undefined || this.#heldForCopy || event.defaultPrevented) {
       return;
     }
     const focusSide = otherSide(this.#anchorSide);
@@ -742,6 +764,7 @@ export class ViewportSelectionTracker {
 
   /** Drops the record and releases its rows. */
   #clearSelection(): void {
+    this.#heldForCopy = undefined;
     this.#selection = undefined;
     this.#anchorSide = "start";
     this.#outsidePoints = {};

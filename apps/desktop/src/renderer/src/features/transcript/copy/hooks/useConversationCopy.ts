@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { hasSelectedInputText } from "#renderer/lib/editable-target.js";
+import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
+import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import type { ReadRound } from "#renderer/lib/reads/scope.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -212,6 +214,26 @@ export function useConversationCopy(source: ConversationCopySource): {
   const copies = useReadScope(selectionTracker, "clipboard");
   const settles = useReadScope(selectionTracker, "primary");
   const drafts = useReadScope(selectionTracker, "draft");
+  const view = useContext(ViewDismissalsContext);
+  useEffect(() => {
+    const root = view?.root.current;
+    if (!root) return;
+    const focus = (event: FocusEvent): void => {
+      if (!selectionTracker.selection) return;
+      const line = findComposerRenderers()?.draftLineIn(root);
+      if (line && event.target === line) selectionTracker.holdForDraftCopy(line);
+    };
+    const release = (): void => selectionTracker.holdForDraftCopy(undefined);
+    root.addEventListener("focusin", focus, true);
+    root.addEventListener("focusout", release, true);
+    root.addEventListener("input", release, true);
+    return () => {
+      root.removeEventListener("focusin", focus, true);
+      root.removeEventListener("focusout", release, true);
+      root.removeEventListener("input", release, true);
+      release();
+    };
+  }, [selectionTracker, view]);
   useEffect(
     () =>
       selectionTracker.subscribeToRecord(() => {

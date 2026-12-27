@@ -71,6 +71,8 @@ export interface DraftComposerProps
 
 /** What the composer feature fills the registry with. */
 export interface ComposerRenderers {
+  /** The message field of this view, never a search or question input. */
+  readonly draftLineIn: (region: HTMLElement) => HTMLTextAreaElement | null;
   /** Share approvals and questions across the session once its store opens. */
   readonly approvals: (props: {
     readonly bridge: PlatformBridge;

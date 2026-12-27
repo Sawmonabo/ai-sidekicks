@@ -16,6 +16,7 @@ import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuesti
 import { childControls } from "#renderer/registries/transcript/child.js";
 import { ChildControls } from "../steer/components/ChildControls.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
+import { draftLineIn } from "../draft-line/caret.js";
 import { sessionComposition } from "../hooks/useHeldDraft.js";
 import { goalCommand } from "../command-list/goal.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
@@ -46,6 +47,7 @@ export function registerComposerView(
     render: (props) => createElement(ChildControls, props),
   });
   registerComposer("composer", {
+    draftLineIn,
     approvals: QuestionProvider,
     convert: ConvertToProjectForm,
     pending: SessionPrompts,
