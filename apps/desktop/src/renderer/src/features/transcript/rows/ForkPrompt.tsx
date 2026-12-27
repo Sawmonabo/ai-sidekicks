@@ -7,7 +7,7 @@ import type {
   SessionForkPreviewResponse,
 } from "@ai-sidekicks/contracts/session/directory";
 import { RestoreCounts } from "#renderer/components/RestorePrompt/RestorePrompt.js";
-import { SKIP_REASON } from "#renderer/components/RestorePrompt/preview.js";
+import { skippedFileWords } from "#renderer/components/RestorePrompt/preview.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
@@ -95,8 +95,7 @@ export function ForkPrompt({
     }
     const result = reply.value;
     if (result.shape === "project") {
-      const skipped =
-        result.files?.skipped.map(({ path, reason }) => `${path} · ${SKIP_REASON[reason]}`) ?? [];
+      const skipped = result.files?.skipped.map(skippedFileWords) ?? [];
       if (result.failure !== undefined || skipped.length > 0) {
         setForkId(result.sessionId);
         setFailure(

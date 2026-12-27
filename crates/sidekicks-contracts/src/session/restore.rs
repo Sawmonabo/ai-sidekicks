@@ -9,6 +9,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::{IntoStaticStr, VariantArray};
 
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::AgentTreeMember;
@@ -26,11 +27,18 @@ use crate::run::queue::{
 };
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{NonEmptyText, branded_text};
+
+ts_constants! {
+    /// The explanation beside each file left in place by a fork or restore.
+    SESSION_RESTORE_SKIP_LABELS = SessionRestoreSkipReason::VARIANTS.iter()
+        .map(|&reason| (<&str>::from(reason), reason.label()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+}
 
 /// The longest snapshot id the daemon accepts, in code points.
 pub const SNAPSHOT_ID_MAX_LEN: usize = 256;
@@ -162,8 +170,21 @@ impl From<SessionRestoreScope> for SessionRestoredScope {
 }
 
 /// Why a file is skipped rather than put back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
 pub enum SessionRestoreSkipReason {
     /// The path is a symbolic link.
     SymbolicLink,
@@ -187,6 +208,24 @@ pub enum SessionRestoreSkipReason {
     ChangedSinceCapture,
     /// Git still has unresolved merge stages for this path.
     Unmerged,
+}
+
+impl SessionRestoreSkipReason {
+    /// Why the restore or fork left this file alone.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SymbolicLink => "symbolic link",
+            Self::HardLink => "hard link",
+            Self::NotARegularFile => "not a regular file",
+            Self::DirectoryMoved => "folder moved",
+            Self::TooLarge => "too large to keep",
+            Self::NoPlaceOnVolume => "no storage location outside the checkout on this volume",
+            Self::BranchMovedByCommand => "a Git command moved the branch",
+            Self::AlsoChanged => "also changed by another session",
+            Self::ChangedSinceCapture => "changed since capture or couldn’t be verified",
+            Self::Unmerged => "unresolved merge conflict",
+        }
+    }
 }
 
 /// A file an undo leaves as it is, and why. A skip is always named and never stops the undo.
@@ -780,6 +819,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionRestoreOutcome>(),
         Definition::read::<SessionRestoreCompletedPayload>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[&SESSION_RESTORE_METHOD_DESCRIPTORS],
 };

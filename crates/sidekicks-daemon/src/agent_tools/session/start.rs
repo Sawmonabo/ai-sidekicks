@@ -23,7 +23,6 @@ use sidekicks_contracts::session::directory::{
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::start::StartSettings;
-use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
@@ -535,22 +534,7 @@ fn copy_for_prompt(
     let mut body = String::new();
     let mut counts = BTreeMap::new();
     for file in skipped {
-        let reason = match file.reason {
-            SessionRestoreSkipReason::SymbolicLink => "symbolic link",
-            SessionRestoreSkipReason::HardLink => "hard link",
-            SessionRestoreSkipReason::NotARegularFile => "not a regular file",
-            SessionRestoreSkipReason::DirectoryMoved => "folder moved",
-            SessionRestoreSkipReason::TooLarge => "too large to keep",
-            SessionRestoreSkipReason::NoPlaceOnVolume => {
-                "no storage location outside the checkout on this volume"
-            }
-            SessionRestoreSkipReason::BranchMovedByCommand => "a Git command moved the branch",
-            SessionRestoreSkipReason::AlsoChanged => "also changed by another session",
-            SessionRestoreSkipReason::ChangedSinceCapture => {
-                "changed since capture or couldn’t be verified"
-            }
-            SessionRestoreSkipReason::Unmerged => "unresolved merge conflict",
-        };
+        let reason = file.reason.label();
         *counts.entry(reason).or_insert(0_usize) += 1;
         if body.len() <= body_limit {
             writeln!(body, "Skipped {:?} · {reason}", file.path.as_str())

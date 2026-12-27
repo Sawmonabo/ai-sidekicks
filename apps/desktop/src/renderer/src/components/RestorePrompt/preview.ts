@@ -1,7 +1,8 @@
-import type {
-  SessionRestorePreviewResponse,
-  SessionRestoreSkipReason,
-  SessionRestoreStops,
+import {
+  SESSION_RESTORE_SKIP_LABELS,
+  type SessionRestorePreviewResponse,
+  type SessionRestoreSkippedFile,
+  type SessionRestoreStops,
 } from "@ai-sidekicks/contracts/session/restore";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 
@@ -13,7 +14,7 @@ export function previewWords(preview: SessionRestorePreviewResponse): {
 } {
   const { fileCount, lineCount, skipped, uncoveredWork } = preview;
   const counts: string[] = [];
-  const details = skipped.map(({ path, reason }) => `${path} · ${SKIP_REASON[reason]}`);
+  const details = skipped.map(skippedFileWords);
   const quiet: string[] = [];
   if (fileCount > 0) {
     counts.push(`Put back ${quantity(fileCount, "file")}`, quantity(lineCount, "line"));
@@ -100,16 +101,7 @@ export function stopWords(
   return `${grouped ? "stops" : "Stops"} ${parts.join(" · ")}`;
 }
 
-/** Explanation beside a path the service left alone. */
-export const SKIP_REASON: Readonly<Record<SessionRestoreSkipReason, string>> = {
-  symbolicLink: "symbolic link",
-  hardLink: "hard link",
-  notARegularFile: "not a regular file",
-  directoryMoved: "folder moved",
-  tooLarge: "too large to keep",
-  noPlaceOnVolume: "no storage location outside the checkout on this volume",
-  branchMovedByCommand: "a Git command moved the branch",
-  alsoChanged: "also changed by another session",
-  changedSinceCapture: "changed since capture or couldn’t be verified",
-  unmerged: "unresolved merge conflict",
-};
+/** One line shared by the preview and the completed fork. */
+export function skippedFileWords({ path, reason }: SessionRestoreSkippedFile): string {
+  return `${path} · ${SESSION_RESTORE_SKIP_LABELS[reason]}`;
+}
