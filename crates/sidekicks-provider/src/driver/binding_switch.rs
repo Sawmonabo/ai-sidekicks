@@ -117,9 +117,9 @@ pub async fn check_binding_switch(
         }
         if let Some(row) = if is_larger_window { larger } else { standard } {
             context_window = row.context_window;
-            // A hand-over starts a conversation. Effort commands may name a model
-            // and a different picker row can still address the same native model.
-            if !is_provider_moved && toggle.is_none() && target.model_id.is_some() {
+            // An effort command can also select another model. Compare native IDs
+            // so changing only the effort, alias or window preserves permissions.
+            if !is_provider_moved && target.model_id.is_some() {
                 let previous = find_provider_model_row(
                     &rows,
                     current.model_id.as_str(),
