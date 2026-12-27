@@ -36,9 +36,10 @@ use crate::permission_level::{
 use crate::service::hook_listing::HookAdmission;
 use crate::session::errors::CodexError;
 use crate::session::helper_roles::CodexHelperRole;
-use crate::tools::{CODEX_COMMAND_TOOL, CODEX_WEB_SEARCH_TOOL, CodexBuiltInAccess};
+use crate::tools::{CODEX_COMMAND_TOOL, CODEX_WEB_SEARCH_TOOL};
 
 pub(crate) mod hook_rows;
+mod instructions;
 pub(crate) mod memories;
 pub(crate) mod tool_servers;
 
@@ -283,12 +284,12 @@ pub(crate) fn compose_codex_thread_start_params(
     token_limit: Option<u64>,
     mcp_servers: Map<String, Value>,
     environment_id: &str,
-    is_legacy_memories_key_set: bool,
+    loaded: &CodexLoadedServers,
 ) -> ThreadStartParams {
     let members = compose_thread_members(
         settings,
         mcp_servers,
-        is_legacy_memories_key_set,
+        loaded,
         ThreadOpening::Start { model, token_limit },
     );
     ThreadStartParams {
@@ -315,15 +316,11 @@ pub(crate) fn compose_codex_thread_start_params(
 pub(crate) fn compose_codex_thread_resume_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
-    is_legacy_memories_key_set: bool,
+    loaded: &CodexLoadedServers,
     thread_id: String,
 ) -> ThreadResumeParams {
-    let members = compose_thread_members(
-        settings,
-        mcp_servers,
-        is_legacy_memories_key_set,
-        ThreadOpening::ResumeOrFork,
-    );
+    let members =
+        compose_thread_members(settings, mcp_servers, loaded, ThreadOpening::ResumeOrFork);
     ThreadResumeParams {
         thread_id,
         cwd: Some(members.cwd),
@@ -379,15 +376,11 @@ pub(crate) fn compose_codex_bare_thread_resume_params(thread_id: String) -> Thre
 pub(crate) fn compose_codex_thread_fork_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
-    is_legacy_memories_key_set: bool,
+    loaded: &CodexLoadedServers,
     thread_id: String,
 ) -> ThreadForkParams {
-    let members = compose_thread_members(
-        settings,
-        mcp_servers,
-        is_legacy_memories_key_set,
-        ThreadOpening::ResumeOrFork,
-    );
+    let members =
+        compose_thread_members(settings, mcp_servers, loaded, ThreadOpening::ResumeOrFork);
     ThreadForkParams {
         thread_id,
         cwd: Some(members.cwd),
@@ -584,7 +577,7 @@ impl From<CodexApprovalsReviewer> for ApprovalsReviewer {
 fn compose_thread_members(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
-    is_legacy_memories_key_set: bool,
+    loaded: &CodexLoadedServers,
     opening: ThreadOpening<'_>,
 ) -> CodexThreadMembers {
     let level_settings = compose_codex_level_settings(settings.level, &settings.profile_folders);
@@ -598,7 +591,8 @@ fn compose_thread_members(
             settings.thread_effort(),
         ),
     };
-    let mut config = compose_thread_config(settings, mcp_servers, is_legacy_memories_key_set);
+    let mut config =
+        compose_thread_config(settings, mcp_servers, loaded.is_legacy_memories_key_set());
     if let Some(limit) = token_limit {
         config.insert("model_auto_compact_token_limit".to_owned(), json!(limit));
     }
@@ -613,22 +607,9 @@ fn compose_thread_members(
         approval_policy: level_settings.approval_policy.into(),
         approvals_reviewer: level_settings.approvals_reviewer.into(),
         base_instructions: settings.base_instructions.clone(),
-        developer_instructions: settings.note_instructions(
-            settings
-                .agent_settings
-                .as_ref()
-                .and_then(agent_instructions),
-        ),
+        developer_instructions: settings.developer_instructions(loaded),
         config,
     }
-}
-
-// Codex keeps the patch tool's schema even when its calls are refused by the pre-tool hook.
-fn agent_instructions(agent: &AgentSettings) -> Option<String> {
-    let mut instructions = agent.instructions().into_owned();
-    CodexBuiltInAccess::from_list(|name| agent.allows_tool(name))
-        .add_to_instructions(&mut instructions);
-    (!instructions.is_empty()).then_some(instructions)
 }
 
 // The `config` a start, resume and fork carry. Dotted keys are Codex's own paths into its config.
@@ -784,6 +765,7 @@ mod tests {
     };
     use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
     use crate::lifecycle::naming::REASONING_EFFORT_KEY;
+    use crate::mcp::session_table::CodexLoadedServers;
     use crate::model_windows::CodexModelWindow;
     use crate::session::test_fixture::test_thread_settings;
 
@@ -820,6 +802,7 @@ mod tests {
             .expect("the window is known")
             .token_limit;
         let thread_id = "thread".to_owned();
+        let loaded = CodexLoadedServers::default();
 
         let configs = [
             compose_codex_thread_start_params(
@@ -828,12 +811,12 @@ mod tests {
                 settings.compaction.token_limit,
                 Map::new(),
                 CODEX_RELAY_ENVIRONMENT_ID,
-                false,
+                &loaded,
             )
             .config,
-            compose_codex_thread_resume_params(&settings, Map::new(), false, thread_id.clone())
+            compose_codex_thread_resume_params(&settings, Map::new(), &loaded, thread_id.clone())
                 .config,
-            compose_codex_thread_fork_params(&settings, Map::new(), false, thread_id).config,
+            compose_codex_thread_fork_params(&settings, Map::new(), &loaded, thread_id).config,
         ];
 
         for config in configs {

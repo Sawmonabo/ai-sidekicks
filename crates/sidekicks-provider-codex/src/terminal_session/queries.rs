@@ -313,7 +313,9 @@ async fn fork_terminal(
     let reply = send_with_stale_name_resend(
         connection,
         worktree,
-        CodexServerRead::UntrustedCopy,
+        CodexServerRead::UntrustedCopy {
+            has_override: false,
+        },
         move |loaded| async move {
             let mut overrides = compose_lockdown_overrides(&[]);
             overrides.retain(|(key, _)| {

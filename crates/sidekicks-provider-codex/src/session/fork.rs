@@ -408,7 +408,7 @@ async fn request_codex_fork(
                 let mut fork = compose_codex_thread_fork_params(
                     settings,
                     table,
-                    loaded.is_legacy_memories_key_set(),
+                    &loaded,
                     thread_id.to_owned(),
                 );
                 fork.exclude_turns = Some(true);

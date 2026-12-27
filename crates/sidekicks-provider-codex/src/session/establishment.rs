@@ -501,7 +501,7 @@ impl CodexSessionEstablishment {
                     compaction.token_limit,
                     table,
                     start_environment,
-                    loaded.is_legacy_memories_key_set(),
+                    &loaded,
                 );
                 set_codex_project_config(
                     &mut start.config,

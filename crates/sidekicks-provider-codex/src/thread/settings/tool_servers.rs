@@ -13,7 +13,7 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::agent_tools::{
-    SHELL_ANSWER_CHARACTERS, SHELL_READ, SHELL_RUN, SHELL_WAIT,
+    AgentToolInstructions, SHELL_ANSWER_CHARACTERS, SHELL_READ, SHELL_RUN, SHELL_WAIT,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
@@ -76,6 +76,7 @@ pub(crate) struct CodexDaemonToolServers {
 struct Admission {
     names: Vec<&'static str>,
     daemon_only: bool,
+    session_instructions: Option<&'static str>,
 }
 
 /// The route's installed addresses and grants. Only its owner can replace them.
@@ -223,12 +224,13 @@ impl CodexDaemonToolServers {
     }
 
     /// Remember only the daemon entries the provider permitted. A retained grant
-    /// cannot be changed by a helper reopen or a read of another thread.
+    /// cannot be changed by a helper reopen or a read of another thread. Return the
+    /// conversation guidance only for the session callbacks on the surviving route.
     pub(crate) fn admit_entries(
         &self,
         table: &Map<String, Value>,
         retained: bool,
-    ) -> Result<(), CodexError> {
+    ) -> Result<Option<&'static str>, CodexError> {
         let names = DAEMON_TOOL_SERVER_NAMES
             .iter()
             .copied()
@@ -239,8 +241,17 @@ impl CodexDaemonToolServers {
                     == Some(&Value::Bool(true))
             })
             .collect::<Vec<_>>();
+        let session_instructions = if DESCRIPTOR.agent_tool_instructions
+            == AgentToolInstructions::OnConversation
+            && names.contains(&DAEMON_TOOL_SERVER_NAME)
+        {
+            self.route.session_instructions
+        } else {
+            None
+        };
         let accepted = Admission {
             names,
+            session_instructions,
             daemon_only: table.iter().all(|(name, server)| {
                 DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str())
                     || server.get(ENTRY_SWITCH_MEMBER) == Some(&Value::Bool(false))
@@ -251,7 +262,7 @@ impl CodexDaemonToolServers {
             return Err(changed_route());
         }
         *held = accepted;
-        Ok(())
+        Ok(session_instructions)
     }
 
     /// Compare the listener's keyed evidence, including transport, policy and alias.

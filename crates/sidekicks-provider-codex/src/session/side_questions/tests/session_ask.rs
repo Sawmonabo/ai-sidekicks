@@ -21,6 +21,7 @@ use crate::app_server_protocol::{THREAD_FORK_METHOD, THREAD_START_METHOD};
 use crate::config_read::permission_profiles::CODEX_READ_ONLY_PROFILE;
 use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
 use crate::lifecycle::naming::REASONING_EFFORT_KEY;
+use crate::mcp::session_table::CodexLoadedServers;
 use crate::permission_level::{CodexProfileFolders, CodexProfileId, compose_codex_profile_name};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::test_service::{
@@ -272,7 +273,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
                     settings.compaction.token_limit,
                     Map::new(),
                     CODEX_RELAY_ENVIRONMENT_ID,
-                    false,
+                    &CodexLoadedServers::default(),
                 ),
             )
             .await

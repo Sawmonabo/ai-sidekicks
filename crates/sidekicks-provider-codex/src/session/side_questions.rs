@@ -651,7 +651,9 @@ async fn request_copy_fork(
     settings.profile_folders.command_channel = None;
     let settings: &CodexThreadSettings = settings;
     let purpose = if is_project_untrusted {
-        CodexServerRead::UntrustedCopy
+        CodexServerRead::UntrustedCopy {
+            has_override: settings.has_copy_instructions(),
+        }
     } else {
         CodexServerRead::Disabled
     };
@@ -714,12 +716,7 @@ fn compose_copy_fork(
         // The copy switches every server off and starts none.
         sandbox_wrap: None,
     });
-    let mut fork = compose_codex_thread_fork_params(
-        settings,
-        mcp_servers,
-        loaded.is_legacy_memories_key_set(),
-        thread_id,
-    );
+    let mut fork = compose_codex_thread_fork_params(settings, mcp_servers, loaded, thread_id);
     fork.ephemeral = Some(true);
     fork.exclude_turns = Some(true);
     let (unload_key, unload_delay) = compose_own_thread_unload();

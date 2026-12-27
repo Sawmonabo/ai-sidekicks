@@ -43,8 +43,12 @@ pub(super) const APPS_KEY: &str = "apps";
 /// included, and the approval members each server carries in the service's config for no folder,
 /// where no project's own file joins. It lives in memory for that call alone and is written
 /// nowhere.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CodexLoadedServers {
+    /// Effective text for this request's folder, before conversation overrides.
+    pub(crate) developer_instructions: Option<String>,
+    /// Present only after this request admits the daemon's session entry.
+    pub(crate) session_instructions: Option<&'static str>,
     /// Model configured on the service that will take this request.
     pub(crate) model: Option<ProviderToken>,
     /// A currently disabled project layer can select another model at start.
@@ -69,6 +73,16 @@ pub(crate) struct CodexLoadedServers {
     pub(super) launch_revisions: BTreeMap<McpServerName, blake3::Hash>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
+}
+
+// The effective settings can contain private instructions and server credentials.
+impl std::fmt::Debug for CodexLoadedServers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CodexLoadedServers")
+            .field("server_count", &self.servers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Everything one call's `mcp_servers` table is composed from.

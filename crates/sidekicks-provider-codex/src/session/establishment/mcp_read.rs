@@ -17,7 +17,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObservedEntry};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
-use crate::config_read::read_codex_config;
+use crate::config_read::{CodexConfigLayerSource, read_codex_config, unreadable_config_reply};
 use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::compose_codex_sandbox_wrap;
 use crate::mcp::session_table::{
@@ -40,6 +40,8 @@ use crate::transport::connection::CodexAppServerConnection;
 /// How Codex's refusal of a call whose configuration it could not load begins.
 const CODEX_CONFIGURATION_LOAD_FAILURE: &str = "failed to load configuration:";
 
+const DEVELOPER_INSTRUCTIONS: &str = "developer_instructions";
+
 /// Codex's refusal of a server entry holding a member its transport does not take, for each of
 /// its two transports.
 const CODEX_TRANSPORT_MEMBER_REFUSALS: [&str; 2] = [
@@ -55,22 +57,42 @@ pub(crate) enum CodexServerRead {
     /// A copy or a subscription switches all servers off in the session's project.
     Disabled,
     /// Another session's question runs outside project trust, with all servers off.
-    UntrustedCopy,
+    UntrustedCopy {
+        /// A copy without an override inherits the provider's own home text.
+        has_override: bool,
+    },
 }
 
 /// The servers Codex loads for `worktree`, the conversation's folder, read on `connection`, the
 /// session's own service, with the approval values the service's config for no folder, which
 /// leaves every project's own file out, sets for them. A copy disabling every server needs
-/// the second read only if the project also sets connector approvals. Fails as either read fails.
+/// the second read only for connector approvals or to preserve the home's developer text
+/// when an untrusted question needs an override and the project could mask that text.
 pub(crate) async fn read_codex_loaded_servers(
     connection: &CodexAppServerConnection,
     worktree: &Path,
     purpose: CodexServerRead,
 ) -> Result<CodexLoadedServers, CodexError> {
-    let trusts_project = purpose != CodexServerRead::UntrustedCopy;
-    let read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
+    let trusts_project = !matches!(purpose, CodexServerRead::UntrustedCopy { .. });
+    let mut read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
     let with_plugins = read.config["features"]["plugins"] != Value::Bool(false);
+    let copy_override = matches!(
+        purpose,
+        CodexServerRead::UntrustedCopy { has_override: true }
+    );
+    let needs_home_text = copy_override
+        && !read.config[DEVELOPER_INSTRUCTIONS].is_null()
+        && read
+            .origins
+            .get(DEVELOPER_INSTRUCTIONS)
+            .is_none_or(|origin| origin.name.kind != CodexConfigLayerSource::USER_KIND);
+    let instructions = if trusts_project || (copy_override && !needs_home_text) {
+        take_developer_instructions(&mut read.config)?
+    } else {
+        None
+    };
     let mut loaded = CodexLoadedServers::of_read(read);
+    loaded.developer_instructions = instructions;
     if purpose != CodexServerRead::Session {
         loaded.disable_apps();
     } else if with_plugins {
@@ -82,11 +104,22 @@ pub(crate) async fn read_codex_loaded_servers(
             Err(_) => tracing::warn!("Codex could not list installed plugins"),
         }
     }
-    if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() {
+    if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() && !needs_home_text
+    {
         return Ok(loaded);
     }
-    let without_project = read_codex_config::<Value>(connection, None, false).await?;
+    let mut without_project = read_codex_config::<Value>(connection, None, false).await?;
+    if needs_home_text {
+        loaded.developer_instructions = take_developer_instructions(&mut without_project.config)?;
+    }
     Ok(loaded.with_home_approvals(&without_project.config))
+}
+
+fn take_developer_instructions(config: &mut Value) -> Result<Option<String>, CodexError> {
+    let Some(text) = config.get_mut(DEVELOPER_INSTRUCTIONS) else {
+        return Ok(None);
+    };
+    serde_json::from_value(text.take()).map_err(|_| unreadable_config_reply())
 }
 
 /// The service, payer and primary connection for one conversation request.
@@ -411,9 +444,10 @@ pub(crate) async fn compose_codex_call_table(
         &mut servers,
         retained,
     )?;
-    if let Some(opened) = opened {
-        opened.admit_entries(&servers, retained)?;
-    }
+    loaded.session_instructions = match opened {
+        Some(opened) => opened.admit_entries(&servers, retained)?,
+        None => None,
+    };
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
     let hooks = ThreadHooks::prepare(
         service,

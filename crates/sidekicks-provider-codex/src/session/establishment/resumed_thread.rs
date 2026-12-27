@@ -103,7 +103,7 @@ impl CodexSessionEstablishment {
                     let mut resume = compose_codex_thread_resume_params(
                         settings,
                         table,
-                        loaded.is_legacy_memories_key_set(),
+                        &loaded,
                         thread_id.to_owned(),
                     );
                     // On a cold resume a model override also disables restoration
@@ -217,7 +217,7 @@ pub(super) struct CodexResumedThread {
     pub(super) profile_fallback: Option<CodexProfileFallback>,
 }
 
-// Reopen an existing conversation without changing its model, role or instructions.
+// Preserve the role on a helper reopen. Only the lead gets its conversation overrides back.
 async fn compose_reopen_params(
     thread_id: &str,
     folders: &CodexProfileFolders,
@@ -336,6 +336,7 @@ impl CodexSessionRecord {
                     params.initial_turns_page = Some(page);
                     if thread_id == self.thread_id {
                         settings.apply_lead_access(params.config.get_or_insert_with(Map::new));
+                        params.developer_instructions = settings.developer_instructions(&loaded);
                     }
                     hooks.apply(&mut params.config);
                     let _payer = call.hold()?;

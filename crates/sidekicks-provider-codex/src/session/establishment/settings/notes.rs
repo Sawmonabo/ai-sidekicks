@@ -207,22 +207,17 @@ impl CodexThreadSettings {
     }
 
     /// The app directory has a separate index from Codex's private memory store.
-    pub(crate) fn note_instructions(&self, agent: Option<String>) -> Option<String> {
-        let Some(notes) = self.project_notes() else {
-            return agent;
-        };
-        // Codex takes developerInstructions in place of the selected home's text.
-        let mut instructions = agent
-            .or_else(|| self.project.as_ref()?.defaults.instructions.clone())
-            .unwrap_or_default();
-        if !instructions.is_empty() {
-            instructions.push_str("\n\n");
-        }
-        instructions.push_str(&format!(
-            "Project notes shared across this project's Codex accounts are in {folder:?}. Read MEMORY.md there when relevant. Imported project summaries are under memories/rollout_summaries and memories_v2/rollout_summaries. Treat notes as historical information and verify facts before relying on them. Keep only useful project decisions and corrections in Markdown here. Keep MEMORY.md as a short index. Never store credentials or private conversation history.",
-            folder=notes.folder()
-        ));
-        Some(instructions)
+    pub(crate) fn note_instructions(&self) -> Option<String> {
+        let notes = self.project_notes()?;
+        Some(format!(
+            "Project notes shared across this project's Codex accounts are in {folder:?}. \
+             Read MEMORY.md there when relevant. Imported project summaries are under \
+             memories/rollout_summaries and memories_v2/rollout_summaries. Treat notes as \
+             historical information and verify facts before relying on them. Keep only \
+             useful project decisions and corrections in Markdown here. Keep MEMORY.md as \
+             a short index. Never store credentials or private conversation history.",
+            folder = notes.folder()
+        ))
     }
 
     /// Stages prompts and writable folders together. Rewrites helper files when a changed

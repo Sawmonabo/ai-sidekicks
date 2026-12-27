@@ -31,7 +31,6 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(in crate::session) struct CodexMemorySwitchConfig {
     features: Option<MemoryFeatures>,
     memories: Option<MemoryKeys>,
-    developer_instructions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -51,8 +50,6 @@ struct MemoryKeys {
 pub(in crate::session) struct ProjectDefaults {
     /// Whether a conversation without an explicit preference can use notes.
     pub(in crate::session) enabled: bool,
-    /// A thread override replaces these instructions. Preserve them with the grant.
-    pub(in crate::session) instructions: Option<String>,
 }
 
 /// The three independent controls that can prevent the session choice from taking effect.
@@ -177,7 +174,6 @@ impl MemoryPolicy {
     ) -> ProjectDefaults {
         ProjectDefaults {
             enabled: self.enabled(config, None, self.feature(config, None, false)),
-            instructions: config.developer_instructions.clone(),
         }
     }
 

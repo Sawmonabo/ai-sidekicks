@@ -185,6 +185,9 @@ pub struct OpenedToolServerRoute {
     accepted: bool,
     /// This conversation's browser setting, advanced only between turns.
     pub browser: Option<Arc<BrowserToolSwitch>>,
+    /// Guidance for this spawn's admitted session callbacks. A driver that supplies it on
+    /// the conversation must first confirm that the session entry survived provider policy.
+    pub session_instructions: Option<&'static str>,
     /// Each server's entry.
     entries: Vec<ToolServerRouteEntry>,
     /// The listener's port and the admission table this conversation writes.
@@ -225,6 +228,7 @@ impl OpenedToolServerRoute {
             activate: None,
             accepted: true,
             browser: None,
+            session_instructions: None,
             registration: None,
             entries,
             _hold: hold,

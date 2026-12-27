@@ -9,11 +9,13 @@ use sidekicks_provider::port::tool_server_route::{
     FrontedToolServer, OpenedToolServerRoute, ToolServerOpening, ToolServerOwner, ToolServerRoute,
     ToolServerRouteEntry, ToolServerSpawn,
 };
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
-use crate::tools::group::AgentTool;
+use crate::tools::group::{AgentTool, ToolGroupLoading};
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
+use crate::tools::session;
 
 /// The header a spawn's secret travels in.
 const AUTHORIZATION_HEADER: &str = "Authorization";
@@ -33,6 +35,8 @@ pub struct AgentToolServerRoute {
     key: Arc<ToolServerSecretKey>,
     /// The bytes of the largest input schema the offered session tools list, plus the margin.
     schema_bound_bytes: usize,
+    /// The registered session tools on the up-front entry, excluding shell and bridge tools.
+    session_names: Vec<&'static str>,
 }
 
 impl AgentToolServerRoute {
@@ -62,11 +66,22 @@ impl AgentToolServerRoute {
             }))
             .max()
             .unwrap_or_default();
+        let session_names = session_tools
+            .iter()
+            .filter(|tool| tool.loading == ToolGroupLoading::UpFront)
+            .filter(|tool| {
+                session::TOOLS
+                    .iter()
+                    .any(|entry| entry.description == tool.description)
+            })
+            .map(|tool| tool.description.name)
+            .collect();
         Self {
             entries,
             port,
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
+            session_names,
         }
     }
 
@@ -130,6 +145,12 @@ impl ToolServerRoute for AgentToolServerRoute {
         opening: ToolServerOpening<'_>,
     ) -> Option<OpenedToolServerRoute> {
         let conversation = spawn.conversation;
+        let session_tools = server_names.contains(&DAEMON_TOOL_SERVER_NAME)
+            && spawn
+                .bridge
+                .callbacks
+                .iter()
+                .any(|name| self.session_names.contains(&name.as_str()));
         let key = Arc::new(self.key.for_agent(owner.agent_id));
         // A provider that shortens large schemas must leave the agent descriptions intact.
         let listing_bytes = spawn.bridge.agents.as_ref().map_or(0, |listing| {
@@ -175,6 +196,7 @@ impl ToolServerRoute for AgentToolServerRoute {
         let browser = guard.browser();
         let registration = self.registration(&guard, key);
         let mut opened = OpenedToolServerRoute::new(conversation, entries, Box::new(guard));
+        opened.session_instructions = session_tools.then_some(session::rules::SHARED_RULES);
         if let ToolServerOpening::Rejoin(previous) = opening
             && !opened.retain_listener(previous)
         {
