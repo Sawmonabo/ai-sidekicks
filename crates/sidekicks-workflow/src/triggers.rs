@@ -2,6 +2,7 @@
 //! Only committed writes move a cursor or install a new watcher.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,11 +158,17 @@ struct Armed {
     sessions: Arc<dyn SessionForWorkflow>,
     placement: WorkflowPlacement,
     chain_changes: Arc<Notify>,
-    schedule: Option<schedule::Schedule>,
-    watch: Option<files::Watch>,
-    filter: Option<events::Filter>,
+    source: Source,
     options: delivery::Options,
     retry: bool,
+}
+
+/// Only one source can drive an armed definition. Direct starts need no watcher or timer.
+enum Source {
+    Direct,
+    Schedule(schedule::Schedule),
+    Files(Box<files::Watch>),
+    Events(Arc<events::Filter>),
 }
 
 fn parameters<T: DeserializeOwned>(params: &JsonRecord) -> Result<T, String> {
@@ -351,7 +358,7 @@ impl Worker {
                 () = self.stop.cancelled() => break,
                 position = starts.ready_fire(), if !self.retry.head => {
                     if let Err(error) = self.release_start(position).await {
-                        tracing::error!(%error,"a paused trigger could not resume");
+                        tracing::error!(error = error.as_ref() as &(dyn Error + 'static), "a paused trigger could not resume");
                         self.retry.head = true;
                         self.retry.schedule();
                     }
@@ -440,7 +447,10 @@ impl Worker {
             Ok(definitions) => definitions,
             Err(error) => {
                 self.retry.schedule();
-                tracing::error!(%error,"could not recover enabled workflow triggers");
+                tracing::error!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "could not recover enabled workflow triggers"
+                );
                 return;
             }
         };
@@ -465,7 +475,7 @@ impl Worker {
                 continue;
             }
             if let Err(error) = self.arm(definition, true).await {
-                tracing::error!(%id,%error,"a workflow could not rearm");
+                tracing::error!(%id, error = &error as &(dyn Error + 'static), "a workflow could not rearm");
                 if matches!(error, HandlerError::Refused(_)) {
                     self.disable(id, version).await;
                 } else {
@@ -477,7 +487,10 @@ impl Worker {
         }
         self.reschedule();
         if let Err(error) = self.refresh_starts().await {
-            tracing::error!(%error, "could not recover workflow starts and pending questions");
+            tracing::error!(
+                error = &error as &(dyn Error + 'static),
+                "could not recover workflow starts and pending questions"
+            );
         }
     }
 
@@ -499,7 +512,7 @@ impl Worker {
             Err(error) => {
                 self.armed.remove(&id);
                 self.retry.schedule();
-                tracing::error!(%id,%error,"a workflow could not disarm");
+                tracing::error!(%id, error = &error as &(dyn Error + 'static), "a workflow could not disarm");
             }
         }
     }
@@ -573,7 +586,7 @@ impl Worker {
         if node.disabled == Some(true) || node.kind_version.get() != 1 {
             return Err(unarmable("This workflow has no trigger that can arm."));
         }
-        let options = delivery::Options::read(&node.params).map_err(unarmable)?;
+        let options: delivery::Options = parameters(&node.params).map_err(unarmable)?;
         let session = self
             .sessions
             .for_workflow(id, definition.name.clone(), options.project)
@@ -589,10 +602,7 @@ impl Worker {
         let placement = session.placement;
         // A watcher may outlive many fires. Do not retain a claim while it is armed.
         drop(session.create);
-        let mut schedule = None;
-        let mut watch = None;
-        let mut filter = None;
-        match definition.kind {
+        let source = match definition.kind {
             WorkflowTriggerKind::Schedule => {
                 if schedule::is_off(&node.params) {
                     return Err(unarmable("Set a schedule before enabling this workflow."));
@@ -610,35 +620,34 @@ impl Worker {
                             .map_err(unarmable)?,
                     );
                 }
-                schedule = Some(clock);
+                Source::Schedule(clock)
             }
-            WorkflowTriggerKind::FileWatch => {
-                watch = Some(
-                    files::Watch::start(
-                        &definition,
-                        self.changes.clone(),
-                        &self.services,
-                        &placement,
-                        recovering,
-                    )
-                    .await?,
-                );
-            }
-            WorkflowTriggerKind::SessionEvent | WorkflowTriggerKind::Error => {
-                filter = Some(events::Filter::read(&definition).map_err(unarmable)?);
-            }
+            WorkflowTriggerKind::FileWatch => Source::Files(Box::new(
+                files::Watch::start(
+                    &definition,
+                    self.changes.clone(),
+                    &self.services,
+                    &placement,
+                    recovering,
+                )
+                .await?,
+            )),
+            WorkflowTriggerKind::SessionEvent | WorkflowTriggerKind::Error => Source::Events(
+                Arc::new(events::Filter::read(&definition).map_err(unarmable)?),
+            ),
             WorkflowTriggerKind::Manual
             | WorkflowTriggerKind::Chat
             | WorkflowTriggerKind::Webhook
-            | WorkflowTriggerKind::SubWorkflow => {}
-        }
+            | WorkflowTriggerKind::SubWorkflow => Source::Direct,
+        };
         self.services
             .save_arm(&definition, existing)
             .await
             .map_err(HandlerError::Internal)?;
         if self.armed.get(&id).is_some_and(|previous| {
-            previous.schedule.is_some()
-                && (schedule.is_none() || previous.definition.node.id != node.id)
+            matches!(previous.source, Source::Schedule(_))
+                && (!matches!(source, Source::Schedule(_))
+                    || previous.definition.node.id != node.id)
         }) {
             self.withdraw(id);
         }
@@ -661,9 +670,7 @@ impl Worker {
                 sessions: Arc::clone(&self.sessions),
                 placement,
                 chain_changes: Arc::clone(&self.chains),
-                schedule,
-                watch,
-                filter,
+                source,
                 options,
                 retry: false,
             },
@@ -702,7 +709,10 @@ impl Worker {
             Ok(timer) => self.timer = Some((next, timer)),
             Err(error) => {
                 self.retry.schedule();
-                tracing::error!(%error,"the next workflow schedule could not be set");
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    "the next workflow schedule could not be set"
+                );
             }
         }
     }

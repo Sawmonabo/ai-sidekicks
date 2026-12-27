@@ -1,6 +1,8 @@
 //! A paused trigger commits the occurrence with its cursor. On release its run and removal
 //! commit together. Only the worker changes this part of the queue.
 
+use std::error::Error;
+
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
@@ -15,7 +17,7 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
 use super::delivery::Occurrence;
-use super::{Armed, TriggerServices, Worker, webhook};
+use super::{Armed, Source, TriggerServices, Worker, webhook};
 use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
 use crate::engine::start::WorkflowRunStartError;
@@ -107,7 +109,9 @@ impl Armed {
         let Some(queued) = &self.definition.waiting else {
             return Ok(());
         };
-        if self.watch.is_none() && services.running(self.definition.id).await?.is_some() {
+        if !matches!(self.source, Source::Files(_))
+            && services.running(self.definition.id).await?.is_some()
+        {
             return Ok(());
         }
         let pause = services.engine.starts.pending(None);
@@ -157,7 +161,7 @@ impl Armed {
             let statements = consume(Some(WorkflowWebhookFireOutcome::Started));
             match self.submit(services, fire, statements, None).await {
                 Ok(Some(_)) => {
-                    if self.schedule.is_some() {
+                    if matches!(self.source, Source::Schedule(_)) {
                         changes.schedule(
                             definition.id,
                             &definition.node.id,
@@ -175,7 +179,7 @@ impl Armed {
                     if !refused(&error) {
                         return Err(error);
                     }
-                    tracing::error!(%error,id=%definition.id,"a waiting workflow start was refused");
+                    tracing::error!(error = error.as_ref() as &(dyn Error + 'static), id = %definition.id, "a waiting workflow start was refused");
                 }
             }
         }

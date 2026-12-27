@@ -1,6 +1,7 @@
 //! Session event filters follow committed rows. The writer's callback only wakes the worker.
 //! Each trigger resumes after its own cursor, including after a restart.
 
+use std::error::Error;
 use std::sync::{Arc, LazyLock};
 
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use tokio::sync::{Notify, watch};
 
-use super::{Armed, Definition, TriggerServices, Worker, delivery::Occurrence};
+use super::{Armed, Definition, Source, TriggerServices, Worker, delivery::Occurrence};
 use crate::engine::ports::PortError;
 
 const PAGE: usize = 32;
@@ -258,17 +259,17 @@ impl TriggerServices {
 }
 
 impl Armed {
-    async fn page(&mut self, services: &TriggerServices) -> Result<bool, PortError> {
+    async fn page(
+        &mut self,
+        services: &TriggerServices,
+        filter: &Filter,
+    ) -> Result<bool, PortError> {
         let events = services.events(self.definition.cursor).await?;
         let full = events.len() == PAGE;
         let mut cursor = self.definition.cursor;
         for event in events {
             cursor = event.row;
-            let Some(fire) = self
-                .filter
-                .as_ref()
-                .and_then(|filter| filter.occurrence(self.definition.id, event))
-            else {
+            let Some(fire) = filter.occurrence(self.definition.id, event) else {
                 continue;
             };
             if let Err(error) = self.deliver(services, fire, None).await {
@@ -276,7 +277,7 @@ impl Armed {
                     // No cursor can pass an uncommitted occurrence.
                     return Err(error);
                 }
-                tracing::error!(id=%self.definition.id,%error,"a session event was refused");
+                tracing::error!(id = %self.definition.id, error = error.as_ref() as &(dyn Error + 'static), "a session event was refused");
             }
         }
         if cursor != self.definition.cursor {
@@ -303,17 +304,18 @@ impl Worker {
             if let Err(error) = armed.release_wait(&self.services).await {
                 armed.retry = true;
                 self.retry.schedule();
-                tracing::error!(id=%armed.definition.id,%error,"a waiting trigger could not start");
+                tracing::error!(id = %armed.definition.id, error = error.as_ref() as &(dyn Error + 'static), "a waiting trigger could not start");
             }
-            if armed.filter.is_some() {
-                match armed.page(&self.services).await {
+            if let Source::Events(filter) = &armed.source {
+                let filter = Arc::clone(filter);
+                match armed.page(&self.services, &filter).await {
                     Ok(true) => self.events.notify_one(),
                     Ok(false) => {}
                     Err(error) => {
                         armed.retry = true;
                         self.retry.schedule();
                         tracing::error!(
-                            id=%armed.definition.id,%error,
+                            id = %armed.definition.id, error = error.as_ref() as &(dyn Error + 'static),
                             "a workflow could not follow session events"
                         );
                     }

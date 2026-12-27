@@ -2,6 +2,7 @@
 //! and the daemon's async executor.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +26,7 @@ use tokio::time::Instant;
 
 use super::delivery::Occurrence;
 use super::paused::QueuedFire;
-use super::{Armed, Definition, RETRY_AFTER, TriggerServices, Worker, unarmable};
+use super::{Armed, Definition, RETRY_AFTER, Source, TriggerServices, Worker, unarmable};
 use crate::engine::WorkflowEngine;
 use crate::engine::files::FileObservation;
 use crate::engine::ports::PortError;
@@ -56,8 +57,14 @@ pub(super) struct Watch {
     events: Vec<Kind>,
     deadline: Option<Instant>,
     pending: BTreeMap<PathBuf, (Kind, FileObservation)>,
-    active: Option<AbortHandle>,
-    ready: Option<QueuedFire>,
+    batch: Batch,
+}
+
+/// Later changes accumulate in the watch while one comparison or queue write is outstanding.
+enum Batch {
+    Idle,
+    Comparing(AbortHandle),
+    Ready(Box<QueuedFire>),
 }
 
 /// The actual reader distinguishes even a re-enabled watch with identical settings.
@@ -133,7 +140,7 @@ impl Watch {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%id, %error, "a workflow file watch lost its connection");
+                        tracing::warn!(%id, error = &error as &(dyn Error + 'static), "a workflow file watch lost its connection");
                         let original = watch.root.clone();
                         drop(watch);
                         watch = loop {
@@ -142,7 +149,7 @@ impl Watch {
                                 Ok(next) if next.root == original => break next,
                                 Ok(_) => tracing::warn!(%id, "the watched directory changed"),
                                 Err(error) => tracing::warn!(
-                                    %id, %error, "the watched directory is unavailable"
+                                    %id, error = &error as &(dyn Error + 'static), "the watched directory is unavailable"
                                 ),
                             }
                         };
@@ -158,8 +165,7 @@ impl Watch {
             events,
             deadline: None,
             pending: BTreeMap::new(),
-            active: None,
-            ready: None,
+            batch: Batch::Idle,
         })
     }
 
@@ -204,17 +210,12 @@ impl Watch {
             }
         }
     }
-
-    fn deadline(&self) -> Option<Instant> {
-        self.deadline
-            .filter(|_| self.active.is_none() && self.ready.is_none())
-    }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.reader.abort();
-        if let Some(active) = self.active.take() {
+        if let Batch::Comparing(active) = &self.batch {
             active.abort();
         }
     }
@@ -268,7 +269,10 @@ async fn compare(
         match engine.file_chain(&observations).await {
             Ok(chain) => break chain,
             Err(error) => {
-                tracing::warn!(%error, "could not identify the workflow that changed a file");
+                tracing::warn!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "could not identify the workflow that changed a file"
+                );
                 tokio::time::sleep(RETRY_AFTER).await;
             }
         }
@@ -285,40 +289,53 @@ pub(super) async fn debounce(deadline: Option<Instant>) {
 }
 
 impl Armed {
+    fn file_deadline(&self) -> Option<Instant> {
+        match &self.source {
+            Source::Files(watch)
+                if matches!(watch.batch, Batch::Idle) && self.definition.waiting.is_none() =>
+            {
+                watch.deadline
+            }
+            _ => None,
+        }
+    }
+
     /// Keep the bounded batch until its queue write commits or this watch changes.
     pub(super) async fn stage_files(
         &mut self,
         services: &TriggerServices,
     ) -> Result<(), PortError> {
-        let Some(queued) = self.watch.as_ref().and_then(|watch| watch.ready.as_ref()) else {
+        let Source::Files(watch) = &self.source else {
+            return Ok(());
+        };
+        let Batch::Ready(queued) = &watch.batch else {
             return Ok(());
         };
         if queued.matches(self) {
             let fire = queued.fire.clone();
             self.deliver(services, fire, None).await?;
         }
-        self.watch
-            .as_mut()
-            .expect("the batch belongs to this watch")
-            .ready = None;
+        self.finish_batch(Batch::Idle);
         Ok(())
+    }
+
+    fn finish_batch(&mut self, batch: Batch) {
+        if let Source::Files(watch) = &mut self.source {
+            watch.batch = batch;
+        }
     }
 }
 
 impl Worker {
     /// The earliest end of a watched folder’s quiet period.
     pub(super) fn file_deadline(&self) -> Option<Instant> {
-        self.armed
-            .values()
-            .filter(|armed| armed.definition.waiting.is_none())
-            .filter_map(|armed| armed.watch.as_ref()?.deadline())
-            .min()
+        self.armed.values().filter_map(Armed::file_deadline).min()
     }
 
     /// Coalesces notifications from the watch that is still active.
     pub(super) fn observe(&mut self, change: Change) {
         if let Some(armed) = self.armed.get_mut(&change.id)
-            && let Some(watch) = &mut armed.watch
+            && let Source::Files(watch) = &mut armed.source
             && change.reader == watch.reader.id()
         {
             watch.observe(change.event, &self.services.engine);
@@ -327,18 +344,15 @@ impl Worker {
 
     /// Runs the potentially long checkout comparison separately from the serial trigger worker.
     pub(super) fn compare_paths(&mut self, tasks: &mut JoinSet<Comparison>) {
-        for watch in self
-            .armed
-            .values_mut()
-            .filter(|armed| armed.definition.waiting.is_none())
-            .filter_map(|armed| armed.watch.as_mut())
-        {
-            if watch
-                .deadline()
-                .is_some_and(|deadline| deadline <= Instant::now())
+        let now = Instant::now();
+        for armed in self.armed.values_mut() {
+            if armed
+                .file_deadline()
+                .is_some_and(|deadline| deadline <= now)
+                && let Source::Files(watch) = &mut armed.source
             {
                 watch.deadline = None;
-                watch.active = Some(tasks.spawn(compare(
+                watch.batch = Batch::Comparing(tasks.spawn(compare(
                     Arc::clone(&self.services.engine),
                     std::mem::take(&mut watch.pending),
                     watch.root.clone(),
@@ -355,28 +369,26 @@ impl Worker {
             Err(error) if error.is_cancelled() => return,
             Err(error) => (error.id(), Err(error.into())),
         };
-        let Some((id, armed)) = self.armed.iter_mut().find(|(_, armed)| {
-            armed
-                .watch
-                .as_ref()
-                .and_then(|watch| watch.active.as_ref())
-                .is_some_and(|active| active.id() == task)
-        }) else {
-            return;
-        };
-        let ready = match outcome {
-            Ok(Some(fire)) => {
-                self.events.notify_one();
-                Some(armed.queued(fire))
+        for (id, armed) in &mut self.armed {
+            let Source::Files(watch) = &armed.source else {
+                continue;
+            };
+            if !matches!(&watch.batch, Batch::Comparing(active) if active.id() == task) {
+                continue;
             }
-            Ok(None) => None,
-            Err(error) => {
-                tracing::error!(%id, %error, "a file batch could not be compared");
-                None
-            }
-        };
-        let watch = armed.watch.as_mut().expect("the completing watch is armed");
-        watch.active = None;
-        watch.ready = ready;
+            let batch = match outcome {
+                Ok(Some(fire)) => {
+                    self.events.notify_one();
+                    Batch::Ready(Box::new(armed.queued(fire)))
+                }
+                Ok(None) => Batch::Idle,
+                Err(error) => {
+                    tracing::error!(%id, error = error.as_ref() as &(dyn Error + 'static), "a file batch could not be compared");
+                    Batch::Idle
+                }
+            };
+            armed.finish_batch(batch);
+            break;
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! The answer and a replay after startup both read the same recorded gate decision.
 
 use std::collections::HashSet;
+use std::error::Error;
 
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
@@ -83,7 +84,10 @@ impl Worker {
     /// Reconciles the held fires against decisions already in the database.
     pub(super) async fn resume_chains(&mut self) {
         if let Err(error) = self.read_answers().await {
-            tracing::error!(%error,"held workflow triggers could not read their answers");
+            tracing::error!(
+                error = error.as_ref() as &(dyn Error + 'static),
+                "held workflow triggers could not read their answers"
+            );
             self.retry.chains = true;
             self.retry.schedule();
         }
@@ -154,7 +158,7 @@ impl Worker {
                     self.retry.chains = true;
                     self.retry.schedule();
                     tracing::error!(
-                        id=%armed.definition.id,%error,"a held workflow fire could not be resolved"
+                        id = %armed.definition.id, error = error.as_ref() as &(dyn Error + 'static), "a held workflow fire could not be resolved"
                     );
                 }
             }

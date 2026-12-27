@@ -1,5 +1,7 @@
 //! All unattended starts pass through the engine's normal admission and policy checks.
 
+use std::error::Error;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,7 +9,6 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
 use sidekicks_contracts::workflow::definition::events::WorkflowTriggerFiredPayload;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -17,7 +18,7 @@ use sidekicks_contracts::workflow::run::trigger::{
 };
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
-use super::{Armed, FireReceipt, TriggerServices, Worker, WorkflowScheduleChange, webhook};
+use super::{Armed, FireReceipt, Source, TriggerServices, Worker, WorkflowScheduleChange, webhook};
 use crate::engine::ports::PortError;
 use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival, mint_run_id};
 
@@ -59,11 +60,6 @@ impl Options {
         } else {
             Delivery::Started(run)
         }
-    }
-
-    /// Reads the selected repository and delivery policies before switching on.
-    pub(super) fn read(params: &JsonRecord) -> Result<Self, String> {
-        super::parameters(params)
     }
 }
 
@@ -111,7 +107,7 @@ impl Armed {
         let definition = &self.definition;
         let id = definition.id;
         let webhook = definition.kind == WorkflowTriggerKind::Webhook;
-        let overlap = (webhook || self.schedule.is_some())
+        let overlap = (webhook || matches!(self.source, Source::Schedule(_)))
             && !matches!(self.options.overlap, Overlap::Alongside);
         // A pause queues each new fire before overlap can skip or collapse it.
         let paused = services.engine.starts.pending(None);
@@ -133,7 +129,7 @@ impl Armed {
                 WireInstant::from_timestamp(last.checked_add(std::time::Duration::from_millis(1))?)
                     .ok_or("fire time overflow")?;
         }
-        let next = if let Some(schedule) = &self.schedule {
+        let next = if let Source::Schedule(schedule) = &self.source {
             Some(
                 schedule.next(
                     fire.at
@@ -149,7 +145,7 @@ impl Armed {
         let event = fire.event;
         // A matched file batch has no upstream cursor to replay on restart. Commit
         // it before attempting a start. The watch retains later changes separately.
-        let batch = self.watch.is_some();
+        let batch = matches!(self.source, Source::Files(_));
         let wait = batch || matches!(self.options.overlap, Overlap::Wait);
         let mut statements =
             vec![definition.advance(&last, next.as_ref(), running.as_ref().filter(|_| !wait))];
@@ -251,7 +247,7 @@ impl Armed {
             node_id: definition.node.id.clone(),
             scheduled_instant: fire.at.clone(),
         };
-        let event = if self.schedule.is_some() {
+        let event = if matches!(self.source, Source::Schedule(_)) {
             SessionEvent::WorkflowScheduleFired(payload)
         } else {
             SessionEvent::WorkflowTriggerFired(payload)
@@ -331,21 +327,20 @@ impl Worker {
                 )
                 .await
             {
-                tracing::error!(%error,%id,"a scheduled workflow could not start");
+                tracing::error!(error = error.as_ref() as &(dyn Error + 'static), %id, "a scheduled workflow could not start");
                 if !super::paused::refused(&error) {
                     armed.retry = true;
                     self.retry.schedule();
                     continue;
                 }
                 // A denied start must not spin on the already-due timer.
-                let clock = armed
-                    .schedule
-                    .as_ref()
-                    .expect("only schedules store a next fire");
+                let Source::Schedule(clock) = &armed.source else {
+                    unreachable!("only schedules store a next fire");
+                };
                 let next = match clock.next(instant, now) {
                     Ok(next) => Some(next),
                     Err(error) => {
-                        tracing::error!(%error,%id,"the schedule has no next fire");
+                        tracing::error!(reason = %error, %id, "the schedule has no next fire");
                         None
                     }
                 };
@@ -369,7 +364,7 @@ impl Worker {
                         armed.definition.last = Some(at);
                     }
                     Err(error) => {
-                        tracing::error!(%error,%id,"the next schedule could not be saved");
+                        tracing::error!(error = &error as &(dyn Error + 'static), %id, "the next schedule could not be saved");
                         armed.retry = true;
                         self.retry.schedule();
                     }
