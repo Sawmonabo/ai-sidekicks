@@ -1,10 +1,60 @@
 //! A settings file may omit defaulted keys and keep a pending choice private to the writer.
 
-use serde::{Serialize, Serializer};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{MachineSettings, PENDING_LEAD_SESSION_KEY};
+use super::{MachineSettings, PENDING_LEAD_SESSION_KEY, REMOTE_CONTROL_APPROVALS_KEY};
+use crate::account::sign_in::AccountSelection;
+use crate::machine::id::MachineId;
 use crate::session::id::SessionId;
+use crate::trust_statement::MachineIdentityKey;
+use crate::wire::{NullableSchema, nullable};
+
+/// A machine's account at one issuer. Contains no credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteControlOwner {
+    /// The computer enrolled by this grant.
+    pub machine_id: MachineId,
+    /// The user and issuer against which the machine must authenticate.
+    pub account: AccountSelection,
+}
+
+/// The relay displaced this copy of an enrolled key until the person chooses Connect here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DisplacedRelay {
+    /// The machine and signed-in account for which the relay refused automatic reconnect.
+    pub owner: RemoteControlOwner,
+    /// The registered public identity key. Replacement keys do not inherit this hold.
+    pub key: MachineIdentityKey,
+}
+
+/// Only a matching signed-in account may resume access or settle an outstanding turn-off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteControlApprovals {
+    /// The sole owner who approved the current switch.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<RemoteControlOwner>")]
+    pub active: Option<RemoteControlOwner>,
+    /// Distinct prior approvals whose issuers have not yet confirmed access is off.
+    pub pending_off: Vec<RemoteControlOwner>,
+    /// A hold lasts across service starts and reauthentication to the same account.
+    pub displaced: Vec<DisplacedRelay>,
+}
+
+impl RemoteControlApprovals {
+    /// Retain this computer's approval until its issuer has acknowledged the turn-off.
+    pub fn disable(&mut self) {
+        if let Some(owner) = self.active.take()
+            && !self.pending_off.contains(&owner)
+        {
+            self.pending_off.push(owner);
+        }
+    }
+}
 
 /// Only `settings` travels to clients. A pending choice survives unrelated writes and repairs.
 #[derive(Default)]
@@ -13,16 +63,25 @@ pub struct StoredMachineSettings {
     pub settings: MachineSettings,
     /// The latest explicit effort awaiting a model, held on this session's lead binding.
     pub pending_lead_session: Option<SessionId>,
+    /// Local receipts. Only the switch itself is public.
+    pub remote_approvals: RemoteControlApprovals,
 }
 
 impl Serialize for StoredMachineSettings {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(session) = self.pending_lead_session else {
+        let approvals = self.remote_approvals != RemoteControlApprovals::default();
+        if self.pending_lead_session.is_none() && !approvals {
             return self.settings.serialize(serializer);
-        };
+        }
         let mut file = serde_json::to_value(&self.settings).map_err(serde::ser::Error::custom)?;
-        file[PENDING_LEAD_SESSION_KEY] =
-            serde_json::to_value(session).map_err(serde::ser::Error::custom)?;
+        if let Some(session) = self.pending_lead_session {
+            file[PENDING_LEAD_SESSION_KEY] =
+                serde_json::to_value(session).map_err(serde::ser::Error::custom)?;
+        }
+        if approvals {
+            file[REMOTE_CONTROL_APPROVALS_KEY] =
+                serde_json::to_value(&self.remote_approvals).map_err(serde::ser::Error::custom)?;
+        }
         file.serialize(serializer)
     }
 }
@@ -44,7 +103,13 @@ pub enum MachineSettingsFileFault {
 pub fn parse_machine_settings_file(
     mut file: Value,
 ) -> Result<StoredMachineSettings, MachineSettingsFileFault> {
-    // Take only the known disk member. The regular schema still rejects every unknown key.
+    // Take only the known disk members. The regular schema still rejects every unknown key.
+    let remote_approvals = file
+        .as_object_mut()
+        .and_then(|fields| fields.remove(REMOTE_CONTROL_APPROVALS_KEY))
+        .map(serde_json::from_value::<RemoteControlApprovals>)
+        .transpose()?
+        .unwrap_or_default();
     let pending_lead_session = file
         .as_object_mut()
         .and_then(|fields| fields.remove(PENDING_LEAD_SESSION_KEY))
@@ -63,6 +128,7 @@ pub fn parse_machine_settings_file(
     Ok(StoredMachineSettings {
         settings,
         pending_lead_session,
+        remote_approvals,
     })
 }
 

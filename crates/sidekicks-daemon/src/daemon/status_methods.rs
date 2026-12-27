@@ -8,11 +8,10 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use jiff::Timestamp;
-use sidekicks_contracts::account::sign_in::AccountSignInState;
 use sidekicks_contracts::daemon::status::{
-    DAEMON_STATUS_TEXT_MAX_LEN, DaemonHostedAccount, DaemonMemoryReading, DaemonProcessState,
-    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse, DaemonWorkspaceStatus,
-    DaemonWslDistribution, DaemonWslDistributionStatus,
+    DAEMON_STATUS_TEXT_MAX_LEN, DaemonMemoryReading, DaemonProcessState, DaemonProcessorReading,
+    DaemonStatusRead, DaemonStatusReadResponse, DaemonWorkspaceStatus, DaemonWslDistribution,
+    DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
@@ -77,8 +76,8 @@ pub(crate) struct StatusMethodsDeps {
     pub(crate) secret_items: Arc<SecretItems>,
     /// This machine's two keys, whose last read the status reports while they are not held.
     pub(crate) machine_identity: Arc<MachineIdentity>,
-    /// The same public state the current sign-in subscription reports.
-    pub(crate) hosted_account: tokio::sync::watch::Receiver<AccountSignInState>,
+    /// The current sign-in and the transport secured by that issuer.
+    pub(crate) hosted_account: Arc<crate::hosted_account::HostedSignIn>,
     /// The wake preference decides whether the wake helper is reported.
     pub(crate) settings: tokio::sync::watch::Receiver<MachineSettings>,
     /// The machine's wake helper; `None` on a system with none.
@@ -147,15 +146,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         .secrets_file()
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    let hosted_account = match &*deps.hosted_account.borrow() {
-        AccountSignInState::SignedIn { user_id, .. } => {
-            DaemonHostedAccount::SignedIn { user_id: *user_id }
-        }
-        AccountSignInState::SignedOut { cause, .. } => {
-            DaemonHostedAccount::SignedOut { cause: *cause }
-        }
-        AccountSignInState::SigningIn { .. } => DaemonHostedAccount::SignedOut { cause: None },
-    };
+    let (hosted_account, relay) = deps.hosted_account.status();
     let mut response = DaemonStatusReadResponse {
         process_state: (deps.read_process_state)(),
         process_identity: deps.process_identity.clone(),
@@ -171,7 +162,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         processor,
         memory,
         recovery,
-        relay: None,
+        relay,
         wsl: read_distributions(deps).await?,
         secrets_file,
         machine_key: deps.machine_identity.machine_key().await,

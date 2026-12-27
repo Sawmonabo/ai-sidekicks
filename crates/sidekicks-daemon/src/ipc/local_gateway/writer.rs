@@ -12,11 +12,11 @@ use std::collections::{HashMap, VecDeque};
 use std::string::FromUtf8Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bytes::Bytes;
-use futures::SinkExt;
+use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
+use futures::{Sink, SinkExt};
 use serde_json::value::{RawValue, to_raw_value};
-use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
+use sidekicks_contracts::jsonrpc::framing::frame::{Frame, LaneId};
 use sidekicks_contracts::jsonrpc::framing::outgoing::{LanesExhausted, OutgoingLanes};
 use sidekicks_contracts::jsonrpc::framing::{
     FramingError, INITIAL_LANE_CREDIT, MAX_CHUNK_BYTES, MessageBody,
@@ -30,9 +30,7 @@ use sidekicks_ipc::registry::{DispatchError, EncodedValue};
 use sidekicks_ipc::stream::feed::{SendGate, SubscriptionClosed};
 use sidekicks_ipc::stream::subscriptions::{Subscription, SubscriptionFrame};
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::AsyncWrite;
 use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
-use tokio_util::codec::FramedWrite;
 
 use super::SupervisionDisconnectReason;
 use super::connection::{ConnectionClose, WriteReceipt};
@@ -183,10 +181,11 @@ pub(crate) struct LaneGate {
 /// side. A failed write closes the connection as a transport error.
 pub(crate) async fn write_pieces<W>(
     outbox: Arc<Outbox>,
-    mut frames: FramedWrite<W, FrameCodec>,
+    mut frames: W,
+    pending: fn(&mut W) -> Option<&mut BytesMut>,
     close: Arc<ConnectionClose>,
 ) where
-    W: AsyncWrite + Unpin,
+    W: Sink<Frame, Error = FramingError> + Unpin,
 {
     loop {
         let wake = outbox.writer_wake.notified();
@@ -207,19 +206,22 @@ pub(crate) async fn write_pieces<W>(
                         close.fail(SupervisionDisconnectReason::TransportError, &error);
                         return;
                     }
-                    let buffered = frames.write_buffer().len();
+                    let buffered = pending(&mut frames).map(|bytes| bytes.len());
                     let flushed = tokio::select! {
                         biased;
                         () = receipt.withdrawn() => None,
                         result = frames.flush() => Some(result),
                     };
                     let Some(sent) = flushed else {
-                        if frames.write_buffer().len() != buffered {
-                            // ABORT can only follow a whole frame.
+                        // Only a wholly buffered local frame can be taken back.
+                        // A carrier can already be sending it while its receipt is pending.
+                        let Some(bytes) =
+                            pending(&mut frames).filter(|b| Some(b.len()) == buffered)
+                        else {
                             close.end(SupervisionDisconnectReason::ServerClose);
                             return;
-                        }
-                        frames.write_buffer_mut().clear();
+                        };
+                        bytes.clear();
                         let Frame::Data { body, .. } = frame else {
                             unreachable!("only a result's last DATA frame has a receipt")
                         };

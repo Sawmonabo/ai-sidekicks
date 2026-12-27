@@ -73,6 +73,7 @@ use crate::observability::diagnostic_buckets::recorders::{
 };
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::workflow::prepare_workflows;
+use crate::remote::lifecycle::{self, RemoteControl};
 
 mod agent_switches;
 mod attention;
@@ -298,6 +299,8 @@ pub(crate) async fn register_method_inputs(
     })?;
     let hosted_account = crate::hosted_account::HostedSignIn::start(
         crate::hosted_account::HostedSignInStart {
+            appender: Arc::clone(&session.appender),
+            remote_cleanup: lifecycle::cleanup(Arc::clone(&settings)),
             writer: Arc::clone(&writer),
             machines: Arc::clone(&session.approvals.machines),
             identity: Arc::clone(&machine_identity),
@@ -309,6 +312,7 @@ pub(crate) async fn register_method_inputs(
         },
         sidekicks_store::machine::hosted_account::read_hosted_account(&reads).await?,
     )?;
+    let remote_control = RemoteControl::new(builder, &hosted_account, &settings, &scheduler)?;
     let session_messages = crate::orchestration::session_messages::SessionMessageService::new(
         Arc::clone(&session_directory),
         artifacts,
@@ -689,7 +693,7 @@ pub(crate) async fn register_method_inputs(
         MethodTableServices {
             hosted_account: Arc::clone(&hosted_account),
             status: StatusMethodsDeps {
-                hosted_account: hosted_account.subscribe(),
+                hosted_account: Arc::clone(&hosted_account),
                 session_tools: Arc::clone(&port.offered_session_tools),
                 spawner: resource_copy_spawner.clone(),
                 process_identity,
@@ -724,6 +728,7 @@ pub(crate) async fn register_method_inputs(
                 spawner: resource_copy_spawner.clone(),
                 settings_file: Arc::clone(&settings),
                 update_maintenance: accounts.update_maintenance,
+                update_remote_control: remote_control.updater(),
                 driver_set_names,
                 find_branch_pattern_refusal: machine_pattern_refusal(Arc::clone(&projects)),
             },
@@ -856,6 +861,7 @@ pub(crate) async fn register_method_inputs(
     )?;
     Ok(Some(MethodInputs {
         hosted_account,
+        remote_control,
         folders: roots.session_working_folders,
         session_messages,
         groups,

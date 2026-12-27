@@ -26,6 +26,7 @@ CREATE TABLE local_machine (
 CREATE TABLE hosted_account (
   singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
   relay_origin      TEXT NOT NULL,              -- set at the first successful sign-in
+  relay_spki        TEXT,                       -- NULL for platform trust, else SHA-256 hex
   user_id           TEXT,
   display_name      TEXT,
   signed_out_cause  TEXT CHECK (

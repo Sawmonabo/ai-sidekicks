@@ -1,0 +1,678 @@
+//! Only a matching signed-in grant can use the switch. The local file records an owed
+//! turn-off before requesting permission, so a lost reply or an interrupted save cannot
+//! leave an approval behind without a way to retire it.
+
+use std::error::Error;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::settings::{
+    DisplacedRelay, MachineSettings, RemoteControlApprovals, RemoteControlOwner,
+};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::relay::RelayReconnect;
+use sidekicks_contracts::trust_statement::MachineIdentityKey;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
+use sidekicks_platforms::{NetworkReading, NetworkWatch};
+use sidekicks_std::retry::waits::retry_wait;
+use sidekicks_std::scheduler::{Scheduler, WakeSignal};
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+
+use super::relay;
+use crate::daemon::machine_settings::file::MachineSettingsFile;
+use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
+use crate::ipc::local_gateway::GatewayServices;
+
+/// Change this computer's Remote Control permission from an admitted settings request.
+pub(crate) type UpdateRemoteControl = Arc<
+    dyn Fn(bool, CancellationToken) -> BoxFuture<'static, Result<MachineSettings, HandlerError>>
+        + Send
+        + Sync,
+>;
+
+/// Clear exactly the registration whose removal the issuer has confirmed.
+pub(crate) type RemoteCleanup =
+    Arc<dyn Fn(RemoteControlOwner) -> BoxFuture<'static, Result<(), HandlerError>> + Send + Sync>;
+
+/// One service owns the user's changes and one connected lifetime at a time.
+pub(crate) struct RemoteControl {
+    account: Arc<HostedSignIn>,
+    file: Arc<MachineSettingsFile>,
+    scheduler: Arc<Scheduler>,
+    changes: Mutex<()>,
+    // Held only by the cancellable connection scope. A turn-off waits for it to drain.
+    connected: Mutex<()>,
+    // An outstanding off can change without changing the public switch.
+    changed: watch::Sender<()>,
+}
+
+impl RemoteControl {
+    /// Bind the existing account and settings writer without starting remote work.
+    /// Fails if the local Connect here method is already registered.
+    pub(crate) fn new(
+        registry: &mut MethodRegistryBuilder,
+        account: &Arc<HostedSignIn>,
+        file: &Arc<MachineSettingsFile>,
+        scheduler: &Arc<Scheduler>,
+    ) -> Result<Arc<Self>, RegistrationError> {
+        let service = Arc::new(Self {
+            account: Arc::clone(account),
+            file: Arc::clone(file),
+            scheduler: Arc::clone(scheduler),
+            changes: Mutex::new(()),
+            connected: Mutex::new(()),
+            changed: watch::Sender::new(()),
+        });
+        let remote = Arc::clone(&service);
+        registry.register::<RelayReconnect, _>(move |_, context| {
+            let remote = Arc::clone(&remote);
+            async move {
+                if !context.origin.is_local() {
+                    return Err(DomainError::new(
+                        "Reconnect at this computer",
+                        RefusalCode::AuthCallerRefused,
+                    )
+                    .into());
+                }
+                let grant = remote
+                    .account
+                    .remote_grant()
+                    .await
+                    .ok_or_else(not_signed_in)?;
+                let _change = remote.changes.lock().await;
+                remote
+                    .account
+                    .with_grant(&grant, async {
+                        if context.cancellation.is_cancelled() {
+                            return Err(HandlerError::Canceled);
+                        }
+                        let approvals = remote.file.remote_approvals().await?;
+                        if approvals.active.as_ref() != Some(&grant.identity) {
+                            return Err(remote_off());
+                        }
+                        remote
+                            .file
+                            .change_remote(|approvals| {
+                                approvals
+                                    .displaced
+                                    .retain(|entry| entry.owner != grant.identity);
+                            })
+                            .await?;
+                        remote.changed.send_replace(());
+                        Ok(EmptyPayload {})
+                    })
+                    .await
+            }
+            .boxed()
+        })?;
+        Ok(service)
+    }
+
+    /// Serialize explicit changes even across client disconnects. A failed approval
+    /// or local save never starts the transport.
+    pub(crate) fn updater(self: &Arc<Self>) -> UpdateRemoteControl {
+        let remote = Arc::clone(self);
+        Arc::new(move |enabled, cancellation| {
+            let remote = Arc::clone(&remote);
+            async move {
+                // An off requested while an approval is waiting must win even if that
+                // approval returns after the local write. Its receipt is already on disk.
+                let changes = remote.changed.subscribe();
+                let grant = if enabled {
+                    remote.account.remote_grant().await
+                } else {
+                    remote.changed.send_replace(());
+                    None
+                };
+                let _change = remote.changes.lock().await;
+                let result = if enabled {
+                    let grant = grant.ok_or_else(not_signed_in)?;
+                    remote.enable(&grant, &cancellation, changes).await
+                } else {
+                    remote
+                        .file
+                        .change_remote(RemoteControlApprovals::disable)
+                        .await
+                        .map_err(Into::into)
+                };
+                if result.is_err() {
+                    remote.changed.send_replace(());
+                }
+                if !enabled && result.is_ok() {
+                    drop(remote.connected.lock().await);
+                }
+                result
+            }
+            .boxed()
+        })
+    }
+
+    /// Observe sign-in and local intent. A signed-out or unapproved computer has
+    /// no network watcher, registration, device feed or connection.
+    pub(crate) fn start(
+        self: Arc<Self>,
+        services: Arc<GatewayServices>,
+        mut settings: watch::Receiver<MachineSettings>,
+        stop: CancellationToken,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut state = self.account.subscribe();
+            let mut changes = self.changed.subscribe();
+            while !stop.is_cancelled() {
+                state.mark_unchanged();
+                let Some(grant) = stop.run_until_cancelled(self.account.remote_grant()).await
+                else {
+                    return;
+                };
+                if let Some(grant) = grant {
+                    self.follow(&grant, &mut settings, &mut changes, &services, &stop)
+                        .await;
+                } else if !matches!(
+                    stop.run_until_cancelled(state.changed()).await,
+                    Some(Ok(()))
+                ) {
+                    return;
+                }
+            }
+        })
+    }
+
+    async fn enable(
+        &self,
+        grant: &RemoteGrant,
+        cancellation: &CancellationToken,
+        mut changes: watch::Receiver<()>,
+    ) -> Result<MachineSettings, HandlerError> {
+        let owner = &grant.identity;
+        if changes.has_changed().unwrap_or(true) {
+            return Err(remote_off());
+        }
+        if cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        let approvals = self.file.remote_approvals().await?;
+        if approvals.active.as_ref() == Some(owner) {
+            if !self
+                .account
+                .read_permission(grant)
+                .await
+                .map_err(approval_failure)?
+            {
+                self.forget(owner).await?;
+                return Err(remote_off());
+            }
+            return self
+                .account
+                .with_grant(grant, async { Ok(self.file.read().await?.settings) })
+                .await;
+        }
+        if approvals.pending_off.contains(owner) {
+            self.send_off(grant).await.map_err(approval_failure)?;
+        }
+        self.account
+            .with_grant(grant, async {
+                self.file
+                    .change_remote(|approvals| {
+                        approvals.disable();
+                        if !approvals.pending_off.contains(owner) {
+                            approvals.pending_off.push(owner.clone());
+                        }
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+        let approved = tokio::select! {
+            biased;
+            _ = changes.changed() => return Err(remote_off()),
+            () = cancellation.cancelled() => return Err(HandlerError::Canceled),
+            result = self.account.update_permission(grant, true) => {
+                result.map_err(approval_failure)?
+            }
+        };
+        if !approved {
+            self.forget(owner).await?;
+            return Err(remote_off());
+        }
+        self.account
+            .with_grant(grant, async {
+                if changes.has_changed().unwrap_or(true) {
+                    return Err(remote_off());
+                }
+                if cancellation.is_cancelled() {
+                    return Err(HandlerError::Canceled);
+                }
+                Ok(self
+                    .file
+                    .change_remote(|approvals| {
+                        approvals.pending_off.retain(|owed| owed != owner);
+                        approvals.active = Some(owner.clone());
+                    })
+                    .await?)
+            })
+            .await
+    }
+
+    async fn send_off(&self, grant: &RemoteGrant) -> Result<(), HandlerError> {
+        if self.account.update_permission(grant, false).await? {
+            return Err(DomainError::new(
+                "The relay did not confirm Remote Control was turned off",
+                RefusalCode::MachineRemoteControlUnavailable,
+            )
+            .into());
+        }
+        self.forget(&grant.identity).await
+    }
+
+    async fn forget(&self, owner: &RemoteControlOwner) -> Result<(), HandlerError> {
+        self.file
+            .change_remote(|approvals| {
+                clear_owner(approvals, owner);
+            })
+            .await?;
+        Ok(())
+    }
+
+    // Changes and session transitions may overlap. Never wait for a new grant
+    // while holding the previous grant's resources.
+    async fn follow(
+        &self,
+        grant: &RemoteGrant,
+        settings: &mut watch::Receiver<MachineSettings>,
+        changes: &mut watch::Receiver<()>,
+        services: &Arc<GatewayServices>,
+        stop: &CancellationToken,
+    ) {
+        let Some(mut refused) = self.account.relay_refusal(grant) else {
+            return;
+        };
+        let mut retry = 0;
+        while !stop.is_cancelled() && !grant.stop.is_cancelled() {
+            let change = self.changes.lock().await;
+            changes.mark_unchanged();
+            let enabled = settings.borrow_and_update().remote_control;
+            let pin_refused = *refused.borrow_and_update();
+            let ready = self.reconcile(grant, enabled, pin_refused).await;
+            let result = if matches!(ready, Ok(true)) {
+                let connected = self.connected.lock().await;
+                drop(change);
+                let outcome = self
+                    .active(grant, settings, services, stop, &mut refused)
+                    .await;
+                drop(connected);
+                if outcome.as_ref().is_err_and(|error| is_off(error)) {
+                    let _change = self.changes.lock().await;
+                    // A newer explicit change owns the decision if it won the lock.
+                    if changes.has_changed().unwrap_or(true) {
+                        continue;
+                    }
+                    self.forget(&grant.identity).await
+                } else if outcome.is_ok() {
+                    continue;
+                } else {
+                    outcome
+                }
+            } else {
+                drop(change);
+                ready.map(|_| ())
+            };
+            if let Err(error) = &result {
+                failed(error);
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = grant.stop.cancelled() => return,
+                result = refused.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                    retry = 0;
+                }
+                _ = changes.changed() => retry = 0,
+                _ = settings.wait_for(|current| current.remote_control != enabled) => retry = 0,
+                () = sleep(retry_wait(retry)), if result.is_err() => {
+                    retry = retry.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        grant: &RemoteGrant,
+        enabled: bool,
+        pin_refused: bool,
+    ) -> Result<bool, HandlerError> {
+        let approvals = self.file.remote_approvals().await?;
+        let same = approvals.active.as_ref() == Some(&grant.identity);
+        if enabled && !same {
+            // A different account cannot inherit a previous sign-in's approval.
+            self.file
+                .change_remote(RemoteControlApprovals::disable)
+                .await?;
+        }
+        // Keep both local decisions while the issuer is unreachable. Only an
+        // explicit key replacement can release the connection or send a pending off.
+        if pin_refused {
+            return Ok(false);
+        }
+        if approvals.pending_off.contains(&grant.identity) {
+            self.send_off(grant).await?;
+            return Ok(false);
+        }
+        Ok(enabled && same)
+    }
+
+    async fn active(
+        &self,
+        grant: &RemoteGrant,
+        settings: &mut watch::Receiver<MachineSettings>,
+        services: &Arc<GatewayServices>,
+        stop: &CancellationToken,
+        refused: &mut watch::Receiver<bool>,
+    ) -> Result<(), HandlerError> {
+        let Some(_hold) = grant.hold() else {
+            return Ok(());
+        };
+        let end = async {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = grant.stop.cancelled() => {}
+                _ = refused.changed() => {}
+                _ = settings.wait_for(|current| !current.remote_control) => {}
+            }
+        };
+        tokio::pin!(end);
+        let devices = grant.devices();
+        let mut retry = 0;
+        loop {
+            let opened = tokio::select! {
+                biased;
+                () = &mut end => return Ok(()),
+                result = NetworkWatch::start() => result,
+            };
+            let result = match opened {
+                Ok(watch) => {
+                    self.session(grant, &devices, &watch, services, end.as_mut())
+                        .await
+                }
+                Err(error) => Err(HandlerError::Internal(Box::new(error))),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if is_off(&error) => return Err(error),
+                Err(error) => failed(&error),
+            }
+            devices.unreachable();
+            tokio::select! {
+                () = &mut end => return Ok(()),
+                () = Self::wait(&mut retry, None, self.scheduler.on_wake()) => {}
+            }
+        }
+    }
+
+    async fn register(&self, grant: &RemoteGrant) -> Result<MachineIdentityKey, HandlerError> {
+        if !self.account.read_permission(grant).await? {
+            return Err(remote_off());
+        }
+        self.account.register(grant).await
+    }
+
+    // A displaced connection parks only the dial. Keep following the account for revocation,
+    // rename and a turn-off, and never let a wake clear the hold.
+    async fn session(
+        &self,
+        grant: &RemoteGrant,
+        follower: &DeviceFollower,
+        watch: &NetworkWatch,
+        services: &Arc<GatewayServices>,
+        mut end: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<(), HandlerError> {
+        // An offline start needs the same immediate retry as a lost relay.
+        // Subscribe before checking permission, so a change during the call counts.
+        let mut network = watch.receiver();
+        let mut retry = 0;
+        let key = loop {
+            let wake = self.scheduler.on_wake();
+            let registered = tokio::select! {
+                biased;
+                () = &mut end => return Ok(()),
+                result = self.register(grant) => result,
+            };
+            match registered {
+                Ok(key) => break key,
+                Err(error) if is_off(&error) => return Err(error),
+                Err(error) => failed(&error),
+            }
+            follower.unreachable();
+            tokio::select! {
+                () = &mut end => return Ok(()),
+                () = Self::wait(&mut retry, Some(&mut network), wake) => {}
+            }
+            if network.has_changed().is_err() {
+                return Err(HandlerError::Internal("network notifications ended".into()));
+            }
+        };
+        let scope = grant.stop.child_token();
+        let _cancel = scope.clone().drop_guard();
+        let (connected, connections) = watch::channel(0);
+        let devices = self
+            .account
+            .follow_devices(grant, watch.receiver(), connections, follower);
+        tokio::pin!(devices);
+        let mut changes = self.changed.subscribe();
+        let mut first = Some(key.clone());
+        let mut displaced = self
+            .file
+            .remote_approvals()
+            .await?
+            .displaced
+            .into_iter()
+            .find(|entry| entry.owner == grant.identity);
+        if displaced.as_ref().is_some_and(|entry| entry.key != key) {
+            self.file
+                .change_remote(|approvals| {
+                    approvals
+                        .displaced
+                        .retain(|entry| entry.owner != grant.identity);
+                })
+                .await?;
+            displaced = None;
+        }
+        loop {
+            let dial = self.connect(
+                grant,
+                watch.receiver(),
+                &connected,
+                services,
+                &scope,
+                first.take(),
+            );
+            tokio::pin!(dial);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut end => return Ok(()),
+                    result = &mut devices => {
+                        result?;
+                        return Err(HandlerError::Internal("the device feed ended".into()));
+                    }
+                    result = network.changed() => {
+                        result.map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                        self.account.network_available();
+                    }
+                    _ = changes.changed(), if displaced.is_some() => {
+                        let approvals = self.file.remote_approvals().await?;
+                        if !approvals.displaced.iter().any(|entry| entry.owner == grant.identity) {
+                            displaced = None;
+                            break;
+                        }
+                    }
+                    result = &mut dial, if displaced.is_none() => {
+                        let entry = DisplacedRelay {owner: grant.identity.clone(), key: result?};
+                        let mut retry = 0;
+                        loop {
+                            let save = self.file.change_remote(|approvals| {
+                                if approvals.active.as_ref() != Some(&grant.identity)
+                                    && !approvals.pending_off.contains(&grant.identity)
+                                {
+                                    return;
+                                }
+                                approvals.displaced.retain(|held| held.owner != grant.identity);
+                                approvals.displaced.push(entry.clone());
+                            }).await;
+                            match save {
+                                Ok(_) => break,
+                                Err(error) => failed(&error),
+                            }
+                            tokio::select! {
+                                () = &mut end => return Ok(()),
+                                () = Self::wait(&mut retry, None, self.scheduler.on_wake()) => {}
+                            }
+                        }
+                        displaced = Some(entry);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // The first dial follows registration. Every subsequent dial must check for
+    // permission changes while away. Only an explicit takeover parks the relay.
+    async fn connect(
+        &self,
+        grant: &RemoteGrant,
+        mut network: watch::Receiver<NetworkReading>,
+        connected: &watch::Sender<u64>,
+        services: &Arc<GatewayServices>,
+        stop: &CancellationToken,
+        mut first: Option<MachineIdentityKey>,
+    ) -> Result<MachineIdentityKey, HandlerError> {
+        let mut retry = 0;
+        loop {
+            let prior = *connected.borrow();
+            let result = async {
+                let key = match first.take() {
+                    Some(key) => key,
+                    None => self.register(grant).await?,
+                };
+                let leg = stop.child_token();
+                let _cancel = leg.clone().drop_guard();
+                let reason = relay::connect(
+                    &self.account,
+                    grant,
+                    network.clone(),
+                    connected,
+                    Arc::clone(services),
+                    leg,
+                )
+                .await?;
+                Ok((reason, key))
+            }
+            .await;
+            match result {
+                Ok((relay::Disconnect::Displaced, key)) => return Ok(key),
+                Ok((relay::Disconnect::NetworkChanged, _)) => {
+                    retry = 0;
+                    network.mark_unchanged();
+                    continue;
+                }
+                Ok((relay::Disconnect::Retry, _)) => {}
+                Err(error) if is_off(&error) => return Err(error),
+                Err(error) => failed(&error),
+            }
+            if prior != *connected.borrow() {
+                retry = 0;
+                network.mark_unchanged();
+            }
+            Self::wait(&mut retry, Some(&mut network), self.scheduler.on_wake()).await;
+        }
+    }
+
+    async fn wait(
+        retry: &mut usize,
+        network: Option<&mut watch::Receiver<NetworkReading>>,
+        mut wake: broadcast::Receiver<WakeSignal>,
+    ) {
+        let changed = async {
+            if let Some(network) = network {
+                network.changed().await.ok()
+            } else {
+                None
+            }
+        };
+        tokio::select! {
+            () = sleep(retry_wait(*retry)) => *retry = retry.saturating_add(1),
+            Some(()) = changed => *retry = 0,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = wake.recv() => *retry = 0,
+        }
+    }
+}
+
+/// Remove a deleted account's local receipts before another sign-in. The caller holds
+/// the account lock, so this takes only the file lock. Fails if the file cannot be saved.
+pub(crate) fn cleanup(file: Arc<MachineSettingsFile>) -> RemoteCleanup {
+    Arc::new(move |owner| {
+        let file = Arc::clone(&file);
+        async move {
+            file.change_remote(|approvals| {
+                clear_owner(approvals, &owner);
+                approvals.displaced.retain(|entry| entry.owner != owner);
+            })
+            .await?;
+            Ok(())
+        }
+        .boxed()
+    })
+}
+
+fn clear_owner(approvals: &mut RemoteControlApprovals, owner: &RemoteControlOwner) {
+    if approvals.active.as_ref() == Some(owner) {
+        approvals.active = None;
+    }
+    approvals.pending_off.retain(|owed| owed != owner);
+}
+
+fn not_signed_in() -> HandlerError {
+    DomainError::new("Sign in on this computer", RefusalCode::AccountNotSignedIn).into()
+}
+
+fn is_off(error: &HandlerError) -> bool {
+    matches!(
+        error,
+        HandlerError::Refused(reason) if reason.code == RefusalCode::MachineRemoteControlOff
+    )
+}
+
+pub(super) fn remote_off() -> HandlerError {
+    DomainError::new(
+        "Remote Control is off",
+        RefusalCode::MachineRemoteControlOff,
+    )
+    .into()
+}
+
+fn approval_failure(error: HandlerError) -> HandlerError {
+    match error {
+        HandlerError::Internal(source) => DomainError::new(
+            "Couldn't turn on Remote Control · Permission not confirmed",
+            RefusalCode::MachineRemoteControlUnavailable,
+        )
+        .with_source(source)
+        .into(),
+        HandlerError::Canceled => not_signed_in(),
+        HandlerError::Refused(error) => error.into(),
+    }
+}
+
+fn failed(error: &(dyn Error + 'static)) {
+    tracing::warn!(error, "Remote Control could not reach its saved state");
+}

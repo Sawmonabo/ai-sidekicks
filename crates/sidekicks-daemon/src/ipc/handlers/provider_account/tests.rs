@@ -557,6 +557,7 @@ impl MethodInputs {
             MachineSettingsMethodsDeps {
                 spawner: spawner.clone(),
                 settings_file,
+                update_remote_control: Arc::new(|_, _| panic!("no remote change requested")),
                 update_maintenance: account_maintenance(
                     Arc::clone(&observer),
                     Arc::clone(&sign_in),

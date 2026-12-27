@@ -57,8 +57,8 @@ pattern_text! {
 pub type NegotiationText = BoundedText<1, NEGOTIATION_FIELD_MAX_LEN>;
 
 /// The `connection.initialize` request, the first call on a connection: the client's preferred
-/// version, its full supported set (by default `[protocolVersion]`), and the daemon's session token
-/// read from its token file.
+/// version, its full supported set (by default `[protocolVersion]`) and the session token
+/// when local admission requires one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -81,8 +81,8 @@ pub struct ConnectionInitializeRequest {
     )]
     #[schemars(with = "NegotiationText")]
     pub client_id: Option<NegotiationText>,
-    /// The session token the daemon wrote to its token file at this start; its absence is
-    /// answered as a wrong one, `auth.token.invalid`.
+    /// Local clients present the token for this daemon start unless admitted by signature.
+    /// An authenticated remote channel must omit it. A violation returns `auth.token.invalid`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

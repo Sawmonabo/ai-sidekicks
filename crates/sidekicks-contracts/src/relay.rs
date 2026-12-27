@@ -12,12 +12,13 @@ use regex::Regex;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use url::Host;
 
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::release_manifest::Sha256Hex;
 use crate::typescript::{Definition, TypeScriptModule};
-use crate::wire::text::{is_within_length, pattern_text};
+use crate::wire::text::{BoundedText, is_within_length, pattern_text};
 
 pub mod forwarding;
 pub mod negotiation;
@@ -87,13 +88,33 @@ pattern_text! {
     pub struct SpkiPrefix("^[0-9a-f]{16}$");
 }
 
+/// The host as serialized in a relay origin, including brackets around an IPv6 literal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct RelayHost(BoundedText<1, 254>);
+
+impl RelayHost {
+    /// Accept a canonical URL host, without credentials, port or path.
+    pub fn new(text: String) -> Option<Self> {
+        let text = BoundedText::new(text)?;
+        (Host::parse(text.as_str()).ok()?.to_string() == text.as_str()).then_some(Self(text))
+    }
+}
+
+impl<'de> Deserialize<'de> for RelayHost {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?)
+            .ok_or_else(|| D::Error::custom("not a relay host"))
+    }
+}
+
 /// The `relay.pin.refused` event's payload, recorded on the service's own sentinel session: the
 /// relay's host and the first 8 bytes of the pinned and the presented key hashes, never a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayPinRefusedPayload {
     /// The relay's host.
-    pub relay_host: Hostname,
+    pub relay_host: RelayHost,
     /// The start of the pinned key's hash.
     pub pinned_spki_prefix: SpkiPrefix,
     /// The start of the presented key's hash.
@@ -149,7 +170,7 @@ methods! {
             mutating: true,
             params: RelayRepinRequest,
             result: EmptyPayload,
-            refusals: [RelaySpkiMismatch],
+            refusals: [AuthCallerRefused, RelayConnectionFailed, RelaySpkiMismatch],
         },
     ];
 }
@@ -161,6 +182,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<Hostname>(),
         Definition::read::<SpkiPrefix>(),
+        Definition::read::<RelayHost>(),
         Definition::read::<RelayPinRefusedPayload>(),
         Definition::read::<RelayConnectionFailureReason>(),
         Definition::read::<RelayConnectionFailedDetails>(),

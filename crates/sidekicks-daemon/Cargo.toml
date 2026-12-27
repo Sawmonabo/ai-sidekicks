@@ -18,7 +18,6 @@ ignored = [
   "x-wing",
   # A machine's certificate.
   "instant-acme",
-  "tokio-rustls",
   # The DPoP proofs on the program's control-plane calls.
   "jwt-simple",
   "p256",
@@ -27,10 +26,6 @@ ignored = [
   "libsqlite3-sys",
   # The passkey relying party's and the relay channel's tokens.
   "pasetors",
-  # Selects the default provider and hybrid key exchange for the outbound TLS clients.
-  "rustls",
-  # The relay's certificate check.
-  "rustls-platform-verifier",
 ]
 
 [lib]
@@ -114,6 +109,7 @@ sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
 snow.workspace = true
 socket2.workspace = true
+sse-stream.workspace = true
 str0m.workspace = true
 strum.workspace = true
 stun-types.workspace = true
@@ -123,12 +119,14 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+x509-parser.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

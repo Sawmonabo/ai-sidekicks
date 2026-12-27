@@ -9,6 +9,7 @@ use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::account::methods::AccountReadResponse;
 use sidekicks_contracts::account::sign_in::AccountSignOutCause;
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
@@ -23,15 +24,15 @@ use crate::database::stored_column::closed_word;
 use crate::database::writer::{DatabaseWriter, WriteError};
 
 const SELECT_HOSTED_ACCOUNT_SQL: &str =
-    "SELECT relay_origin, user_id, display_name, signed_out_cause
+    "SELECT relay_origin, user_id, display_name, signed_out_cause, relay_spki
      FROM hosted_account WHERE singleton = 1";
 
 const RECORD_HOSTED_SIGN_IN_SQL: &str =
-    "INSERT INTO hosted_account (singleton, relay_origin, user_id, display_name)
-     VALUES (1, @relayOrigin, @userId, @displayName)
+    "INSERT INTO hosted_account (singleton, relay_origin, relay_spki, user_id, display_name)
+     VALUES (1, @relayOrigin, @relaySpki, @userId, @displayName)
      ON CONFLICT(singleton) DO UPDATE SET
        user_id = excluded.user_id, display_name = excluded.display_name, signed_out_cause = NULL
-     WHERE relay_origin = excluded.relay_origin";
+     WHERE relay_origin = excluded.relay_origin AND relay_spki IS excluded.relay_spki";
 
 const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
     "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause
@@ -45,6 +46,8 @@ const UPDATE_HOSTED_NAME_SQL: &str = "UPDATE hosted_account SET display_name = @
 pub struct HostedAccount {
     /// The relay's web origin, whose host is the passkey check's relying party.
     pub relay_origin: SiteOrigin,
+    /// A private issuer's pinned key. Absence requires platform trust.
+    pub relay_spki: Option<Sha256Hex>,
     /// The most recent verified hosted identity, separate from the local owner.
     pub user: Option<AccountReadResponse>,
     /// Why the relay signed this machine out, kept until the next sign-in.
@@ -63,6 +66,9 @@ pub enum HostedAccountError {
     /// The stored relay origin is no web origin.
     #[error("the stored relay origin is not a web origin")]
     StoredRelayOrigin,
+    /// The saved relay pin is not a SHA-256 digest.
+    #[error("the stored relay pin is invalid")]
+    StoredRelayPin,
     /// The stored account id is no user id.
     #[error("the stored account id is not a user id")]
     StoredUserId(#[source] IdError),
@@ -93,19 +99,23 @@ pub async fn read_hosted_account(
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, Option<String>>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
                         ))
                     })
                     .optional()?,
             )
         })
         .await?;
-    let Some((relay_origin, user_id, display_name, signed_out_cause)) = stored else {
+    let Some((relay_origin, user_id, display_name, signed_out_cause, relay_spki)) = stored else {
         return Ok(None);
     };
     Ok(Some(HostedAccount {
         relay_origin: SiteOrigin::new(relay_origin)
             .filter(|origin| origin.as_str().starts_with("https://"))
             .ok_or(HostedAccountError::StoredRelayOrigin)?,
+        relay_spki: relay_spki
+            .map(|pin| Sha256Hex::new(pin).ok_or(HostedAccountError::StoredRelayPin))
+            .transpose()?,
         user: match (user_id, display_name) {
             (Some(id), Some(name)) if signed_out_cause.is_none() => Some(AccountReadResponse {
                 user_id: UserId::new(&id).map_err(HostedAccountError::StoredUserId)?,
@@ -126,21 +136,53 @@ pub async fn read_hosted_account(
 pub async fn record_hosted_sign_in(
     machines: &MachineRegistry,
     relay_origin: &SiteOrigin,
+    relay_spki: Option<Sha256Hex>,
     user: AccountReadResponse,
     trust: TrustedSuffix,
 ) -> Result<HostedAccount, WriteError> {
+    let mut bindings = identity_bindings(relay_origin, &user);
+    bindings.push(nullable_text_binding(
+        "@relaySpki",
+        relay_spki.as_ref().map(Sha256Hex::as_str),
+    ));
     let mut writes = vec![WriteStatement {
         sql: Cow::Borrowed(RECORD_HOSTED_SIGN_IN_SQL),
-        bindings: identity_bindings(relay_origin, &user),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
     }];
     trust.append_to(&mut writes, relay_origin, user.user_id);
     machines.register_local_owner(writes).await?;
     Ok(HostedAccount {
         relay_origin: relay_origin.clone(),
+        relay_spki,
         user: Some(user),
         signed_out_cause: None,
     })
+}
+
+/// Change just the linked private issuer's pin if this is still the key that was checked.
+/// Refuse changed selections and propagate database write failures.
+pub async fn replace_relay_pin(
+    writer: &DatabaseWriter,
+    origin: &SiteOrigin,
+    current: &Sha256Hex,
+    replacement: &Sha256Hex,
+) -> Result<(), WriteError> {
+    writer
+        .write(vec![WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE hosted_account SET relay_spki = @replacement
+                 WHERE singleton = 1 AND relay_origin = @origin AND relay_spki = @current",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@origin", origin.as_str()),
+                text_binding("@current", current.as_str()),
+                text_binding("@replacement", replacement.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }])
+        .await?;
+    Ok(())
 }
 
 /// Cache only the verified account's new name. Fail if a different account now
@@ -153,19 +195,22 @@ pub async fn record_hosted_name(
     writer
         .write(vec![WriteStatement {
             sql: Cow::Borrowed(UPDATE_HOSTED_NAME_SQL),
-            bindings: identity_bindings(relay_origin, user),
+            bindings: StatementBindings::Named(identity_bindings(relay_origin, user)),
             expected_row_count: Some(1),
         }])
         .await?;
     Ok(())
 }
 
-fn identity_bindings(relay_origin: &SiteOrigin, user: &AccountReadResponse) -> StatementBindings {
-    StatementBindings::Named(vec![
+fn identity_bindings(
+    relay_origin: &SiteOrigin,
+    user: &AccountReadResponse,
+) -> Vec<(Cow<'static, str>, rusqlite::types::Value)> {
+    vec![
         text_binding("@relayOrigin", relay_origin.as_str()),
         text_binding("@userId", user.user_id.text().as_str()),
         text_binding("@displayName", user.display_name.as_str()),
-    ])
+    ]
 }
 
 /// End the selected sign-in together with any statements that withdrew this machine's key.

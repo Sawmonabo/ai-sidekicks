@@ -19,6 +19,7 @@ use crate::database::statement::{
 };
 use crate::database::stored_column::{closed_word, text_column};
 use crate::database::writer::WriteError;
+use crate::machine::local::record_local_machine_rename;
 
 const INSERT_STATEMENT: &str = "INSERT INTO trust_statements
     (relay_origin, user_id, statement_hash, previous_hash, kind, statement)
@@ -81,6 +82,12 @@ impl TrustedSuffix {
                 ]),
                 expected_row_count: Some(1),
             });
+            if let TrustStatement::MachineRenamed {
+                machine_id, name, ..
+            } = statement
+            {
+                writes.push(record_local_machine_rename(machine_id, name));
+            }
             previous = Some(hash);
         }
     }

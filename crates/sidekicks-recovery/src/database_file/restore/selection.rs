@@ -198,7 +198,7 @@ pub(super) fn local_settings(
     let Ok(settings) = parse_machine_settings_file(value) else {
         return Ok(());
     };
-    if settings.settings.remote_control {
+    if settings.settings.remote_control || settings.remote_approvals != Default::default() {
         let copy = stage_settings(staging, settings)?;
         plans.insert(place.clone(), plan);
         kept.push(KeptPlace {
@@ -214,6 +214,7 @@ pub(super) fn local_settings(
 /// Fails if the sanitized copy cannot be written and flushed before publication.
 pub fn stage_settings(staging: &Path, mut stored: StoredMachineSettings) -> io::Result<PathBuf> {
     stored.settings.remote_control = false;
+    stored.remote_approvals = Default::default();
     let copy = staging.join(MACHINE_SETTINGS_ROOT);
     write_and_flush(&copy, &serde_json::to_vec_pretty(&stored)?, 0o600)
         .map_err(io::Error::other)?;

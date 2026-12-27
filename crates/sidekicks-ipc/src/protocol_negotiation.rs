@@ -2,10 +2,9 @@
 //! call. A connection is served nothing until a handshake from the person's own client has
 //! completed, and no mutating call after an incompatible one.
 //!
-//! The caller is checked first: an agent's process (one the daemon started outside the person's
-//! terminals, or one a provider service the daemon holds a connection to started), or one the
-//! system could not name or trace, latches the connection refused whatever the handshake carries,
-//! so reading the token file is not enough to be the machine's own client. Then a handshake with
+//! Local admission checks the caller first. The daemon refuses a process it started for an agent
+//! outside the person's terminals, one started by a connected provider service or one the system
+//! could not name or trace. Reading the token file alone cannot grant access. A handshake with
 //! this start's session token is admitted (the command line), and one without a token is admitted
 //! when its caller is the desktop's signed client; any other latches the connection refused. Each
 //! connection's first handshake decides it: a handshake sent while the first's caller check runs
@@ -13,6 +12,9 @@
 //! repeated or hostile handshake cannot flip the gate. A repeat on an admitted connection is
 //! answered only when it carries the token, or none on a connection its caller's signature
 //! admitted; any other is refused `auth.token.invalid` and changes nothing latched.
+//!
+//! A remote channel proves its peer before the first frame. Its handshake and every repeat
+//! must omit the local session token. It cannot claim the desktop's page host role.
 //!
 //! A caller the check reads as the daemon's own program run by a provider's hook is admitted
 //! for that provider's hook method and the ping. Every other call, including a repeated handshake,
@@ -65,10 +67,8 @@ static DAEMON_VERSIONS: LazyLock<BoundedVec<ProtocolVersion, 0, SUPPORTED_PROTOC
         BoundedVec::new(versions).expect("the daemon speaks no more versions than a list may carry")
     });
 
-/// The message every refusal of a connection without the session token carries, so a refusal says
-/// nothing about the token.
-const TOKEN_INVALID_MESSAGE: &str = "The connection.initialize call lacked this daemon's session \
-     token, so nothing is served on it";
+/// The same refusal for a missing, unexpected or wrong token.
+const TOKEN_INVALID_MESSAGE: &str = "Invalid session token for this connection";
 
 /// The message of a refusal of an agent's connection, or one the system could not name.
 const CALLER_REFUSED_MESSAGE: &str = "The connection was opened by a process this daemon or a \
@@ -140,8 +140,7 @@ type CallerRead = Shared<BoxFuture<'static, Result<CallerAdmission, Arc<dyn Erro
 /// Why a connection is latched refused.
 #[derive(Clone, Copy)]
 enum ConnectionRefusal {
-    /// Its handshake carried a wrong session token, or none from a caller that is not the
-    /// desktop's signed client.
+    /// The session token was missing, unexpected or wrong.
     TokenInvalid,
     /// Its handshake came from an agent's process, or one the system could not name.
     CallerRefused,
@@ -168,6 +167,8 @@ enum Admission {
     Token,
     /// By this one guest's session token. A guest cannot claim the desktop role.
     GuestToken(Arc<str>),
+    /// By the channel's authenticated peer. Local tokens and page ownership don't apply.
+    Forwarded,
     /// By the caller's chain as a provider's hook, for the hook method alone.
     ProviderHook(Arc<ProviderHookOrigin>),
 }
@@ -479,7 +480,10 @@ impl ProtocolNegotiator {
         if let HandshakeTurn::Repeat(_, admission) = &turn {
             let expected = match admission {
                 Admission::ProviderHook(_) => return Err(hook_only().into()),
-                Admission::Signature if request.session_token.is_none() => return Ok(turn),
+                Admission::Signature | Admission::Forwarded if request.session_token.is_none() => {
+                    return Ok(turn);
+                }
+                Admission::Forwarded => return Err(ConnectionRefusal::TokenInvalid.error().into()),
                 Admission::GuestToken(token) => token.as_ref(),
                 Admission::Token | Admission::Signature => &self.session_token,
             };
@@ -490,9 +494,7 @@ impl ProtocolNegotiator {
         Ok(turn)
     }
 
-    /// Refuses a handshake from a caller the daemon refuses or the system could not name, then one
-    /// that carries a wrong token, or no token from a caller that is not the desktop's signed
-    /// client, latching the refusal; otherwise latches the version the handshake negotiates. A
+    /// Check the transport's admission and token requirements before latching the version. A
     /// handshake whose connection closed during its caller read latches nothing, a refusal latched
     /// meanwhile wins, and a later handshake during the read waits for it and gets the first
     /// handshake's outcome: its refusal, or the latched handshake as a repeat.
@@ -536,6 +538,21 @@ impl ProtocolNegotiator {
                 None => {
                     if context.cancellation.is_cancelled() {
                         return Err(HandlerError::Canceled);
+                    }
+                    // The channel gateway already authenticated the peer. Its local
+                    // process and the service's session token never cross the channel.
+                    if !context.origin.is_local() {
+                        if request.session_token.is_some() {
+                            let refusal = ConnectionRefusal::TokenInvalid;
+                            connections.insert(transport, ConnectionNegotiation::Refused(refusal));
+                            return Err(refusal.error().into());
+                        }
+                        let handshake = negotiate(request);
+                        connections.insert(
+                            transport,
+                            ConnectionNegotiation::Latched(handshake.clone(), Admission::Forwarded),
+                        );
+                        return Ok(HandshakeTurn::First(handshake));
                     }
                     let Some(caller_process) = context.caller_process.clone() else {
                         let refusal = ConnectionRefusal::CallerRefused;

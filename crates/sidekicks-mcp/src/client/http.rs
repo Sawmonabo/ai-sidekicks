@@ -53,7 +53,8 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::{
-    BEARER_AUTHORIZATION_SCHEME, CappedBodyError, read_auth_param, read_capped_body,
+    BEARER_AUTHORIZATION_SCHEME, CappedBodyError, SseEventSizeLimiter, read_auth_param,
+    read_capped_body,
 };
 
 use crate::client::connection::{
@@ -180,17 +181,6 @@ enum SseBodyError {
         /// The bound, in bytes.
         max_event_size: usize,
     },
-}
-
-/// What one event holds as the SSE parser keeps it, counted as rmcp's own bound counts it: a line
-/// ends at a line feed, a carriage return or both, a comment line is not kept, a blank line ends
-/// the event, and each kept line adds the newline the parser joins data lines with.
-struct SseEventSizeLimiter {
-    max_size: usize,
-    retained_size: usize,
-    line_size: usize,
-    is_comment_line: bool,
-    was_carriage_return: bool,
 }
 
 /// A response body that fails once one event runs past its bound, and ends after that.
@@ -757,60 +747,6 @@ fn rmcp_event(event: sse_stream::Sse) -> RmcpSse {
     }
 }
 
-impl SseEventSizeLimiter {
-    fn new(max_size: usize) -> Self {
-        Self {
-            max_size,
-            retained_size: 0,
-            line_size: 0,
-            is_comment_line: false,
-            was_carriage_return: false,
-        }
-    }
-
-    /// Counts `chunk`; false once the event it ends in runs past the bound.
-    fn observe(&mut self, chunk: &[u8]) -> bool {
-        for &byte in chunk {
-            if self.was_carriage_return {
-                self.was_carriage_return = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-            match byte {
-                b'\r' => {
-                    self.was_carriage_return = true;
-                    self.finish_line();
-                }
-                b'\n' => self.finish_line(),
-                _ => {
-                    if self.line_size == 0 {
-                        self.is_comment_line = byte == b':';
-                    }
-                    self.line_size = self.line_size.saturating_add(1);
-                }
-            }
-            if self.retained_size.saturating_add(self.line_size) > self.max_size {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn finish_line(&mut self) {
-        if self.line_size == 0 {
-            self.retained_size = 0;
-        } else if !self.is_comment_line {
-            self.retained_size = self
-                .retained_size
-                .saturating_add(self.line_size)
-                .saturating_add(1);
-        }
-        self.line_size = 0;
-        self.is_comment_line = false;
-    }
-}
-
 impl Stream for BoundedEventBytes {
     type Item = Result<Bytes, SseBodyError>;
 
@@ -835,7 +771,7 @@ impl Stream for BoundedEventBytes {
         if !this.limiter.observe(&chunk) {
             this.is_cut = true;
             return Poll::Ready(Some(Err(SseBodyError::TooLarge {
-                max_event_size: this.limiter.max_size,
+                max_event_size: this.limiter.max_size(),
             })));
         }
         Poll::Ready(Some(Ok(chunk)))

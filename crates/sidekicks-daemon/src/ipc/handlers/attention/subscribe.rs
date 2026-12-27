@@ -201,8 +201,11 @@ mod tests {
             )
         };
 
-        let Ok(Reply::Subscription { feed: phone, .. }) =
-            subscribe(CallOrigin::Forwarded(device("device-phone"))).await
+        let Ok(Reply::Subscription { feed: phone, .. }) = subscribe(CallOrigin::ForwardedDevice {
+            device_id: device("device-phone"),
+            channel_key: [0; 32],
+        })
+        .await
         else {
             panic!("another device's whole subscription answers a subscription");
         };

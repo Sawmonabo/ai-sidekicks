@@ -9,11 +9,16 @@ use sidekicks_contracts::account::sign_in::{
     AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse, AccountSignInCodeSubmit,
     AccountSignInCodeSubmitResponse, AccountSignInSubscribe, AccountSignOut,
 };
-use sidekicks_contracts::device::{DeviceStatementApply, DeviceTrustedList};
+use sidekicks_contracts::device::{
+    ControlPlaneCall, ControlPlaneSubscribe, DeviceStatementApply, DeviceTrustedList,
+};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::relay::RelayRepin;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::latest_value::watch_values;
+use sidekicks_ipc::stream::latest_value::watch_changes;
 
 use crate::hosted_account::HostedSignIn;
 
@@ -62,6 +67,21 @@ pub(crate) fn register(
         }
         .boxed()
     })?;
+    let repin = Arc::clone(&account);
+    registry.register::<RelayRepin, _>(move |request, context| {
+        let account = Arc::clone(&repin);
+        async move {
+            if !context.origin.is_local() {
+                return Err(DomainError::new(
+                    "Change the relay key on this computer.",
+                    RefusalCode::AuthCallerRefused,
+                )
+                .into());
+            }
+            account.repin(request.spki_hash, context.cancellation).await
+        }
+        .boxed()
+    })?;
     let sign_in = Arc::clone(&account);
     registry.register::<AccountSignIn, _>(move |request, context| {
         let account = Arc::clone(&sign_in);
@@ -102,9 +122,36 @@ pub(crate) fn register(
         }
         .boxed()
     })?;
+    let calls = Arc::clone(&account);
+    registry.register::<ControlPlaneCall, _>(move |request, context| {
+        let account = Arc::clone(&calls);
+        async move {
+            account
+                .forward(&context.origin, request, &context.cancellation)
+                .await
+        }
+        .boxed()
+    })?;
+    let devices = Arc::clone(&account);
+    registry.register_subscription::<ControlPlaneSubscribe, _>(
+        move |_, context, subscription_id| {
+            let account = Arc::clone(&devices);
+            async move {
+                let feed = context
+                    .cancellation
+                    .run_until_cancelled(account.subscribe_devices(&context.origin))
+                    .await
+                    .ok_or(HandlerError::Canceled)??;
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )?;
     let subscribe = Arc::clone(&account);
     registry.register_subscription::<AccountSignInSubscribe, _>(move |_, _, subscription_id| {
-        let feed = watch_values(subscribe.subscribe());
+        let mut state = subscribe.subscribe();
+        state.mark_changed();
+        let feed = watch_changes(state, |value| std::future::ready(Ok(Some(value.account))));
         async move { Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed)) }.boxed()
     })?;
     let sign_out = Arc::clone(&account);

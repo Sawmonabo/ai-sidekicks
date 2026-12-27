@@ -241,9 +241,7 @@ pub(crate) async fn stop_work(
             failures.push(failure);
         }
     }
-    // Before the mutating calls and the run queue are waited out, since a start, a restart or a
-    // resume waits out a sign-in on its account; before the drivers, whose services the flows
-    // run on; and before the observer, which a finished sign-in hands its account.
+    // Starts and resumes wait on sign-in. Drain it before calls, queue, drivers and observer.
     if let Some(provider_accounts) = &mut process.provider_accounts {
         process
             .stop_record
@@ -254,6 +252,9 @@ pub(crate) async fn stop_work(
         }
         // Before the drivers, whose legs its sign-outs run through.
         failures.extend(provider_accounts.end_minted_home_sweep(remaining()).await);
+    }
+    if let Some(remote) = process.remote_control.take() {
+        failures.extend(end_start_tasks([("Remote Control", remote)], remaining()).await);
     }
     if let Some(account) = process.hosted_account.take()
         && let Err(failure) = wait_within(remaining(), "hosted sign-in", account.stop()).await

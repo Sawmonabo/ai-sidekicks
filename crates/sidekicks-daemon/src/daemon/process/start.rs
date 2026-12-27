@@ -671,7 +671,7 @@ impl DaemonProcess {
             "the gate chain is built once"
         );
         self.in_flight = Some(Arc::clone(&gates.in_flight));
-        let services = GatewayServices {
+        let services = Arc::new(GatewayServices {
             device_id: Some(machine_device_id),
             dispatch: gates.dispatch,
             registry,
@@ -684,11 +684,11 @@ impl DaemonProcess {
                 shells: restart::attach(&mut self.shells, inputs.shells, run_folder).await,
             }),
             page_host,
-        };
+        });
         let gateway = bind_socket(
             || {
                 LocalGateway::start(
-                    services,
+                    Arc::clone(&services),
                     Arc::clone(&caller_process_reader),
                     &secure_defaults,
                 )
@@ -741,9 +741,8 @@ impl DaemonProcess {
         // Before the recovery pass, whose resumes and the socket's first writes are the first calls
         // that can run a command, so every open window it reads is the last run's.
         session.settle_command_windows().await;
-        // Before the recovery pass too, so a turn its resumes end is captured; its own pass over
-        // the turn ends the last run left lists them once the recovery pass has marked each
-        // damaged session, beside the rest of the start.
+        // Capture turns ended during resume. Wait for recovery to mark damaged sessions
+        // before listing turn ends left by the last run.
         let recovery_ran = Arc::new(Notify::new());
         let recovered = Arc::clone(&recovery_ran);
         self.turn_capturing = Some(
@@ -764,8 +763,9 @@ impl DaemonProcess {
             recovery_ran.notify_one();
             inputs.cloud.recover(&self.work_stop).await;
         }
-        // Right after the recovery pass, so the sweep reads what the last stop left before the
-        // session services' follows begin.
+        let remote = inputs.remote_control;
+        self.remote_control =
+            Some(remote.start(services, live_settings.clone(), self.work_stop.clone()));
         self.attention = Some(attention.start(self.work_stop.clone()).await?);
         // After the pass, so no read or window start meets a run the last stop left live.
         provider_accounts.start(&followers).await?;

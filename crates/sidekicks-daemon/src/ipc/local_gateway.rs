@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use self::connection::serve_forwarded;
 use self::page_host::PageHostRole;
 use self::writer::Outbox;
 use crate::bootstrap::SecureDefaults;
@@ -180,7 +181,7 @@ impl LocalGateway {
     /// already there, and starts accepting. Fails with `AddrInUse` when a daemon listens there or
     /// a stopped one left its file, and with the bind's error otherwise.
     pub(crate) fn start(
-        services: GatewayServices,
+        services: Arc<GatewayServices>,
         caller_process_reader: Arc<dyn CallerProcessReader>,
         secure_defaults: &SecureDefaults,
     ) -> io::Result<Self> {
@@ -190,7 +191,7 @@ impl LocalGateway {
         let accepting = tokio::spawn(accept_connections(
             listener,
             guest_calls,
-            Arc::new(services),
+            services,
             caller_process_reader,
             stop.clone(),
         ));

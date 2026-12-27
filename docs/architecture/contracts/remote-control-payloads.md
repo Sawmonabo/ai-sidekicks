@@ -21,7 +21,8 @@ The machine's own record on the control plane: the daemon registers it, and the 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
 | `machine.remoteControl.read` | `query` | `MachineRemoteControlReadRequest` | `MachineRemoteControlResponse` gives the enrolled computer's permission on the account, including while offline. |
-| `machine.remoteControl.update` | `mutation` | `MachineRemoteControlUpdateRequest` | `MachineRemoteControlResponse` gives the stored permission. Any signed-in device on that account can turn it off. Enabling requires the selected machine's own live token family, otherwise `machine.remoteControl.onlyAtThisComputer` (403). |
+| `machine.remoteControl.update` | `mutation` | `MachineRemoteControlUpdateRequest` | `MachineRemoteControlResponse` gives the stored permission. Any signed-in device on that account can turn it off. The local `controlPlane.call` accepts this procedure only for another computer with `enabled: false`. This computer's own switch goes through `machine.settings.update`. Enabling requires the selected machine's own live token family, otherwise `machine.remoteControl.onlyAtThisComputer` (403). |
+| `machine.statement.acknowledge` | `mutation` | `MachineStatementAcknowledgeRequest` with `statementHead` | `EmptyPayload` (`{}`). The credential selects the machine. It acknowledges a pending revocation only after verifying and committing that statement head locally. |
 | `machine.register` | `mutation` | `MachineRegisterRequest` | `EmptyPayload` (`{}`). The selected machine's own live token family and current enrolled key are required. A different key returns `machine.keyChanged` (409). The transaction checks permission again and returns `machine.remoteControl.off` (409) if disabled. Registration refreshes only platform and service version. |
 | `machine.rename` | `mutation` | `MachineRenameRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY (Plan-025 Phase 3) |
 | `machine.remove` | `mutation` | `MachineRemoveRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY; the removal is the `machine.removed` statement it posts to the account's chain (Plan-025 Phase 5) |
@@ -73,9 +74,13 @@ interface MachineCertificateChallengeUpdateRequest {
 }
 ```
 
+### This Computer's Device List
+
+The desktop and CLI follow `controlPlane.subscribe` with `{procedure: "device.subscribe", input: {}}`. After the subscription acknowledgment each `DeviceListReading` replaces the previous one. Its `type` is `live` with `list`, `held` with the last `list`, its `asOf` time and `reason` (`connecting`, `unreachable` or `notFollowing`), or `unread` with `reason` (`unreachable` or `signedOut`). The service shares the enabled machine's authenticated stream. Only a local caller can read it. Turning Remote Control off clears the list and closes subscriptions. While signed in with access off, an explicit read takes the first authenticated snapshot and closes the response. It returns `held` with `notFollowing` or an `unread` reason, then ends. It never registers the machine, keeps a list or retries. A device's `appVersion` is required and reads `null` until reported.
+
 ### Device, Statement Chain And Push Method Registry
 
-The control-plane procedures that keep the person's devices, passkeys and trust chain, and deliver a sealed push. A device calls them directly; the desktop app follows `device.subscribe` through the service's `controlPlane.subscribe` and calls the rest through its `controlPlane.call`. Every call is decided against the caller's verified PASETO `sub`, from any device the chain has not revoked, and the owning user is never a request member. The members are the ones [Spec-027 §Interfaces And Contracts](../../specs/027-remote-control.md#interfaces-and-contracts) states; the `device.*` shapes are in `crates/sidekicks-contracts/src/device.rs` and `device.push.send`'s in `crates/sidekicks-contracts/src/push.rs`, each landing with the unit that builds it.
+The control-plane procedures that keep the person's devices, passkeys and trust chain, and deliver a sealed push. A device calls them directly; the desktop app follows `device.subscribe` through the service's `controlPlane.subscribe` and uses `controlPlane.call` for the [listed procedures only](./api-payload-contracts.md#controlplane). Every call is decided against the caller's verified PASETO `sub`, from any device the chain has not revoked, and the owning user is never a request member. The members are the ones [Spec-027 §Interfaces And Contracts](../../specs/027-remote-control.md#interfaces-and-contracts) states; the `device.*` shapes are in `crates/sidekicks-contracts/src/device.rs` and `device.push.send`'s in `crates/sidekicks-contracts/src/push.rs`, each landing with the unit that builds it.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
@@ -183,9 +188,9 @@ interface RelayNegotiationResponse {
   // where each end asks its public address for the direct path, as host:port:
   // `stun.cloudflare.com:3478` on the Workers relay, the relay's own UDP 3478 on the Compose relay
   stunAddress: string;
-  transportProtocol: string;
+  transportProtocol: "websocket";
   connectionToken: string; // short-lived connect token bound to the calling device or machine and to the machine it reaches; a token presented for another device or machine is refused, and an expired one is refused
-  ttl: number; // seconds
+  ttl: number; // 300 seconds
 }
 
 // The control plane keeps no presence record and no session. Whether a device is connected is read
@@ -194,6 +199,10 @@ interface RelayNegotiationResponse {
 // device runs a fresh handshake on its channel and reopens its sessions over it, each stream resuming
 // from its last event through the machine's own `session.*` methods.
 ```
+
+**Relay negotiation.** The signed `relay.negotiate` call uses the live sign-in’s enrolled computer or confirmed device link. A computer must have Remote Control on at both ends when reaching another computer. A target without a known forwarding object on Workers answers `relay.connectionFailed` with `reason: "unreachable"`.
+
+The client dials `relayEndpoint` unchanged on the issuer’s WSS origin. The last segment of `/relay.connect/{pair}` is the unpadded base64url encoding of the UTF-8 JSON object `{peer, machineId}` in that order, with the typed `PeerId` including its kind. The issuer signs the exact segment as the PASETO v4.public implicit assertion for audience `relay-connect`. The handshake offers `paseto-v4` and the unpadded base64url encoding of the token in `Sec-WebSocket-Protocol`. The relay echoes only `paseto-v4`.
 
 **The channel.** Each channel is the Noise Protocol Framework's KK handshake and transport in one of two profiles, run afresh on every connection and every 10 minutes on a long one ([Spec-027 §The encryption envelope](../../specs/027-remote-control.md#the-encryption-envelope)). The connection's first frame, before any handshake message, is `{channelVersion, profiles}`: the channel version and the profiles the connecting device runs, in its order of preference. The machine answers `{profile}`, the first of them it also runs, or closes the connection with `channel.noCommonProfile` ([Error Contracts §Relay](./error-contracts.md#relay)), with nothing to fall back to. Both ends bind the offer and the answer into the handshake's prologue. A profile is one full Noise protocol name, and there are two, `Noise_KK_25519_AESGCM_SHA256` offered first and `Noise_KK_25519_ChaChaPoly_SHA256` second, on `snow` (built with `ring-accelerated`) on the machine. The first frame's shape, the profile names and `channel.noCommonProfile` are wire, so they live in `crates/sidekicks-contracts`, and the channel's TypeScript side for the web client and the iPhone app imports their generated TypeScript.
 

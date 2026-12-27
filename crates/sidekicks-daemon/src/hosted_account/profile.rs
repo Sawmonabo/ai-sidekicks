@@ -132,7 +132,7 @@ impl HostedSignIn {
             relay_origin: Some(origin),
             user_id,
             ..
-        } = &*state
+        } = &state.account
         else {
             return Err(not_signed_in());
         };
@@ -181,7 +181,10 @@ impl HostedSignIn {
         }
         session.selected_client(origin, user_id)?;
         self.ensure_credentials(session).await.map_err(|error| {
-            if matches!(&*self.state.borrow(), AccountSignInState::SignedOut { .. }) {
+            if matches!(
+                &self.state.borrow().account,
+                AccountSignInState::SignedOut { .. }
+            ) {
                 not_signed_in()
             } else {
                 call_failure(error)
@@ -295,6 +298,9 @@ impl HostedSignIn {
             .extend_trust(&origin, user_id, trust.suffix)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        if let Some(grant) = &mut session.remote {
+            grant.publish(trust.head, trust.peers);
+        }
         Ok(Some(trust.view))
     }
 
@@ -335,7 +341,7 @@ impl Session {
         if &record.relay_origin != origin || signed_in.user_id != user_id {
             return Err(account_changed());
         }
-        self.client.as_deref().ok_or_else(not_signed_in)
+        self.client.get().map(Arc::as_ref).ok_or_else(not_signed_in)
     }
 }
 

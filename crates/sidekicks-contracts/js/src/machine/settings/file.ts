@@ -3,7 +3,9 @@
 import {
   MACHINE_SETTINGS_DEFAULTS,
   PENDING_LEAD_SESSION_KEY,
+  REMOTE_CONTROL_APPROVALS_KEY,
   validateMachineSettings,
+  validateRemoteControlApprovals,
   type MachineSettings,
 } from "../../generated/machine/settings.js";
 import { validateSessionId } from "../../generated/session/id.js";
@@ -20,6 +22,11 @@ export function parseMachineSettingsFile(fileJson: unknown): MachineSettings | n
     if (!validateSessionId(pending)) {
       return null;
     }
+    stored = members;
+  }
+  if (isJsonObject(stored) && Object.hasOwn(stored, REMOTE_CONTROL_APPROVALS_KEY)) {
+    const { [REMOTE_CONTROL_APPROVALS_KEY]: approvals, ...members } = stored;
+    if (!validateRemoteControlApprovals(approvals)) return null;
     stored = members;
   }
   const settings = laidOverDefaults(MACHINE_SETTINGS_DEFAULTS, stored);

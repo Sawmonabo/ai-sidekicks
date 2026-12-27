@@ -120,6 +120,8 @@ pub(crate) struct DaemonProcess {
     pub(crate) database: Option<DatabaseFile>,
     /// In-flight grants finish before the machine keys and database close.
     pub(crate) hosted_account: Option<Arc<crate::hosted_account::HostedSignIn>>,
+    /// Follows the saved switch and hosted grant until the service stops.
+    pub(crate) remote_control: Option<JoinHandle<()>>,
     /// This machine's two keys, whose background read the stop joins within the drain bound.
     pub(crate) machine_identity: Option<Arc<MachineIdentity>>,
     /// When the latest stop began, from which what is left of its drain bound is counted.
@@ -254,6 +256,7 @@ impl DaemonProcess {
             data_folder_lock: None,
             database: None,
             hosted_account: None,
+            remote_control: None,
             machine_identity: None,
             stop_started: None,
             stop_intent,

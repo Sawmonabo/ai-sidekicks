@@ -189,7 +189,7 @@ async fn revoke_offline(
 
     data_folder.verify()?;
     let database = data_folder.path().join(DAEMON_DATABASE_FILE_NAME);
-    let origin = if tokio::fs::try_exists(&database)
+    let issuer = if tokio::fs::try_exists(&database)
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(
@@ -207,7 +207,7 @@ async fn revoke_offline(
             );
         }
         match record {
-            Ok(record) => record.map(|record| record.relay_origin),
+            Ok(record) => record,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
@@ -231,7 +231,7 @@ async fn revoke_offline(
     };
     data_folder.verify()?;
     let keychain = secret_items.keychain(KeychainService::HostedAccount);
-    crate::hosted_account::revoke_before_erase(&keychain, &clock, origin, None).await;
+    crate::hosted_account::revoke_before_erase(&keychain, &clock, issuer).await;
     data_folder.verify()
 }
 

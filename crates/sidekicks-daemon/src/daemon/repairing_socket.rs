@@ -237,7 +237,7 @@ async fn bind_repairing_socket(
         },
     )?;
     let registry = Arc::new(builder.freeze());
-    let services = GatewayServices {
+    let services = Arc::new(GatewayServices {
         device_id: None,
         dispatch: Arc::new(negotiator.gate(
             Arc::clone(&registry) as Arc<dyn Dispatch>,
@@ -252,7 +252,7 @@ async fn bind_repairing_socket(
         presence: Arc::default(),
         hooks: Arc::new(RepairingSocketHooks),
         page_host: Arc::default(),
-    };
+    });
     prepare_run_folder(deps.run_folder).await?;
     let caller_process_reader = Arc::clone(&deps.caller_process_reader);
     Ok(bind_socket(

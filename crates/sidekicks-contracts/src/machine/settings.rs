@@ -1,6 +1,4 @@
-//! Machine settings and their read, update and subscription methods. Only the service writes
-//! `<home>/.ai-sidekicks/machine-settings.json`. Desktop startup can read it directly.
-//! Missing keys take the same defaults for every reader.
+//! Only the service writes machine settings. Desktop startup reads the same defaults.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -36,7 +34,10 @@ mod provider;
 mod voice;
 
 pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
-pub use file::{MachineSettingsFileFault, StoredMachineSettings, parse_machine_settings_file};
+pub use file::{
+    DisplacedRelay, MachineSettingsFileFault, RemoteControlApprovals, RemoteControlOwner,
+    StoredMachineSettings, parse_machine_settings_file,
+};
 pub use notifications::{MailboxChange, NotificationKind, NotificationSettingsChange};
 pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
@@ -50,6 +51,8 @@ ts_constants! {
         [DAEMON_DATA_FOLDER_NAME, "machine-settings.json"];
     /// Disk-only key for a lead effort awaiting the provider's first model selection.
     pub const PENDING_LEAD_SESSION_KEY: &str = "pendingLeadSession";
+    /// Disk-only key for the grant and any issuers still owed a disablement.
+    pub const REMOTE_CONTROL_APPROVALS_KEY: &str = "remoteControlApprovals";
     /// The most UTF-16 units one environment entry, `NAME=value` and its NUL, may fill: Windows'
     /// 32,767 characters a variable, the tightest limit of the three platforms, read as the whole
     /// entry. A name's or a value's own cap takes the same number but counts code points; only the
@@ -801,13 +804,20 @@ methods! {
             params: MachineSettingsUpdateRequest,
             result: MachineSettingsUpdateResponse,
             refusals: [
+                AccountNotSignedIn,
                 AttentionDeliveryNotConfigured,
                 DaemonBackupFolderRefused,
+                MachineKeyChanged,
+                MachinePermissionDenied,
+                MachineRemoteControlOff,
                 MachineRemoteControlOnlyAtThisComputer,
+                MachineRemoteControlUnavailable,
                 MachineWakeHelperInstallFailed,
                 MachineWakeHelperCleanupFailed,
                 ProjectEnvironmentNameRefused,
                 ProjectBranchPatternRefused,
+                RelayConnectionFailed,
+                RelayRateLimited,
                 RepoMountDistributionNeedsWsl2,
                 RepoMountDistributionNotFound,
                 RepoMountRootResolutionFailed,
@@ -870,6 +880,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SharedShellMode>(),
         Definition::read::<GitApprovalSettings>(),
         Definition::read::<CommandApprovalSettings>(),
+        Definition::read::<RemoteControlOwner>(),
+        Definition::read::<DisplacedRelay>(),
+        Definition::read::<RemoteControlApprovals>().checked(),
         Definition::read::<MachineSettings>().checked(),
         Definition::read::<MachineSettingsChange>().checked(),
         Definition::read::<SettingsFileRepairCause>(),

@@ -2,24 +2,29 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use futures::future::{BoxFuture, join_all};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::webauthn::ceremony::RefreshToken;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 use sidekicks_store::credential_store::SecretKeychain;
+use sidekicks_store::machine::hosted_account::HostedAccount;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::oauth_client::{CALL_TIMEOUT, RelayOAuthClient};
+use super::relay_tls::RelayTls;
 use super::retry_waits::retry_wait;
 use super::token_trade::{AccountError, TOKEN_ITEM, stored_refresh_token};
-use super::{HostedSignInStart, client_for};
+use super::{HostedSignInStart, LinkedRelay, client_for};
 
 const PREFIX: &str = "owed-revoke-";
 const CAPACITY: usize = 16;
@@ -29,6 +34,15 @@ const CAPACITY: usize = 16;
 struct OwedRevoke {
     relay_origin: SiteOrigin,
     refresh_token: RefreshToken,
+    issuer: Issuer,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Issuer {
+    Linked,
+    // An interrupted first sign-in can belong to a different issuer from a later link.
+    Attempt { pin: Option<Sha256Hex> },
 }
 
 #[derive(Default)]
@@ -36,6 +50,7 @@ struct Pending {
     due: Option<SystemTime>,
     retry: usize,
     original: Option<OriginalToken>,
+    retiring: Option<TaskTracker>,
 }
 
 /// What must happen to the original credential slot before accepting a new grant.
@@ -50,9 +65,11 @@ pub(super) enum OriginalToken {
 }
 
 pub(super) struct Revocations {
+    linked: LinkedRelay,
     keychain: Arc<dyn SecretKeychain>,
     clock: Arc<dyn WallClock>,
     pending: Mutex<Pending>,
+    network_queued: AtomicBool,
     timer: ArmedInstant,
     stop: CancellationToken,
 }
@@ -60,11 +77,14 @@ pub(super) struct Revocations {
 impl Revocations {
     pub(super) fn new(
         services: &HostedSignInStart,
+        linked: LinkedRelay,
         signed_out_origin: Option<SiteOrigin>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            linked,
             keychain: Arc::clone(&services.keychain),
             clock: Arc::clone(&services.clock),
+            network_queued: AtomicBool::new(false),
             pending: Mutex::new(Pending {
                 original: signed_out_origin.map(|origin| OriginalToken::Transfer {
                     origin,
@@ -86,14 +106,16 @@ impl Revocations {
     pub(super) async fn retire(
         self: &Arc<Self>,
         original: OriginalToken,
+        retiring: Option<TaskTracker>,
     ) -> Result<(), AccountError> {
         let mut pending = self.pending.lock().await;
+        pending.retiring = retiring;
         pending.retry = 0;
         if let OriginalToken::Transfer { origin, token } = &original {
             // A removal can arrive before the first token read. Keep the same
             // obligation as a restart so a failed read cannot lose its issuer.
             let kept = if let Some(token) = token {
-                match self.keep(origin, token).await {
+                match self.keep(origin, token, Issuer::Linked).await {
                     Ok(()) => true,
                     Err(error) => {
                         tracing::warn!(
@@ -120,7 +142,12 @@ impl Revocations {
         result
     }
 
-    async fn keep(&self, origin: &SiteOrigin, token: &RefreshToken) -> Result<(), AccountError> {
+    async fn keep(
+        &self,
+        origin: &SiteOrigin,
+        token: &RefreshToken,
+        issuer: Issuer,
+    ) -> Result<(), AccountError> {
         let keychain = self.keychain.as_ref();
         let accounts = names(keychain).await?;
         for account in accounts
@@ -135,6 +162,7 @@ impl Revocations {
         let item = OwedRevoke {
             relay_origin: origin.clone(),
             refresh_token: token.clone(),
+            issuer,
         };
         let value = SecretString::from(serde_json::to_string(&item)?);
         keychain
@@ -157,7 +185,9 @@ impl Revocations {
             };
             // The original slot is itself durable. A retry must not create a second item
             // or depend on listing unrelated credentials. Repeating a revoke is harmless.
-            client_for(origin, &self.clock).revoke(&token).await?;
+            linked_issuer(self.linked.get(), origin)?
+                .revoke(&token)
+                .await?;
             pending.original = Some(OriginalToken::Remove);
         }
         if matches!(pending.original, Some(OriginalToken::Remove)) {
@@ -179,7 +209,18 @@ impl Revocations {
                 "a canceled or failed sign-in still needs revocation"
             );
             let mut pending = self.pending.lock().await;
-            if let Err(error) = self.keep(origin, token).await {
+            let issuer = if self
+                .linked
+                .get()
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), client))
+            {
+                Issuer::Linked
+            } else {
+                Issuer::Attempt {
+                    pin: client.tls.pin(),
+                }
+            };
+            if let Err(error) = self.keep(origin, token, issuer).await {
                 tracing::error!(
                     error = error.as_ref() as &dyn std::error::Error,
                     "the revoke could not be kept for a retry"
@@ -200,6 +241,12 @@ impl Revocations {
     }
 
     async fn send(self: &Arc<Self>, pending: &mut Pending) {
+        // The session lock can be released while the connection, network
+        // watch and live list finish dropping. Never revoke ahead of them.
+        if let Some(retiring) = &pending.retiring {
+            retiring.wait().await;
+            pending.retiring = None;
+        }
         if self.stop.is_cancelled() {
             return;
         }
@@ -220,7 +267,7 @@ impl Revocations {
             }
             Ok(accounts) => {
                 let sent = join_all(accounts.iter().take(CAPACITY).map(|account| async move {
-                    send_owed(keychain, &self.clock, account).await?;
+                    send_owed(keychain, &self.clock, self.linked.get(), account).await?;
                     keychain.remove(account).await?;
                     Ok::<_, AccountError>(())
                 }))
@@ -264,7 +311,25 @@ impl Revocations {
             Some(OriginalToken::Transfer { token, .. }) => token,
             Some(OriginalToken::Remove) | None => None,
         });
-        revoke_before_erase(self.keychain.as_ref(), &self.clock, origin, live).await;
+        let client = origin
+            .as_ref()
+            .and_then(|origin| linked_issuer(self.linked.get(), origin).ok());
+        erase_revocations(self.keychain.as_ref(), &self.clock, client.as_ref(), live).await;
+    }
+}
+
+impl super::HostedSignIn {
+    /// Coalesce changes from the running network watch into one further round.
+    pub(crate) fn network_available(&self) {
+        let owed = Arc::clone(&self.revocations);
+        if !owed.network_queued.swap(true, Ordering::AcqRel) {
+            self.finishing.spawn(async move {
+                let mut pending = owed.pending.lock().await;
+                owed.network_queued.store(false, Ordering::Release);
+                pending.retry = 0;
+                owed.send(&mut pending).await;
+            });
+        }
     }
 }
 
@@ -302,9 +367,20 @@ async fn names(keychain: &dyn SecretKeychain) -> Result<Vec<String>, AccountErro
     Ok(accounts)
 }
 
+fn linked_issuer(
+    client: Option<&Arc<RelayOAuthClient>>,
+    origin: &SiteOrigin,
+) -> Result<Arc<RelayOAuthClient>, AccountError> {
+    client
+        .filter(|client| client.relay.origin().ascii_serialization() == origin.as_str())
+        .cloned()
+        .ok_or_else(|| "the revoke belongs to a different relay".into())
+}
+
 async fn send_owed(
     keychain: &dyn SecretKeychain,
     clock: &Arc<dyn WallClock>,
+    linked: Option<&Arc<RelayOAuthClient>>,
     name: &str,
 ) -> Result<(), AccountError> {
     let item = keychain
@@ -316,9 +392,11 @@ async fn send_owed(
     if !revoke.relay_origin.as_str().starts_with("https://") {
         return Err("the outstanding revoke has no secure issuer".into());
     }
-    client_for(&revoke.relay_origin, clock)
-        .revoke(&revoke.refresh_token)
-        .await?;
+    let issuer = match revoke.issuer {
+        Issuer::Linked => linked_issuer(linked, &revoke.relay_origin)?,
+        Issuer::Attempt { pin } => client_for(&revoke.relay_origin, clock, RelayTls::known(pin)),
+    };
+    issuer.revoke(&revoke.refresh_token).await?;
     Ok(())
 }
 
@@ -327,11 +405,26 @@ async fn send_owed(
 pub(crate) async fn revoke_before_erase(
     keychain: &dyn SecretKeychain,
     clock: &Arc<dyn WallClock>,
-    origin: Option<SiteOrigin>,
+    record: Option<HostedAccount>,
+) {
+    let client = record.map(|record| {
+        client_for(
+            &record.relay_origin,
+            clock,
+            RelayTls::known(record.relay_spki),
+        )
+    });
+    erase_revocations(keychain, clock, client.as_ref(), None).await;
+}
+
+async fn erase_revocations(
+    keychain: &dyn SecretKeychain,
+    clock: &Arc<dyn WallClock>,
+    linked: Option<&Arc<RelayOAuthClient>>,
     live: Option<RefreshToken>,
 ) {
     let send_live = async {
-        let Some(origin) = origin else { return };
+        let Some(client) = linked else { return };
         let token = match live {
             Some(token) => token,
             None => match stored_refresh_token(keychain).await {
@@ -346,7 +439,7 @@ pub(crate) async fn revoke_before_erase(
                 }
             },
         };
-        if let Err(error) = client_for(&origin, clock).revoke(&token).await {
+        if let Err(error) = client.revoke(&token).await {
             tracing::warn!(
                 error = &error as &dyn Error,
                 "the relay could not revoke the live sign-in at erase"
@@ -369,7 +462,7 @@ pub(crate) async fn revoke_before_erase(
                 .into_iter()
                 .take(CAPACITY)
                 .map(|account| async move {
-                    if let Err(error) = send_owed(keychain, clock, &account).await {
+                    if let Err(error) = send_owed(keychain, clock, linked, &account).await {
                         tracing::warn!(
                             error = error.as_ref() as &dyn Error,
                             "an outstanding revoke could not be sent at erase"

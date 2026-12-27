@@ -10,8 +10,8 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust::canonical::statement_hash;
-use sidekicks_contracts::trust::chain::{TrustedDevice as VerifiedDevice, VerifiedChain};
-use sidekicks_contracts::trust_statement::TrustStatement;
+use sidekicks_contracts::trust::chain::VerifiedChain;
+use sidekicks_contracts::trust_statement::{ChannelPublicKey, TrustStatement};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
 use tokio::sync::MutexGuard;
@@ -97,25 +97,51 @@ impl HostedSignIn {
     }
 }
 
-/// A caller cannot supply its own admission. A revocation inside this batch
-/// can end the calling device's authority for the very next request.
+/// Read only the already retained, verified prefix. A batch cannot admit its own
+/// sender. It can revoke that sender or replace a computer's key for the next call.
 pub(super) fn trusted_caller(
     caller: &CallOrigin,
     machine: &MachineId,
-    trusted: &VerifiedChain<'_>,
-    retained: usize,
+    retained: &[TrustStatement],
 ) -> bool {
     match caller {
         CallOrigin::Local(Some(local)) => local.as_str() == machine.as_str(),
         CallOrigin::Local(None) => false,
-        CallOrigin::Forwarded(id) => {
-            let linked = |key: &VerifiedDevice<'_>| key.device_id == id && key.position < retained;
-            trusted.devices.iter().any(linked)
-                || trusted
-                    .revoked_devices
-                    .iter()
-                    .any(|entry| entry.position >= retained && linked(&entry.device))
-        }
+        CallOrigin::ForwardedDevice {
+            device_id: id,
+            channel_key,
+        } => retained
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TrustStatement::DeviceLinked {
+                    device_id,
+                    channel_key: ChannelPublicKey::X25519 { public_key },
+                    ..
+                } if id == device_id => Some(public_key.as_bytes() == channel_key),
+                TrustStatement::DeviceRevoked { device_id, .. } if id == device_id => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false),
+        CallOrigin::ForwardedMachine {
+            machine_id: id,
+            channel_key,
+            ..
+        } => retained
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TrustStatement::MachineAdded {
+                    machine_id,
+                    channel_key: ChannelPublicKey::X25519 { public_key },
+                    ..
+                } if id == machine_id => Some(public_key.as_bytes() == channel_key),
+                TrustStatement::MachineRemoved { machine_id, .. } if id == machine_id => {
+                    Some(false)
+                }
+                _ => None,
+            })
+            .unwrap_or(false),
     }
 }
 

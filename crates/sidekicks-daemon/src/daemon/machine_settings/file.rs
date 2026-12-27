@@ -29,8 +29,9 @@ use sidekicks_contracts::machine::settings::{
     BackupSettingsChange, BranchNamePattern, LastLeadModel, MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
     MachineSettings, MachineSettingsChange, MachineSettingsReading, NotificationSettingsChange,
     ProjectBranchPatternRefusedDetails, ProviderCommandPathValues, ProviderKnobValues,
-    ProviderSettingValues, SettingsFileRepair, SettingsFileRepairCause, SettingsFileRepairSource,
-    StoredMachineSettings, VoiceSettingsChange, parse_machine_settings_file,
+    ProviderSettingValues, RemoteControlApprovals, SettingsFileRepair, SettingsFileRepairCause,
+    SettingsFileRepairSource, StoredMachineSettings, VoiceSettingsChange,
+    parse_machine_settings_file,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -55,6 +56,9 @@ pub(crate) const BROKEN_FILE_EXTENSION: &str = "bad";
 /// Why the settings file could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MachineSettingsFileError {
+    /// An internal caller bypassed the signed Remote Control admission.
+    #[error("Remote Control requires an approved sign-in")]
+    MissingApproval,
     /// Another window selected a different recipient or transport.
     #[error("the mailbox changed")]
     MailboxChanged,
@@ -119,6 +123,7 @@ pub(crate) struct ProviderSettingsMembers<'settings> {
 struct DiskReading {
     reading: MachineSettingsReading,
     pending_lead_session: Option<SessionId>,
+    remote_approvals: RemoteControlApprovals,
     unkept_broken_file: Option<Vec<u8>>,
 }
 
@@ -170,6 +175,32 @@ impl MachineSettingsFile {
     pub(crate) async fn read(&self) -> Result<MachineSettingsReading, MachineSettingsFileError> {
         let mut repair = self.repair.lock().await;
         Ok(self.read_from_disk(&mut repair).await?.reading)
+    }
+
+    /// Read the private owners under the same repair lock as every settings update.
+    /// Fails as [`Self::read`] does.
+    pub(crate) async fn remote_approvals(
+        &self,
+    ) -> Result<RemoteControlApprovals, MachineSettingsFileError> {
+        let mut repair = self.repair.lock().await;
+        Ok(self.read_from_disk(&mut repair).await?.remote_approvals)
+    }
+
+    /// Commit a signed decision and its local switch together. Fails as [`Self::update`] does.
+    pub(crate) async fn change_remote(
+        &self,
+        change: impl FnOnce(&mut RemoteControlApprovals) + Send,
+    ) -> Result<MachineSettings, MachineSettingsFileError> {
+        self.write_change(|stored| {
+            let before = stored.remote_approvals.clone();
+            change(&mut stored.remote_approvals);
+            let active = stored.remote_approvals.active.is_some();
+            let changed =
+                before != stored.remote_approvals || stored.settings.remote_control != active;
+            stored.settings.remote_control = active;
+            Ok(changed)
+        })
+        .await
     }
 
     /// Inspect an atomic settings snapshot for a cancelable listing, even without a service
@@ -308,6 +339,7 @@ impl MachineSettingsFile {
         let mut stored = StoredMachineSettings {
             settings: current.reading.settings,
             pending_lead_session: current.pending_lead_session,
+            remote_approvals: current.remote_approvals,
         };
         if !change(&mut stored)? {
             return Ok(stored.settings);
@@ -379,16 +411,21 @@ impl MachineSettingsFile {
                 return Ok(DiskReading {
                     reading,
                     pending_lead_session: None,
+                    remote_approvals: RemoteControlApprovals::default(),
                     unkept_broken_file: None,
                 });
             }
             Err(error) => return Err(MachineSettingsFileError::Read(error)),
         };
         let cause = match parse_stored_file(&file_text) {
-            Ok(settings) => {
+            Ok(mut settings) => {
+                if !settings.settings.remote_control {
+                    settings.remote_approvals.disable();
+                }
                 return Ok(DiskReading {
                     reading: reading_of(settings.settings, repair.as_ref()),
                     pending_lead_session: settings.pending_lead_session,
+                    remote_approvals: settings.remote_approvals,
                     unkept_broken_file: None,
                 });
             }
@@ -405,6 +442,7 @@ impl MachineSettingsFile {
         };
         // A failed copy write can leave a stale opt-in beside a newer, disabled file.
         settings.settings.remote_control = false;
+        settings.remote_approvals.disable();
         if let RepairWrite::Failed { is_first } = self
             .write_repair(Some(&file_text), &settings, should_write_copy)
             .await
@@ -412,6 +450,7 @@ impl MachineSettingsFile {
             return Ok(DiskReading {
                 reading: self.unwritten_repair(settings.settings, repair, is_first),
                 pending_lead_session: settings.pending_lead_session,
+                remote_approvals: settings.remote_approvals,
                 unkept_broken_file: Some(file_text),
             });
         }
@@ -425,6 +464,7 @@ impl MachineSettingsFile {
         Ok(DiskReading {
             reading,
             pending_lead_session: settings.pending_lead_session,
+            remote_approvals: settings.remote_approvals,
             unkept_broken_file: None,
         })
     }
@@ -688,7 +728,10 @@ fn apply_change(
         MachineSettingsChange::KeepAwakeForOtherDevices(value) => {
             settings.keep_awake_for_other_devices = value;
         }
-        MachineSettingsChange::RemoteControl(value) => settings.remote_control = value,
+        // The lifecycle alone can write the switch and the matching receipt together.
+        MachineSettingsChange::RemoteControl(_) => {
+            return Err(MachineSettingsFileError::MissingApproval);
+        }
         MachineSettingsChange::Notifications(change) => {
             let preferences = &mut settings.notifications;
             match change {

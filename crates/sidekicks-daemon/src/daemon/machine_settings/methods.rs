@@ -28,6 +28,7 @@ use sidekicks_workspace::wsl;
 
 use super::account::UpdateMaintenance;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
+use crate::remote::lifecycle::UpdateRemoteControl;
 
 /// Why a `Branch names` pattern cannot be saved, `None` when it can: git's branch-name rule and
 /// a clash in each project that keeps no pattern of its own. Fails when git could not run.
@@ -48,6 +49,8 @@ pub(crate) struct MachineSettingsMethodsDeps {
     pub(crate) settings_file: Arc<MachineSettingsFile>,
     /// The observer and wake helper follow the shared preferences.
     pub(crate) update_maintenance: UpdateMaintenance,
+    /// Local opt-in and durable turn-off for this machine.
+    pub(crate) update_remote_control: UpdateRemoteControl,
     /// The names a registered provider's driver sets, which no environment row may name.
     pub(crate) driver_set_names: Vec<&'static str>,
     /// The check of a pattern past its placeholder rule.
@@ -75,6 +78,7 @@ pub(crate) fn register_machine_settings_methods(
             let file = Arc::clone(&updating_file);
             let spawner = deps.spawner.clone();
             let update_maintenance = Arc::clone(&deps.update_maintenance);
+            let update_remote_control = Arc::clone(&deps.update_remote_control);
             let driver_set_names = Arc::clone(&driver_set_names);
             let find_branch_pattern_refusal = Arc::clone(&find_branch_pattern_refusal);
             async move {
@@ -85,6 +89,11 @@ pub(crate) fn register_machine_settings_methods(
                             RefusalCode::MachineRemoteControlOnlyAtThisComputer,
                         )
                         .into());
+                    }
+                    MachineSettingsChange::RemoteControl(enabled) => {
+                        let settings =
+                            update_remote_control(*enabled, context.cancellation).await?;
+                        return Ok(MachineSettingsUpdateResponse { settings });
                     }
                     MachineSettingsChange::EnvironmentRows(rows) => {
                         refuse_environment_rows(rows, &driver_set_names)?;
@@ -124,7 +133,6 @@ pub(crate) fn register_machine_settings_methods(
                     | MachineSettingsChange::LastLeadModel(_)
                     | MachineSettingsChange::KeepAwakeWhileAgentWorks(_)
                     | MachineSettingsChange::KeepAwakeForOtherDevices(_)
-                    | MachineSettingsChange::RemoteControl(_)
                     | MachineSettingsChange::Notifications(_)
                     | MachineSettingsChange::RememberSiteData(_)
                     | MachineSettingsChange::BrowserToolsForAgents(_)
@@ -241,6 +249,7 @@ mod tests {
                     .expect("the spawner starts"),
                 settings_file: Arc::new(MachineSettingsFile::new(file_path.clone())),
                 update_maintenance: Arc::new(|_, _| panic!("no account change requested")),
+                update_remote_control: Arc::new(|_, _| panic!("no remote change requested")),
                 driver_set_names: Vec::new(),
                 find_branch_pattern_refusal: Arc::new(|_pattern| async { Ok(None) }.boxed()),
             },

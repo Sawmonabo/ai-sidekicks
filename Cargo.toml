@@ -256,6 +256,7 @@ snow = { version = "0.10.3", default-features = false, features = ["ring-acceler
 subtle = "2.6.1"
 time = "0.3.55"
 web-push-native = { version = "0.5.0", default-features = false, features = ["serialization"] }
+x509-parser = { version = "0.18.1", default-features = false }
 x25519-dalek = "3.0.0"
 zeroize = "1.9.1"
 

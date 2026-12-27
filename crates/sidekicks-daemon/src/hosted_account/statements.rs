@@ -1,7 +1,7 @@
 //! Verify the account's opening or a continuation of this machine's retained trust.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::account::methods::{
@@ -15,6 +15,7 @@ use sidekicks_contracts::account::sign_in::{
     AccountSignInFailureReason as Failure, AccountSignOutCause,
 };
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::{DeviceStatementList, DeviceStatementListRequest};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -24,8 +25,8 @@ use sidekicks_contracts::trust::chain::{EndedKey, VerifiedChain, check_chain, pa
 use sidekicks_contracts::trust::passkey::{AuthenticationCheck, CredentialCheck};
 use sidekicks_contracts::trust_statement::{
     AccountPasskeyAddedKind, ChainStatement, ChannelPublicKey, MachineAddedKind,
-    MachineAddedStatement, MachineIdentityKey, TrustStatement, TrustStatementSignature,
-    UnsignedAccountPasskeyAddedStatement, UnsignedMachineAddedStatement,
+    MachineAddedStatement, MachineIdentityKey, TrustStatement, TrustStatementHash,
+    TrustStatementSignature, UnsignedAccountPasskeyAddedStatement, UnsignedMachineAddedStatement,
 };
 use sidekicks_contracts::webauthn::ceremony::{AuthenticationResponse, PublicKeyCredentialType};
 use sidekicks_contracts::wire::base64::{Base64Array, Base64Text};
@@ -39,6 +40,7 @@ use super::HostedSignInStart;
 use super::credential_provider::SignedCalls;
 use super::oauth_client::{RelayOAuthClient, RelayOAuthError};
 use crate::passkey_check::verify_passkey;
+use crate::remote::channel::Peer;
 
 /// Verify the signed user before opening the chain. The first machine supplies
 /// its own opening. Every other grant must continue the retained history.
@@ -49,7 +51,7 @@ pub(super) async fn verify_sign_in(
     request: &OAuthPushedAuthorizationRequest,
     grant: &OAuthAuthorizationCodeRequest,
     reply: &OAuthAuthorizationCodeResponse,
-) -> Result<(AccountReadResponse, TrustedSuffix), Failure> {
+) -> Result<(AccountReadResponse, VerifiedTrust<()>), Failure> {
     let user = calls
         .call::<AccountRead>(&EmptyPayload {})
         .await
@@ -129,7 +131,7 @@ pub(super) async fn verify_sign_in(
             None
         }
     };
-    let VerifiedTrust { suffix, ended, .. } = verify_trust(
+    let trust = verify_trust(
         services,
         origin,
         user.user_id,
@@ -149,10 +151,10 @@ pub(super) async fn verify_sign_in(
         }
         TrustError::Identity(_) | TrustError::History(_) => Failure::CredentialStoreUnavailable,
     })?;
-    if ended.is_some() {
+    if trust.ended.is_some() {
         return Err(Failure::MachineKeyChanged);
     }
-    Ok((user, suffix))
+    Ok((user, trust))
 }
 
 /// Why this machine could not continue its verified account history.
@@ -195,6 +197,10 @@ pub(super) struct VerifiedTrust<T> {
     pub(super) suffix: TrustedSuffix,
     /// Whether the account ended this machine's key.
     pub(super) ended: Option<AccountSignOutCause>,
+    /// The final verified statement, including an unchanged retained head.
+    pub(super) head: TrustStatementHash,
+    /// Active machine and device keys at this head, for the current relay connection.
+    pub(super) peers: HashMap<PeerId, Peer>,
     /// The caller's selection at this same head.
     pub(super) view: T,
 }
@@ -279,9 +285,9 @@ pub(super) async fn verify_trust<T>(
         verified.insert(signature.place);
     }
     let trusted = check_chain(&statements, &verified).map_err(|_broken| TrustError::Invalid)?;
-    let machine_id = &services.machines.local_machine().machine_id;
+    let machine_id = services.machines.machine_id();
     if let Some(caller) = caller
-        && !super::devices::trusted_caller(&caller, machine_id, &trusted, retained)
+        && !super::devices::trusted_caller(&caller, machine_id, &statements[..retained])
     {
         return Err(TrustError::Caller);
     }
@@ -316,6 +322,8 @@ pub(super) async fn verify_trust<T>(
         Some(_) => Some(AccountSignOutCause::MachineKeyChanged),
         None => Some(AccountSignOutCause::MachineRemoved),
     };
+    let peers = Peer::trusted(&trusted);
+    let head = trusted.head_hash.clone();
     let view = project(trusted, &statements, keys.identity_key);
     Ok(VerifiedTrust {
         suffix: TrustedSuffix {
@@ -323,6 +331,8 @@ pub(super) async fn verify_trust<T>(
             statements: statements.split_off(retained),
         },
         ended,
+        head,
+        peers,
         view,
     })
 }

@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType, SubscriptionMethod};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received, write};
@@ -40,8 +41,22 @@ pub struct TransportId(pub u64);
 pub enum CallOrigin {
     /// A local connection. While the database is being repaired its device row is unavailable.
     Local(Option<DeviceId>),
-    /// A linked device identified by an authenticated forwarding channel.
-    Forwarded(DeviceId),
+    /// A linked client on its authenticated channel.
+    ForwardedDevice {
+        /// The verified device link.
+        device_id: DeviceId,
+        /// The link's public key at the channel handshake.
+        channel_key: [u8; 32],
+    },
+    /// Another computer on its authenticated channel.
+    ForwardedMachine {
+        /// The verified machine registration.
+        machine_id: MachineId,
+        /// The registration's public key at the channel handshake.
+        channel_key: [u8; 32],
+        /// The computer's device ID for attribution and presence only.
+        device_id: DeviceId,
+    },
 }
 
 /// What the gateway stamps on every call: never read from the request.
@@ -285,7 +300,9 @@ impl CallOrigin {
     pub fn device_id(&self) -> Option<&DeviceId> {
         match self {
             Self::Local(device) => device.as_ref(),
-            Self::Forwarded(device) => Some(device),
+            Self::ForwardedDevice { device_id, .. } | Self::ForwardedMachine { device_id, .. } => {
+                Some(device_id)
+            }
         }
     }
 

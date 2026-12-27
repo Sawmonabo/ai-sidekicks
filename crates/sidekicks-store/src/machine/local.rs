@@ -129,22 +129,17 @@ pub async fn read_or_mint_local_machine(
     })
 }
 
-/// Records `name` as this machine's friendly name once committed, when `machine_id` is this
-/// machine's; a rename of another machine changes nothing. Fails as the write does.
-pub async fn record_local_machine_rename(
-    writer: &DatabaseWriter,
+/// Keep a verified rename in the statement transaction. Other machines have no matching row.
+pub(super) fn record_local_machine_rename(
     machine_id: &MachineId,
     name: &TrustName,
-) -> Result<(), WriteError> {
-    writer
-        .write(vec![WriteStatement {
-            sql: Cow::Borrowed(UPDATE_LOCAL_MACHINE_NAME_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@name", name.as_str()),
-                text_binding("@machineId", machine_id.as_str()),
-            ]),
-            expected_row_count: None,
-        }])
-        .await?;
-    Ok(())
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(UPDATE_LOCAL_MACHINE_NAME_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@name", name.as_str()),
+            text_binding("@machineId", machine_id.as_str()),
+        ]),
+        expected_row_count: None,
+    }
 }

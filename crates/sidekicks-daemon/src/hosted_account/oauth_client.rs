@@ -17,7 +17,7 @@ use sidekicks_contracts::account::oauth::{
     OAuthRevokeRequest, OAuthRevokedToken, OAuthTokenTypeHint,
 };
 use sidekicks_contracts::account::sign_in::{
-    ACCOUNT_RELAY_UNREACHABLE, AccountSignInFailureReason,
+    ACCOUNT_MACHINE_KEY_CHANGED, ACCOUNT_RELAY_UNREACHABLE, AccountSignInFailureReason,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::relay::{RelayConnectionFailedDetails, RelayConnectionFailureReason};
@@ -32,6 +32,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::KeptOutboundClient;
 use url::form_urlencoded;
 
+use super::relay_tls::RelayTls;
+
 /// The longest one call waits for its whole reply, including clock correction.
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -40,7 +42,8 @@ const TOKEN_PATH: &str = "/oauth/token";
 /// A connection pool and clock offset specific to one issuer.
 pub(super) struct RelayOAuthClient {
     pub(super) relay: Url,
-    http: KeptOutboundClient,
+    pub(super) tls: Arc<RelayTls>,
+    pub(super) pool: KeptOutboundClient,
     clock: Arc<dyn WallClock>,
     clock_offset_seconds: Mutex<i64>,
 }
@@ -52,6 +55,8 @@ pub(super) enum RelayOAuthError {
     ConnectionFailed(RelayConnectionFailedDetails),
     #[error("the relay is limiting this machine's calls")]
     RateLimited,
+    #[error("the relay refused a signed operation")]
+    Procedure(RefusalCode),
     #[error("the relay refused the call")]
     Refused {
         error: OAuthErrorCode,
@@ -66,15 +71,18 @@ pub(super) enum RelayOAuthError {
     #[error("a signed call could not be authorized")]
     Credential(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("the outbound client could not be built")]
-    Client(#[source] reqwest::Error),
+    Client(#[from] reqwest::Error),
+    #[error("the relay certificate could not be checked")]
+    Tls(#[from] rustls::Error),
 }
 
 impl RelayOAuthClient {
     /// Prepares a client without opening a connection.
-    pub(super) fn new(relay: Url, clock: Arc<dyn WallClock>) -> Self {
+    pub(super) fn new(relay: Url, clock: Arc<dyn WallClock>, tls: Arc<RelayTls>) -> Self {
         Self {
             relay,
-            http: KeptOutboundClient::new(1).single_attempt(CONNECT_TIMEOUT),
+            tls,
+            pool: KeptOutboundClient::new(1).single_attempt(CONNECT_TIMEOUT),
             clock,
             clock_offset_seconds: Mutex::new(0),
         }
@@ -133,7 +141,15 @@ impl RelayOAuthClient {
 
     /// The issuer's client, with redirects and automatic retries disabled.
     pub(super) fn http(&self) -> Result<reqwest::Client, RelayOAuthError> {
-        self.http.client().map_err(RelayOAuthError::Client)
+        if self.tls.refused() {
+            return Err(connection_failed(RelayConnectionFailureReason::Unreachable));
+        }
+        self.pool.client_with(|builder| {
+            // Preserve reqwest's HTTPS negotiation. The WebSocket upgrade uses HTTP/1.1.
+            let mut tls = self.tls.config(&self.relay)?;
+            tls.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
+            Ok(builder.tls_backend_preconfigured(tls))
+        })
     }
 
     /// An absolute request target under this issuer.
@@ -212,7 +228,7 @@ impl RelayOAuthClient {
 }
 
 impl RelayOAuthError {
-    /// The two transport failures a local account request can report directly.
+    /// The public failures a local account request can report directly.
     pub(super) fn refusal(&self) -> Option<DomainError> {
         match self {
             Self::ConnectionFailed(details) => Some(
@@ -226,7 +242,21 @@ impl RelayOAuthError {
                 "The relay is limiting calls.",
                 RefusalCode::RelayRateLimited,
             )),
+            Self::Procedure(code) => {
+                let message = match code {
+                    RefusalCode::MachinePermissionDenied => "No access to this computer",
+                    RefusalCode::MachineRemoteControlOnlyAtThisComputer => {
+                        "Turn on Remote Control at that computer"
+                    }
+                    RefusalCode::MachineRemoteControlOff => "Remote Control is off",
+                    RefusalCode::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
+                    RefusalCode::DeviceStatementNotFound => "That statement isn’t on this account",
+                    _ => return None,
+                };
+                Some(DomainError::new(message, *code))
+            }
             Self::Client(_)
+            | Self::Tls(_)
             | Self::Refused { .. }
             | Self::UnexpectedStatus(_)
             | Self::Credential(_)
@@ -238,7 +268,7 @@ impl RelayOAuthError {
     /// The public reason never contains any text from an untrusted response.
     pub(super) fn reason(&self) -> AccountSignInFailureReason {
         match self {
-            Self::ConnectionFailed(_) | Self::Client(_) => {
+            Self::ConnectionFailed(_) | Self::Client(_) | Self::Tls(_) => {
                 AccountSignInFailureReason::RelayUnreachable
             }
             Self::Refused {
@@ -246,6 +276,7 @@ impl RelayOAuthError {
                 description: Some(OAuthErrorDescription::MachineKeyChanged),
             } => AccountSignInFailureReason::MachineKeyChanged,
             Self::RateLimited
+            | Self::Procedure(_)
             | Self::Refused { .. }
             | Self::UnexpectedStatus(_)
             | Self::Credential(_)

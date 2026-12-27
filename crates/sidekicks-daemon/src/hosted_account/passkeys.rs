@@ -136,7 +136,7 @@ impl HostedSignIn {
         let MachineIdentityKey::Ed25519 { public_key } = keys.machine;
         let signature = sign(
             &self.services.identity,
-            &self.services.machines.local_machine().machine_id,
+            self.services.machines.machine_id(),
             &public_key,
             &statement,
         )

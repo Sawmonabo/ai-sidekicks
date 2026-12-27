@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rusqlite::{OptionalExtension as _, named_params};
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::statement::{StatementBindings, WriteStatement, text_binding};
 use crate::database::writer::{DatabaseWriter, WriteError};
-use crate::machine::local::LocalMachine;
+use crate::machine::local::{LocalMachine, LocalMachineError, read_local_machine};
 
 pub mod trust;
 
@@ -46,8 +47,8 @@ pub struct MachineRegistry {
     reads: Arc<DatabaseReadPool>,
     /// Where a registration is written.
     writer: Arc<DatabaseWriter>,
-    /// This machine, with its local owner.
-    machine: LocalMachine,
+    machine_id: MachineId,
+    owner_user_id: UserId,
 }
 
 impl MachineRegistry {
@@ -60,13 +61,22 @@ impl MachineRegistry {
         Self {
             reads,
             writer,
-            machine,
+            machine_id: machine.machine_id,
+            owner_user_id: machine.owner_user_id,
         }
     }
 
     /// The machine whose keys identify this installation.
-    pub fn local_machine(&self) -> &LocalMachine {
-        &self.machine
+    pub fn machine_id(&self) -> &MachineId {
+        &self.machine_id
+    }
+
+    /// Read the name at enrollment. A signed rename may have arrived since startup.
+    pub async fn read_local_name(&self) -> Result<Option<String>, LocalMachineError> {
+        Ok(read_local_machine(&self.reads)
+            .await?
+            .filter(|machine| machine.machine_id == self.machine_id)
+            .map(|machine| machine.name))
     }
 
     /// A hosted account never takes the place of the local owner in policy checks.
@@ -74,7 +84,7 @@ impl MachineRegistry {
         &self,
         mut sign_in: Vec<WriteStatement>,
     ) -> Result<(), WriteError> {
-        sign_in.push(self.registration(&self.machine.owner_user_id));
+        sign_in.push(self.registration(&self.owner_user_id));
         self.writer.write(sign_in).await?;
         Ok(())
     }
@@ -92,7 +102,7 @@ impl MachineRegistry {
         WriteStatement {
             sql: Cow::Borrowed(UPSERT_REGISTRATION_SQL),
             bindings: StatementBindings::Named(vec![
-                text_binding("@machine_id", self.machine.machine_id.as_str()),
+                text_binding("@machine_id", self.machine_id.as_str()),
                 text_binding("@owner_user_id", owner_user_id.text().as_str()),
                 text_binding("@now", now.as_str()),
             ]),
@@ -104,8 +114,8 @@ impl MachineRegistry {
     /// registered under that owner alike, and `None` once it is registered under any other user.
     /// Fails as the read does.
     pub async fn read_owner(&self) -> Result<Option<UserId>, MachineRegistryReadError> {
-        let machine_id = self.machine.machine_id.clone();
-        let owner_user_id = self.machine.owner_user_id;
+        let machine_id = self.machine_id.clone();
+        let owner_user_id = self.owner_user_id;
         let is_owned_by_another = self
             .reads
             .read(ReadLength::Short, move |reader| {

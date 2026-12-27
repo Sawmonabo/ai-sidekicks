@@ -1,4 +1,4 @@
-//! One local connection admits and dispatches requests in arrival order. Waiting messages keep
+//! One connection admits and dispatches requests in arrival order. Waiting messages keep
 //! their credit on lane 0. The reader holds at most `SLOTLESS_REPLIES_MAX` unsent replies from
 //! calls that took no slot and `MAX_CALLS_IN_FLIGHT` running slotless calls. Terminal writes use
 //! their own per-shell window. Closing the connection fails outbound calls and ends the page host.
@@ -8,11 +8,11 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use futures::{Stream, StreamExt as _};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::framing::frame::{Frame, FrameCodec, LaneId};
+use sidekicks_contracts::jsonrpc::framing::frame::{Frame, LaneId};
 use sidekicks_contracts::jsonrpc::framing::incoming::{IncomingLanes, IncomingMessage};
 use sidekicks_contracts::jsonrpc::framing::{FramingError, MessageBody};
 use sidekicks_contracts::jsonrpc::message::{
@@ -35,24 +35,21 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::subscriptions::subscription_limit_reached;
 use sidekicks_platforms::PinnedProcess;
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 pub(super) use self::cancellation::WriteReceipt;
 use self::cancellation::{CallRegistration, CancelTable};
+pub(crate) use self::transport::{serve_connection, serve_forwarded};
 use super::outbound::{OutboundCalls, OutboundResult};
 use super::page_host::is_page_host_claim;
 use super::writer::{
-    MessageEncodeError, Outbox, drive_subscription, encode_message, encode_response, write_pieces,
+    MessageEncodeError, Outbox, drive_subscription, encode_message, encode_response,
 };
-use super::{
-    CONNECTION_CLOSE_WAIT, GatewayServices, SupervisionDisconnectReason, SupervisionHooks,
-};
+use super::{GatewayServices, SupervisionDisconnectReason, SupervisionHooks};
 
 mod cancellation;
+mod transport;
 
 /// The most replies to messages that took no call slot lane 0 holds unsent; past it the reader
 /// takes no further message until one is cut, though it still reads frames.
@@ -79,6 +76,7 @@ pub(crate) struct ConnectionClose {
 /// The reading side of one connection and what its calls share.
 struct ConnectionReader {
     transport: TransportId,
+    origin: CallOrigin,
     caller_process: Option<PinnedProcess>,
     /// Whether this daemon admits the desktop's client by its signature.
     is_signed_build: bool,
@@ -137,59 +135,6 @@ struct PendingCall {
     claims_page_host: bool,
 }
 
-/// Serves one accepted connection until it closes, its replies and streams going out through
-/// `outbox`: the reader runs here, the writer on its own task. Every close reports exactly one
-/// `on_disconnect` as the reading ends, then cancels every call in flight, drops the connection's
-/// subscriptions, handshake state and heartbeats, and lets the writer send what lane 0 holds for
-/// at most [`CONNECTION_CLOSE_WAIT`].
-pub(crate) async fn serve_connection<S>(
-    stream: S,
-    outbox: Arc<Outbox>,
-    transport: TransportId,
-    caller_process: Option<PinnedProcess>,
-    is_signed_build: bool,
-    services: Arc<GatewayServices>,
-    stop: CancellationToken,
-) where
-    S: AsyncRead + AsyncWrite + Send + 'static,
-{
-    let (read_half, write_half) = tokio::io::split(stream);
-    let close = Arc::new(ConnectionClose::new(transport, Arc::clone(&services.hooks)));
-    let mut writing = AbortOnDropHandle::new(tokio::spawn(write_pieces(
-        Arc::clone(&outbox),
-        FramedWrite::new(write_half, FrameCodec),
-        Arc::clone(&close),
-    )));
-    let reader = ConnectionReader {
-        transport,
-        caller_process,
-        is_signed_build,
-        services,
-        outbound: Arc::new(OutboundCalls::new(Arc::clone(&outbox))),
-        outbox,
-        close,
-        calls: CancellationToken::new(),
-        call_slots: Arc::new(Semaphore::new(MAX_CALLS_IN_FLIGHT)),
-        slotless_replies: Arc::new(Semaphore::new(SLOTLESS_REPLIES_MAX)),
-        slotless_running: Arc::new(Semaphore::new(MAX_CALLS_IN_FLIGHT)),
-        cancel_table: Arc::new(CancelTable::default()),
-        incoming: IncomingLanes::default(),
-        next_call: 0,
-    };
-    reader
-        .read(FramedRead::new(read_half, FrameCodec), &stop)
-        .await;
-
-    match tokio::time::timeout(CONNECTION_CLOSE_WAIT, &mut writing).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(
-            error = &error as &(dyn Error + 'static),
-            "A connection's writer ended without finishing"
-        ),
-        Err(_elapsed) => writing.abort(),
-    }
-}
-
 impl Drop for ConnectionReader {
     fn drop(&mut self) {
         // A canceled task can end while the reader is awaiting a frame.
@@ -241,7 +186,7 @@ impl ConnectionClose {
         tracing::warn!(
             transport = self.transport.0,
             error,
-            "A connection of the local socket failed"
+            "A connection to the daemon failed"
         );
         if !is_disconnected {
             self.hooks.on_error(self.transport, error);
@@ -267,13 +212,11 @@ impl ConnectionClose {
 
 impl ConnectionReader {
     /// Reads frames until the client closes, a fault, a close asked for elsewhere, or the stop.
-    async fn read<S>(
+    async fn read(
         mut self,
-        mut frames: FramedRead<ReadHalf<S>, FrameCodec>,
+        mut frames: impl Stream<Item = Result<Frame, FramingError>> + Unpin,
         stop: &CancellationToken,
-    ) where
-        S: AsyncRead + Send,
-    {
+    ) {
         // A reply place taken before each message is taken, for a refusal the reader answers
         // itself; a message waits here, untaken, while lane 0 holds as many slotless replies as
         // it may.
@@ -285,6 +228,9 @@ impl ConnectionReader {
         let mut counted: VecDeque<CountedRequest> = VecDeque::new();
         loop {
             loop {
+                if stop.is_cancelled() || self.close.requested.is_cancelled() {
+                    return;
+                }
                 if reserve.place.is_none() {
                     match Arc::clone(&self.slotless_replies).try_acquire_owned() {
                         Ok(place) => reserve.place = Some(place),
@@ -600,7 +546,7 @@ impl ConnectionReader {
         let after_reply = AfterReply::default();
         let context = HandlerContext {
             transport_id: self.transport,
-            origin: CallOrigin::Local(self.services.device_id.clone()),
+            origin: self.origin.clone(),
             caller_process: self.caller_process.clone(),
             hook_origin: None,
             cancellation,

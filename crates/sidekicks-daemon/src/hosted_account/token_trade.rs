@@ -115,7 +115,7 @@ impl HostedSignIn {
     }
 
     async fn refresh(self: &Arc<Self>, session: &mut Session) -> Result<(), AccountError> {
-        let client = session.client.as_ref().ok_or("no account is signed in")?;
+        let client = session.client.get().ok_or("no account is signed in")?;
         let keychain = self.services.keychain.as_ref();
         let (key, refresh_token) = if let Some(credentials) = &session.credentials {
             (
@@ -132,8 +132,10 @@ impl HostedSignIn {
             let token = stored_refresh_token(keychain).await?;
             let (Some(key), Some(token)) = (key, token) else {
                 // An interrupted sign-out may have removed only the key.
-                self.clear_sign_in(session, SignOut::Local).await?;
-                self.revocations.send_pending().await;
+                self.clear_sign_in(session, SignOut::Local(None)).await?;
+                let owed = Arc::clone(&self.revocations);
+                self.finishing
+                    .spawn(async move { owed.send_pending().await });
                 return Err("the saved sign-in is incomplete".into());
             };
             (Arc::new(key), token)

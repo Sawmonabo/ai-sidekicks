@@ -5,15 +5,17 @@
 //! Two boundaries meet here, each with its own table. The control plane serves `device.subscribe`,
 //! linking, rename, revoke, forget, `device.statement.list` and `device.pushAddress.update`; a
 //! machine's service serves `device.statement.apply`, `device.trusted.list`,
-//! `device.notificationSettings.update` and `controlPlane.call`.
+//! `device.notificationSettings.update`, `controlPlane.call` and `controlPlane.subscribe`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
+use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::machine::id::MachineId;
+use crate::machine::registration::{MachineRemoteControlUpdate, MachineRemove, MachineRename};
 use crate::machine::settings::NotificationKindSwitches;
-use crate::method::methods;
+use crate::method::{Method, methods};
 use crate::method_descriptor::EmptyPayload;
 use crate::trust_statement::{
     ChannelPublicKey, DeviceId, DeviceLinkedStatement, DeviceRenamedStatement,
@@ -556,61 +558,45 @@ methods! {
 
 // controlPlane.call: the desktop's control-plane calls, through the service
 
-/// The control-plane procedures the desktop's screens call. The window holds no credential, so
-/// each rides the background service, which attaches the account's access token and signs the
-/// request's proof of possession. Relay negotiation and every procedure not listed are refused.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
-)]
-pub enum ControlPlaneCallProcedure {
-    /// `device.subscribe`.
-    #[serde(rename = "device.subscribe")]
-    DeviceSubscribe,
-    /// `device.link.start`.
-    #[serde(rename = "device.link.start")]
-    DeviceLinkStart,
-    /// `device.link.redeem`.
-    #[serde(rename = "device.link.redeem")]
-    DeviceLinkRedeem,
-    /// `device.link.confirm`.
-    #[serde(rename = "device.link.confirm")]
-    DeviceLinkConfirm,
-    /// `device.link.cancel`.
-    #[serde(rename = "device.link.cancel")]
-    DeviceLinkCancel,
-    /// `device.rename`.
-    #[serde(rename = "device.rename")]
-    DeviceRename,
-    /// `device.revoke`.
-    #[serde(rename = "device.revoke")]
-    DeviceRevoke,
-    /// `device.forget`.
-    #[serde(rename = "device.forget")]
-    DeviceForget,
-    /// `device.statement.list`.
-    #[serde(rename = "device.statement.list")]
-    DeviceStatementList,
-    /// `device.pushAddress.update`.
-    #[serde(rename = "device.pushAddress.update")]
-    DevicePushAddressUpdate,
-    /// `machine.rename`.
-    #[serde(rename = "machine.rename")]
-    MachineRename,
-    /// `machine.remove`.
-    #[serde(rename = "machine.remove")]
-    MachineRemove,
+// Keep the published procedure list and each nested request's schema together.
+// No other method (in particular relay negotiation) can enter through this path.
+macro_rules! forwarded_calls {
+    ($($method:ident = $name:literal,)+) => {
+        /// The control-plane procedures the service can sign for this window.
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize,
+            JsonSchema, VariantArray,
+        )]
+        pub enum ControlPlaneCallProcedure {$(
+            #[doc = $name]
+            #[serde(rename = $name)]
+            $method,
+        )+}
+
+        /// A local request. Validate the selected procedure's own input before signing.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+        #[serde(tag = "procedure", content = "input", deny_unknown_fields)]
+        pub enum ControlPlaneCallRequest {$(
+            #[doc = $name]
+            #[serde(rename = $name)]
+            $method(#[garde(dive)] <$method as Method>::Params),
+        )+}
+    };
 }
 
-/// One forwarded call. `input` is the procedure's own request, which the control plane's
-/// descriptor for that procedure parses, and the reply is that procedure's own result.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct ControlPlaneCallRequest {
-    /// The procedure, from the closed list.
-    pub procedure: ControlPlaneCallProcedure,
-    /// The procedure's own request.
-    pub input: AnyValue,
+forwarded_calls! {
+    DeviceLinkStart = "device.link.start",
+    DeviceLinkRedeem = "device.link.redeem",
+    DeviceLinkConfirm = "device.link.confirm",
+    DeviceLinkCancel = "device.link.cancel",
+    DeviceRename = "device.rename",
+    DeviceRevoke = "device.revoke",
+    DeviceForget = "device.forget",
+    DeviceStatementList = "device.statement.list",
+    DevicePushAddressUpdate = "device.pushAddress.update",
+    MachineRename = "machine.rename",
+    MachineRemove = "machine.remove",
+    MachineRemoteControlUpdate = "machine.remoteControl.update",
 }
 
 named_scalar! {
@@ -618,15 +604,101 @@ named_scalar! {
     ControlPlaneCallResponse(AnyValue) unordered
 }
 
+/// The local caller can follow only the account's device list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "procedure", deny_unknown_fields)]
+pub enum ControlPlaneSubscribeRequest {
+    /// Share this computer's existing authenticated device stream.
+    #[serde(rename = "device.subscribe")]
+    DeviceSubscribe {
+        /// The control plane takes no user or machine selection.
+        #[garde(dive)]
+        input: EmptyPayload,
+    },
+}
+
+/// Why the last confirmed list cannot yet be refreshed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceListHeldReason {
+    /// A new read is in progress.
+    Connecting,
+    /// The last read failed.
+    Unreachable,
+    /// A single requested read has ended. No connection follows the list.
+    NotFollowing,
+}
+
+/// Why there is no list to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceListUnreadReason {
+    /// No read has succeeded.
+    Unreachable,
+    /// No account remains signed in.
+    SignedOut,
+}
+
+/// One complete reading, replacing any earlier list and its connection state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DeviceListReading {
+    /// The current list.
+    Live {
+        /// Each update carries the whole list.
+        #[garde(dive)]
+        list: DeviceListSnapshot,
+    },
+    /// The last successful read while reconnecting.
+    Held {
+        /// Reachability and connection indicators in this list are historical.
+        #[garde(dive)]
+        list: DeviceListSnapshot,
+        /// When this list was read.
+        #[garde(dive)]
+        as_of: WireInstant,
+        /// Why this list is no longer live.
+        #[garde(skip)]
+        reason: DeviceListHeldReason,
+    },
+    /// No list is available.
+    Unread {
+        /// Why no list can be shown.
+        #[garde(skip)]
+        reason: DeviceListUnreadReason,
+    },
+}
+
 methods! {
-    /// The one method the service answers for the window's control-plane calls.
+    /// The methods the service answers for the window's control-plane calls.
     pub const CONTROL_PLANE_METHOD_DESCRIPTORS = [
+        /// Share one authenticated live read between all local callers.
+        ControlPlaneSubscribe = subscription "controlPlane.subscribe" {
+            mutating: false,
+            params: ControlPlaneSubscribeRequest,
+            result: SubscribeAcknowledgmentResponse,
+            emission: DeviceListReading,
+            refusals: [AuthCallerRefused],
+        },
         /// Forwards one call to the control plane.
         ControlPlaneCall = mutation "controlPlane.call" {
             mutating: true,
             params: ControlPlaneCallRequest,
             result: ControlPlaneCallResponse,
-            refusals: [],
+            refusals: [
+                AccountNotSignedIn,
+                AuthCallerRefused,
+                DeviceStatementNotFound,
+                MachinePermissionDenied,
+                MachineRemoteControlOnlyAtThisComputer,
+                RelayConnectionFailed,
+                RelayRateLimited,
+            ],
         },
     ];
 }
@@ -657,6 +729,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DeviceStatementApplyRequest>(),
         Definition::read::<TrustedDevice>(),
         Definition::read::<DeviceTrustedListResponse>(),
+        Definition::read::<ControlPlaneSubscribeRequest>(),
+        Definition::read::<DeviceListHeldReason>(),
+        Definition::read::<DeviceListUnreadReason>(),
+        Definition::read::<DeviceListReading>(),
         Definition::read::<ControlPlaneCallResponse>(),
         Definition::read::<PushPlatform>(),
         Definition::read::<WebPushKeys>(),

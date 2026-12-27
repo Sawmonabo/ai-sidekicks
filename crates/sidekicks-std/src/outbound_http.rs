@@ -47,6 +47,77 @@ pub enum CappedBodyError {
     },
 }
 
+/// What one event holds as the SSE parser keeps it. A line
+/// ends at a line feed, a carriage return or both, a comment line is not kept, a blank line ends
+/// the event, and each kept line adds the newline the parser joins data lines with.
+pub struct SseEventSizeLimiter {
+    max_size: usize,
+    retained_size: usize,
+    line_size: usize,
+    is_comment_line: bool,
+    was_carriage_return: bool,
+}
+
+impl SseEventSizeLimiter {
+    /// Limit each event in the stream to this many bytes.
+    pub fn new(max_size: usize) -> Self {
+        Self {
+            max_size,
+            retained_size: 0,
+            line_size: 0,
+            is_comment_line: false,
+            was_carriage_return: false,
+        }
+    }
+
+    /// The limit for an individual event.
+    pub fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    /// Counts `chunk`; false once the event it ends in runs past the bound.
+    pub fn observe(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            if self.was_carriage_return {
+                self.was_carriage_return = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.was_carriage_return = true;
+                    self.finish_line();
+                }
+                b'\n' => self.finish_line(),
+                _ => {
+                    if self.line_size == 0 {
+                        self.is_comment_line = byte == b':';
+                    }
+                    self.line_size = self.line_size.saturating_add(1);
+                }
+            }
+            if self.retained_size.saturating_add(self.line_size) > self.max_size {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_line(&mut self) {
+        if self.line_size == 0 {
+            self.retained_size = 0;
+        } else if !self.is_comment_line {
+            self.retained_size = self
+                .retained_size
+                .saturating_add(self.line_size)
+                .saturating_add(1);
+        }
+        self.line_size = 0;
+        self.is_comment_line = false;
+    }
+}
+
 /// A client builder with the shared settings, keeping at most `idle_connections_per_host` idle
 /// connections to one host, each closed by reqwest's 90 s idle timeout.
 pub fn outbound_client_builder(idle_connections_per_host: usize) -> reqwest::ClientBuilder {
@@ -76,6 +147,15 @@ impl KeptOutboundClient {
     /// The kept client, built when none is. Fails as reqwest's build fails, the error carrying no
     /// address.
     pub fn client(&self) -> Result<reqwest::Client, reqwest::Error> {
+        self.client_with(Ok)
+    }
+
+    /// Configure a service-specific connection policy before opening this pool. Only runs
+    /// when the pool is empty. Returns the policy error or the address-free build error.
+    pub fn client_with<E: From<reqwest::Error>>(
+        &self,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, E>,
+    ) -> Result<reqwest::Client, E> {
         let mut kept = lock(&self.client);
         if let Some(clone_kept) = kept.as_ref() {
             return Ok(clone_kept());
@@ -87,7 +167,9 @@ impl KeptOutboundClient {
                 .connect_timeout(connect_timeout)
                 .retry(reqwest::retry::never());
         }
-        let client = builder.build().map_err(reqwest::Error::without_url)?;
+        let client = configure(builder)?
+            .build()
+            .map_err(reqwest::Error::without_url)?;
         let kept_client = client.clone();
         *kept = Some(Box::new(move || kept_client.clone()));
         Ok(client)

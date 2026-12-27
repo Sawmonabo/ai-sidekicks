@@ -20,9 +20,7 @@ use sidekicks_contracts::account::sign_in::{
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
-use sidekicks_contracts::trust_statement::{
-    ChannelPublicKey, MachineIdentityKey, PlatformDescription, TrustName,
-};
+use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustName};
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -35,7 +33,6 @@ use sidekicks_mcp::oauth::redirect_receiver::{
 use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
 use sidekicks_store::machine::hosted_account::record_hosted_sign_in;
 use sidekicks_store::machine::identity_key::IdentityKeyError;
-use sidekicks_store::machine::registry::trust::TrustedSuffix;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
@@ -45,9 +42,10 @@ use url::Url;
 use super::callback_owner::CallbackOwner;
 use super::credential_provider::SignedCalls;
 use super::oauth_client::RelayOAuthClient;
-use super::statements::verify_sign_in;
+use super::relay_tls::RelayTls;
+use super::statements::{VerifiedTrust, verify_sign_in};
 use super::token_trade::{AccountError, Credentials, KEY_ITEM, TOKEN_ITEM};
-use super::{HostedSignIn, Session, client_for};
+use super::{HostedSignIn, PublishedAccount, Session, client_for};
 
 pub(super) struct Attempt {
     id: AccountSignInAttemptId,
@@ -59,15 +57,18 @@ pub(super) struct Attempt {
 // While replacing an attempt the old listener must close before the new one binds. If the RPC
 // drops mid-setup, retire the old public state too, without publishing a transient sign-out.
 struct ReplacedAttempt<'a> {
-    state: &'a watch::Sender<AccountSignInState>,
+    state: &'a watch::Sender<PublishedAccount>,
     id: AccountSignInAttemptId,
-    fallback: AccountSignInState,
+    fallback: PublishedAccount,
 }
 
 impl Drop for ReplacedAttempt<'_> {
     fn drop(&mut self) {
         self.state.send_if_modified(|state| {
-            if matches!(state, AccountSignInState::SigningIn {attempt_id, ..} if *attempt_id == self.id) {
+            if matches!(
+                &state.account,
+                AccountSignInState::SigningIn {attempt_id, ..} if *attempt_id == self.id
+            ) {
                 *state = self.fallback.clone();
                 true
             } else {
@@ -115,10 +116,10 @@ impl HostedSignIn {
                 fallback: session.state(None),
             }
         });
-        let client = session
-            .client
-            .clone()
-            .unwrap_or_else(|| client_for(&origin, &self.services.clock));
+        let client =
+            session.client.get().cloned().unwrap_or_else(|| {
+                client_for(&origin, &self.services.clock, RelayTls::first_link())
+            });
         let listener = match request.way {
             AccountSignInWay::Browser => {
                 match RedirectListener::bind(None, CallbackPath::Shared).await {
@@ -196,14 +197,15 @@ impl HostedSignIn {
             secret: Some(grant),
         });
         self.schedule(&mut session, Some(deadline));
-        self.state.send_replace(AccountSignInState::SigningIn {
-            relay_origin,
-            attempt_id,
-            way,
-            authorization_url: authorization_url.clone(),
-            expires_at: expires_at.clone(),
-            step: AccountSignInStep::InBrowser,
-        });
+        self.state
+            .send_replace(session.published(AccountSignInState::SigningIn {
+                relay_origin,
+                attempt_id,
+                way,
+                authorization_url: authorization_url.clone(),
+                expires_at: expires_at.clone(),
+                step: AccountSignInStep::InBrowser,
+            }));
         Ok(AccountSignInResponse::Started {
             attempt_id,
             authorization_url,
@@ -231,7 +233,13 @@ impl HostedSignIn {
         let ChannelPublicKey::X25519 {
             public_key: channel_key,
         } = keys.channel_key;
-        let machine = self.services.machines.local_machine();
+        let machine_name = self
+            .services
+            .machines
+            .read_local_name()
+            .await
+            .map_err(|_error| Failure::CredentialStoreUnavailable)?
+            .ok_or(Failure::Refused)?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let key = Arc::new(DpopKey::generate());
         let pushed = OAuthPushedAuthorizationRequest {
@@ -242,15 +250,11 @@ impl HostedSignIn {
             code_challenge_method: OAuthCodeChallengeMethodS256::Value,
             state: generated_text(CsrfToken::new_random_len(32).secret()),
             dpop_jkt: Some(generated_text(key.thumbprint())),
-            machine_id: machine.machine_id.clone(),
+            machine_id: self.services.machines.machine_id().clone(),
             identity_key,
             channel_key,
-            machine_name: TrustName::new(machine.name.clone())
-                .map_err(|_error| Failure::Refused)?,
-            platform: PlatformDescription::new(
-                sidekicks_platforms::native_platform().as_ref().to_owned(),
-            )
-            .expect("a platform name fits the description"),
+            machine_name: TrustName::new(machine_name).map_err(|_error| Failure::Refused)?,
+            platform: super::HostedSignInStart::platform(),
             service_version: self.services.version.clone(),
             started_from: request.started_from,
         };
@@ -368,7 +372,7 @@ impl HostedSignIn {
             .and_then(|attempt| attempt.secret.take())
             .expect("only the waiting attempt can claim its grant");
         self.state.send_modify(|state| {
-            if let AccountSignInState::SigningIn { step, .. } = state {
+            if let AccountSignInState::SigningIn { step, .. } = &mut state.account {
                 *step = AccountSignInStep::Finishing;
             }
         });
@@ -416,10 +420,18 @@ impl HostedSignIn {
             .await
             .map_err(|error| error.reason())?;
         let calls = SignedCalls::new(&grant.client, &grant.key, reply.access_token.clone());
+        let verification = verify_sign_in(
+            &self.services,
+            &calls,
+            &grant.origin,
+            &grant.request,
+            &form,
+            &reply,
+        );
         let verified = tokio::select! {
             biased;
             () = grant.cancel.cancelled() => Err(Failure::Refused),
-            result = timeout_at(deadline, verify_sign_in(&self.services, &calls, &grant.origin, &grant.request, &form, &reply)) =>
+            result = timeout_at(deadline, verification) =>
                 result.unwrap_or(Err(Failure::RelayUnreachable)),
         };
         let outcome = match verified {
@@ -457,7 +469,7 @@ impl HostedSignIn {
         grant: &Grant,
         user: AccountReadResponse,
         credentials: Credentials,
-        trust: TrustedSuffix,
+        trust: VerifiedTrust<()>,
         deadline: Instant,
     ) -> Result<(), Failure> {
         let saving = tokio::select! {
@@ -473,7 +485,9 @@ impl HostedSignIn {
         let saved = tokio::select! {
             biased;
             () = grant.cancel.cancelled() => Err("the sign-in was canceled".into()),
-            result = timeout_at(deadline, save) => result.unwrap_or_else(|elapsed| Err(Box::new(elapsed))),
+            result = timeout_at(deadline, save) => {
+                result.unwrap_or_else(|elapsed| Err(Box::new(elapsed)))
+            },
         };
         let mut session = match saved {
             Ok(session)
@@ -504,8 +518,9 @@ impl HostedSignIn {
         let record = match record_hosted_sign_in(
             &self.services.machines,
             &grant.origin,
+            grant.client.tls.pin(),
             user,
-            trust,
+            trust.suffix,
         )
         .await
         {
@@ -529,8 +544,15 @@ impl HostedSignIn {
             );
         }
         session.attempt = None;
+        session.remote = super::RemoteGrant::new(&self.services, &record);
+        if let Some(remote) = &mut session.remote {
+            remote.publish(trust.head, trust.peers);
+        }
         session.record = Some(record);
-        session.client = Some(Arc::clone(&grant.client));
+        session.client.get_or_init(|| {
+            grant.client.tls.link(&self.services, &self.finishing);
+            Arc::clone(&grant.client)
+        });
         session.credentials = Some(credentials);
         self.renewed(&mut session);
         self.state.send_replace(session.state(None));

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bytes::Bytes;
 use serde_json::Value;
 use serde_json::value::to_raw_value;
+use sidekicks_contracts::device::ControlPlaneCall;
 use sidekicks_contracts::jsonrpc::framing::MessageBody;
 use sidekicks_contracts::jsonrpc::message::{
     CANCEL_REQUEST_METHOD, CancelRequestParams, ENVELOPE_PROTOCOL_VERSION_EXEMPT_METHODS,
@@ -18,6 +19,7 @@ use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::jsonrpc::streaming::{
     SubscriptionCancel, SubscriptionCancelRequest, SubscriptionId,
 };
+use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::attachment::AttachmentError;
 use sidekicks_std::mutex_lock::{get_mut, lock};
@@ -31,6 +33,9 @@ use crate::transport::link::LinkShared;
 use crate::transport::subscription::{
     OpenedSubscription, SubscriptionHandle, SubscriptionShared, probe_subscription_id,
 };
+
+/// The forwarded subset of the ordinary call slots, per connection.
+const MAX_CONTROL_PLANE_CALLS: usize = 8;
 
 /// A call's key in the client's table: the id it first took, kept when a resend takes another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +105,8 @@ struct ClientState {
     held: VecDeque<CallKey>,
     /// The slot-taking calls in flight on the open link.
     slots_in_use: usize,
+    /// Calls using both an ordinary slot and a control-plane slot.
+    control_plane_in_use: usize,
 }
 
 /// The client's shared state: every handle and the link handles hold it strongly, the link tasks
@@ -146,6 +153,13 @@ impl ClientState {
         Ok(())
     }
 
+    fn can_send(&self, call: &Call) -> bool {
+        !call.takes_slot
+            || (self.slots_in_use < MAX_CALLS_IN_FLIGHT
+                && (call.method != ControlPlaneCall::DESCRIPTOR.method
+                    || self.control_plane_in_use < MAX_CONTROL_PLANE_CALLS))
+    }
+
     /// Sends the call `key` on `link`, encoding it again under a new id when it is a resend.
     fn send(&mut self, ids: &AtomicU64, key: CallKey, link: &Arc<LinkShared>) {
         let call = self
@@ -172,6 +186,9 @@ impl ClientState {
         };
         if call.takes_slot {
             self.slots_in_use += 1;
+            if call.method == ControlPlaneCall::DESCRIPTOR.method {
+                self.control_plane_in_use += 1;
+            }
         }
         call.phase = Phase::InFlight {
             generation: link.generation(),
@@ -180,16 +197,20 @@ impl ClientState {
         link.push_message(message);
     }
 
-    /// Sends held calls from the front while slots are free; while a link is open only slot-taking
-    /// calls are held.
+    /// Keep the forwarded calls in order while leaving the remaining slots available
+    /// to the rest of the application. Only slot-taking calls wait on an open link.
     fn drain(&mut self, ids: &AtomicU64) {
         let LinkStatus::Open(link) = &self.link else {
             return;
         };
         let link = Arc::clone(link);
         while self.slots_in_use < MAX_CALLS_IN_FLIGHT
-            && let Some(key) = self.held.pop_front()
+            && let Some(index) = self
+                .held
+                .iter()
+                .position(|key| self.can_send(&self.calls[key]))
         {
+            let key = self.held.remove(index).expect("the held call was found");
             self.send(ids, key, &link);
         }
     }
@@ -198,11 +219,10 @@ impl ClientState {
     /// slot-taking ones up to the cap.
     fn drain_all(&mut self, ids: &AtomicU64, link: &Arc<LinkShared>) {
         for key in std::mem::take(&mut self.held) {
-            let takes_slot = self.calls.get(&key).is_some_and(|call| call.takes_slot);
-            if takes_slot && self.slots_in_use >= MAX_CALLS_IN_FLIGHT {
-                self.held.push_back(key);
-            } else {
+            if self.can_send(&self.calls[&key]) {
                 self.send(ids, key, link);
+            } else {
+                self.held.push_back(key);
             }
         }
     }
@@ -313,10 +333,7 @@ impl ClientShared {
                 drop(guard);
                 call.answer.fail(ClientError::not_connected(fault));
             }
-            LinkStatus::Open(link)
-                if !takes_slot
-                    || (state.slots_in_use < MAX_CALLS_IN_FLIGHT && state.held.is_empty()) =>
-            {
+            LinkStatus::Open(link) if state.can_send(&call) => {
                 let link = Arc::clone(link);
                 state.calls.insert(key, call);
                 state.send(&self.next_id, key, &link);
@@ -417,6 +434,9 @@ impl ClientShared {
                 .expect("an id in flight names a call");
             if call.takes_slot {
                 state.slots_in_use -= 1;
+                if call.method == ControlPlaneCall::DESCRIPTOR.method {
+                    state.control_plane_in_use -= 1;
+                }
                 state.drain(&self.next_id);
             }
             call
@@ -507,6 +527,7 @@ impl ClientShared {
         ) {
             state.link = LinkStatus::Waiting;
             state.slots_in_use = 0;
+            state.control_plane_in_use = 0;
             state.retire_held_current_calls(&mut failed);
         }
         drop(state);
@@ -545,6 +566,7 @@ impl ClientShared {
             state.device_id = device_id.cloned();
         }
         state.slots_in_use = 0;
+        state.control_plane_in_use = 0;
         if restart_only {
             state.link = LinkStatus::Restart(Arc::clone(link));
         } else {

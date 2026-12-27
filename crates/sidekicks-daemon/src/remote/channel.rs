@@ -12,8 +12,9 @@ use sidekicks_contracts::channel::{
 use sidekicks_contracts::jsonrpc::framing::FramingError;
 use sidekicks_contracts::jsonrpc::framing::frame::Frame;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::relay::forwarding::SILENCE_SECONDS;
 use sidekicks_contracts::trust::chain::VerifiedChain;
-use sidekicks_contracts::trust_statement::ChannelPublicKey;
+use sidekicks_contracts::trust_statement::{ChannelPublicKey, TrustName};
 use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received};
 use sidekicks_store::machine::identity_key::{IdentityKeyError, MachineIdentity};
 use tokio::time::Instant;
@@ -26,13 +27,14 @@ mod resolver;
 mod transport;
 
 // Allow one reachability window for the initial handshake or an in-flight renewal.
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(45);
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(SILENCE_SECONDS);
 
 /// A peer and the public channel key its current link certifies.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Peer {
     id: PeerId,
     key: [u8; 32],
+    name: TrustName,
 }
 
 /// What the connection can send on either established carrier.
@@ -115,23 +117,24 @@ impl Peer {
             let id = PeerId::Device {
                 device_id: row.device_id.clone(),
             };
-            (id, row.channel_key)
+            (id, row.channel_key, row.name)
         });
         let machines = chain.machines.iter().map(|row| {
             let id = PeerId::Machine {
                 machine_id: row.machine_id.clone(),
             };
-            (id, row.channel_key)
+            (id, row.channel_key, row.name)
         });
         clients
             .chain(machines)
-            .map(|(id, key)| {
+            .map(|(id, key, name)| {
                 let ChannelPublicKey::X25519 { public_key } = key;
                 (
                     id.clone(),
                     Self {
                         id,
                         key: *public_key.as_bytes(),
+                        name: name.clone(),
                     },
                 )
             })
@@ -141,6 +144,23 @@ impl Peer {
     /// The same typed target the trust lookup used.
     pub(crate) fn id(&self) -> &PeerId {
         &self.id
+    }
+
+    /// The certified key to retain when authorizing calls for this connection.
+    pub(crate) fn channel_key(&self) -> [u8; 32] {
+        self.key
+    }
+
+    /// Current name in the signed chain.
+    pub(super) fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// A signed rename leaves the channel valid. Removal and key replacement do not.
+    pub(super) fn authorized(&self, current: &HashMap<PeerId, Self>) -> bool {
+        current
+            .get(&self.id)
+            .is_some_and(|peer| peer.key == self.key)
     }
 }
 
