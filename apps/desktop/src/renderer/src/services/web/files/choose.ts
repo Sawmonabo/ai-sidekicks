@@ -30,7 +30,7 @@ export function chooseFiles(
     const input = owner.createElement("input");
     input.type = "file";
     if (mode === "selectFolder") {
-      if (!offersFolders(input)) {
+      if (!("webkitdirectory" in input)) {
         reject(new Error(NO_FOLDER));
         return;
       }
@@ -80,6 +80,10 @@ export async function chooseForPage(
     messageId: chooser.messageId,
     ...("sessionId" in destination ? { sessionId: destination.sessionId } : {}),
   };
+  if (signal.aborted) return { choice: cancel };
+  if (chooser.mode === "selectFolder" && destination.bridge.web?.canPickFolder === false) {
+    return { choice: cancel, notice: NO_FOLDER };
+  }
   try {
     const picked = await chooseFiles(signal, chooser.mode, chooser.accept, destination.document);
     if (!picked.length || signal.aborted) return { choice: cancel };
@@ -127,28 +131,6 @@ export async function chooseForPage(
           : "Couldn’t choose files.",
     };
   }
-}
-
-// Some mobile file pickers expose webkitdirectory while silently returning a file.
-function offersFolders(input: HTMLInputElement): boolean {
-  if (!("webkitdirectory" in input)) return false;
-  const agent = navigator.userAgent;
-  if (
-    /iPhone|iPad|iPod/u.test(agent) ||
-    (/Macintosh/u.test(agent) && navigator.maxTouchPoints > 1)
-  ) {
-    const version = /OS (\d+)_(\d+)/u.exec(agent) ?? /Version\/(\d+)\.(\d+)/u.exec(agent);
-    return (
-      version !== null &&
-      (Number(version[1]) > 18 || (Number(version[1]) === 18 && Number(version[2]) >= 4))
-    );
-  }
-  if (!agent.includes("Android")) return true;
-  const samsung = /SamsungBrowser\/(\d+)/u.exec(agent);
-  if (samsung) return Number(samsung[1]) >= 29;
-  const firefox = /Firefox\/(\d+)/u.exec(agent);
-  if (firefox) return Number(firefox[1]) >= 142;
-  return Number(/Chrome\/(\d+)/u.exec(agent)?.[1]) >= 132;
 }
 
 /** A sign-in page has no session. Its owner must take the file for that exact page and input. */

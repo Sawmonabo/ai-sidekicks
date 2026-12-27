@@ -14,7 +14,7 @@ import { createWebFiles } from "./files.js";
 import { WebNotifications } from "./notifications.js";
 import { LinkedMachines } from "./bridge/machines.js";
 import { DevicePreferences } from "./bridge/device.js";
-import { webApp, webNative } from "./bridge/host.js";
+import { BROWSER_PICKS_FOLDERS, webApp, webNative } from "./bridge/host.js";
 
 export const BROWSER_WINDOW_ID: string = consoleWindowId("web");
 
@@ -252,6 +252,7 @@ export class WebHost {
       web: {
         account: this.#account,
         machine,
+        canPickFolder: BROWSER_PICKS_FOLDERS,
         guardSwitch: (guard) => {
           if (view.signal.aborted) return () => undefined;
           this.#guard = guard;

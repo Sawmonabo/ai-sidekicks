@@ -11,25 +11,18 @@ import type { FilePathPurpose, FilePathRefOwner, FilePathRefs } from "../file-pa
 /** The part of Electron's `dialog` the open dialog uses. */
 export interface OpenDialogHost {
   showOpenDialog(options: {
-    readonly properties: ("openFile" | "openDirectory" | "multiSelections")[];
+    readonly properties: DialogProperties;
   }): Promise<{ readonly canceled: boolean; readonly filePaths: readonly string[] }>;
 }
 
-/** What the platform's chooser lets a person pick, for each purpose. */
-const OPEN_DIALOG_PROPERTIES: Readonly<
-  Record<OpenDialogPurpose, ("openFile" | "openDirectory" | "multiSelections")[]>
-> = {
-  attachFiles: ["openFile", "multiSelections"],
-  importFile: ["openFile"],
-  pickFolder: ["openDirectory"],
-};
+type DialogProperties = ("openFile" | "openDirectory" | "multiSelections")[];
 
-/** What each purpose's tokens are minted for, so a verb takes only a file picked for it. */
-const OPEN_DIALOG_TOKEN_PURPOSES: Readonly<Record<OpenDialogPurpose, FilePathPurpose>> = {
-  attachFiles: "attach",
-  importFile: "import",
-  pickFolder: "folder",
-};
+/** What a person can pick and the only action that pick authorizes. */
+const OPEN_DIALOG_CHOICES = {
+  attachFiles: { properties: ["openFile", "multiSelections"], token: "attach" },
+  importFile: { properties: ["openFile"], token: "import" },
+  pickFolder: { properties: ["openDirectory"], token: "folder" },
+} satisfies Record<OpenDialogPurpose, { properties: DialogProperties; token: FilePathPurpose }>;
 
 /**
  * Show the open dialog for a purpose and answer what was picked as tokens: files with their
@@ -42,22 +35,22 @@ export async function showOpenDialog(
   owner: FilePathRefOwner,
   options: unknown,
 ): Promise<OpenDialogResults[OpenDialogPurpose]> {
-  const purpose = openDialogPurpose(options);
-  const chosen = await host.showOpenDialog({ properties: OPEN_DIALOG_PROPERTIES[purpose] });
+  const { properties, token } = OPEN_DIALOG_CHOICES[openDialogPurpose(options)];
+  const chosen = await host.showOpenDialog({ properties });
   if (chosen.canceled) {
-    return purpose === "pickFolder" ? null : { refs: [] };
+    return token === "folder" ? null : { refs: [] };
   }
-  if (purpose === "pickFolder") {
+  if (token === "folder") {
     const [folder] = chosen.filePaths;
     return folder === undefined
       ? null
-      : { ref: filePathRefs.mint(owner, "folder", folder), name: basename(folder) };
+      : { ref: filePathRefs.mint(owner, token, folder), name: basename(folder) };
   }
   const refs: PickedFile[] = [];
   for (const path of chosen.filePaths) {
     const { size } = await stat(path);
     refs.push({
-      ref: filePathRefs.mint(owner, OPEN_DIALOG_TOKEN_PURPOSES[purpose], path),
+      ref: filePathRefs.mint(owner, token, path),
       name: basename(path),
       sizeBytes: size,
     });
@@ -71,12 +64,12 @@ function openDialogPurpose(options: unknown): OpenDialogPurpose {
       ? options.purpose
       : undefined;
   if (!isOpenDialogPurpose(purpose)) {
-    const purposes = Object.keys(OPEN_DIALOG_PROPERTIES).join(", ");
+    const purposes = Object.keys(OPEN_DIALOG_CHOICES).join(", ");
     throw new TypeError(`An open dialog is asked for one of its purposes: ${purposes}.`);
   }
   return purpose;
 }
 
 function isOpenDialogPurpose(value: unknown): value is OpenDialogPurpose {
-  return typeof value === "string" && Object.hasOwn(OPEN_DIALOG_PROPERTIES, value);
+  return typeof value === "string" && Object.hasOwn(OPEN_DIALOG_CHOICES, value);
 }

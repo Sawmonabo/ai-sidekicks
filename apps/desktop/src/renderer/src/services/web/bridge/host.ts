@@ -6,20 +6,25 @@ import type { PlatformBridge } from "../../platform/bridge.js";
 import { HOST_PLATFORM } from "../../platform/live-bridge.js";
 import type { WebNotifications } from "../notifications.js";
 
+const USER_AGENT = navigator.userAgent;
+const ANDROID = USER_AGENT.includes("Android");
 const TOUCH_APPLE = HOST_PLATFORM === "darwin" && navigator.maxTouchPoints > 0;
 
 /** Linked devices use a human-readable name, separate from the keyboard convention. */
 export const BROWSER_NAME: string = TOUCH_APPLE
-  ? /iPhone/u.test(navigator.userAgent)
+  ? /iPhone/u.test(USER_AGENT)
     ? "iPhone"
     : "iPad"
-  : /Android/u.test(navigator.userAgent)
+  : ANDROID
     ? "Android browser"
     : HOST_PLATFORM === "darwin"
       ? "Mac browser"
       : HOST_PLATFORM === "win32"
         ? "Windows browser"
         : "Linux browser";
+
+/** Some mobile pickers expose webkitdirectory while silently returning one file. */
+export const BROWSER_PICKS_FOLDERS = canPickFolder();
 
 /** Web Push on iOS needs a Home Screen app. Never offer it from an installed instance. */
 export function canOfferHomeScreen(): boolean {
@@ -80,6 +85,25 @@ export function webNative(
       link.click();
     },
   };
+}
+
+function canPickFolder(): boolean {
+  if (
+    /iPhone|iPad|iPod/u.test(USER_AGENT) ||
+    (/Macintosh/u.test(USER_AGENT) && navigator.maxTouchPoints > 1)
+  ) {
+    const version = /OS (\d+)_(\d+)/u.exec(USER_AGENT) ?? /Version\/(\d+)\.(\d+)/u.exec(USER_AGENT);
+    return (
+      version !== null &&
+      (Number(version[1]) > 18 || (Number(version[1]) === 18 && Number(version[2]) >= 4))
+    );
+  }
+  if (!ANDROID) return true;
+  const samsung = /SamsungBrowser\/(\d+)/u.exec(USER_AGENT);
+  if (samsung) return Number(samsung[1]) >= 29;
+  const firefox = /Firefox\/(\d+)/u.exec(USER_AGENT);
+  if (firefox) return Number(firefox[1]) >= 142;
+  return Number(/Chrome\/(\d+)/u.exec(USER_AGENT)?.[1]) >= 132;
 }
 
 function machineClock(): MachineClock {

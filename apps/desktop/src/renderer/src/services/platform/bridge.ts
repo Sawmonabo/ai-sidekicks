@@ -35,6 +35,7 @@ export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "ke
   readonly web?: {
     readonly account: WebAccount;
     readonly machine: WebMachine;
+    readonly canPickFolder: boolean;
     guardSwitch(guard: (commit: () => void) => void): () => void;
   };
   readonly files?: WebFiles;
