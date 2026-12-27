@@ -291,6 +291,8 @@ pub(crate) struct ParkedAgentRun {
 pub(crate) enum StepSettlement {
     /// The step finished with its outputs.
     Completed {
+        /// Keep the Code step's reservation through queuing and payload storage.
+        admission: Option<Arc<dyn StepAdmissionTicket>>,
         /// The output items, one list per main output.
         outputs: Vec<Vec<WorkflowItem>>,
         /// What the step cost, where a provider was billed.

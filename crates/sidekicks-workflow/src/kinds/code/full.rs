@@ -14,7 +14,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
-use super::{Code, Program, StepContext, StepFailure, checked_output, failed};
+use super::{Code, Program, StepContext, StepFailure, failed, output};
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{PortError, ScriptRuntime};
@@ -169,9 +169,7 @@ impl Code {
             context.write_log(&format!("Could not remove temporary files. {error}"));
         }
         let stdout = process?.stdout;
-        tokio::task::spawn_blocking(move || checked_output(serde_json::from_slice(&stdout)))
-            .await
-            .map_err(failed)?
+        output::decode(context, stdout, None).await
     }
 }
 

@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use garde::Validate as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
@@ -26,6 +25,7 @@ use crate::engine::ports::ScriptRuntime;
 use crate::packages::CodePackages;
 
 pub(crate) mod full;
+pub(crate) mod output;
 pub(crate) mod quick;
 
 #[derive(Serialize)]
@@ -191,15 +191,6 @@ impl<'a> Program<'a> {
 
 fn node_param<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a Value> {
     node.params.as_map().get(key).map(|value| &value.0)
-}
-
-fn checked_output(
-    decoded: serde_json::Result<Vec<WorkflowItem>>,
-) -> Result<Vec<WorkflowItem>, StepFailure> {
-    let output =
-        decoded.map_err(|error| failed(format!("Expected a JSON array of items. {error}")))?;
-    output.validate().map_err(failed)?;
-    Ok(output)
 }
 
 fn failed(message: impl std::fmt::Display) -> StepFailure {

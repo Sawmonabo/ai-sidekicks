@@ -426,23 +426,39 @@ impl StepAdmissionTicket for MemoryAdmission {
         Ok(())
     }
 
-    fn reserve_quick_output(&self, bytes: u64) {
+    fn reserve_code_output(&self, bytes: u64) -> Result<(), PortError> {
         let mut state = self.shared.lock();
-        let entry = state.entry_mut(self.id);
-        let AdmissionWork::Step(StepAdmissionWork::QuickCode { output_bytes, .. }) =
-            &mut entry.work
-        else {
-            unreachable!("only a Quick interpreter reports its retained output")
-        };
-        // A parked ticket takes the larger reservation when it rejoins the line.
-        let growth = bytes.saturating_sub(*output_bytes);
-        *output_bytes = (*output_bytes).max(bytes);
-        if entry.state == MemoryAdmissionState::Admitted {
-            let held = entry.held_bytes;
-            entry.held_bytes = held.saturating_add(growth);
-            let added = entry.held_bytes - held;
-            state.held_bytes += u128::from(added);
+        // The first step can start without headroom to guarantee progress.
+        // Even that step cannot expand past the machine's capacity.
+        let mut ceiling = self.shared.figures.physical_memory_bytes;
+        if state.active_count > 1 {
+            ceiling = ceiling.saturating_sub(self.shared.headroom_bytes);
         }
+        let held = state.held_bytes;
+        let entry = state.entry_mut(self.id);
+        require(
+            entry,
+            "reserve Code output",
+            &[MemoryAdmissionState::Admitted],
+        )?;
+        let AdmissionWork::Step(
+            StepAdmissionWork::QuickCode { output_bytes, .. }
+            | StepAdmissionWork::Script { output_bytes, .. },
+        ) = &mut entry.work
+        else {
+            unreachable!("only Code steps reserve output")
+        };
+        let growth = bytes.saturating_sub(*output_bytes);
+        if growth == 0 {
+            return Ok(());
+        }
+        if held + u128::from(growth) > u128::from(ceiling) {
+            return Err("There is not enough memory to hold the Code step's output.".into());
+        }
+        *output_bytes = bytes;
+        entry.held_bytes += growth;
+        state.held_bytes += u128::from(growth);
+        Ok(())
     }
 }
 
@@ -678,13 +694,18 @@ impl GateState {
                         .copied()
                 })
                 .unwrap_or(start.starting_bytes),
-            AdmissionWork::Step(StepAdmissionWork::Script { runtime, .. }) => node_peak
+            AdmissionWork::Step(StepAdmissionWork::Script {
+                runtime,
+                output_bytes,
+                ..
+            }) => node_peak
                 .or_else(|| {
                     self.learned_peak_by_kind
                         .get(&EstimatedKind::Script(*runtime))
                         .copied()
                 })
-                .unwrap_or(SCRIPT_STARTING_BYTES),
+                .unwrap_or(SCRIPT_STARTING_BYTES)
+                .saturating_add(*output_bytes),
         }
     }
 

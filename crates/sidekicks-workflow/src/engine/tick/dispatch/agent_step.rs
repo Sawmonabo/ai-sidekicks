@@ -499,6 +499,7 @@ impl StepDispatch {
                     shape_outputs(node, &main_input_lengths, &mut outputs);
                     scrub_outputs(&mut outputs, &scope.redaction);
                     StepSettlement::Completed {
+                        admission: None,
                         publication: None,
                         outputs,
                         cost,

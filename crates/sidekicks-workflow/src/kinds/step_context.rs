@@ -314,8 +314,8 @@ pub(crate) struct StepContext {
     item_call_offset: AtomicUsize,
     /// Whether the executor will run another item while holding this call's results.
     pub(super) has_next_item: AtomicBool,
-    /// Output retained across sequential Quick calls on this step.
-    pub(super) quick_output_bytes: AtomicU64,
+    /// Output retained across sequential Code calls on this step.
+    pub(super) code_output_bytes: AtomicU64,
     /// The log lines the step wrote, kept or not, which [`STEP_LOG_LINE_CAP`] is held against.
     log_lines_written: AtomicUsize,
     /// What the step recorded since the step's driver last took it.
@@ -481,7 +481,7 @@ impl StepContext {
             expressions,
             item_call_offset: AtomicUsize::new(0),
             has_next_item: AtomicBool::new(false),
-            quick_output_bytes: AtomicU64::new(0),
+            code_output_bytes: AtomicU64::new(0),
             log_lines_written: AtomicUsize::new(0),
             records: Mutex::default(),
             recorded: Notify::new(),

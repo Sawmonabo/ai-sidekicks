@@ -242,6 +242,9 @@ async fn receive_output(
     else {
         return Err("Expected the process outcome.".into());
     };
+    if stdout > super::STREAM_BYTES || stderr > super::STREAM_BYTES {
+        return Err("The step exceeded its process output limit.".into());
+    }
     let exit = ChildExit {
         exit_code: code,
         signal_number: number,

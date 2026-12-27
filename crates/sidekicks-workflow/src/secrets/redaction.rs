@@ -95,17 +95,43 @@ impl RunRedaction {
         *current = Arc::new(NeedleSet::build(needles));
     }
 
+    /// Whether the record needs masking before writing any part of it.
+    pub(crate) fn has_match(&self, bytes: &[u8]) -> bool {
+        current_needle_set(&self.needle_set)
+            .automaton
+            .is_match(bytes)
+    }
+
     /// `text`, a record written at once, with each secret form in it masked; borrowed when nothing
     /// matched.
     pub fn scrub<'text>(&self, text: &'text str) -> Cow<'text, str> {
-        let ranges = current_needle_set(&self.needle_set).merged_ranges(text.as_bytes(), None);
-        if ranges.is_empty() {
+        let Some(bytes) = self.masked_record(text.as_bytes()) else {
             return Cow::Borrowed(text);
-        }
+        };
         Cow::Owned(
-            String::from_utf8(masked(text.as_bytes(), &ranges, false))
+            String::from_utf8(bytes)
                 .expect("every needle is whole UTF-8 text, so a mask replaces whole characters"),
         )
+    }
+
+    /// Mask a complete record with one snapshot, returning nothing if no match
+    /// was found. Limit temporary match lists to a chunk and its carry.
+    pub fn masked_record(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let needles = current_needle_set(&self.needle_set);
+        if !needles.automaton.is_match(bytes) {
+            return None;
+        }
+        if bytes.len() <= CHUNK_BYTES {
+            return Some(masked(bytes, &needles.merged_ranges(bytes, None), false));
+        }
+        let mut scrubber = self.stream();
+        let mut result = Vec::with_capacity(bytes.len());
+        for chunk in bytes.chunks(CHUNK_BYTES) {
+            result.extend(scrubber.push_with(chunk, &needles));
+        }
+        result.extend(scrubber.finish_with(&needles));
+        Some(result)
     }
 
     /// Scrubs every string `value` holds in place, at any depth, member names included; a number
@@ -170,6 +196,10 @@ impl StreamScrubber {
     /// bound.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let needle_set = current_needle_set(&self.needle_set);
+        self.push_with(chunk, &needle_set)
+    }
+
+    fn push_with(&mut self, chunk: &[u8], needle_set: &NeedleSet) -> Vec<u8> {
         self.carry.extend_from_slice(chunk);
         let is_continuing = self.masked_start.is_some();
         let ranges = needle_set.merged_ranges(&self.carry, self.masked_start);
@@ -194,8 +224,12 @@ impl StreamScrubber {
 
     /// The carry, scrubbed, at the end of the stream.
     pub fn finish(self) -> Vec<u8> {
-        let ranges =
-            current_needle_set(&self.needle_set).merged_ranges(&self.carry, self.masked_start);
+        let needle_set = current_needle_set(&self.needle_set);
+        self.finish_with(&needle_set)
+    }
+
+    fn finish_with(self, needle_set: &NeedleSet) -> Vec<u8> {
+        let ranges = needle_set.merged_ranges(&self.carry, self.masked_start);
         masked(&self.carry, &ranges, self.masked_start.is_some())
     }
 }

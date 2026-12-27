@@ -53,11 +53,14 @@ async fn the_head_alone_is_weighed_against_memory_and_no_room_still_admits_one()
         is_admitted_within(small.admitted(), Duration::from_millis(1)).await,
         "a park frees its reservation at once"
     );
-    small.reserve_quick_output(u64::MAX);
+    assert!(small.reserve_code_output(u64::MAX).is_err());
+    small
+        .reserve_code_output(100 * MEBIBYTE)
+        .expect("the output fits");
     let next = gate.enqueue(ingest(1));
     assert!(
         !is_admitted_within(next.admitted(), Duration::from_secs(1)).await,
-        "a growing output holds back new starts even when adding its bytes would overflow"
+        "a growing output holds back new starts after an overflowing request was refused"
     );
     drop(small);
     assert!(is_admitted_within(next.admitted(), Duration::from_millis(1)).await);

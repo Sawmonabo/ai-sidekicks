@@ -12,7 +12,7 @@ use crate::engine::tick::node_settings::{
 };
 use crate::engine::tick::step_failure::{passed_on_outputs, step_retry};
 use crate::engine::tick::{StepReportKind, StepSettlement};
-use crate::kinds::code::quick;
+use crate::kinds::code::output;
 use crate::kinds::records::StepRecords;
 use crate::kinds::step_context::StepContext;
 use crate::kinds::{
@@ -85,6 +85,7 @@ impl StepDispatch {
                 shape_outputs(node, &main_input_lengths, &mut outputs);
                 scrub_outputs(&mut outputs, &context.redaction);
                 StepSettlement::Completed {
+                    admission: context.admission.clone(),
                     outputs,
                     cost: None,
                     publication,
@@ -174,11 +175,14 @@ pub(super) async fn execute(
             )
         {
             // The input is already reserved. Only the error message is new on a passed-on item.
-            if let StepAdmissionNeed::Gate(StepAdmissionShape::QuickCode { output_bytes, .. }) =
-                kind.executor.admission_need(node)
+            if let StepAdmissionNeed::Gate(shape) = kind.executor.admission_need(node)
                 && let Some(error) = failure.error_mut()
             {
-                quick::retain_output(context, error_members(error).0.as_str().len(), output_bytes);
+                let reserved = match shape {
+                    StepAdmissionShape::QuickCode { output_bytes, .. } => output_bytes,
+                    StepAdmissionShape::Script { .. } => 0,
+                };
+                output::retain_error(context, error_members(error).0.as_str().len(), reserved)?;
             }
             let outputs = passed_on_call_outputs(node, kind, failure, &call_inputs, call_index);
             append_item_outputs(&mut joined, outputs, call_index);

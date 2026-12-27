@@ -86,6 +86,7 @@ impl RunTurnCommit {
     ) -> Result<SettlementAnswer, SettlementWriteFailure> {
         match settlement {
             StepSettlement::Completed {
+                admission: _admission,
                 outputs,
                 cost,
                 records,

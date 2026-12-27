@@ -486,6 +486,9 @@ impl StepProcessLauncher for StepLauncher {
     }
 }
 
+// Each stream has the same bound at the child and at guest receipt.
+const STREAM_BYTES: usize = 40 * 1024 * 1024;
+
 struct RawOutput {
     exit: ChildExit,
     stdout: Vec<u8>,
@@ -529,7 +532,7 @@ async fn finish_child(
     let mut tree = ChildTree::from_process(recorded.child);
     let result = tokio::select! {
         () = cancel.cancelled() => None,
-        result = tree.read_output_until_exit(input, 40 * 1024 * 1024) => Some(result),
+        result = tree.read_output_until_exit(input, STREAM_BYTES) => Some(result),
     };
     tree.end_tree().await?;
     recorded.record.retire().await;
@@ -548,14 +551,8 @@ fn scrub_output(output: RawOutput, redaction: &RunRedaction) -> StepProcessEnd {
         stdout,
         stderr,
     } = output;
-    let scrub = |bytes: &[u8]| {
-        let mut stream = redaction.stream();
-        let mut result = stream.push(bytes);
-        result.extend(stream.finish());
-        result
-    };
-    let stdout = scrub(&stdout);
-    let stderr = scrub(&stderr);
+    let stdout = redaction.masked_record(&stdout).unwrap_or(stdout);
+    let stderr = redaction.masked_record(&stderr).unwrap_or(stderr);
     let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
     tail.push(&stdout);
     tail.push(&stderr);

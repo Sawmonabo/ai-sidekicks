@@ -300,6 +300,7 @@ pub(super) fn report_json(report: &StepReport, step: &WorkflowStepKey) -> Value 
 fn settlement_json(settlement: &StepSettlement) -> Value {
     match settlement {
         StepSettlement::Completed {
+            admission: _,
             outputs,
             cost,
             publication,

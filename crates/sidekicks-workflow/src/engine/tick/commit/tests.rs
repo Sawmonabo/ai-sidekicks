@@ -336,6 +336,7 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
         )
         .expect("the test keeps a value");
     let completed = StepReportKind::Settled(StepSettlement::Completed {
+        admission: None,
         publication: None,
         outputs: vec![Vec::new()],
         cost: None,

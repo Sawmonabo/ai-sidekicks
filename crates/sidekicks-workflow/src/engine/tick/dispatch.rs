@@ -88,7 +88,11 @@ fn prepare_program_admission(
         item.paired_item = Some(lineage_at(index));
     }
     Ok(match shape {
-        StepAdmissionShape::Script { runtime } => StepAdmissionWork::Script { runtime, node_key },
+        StepAdmissionShape::Script { runtime } => StepAdmissionWork::Script {
+            runtime,
+            output_bytes: 0,
+            node_key,
+        },
         StepAdmissionShape::QuickCode {
             budget_bytes,
             output_bytes,
@@ -233,6 +237,7 @@ impl StepDispatch {
                 pin_hash: Some(pin.hash.clone()),
             };
             let completed = StepSettlement::Completed {
+                admission: None,
                 publication: None,
                 outputs,
                 cost: None,

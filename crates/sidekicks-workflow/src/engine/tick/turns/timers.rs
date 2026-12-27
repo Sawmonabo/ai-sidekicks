@@ -33,6 +33,7 @@ pub(super) fn complete_timer(live: &mut LiveRun, turn: &mut RunTurn, report: &mu
         .resume_step(&report.step, None, WorkflowWaitCause::Timer, &report.at);
     live.move_step(index, WorkflowStepStatus::Running, None);
     report.kind = StepReportKind::Settled(StepSettlement::Completed {
+        admission: None,
         publication: None,
         outputs,
         cost: None,

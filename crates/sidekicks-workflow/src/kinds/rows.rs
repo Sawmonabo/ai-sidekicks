@@ -1,4 +1,4 @@
-//! Bound the expanded data and per-item overhead of file and test result parsing.
+//! Bound expanded data and per-item overhead for files, test results and Code output.
 
 use serde_json::Value;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -6,8 +6,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::items::data_item;
 
-// A short CSV row can repeat a huge header, as a short Markdown section can repeat front matter.
-const EXPANDED_BYTES: usize = 512 * 1024 * 1024;
+/// Allowance for one step's expanded items. Compact input can repeat large
+/// headers, front matter or thousands of nested structures.
+pub(super) const EXPANDED_BYTES: usize = 512 * 1024 * 1024;
 
 /// Ordered items from one source with a shared memory allowance.
 pub(super) struct Rows {

@@ -1,32 +1,26 @@
-//! One `QuickJS` runtime per call. The thread owns the input items and returns a buffer or a
-//! private file, so the runtime and its allocations are gone before the engine reads the output.
+//! One `QuickJS` runtime per call. The thread hands off just the JSON text,
+//! after releasing the runtime and its allocations.
 
-use std::borrow::Cow;
 use std::cell::Cell;
-use std::io::{BufReader, Seek as _, Write as _};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rquickjs::{Array, CatchResultExt as _, Context, Function, Runtime, Value};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::workflow::definition::item::{
-    WorkflowItem, WorkflowPairedItems, WorkflowStepError,
-};
+use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepThreadFailedDetails, WorkflowStepThreadFailedReason,
 };
-use sidekicks_contracts::workflow::run::step::record::WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP;
 use sidekicks_platforms::wsl::WslStream;
-use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{checked_output, failed};
-use crate::kinds::rows::value_bytes;
+use super::output::over_budget;
+use super::{failed, output};
+use crate::engine::ports::StepAdmissionTicket;
 use crate::kinds::step_context::{
     STEP_LOG_LINE_BYTE_CAP, STEP_LOG_LINE_CAP, StepContext, step_timed_out,
 };
@@ -44,6 +38,8 @@ struct QuickStep {
     timeout: Option<u64>,
     cancel: CancellationToken,
     delivery: Delivery,
+    // Keep the ticket on the worker even when its waiter exits during cancellation.
+    _admission: Option<Arc<dyn StepAdmissionTicket>>,
 }
 
 enum Input {
@@ -57,7 +53,7 @@ enum Delivery {
 }
 
 struct ResultAndLog {
-    output: Result<Output, StepFailure>,
+    output: Result<String, StepFailure>,
     log: StepLog,
     peak: u64,
 }
@@ -66,103 +62,6 @@ struct ResultAndLog {
 struct StepLog {
     lines: Vec<String>,
     unkept: usize,
-}
-
-enum Output {
-    Inline(String),
-    File(NamedTempFile, usize),
-}
-
-impl Output {
-    fn from_json(text: String, redaction: &RunRedaction) -> Result<Self, StepFailure> {
-        if text.len() <= WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP {
-            return Ok(Self::Inline(text));
-        }
-        let mut file = NamedTempFile::new().map_err(failed)?;
-        if matches!(redaction.scrub(&text), Cow::Owned(_)) {
-            // A needle might be a number. Mask it as a JSON string to keep the file readable.
-            let mut value = serde_json::from_str(&text).map_err(failed)?;
-            redaction.scrub_json(&mut value);
-            serde_json::to_writer(&mut file, &value).map_err(failed)?;
-        } else {
-            file.write_all(text.as_bytes()).map_err(failed)?;
-        }
-        file.rewind().map_err(failed)?;
-        Ok(Self::File(file, text.len()))
-    }
-
-    fn read(self) -> Result<(Vec<WorkflowItem>, usize), StepFailure> {
-        let (decoded, text_bytes) = match self {
-            Self::Inline(text) => (serde_json::from_str(&text), text.len()),
-            Self::File(mut file, size) => {
-                let result = serde_json::from_reader(BufReader::new(file.as_file_mut()));
-                file.close().map_err(failed)?;
-                (result, size)
-            }
-        };
-        let items = checked_output(decoded)?;
-        let retained = if items.is_empty() {
-            0
-        } else {
-            items.iter().map(item_bytes).sum::<usize>().max(text_bytes)
-        };
-        Ok((items, retained))
-    }
-}
-
-// Count nested allocations on the decoder's thread. Compact JSON can represent an entire
-// array of numbers in a fraction of the space needed by its decoded values.
-fn item_bytes(item: &WorkflowItem) -> usize {
-    let inline = size_of::<WorkflowItem>() - size_of::<serde_json::Value>();
-    let mut bytes = inline + value_bytes(&item.json.0);
-    if let Some(WorkflowPairedItems::Many(links)) = &item.paired_item {
-        bytes += std::mem::size_of_val(links.as_slice());
-    }
-    if let Some(binary) = &item.binary {
-        for (name, file) in binary.as_map() {
-            bytes += size_of::<String>()
-                + name.len()
-                + std::mem::size_of_val(file)
-                + file.mime_type.as_str().len()
-                + file.file_name.as_str().len();
-        }
-    }
-    if let Some(error) = &item.error {
-        let message = match error {
-            WorkflowStepError::Uncoded(error) => &error.message,
-            WorkflowStepError::AgentResolution(error) => &error.message,
-            WorkflowStepError::Coded(error) => {
-                if let Some(details) = &error.details {
-                    for (key, value) in details.as_map() {
-                        bytes += size_of::<String>() + key.len() + value_bytes(&value.0);
-                    }
-                }
-                &error.message
-            }
-        };
-        bytes += message.as_str().len();
-    }
-    bytes
-}
-
-/// Keeps earlier results and room for the next call on the step's original reservation.
-/// A running step must never wait for itself to release memory.
-pub(crate) fn retain_output(context: &StepContext, size: usize, reserved: u64) {
-    let Some(ticket) = &context.admission else {
-        return;
-    };
-    if size == 0 {
-        return;
-    }
-    let bytes = u64::try_from(size).expect("a buffer length fits in 64 bits");
-    let retained = &context.quick_output_bytes;
-    let total = retained.load(Ordering::Relaxed).saturating_add(bytes);
-    retained.store(total, Ordering::Relaxed);
-    if context.has_next_item.load(Ordering::Relaxed) {
-        ticket.reserve_quick_output(total.saturating_add(reserved));
-    } else if bytes > reserved {
-        ticket.reserve_quick_output(total);
-    }
 }
 
 /// Runs a quick step. Fails on a thread, runtime, program, timeout, budget or output error.
@@ -189,6 +88,7 @@ pub(super) async fn run(
         timeout,
         cancel,
         delivery: Delivery::Local(Arc::clone(&context.redaction)),
+        _admission: context.admission.clone(),
     };
     if let Some(caller) = &context.tool_call {
         caller.admit().map_err(failed)?;
@@ -201,12 +101,7 @@ pub(super) async fn run(
     if let Some(ticket) = &context.admission {
         ticket.observe_peak_bytes(result.peak).map_err(failed)?;
     }
-    let output = result.output?;
-    let (items, size) = tokio::task::spawn_blocking(move || output.read())
-        .await
-        .map_err(failed)??;
-    retain_output(context, size, budget);
-    Ok(items)
+    output::decode(context, result.output?.into_bytes(), Some(budget)).await
 }
 
 async fn on_thread(step: QuickStep) -> Result<ResultAndLog, StepFailure> {
@@ -258,6 +153,9 @@ async fn run_in(
     loop {
         match stream.read_reply().await.map_err(failed)? {
             Reply::Line(size) => {
+                if size as u64 > budget {
+                    return Err(over_budget());
+                }
                 let line = read_bytes(stream, size).await.map_err(failed)?;
                 context.write_log(std::str::from_utf8(&line).map_err(failed)?);
             }
@@ -271,15 +169,11 @@ async fn run_in(
                     ticket.observe_peak_bytes(peak).map_err(failed)?;
                 }
                 let size = output.map_err(StepFailure::Failed)?;
+                if size as u64 > budget {
+                    return Err(over_budget());
+                }
                 let bytes = read_bytes(stream, size).await.map_err(failed)?;
-                let redaction = Arc::clone(&context.redaction);
-                let (items, retained) = tokio::task::spawn_blocking(move || {
-                    Output::from_json(String::from_utf8(bytes).map_err(failed)?, &redaction)?.read()
-                })
-                .await
-                .map_err(failed)??;
-                retain_output(context, retained, budget);
-                return Ok(items);
+                return output::decode(context, bytes, Some(budget)).await;
             }
         }
     }
@@ -300,6 +194,7 @@ pub(crate) async fn serve(mut stream: WslStream) -> std::io::Result<()> {
         timeout,
         cancel,
         delivery: Delivery::Guest(send),
+        _admission: None,
     });
     let (mut reader, mut writer) = stream.split();
     let done = tokio::select! {
@@ -327,7 +222,7 @@ pub(crate) async fn serve(mut stream: WslStream) -> std::io::Result<()> {
         Err(error) => (0, 0, Err(error)),
     };
     let (size, bytes) = match output {
-        Ok(Output::Inline(text)) => (Ok(text.len()), text.into_bytes()),
+        Ok(text) => (Ok(text.len()), text.into_bytes()),
         Err(StepFailure::Failed(error)) => (Err(error), Vec::new()),
         _ => unreachable!("a guest interpreter returns in-memory JSON or a step error"),
     };
@@ -353,7 +248,7 @@ impl QuickStep {
         }
     }
 
-    fn evaluate(self, peak: &Rc<Cell<usize>>, log: &mut StepLog) -> Result<Output, StepFailure> {
+    fn evaluate(self, peak: &Rc<Cell<usize>>, log: &mut StepLog) -> Result<String, StepFailure> {
         let start = Instant::now();
         let runtime =
             Runtime::new_with_alloc(peak::Measured::new(Rc::clone(peak))).map_err(thread_failed)?;
@@ -440,10 +335,10 @@ impl QuickStep {
         let output = result
             .map_err(failed)??
             .ok_or_else(|| failed("Return a JSON array of items."))?;
-        match self.delivery {
-            Delivery::Local(redaction) => Output::from_json(output, &redaction),
-            Delivery::Guest(_) => Ok(Output::Inline(output)),
+        if output.len() as u64 > self.budget {
+            return Err(over_budget());
         }
+        Ok(output)
     }
 }
 
@@ -455,15 +350,6 @@ fn thread_failed(error: impl std::fmt::Display) -> StepFailure {
         RefusalCode::WorkflowStepThreadFailed,
         format!("The JavaScript engine could not start. {error}"),
         json!(details),
-        None,
-    )))
-}
-
-fn over_budget() -> StepFailure {
-    StepFailure::Failed(Box::new(coded_step_error(
-        RefusalCode::WorkflowCodeOverBudget,
-        "The code used more memory than its budget allows.".to_owned(),
-        json!({}),
         None,
     )))
 }

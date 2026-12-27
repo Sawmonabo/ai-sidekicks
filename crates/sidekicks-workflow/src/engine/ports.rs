@@ -144,6 +144,8 @@ pub enum StepAdmissionWork {
     Script {
         /// Its interpreter.
         runtime: ScriptRuntime,
+        /// Output room measured by the decoder, retained on a park.
+        output_bytes: u64,
         /// The node it runs.
         node_key: WorkflowNodeKey,
     },
@@ -201,8 +203,8 @@ pub trait StepAdmissionTicket: Send + Sync {
     /// admitted or parked.
     fn observe_peak_bytes(&self, bytes: u64) -> Result<(), PortError>;
 
-    /// Grows the Quick step's reservation to cover its retained output, without waiting.
-    fn reserve_quick_output(&self, bytes: u64);
+    /// Reserve Code output before decoding. Fail without waiting if it cannot fit.
+    fn reserve_code_output(&self, bytes: u64) -> Result<(), PortError>;
 }
 
 /// What an agent step asks the agent run it starts to do.
@@ -874,7 +876,7 @@ impl StepAdmissionTicket for ScriptedTicket {
         Err(REFUSED_PORT_CALL.into())
     }
 
-    fn reserve_quick_output(&self, _bytes: u64) {
+    fn reserve_code_output(&self, _bytes: u64) -> Result<(), PortError> {
         panic!("{REFUSED_PORT_CALL}")
     }
 }

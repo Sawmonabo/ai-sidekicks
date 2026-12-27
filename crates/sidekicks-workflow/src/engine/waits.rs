@@ -381,6 +381,7 @@ pub(crate) fn settle_person_wait(
         }
     };
     Ok(StepSettlement::Completed {
+        admission: None,
         publication: None,
         outputs,
         cost: None,
