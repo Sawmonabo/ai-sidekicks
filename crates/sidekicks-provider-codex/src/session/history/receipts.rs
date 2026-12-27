@@ -123,6 +123,7 @@ async fn check_record(
             cursor,
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::NotLoaded,
+            None,
         )
         .await?
         .ok_or_else(incomplete_record)?;
@@ -228,7 +229,7 @@ async fn check_record(
     {
         return Ok(false);
     }
-    let current = read_turns_page(connection, thread, None, 1, TurnItemsView::NotLoaded)
+    let current = read_turns_page(connection, thread, None, 1, TurnItemsView::NotLoaded, None)
         .await?
         .ok_or_else(incomplete_record)?;
     let [head] = current.data.as_slice() else {

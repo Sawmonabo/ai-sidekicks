@@ -1,5 +1,6 @@
-//! Codex's newest turns back to the first shared one. Their items use the live row readers.
+//! Codex's active turns in delivery order. Their items use the live row readers.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,25 +8,27 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::{
-    ProviderStep, ReadRecordParams, RecordAnchor, RecordComparison, RecordReading, StepEffect,
-    recorded_row,
+    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
 };
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string, read_present_member};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use super::{
-    CODEX_ITEM_IN_PROGRESS_STATUS, CODEX_TURNS_PAGE_LIMIT, CodexItemAnchor, CodexItemsCursor,
-    ItemReading, ListedItemEntry, read_items_page, read_turns_page,
+    CODEX_ITEM_IN_PROGRESS_STATUS, CODEX_TURNS_PAGE_LIMIT, CodexPage, ItemReading, ListedTurnId,
+    SortDirection, read_items_page, read_turns_page,
 };
 use crate::app_server_protocol::{
-    AGENT_MESSAGE_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, DYNAMIC_TOOL_CALL_ITEM_TYPE,
-    IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD,
-    MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE, THREAD_ITEMS_LIST_METHOD,
-    THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
+    AGENT_MESSAGE_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, CONTEXT_COMPACTION_ITEM_TYPE,
+    DYNAMIC_TOOL_CALL_ITEM_TYPE, ENTERED_REVIEW_MODE_ITEM_TYPE, FUNCTION_CALL_OUTPUT_ITEM_TYPE,
+    HOOK_PROMPT_ITEM_TYPE, IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, ITEM_COMPLETED_METHOD,
+    ITEM_STARTED_METHOD, MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
+    SUB_AGENT_ACTIVITY_ITEM_TYPE, THREAD_ITEMS_LIST_METHOD, THREAD_TURNS_LIST_METHOD,
+    TurnItemsView, USER_MESSAGE_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::rows::{
     CODEX_FAILED_ITEM_STATUSES, CodexItemRow, CodexRow, CodexRowRun, compose_codex_prose_piece,
@@ -33,6 +36,19 @@ use crate::delivery::rows::{
     read_duration_ms, read_tool_failure_status,
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
+
+// A history read needs the output and both timestamps. Header-only lookups
+// elsewhere can accept deferred outputs but these rows will be imported.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedItem {
+    turn_id: String,
+    item: Map<String, Value>,
+    #[serde(default)]
+    output_deferred: bool,
+    started_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
+}
 
 /// The part of a recorded turn that can need more pages before import or verification.
 #[derive(Deserialize)]
@@ -45,7 +61,7 @@ pub(super) struct RecordedItems {
     pub(super) items: Vec<Map<String, Value>>,
 }
 
-/// Reads the history of a lead or helper, stopping once the newest shared turn has been read.
+/// Compares a lead or helper one page at a time, keeping only the unmatched steps.
 /// Fails when a page or a transcript row cannot be read.
 pub(crate) async fn read_codex_record_after(
     connection: &CodexAppServerConnection,
@@ -60,146 +76,219 @@ pub(crate) async fn read_codex_record_after(
         agent_id: params.agent_id,
         binding_id: params.binding_id,
     };
-    let mut turns = Vec::new();
+    let mut turns = HashSet::new();
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     let mut comparison = RecordComparison::new(&params.anchors);
-    'pages: loop {
-        let Some(page) = read_turns_page(
+    let mut steps = Vec::new();
+    let mut head = None;
+    loop {
+        let page = read_turns_page(
             connection,
             thread_id,
             cursor,
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::Full,
+            Some(SortDirection::Asc),
         )
         .await?
-        else {
-            break;
-        };
+        .ok_or_else(incomplete)?;
+        check_page(&page, turns.is_empty())?;
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
+        let mut last = None;
         for raw in page.data {
             let mut turn: RecordedItems = serde_json::from_str(raw.get()).map_err(internal)?;
-            turn.load_items(connection, thread_id, Some(&comparison))
-                .await?;
-            let shared = turn.items.iter().any(|item| shared_item(item, &comparison));
-            turns.push(turn);
-            if shared {
-                break 'pages;
+            if turn.id.trim().is_empty() || !turns.insert(turn.id.clone()) {
+                return Err(incomplete());
             }
-        }
-        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    for turn in turns.into_iter().rev() {
-        let mut opened = false;
-        for item in turn.items {
-            if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
-                if let Some(client_id) = item.get("clientId").and_then(Value::as_str) {
-                    opened |= comparison.opening(client_id).is_some();
+            // A single full reply needs no other read. Full pages lack a revision,
+            // so bracket continuations with the newest header and its native revision.
+            if head.is_none() && (cursor.is_some() || turn.partial()) {
+                head = Some(record_head(connection, thread_id).await?);
+            }
+            turn.load_items(connection, thread_id).await?;
+            last = Some(turn.id);
+            let mut opened = false;
+            for item in turn.items {
+                let kind = item_type(&item)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(incomplete)?;
+                let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
+                // These frames belong to their own lifecycle handlers. They
+                // produce no transcript step and cannot establish agreement.
+                if matches!(
+                    kind,
+                    CONTEXT_COMPACTION_ITEM_TYPE
+                        | ENTERED_REVIEW_MODE_ITEM_TYPE
+                        | HOOK_PROMPT_ITEM_TYPE
+                        | SUB_AGENT_ACTIVITY_ITEM_TYPE
+                ) {
+                    continue;
                 }
-                continue;
+                if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
+                    // Codex can open a background turn with a terminal tool
+                    // result instead of one of the daemon's prompts.
+                    opened = false;
+                    continue;
+                }
+                if kind == USER_MESSAGE_ITEM_TYPE {
+                    let prompt = read_non_empty_string(&item, "clientId").unwrap_or_default();
+                    opened = comparison.opening(prompt).is_some();
+                    if opened {
+                        steps.clear();
+                    }
+                    continue;
+                }
+                // Live reasoning deltas do not prove that the reply was delivered.
+                // Only those fragments can be dropped by a later exact match.
+                let rows: Vec<_> = recorded_codex_item(&item, &run, shells)?
+                    .into_iter()
+                    .map(|(row, at)| match at {
+                        Some(at) => row.with_occurred_at(at),
+                        None => row,
+                    })
+                    .collect();
+                if comparison.step(id, rows.first().map(SessionEventDraft::event_type)) {
+                    steps.clear();
+                    continue;
+                }
+                let effect = if rows.is_empty() {
+                    StepEffect::Unreadable
+                } else if !opened {
+                    StepEffect::Changes
+                } else {
+                    step_effect(&item, shell_lines, shells).await?
+                };
+                steps.push(ProviderStep {
+                    provider_id: id.to_owned(),
+                    effect,
+                    is_opened_by_daemon_message: opened,
+                    rows,
+                });
             }
-            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-            let effect = if id.is_empty() || item_type(&item).is_none() {
-                StepEffect::Unreadable
-            } else if !opened {
-                StepEffect::Changes
-            } else {
-                step_effect(&item, shell_lines, shells).await?
-            };
-            let rows = recorded_codex_item(&item, &run, shells)?;
-            comparison.step(ProviderStep {
-                provider_id: id.to_owned(),
-                effect,
-                is_opened_by_daemon_message: opened,
-                rows,
-            });
+        }
+        if cursor.is_none() {
+            if let Some(before) = head
+                && (last.as_ref() != Some(&before.0)
+                    || record_head(connection, thread_id).await? != before)
+            {
+                return Err(incomplete());
+            }
+            return Ok(comparison.finish(steps));
         }
     }
-    Ok(comparison.finish())
 }
 
-fn shared_item(item: &Map<String, Value>, comparison: &RecordComparison<'_>) -> bool {
-    let anchor = if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) {
-        item.get("clientId")
-            .and_then(Value::as_str)
-            .and_then(|id| sidekicks_contracts::run::queue::QueueItemId::new(id).ok())
-            .map(RecordAnchor::TurnOpening)
-    } else {
-        item.get("id")
-            .and_then(Value::as_str)
-            .map(|id| RecordAnchor::Step(id.to_owned()))
+fn incomplete() -> DriverError {
+    internal(std::io::Error::from(std::io::ErrorKind::InvalidData))
+}
+
+fn check_page(page: &CodexPage, allow_empty: bool) -> Result<(), DriverError> {
+    if !page.has_cursor
+        || page.next_cursor.as_deref() == Some("")
+        || (page.data.is_empty() && (!allow_empty || page.next_cursor.is_some()))
+    {
+        return Err(incomplete());
+    }
+    Ok(())
+}
+
+async fn record_head(
+    connection: &CodexAppServerConnection,
+    thread: &str,
+) -> Result<(String, Option<String>), DriverError> {
+    let page = read_turns_page(connection, thread, None, 1, TurnItemsView::NotLoaded, None)
+        .await?
+        .ok_or_else(incomplete)?;
+    check_page(&page, false)?;
+    let [raw] = page.data.as_slice() else {
+        return Err(incomplete());
     };
-    anchor.is_some_and(|anchor| comparison.contains(&anchor))
+    let turn: ListedTurnId = serde_json::from_str(raw.get()).map_err(internal)?;
+    let id = turn
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(incomplete)?;
+    if page.items_revision.as_deref() == Some("") {
+        return Err(incomplete());
+    }
+    Ok((id, page.items_revision))
 }
 
 impl RecordedItems {
-    /// Completes a partial turn, reading only the suffix after an agreed item when possible.
-    /// Fails when the provider cannot supply a page.
+    fn partial(&self) -> bool {
+        !matches!(self.items_view, Some(TurnItemsView::Full) | None)
+    }
+
+    /// Replaces a partial summary with the turn's own pages from the start.
+    /// Fails when any item cannot be attributed to the selected turn.
     pub(super) async fn load_items(
         &mut self,
         connection: &CodexAppServerConnection,
         thread_id: &str,
-        comparison: Option<&RecordComparison<'_>>,
     ) -> Result<(), DriverError> {
-        if matches!(self.items_view, Some(TurnItemsView::Full) | None) {
+        if !self.partial() {
             return Ok(());
         }
-        let agreed = comparison.and_then(|comparison| {
-            self.items
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, item)| {
-                    let id = item.get("id")?.as_str()?;
-                    shared_item(item, comparison).then(|| (index + 1, id.to_owned()))
-                })
-        });
-        self.items
-            .truncate(agreed.as_ref().map_or(0, |(count, _)| *count));
-        let mut cursor =
-            agreed.map(|(_, item_id)| CodexItemsCursor::Anchor(CodexItemAnchor::Item { item_id }));
+        self.items.clear();
+        let mut cursor = None;
         let mut cursors = CodexPageCursors::default();
         loop {
             let page =
                 read_items_page(connection, thread_id, &self.id, cursor, ItemReading::Full).await?;
+            check_page(&page, false)?;
             for raw in page.data {
-                let entry: ListedItemEntry = serde_json::from_str(raw.get()).map_err(internal)?;
-                let item = match entry.item {
-                    Some(item) => serde_json::from_str(item.get()).map_err(internal)?,
-                    None => Map::new(),
-                };
+                let entry: RecordedItem = serde_json::from_str(raw.get()).map_err(internal)?;
+                if entry.output_deferred || entry.turn_id != self.id {
+                    return Err(incomplete());
+                }
+                let mut item = entry.item;
+                for (field, value) in [
+                    ("startedAtMs", entry.started_at_ms),
+                    ("completedAtMs", entry.completed_at_ms),
+                ] {
+                    if let Some(time) = value
+                        && read_present_member(&item, field).is_none()
+                    {
+                        item.insert(field.to_owned(), Value::from(time));
+                    }
+                }
                 self.items.push(item);
             }
-            cursor = cursors
-                .next(THREAD_ITEMS_LIST_METHOD, page.next_cursor)?
-                .map(CodexItemsCursor::Page);
+            cursor = cursors.next(THREAD_ITEMS_LIST_METHOD, page.next_cursor)?;
             if cursor.is_none() {
-                break;
+                return Ok(());
             }
         }
-        Ok(())
     }
 }
 
 /// Maps a stored item using the same readers as the live frame stream.
-pub(crate) fn recorded_codex_item(
+pub(super) fn recorded_codex_item(
     item: &Map<String, Value>,
     run: &CodexRowRun,
     shells: &Arc<[PathBuf]>,
-) -> Result<Vec<SessionEventDraft>, DriverError> {
+) -> Result<Vec<(SessionEventDraft, Option<WireInstant>)>, DriverError> {
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
     let mut rows = Vec::new();
+    let dated = |row, key: &str| -> Result<_, DriverError> {
+        let draft = draft(row).map_err(internal)?;
+        let at = item
+            .get(key)
+            .and_then(Value::as_i64)
+            .and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
+            .and_then(WireInstant::from_timestamp);
+        Ok((draft, at))
+    };
     if let Some(prose) = read_codex_item_prose(item) {
         if let Some(piece) =
             compose_codex_prose_piece(run, id, prose.row_type, prose.text, ITEM_COMPLETED_METHOD)
         {
-            rows.push(draft(piece).map_err(internal)?);
+            rows.push(dated(piece, "startedAtMs")?);
         }
     } else if let Some(start) = read_codex_tool_start_row(item, run, shells, ITEM_STARTED_METHOD) {
         let opening = start.event.opening_action();
-        rows.push(draft(start).map_err(internal)?);
+        rows.push(dated(start, "startedAtMs")?);
         if recorded_tool_completed(item)
             && let Some(end) = read_codex_item_completed_row(
                 item,
@@ -210,7 +299,7 @@ pub(crate) fn recorded_codex_item(
                 shells,
             )
         {
-            rows.push(draft(end).map_err(internal)?);
+            rows.push(dated(end, "completedAtMs")?);
         }
     }
     Ok(rows)

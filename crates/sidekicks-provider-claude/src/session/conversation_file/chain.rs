@@ -11,10 +11,10 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-use super::{
-    ClaudeConversationOutline, ConversationEntry, MessageContent, read_conversation_lines,
-};
+use super::lines::read_stream;
+use super::{ClaudeConversationOutline, ConversationEntry, MessageContent};
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 
 #[derive(Deserialize)]
@@ -428,18 +428,75 @@ pub(super) struct ActiveChain {
     pub(super) hash: blake3::Hash,
 }
 
+/// Consume exactly the selected extent. A partial, malformed or oversized
+/// line can conceal both a branch change and a new tip.
+pub(super) async fn scan<E>(
+    input: impl AsyncRead + Unpin,
+    path: &Path,
+    length: u64,
+    mut visit: impl FnMut(ConversationEntry, &str) -> Result<(), E>,
+    failure: impl Fn(io::Error) -> E,
+) -> Result<blake3::Hash, E> {
+    let mut bytes = 0;
+    let mut digest = blake3::Hasher::new();
+    let mut error = None;
+    let end = read_stream::<ConversationEntry>(input.take(length), path, 0, |line| {
+        let entry = line.entry;
+        if !line.is_terminated
+            || entry.entry_type.as_deref().is_none_or(str::is_empty)
+            || (matches!(entry.entry_type.as_deref(), Some("user" | "assistant"))
+                && (entry.uuid.as_deref().is_none_or(str::is_empty)
+                    || entry
+                        .message
+                        .as_ref()
+                        .is_none_or(|message| message.content.is_none())))
+        {
+            return ControlFlow::Break(());
+        }
+        bytes += line.text.len() as u64 + 1;
+        digest.update(line.text.as_bytes()).update(b"\n");
+        if let Err(cause) = visit(entry, line.text) {
+            error = Some(cause);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .await
+    .map_err(&failure)?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if end != length || bytes != length {
+        return Err(failure(invalid()));
+    }
+    Ok(digest.finalize())
+}
+
+async fn scan_file(
+    file: &Path,
+    visit: impl FnMut(ConversationEntry, &str) -> io::Result<()>,
+) -> io::Result<blake3::Hash> {
+    let input = tokio::fs::File::open(file).await?;
+    let before = input.metadata().await?;
+    let digest = scan(input, file, before.len(), visit, std::convert::identity).await?;
+    let after = tokio::fs::metadata(file).await?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(invalid());
+    }
+    Ok(digest)
+}
+
 pub(super) async fn active_chain(
     file: &Path,
     agent: Option<&SubagentId>,
 ) -> io::Result<ActiveChain> {
-    let opened = tokio::fs::File::open(file).await?;
     let mut links = ChainLinks {
         agent: agent.cloned(),
         ..ChainLinks::default()
     };
-    read_conversation_lines::<ConversationEntry>(opened, file, 0, |line| {
-        links.record(line.entry, line.text);
-        ControlFlow::Continue(())
+    scan_file(file, |entry, text| {
+        links.record(entry, text);
+        Ok(())
     })
     .await?;
     links.active()
@@ -506,25 +563,17 @@ impl ActiveChain {
     ) -> io::Result<()> {
         let mut reader = OrderedRead::default();
         let mut stopped = false;
-        let mut error = None;
-        let input = tokio::fs::File::open(file).await?;
-        read_conversation_lines::<ConversationEntry>(input, file, 0, |line| {
-            let result = reader.take(self, line.entry, line.text, |entry, text| {
-                stopped = visit(entry, text).is_break();
-                Ok(!stopped)
-            });
-            error = result.err();
-            if stopped || error.is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
+        let digest = scan_file(file, |entry, text| {
+            if !stopped {
+                reader.take(self, entry, text, |entry, text| {
+                    stopped = visit(entry, text).is_break();
+                    Ok(!stopped)
+                })?;
             }
+            Ok(())
         })
         .await?;
-        if let Some(error) = error {
-            return Err(error);
-        }
-        if !stopped && !reader.complete(self) {
+        if digest != self.hash || (!stopped && !reader.complete(self)) {
             return Err(invalid());
         }
         Ok(())

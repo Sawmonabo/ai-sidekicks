@@ -26,7 +26,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::{
-    ReadRecordParams, RecordReading, ReorderItemId, StepEffect, WrittenItems,
+    ReadRecordParams, RecordAnchor, RecordReading, ReorderItemId, StepEffect, WrittenItems,
 };
 use sidekicks_provider::driver::session_control::{
     ProviderTurnAnswer, ResumedBinding, ResumedRunHalt,
@@ -555,21 +555,20 @@ fn command_prefix(
 ) -> Vec<(ToolCallId, Arc<str>)> {
     let mut calls = Vec::new();
     if let Some(agreed) = &reading.agreed_anchor {
-        let mut owners = params
-            .anchors
-            .iter()
-            .filter(|anchor| &anchor.anchor == agreed);
-        if owners
-            .next()
-            .is_none_or(|anchor| anchor.run_id != params.run_id)
-            || owners.next().is_some()
-        {
+        if agreed.run_id != params.run_id || !params.anchors.contains(agreed) {
             return calls;
         }
     } else if params.subagent_id.is_none() {
         return calls;
     }
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<_> = params
+        .anchors
+        .iter()
+        .filter_map(|anchor| match &anchor.anchor {
+            RecordAnchor::Step { id, .. } if anchor.run_id == params.run_id => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
     let repeated: HashSet<_> = reading
         .provider_steps
         .iter()

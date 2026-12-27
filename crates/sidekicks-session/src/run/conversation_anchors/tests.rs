@@ -1,4 +1,5 @@
 use serde_json::json;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_provider::driver::record_reading::{ConversationAnchor, RecordAnchor};
 use sidekicks_store::events::session::read::SessionEventReads;
@@ -121,10 +122,28 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
         anchors,
         vec![
             anchor(RecordAnchor::TurnOpening(first_item), first_sent),
-            anchor(RecordAnchor::Step("call-1".to_owned()), first_call),
-            anchor(RecordAnchor::Step("msg-1".to_owned()), first_message),
+            anchor(
+                RecordAnchor::Step {
+                    kind: SessionEventType::AgentToolCallInvoked,
+                    id: "call-1".to_owned()
+                },
+                first_call
+            ),
+            anchor(
+                RecordAnchor::Step {
+                    kind: SessionEventType::AgentMessageSent,
+                    id: "msg-1".to_owned()
+                },
+                first_message
+            ),
             anchor(RecordAnchor::TurnOpening(third_item), third_sent),
-            anchor(RecordAnchor::Step("msg-3".to_owned()), third_message),
+            anchor(
+                RecordAnchor::Step {
+                    kind: SessionEventType::AgentMessageSent,
+                    id: "msg-3".to_owned()
+                },
+                third_message
+            ),
         ]
     );
 }

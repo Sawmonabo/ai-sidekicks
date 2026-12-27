@@ -81,10 +81,7 @@ impl ConversationReader for CodexDriver {
             else {
                 return Ok(None);
             };
-            selected
-                .recorded
-                .load_items(&connection, &native, None)
-                .await?;
+            selected.recorded.load_items(&connection, &native).await?;
             // The ordinary mapper needs a lead and binding. No run or event is stored.
             let turn = mapped_turn(
                 &mut selected,
@@ -238,6 +235,7 @@ impl CodexDriver {
             cursor,
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::Full,
+            None,
         )
         .await?
         {
@@ -245,7 +243,7 @@ impl CodexDriver {
                 let mut source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
                 source
                     .recorded
-                    .load_items(connection, &request.provider_session_id, None)
+                    .load_items(connection, &request.provider_session_id)
                     .await
                     .map_err(CodexError::Driver)?;
                 turns.push(mapped_turn(
@@ -283,6 +281,7 @@ async fn terminal_turn(
         cursor,
         CODEX_TURNS_PAGE_LIMIT,
         TurnItemsView::Full,
+        None,
     )
     .await?
     {
@@ -341,8 +340,8 @@ fn mapped_turn(
             }
         } else {
             let rows = recorded_codex_item(&item, &run, shells).map_err(CodexError::Driver)?;
-            for row in rows {
-                turn.record(row, None);
+            for (row, timestamp) in rows {
+                turn.record(row, timestamp);
             }
         }
     }

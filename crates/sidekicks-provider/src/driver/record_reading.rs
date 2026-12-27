@@ -1,7 +1,7 @@
 //! The provider-neutral shapes a record compare reads on its two sides: the daemon's anchors, read
 //! from the session's own log, and the reading a driver answers from the provider's active record.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -62,7 +62,12 @@ pub enum RecordAnchor {
     /// id.
     TurnOpening(QueueItemId),
     /// A step, by the provider's own id of it: a tool call's id or a message's.
-    Step(String),
+    Step {
+        /// The same message id can occur on both a thought and its reply.
+        kind: SessionEventType,
+        /// The native id associated with this event.
+        id: String,
+    },
 }
 
 /// One of the daemon's anchors in the session's log, where the log holds it.
@@ -117,22 +122,20 @@ pub struct ProviderStep {
 /// A driver's reading of the provider's active record against the daemon's anchors.
 #[derive(Debug)]
 pub struct RecordReading {
-    /// The newest of the daemon's anchors the provider's active record holds, or `None` when it
-    /// holds none of them.
-    pub agreed_anchor: Option<RecordAnchor>,
+    /// The last agreed occurrence, including its run and session sequence.
+    pub agreed_anchor: Option<ConversationAnchor>,
     /// The record's steps after the agreed anchor, oldest first.
     pub provider_steps: Vec<ProviderStep>,
     /// The daemon's turn openings after the agreed anchor that the record lacks, oldest first.
     pub missing_turn_openings: Vec<QueueItemId>,
 }
 
-/// Accumulates a driver's active conversation in chronological order. Each newer match drops
-/// the steps at or before it so only the surplus survives the read.
+/// Compares in delivery order. Once the records differ, a later match cannot
+/// erase the intervening steps or choose another occurrence of a repeated id.
 pub struct RecordComparison<'a> {
     anchors: &'a [ConversationAnchor],
-    indices: HashMap<&'a RecordAnchor, usize>,
     through: usize,
-    steps: Vec<ProviderStep>,
+    diverged: bool,
 }
 
 impl<'a> RecordComparison<'a> {
@@ -140,62 +143,82 @@ impl<'a> RecordComparison<'a> {
     pub fn new(anchors: &'a [ConversationAnchor]) -> Self {
         Self {
             anchors,
-            indices: anchors
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (&a.anchor, i))
-                .collect(),
             through: 0,
-            steps: Vec::new(),
+            diverged: false,
         }
     }
 
-    /// Whether the session knows this anchor, so a paged reader can stop at a shared turn.
-    pub fn contains(&self, anchor: &RecordAnchor) -> bool {
-        self.position(anchor).is_some()
+    /// The count of consecutive shared positions in the daemon's record.
+    pub fn through(&self) -> usize {
+        self.through
     }
 
-    /// The run this prompt opened in the session. A match advances the agreed point.
+    /// Once an anchor differs no later occurrence can count as shared.
+    pub fn diverged(&self) -> bool {
+        self.diverged
+    }
+
+    /// The next queued prompt to verify, where the turn has a daemon opener.
+    pub fn expected_opening(&self) -> Option<QueueItemId> {
+        match self.anchors.get(self.through)?.anchor {
+            RecordAnchor::TurnOpening(id) if !self.diverged => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A native import can have prompts without queue items. Only a daemon
+    /// opening has a stored prompt id to check.
     pub fn opening(&mut self, id: &str) -> Option<RunId> {
-        self.advance(&RecordAnchor::TurnOpening(QueueItemId::new(id).ok()?))
+        let Some(expected) = self.expected_opening() else {
+            // A new prompt cannot intervene between the opening and an
+            // outstanding step in the same run. Imported turns have their own run.
+            if let (Some(previous), Some(next)) = (
+                self.anchors[..self.through].last(),
+                self.anchors.get(self.through),
+            ) && previous.run_id == next.run_id
+            {
+                self.diverged = true;
+            }
+            return None;
+        };
+        if QueueItemId::new(id).ok() != Some(expected) {
+            self.diverged = true;
+            return None;
+        }
+        let owner = self.anchors[self.through].run_id;
+        self.through += 1;
+        Some(owner)
     }
 
-    /// The zero-based position of a match, before filtering out discarded branches.
-    pub fn position(&self, anchor: &RecordAnchor) -> Option<usize> {
-        self.indices.get(anchor).copied()
-    }
-
-    /// Advances to a known step, or keeps the unseen step with its rows.
-    pub fn step(&mut self, step: ProviderStep) {
-        if self
-            .advance(&RecordAnchor::Step(step.provider_id.clone()))
-            .is_none()
+    /// Whether the next position names this step. Live thinking fragments are
+    /// not anchors of their own, but committed thinking imports can be.
+    pub fn step(&mut self, id: &str, kind: Option<SessionEventType>) -> bool {
+        if self.diverged {
+            return false;
+        }
+        if !id.is_empty()
+            && matches!(
+                self.anchors.get(self.through).map(|item| &item.anchor),
+                Some(RecordAnchor::Step { id: expected, kind: event }) if expected == id && Some(*event) == kind
+            )
         {
-            self.steps.push(step);
+            self.through += 1;
+            return true;
         }
-    }
-
-    fn advance(&mut self, anchor: &RecordAnchor) -> Option<RunId> {
-        let index = self.position(anchor)?;
-        if index >= self.through {
-            self.through = index + 1;
-            self.steps.clear();
-        }
-        Some(self.anchors[index].run_id)
+        self.diverged = kind != Some(SessionEventType::AgentThinkingUpdated);
+        false
     }
 
     /// Returns the shared point and what each record holds beyond it.
-    pub fn finish(self) -> RecordReading {
+    pub fn finish(self, steps: Vec<ProviderStep>) -> RecordReading {
         RecordReading {
-            agreed_anchor: self.anchors[..self.through]
-                .last()
-                .map(|a| a.anchor.clone()),
-            provider_steps: self.steps,
+            agreed_anchor: self.anchors[..self.through].last().cloned(),
+            provider_steps: steps,
             missing_turn_openings: self.anchors[self.through..]
                 .iter()
                 .filter_map(|a| match a.anchor {
                     RecordAnchor::TurnOpening(id) => Some(id),
-                    RecordAnchor::Step(_) => None,
+                    RecordAnchor::Step { .. } => None,
                 })
                 .collect(),
         }

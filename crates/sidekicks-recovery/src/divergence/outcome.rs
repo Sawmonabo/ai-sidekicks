@@ -50,7 +50,7 @@ impl Outcome {
         let through = reading
             .agreed_anchor
             .as_ref()
-            .and_then(|agreed| anchors.iter().rposition(|anchor| anchor.anchor == *agreed))
+            .and_then(|agreed| anchors.iter().position(|anchor| anchor == agreed))
             .map_or(0, |index| index + 1);
         let mut read_only = reading.provider_steps;
         let prefix = read_only

@@ -1,14 +1,18 @@
 //! Claude Code's stored message frames, limited to the chain that reaches the current tip.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use jiff::Timestamp;
 use serde::Deserialize;
 use sidekicks_contracts::event::declared_variants::{AdvisorOutcome, AgentOutputPayload};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -110,6 +114,98 @@ impl ClaudeRecordRows {
     }
 }
 
+/// Claude writes one prompt under its last submitted id. The preceding
+/// members are listed in delivery order. A copied entry also names its parent.
+pub(super) struct Prompt {
+    earlier: Vec<String>,
+    id: String,
+    copied: Option<String>,
+}
+
+impl Prompt {
+    pub(super) fn of(entry: &ConversationEntry) -> Option<Self> {
+        if !entry.is_person_prompt() && entry.queued_command_id().is_none() {
+            return None;
+        }
+        Some(Self {
+            earlier: entry
+                .merged_send_uuids
+                .as_ref()
+                .map(|ids| ids.0.clone())
+                .unwrap_or_default(),
+            id: entry.message_id()?.to_owned(),
+            copied: entry
+                .forked_from
+                .as_ref()
+                .and_then(|fork| fork.message_uuid.clone()),
+        })
+    }
+
+    pub(super) fn compare(&self, comparison: &mut RecordComparison<'_>) -> Option<RunId> {
+        let mut owner = None;
+        for id in &self.earlier {
+            owner = comparison.opening(id);
+        }
+        let id = self
+            .copied
+            .as_deref()
+            .filter(|id| {
+                comparison
+                    .expected_opening()
+                    .is_some_and(|expected| QueueItemId::new(id).ok() == Some(expected))
+            })
+            .unwrap_or(&self.id);
+        let current = comparison.opening(id)?;
+        owner
+            .is_none_or(|earlier| earlier == current)
+            .then_some(current)
+    }
+}
+
+/// A response can span entries on either side of a call. The daemon
+/// records one position per message within the turn, and one per call.
+pub(super) struct Step {
+    id: String,
+    call: bool,
+    kind: SessionEventType,
+}
+
+impl Step {
+    pub(super) fn of(row: &RecordedRow, frame: &ClaudeMessageFrame) -> Option<Self> {
+        if row.role == ReorderPairingRole::Completion {
+            return None;
+        }
+        Some(Self {
+            id: row
+                .call
+                .as_deref()
+                .or_else(|| frame.provider_message_id())
+                .unwrap_or_default()
+                .to_owned(),
+            call: row.call.is_some(),
+            kind: row.draft.event_type(),
+        })
+    }
+
+    pub(super) fn shared(
+        &self,
+        comparison: &mut RecordComparison<'_>,
+        messages: &mut HashSet<(SessionEventType, String)>,
+    ) -> bool {
+        if !comparison.diverged() && !self.call && messages.contains(&(self.kind, self.id.clone()))
+        {
+            return true;
+        }
+        if !comparison.step(&self.id, Some(self.kind)) {
+            return false;
+        }
+        if !self.call {
+            messages.insert((self.kind, self.id.clone()));
+        }
+        true
+    }
+}
+
 /// Reads the surviving chain, pairing each tool result with its original call for the compare.
 pub(crate) async fn read_claude_record_after(
     file: &Path,
@@ -127,6 +223,7 @@ pub(crate) async fn read_claude_record_after(
     let mut comparison = RecordComparison::new(&params.anchors);
     let mut opened = params.subagent_id.is_some();
     let mut on_current_run = opened;
+    let mut messages = HashSet::new();
     let mut failure = None;
     let mut calls = HashMap::<String, usize>::new();
     let mut steps = Vec::<ProviderStep>::new();
@@ -136,33 +233,19 @@ pub(crate) async fn read_claude_record_after(
             if entry.links.is_compact_summary == Some(true) {
                 return ControlFlow::Continue(());
             }
-            if entry.is_person_prompt()
-                || entry.attachment.as_ref().is_some_and(|attachment| {
-                    attachment.attachment_type.as_deref() == Some("queued_command")
-                })
-            {
-                let mut matched = false;
-                let mut other_run = false;
-                for id in entry
-                    .merged_send_uuids
-                    .iter()
-                    .flat_map(|ids| &ids.0)
-                    .map(String::as_str)
-                    .chain(entry.message_id())
-                {
-                    if let Some(run_id) = comparison.opening(id) {
-                        matched = true;
-                        other_run |= run_id != params.run_id;
-                    }
-                }
-                if matched {
+            if let Some(prompt) = Prompt::of(&entry) {
+                messages.clear();
+                let owner = if params.subagent_id.is_some() {
+                    Some(params.run_id)
+                } else {
+                    prompt.compare(&mut comparison)
+                };
+                if owner.is_some() && params.subagent_id.is_none() {
+                    // Only provisional thinking fragments can precede another match.
                     steps.clear();
-                    commands.clear();
-                    calls.clear();
-                    mapper.open.clear();
                 }
-                opened = matched || params.subagent_id.is_some();
-                on_current_run = opened && !other_run;
+                opened = owner.is_some();
+                on_current_run = owner == Some(params.run_id);
                 return ControlFlow::Continue(());
             }
             if !matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
@@ -185,14 +268,20 @@ pub(crate) async fn read_claude_record_after(
                     return ControlFlow::Break(());
                 }
             };
-            for RecordedRow {
-                call,
-                role,
-                advisor_outcome,
-                draft: row,
-            } in rows
-            {
-                if role == ReorderPairingRole::Completion {
+            let at = entry.timestamp().and_then(WireInstant::from_timestamp);
+            for row in rows {
+                let step = Step::of(&row, &frame);
+                let RecordedRow {
+                    call,
+                    advisor_outcome,
+                    draft,
+                    ..
+                } = row;
+                let row = match &at {
+                    Some(time) => draft.with_occurred_at(time.clone()),
+                    None => draft,
+                };
+                let Some(step) = step else {
                     if let Some(index) = call.and_then(|id| calls.remove(&id)) {
                         let step = &mut steps[index];
                         // Only an actual native result confirms that the paired server call was
@@ -206,11 +295,12 @@ pub(crate) async fn read_claude_record_after(
                         step.rows.push(row);
                     }
                     continue;
+                };
+                if step.shared(&mut comparison, &mut messages) {
+                    steps.clear();
+                    continue;
                 }
-                let id = call
-                    .as_deref()
-                    .or_else(|| frame.provider_message_id())
-                    .unwrap_or_default();
+                let id = step.id.as_str();
                 let effect = if id.is_empty() {
                     StepEffect::Unreadable
                 } else if !opened {
@@ -226,7 +316,7 @@ pub(crate) async fn read_claude_record_after(
                         )) => StepEffect::ReadOnly,
                         Some((_, "Bash", Some(input))) => {
                             if let Ok(command) = serde_json::from_str::<Command>(input.get()) {
-                                commands.insert(id.to_owned(), command.command);
+                                commands.insert(steps.len(), command.command);
                             }
                             StepEffect::Changes
                         }
@@ -254,12 +344,9 @@ pub(crate) async fn read_claude_record_after(
     if let Some(error) = failure {
         return Err(error);
     }
-    for step in steps {
-        comparison.step(step);
-    }
-    let mut reading = comparison.finish();
-    for step in &mut reading.provider_steps {
-        if let Some(line) = commands.remove(&step.provider_id) {
+    let mut reading = comparison.finish(steps);
+    for (index, step) in reading.provider_steps.iter_mut().enumerate() {
+        if let Some(line) = commands.remove(&index) {
             step.effect = shell_lines
                 .read(line.len(), move |reader| {
                     if is_read_only_command(reader, &line, &[] as &[&Path]) {
@@ -271,7 +358,7 @@ pub(crate) async fn read_claude_record_after(
                 .await
                 .map_err(internal)?;
         }
-        if calls.contains_key(&step.provider_id) {
+        if calls.get(&step.provider_id) == Some(&index) {
             step.effect = StepEffect::Unreadable;
         }
     }

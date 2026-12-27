@@ -468,9 +468,9 @@ pub fn read_conversation_anchors(
         else {
             return Ok(());
         };
+        let kind = SessionEventType::from_wire_name(event_type)
+            .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
         if belongs(event) {
-            let kind = SessionEventType::from_wire_name(event_type)
-                .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
             prefix.imported.push((kind, provider_id.to_owned()));
             return Ok(());
         }
@@ -493,12 +493,16 @@ pub fn read_conversation_anchors(
             stamp.run_id,
             stamp.epoch.0.get(),
             stamp.position.0.get(),
+            kind,
             provider_id.to_owned(),
         )) {
             return Ok(());
         }
         anchors.push(ConversationAnchor {
-            anchor: RecordAnchor::Step(provider_id.to_owned()),
+            anchor: RecordAnchor::Step {
+                kind,
+                id: provider_id.to_owned(),
+            },
             run_id: stamp.run_id,
             sequence,
         });

@@ -3,29 +3,28 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_platforms::wsl::WslStream;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::{ReturnRead, ReturnedConversation, ReturnedHistory};
-use sidekicks_provider::driver::record_reading::{RecordAnchor, RecordComparison};
+use sidekicks_provider::driver::record_reading::RecordComparison;
 use sidekicks_provider::driver::session_messages::{WriterRead, conversation_reference};
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::file::run_on_blocking_thread;
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::AsyncReadExt as _;
 
-use super::chain::{ChainLinks, OrderedRead};
+use super::chain::{ChainLinks, OrderedRead, scan};
 use super::import::append_entry;
-use super::lines::read_stream;
+use super::record::{ClaudeRecordRows, Prompt, Step};
 use super::{ConversationEntry, find_claude_conversation_file};
 use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
+use crate::run::routes::ClaudeBoundRun;
 use crate::session::frame_observation::ClaudeStreamFrameRead;
 
 struct Source<'a> {
@@ -89,88 +88,56 @@ impl Source<'_> {
                 .await
                 .map_err(internal)?;
             let length = stream.read_reply::<u64>().await.map_err(internal)?;
-            let digest = scan((&mut stream).take(length), &self.home, length, visit).await?;
+            let digest = scan(&mut stream, &self.home, length, visit, internal).await?;
             stream.read_reply::<()>().await.map_err(internal)?;
             return Ok(digest);
         }
         let (file, input, before) = open_record(&self.home, self.session)
             .await
             .map_err(internal)?;
-        let digest = scan(input.take(before.len()), &file, before.len(), visit).await?;
+        let digest = scan(input, &file, before.len(), visit, internal).await?;
         unchanged(&file, &before).await.map_err(internal)?;
         Ok(digest)
     }
 }
 
-async fn scan(
-    input: impl AsyncRead + Unpin,
-    path: &Path,
-    length: u64,
-    mut visit: impl FnMut(ConversationEntry, &str) -> Result<(), DriverError>,
-) -> Result<blake3::Hash, DriverError> {
-    let mut valid = 0;
-    let mut failure = None;
-    let mut digest = blake3::Hasher::new();
-    let end = read_stream::<ConversationEntry>(input, path, 0, |line| {
-        if !line.is_terminated || line.entry.entry_type.as_deref().is_none_or(str::is_empty) {
-            return ControlFlow::Break(());
-        }
-        valid += line.text.len() as u64 + 1;
-        digest.update(line.text.as_bytes()).update(b"\n");
-        if let Err(error) = visit(line.entry, line.text) {
-            failure = Some(error);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .await
-    .map_err(internal)?;
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    // A skipped malformed or oversized line, even before the tip, can hide a branch.
-    if end != length || valid != length {
-        return Err(damaged());
-    }
-    Ok(digest.finalize())
+// Retain only the positions. A match on a rewound branch cannot
+// authorize an import or suppress turns on the surviving one.
+enum Positions {
+    Prompt(Prompt),
+    Assistant(Vec<Step>),
 }
 
-// The first pass retains only the matches and links. A match on a rewound
-// branch cannot authorize an import or suppress turns on the surviving one.
-fn matched(
+fn positions(
     entry: &ConversationEntry,
     text: &str,
-    comparison: &RecordComparison<'_>,
-) -> Result<Option<usize>, DriverError> {
-    if entry.is_person_prompt() || entry.queued_command_id().is_some() {
-        return Ok(entry
-            .merged_send_uuids
-            .iter()
-            .flat_map(|ids| &ids.0)
-            .map(String::as_str)
-            .chain(entry.message_id())
-            .chain(
-                entry
-                    .forked_from
-                    .as_ref()
-                    .and_then(|fork| fork.message_uuid.as_deref()),
-            )
-            .filter_map(|id| {
-                comparison.position(&RecordAnchor::TurnOpening(QueueItemId::new(id).ok()?))
-            })
-            .max());
+    request: &ReturnRead<'_>,
+) -> Result<Option<Positions>, DriverError> {
+    if let Some(prompt) = Prompt::of(entry) {
+        return Ok(Some(Positions::Prompt(prompt)));
     }
-    if entry.entry_type.as_deref() != Some("assistant") {
+    if entry.entry_type.as_deref() != Some("assistant")
+        || entry.links.is_compact_summary == Some(true)
+    {
         return Ok(None);
     }
-    let frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
-    let position = frame
-        .provider_message_id()
-        .into_iter()
-        .chain(frame.tool_uses().map(|(id, _, _)| id))
-        .filter_map(|id| comparison.position(&RecordAnchor::Step(id.to_owned())))
-        .max();
-    Ok(position)
+    let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
+    if frame.is_synthetic() || frame.is_meta() {
+        return Ok(None);
+    }
+    let mut mapper = ClaudeRecordRows::new(
+        request.session_id,
+        ClaudeBoundRun {
+            run_id: request.binding.run_id,
+            binding_id: request.binding.id.clone(),
+        },
+    );
+    let rows = mapper.read(&mut frame, entry, entry.timestamp())?;
+    let steps = rows
+        .iter()
+        .filter_map(|row| Step::of(row, &frame))
+        .collect();
+    Ok(Some(Positions::Assistant(steps)))
 }
 
 impl ReturnedHistory for ClaudeDriver {
@@ -205,33 +172,17 @@ impl ReturnedHistory for ClaudeDriver {
                     spawner: self.sources.spawner.clone(),
                 }),
             };
-            let key = |id: &str| {
-                let mut hash = blake3::Hasher::new();
-                hash.update(reference.text().as_str().as_bytes())
-                    .update(id.as_bytes());
-                hash.finalize().to_hex().to_string()
-            };
-            let comparison = RecordComparison::new(request.anchors);
-            let mut matches = Vec::new();
+            let mut claims = HashMap::new();
             let mut links = ChainLinks::default();
             let before = source
                 .scan(|entry, text| {
                     if matches!(entry.entry_type.as_deref(), Some("user" | "assistant"))
-                        && (entry.session_id.as_deref().is_some_and(|id| id != session)
-                            || entry.uuid.as_deref().is_none_or(str::is_empty)
-                            || entry
-                                .message
-                                .as_ref()
-                                .is_none_or(|message| message.content.is_none()))
+                        && entry.session_id.as_deref().is_some_and(|id| id != session)
                     {
                         return Err(damaged());
                     }
-                    if let Some(id) = entry.uuid.as_ref() {
-                        let previous = request.previous.is_some_and(|saved| key(id) == saved);
-                        let position = matched(&entry, text, &comparison)?;
-                        if previous || position.is_some() {
-                            matches.push((id.clone(), position, previous));
-                        }
+                    if let Some(positions) = positions(&entry, text, &request)? {
+                        claims.insert(blake3::hash(text.as_bytes()), positions);
                     }
                     links.record(entry, text);
                     Ok(())
@@ -239,17 +190,45 @@ impl ReturnedHistory for ClaudeDriver {
                 .await?;
             let active = links.active().map_err(internal)?;
             let last = &active.rows.last().ok_or_else(damaged)?.id;
-            let tip = key(last);
-            matches.retain(|(id, _, _)| active.position(id).is_some());
-            matches.sort_by_key(|(id, _, _)| active.position(id));
-            let through = matches
-                .iter()
-                .filter_map(|(_, index, _)| *index)
-                .max()
-                .map_or(0, |index| index + 1);
-            let kept_previous =
-                request.previous.is_none() || matches.iter().any(|(_, _, previous)| *previous);
-            let mut boundary = matches.last().map(|(id, _, _)| id.as_str());
+            let mut comparison = RecordComparison::new(request.anchors);
+            let mut messages = HashSet::new();
+            let mut hash = blake3::Hasher::new();
+            hash.update(reference.text().as_str().as_bytes());
+            let mut through = 0;
+            let mut kept_previous = request.previous.is_none();
+            let mut boundary = None;
+            for row in &active.rows {
+                hash.update(row.digest.as_bytes());
+                let previous = !kept_previous
+                    && request
+                        .previous
+                        .is_some_and(|saved| hash.finalize().to_hex().as_str() == saved);
+                kept_previous |= previous;
+                if comparison.diverged() {
+                    continue;
+                }
+                let matched = match claims.remove(&row.digest) {
+                    Some(Positions::Prompt(prompt)) => {
+                        messages.clear();
+                        prompt.compare(&mut comparison).is_some()
+                    }
+                    Some(Positions::Assistant(steps)) => {
+                        let mut matched = false;
+                        for step in steps {
+                            matched |= step.shared(&mut comparison, &mut messages);
+                        }
+                        matched
+                    }
+                    None => false,
+                };
+                // Imports consume whole entries. A partly matched frame stays
+                // on the disputed side with all of its blocks in original order.
+                if (previous || matched) && !comparison.diverged() {
+                    boundary = Some(row.id.as_str());
+                    through = comparison.through();
+                }
+            }
+            let tip = hash.finalize().to_hex().to_string();
             let mut turns = Vec::new();
             let mut rows = None;
             let mut usage = HashMap::<String, UsageAxisCounts>::new();

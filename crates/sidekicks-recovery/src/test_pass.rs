@@ -844,7 +844,7 @@ pub(crate) fn expect_agreement(
     driver.expect_read_record_after().returning(|params| {
         Box::pin(async move {
             Ok(sidekicks_provider::driver::record_reading::RecordReading {
-                agreed_anchor: params.anchors.last().map(|anchor| anchor.anchor.clone()),
+                agreed_anchor: params.anchors.last().cloned(),
                 provider_steps: Vec::new(),
                 missing_turn_openings: Vec::new(),
             })

@@ -8,7 +8,7 @@ pub(crate) use receipts::{find_codex_receipts, terminal_receipt};
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
@@ -39,30 +39,9 @@ const CODEX_NOT_MATERIALIZED_MESSAGE: &str = "is not materialized yet";
 const CODEX_UNWRITTEN_ROLLOUT_MESSAGES: [&str; 2] =
     ["failed to read session metadata", " is empty"];
 
-/// The continuation named by a page, or the exclusive anchor within a known turn.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub(crate) enum CodexItemsCursor {
-    /// The opaque continuation as the server sent it.
-    Page(String),
-    /// The last known item of a partially listed turn.
-    Anchor(CodexItemAnchor),
-}
-
-/// A turn-local anchor whose item is excluded from the next page.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(crate) enum CodexItemAnchor {
-    /// Continue after a specific item.
-    Item {
-        /// The item the next page starts after.
-        item_id: String,
-    },
-}
+/// Send only an opaque cursor supplied by Codex. An item id alone cannot
+/// identify an occurrence when an earlier id is repeated.
+pub(crate) type CodexItemsCursor = String;
 
 /// One turn of a conversation as `thread/turns/list` lists it.
 #[derive(Debug)]
@@ -210,6 +189,7 @@ pub(crate) async fn read_codex_turns(
             cursor.clone(),
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::NotLoaded,
+            None,
         )
         .await?
         else {
@@ -255,6 +235,7 @@ pub(crate) async fn find_codex_turn(
             cursor.clone(),
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::NotLoaded,
+            None,
         )
         .await?
         else {
@@ -361,8 +342,15 @@ pub(crate) async fn read_codex_newest_turn(
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) -> Result<Option<CodexListedTurn>, CodexError> {
-    let Some(page) =
-        read_turns_page(connection, thread_id, None, 1, TurnItemsView::NotLoaded).await?
+    let Some(page) = read_turns_page(
+        connection,
+        thread_id,
+        None,
+        1,
+        TurnItemsView::NotLoaded,
+        None,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -394,6 +382,7 @@ pub(crate) async fn read_codex_turn(
             cursor.clone(),
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::NotLoaded,
+            None,
         )
         .await?
         else {
@@ -518,6 +507,7 @@ async fn find_opening_turn(
             cursor.clone(),
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::Summary,
+            None,
         )
         .await?
         else {
@@ -580,14 +570,7 @@ pub(crate) async fn find_turn_item(
             });
         }
         pages += 1;
-        let page = read_items_page(
-            connection,
-            thread_id,
-            turn_id,
-            cursor.map(CodexItemsCursor::Page),
-            reading,
-        )
-        .await?;
+        let page = read_items_page(connection, thread_id, turn_id, cursor, reading).await?;
         let is_held = page.data.iter().any(|entry| {
             read_codex_object::<ListedItemEntry>(entry.get())
                 .filter(|entry| match reading {
@@ -615,7 +598,7 @@ async fn read_newest_items(
     cursor: Option<String>,
 ) -> Result<CodexPage, CodexError> {
     let params = ThreadItemsListParams {
-        cursor: cursor.map(CodexItemsCursor::Page),
+        cursor,
         defer_images: None,
         defer_output: None,
         limit: None,
@@ -656,7 +639,7 @@ async fn read_items_page(
     read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")
 }
 
-// One page of `thread_id`'s turns, newest first, from `cursor`, each turn's items as `items_view`
+// One page of `thread_id`'s turns, newest first by default, from `cursor`, each turn's items as `items_view`
 // asks; `None` for a conversation no message has reached yet, or whose first message Codex has not
 // written yet.
 async fn read_turns_page(
@@ -665,13 +648,14 @@ async fn read_turns_page(
     cursor: Option<String>,
     limit: u32,
     items_view: TurnItemsView,
+    sort_direction: Option<SortDirection>,
 ) -> Result<Option<CodexPage>, CodexError> {
     let params = ThreadTurnsListParams {
         cursor,
         defer_images: None,
         items_view: Some(items_view),
         limit: Some(limit),
-        sort_direction: None,
+        sort_direction,
         thread_id: thread_id.to_owned(),
     };
     let reply = match connection.request(THREAD_TURNS_LIST_METHOD, &params).await {
