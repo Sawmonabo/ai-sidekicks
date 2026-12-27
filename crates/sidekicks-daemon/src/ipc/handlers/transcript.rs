@@ -7,12 +7,14 @@
 
 use std::sync::Arc;
 
+use crate::ipc::handlers::agent::command::{CommandMethodSources, require_session};
 use futures::FutureExt as _;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::TranscriptPatchListRequest;
 use sidekicks_contracts::transcript::content::{
-    TranscriptBodyReadRequest, TranscriptBodyReadResponse,
+    TranscriptBodyReadRequest, TranscriptBodyReadResponse, TranscriptBodySource,
 };
 use sidekicks_contracts::transcript::methods::{
     TranscriptBodyRead, TranscriptChildRunExpand, TranscriptPatchList, TranscriptRead,
@@ -39,6 +41,7 @@ pub(crate) fn register_transcript_reads(
     registry: &mut MethodRegistryBuilder,
     sessions: Arc<SessionService>,
     search_index: Arc<LiveIndex>,
+    commands: Arc<CommandMethodSources>,
 ) -> Result<(), RegistrationError> {
     let windows = Arc::clone(&sessions);
     registry.register::<TranscriptRead, _>(
@@ -77,7 +80,32 @@ pub(crate) fn register_transcript_reads(
     registry.register::<TranscriptBodyRead, _>(
         move |request: TranscriptBodyReadRequest, _context: HandlerContext| {
             let sessions = Arc::clone(&bodies);
-            async move { read_body(&sessions, request).await }.boxed()
+            let commands = Arc::clone(&commands);
+            async move {
+                let offset = request.offset.map_or(0, SafeInt::get);
+                match request.source {
+                    TranscriptBodySource::Stored { row_id } => {
+                        read_body(&sessions, request.session_id, row_id.as_str(), offset).await
+                    }
+                    TranscriptBodySource::RunningCommand {
+                        output_id,
+                        end_offset,
+                    } => {
+                        require_session(&commands.pool, request.session_id).await?;
+                        commands
+                            .running
+                            .read_output(request.session_id, output_id, end_offset, offset)?
+                            .ok_or_else(|| {
+                                DomainError::new(
+                                    "The full output is no longer available for this command.",
+                                    RefusalCode::TranscriptRowNotFound,
+                                )
+                                .into()
+                            })
+                    }
+                }
+            }
+            .boxed()
         },
     )?;
     registry.register::<TranscriptSearch, _>(
@@ -99,21 +127,19 @@ pub(crate) fn register_transcript_reads(
 // `transcript.row.notFound`, so it never reads like a row with no body.
 async fn read_body(
     sessions: &SessionService,
-    request: TranscriptBodyReadRequest,
+    session_id: SessionId,
+    row_id: &str,
+    offset: u64,
 ) -> Result<TranscriptBodyReadResponse, HandlerError> {
     let part = sessions
-        .read_row_body(
-            request.session_id,
-            request.row_id.as_str().to_owned(),
-            request.offset.map_or(0, SafeInt::get),
-        )
+        .read_row_body(session_id, row_id.to_owned(), offset)
         .await?;
     part.ok_or_else(|| {
         DomainError::new(
             "This session holds no row with that id.",
             RefusalCode::TranscriptRowNotFound,
         )
-        .with_detail(json!({ "rowId": request.row_id }))
+        .with_detail(json!({ "rowId": row_id }))
         .into()
     })
 }
@@ -124,13 +150,9 @@ mod tests {
 
     use serde_json::json;
     use sidekicks_contracts::event::envelope::HydratedContentUnavailableReason;
-    use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::transcript::content::{
-        TranscriptBodyReadRequest, TranscriptBodyReadResponse,
-    };
-    use sidekicks_contracts::wire::text::FreeFormText;
+    use sidekicks_contracts::transcript::content::TranscriptBodyReadResponse;
     use sidekicks_ipc::registry::HandlerError;
     use sidekicks_session::service::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -167,13 +189,7 @@ mod tests {
             )),
             Arc::new(|_session_id: &SessionId| None),
         );
-        let body_of = |row_id: FreeFormText<EVENT_FIELD_MAX_LEN>| TranscriptBodyReadRequest {
-            session_id,
-            row_id,
-            offset: None,
-        };
-
-        let held = read_body(&sessions, body_of(receipt.id))
+        let held = read_body(&sessions, session_id, receipt.id.as_str(), 0)
             .await
             .expect("a row the session holds reads");
         assert_eq!(
@@ -183,8 +199,7 @@ mod tests {
             }
         );
 
-        let missing_id = FreeFormText::new("no-such-row".to_owned()).expect("a row id");
-        let refused = read_body(&sessions, body_of(missing_id))
+        let refused = read_body(&sessions, session_id, "no-such-row", 0)
             .await
             .expect_err("a row the session does not hold is refused");
         let HandlerError::Refused(refusal) = refused else {

@@ -35,6 +35,8 @@ A press on a running command's name opens its tool call. The window matches the 
 // started it, a service exit ending every turn.
 interface RunningCommand {
   commandId: string;
+  // UUID of this live output. A reused command id gets a fresh output id.
+  outputId: string;
   runId: RunId;
   // The call that started it, when the provider reports the association.
   toolCallId?: ToolCallId;
@@ -74,7 +76,16 @@ interface AgentCommandSubscribeRequest {
 // dropped. The set going empty is what takes the view away.
 type AgentCommandSubscribeFrame =
   | { kind: "commands"; sessionId: SessionId; commands: RunningCommand[] }
-  | { kind: "output"; sessionId: SessionId; commandId: string; data: string };
+  | {
+      kind: "output";
+      sessionId: SessionId;
+      commandId: string;
+      data: string;
+      // Exclusive UTF-8 byte end of data since the command began, including skipped bytes.
+      endOffset: number;
+      // The session still has a complete prefix through this end.
+      fullOutputAvailable: boolean;
+    };
 
 interface AgentCommandRequest {
   sessionId: SessionId;
@@ -130,6 +141,8 @@ interface AgentCommandWriteRequest {
   endOfInput?: boolean;
 }
 ```
+
+**Opening a live output.** A slow subscriber receives at most the latest 64 KiB of a command. For a missing prefix, `Show full output` and `Copy output` use [transcript.body.read](./transcript-payloads.md) with the current command's `outputId` and the last frame's `endOffset`. The same source identifies every part. Beyond those tails the daemon keeps up to 16 MiB of earlier output per session. A command that exceeds the remaining space loses its prefix, reports `fullOutputAvailable: false` and keeps streaming its tail. The row explains when earlier output is unavailable. Only complete output can be copied. The live body expires when the command leaves the set.
 
 **Two records the flow folds.** A command's output arrives as an `output` frame of `agent.command.subscribe` and streams into that command's own row as it prints; the row is the one home for the whole output, and the live view above it is a window onto the same rows rather than a second copy. A command settles as `agent.command.ended`, carrying which of the three endings it was — it finished, it failed, or the person ended it — because a row that cannot say which of the three happened cannot be read. A command the provider stopped itself (Claude Code's time limit on a background command, the agent's own `TaskStop`, or a worker restart) ends `failed`, and the provider's summary of it is the event's body, kept in `content_payload` beside the payload as every provider prose body is, with the payload's `contentLength` (and `contentEncoding` on a compressed body) describing it. The row shows the summary as its ending. For a command run in a session's shell, the body holds the rendered terminal output for any ending. The taxonomy is [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s.
 

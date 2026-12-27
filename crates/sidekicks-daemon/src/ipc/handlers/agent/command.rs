@@ -286,8 +286,8 @@ impl CommandMethodSources {
     }
 }
 
-// Refuses a session this daemon holds no row for.
-async fn require_session(
+/// Refuses a session this daemon holds no row for. Fails when the read is refused.
+pub(in crate::ipc::handlers) async fn require_session(
     pool: &DatabaseReadPool,
     session_id: SessionId,
 ) -> Result<(), HandlerError> {

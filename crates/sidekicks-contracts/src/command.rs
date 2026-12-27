@@ -43,6 +43,11 @@ branded_uuid_id! {
     CommandPartyId
 }
 
+branded_uuid_id! {
+    /// One command's live output, even if the provider reuses its command id.
+    CommandOutputId
+}
+
 branded_text! {
     /// The daemon's id for one running command, opaque to every client.
     pub struct CommandId(1..=COMMAND_ID_MAX_LEN);
@@ -67,6 +72,8 @@ pub struct CommandPrompt {
 pub struct RunningCommand {
     /// The command.
     pub command_id: CommandId,
+    /// The live output occurrence, valid until the command leaves the set.
+    pub output_id: CommandOutputId,
     /// The run that started it.
     pub run_id: RunId,
     /// The tool call that started the command, when the provider reports the association.
@@ -142,6 +149,12 @@ pub enum AgentCommandSubscribeFrame {
         /// The command.
         #[garde(skip)]
         command_id: CommandId,
+        /// The exclusive byte offset reached by this piece. A slow reader may miss a prefix.
+        #[garde(skip)]
+        end_offset: SafeInt<0>,
+        /// The live body reader still holds everything printed through this end.
+        #[garde(skip)]
+        full_output_available: bool,
         /// The output as it printed.
         #[garde(skip)]
         data: String,
@@ -426,6 +439,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<CommandId>(),
         Definition::read::<CommandPartyId>(),
+        Definition::read::<CommandOutputId>(),
         Definition::read::<CommandPrompt>(),
         Definition::read::<RunningCommand>(),
         Definition::read::<AgentCommandSubscribeRequest>(),

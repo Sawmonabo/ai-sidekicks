@@ -8,22 +8,31 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{
-    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId,
+    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId, CommandOutputId,
 };
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::content::{
+    BodyBlockCut, BodyReadOffsetRefused, BodyWindow, TranscriptBodyReadResponse,
+    stored_body_content_of,
+};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use super::SessionCommands;
+use super::{RunningCommandSets, SessionCommands};
+
+// A session shares this much beyond its live tails. No history survives a command.
+const SESSION_PREFIX_BYTES: usize = 16 * 1024 * 1024;
 
 /// A command's live tail: its newest output, cut only at a character boundary, with the offset
 /// of its first byte in everything the command printed.
 #[derive(Default)]
 pub(super) struct OutputRing {
-    tail: String,
+    text: String,
     start: u64,
 }
 
@@ -34,7 +43,7 @@ pub struct RunningCommandFeed {
     changed: watch::Receiver<()>,
     sent_version: Option<u64>,
     // How far into each command's output this feed has read.
-    cursors: HashMap<CommandId, u64>,
+    cursors: HashMap<CommandOutputId, u64>,
     // The command whose output went last, so the next output frame goes to the one after it.
     last_output: Option<CommandId>,
 }
@@ -63,7 +72,7 @@ impl RunningCommandFeed {
         if self.sent_version != Some(commands.commands_version) {
             self.sent_version = Some(commands.commands_version);
             self.cursors
-                .retain(|command_id, _| commands.index(command_id).is_some());
+                .retain(|id, _| commands.rows.iter().any(|row| row.identity == *id));
             return Some(AgentCommandSubscribeFrame::Commands {
                 session_id: self.session_id,
                 commands: UniqueList::new(commands.running_commands())
@@ -79,21 +88,19 @@ impl RunningCommandFeed {
         let row = (0..count)
             .map(|step| &commands.rows[(after + step) % count])
             .find(|row| {
-                let cursor = self
-                    .cursors
-                    .get(&row.start.command_id)
-                    .copied()
-                    .unwrap_or(0);
-                cursor < row.output.end()
+                let cursor = self.cursors.get(&row.identity).copied().unwrap_or(0);
+                row.is_started() && cursor < row.output.end()
             })?;
         let command_id = row.start.command_id.clone();
-        let cursor = self.cursors.get(&command_id).copied().unwrap_or(0);
+        let cursor = self.cursors.get(&row.identity).copied().unwrap_or(0);
         let data = row.output.read_from(cursor).to_owned();
-        self.cursors.insert(command_id.clone(), row.output.end());
+        self.cursors.insert(row.identity, row.output.end());
         self.last_output = Some(command_id.clone());
         Some(AgentCommandSubscribeFrame::Output {
             session_id: self.session_id,
             command_id,
+            end_offset: SafeInt::new(row.output.end()).expect("the output fits a wire byte count"),
+            full_output_available: row.output.start == 0,
             data,
         })
     }
@@ -125,29 +132,130 @@ pub(crate) async fn next_sent_set_where(
     }
 }
 
+impl SessionCommands {
+    // The newest output is always delivered. Retain an older prefix for an explicit
+    // read only while complete, with one allocation shared by the tail and the body.
+    pub(super) fn publish_output(&mut self, index: usize, data: &str) {
+        let available = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(other, row)| *other != index && row.output.start == 0)
+            .fold(SESSION_PREFIX_BYTES, |left, (_, row)| {
+                left.saturating_sub(
+                    row.output
+                        .text
+                        .len()
+                        .saturating_sub(COMMAND_OUTPUT_TAIL_BYTES),
+                )
+            });
+        self.rows[index].output.push(data, available);
+        self.changed.send_replace(());
+    }
+}
+
 impl OutputRing {
-    pub(super) fn push(&mut self, data: &str) {
-        self.tail.push_str(data);
-        if self.tail.len() > COMMAND_OUTPUT_TAIL_BYTES {
-            let mut cut = self.tail.len() - COMMAND_OUTPUT_TAIL_BYTES;
-            while !self.tail.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.tail.drain(..cut);
-            self.start += cut as u64;
+    fn push(&mut self, data: &str, available: usize) {
+        let limit = if self.start == 0 {
+            COMMAND_OUTPUT_TAIL_BYTES + available
+        } else {
+            2 * COMMAND_OUTPUT_TAIL_BYTES
+        };
+        // Compact at most once per tail after overflow, even for single-byte writes.
+        let length = self.text.len() + data.len();
+        if length <= limit {
+            self.text.push_str(data);
+            return;
         }
+        let end = self.end() + data.len() as u64;
+        let keep = COMMAND_OUTPUT_TAIL_BYTES.saturating_sub(data.len());
+        let mut text = String::with_capacity(2 * COMMAND_OUTPUT_TAIL_BYTES);
+        if keep > 0 {
+            let cut = self
+                .text
+                .ceil_char_boundary(self.text.len().saturating_sub(keep));
+            text.push_str(&self.text[cut..]);
+        }
+        let cut = data.ceil_char_boundary(data.len().saturating_sub(COMMAND_OUTPUT_TAIL_BYTES));
+        text.push_str(&data[cut..]);
+        self.start = end - text.len() as u64;
+        self.text = text;
     }
 
     fn end(&self) -> u64 {
-        self.start + self.tail.len() as u64
+        self.start + self.text.len() as u64
     }
 
-    // The output from `cursor` on; a cursor that fell off the tail's start resumes there.
+    // A subscriber always gets at most one tail, independent of body retention.
     pub(super) fn read_from(&self, cursor: u64) -> &str {
         let from = cursor
             .saturating_sub(self.start)
-            .min(self.tail.len() as u64);
-        &self.tail[usize::try_from(from).expect("a tail's offset fits in memory")..]
+            .min(self.text.len() as u64);
+        let from = usize::try_from(from)
+            .expect("a tail's offset fits in memory")
+            .max(self.text.len().saturating_sub(COMMAND_OUTPUT_TAIL_BYTES));
+        &self.text[self.text.ceil_char_boundary(from)..]
+    }
+}
+
+impl RunningCommandSets {
+    /// One page through the same byte boundary across a live command's read. A command
+    /// that has ended, lost its prefix or still holds its output has no complete body.
+    /// Refuses offsets inside a character or outside that prefix.
+    pub fn read_output(
+        &self,
+        session_id: SessionId,
+        output_id: CommandOutputId,
+        end_offset: SafeInt<0>,
+        offset: u64,
+    ) -> Result<Option<TranscriptBodyReadResponse>, BodyReadOffsetRefused> {
+        // Copy only the requested window under the command lock. JSON page sizing
+        // and encoding must never hold up a provider publishing more output.
+        let (text, start, body_length) = {
+            let sessions = self.lock();
+            let Some(row) = sessions.get(&session_id).and_then(|commands| {
+                commands.rows.iter().find(|row| {
+                    row.identity == output_id
+                        && row.is_started()
+                        && !row.output_held()
+                        && row.output.start == 0
+                })
+            }) else {
+                return Ok(None);
+            };
+            let printed = &row.output.text;
+            let Some(body) = usize::try_from(end_offset.get())
+                .ok()
+                .and_then(|end| printed.get(..end))
+            else {
+                return Err(BodyReadOffsetRefused {
+                    offset: end_offset.get(),
+                    body_length: printed.len(),
+                });
+            };
+            let Some(start) = usize::try_from(offset)
+                .ok()
+                .filter(|start| body.is_char_boundary(*start))
+            else {
+                return Err(BodyReadOffsetRefused {
+                    offset,
+                    body_length: body.len(),
+                });
+            };
+            let end = body.floor_char_boundary((start + PAGE_MAX_BYTES).min(body.len()));
+            (body[start..end].to_owned(), start, body.len())
+        };
+        stored_body_content_of(
+            Some(end_offset),
+            Some(BodyWindow {
+                text: &text,
+                start,
+                body_length,
+            }),
+            offset,
+            BodyBlockCut::NotCut,
+        )
+        .map(Some)
     }
 }
 

@@ -32,7 +32,7 @@ export class AnsiOutputPreparation implements RowParse {
   readonly #rowId: string;
   readonly #outputs: PreparedBodies;
   readonly #ownerWindow: Window;
-  readonly #onReady: () => void;
+  readonly #onReady: (() => void) | undefined;
   /** The output's chunks being read, or `undefined` while the row's body draws no output. */
   #lineChunks: AnsiLineChunks | undefined;
   /** The output's text last read, and its revision once that is parsed whole. */
@@ -49,7 +49,7 @@ export class AnsiOutputPreparation implements RowParse {
     rowId: string,
     outputs: PreparedBodies,
     ownerWindow: Window,
-    onReady: () => void,
+    onReady?: () => void,
   ) {
     this.#rowId = rowId;
     this.#outputs = outputs;
@@ -122,7 +122,7 @@ export class AnsiOutputPreparation implements RowParse {
     }
     this.#outputs.leaveTurn(this);
     this.#isReady = true;
-    this.#onReady();
+    this.#onReady?.();
     return true;
   }
 

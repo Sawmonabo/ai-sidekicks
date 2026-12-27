@@ -13,9 +13,13 @@
 import { createContext, type Context } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { TranscriptBodyReadResponse } from "@ai-sidekicks/contracts/transcript/operations";
+import type {
+  TranscriptBodyReadResponse,
+  TranscriptBodySource,
+} from "@ai-sidekicks/contracts/transcript/operations";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import type { DaemonReply, DaemonReplyRefusalCode } from "#renderer/services/daemon/reply.js";
 import type { TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
@@ -79,32 +83,45 @@ export class FullBodyReads {
    * refusal once the pane went.
    */
   public readonly readFullBody = async (
-    rowId: string,
+    row: string | TranscriptBodySource,
     signal?: AbortSignal,
   ): Promise<DaemonReply<TranscriptBodyReadResponse>> => {
+    const source: TranscriptBodySource =
+      typeof row === "string" ? { kind: "stored", rowId: row } : row;
     const sessionId = heldIdAsWireId<SessionId>(this.#sessionStore.sessionId);
     const lifetime = this.#lifetime.signal;
     const options = {
       signal: signal === undefined ? lifetime : AbortSignal.any([lifetime, signal]),
     };
-    const firstReply = await this.#readBody({ sessionId, rowId }, options);
+    const firstReply = await this.#readBody({ sessionId, source }, options);
     if (firstReply.status === "refused" || firstReply.value.status === "unavailable") {
       return firstReply;
     }
     const first = firstReply.value;
-    if (first.offset !== 0) {
+    if (
+      first.offset !== 0 ||
+      (source.kind === "runningCommand" && first.contentLength !== source.endOffset)
+    ) {
       return PARTS_OUT_OF_ORDER;
     }
     const end = first.contentLength ?? Number.POSITIVE_INFINITY;
     const parts = [first];
     let part = first;
-    while (part.nextOffset !== null) {
+    for (;;) {
+      if (
+        source.kind === "runningCommand" &&
+        (part.contentLength !== end ||
+          part.offset + measureUtf8ByteLength(part.body) !== (part.nextOffset ?? end))
+      ) {
+        return PARTS_OUT_OF_ORDER;
+      }
+      if (part.nextOffset === null) break;
       const offset = part.nextOffset;
       // Each part starts past the last and short of the stated end, so the read ends.
       if (offset <= part.offset || offset >= end) {
         return PARTS_OUT_OF_ORDER;
       }
-      const reply = await this.#readBody({ sessionId, rowId, offset }, options);
+      const reply = await this.#readBody({ sessionId, source, offset }, options);
       if (reply.status === "refused" || reply.value.status === "unavailable") {
         return reply;
       }

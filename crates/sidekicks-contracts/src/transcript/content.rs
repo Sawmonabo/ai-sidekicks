@@ -1,7 +1,7 @@
 //! A transcript row's body, and the reads for what a row does not carry: a row's large body or
 //! full output (`transcript.body.read`), and every file patch a tool call left out
 //! (`transcript.patch.list`). Large bodies and hand-over briefs travel only on request.
-//! Both reads answer with the stored text, or why there is none.
+//! A running command reads its live output through the same paging contract.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ use crate::wire::attachment::Bytes;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{BoundedText, FreeFormText};
 use crate::wire::{Never, literal};
+
+mod source;
+pub use source::TranscriptBodySource;
 
 /// A part of a stored body as one read answers it: at most one page, so at most a page's bytes in
 /// code points.
@@ -147,16 +150,15 @@ pub struct BodyWindow<'text> {
     pub body_length: usize,
 }
 
-/// The row whose large body, full output or hand-over brief a client opens. `rowId` is the id
-/// of the event the row renders.
+/// A stored row's body or the output of a running command through one fixed point.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct TranscriptBodyReadRequest {
     /// The session.
     pub session_id: SessionId,
-    /// The row.
-    pub row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// The same source for every part of the read.
+    pub source: TranscriptBodySource,
     /// Where the part starts: a UTF-8 byte offset into the body, on a character boundary and not
     /// past its end; the body's start when absent.
     #[serde(

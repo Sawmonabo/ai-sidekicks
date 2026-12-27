@@ -14,7 +14,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeSignedInt;
+use sidekicks_contracts::wire::integer::{SafeInt, SafeSignedInt};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
@@ -301,6 +301,8 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         AgentCommandSubscribeFrame::Output {
             session_id: session(),
             command_id: command("stop-me"),
+            end_offset: SafeInt::from_usize("tick".len()),
+            full_output_available: true,
             data: "tick".to_owned(),
         }
     );
@@ -693,6 +695,8 @@ async fn two_runs_of_one_command_each_settle_their_own_row() {
         AgentCommandSubscribeFrame::Output {
             session_id: session(),
             command_id: command("second"),
+            end_offset: SafeInt::from_usize("second's".len()),
+            full_output_available: true,
             data: "second's".to_owned(),
         }
     );

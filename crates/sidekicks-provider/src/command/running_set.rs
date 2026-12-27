@@ -1,7 +1,7 @@
 //! The commands each session's agents run, provider-neutral: one row per command the provider
 //! reports, in start order, paired with the wrapper that runs it where one does, so its output,
 //! input wait and askpass prompt reach its row. Every change reaches the session's subscribers as
-//! the whole set, a command's output is kept only as its live tail, and each command's ending is
+//! the whole set, a command's live output is kept within a session budget, and each command's ending is
 //! appended once, after its run if need be, on the binding of the run that started the command.
 
 use std::collections::{HashMap, HashSet};
@@ -12,13 +12,14 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use sidekicks_contracts::command::{
-    AgentCommandEndedPayload, CommandEnding, CommandId, ExitCode, RunningCommand,
+    AgentCommandEndedPayload, CommandEnding, CommandId, CommandOutputId, ExitCode, RunningCommand,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
@@ -133,7 +134,7 @@ struct SessionCommands {
 
 struct CommandRow {
     // A provider can reuse a command id while a request for the old row is in flight.
-    identity: Arc<()>,
+    identity: CommandOutputId,
     shell: Option<shell::ShellJob>,
     start: CommandStart,
     started: Instant,
@@ -295,11 +296,7 @@ impl RunningCommandSets {
                 return Err(command_act_unsupported(command_id).into());
             }
             let shell = row.shell.as_ref().map(|job| Arc::clone(&job.control));
-            (
-                shell,
-                Arc::clone(&row.identity),
-                RunningCommandStart::from(&row.start),
-            )
+            (shell, row.identity, RunningCommandStart::from(&row.start))
         };
         providers.check_capability(&start.provider, DriverCapabilityFlag::CommandBackground)?;
         if let Some(shell) = shell {
@@ -314,7 +311,7 @@ impl RunningCommandSets {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session_id)
             && let Some(row) = commands.row_mut(command_id)
-            && Arc::ptr_eq(&identity, &row.identity)
+            && identity == row.identity
             && row.move_to_background()
         {
             commands.publish_commands();
@@ -519,7 +516,8 @@ impl RunningCommandSets {
 impl CommandRow {
     fn new(start: CommandStart, state: RowState) -> Self {
         Self {
-            identity: Arc::new(()),
+            identity: CommandOutputId::try_from(mint_uuid_v7())
+                .expect("a minted UUID is a command output id"),
             shell: None,
             start,
             started: Instant::now(),
@@ -848,12 +846,6 @@ impl SessionCommands {
     // Marks the set changed, so every feed sends it.
     fn publish_commands(&mut self) {
         self.commands_version += 1;
-        self.changed.send_replace(());
-    }
-
-    // Keeps `data` in the live tail of the row at `index` and wakes every feed.
-    fn publish_output(&mut self, index: usize, data: &str) {
-        self.rows[index].output.push(data);
         self.changed.send_replace(());
     }
 

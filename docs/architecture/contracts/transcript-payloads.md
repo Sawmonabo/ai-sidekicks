@@ -411,21 +411,26 @@ type TranscriptChildRunExpandResponse = {
   | { hasMore: false; nextCursor?: EventCursor; joinedThrough?: EventCursor }
 );
 
-// `transcript.body.read`: a row's large body (the `large` arm of its `content`) or whole output,
-// read only when the row's control is pressed (`Show full output`, with its size), and the whole a
-// copy from the row lifts. `rowId` is the row's `id`, the id of the event it renders. A session id
-// the daemon does not hold is refused with `session.notFound`; a row id the session does not hold
-// is refused with `transcript.row.notFound` at `-31000`, the code an anchored transcript.read
-// answers for a row that does not stand, so it never reads like a row that carries no body.
+// Show full output and Copy output read a missing body through transcript.body.read.
+// Keep the same source for every part. A missing session is refused with session.notFound.
+// A missing event, ended command or unavailable live prefix is refused with
+// transcript.row.notFound, distinct from a stored event that never carried a body.
+type TranscriptBodySource =
+  | { kind: "stored"; rowId: string } // the id of the event the row renders
+  | {
+      kind: "runningCommand";
+      outputId: string; // the command's live output UUID in this session
+      endOffset: number; // exclusive UTF-8 byte end from the output frame at the press
+    };
 interface TranscriptBodyReadRequest {
   sessionId: SessionId;
-  rowId: string;
+  source: TranscriptBodySource;
   // Where the part starts: a UTF-8 byte offset into the body, always on a code-point boundary; 0
   // when absent. An offset inside a character or past the body's end is refused on this path.
   offset?: number;
 }
-// `status` is the discriminant. `contentLength` is echoed from the stored event, never recomputed
-// from `body`. `absent` is the one reason: the row never carried a body. Each reply is bounded by
+// `contentLength` echoes the stored event's length or the running command's fixed byte end.
+// `absent` means a stored row never carried a body. Each reply is bounded by
 // PAGE_MAX_BYTES, as a `range` selection on artifact.read bounds its window: a body longer than one
 // frame holds comes back whole in consecutive parts. `offset` echoes where this part starts and
 // `nextOffset` is where the next one starts, null on the last part; the client reads from

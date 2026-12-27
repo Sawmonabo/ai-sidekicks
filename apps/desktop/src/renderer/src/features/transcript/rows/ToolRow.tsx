@@ -1,4 +1,5 @@
-import { useContext, useMemo, useSyncExternalStore } from "react";
+import { useContext, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { COMMAND_OUTPUT_TAIL_BYTES } from "@ai-sidekicks/contracts/command";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
@@ -12,7 +13,6 @@ import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import type { LiveCommand } from "#renderer/lib/running-command.js";
 import { toolDisplayName } from "#renderer/lib/tool-labels.js";
 import { publishedTextOf } from "#renderer/lib/text/published.js";
-import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import {
   inlineCardRegistry,
@@ -20,12 +20,14 @@ import {
 } from "#renderer/registries/inline-cards/registry.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { withoutResidualEscapes, withoutResidualEscapesInPieces } from "./ansi/escape-sequences.js";
-import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
+import { withoutResidualEscapesInPieces } from "./ansi/escape-sequences.js";
+import { AnsiOutput } from "./ansi/AnsiOutput.js";
+import { AnsiOutputPreparation } from "./ansi/preparation.js";
+import { PreparedBodiesContext } from "./prepared-bodies.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
 import type { ToolRowProps } from "./card-props.js";
 import { RowToggleContext } from "./RowToggleProvider.js";
-import { FullBodyReadsContext } from "./full-body-reads.js";
+import { type FullBodyReads, FullBodyReadsContext } from "./full-body-reads.js";
 import { useClippedSubject } from "./hooks/useClippedSubject.js";
 import { hasToolBody } from "./kind.js";
 import { SessionToolRow } from "./SessionToolRow.js";
@@ -257,10 +259,10 @@ function RunningTool({
 }): React.JSX.Element {
   const heading = toolRowHeadingOf(row.row);
   const invocation = useInvocation(row, heading.argument);
-  const canFold = useSyncExternalStore(
-    command.tail.subscribe,
-    () => !command.command.outputHeld && !isShortToolOutput(command.tail.snapshot()),
-  );
+  const canFold = useSyncExternalStore(command.tail.subscribe, () => {
+    const { text, endOffset } = command.tail.snapshot();
+    return !command.command.outputHeld && (text.byteLength < endOffset || !isShortToolOutput(text));
+  });
   const open = row.density === "expanded";
   const blocked = row.row.toolDecision?.kind === "blocked";
   return (
@@ -281,7 +283,13 @@ function RunningTool({
           failed={heading.failed}
           onToggle={canFold ? row.onDensityToggle : undefined}
           {...invocation}
-          result={blocked ? <ReviewerLines row={row.row} /> : null}
+          result={
+            blocked ? (
+              <ReviewerLines row={row.row} />
+            ) : canFold && !open ? (
+              <RunningSummary command={command} row={row} />
+            ) : null
+          }
           controls={controls}
           open={!canFold || open}
         >
@@ -292,24 +300,99 @@ function RunningTool({
   );
 }
 
+function RunningSummary({
+  command,
+  row,
+}: {
+  readonly command: LiveCommand;
+  readonly row: ToolRowProps;
+}): React.JSX.Element {
+  const { text } = useSyncExternalStore(command.tail.subscribe, command.tail.snapshot);
+  const summary = toolResultLine(toolRowHeadingOf(row.row), text);
+  return (
+    <HoverLabel text={summary} textRole="visible-text">
+      <span className="meridian-transcript-tool__summary">{summary}</span>
+    </HoverLabel>
+  );
+}
+
 function RunningOutput({
   command,
   row,
 }: {
   readonly command: LiveCommand;
   readonly row: ToolRowProps;
-}): React.JSX.Element | null {
-  const output = useSyncExternalStore(command.tail.subscribe, command.tail.snapshot);
-  return output ? (
-    <OutputHeightCut
-      opening={row.outputOpening}
-      className="meridian-transcript-tool__tail"
-      rowKey={row.row.id}
-      liveByteLength={measureUtf8ByteLength(output)}
-    >
-      {withoutResidualEscapes(output)}
-    </OutputHeightCut>
-  ) : (
-    <span>Waiting for output…</span>
+}): React.JSX.Element {
+  const { tail } = command;
+  const { outputId } = command.command;
+  const { text, endOffset, fullOutputAvailable, reading } = useSyncExternalStore(
+    tail.subscribe,
+    tail.snapshot,
   );
+  const fullReads = useContext(FullBodyReadsContext);
+  const ownerWindow = useOwnerWindow();
+  const prepared = useContext(PreparedBodiesContext);
+  const preparation = useMemo(
+    () => prepared && new AnsiOutputPreparation(outputId, prepared, ownerWindow),
+    [outputId, prepared, ownerWindow],
+  );
+  const revision = text.revision;
+  useLayoutEffect(() => () => preparation?.release(), [preparation]);
+  useLayoutEffect(() => {
+    // Restoring a long opened output must share the parse queue with settled calls.
+    preparation?.read(text, text.byteLength > COMMAND_OUTPUT_TAIL_BYTES ? "band" : "view");
+  }, [preparation, text, revision]);
+  const opened = row.outputOpening?.isOpened;
+  const complete = text.byteLength === endOffset;
+  const available = fullOutputAvailable && fullReads !== undefined;
+  useLayoutEffect(() => {
+    if (opened && reading === "rest" && fullOutputAvailable) {
+      tail.open((end, signal) => readCommandOutput(fullReads, outputId, end, signal));
+    }
+  }, [opened, tail, fullReads, outputId, reading, complete, fullOutputAvailable]);
+  const copy = useClipboardCopy(async () => {
+    // Snapshot the press before another append changes the text handle.
+    const source = tail.snapshot();
+    const whole =
+      source.text.byteLength === source.endOffset
+        ? source.text.slice(0)
+        : await readCommandOutput(fullReads, outputId, source.endOffset);
+    return { text: await withoutResidualEscapesInPieces(publishedTextOf(whole), ownerWindow) };
+  });
+  const opening = row.outputOpening && {
+    isOpened: opened === true && complete,
+    missingPrefix: complete ? undefined : available ? reading : ("unavailable" as const),
+    open: () => {
+      row.outputOpening?.open();
+      tail.open((end, signal) => readCommandOutput(fullReads, outputId, end, signal));
+    },
+  };
+  if (endOffset === 0) return <span>Waiting for output…</span>;
+  return (
+    <>
+      <AnsiOutput
+        opening={opening}
+        className="meridian-transcript-tool__tail"
+        rowKey={row.row.id}
+        outputId={outputId}
+        liveByteLength={endOffset}
+      />
+      {complete || available ? (
+        <CopyButton look="action" label="Copy output" clipboardCopy={copy} />
+      ) : null}
+    </>
+  );
+}
+
+async function readCommandOutput(
+  reads: FullBodyReads | undefined,
+  outputId: LiveCommand["command"]["outputId"],
+  endOffset: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!reads) throw new Error("Output unavailable");
+  const reply = await reads.readFullBody({ kind: "runningCommand", outputId, endOffset }, signal);
+  if (reply.status === "refused") throw new RefusalError(reply.refusal);
+  if (reply.value.status === "unavailable") throw new Error("Output unavailable");
+  return reply.value.body;
 }

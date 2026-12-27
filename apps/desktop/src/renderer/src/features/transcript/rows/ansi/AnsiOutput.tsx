@@ -42,6 +42,8 @@ export interface AnsiOutputProps {
    * published, and a windowed output is laid out from the row's top.
    */
   readonly rowKey: string;
+  /** Live commands publish under their own occurrence while sharing the row layout. */
+  readonly outputId?: string | undefined;
   /** A call's output's opening, cut at the visible flow until opened; absent, drawn whole. */
   readonly opening?: OutputOpening | undefined;
   /** The bytes a running command's output holds so far; absent once it settled. */
@@ -59,7 +61,7 @@ export function AnsiOutput(props: AnsiOutputProps): React.JSX.Element {
   }
   const rowKey = props.rowKey;
   const chunks = useSyncExternalStore(preparedBodies.subscribe, () =>
-    preparedBodies.chunksOf(rowKey),
+    preparedBodies.chunksOf(props.outputId ?? rowKey),
   );
   const viewport = useContext(TranscriptBodyViewportContext);
 

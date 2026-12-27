@@ -235,7 +235,9 @@ describe("a selection across the conversation", () => {
     const reads: string[] = [];
     const fullBodyReads = new FullBodyReads(
       new SessionStore({ sessionId: ran.sessionId }),
-      async ({ rowId }) => {
+      async ({ source }) => {
+        if (source.kind !== "stored") return expect.fail("the selection reads a stored tool call");
+        const { rowId } = source;
         reads.push(rowId);
         return {
           status: "served",

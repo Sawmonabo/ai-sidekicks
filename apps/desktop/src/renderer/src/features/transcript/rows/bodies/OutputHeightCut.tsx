@@ -9,12 +9,14 @@ import "./OutputHeightCut.css";
 
 import { byteFigurePart } from "#renderer/lib/figure-sentence.js";
 import { OUTPUT_CUT_FLOW_SHARE } from "./flow-cut.js";
-import { FullOutputControl } from "./FullOutputControl.js";
+import { FullOutputControl, type FullOutputReading } from "./FullOutputControl.js";
 import { useOutputHeightCut } from "./hooks/useOutputHeightCut.js";
 
 /** Whether a call's output was opened whole, and the press that opens it. */
 export interface OutputOpening {
   readonly isOpened: boolean;
+  /** The live feed starts later than the first byte, even when its tail fits the box. */
+  readonly missingPrefix?: FullOutputReading | "unavailable" | undefined;
   /** Draws the output whole. */
   readonly open: () => void;
 }
@@ -63,12 +65,16 @@ export function OutputHeightCut(props: OutputHeightCutProps): React.JSX.Element 
           {props.children}
         </span>
       </pre>
-      {cut.isCut && opening !== undefined ? (
+      {opening?.missingPrefix === "unavailable" ? (
+        <span role="status" data-copy-excluded="">
+          Earlier output isn't available while this command runs.
+        </span>
+      ) : opening && (cut.isCut || opening.missingPrefix !== undefined) ? (
         <FullOutputControl
           {...(liveByteLength === undefined
             ? {}
             : { measure: byteFigurePart("derived", liveByteLength) })}
-          reading="rest"
+          reading={opening.missingPrefix ?? "rest"}
           onPress={opening.open}
         />
       ) : null}

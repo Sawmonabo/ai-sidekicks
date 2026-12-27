@@ -19,8 +19,9 @@ use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::transcript::child_run_summary::refuse_self_parenting_run;
 use crate::transcript::content::{
-    TranscriptBodyReadRequest, TranscriptBodyReadResponse, TranscriptPatchCursor,
-    TranscriptPatchFile, TranscriptPatchListRequest, TranscriptPatchListResponse,
+    TranscriptBodyReadRequest, TranscriptBodyReadResponse, TranscriptBodySource,
+    TranscriptPatchCursor, TranscriptPatchFile, TranscriptPatchListRequest,
+    TranscriptPatchListResponse,
 };
 use crate::transcript::limits::TRANSCRIPT_READ_LIMIT_MAX;
 use crate::transcript::row::TranscriptReadRow;
@@ -549,6 +550,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<RunStateEventType>(),
         Definition::read::<TranscriptRunFacts>(),
+        Definition::read::<TranscriptBodySource>(),
         Definition::read::<TranscriptBodyReadRequest>().checked(),
         Definition::read::<TranscriptBodyReadResponse>().checked(),
         Definition::read::<TranscriptPatchCursor>(),

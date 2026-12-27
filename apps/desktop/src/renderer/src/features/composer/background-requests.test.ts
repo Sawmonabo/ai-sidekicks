@@ -50,6 +50,7 @@ function commandRunning(
 ): RunningCommand {
   return {
     commandId: commandId as CommandId,
+    outputId: "42c45f86-6d6d-4628-8d41-f442ff0504c2" as RunningCommand["outputId"],
     runId,
     name: "pnpm test",
     startedAt: "2026-11-09T10:00:00.000Z" as RunningCommand["startedAt"],

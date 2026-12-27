@@ -1,3 +1,4 @@
+import { COMMAND_OUTPUT_TAIL_BYTES } from "@ai-sidekicks/contracts/command";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { BackgroundMark } from "../BackgroundMark/BackgroundMark.js";
 import { Glyph } from "../Glyph/Glyph.js";
@@ -149,7 +150,8 @@ function OutputTail({ tail }: { readonly tail: CommandTail }): React.JSX.Element
       writeScrollOffset(current, "vertical", current.scrollHeight, "follow-tail");
     }
   }, [output]);
-  return output === "" ? null : (
+  const text = output.text;
+  return text.length === 0 ? null : (
     <pre
       className="meridian-running-command__tail"
       ref={element}
@@ -159,7 +161,7 @@ function OutputTail({ tail }: { readonly tail: CommandTail }): React.JSX.Element
         following.current = scrollTop + clientHeight >= scrollHeight - 1;
       }}
     >
-      {output}
+      {text.slice(text.length - COMMAND_OUTPUT_TAIL_BYTES)}
     </pre>
   );
 }

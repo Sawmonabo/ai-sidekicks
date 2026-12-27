@@ -129,9 +129,9 @@ export function runBeatsOf(log: readonly ProjectedSessionEvent[]): TranscriptRun
  * row id the delivered log does not hold, or for an offset inside a character or past the end.
  */
 export function readScenarioTranscriptBody(engine: ScenarioEngine, request: unknown): unknown {
-  const { rowId, offset } = checkedRequest(validateTranscriptBodyReadRequest, request);
+  const { source, offset } = checkedRequest(validateTranscriptBodyReadRequest, request);
   const event = transcriptRows(engine.deliveredEvents()).find(
-    (delivered) => delivered.id === rowId,
+    (delivered) => source.kind === "stored" && delivered.id === source.rowId,
   );
   if (event === undefined) {
     const refusal: ScenarioRefusalEnvelope = {

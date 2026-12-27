@@ -189,7 +189,7 @@ describe("a reply whose body is too large to travel with its row", () => {
       };
       const largeReplyRead = {
         sessionId: sessionStore.sessionId,
-        rowId: transcriptFixtureEventId(LARGE_REPLY_INDEX),
+        source: { kind: "stored", rowId: transcriptFixtureEventId(LARGE_REPLY_INDEX) },
       };
       const replyCopied = `${LARGE_BODY}\n\nmessage_${String(LARGE_REPLY_INDEX + 1)}`;
       const throughReplyCopied = `message_${String(LARGE_REPLY_INDEX - 1)}\n\n${replyCopied}`;

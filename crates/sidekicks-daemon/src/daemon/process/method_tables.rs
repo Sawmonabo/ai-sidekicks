@@ -363,6 +363,7 @@ pub(crate) fn register_method_tables(
         builder,
         Arc::clone(&services.sessions),
         Arc::clone(&services.session_search.index),
+        Arc::clone(&services.runs.commands),
     )?;
     register_import_methods(builder, services.imports)?;
     register_session_list(builder, Arc::clone(&services.list_feed))?;

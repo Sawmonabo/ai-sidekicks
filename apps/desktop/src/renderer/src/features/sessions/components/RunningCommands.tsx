@@ -211,17 +211,15 @@ class SessionCommands {
     this.#views = new WeakMap();
     const stop = followRunningCommands(this.#bridge, this.#sessionId, (frame) => {
       if (frame.kind === "output") {
-        this.#entries.get(frame.commandId)?.tail.append(frame.data);
+        this.#entries
+          .get(frame.commandId)
+          ?.tail.append(frame.data, frame.endOffset, frame.fullOutputAvailable);
         return;
       }
       const next = new Map<CommandId, CommandEntry>();
       for (const command of frame.kind === "commands" ? frame.commands : []) {
         const held = this.#entries.get(command.commandId);
-        if (
-          held === undefined ||
-          held.command.runId !== command.runId ||
-          held.command.startedAt !== command.startedAt
-        ) {
+        if (held === undefined || held.command.outputId !== command.outputId) {
           next.set(command.commandId, { command, tail: new CommandTail() });
           continue;
         }
@@ -232,6 +230,9 @@ class SessionCommands {
         }
         next.set(command.commandId, held);
       }
+      for (const [id, held] of this.#entries) {
+        if (next.get(id) !== held) held.tail.dispose();
+      }
       this.#entries = next;
       this.#publish();
     });
@@ -241,6 +242,7 @@ class SessionCommands {
       lease.release();
       this.#links = undefined;
       this.#helpers.clear();
+      for (const held of this.#entries.values()) held.tail.dispose();
       this.#entries.clear();
       this.#attempts.supersedeAll();
       this.#views = new WeakMap();

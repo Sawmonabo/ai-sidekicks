@@ -593,8 +593,8 @@ Transcript codes ride the daemon JSON-RPC wire with notional HTTP statuses.
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
-| `transcript.body.offsetInvalid` | A `transcript.body.read` `offset` that is no place to resume from: inside a character or past the body's end. `data.fields`: `offset`, `bodyLength` (the body's length in UTF-8 bytes) | `invalidArgument` | 422 |
-| `transcript.row.notFound` | A transcript read named a row the session does not hold: `transcript.body.read`'s row id, so it never reads like a row that carries no body, or `transcript.read`'s `aroundCursor`, at which no row stands. `data.fields`: `rowId` or `aroundCursor` | `notFound` | 404 |
+| `transcript.body.offsetInvalid` | A `transcript.body.read` part offset or live `endOffset` inside a character or past the body's end. The fields are `offset` and `bodyLength` in UTF-8 bytes | `invalidArgument` | 422 |
+| `transcript.row.notFound` | A stored `transcript.body.read` named a missing event (`data.fields.rowId`) or `transcript.read` named a missing anchor (`data.fields.aroundCursor`). A live body read also returns this code without row fields when the command has ended, the session does not hold that output, the provider holds it back or the prefix is gone | `notFound` | 404 |
 
 ### Provider
 
