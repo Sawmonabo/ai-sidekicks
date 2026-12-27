@@ -143,17 +143,20 @@ impl<'connection> HitLineReader<'connection> {
                     // Each page is marked after the tail of the one before, so a match across their
                     // edge is marked; the first page with a match ends the read.
                     let mut tail = String::new();
-                    let paged = self.rows.for_each_page(row, |page| {
-                        let mut text = std::mem::take(&mut tail);
-                        text.push_str(&page);
-                        let ranges = marker(row, &text);
-                        if let Some((first, later)) = ranges.split_first() {
-                            let line = cut_marked_line(&text, *first, later, self.line_max_length);
-                            return ControlFlow::Break(line);
-                        }
-                        tail = text.split_off(find_tail_start(&text));
-                        ControlFlow::Continue(())
-                    });
+                    let paged =
+                        self.rows
+                            .for_each_page(row, self.include_transcript_only, |page, _| {
+                                let mut text = std::mem::take(&mut tail);
+                                text.push_str(&page);
+                                let ranges = marker(row, &text);
+                                if let Some((first, later)) = ranges.split_first() {
+                                    let line =
+                                        cut_marked_line(&text, *first, later, self.line_max_length);
+                                    return ControlFlow::Break(line);
+                                }
+                                tail = text.split_off(find_tail_start(&text));
+                                ControlFlow::Continue(())
+                            });
                     let marked = match paged {
                         Ok(marked) => marked,
                         Err(PageReadError::Damaged(damaged)) => {
@@ -198,7 +201,7 @@ pub(crate) fn matching_keys(
             let Some(mut matcher) = RowMatcher::new(query) else {
                 return Ok(matched);
             };
-            let paged = rows.for_each_page(&row, |page| {
+            let paged = rows.for_each_page(&row, rows.is_transcript_search, |page, _| {
                 if matcher.add_page(&page) {
                     ControlFlow::Break(())
                 } else {

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use tantivy::{DocId, SegmentReader};
 
-use crate::index::schema::{EDGE_PIECE, TERMINAL_PIECE};
+use crate::index::schema::{EDGE_PIECE, TERMINAL_PIECE, TRANSCRIPT_ONLY_KIND};
 use crate::index::version::SegmentColumns;
 
 /// One live row longer than a page.
@@ -17,8 +17,7 @@ pub(crate) struct LongRow {
     pub(crate) owner: u64,
     /// The row's kind code.
     pub(crate) kind: u64,
-    /// The row's length as a whole row's: its pages' tokens plus one, each page's length counting
-    /// its own tokens plus one.
+    /// The length used for scoring. History-only tool results never dilute the call's score.
     pub(crate) length: u64,
 }
 
@@ -77,14 +76,27 @@ impl LongRows {
                     }
                     _ => {}
                 }
+                let kind = columns.kind.get_val(*doc);
+                // A transcript-only suffix may land in an earlier segment than its call.
+                // The public part owns the score regardless of collection order.
                 *pages.entry(key).or_default() += 1;
                 long_rows
                     .rows
                     .entry(key)
-                    .and_modify(|row| row.length += length - 1)
+                    .and_modify(|row| {
+                        if row.kind == kind {
+                            row.length += length - 1;
+                        } else if kind == TRANSCRIPT_ONLY_KIND {
+                            long_rows.extra_length += length - 1;
+                        } else {
+                            long_rows.extra_length += row.length - 1;
+                            row.kind = kind;
+                            row.length = length;
+                        }
+                    })
                     .or_insert(LongRow {
                         owner: columns.owner.get_val(*doc),
-                        kind: columns.kind.get_val(*doc),
+                        kind,
                         length,
                     });
             }

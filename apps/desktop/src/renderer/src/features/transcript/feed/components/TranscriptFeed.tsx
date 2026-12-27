@@ -48,6 +48,7 @@ import { useTranscriptRowRenderer } from "../hooks/useTranscriptRowRenderer.js";
 import { useFullBodyReads } from "../hooks/useFullBodyReads.js";
 import { FullBodyReadsContext } from "../../rows/full-body-reads.js";
 import { classifyTranscriptRow } from "../../rows/kind.js";
+import { toolArguments } from "../../rows/tool-arguments.js";
 import { toolRowHeadingOf } from "../../rows/tool-heading.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { OffListPatches, type SelectedPatches } from "../../rows/off-list-patches.js";
@@ -228,12 +229,14 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     areRowsShown: isDrawable,
     unfoldRow: windows.unfoldRow,
     revealMatch: (row) => {
-      if (row.content?.status === "large") {
-        const bodyId =
-          classifyTranscriptRow(row)?.kind === "tool-call"
-            ? toolRowHeadingOf(row).outputId
-            : row.id;
-        if (bodyId !== undefined) fullBodyReads?.open(bodyId);
+      if (classifyTranscriptRow(row)?.kind === "tool-call") {
+        if (toolArguments(row)?.kind === "large") fullBodyReads?.open(row.id);
+        if (row.content?.status === "large") {
+          const outputId = toolRowHeadingOf(row).outputId;
+          if (outputId !== undefined) fullBodyReads?.open(outputId);
+        }
+      } else if (row.content?.status === "large") {
+        fullBodyReads?.open(row.id);
       }
       if (folds.foldedCallRowIds.has(row.id)) folds.toggleCall(row.id);
       if (

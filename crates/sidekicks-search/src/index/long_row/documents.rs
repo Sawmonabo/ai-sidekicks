@@ -118,13 +118,24 @@ impl LongRowDocuments {
         }
     }
 
+    /// Starts the tool result on the same row. Close all invocation edges before switching
+    /// visibility so the last words of a long input still match outside transcript Find.
+    pub fn begin_transcript_output(&mut self, emit: &mut impl FnMut(LongRowDocument)) {
+        self.close_edges(emit);
+        self.transcript_only = true;
+    }
+
     /// Ends the row: hands `emit` each edge document still open, holding what places the row has
     /// after its boundary, then the row's terminal document.
     pub fn finish(mut self, emit: &mut impl FnMut(LongRowDocument)) {
+        self.close_edges(emit);
+        emit(self.document(RowPiece::Terminal, String::new(), 0));
+    }
+
+    fn close_edges(&mut self, emit: &mut impl FnMut(LongRowDocument)) {
         while let Some((first, boundary)) = self.open_edges.pop_front() {
             self.emit_edge(first, boundary, emit);
         }
-        emit(self.document(RowPiece::Terminal, String::new(), 0));
     }
 
     // The edge from `first` with its boundary at `boundary`, through the edge's reach after it,

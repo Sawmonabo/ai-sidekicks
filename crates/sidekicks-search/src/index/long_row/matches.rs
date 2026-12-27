@@ -9,7 +9,9 @@ use tantivy::DocId;
 use crate::index::cursor::{CursorPurpose, PhraseCursor, RowsAsked, open_phrase_cursor};
 use crate::index::long_row::rows::LongRow;
 use crate::index::phrase::Phrase;
-use crate::index::schema::{EDGE_PIECE, Owner, PAGE_PIECE, is_transcript_row, owner_value};
+use crate::index::schema::{
+    EDGE_PIECE, Owner, PAGE_PIECE, TRANSCRIPT_ONLY_KIND, is_transcript_row, owner_value,
+};
 use crate::index::version::IndexVersion;
 
 /// A live row longer than a page that every phrase of a query matches.
@@ -56,9 +58,9 @@ pub(crate) fn matching_long_rows(
         phrases,
         CursorChoice::ForCounts,
         // A terminal document holds no text, so no phrase matches it.
-        |code| code != 0,
+        |code, kind| code != 0 && kind != TRANSCRIPT_ONLY_KIND,
         |row| row.is_some_and(&keeps),
-        |key, placed, cursors, on| {
+        |key, _, placed, cursors, on| {
             for (index, cursor) in cursors.iter_mut().enumerate() {
                 let Some(cursor) = cursor.as_mut().filter(|_| on[index]) else {
                     continue;
@@ -105,11 +107,18 @@ pub(crate) fn phrase_long_row_counts(
         version,
         std::slice::from_ref(phrase),
         CursorChoice::ForCounts,
-        |code| code != 0,
+        |code, _| code != 0,
         |_| true,
-        |key, placed, cursors, _| {
+        |key, kind, placed, cursors, _| {
             matched_documents += 1;
-            if !version.long_rows.rows.contains_key(&key) {
+            // All individual page matches leave the document count. Only a match on
+            // the scored part can add the row back to global phrase frequencies.
+            if version
+                .long_rows
+                .rows
+                .get(&key)
+                .is_none_or(|row| row.kind != kind)
+            {
                 return;
             }
             let Some(cursor) = cursors[0].as_mut() else {
@@ -161,9 +170,9 @@ pub(crate) fn long_row_match_counts(
             version,
             phrases,
             CursorChoice::ForPositions,
-            |code| code == EDGE_PIECE,
+            |code, _| code == EDGE_PIECE,
             keeps,
-            |key, placed, cursors, on| {
+            |key, _, placed, cursors, on| {
                 let Placed::Edge { place, boundary } = placed else {
                     return;
                 };
@@ -196,9 +205,9 @@ pub(crate) fn long_row_match_counts(
         version,
         phrases,
         CursorChoice::ForPositions,
-        |code| code == PAGE_PIECE,
+        |code, _| code == PAGE_PIECE,
         keeps,
-        |key, placed, cursors, on| {
+        |key, _, placed, cursors, on| {
             let Placed::Page { place } = placed else {
                 return;
             };
@@ -252,9 +261,9 @@ fn walk_documents(
     version: &IndexVersion,
     phrases: &[Phrase],
     choice: CursorChoice,
-    wants: impl Fn(u64) -> bool,
+    wants: impl Fn(u64, u64) -> bool,
     keeps: impl Fn(Option<&LongRow>) -> bool,
-    mut visit: impl FnMut(u64, Placed, &mut [Option<PhraseCursor>], &[bool]),
+    mut visit: impl FnMut(u64, u64, Placed, &mut [Option<PhraseCursor>], &[bool]),
 ) -> tantivy::Result<()> {
     let long_rows = &version.long_rows;
     let mut on = vec![false; phrases.len()];
@@ -265,7 +274,8 @@ fn walk_documents(
             .iter()
             .copied()
             .filter(|(doc, key)| {
-                wants(columns.piece.get_val(*doc)) && keeps(long_rows.rows.get(key))
+                wants(columns.piece.get_val(*doc), columns.kind.get_val(*doc))
+                    && keeps(long_rows.rows.get(key))
             })
             .collect();
         if documents.is_empty() {
@@ -307,7 +317,7 @@ fn walk_documents(
             } else {
                 Placed::Page { place }
             };
-            visit(key, placed, &mut cursors, &on);
+            visit(key, columns.kind.get_val(doc), placed, &mut cursors, &on);
         }
     }
     Ok(())

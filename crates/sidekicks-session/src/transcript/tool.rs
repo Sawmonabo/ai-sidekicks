@@ -8,13 +8,17 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use sidekicks_store::transcript::whole_patch::{
+    OMITTED_PATCHES_PAYLOAD_KEY, PATCH_OUTPUT_PAYLOAD_KEY,
+};
 
 const OPENING: &str = SessionEventType::AgentToolCallInvoked.as_str();
 const SESSION: &str = SessionEventType::SessionToolUpdated.as_str();
 const COMPLETED: &str = SessionEventType::AgentToolCallCompleted.as_str();
 const FAILED: &str = SessionEventType::AgentToolCallFailed.as_str();
 const MOVED: &str = SessionEventType::AgentToolCallBackgrounded.as_str();
-const LABEL_EVENTS: [&str; 5] = [OPENING, SESSION, COMPLETED, FAILED, MOVED];
+const ENDED: &str = SessionEventType::AgentCommandEnded.as_str();
+const LABEL_EVENTS: [&str; 6] = [OPENING, SESSION, COMPLETED, FAILED, MOVED, ENDED];
 const LABEL_INDEX: &str = "idx_tool_display";
 
 /// What a caller needs from one call, including facts the driver could only supply later.
@@ -22,11 +26,27 @@ const LABEL_INDEX: &str = "idx_tool_display";
 pub(crate) enum Display {
     /// The visible label and original name for inspection, before the literal arguments.
     Search,
+    /// The rowid of the printed result on this opening, for transcript Find alone.
+    Output,
     /// A child's latest action, or a lead's action frozen at the interruption.
     Activity,
 }
 
-/// Only events that can change a tool opening's display word or subject.
+/// Results without an opening have a row of their own, visible only inside the session.
+pub(crate) fn output_types_sql() -> String {
+    sql_list_of([COMPLETED, FAILED, ENDED])
+}
+
+/// A result without a call still keeps the printed output separate from any patch list.
+pub(crate) fn printed_output_sql(row: &str) -> String {
+    format!(
+        "{row}.content_payload IS NOT NULL AND
+        (coalesce(json_array_length({row}.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) = 0
+          OR json_extract({row}.payload, '$.{PATCH_OUTPUT_PAYLOAD_KEY}') = 1)"
+    )
+}
+
+/// Only events that can change a tool opening's display word, subject or output.
 pub(crate) fn changes_sql(alias: &str) -> String {
     format!(
         "{alias}.joins_sequence IS NULL AND {alias}.type IN ({})",
@@ -170,6 +190,25 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
              || CASE WHEN {word} = json_extract(first_call.payload, '$.toolName') THEN ''
                      ELSE ' ' || json_extract(first_call.payload, '$.toolName') END"
         ),
+        Display::Output => {
+            let printed = printed_output_sql("result");
+            // A command's own full output takes precedence over the provider's shortened
+            // result, whichever arrived first. A patch list opening is never printed text.
+            let command = latest(
+                &format!("update_row.type = '{ENDED}' AND length(update_row.content_payload) > 0"),
+                before,
+            );
+            format!(
+                "CASE
+               WHEN delivery.rowid IS NOT NULL THEN NULL
+               WHEN coalesce(json_array_length(result.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) > 0
+                 THEN CASE WHEN {printed} THEN result.rowid END
+               WHEN coalesce(json_extract(first_call.payload, '$.action.kind'), '') <> 'fileChange'
+                  AND coalesce(json_extract(result.payload, '$.action.kind'), '') <> 'fileChange'
+                 THEN coalesce({command}, CASE WHEN result.content_payload IS NOT NULL THEN result.rowid END)
+               WHEN result.content_payload IS NOT NULL THEN result.rowid END"
+            )
+        }
         Display::Activity => {
             let action = "coalesce(json_extract(result.payload, '$.action'),
                                    json_extract(moved.payload, '$.action'),

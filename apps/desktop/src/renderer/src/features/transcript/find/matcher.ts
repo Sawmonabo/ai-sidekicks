@@ -1,6 +1,6 @@
 // The matcher behind the find field. It runs over every row the window holds, folded away or not,
 // and searches the text a row draws, read on demand from what the window already holds: a
-// person's whole message, a tool row's heading with its result chip, and a system message's line
+// person's whole message, a tool row's heading, input and printed result, and a system message's line
 // with the last lines a process printed under it, or the summary it was opened to.
 // Every match is counted, and a window of them around the selection is held for the walk, which
 // moves with the selection, so a step reaches every match however many there are. While a query is
@@ -9,6 +9,8 @@
 
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
+import { withoutResidualEscapes } from "../rows/ansi/escape-sequences.js";
+import { argumentBody, toolArguments } from "../rows/tool-arguments.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -338,7 +340,18 @@ function drawnTextOf(
           .filter(Boolean)
           .join("\n");
       }
-      return [toolRowHeadingText(heading), heading.outcome, heading.originalName]
+      const output =
+        heading.outputId && row.content?.status === "available"
+          ? withoutResidualEscapes(row.content.body.slice(0))
+          : undefined;
+      return [
+        toolRowHeadingText(heading),
+        argumentBody(toolArguments(row), heading.argument),
+        heading.outcome,
+        heading.exit,
+        output,
+        heading.originalName,
+      ]
         .filter(Boolean)
         .join("\n");
     }

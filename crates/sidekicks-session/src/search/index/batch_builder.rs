@@ -77,7 +77,8 @@ impl IndexBatchBuilder {
         let mut long_row: Option<LongRowDocuments> = None;
         let (documents_before, text_bytes_before) =
             (self.batch.long_row_documents.len(), self.text_bytes);
-        let paged = rows.for_each_page(&row, |page| {
+        let mut in_output = false;
+        let paged = rows.for_each_page(&row, true, |page, output| {
             let Some(earlier) = held.replace(page) else {
                 return ControlFlow::Continue(());
             };
@@ -85,7 +86,15 @@ impl IndexBatchBuilder {
                 LongRowDocuments::new(row.key, row.kind, row.owner_key, row.transcript_only)
             });
             match self.add_page(documents, &earlier, row.key, applied_through, flush) {
-                Ok(()) => ControlFlow::Continue(()),
+                Ok(()) => {
+                    if output && !in_output {
+                        documents.begin_transcript_output(&mut |document| {
+                            self.batch.long_row_documents.push(document)
+                        });
+                        in_output = true;
+                    }
+                    ControlFlow::Continue(())
+                }
                 Err(failure) => ControlFlow::Break(failure),
             }
         });

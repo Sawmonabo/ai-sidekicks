@@ -6,7 +6,7 @@
 const OPEN_STRING_MAX_BYTES: usize = 8 * 1024;
 
 /// What a terminal shows of text, as the reader hands it over.
-pub(crate) trait ShownText {
+pub trait ShownText {
     /// A printed character, a tab among them.
     fn push_char(&mut self, character: char);
     /// A line break.
@@ -17,7 +17,7 @@ pub(crate) trait ShownText {
 
 /// Reads a program's output as a terminal shows it, piece by piece as it arrives, as
 /// [`strip_terminal_controls`] reads it whole: a sequence cut between two pieces is read whole.
-pub(crate) struct TerminalTextReader {
+pub struct TerminalTextReader {
     parser: vte::Parser,
     // A carriage return no printed character has followed on its line yet.
     is_return_pending: bool,
@@ -51,6 +51,12 @@ pub fn strip_terminal_controls(output: &[u8]) -> String {
     shown
 }
 
+impl Default for TerminalTextReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TerminalTextReader {
     /// A reader at the start of its output.
     pub(crate) fn new() -> Self {
@@ -65,7 +71,7 @@ impl TerminalTextReader {
     /// Reads `bytes`, the next piece of the output, handing what it shows to `shown`. The parser
     /// reads at most 8 KiB at once and each line apart, so a line break the parser took inside an
     /// open string ends it.
-    pub(crate) fn push(&mut self, mut bytes: &[u8], shown: &mut impl ShownText) {
+    pub fn push(&mut self, mut bytes: &[u8], shown: &mut impl ShownText) {
         while !bytes.is_empty() {
             if self.is_dropping_line {
                 let Some(at) = bytes.iter().position(|byte| *byte == b'\n') else {

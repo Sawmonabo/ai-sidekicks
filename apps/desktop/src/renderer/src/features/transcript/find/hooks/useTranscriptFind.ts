@@ -27,8 +27,6 @@ const HELD_QUERY = new HeldValueKey<{ query: string }>();
 const SEARCH_CHANGES = [
   ...TRANSCRIPT_SEARCH_EVENTS,
   ...CHILD_RUN_LIFECYCLE_EVENTS,
-  "agent.toolCall.completed",
-  "agent.toolCall.failed",
   "agent.toolCall.backgrounded",
   "session.tool.updated",
 ] as const;

@@ -1,5 +1,5 @@
 //! The text the search index holds for each source row, read from the database as it is now: a
-//! settled message's text, a tool call's name and arguments, a session's title, a group's name and
+//! settled message's text, a tool call's name, arguments and printed result, a session's title, a group's name and
 //! a tag, with a tag's fold and its session's last activity beside it. A row's stored body is read
 //! only when its text is wanted, a frame at a time into pages, so no more than a page of it is held
 //! at once. The outbox applier, the rebuild and the hit reader all read rows here, so a hit's line
@@ -12,20 +12,17 @@
 //! alike, and only SQLite's refusal of a read fails it.
 
 use std::collections::{HashMap, HashSet};
-use std::mem;
-use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::search::TRANSCRIPT_SEARCH_EVENTS;
 use sidekicks_contracts::wire::integer::MAX_SAFE_SIGNED_INTEGER;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
-use sidekicks_search::index::{IndexRowKind, IndexRowTag, find_page_end};
+use sidekicks_search::index::{IndexRowKind, IndexRowTag};
 use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
@@ -39,9 +36,11 @@ use sidekicks_store::transcript::rejoin::row_condition_sql;
 
 use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
-    index_key_of, index_key_sql, index_row_kind_of, source_rowid_of, sqlite_rowid,
+    index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
 };
 use crate::transcript::tool::{self, Display};
+
+mod pages;
 
 /// The event types searched inside a conversation, including the ones omitted across sessions.
 pub(crate) static INDEXED_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -76,11 +75,16 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
            WHEN event.type IN ('{agent_message}', '{reasoning}')
              THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
            WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
+           WHEN event.type IN ({output_types}) THEN
+             CASE WHEN event.type = '{command}' THEN 'Command'
+                  ELSE coalesce(json_extract(event.payload, '$.toolWord'), 'Tool') END
            WHEN event.type = '{interrupted}' AND json_extract(event.payload, '$.cause') IS NULL
              AND {exchange}
              THEN NULL
            ELSE event.payload
          END",
+        output_types = tool::output_types_sql(),
+        command = SessionEventType::AgentCommandEnded.as_str(),
         interrupted = SessionEventType::AgentTurnInterrupted.as_str(),
         exchange = ended_exchange_sql(
             "event.session_id",
@@ -167,6 +171,7 @@ const NO_BODY_SQL: &str = "NULL, NULL, NULL, NULL, FALSE, NULL, NULL";
 
 // Where the body columns start, after the key, owner, text, log position and tag columns.
 const BODY_COLUMN: usize = 7;
+const OUTPUT_COLUMN: usize = BODY_COLUMN + 7;
 
 /// What one batch handed to the index may still take: rows, and text in UTF-8 bytes. Each read of
 /// a batch takes what it reads from the one room, so the reads share its limits.
@@ -209,6 +214,8 @@ pub(crate) struct SourceRow {
     /// `None` on a row without one.
     pub(crate) body: Option<StoredBodyPlace>,
     continuation_bytes: u64,
+    // The settled result belongs to the same opening, visible only in transcript Find.
+    output: Option<StoredBodyPlace>,
     /// Reasoning and system messages belong only to a find in the open session.
     pub(crate) transcript_only: bool,
     /// A log row's id and position in its session's log; `None` on a title, group or tag.
@@ -225,7 +232,13 @@ impl SourceRow {
             .as_ref()
             .and_then(|body| body.content_length)
             .unwrap_or(0)
-            .saturating_add(self.continuation_bytes);
+            .saturating_add(self.continuation_bytes)
+            .saturating_add(
+                self.output
+                    .as_ref()
+                    .and_then(|body| body.content_length)
+                    .unwrap_or(0),
+            );
         self.text
             .len()
             .saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX))
@@ -309,7 +322,8 @@ pub(crate) struct IndexRowReader<'connection> {
     find_descriptor: Option<&'connection ProviderDescriptorLookup>,
     numbers: LocalNumberFormat,
     live_children: HashMap<u64, u64>,
-    is_transcript_search: bool,
+    /// Only session Find may recheck a hit against its printed result.
+    pub(in crate::search) is_transcript_search: bool,
     read_bound: i64,
 }
 
@@ -476,72 +490,6 @@ impl<'connection> IndexRowReader<'connection> {
         }
         Ok(rows)
     }
-
-    /// Hands `row`'s text to `each` a page at a time, in order, so no more than a page of its body
-    /// is held at once: its text before the body with the body's first frame, then each later
-    /// frame, each page ending before the word it would cut and the next beginning with that word.
-    /// Stops once `each` breaks, answering what it broke with; `None` once every page was handed.
-    /// Fails with [`PageReadError::Damaged`] when the body is damaged, after handing the pages
-    /// before the damage, and with [`PageReadError::Refused`] when SQLite refuses the body's read.
-    pub(crate) fn for_each_page<Stop>(
-        &self,
-        row: &SourceRow,
-        mut each: impl FnMut(String) -> ControlFlow<Stop>,
-    ) -> Result<Option<Stop>, PageReadError> {
-        let mut page = row.text.clone();
-        let Some(body) = &row.body else {
-            return Ok(each(page).break_value());
-        };
-        let streamed = self
-            .stream_body(row, body, |frame| {
-                // Small streamed pieces can split even a single word. Assemble them to the
-                // size of a stored frame before choosing a token boundary.
-                if !page.is_empty() && page.len() + frame.len() > PAGE_MAX_BYTES {
-                    let cut_word = page.split_off(find_page_end(&page));
-                    if let ControlFlow::Break(stop) = each(mem::replace(&mut page, cut_word)) {
-                        return ControlFlow::Break(stop);
-                    }
-                }
-                page.push_str(frame);
-                ControlFlow::Continue(())
-            })
-            .map_err(|error| {
-                let sequence = row.log_row.as_ref().map(|log_row| log_row.sequence);
-                match damage_of(error, row.key, row.owner_key, sequence) {
-                    Ok(damaged) => PageReadError::Damaged(damaged),
-                    Err(refused) => PageReadError::Refused(refused),
-                }
-            })?;
-        match streamed {
-            ControlFlow::Break(stop) => Ok(Some(stop)),
-            ControlFlow::Continue(()) => Ok(each(page).break_value()),
-        }
-    }
-
-    fn stream_body<Stop>(
-        &self,
-        row: &SourceRow,
-        body: &StoredBodyPlace,
-        mut each: impl FnMut(&str) -> ControlFlow<Stop>,
-    ) -> rusqlite::Result<ControlFlow<Stop>> {
-        let first = body.stream_column(self.reader, BODY_COLUMN + 1, &mut each)?;
-        if first.is_break() || row.continuation_bytes == 0 {
-            return Ok(first);
-        }
-        let mut statement = self.reader.prepare_cached(&CONTINUATIONS_SQL)?;
-        let mut pieces = statement.query(named_params! {
-            "@rowid": sqlite_rowid(source_rowid_of(row.key)),
-            "@read_bound": self.read_bound,
-        })?;
-        while let Some(piece) = pieces.next()? {
-            if let Some(place) = StoredBodyPlace::read(piece, 0)?
-                && let ControlFlow::Break(stop) = place.stream_column(self.reader, 0, &mut each)?
-            {
-                return Ok(ControlFlow::Break(stop));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
 }
 
 // The condition and order that choose a read's rows by the source table's rowid, `rowid_sql`.
@@ -589,17 +537,29 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
              SELECT json_extract(creation.payload, '$.mainAgent.agentId')
                FROM session_events AS creation WHERE creation.session_id = event.session_id
                 AND creation.type = '{created}' AND {creation_readable}
-                AND json_valid(creation.payload) LIMIT 1) END
+                AND json_valid(creation.payload) LIMIT 1) END,
+           {output_body}
       FROM session_events AS event
       JOIN sessions AS session ON session.id = event.session_id
+ LEFT JOIN session_events AS output ON output.rowid =
+           CASE WHEN event.type = '{tool_call}' AND json_valid(event.payload)
+                THEN {output}
+                WHEN event.type IN ({output_types}) AND json_valid(event.payload)
+                THEN CASE WHEN {printed} THEN event.rowid END END
      WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
        AND {readable} AND {is_row}
+       AND CASE WHEN event.type IN ({output_types}) THEN {opening} IS NULL ELSE TRUE END
        {chosen}",
             key = index_key_sql("event.rowid", IndexRowKind::Event),
             event_text = EVENT_TEXT_SQL.as_str(),
             tool_call = SessionEventType::AgentToolCallInvoked.as_str(),
             label = tool::display_sql("event", Display::Search, "@read_bound"),
             event_body = EVENT_BODY_SQL.as_str(),
+            output = tool::display_sql("event", Display::Output, "@read_bound"),
+            output_body = stored_body_place_sql("output"),
+            output_types = tool::output_types_sql(),
+            printed = tool::printed_output_sql("event"),
+            opening = tool::opening_sql("event"),
             piece_length = stored_body_length_sql("piece"),
             piece_readable = readable_event_sql("piece"),
             creation_readable = readable_event_sql("creation"),
@@ -716,7 +676,12 @@ fn whole_source_row_of(
             | SessionEventType::AgentMessageSent
             | SessionEventType::AgentToolCallInvoked,
         ) => false,
-        Some(SessionEventType::AgentThinkingUpdated) => true,
+        Some(
+            SessionEventType::AgentThinkingUpdated
+            | SessionEventType::AgentToolCallCompleted
+            | SessionEventType::AgentToolCallFailed
+            | SessionEventType::AgentCommandEnded,
+        ) => true,
         Some(
             kind @ (SessionEventType::AgentProviderBindingChanged
             | SessionEventType::AgentProviderBindingChangeFailed),
@@ -765,6 +730,11 @@ fn whole_source_row_of(
         owner_key,
         text,
         body,
+        output: if kind == IndexRowKind::Event {
+            StoredBodyPlace::read(row, OUTPUT_COLUMN)?
+        } else {
+            None
+        },
         continuation_bytes: unsigned_integer_column(row, BODY_COLUMN + 4)?,
         transcript_only,
         log_row: event_id
@@ -823,7 +793,7 @@ mod tests {
         let row = whole(read);
         let mut pages = Vec::new();
         let stopped = rows
-            .for_each_page(row, |page| {
+            .for_each_page(row, false, |page, _| {
                 pages.push(page);
                 ControlFlow::<()>::Continue(())
             })

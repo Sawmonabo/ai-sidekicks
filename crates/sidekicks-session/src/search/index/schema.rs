@@ -231,7 +231,7 @@ BEGIN
 END;
 
 CREATE TRIGGER trg_session_search_tool_update
-AFTER UPDATE OF type, payload ON {SESSION_EVENTS_TABLE}
+AFTER UPDATE OF type, payload, content_payload ON {SESSION_EVENTS_TABLE}
 WHEN {old_labels} OR {new_labels}
 BEGIN
   {old_tool}
