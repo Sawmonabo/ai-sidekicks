@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::sign_in::server::authority::SignInReview;
 use rmcp::transport::auth::AuthorizationManager;
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -19,6 +19,9 @@ use crate::sign_in::redemption::AttemptRedemption;
 
 /// The same press across discovery, registration, retries and provider fallback.
 pub(in crate::sign_in) struct SignInPress<'a> {
+    pub(in crate::sign_in) review: SignInReview,
+    pub(in crate::sign_in) issuer: Option<String>,
+    pub(in crate::sign_in) metadata_address: Option<reqwest::Url>,
     pub(in crate::sign_in) target: &'a SignInTarget,
     pub(in crate::sign_in) server: &'a AddressedServer,
     pub(in crate::sign_in) digest: &'a ServerAddressDigest,
@@ -48,7 +51,7 @@ pub(super) struct Waiting {
 /// One own-client authorization, including its single retry without scopes.
 pub(in crate::sign_in) struct SignInAttempt {
     pub(in crate::sign_in) client_idempotency_key: ClientUuid,
-    pub(in crate::sign_in) binding: McpServerBindingRef,
+    pub(in crate::sign_in) review: SignInReview,
     pub(in crate::sign_in) manager: Arc<AuthorizationManager>,
     pub(in crate::sign_in) expected_state: String,
     pub(in crate::sign_in) scope_retry: Option<ScopeRetry>,
@@ -85,6 +88,13 @@ impl SignInService {
         let generation = self.custody.begin_attempt(digest).await;
         self.end_replaced(digest);
         SignInPress {
+            review: SignInReview {
+                source: target.source.clone(),
+                address: server.address.clone(),
+                reads: Arc::clone(&self.owner_client_secrets),
+            },
+            issuer: None,
+            metadata_address: None,
             target,
             server,
             digest,
@@ -165,7 +175,7 @@ impl SignInService {
         let receiver = listener.receive(authorization.expected_state.clone(), Arc::new(redemption));
         let attempt = SignInAttempt {
             client_idempotency_key: press.target.client_idempotency_key.clone(),
-            binding: press.target.binding.clone(),
+            review: press.review.clone(),
             manager: authorization.manager,
             expected_state: authorization.expected_state,
             scope_retry: authorization.scope_retry,

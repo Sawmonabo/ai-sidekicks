@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
-use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
@@ -44,7 +43,7 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 };
 use sidekicks_provider::driver::contract::sign_in::{
     McpNativeSignIn, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
-    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
+    McpSignInSelection, ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::contract::{ProviderDriver, ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
@@ -101,8 +100,7 @@ use sidekicks_provider::service_log::RunningServiceLog;
 use crate::lifecycle::CodexDriver;
 use crate::mcp::compose_codex_mcp_entry;
 use crate::mcp::sign_in::{
-    read_codex_owner_client_secret, read_codex_server_addresses, read_codex_sign_in_entry,
-    sign_in_with_codex_client,
+    read_codex_server_addresses, read_codex_sign_in_entry, sign_in_with_codex_client,
 };
 use crate::messages::compose_codex_wait_text;
 use crate::pricing;
@@ -863,24 +861,16 @@ impl ProviderDriver for CodexDriver {
             .boxed()
     }
 
-    fn read_mcp_owner_client_secret(
-        &self,
-        request: McpServerAddressRead,
-    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
-        read_codex_owner_client_secret(&self.registry, &self.project_rules.home_folder, request)
-            .boxed()
-    }
-
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,
-        is_owner_client_secret_read: bool,
+        selection: McpSignInSelection,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
         read_codex_sign_in_entry(
             &self.registry,
             &self.project_rules.home_folder,
             request,
-            is_owner_client_secret_read,
+            selection,
         )
         .boxed()
     }

@@ -28,9 +28,8 @@ use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher as _};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
@@ -42,7 +41,6 @@ use sidekicks_provider::driver::contract::sign_in::{
 };
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::mcp_server::address::names_server_at;
-use sidekicks_provider::driver::mcp_server::sign_in_folder::SignInFolder;
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -59,22 +57,19 @@ use crate::account::credentials::{
 };
 use crate::mcp::ClaudeMcpProcess;
 use crate::mcp::config::{
-    ClaudeDeclaredEntry, ClaudeOAuthMember, ClaudePersonConfigFiles, ClaudeServerEntryReader,
-    MCP_SERVERS_MEMBER, OAUTH_MEMBER, URL_MEMBER,
+    ClaudeDeclaredEntry, ClaudePersonConfigFiles, ClaudeServerEntryReader, URL_MEMBER,
 };
-use crate::mcp::variables::{
-    ClaudePluginPlaceholders, expand_remote_address, fill_entry_plugin_placeholders,
-};
-use crate::session::account_servers::{ClaudeAccountReadAsk, ClaudeAccountServerReads};
+use crate::mcp::variables::{ClaudePluginPlaceholders, fill_entry_plugin_placeholders};
+use crate::session::account_servers::ClaudeAccountReadAsk;
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ClaudeShortProcessMessage};
-use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 use crate::spawn::launch::one_turn::answer_short_request;
 
 pub(crate) mod address;
+mod folder;
 pub(crate) mod owner_client_secret;
 pub(crate) mod saved_credentials;
 
@@ -162,7 +157,9 @@ pub(crate) struct ClaudeMcpSignInStart {
     /// The process's whole environment, its config and credential folders the sign-in's own.
     pub(crate) environment: Vec<(String, String)>,
     /// The account the process runs for.
-    pub(crate) provider_account_id: ProviderAccountId,
+    pub(crate) provider_account_id: Option<ProviderAccountId>,
+    /// The original running installation, for a placed project.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The sign-in's own folder, where the process starts.
     pub(crate) folder: PathBuf,
     /// The file declaring the server, which the process loads alone (`--mcp-config` with
@@ -183,12 +180,12 @@ pub(crate) struct ClaudeMcpSignInSources<'sources> {
     /// The system's managed settings folder, whose files are the administrator's own on this
     /// computer; `None` where the system has none.
     pub(crate) administrator_settings_folder: Option<PathBuf>,
-    /// The daemon's data folder.
-    pub(crate) data_folder: &'sources Path,
-    /// Each account's read of its organization's servers.
-    pub(crate) account_servers: &'sources ClaudeAccountServerReads,
-    /// Reads Claude Code's stored credentials and removes the sign-in's keychain item.
-    pub(crate) credentials: &'sources ClaudeSignInReader,
+    /// The driver that owns this installation and its credential reader.
+    pub(crate) driver: &'sources crate::lifecycle::ClaudeDriver,
+    /// Host storage and the keychain account are selected together, before any secret read.
+    pub(crate) storage_environment: std::sync::Arc<[(String, String)]>,
+    /// Never substitute host settings or credentials for a guest.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
 }
 
 // Removes, when dropped armed, the keychain item named for the sign-in's credential folder on a
@@ -238,9 +235,8 @@ struct ReportedErrorFrame {
     errors: Vec<Value>,
 }
 
-/// Signs in to `request`'s server through Claude Code's own client, in one process `starts`
-/// brings up with the environment `environment_on` composes for the sign-in's own folder, the
-/// entry's address read with its variables filled from that environment. Beside an administrator's
+/// Signs in through Claude Code's own client. Check the address and registration again
+/// using that process's own report for substituted entries. Beside an administrator's
 /// MCP file a user, local, project or plugin server fails with
 /// [`DriverError::NoPersonServerEntry`] before its entry is read, a folder made or a process
 /// started, since Claude Code loads none of them there, and an organization's server is signed in
@@ -250,9 +246,7 @@ struct ReportedErrorFrame {
 /// request fails, and with [`ClaudeSignInError`] for every other failure; the process is closed and
 /// the folder removed either way.
 pub(crate) async fn sign_in_with_claude_client(
-    starts: &dyn ClaudeProcessStarts,
     sources: ClaudeMcpSignInSources<'_>,
-    environment_on: impl FnOnce(&Path) -> Result<Vec<(String, String)>, DriverError>,
     request: ProviderSignInTakeoverRequest,
 ) -> Result<ProviderSignInTakeover, DriverError> {
     let (redirect_url, browser_return) = match request.browser_return {
@@ -262,11 +256,10 @@ pub(crate) async fn sign_in_with_claude_client(
         } => (redirect_url, browser_return),
         ProviderSignInReturn::OwnListener => return Err(ClaudeSignInError::NoDaemonReceiver.into()),
     };
-    let is_beside_managed_file = sources.managed_mcp_servers.is_some();
     // Claude Code loads no server of a person's own beside the administrator's file, a plugin's
     // included; whether a server can be loaded is asked here, the address read answering what its
     // entry declares.
-    if is_beside_managed_file
+    if sources.managed_mcp_servers.is_some()
         && matches!(
             request.binding,
             McpServerBindingRef::User { .. }
@@ -287,75 +280,93 @@ pub(crate) async fn sign_in_with_claude_client(
         Some(&request.provider_account_id),
     )
     .await?;
-    let configured_client_id = entry
-        .get(OAUTH_MEMBER)
-        .and_then(|oauth| ClaudeOAuthMember::deserialize(oauth).ok())
-        .and_then(|oauth| oauth.read_sign_in().0.client_id);
-    // A `url` naming no variable reads the same in any environment, so an entry at another server
-    // is turned away here, before a folder is made or an environment composed for it.
-    if !entry
+    let settings = address::settings(&entry);
+    let configured_client_id = settings.client_id.clone();
+    let profile = address::profile(&sources, &settings)?;
+    let no_entry = || {
+        DriverError::from(NoPersonServerEntry {
+            binding: request.binding.clone(),
+        })
+    };
+    let declared = entry
         .get(URL_MEMBER)
         .and_then(Value::as_str)
-        .is_some_and(|url| url.contains("${"))
-        && !declares_server_at(&entry, &request.server_address, &[])
+        .ok_or_else(no_entry)?;
+    if (!declared.contains("${") && !names_server_at(declared, &request.server_address))
+        || request.owner_client_id != configured_client_id
+        || request
+            .profile
+            .as_ref()
+            .is_some_and(|expected| expected != &profile)
     {
-        return Err(DriverError::from(NoPersonServerEntry {
-            binding: request.binding,
-        }));
+        return Err(no_entry());
     }
-    // The entry goes to the folder as declared, since Claude Code fills the variables of a
-    // person's entry or the administrator's MCP file's itself, and a loaded managed settings entry
-    // holds none. None goes beside the administrator's file, so no entry's values reach disk for a
-    // file not handed to the process.
-    let servers: Map<String, Value> = if is_beside_managed_file {
-        Map::new()
-    } else {
-        std::iter::once((name.as_str().to_owned(), Value::Object(entry.clone()))).collect()
+    let variables = address::requires_report(&entry);
+    let mut servers = Map::new();
+    let mut sent = entry.clone();
+    owner_client_secret::remove_secret_sources(&mut sent);
+    servers.insert(name.as_str().to_owned(), Value::Object(sent));
+    let read = sidekicks_provider::driver::contract::sign_in::McpServerAddressRead {
+        binding: request.binding.clone(),
+        provider_account_id: Some(request.provider_account_id),
+        root_folder: request.root_folder,
+        every_project_rows: request.every_project_rows,
+        project_rows: request.project_rows,
     };
-    let folder = SignInFolder::make(
-        &sign_in_parent(sources.data_folder),
-        SIGN_IN_FOLDER_NAME_BYTES,
-        SIGN_IN_SERVERS_FILE,
-        json!({ MCP_SERVERS_MEMBER: servers }).to_string(),
-    )
-    .await
-    .map_err(ClaudeSignInError::FolderUnmade)?;
+    let prepared = folder::prepare(&sources, &read, &servers).await?;
+    let folder = prepared.folder;
+    let mut keychain_item = prepared.keychain;
+    let environment = keychain_item.environment.clone();
     let signed_in = async {
-        let environment = environment_on(folder.path())?;
-        if !declares_server_at(&entry, &request.server_address, &environment) {
-            return Err(DriverError::from(NoPersonServerEntry {
-                binding: request.binding.clone(),
-            }));
-        }
-        // Recorded before the process starts, so no item is filed that a later sweep cannot name.
-        tokio::fs::write(
-            folder.path().join(SIGN_IN_KEYCHAIN_ACCOUNT_FILE),
-            claude_keychain_account(&environment),
-        )
-        .await
-        .map_err(|error| ClaudeSignInError::FolderUnmade(Box::new(error)))?;
         if let Some(client_secret) = &request.owner_client_secret {
-            write_claude_owner_client_secret(&name, &entry, &environment, client_secret)
-                .await
-                .map_err(ClaudeSignInError::FolderUnmade)?;
+            let effective = address::effective_entry(&sources, &read, &entry)
+                .await?
+                .ok_or_else(no_entry)?;
+            if !effective
+                .get(URL_MEMBER)
+                .and_then(Value::as_str)
+                .is_some_and(|url| names_server_at(url, &request.server_address))
+            {
+                return Err(no_entry());
+            }
+            write_claude_owner_client_secret(
+                &name,
+                &entry,
+                &effective,
+                &environment,
+                client_secret,
+            )
+            .await
+            .map_err(ClaudeSignInError::FolderUnmade)?;
         }
-        let mut keychain_item = KeychainItemRemoval {
-            credentials: sources.credentials.clone(),
-            environment: environment.clone(),
-            is_armed: true,
-        };
         let ClaudeMcpProcess {
             channel,
             mut arrivals,
-        } = starts
-            .start_mcp_sign_in(ClaudeMcpSignInStart {
-                environment: environment.clone(),
-                provider_account_id: request.provider_account_id.clone(),
-                folder: folder.path().to_owned(),
-                servers_file: (!is_beside_managed_file)
-                    .then(|| folder.path().join(SIGN_IN_SERVERS_FILE)),
-            })
+        } = sources
+            .driver
+            .starts
+            .start_mcp_sign_in(prepared.start)
             .await?;
+        if variables {
+            let reported = crate::mcp::loads::read_probe_load(
+                &*channel,
+                None,
+                read.provider_account_id.clone(),
+            )
+            .await;
+            if !reported.as_ref().is_ok_and(|(_, reply)| {
+                address::reported_entry(reply, &name, &entry, sources.managed_mcp_servers.is_some())
+                    .is_some_and(|reported| {
+                        reported
+                            .get(URL_MEMBER)
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| names_server_at(url, &request.server_address))
+                    })
+            }) {
+                channel.close().await;
+                return Err(no_entry());
+            }
+        }
         let exchanged = tokio::select! {
             // A report the process wrote before an answer it sent ends the sign-in first.
             biased;
@@ -363,7 +374,7 @@ pub(crate) async fn sign_in_with_claude_client(
             exchanged = run_sign_in(
                 &*channel,
                 SavedSignInPlaces {
-                    credentials: sources.credentials,
+                    credentials: &sources.driver.credentials,
                     environment: &environment,
                     folder: folder.path(),
                 },
@@ -390,8 +401,9 @@ pub(crate) async fn sign_in_with_claude_client(
         }
         exchanged?;
         let saved = read_saved_sign_in(
-            sources.credentials,
+            &sources.driver.credentials,
             &environment,
+            declared,
             &name,
             &request.server_address,
         )
@@ -565,6 +577,7 @@ async fn read_sign_in_entry(
             };
             if let Some(account) = account {
                 let report = sources
+                    .driver
                     .account_servers
                     .read(account, ClaudeAccountReadAsk::List)
                     .await
@@ -572,12 +585,13 @@ async fn read_sign_in_entry(
                 if !report.loaded_organization_servers.contains(server_name) {
                     return Err(no_entry());
                 }
-                report
-                    .organization_entries
-                    .get(server_name)
-                    .cloned()
-                    .map(Value::Object)
-                    .or_else(file_entry)
+                file_entry().or_else(|| {
+                    report
+                        .organization_entries
+                        .get(server_name)
+                        .cloned()
+                        .map(Value::Object)
+                })
             } else {
                 file_entry()
             }
@@ -609,20 +623,6 @@ async fn read_sign_in_entry(
         )
         | None => Err(no_entry()),
     }
-}
-
-// Whether `entry` declares its server at `address`, its `url` read with its variables filled from
-// `environment`, the sign-in process's own, as Claude Code fills a person's entry or the
-// administrator's MCP file's before it connects.
-fn declares_server_at(
-    entry: &Map<String, Value>,
-    address: &McpServerAddress,
-    environment: &[(String, String)],
-) -> bool {
-    entry
-        .get(URL_MEMBER)
-        .and_then(Value::as_str)
-        .is_some_and(|url| names_server_at(&expand_remote_address(url, environment), address))
 }
 
 impl Drop for KeychainItemRemoval {

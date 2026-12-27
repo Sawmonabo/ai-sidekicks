@@ -227,15 +227,26 @@ impl ClaudeSpawnSources {
         guest: Option<&GuestHome>,
         home: ClaudeProcessHome<'_>,
     ) -> Result<Vec<(String, String)>, DriverError> {
+        self.read_environment_with_rows(guest, home, &[], &[])
+    }
+
+    /// Keep the selected installation and the same session rows for sign-in reads.
+    pub(crate) fn read_environment_with_rows(
+        &self,
+        guest: Option<&GuestHome>,
+        home: ClaudeProcessHome<'_>,
+        every_project_rows: &[EnvironmentRow],
+        project_rows: &[EnvironmentRow],
+    ) -> Result<Vec<(String, String)>, DriverError> {
         let Some(guest) = guest else {
-            return self.process_environment(home, &[], &[]);
+            return self.process_environment(home, every_project_rows, project_rows);
         };
         crate::spawn::environment::compose_claude_process_environment(
             crate::spawn::environment::ClaudeProcessEnvironmentRequest {
                 session: sidekicks_provider::spawn_environment::SessionEnvironment {
                     base: &guest.environment,
-                    every_project_rows: &[],
-                    project_rows: &[],
+                    every_project_rows,
+                    project_rows,
                     reserved_names: &self.reserved_names,
                     rules: PathRules::Posix,
                 },

@@ -20,7 +20,7 @@ use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolAnnot
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
-use crate::mcp::config::{HTTP_TYPE, STDIO_TYPE};
+use crate::mcp::config::{HTTP_TYPE, SSE_TYPE, STDIO_TYPE, normalize_transport_type};
 
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
 /// member is read leniently. A row's private transport stays in memory for this process alone.
@@ -262,11 +262,26 @@ impl ClaudeMcpServerStatusConfig {
         Self::read(entry).ok().flatten()
     }
 
+    /// The private address and headers Claude Code reports for this sign-in only.
+    /// Preserve header order for matching its own stored client. Never log either value.
+    pub(crate) fn sign_in_endpoint(&self) -> Option<(McpServerAddress, Option<&RawValue>)> {
+        if !matches!(
+            normalize_transport_type(self.transport.as_deref()),
+            Some(HTTP_TYPE | SSE_TYPE)
+        ) {
+            return None;
+        }
+        let url = self.url.as_deref()?;
+        if url.contains("${") {
+            return None;
+        }
+        Some((McpServerAddress::new(url)?, self.headers.as_deref()))
+    }
+
     /// The effective HTTP transport Claude Code loaded, with the provider's own expansion.
     pub(crate) fn http_reach(&self, distribution: Option<WslPlace>) -> Option<McpServerReach> {
         if self.has_headers_helper
-            || crate::mcp::config::normalize_transport_type(self.transport.as_deref())
-                != Some(HTTP_TYPE)
+            || normalize_transport_type(self.transport.as_deref()) != Some(HTTP_TYPE)
         {
             return None;
         }

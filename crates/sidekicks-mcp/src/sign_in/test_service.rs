@@ -136,9 +136,11 @@ pub(crate) struct FakeAuthorizationServer {
 }
 
 impl OwnerClientSecretReads for NoOwnerClientSecrets {
-    fn read_owner_client_secret<'read>(
+    fn review<'read>(
         &'read self,
-        _binding: &'read McpServerBindingRef,
+        _source: &'read crate::sign_in::server::SignInSource,
+        _address: &'read McpServerAddress,
+        _owner_client: Option<&'read str>,
     ) -> BoxFuture<'read, Result<Option<SecretString>, HandlerError>> {
         async { Ok(None) }.boxed()
     }
@@ -427,9 +429,15 @@ pub(crate) fn server_name() -> McpServerName {
 pub(crate) fn addressed_target(base: &str) -> SignInTarget {
     SignInTarget {
         client_idempotency_key: crate::mutation::receipts::tests::idempotency_key(),
-        binding: McpServerBindingRef::User {
-            provider: provider(),
-            server_name: server_name(),
+        source: crate::sign_in::server::SignInSource {
+            account: None,
+            selected: None,
+            native: false,
+            profile: None,
+            binding: McpServerBindingRef::User {
+                provider: provider(),
+                server_name: server_name(),
+            },
         },
         server: SignInServer::Address(Box::new(AddressedServer::new(
             McpServerAddress::new(base).expect("a server address"),

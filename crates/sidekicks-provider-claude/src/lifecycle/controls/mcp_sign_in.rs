@@ -5,20 +5,21 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
-    ProviderSignInTakeoverRequest,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, McpSignInSelection,
+    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
+
+use sidekicks_provider::driver::mcp_server::read::binding_distribution;
+use sidekicks_provider::wsl::{GuestTarget, account_guest};
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::organization::read_managed_mcp_servers;
 use crate::mcp::sign_in::address::read_claude_server_addresses;
-use crate::mcp::sign_in::owner_client_secret::read_claude_owner_client_secret;
 use crate::mcp::sign_in::{
     ClaudeMcpSignInSources, remove_left_claude_sign_ins, sign_in_with_claude_client,
 };
@@ -31,104 +32,32 @@ impl ClaudeDriver {
     /// Claude Code fails.
     pub(crate) async fn sign_in_with_own_client(
         &self,
-        mut request: ProviderSignInTakeoverRequest,
+        request: ProviderSignInTakeoverRequest,
     ) -> Result<ProviderSignInTakeover, DriverError> {
-        let every_project_rows = std::mem::take(&mut request.every_project_rows);
-        let project_rows = std::mem::take(&mut request.project_rows);
-        sign_in_with_claude_client(
-            &*self.starts,
-            self.sign_in_sources().await?,
-            |folder| self.sign_in_environment(folder, &every_project_rows, &project_rows),
-            request,
-        )
-        .await
+        let sources = self
+            .sign_in_sources(&request.binding, Some(&request.provider_account_id))
+            .await?;
+        sign_in_with_claude_client(sources, request).await
     }
 
-    /// Reads the whole address each of `requests`' server entries declares, in their order, its
-    /// variables filled as a Claude Code process fills them: from the base environment with its
-    /// request's environment rows over it, the names that process withholds withheld, and no home
-    /// of the daemon's set; the administrator's MCP file and each of the person's files are read
-    /// once for the batch. Each reading fails as its environment's composition or its entry's read
-    /// fails.
+    /// Resolve each root against its own running installation, in the caller's order.
     pub(crate) async fn read_mcp_server_addresses(
         &self,
         requests: Vec<McpServerAddressRead>,
     ) -> Vec<Result<McpServerAddressReading, DriverError>> {
-        let sources = match self.sign_in_sources().await {
-            Ok(sources) => sources,
-            Err(error) => {
-                let failure = Arc::new(error);
-                return requests
-                    .into_iter()
-                    .map(|_| Err(DriverError::shared(&failure)))
-                    .collect();
-            }
-        };
-        read_claude_server_addresses(&sources, requests, |request| {
-            self.sources
-                .environment_without_home(&request.every_project_rows, &request.project_rows)
-        })
-        .await
+        read_claude_server_addresses(self, requests).await
     }
 
-    /// Reads the secret of the client the owner of `request`'s server issued, as Claude Code reads
-    /// it: from the entry's helper or member, else the person's own credentials, the entry and the
-    /// helper filled from the environment its address is read with. Fails as that environment's
-    /// composition, the entry's read, the credentials' read or the helper fails.
-    pub(crate) async fn read_mcp_owner_client_secret(
-        &self,
-        request: McpServerAddressRead,
-    ) -> Result<Option<SecretString>, DriverError> {
-        let environment = self
-            .sources
-            .environment_without_home(&request.every_project_rows, &request.project_rows)?;
-        read_claude_owner_client_secret(
-            &self.sign_in_sources().await?,
-            &self.credentials,
-            &self.sources.spawner,
-            &request,
-            &environment,
-        )
-        .await
-    }
-
-    /// Reads what a sign-in to `request`'s server reads from its entry, the administrator's MCP
-    /// file and the person's files read once, in the environment its address is read with: the
-    /// whole address as [`Self::read_mcp_server_addresses`] reads it; no callback, since Claude
-    /// Code's declaration names its whole callback; and, where `is_owner_client_secret_read`, the
-    /// secret as [`Self::read_mcp_owner_client_secret`] reads it. Fails as either read fails.
+    /// Resolve the entry once, then check its authority before reading an owner secret.
     pub(crate) async fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,
-        is_owner_client_secret_read: bool,
+        selection: McpSignInSelection,
     ) -> Result<McpSignInEntryReading, DriverError> {
-        let environment = self
-            .sources
-            .environment_without_home(&request.every_project_rows, &request.project_rows)?;
-        let sources = self.sign_in_sources().await?;
-        let address = read_claude_server_addresses(&sources, vec![request.clone()], |_request| {
-            Ok(environment.clone())
-        })
-        .await
-        .pop()
-        .expect("one reading per request")?;
-        let owner_client_secret = if is_owner_client_secret_read {
-            read_claude_owner_client_secret(
-                &sources,
-                &self.credentials,
-                &self.sources.spawner,
-                &request,
-                &environment,
-            )
-            .await?
-        } else {
-            None
-        };
-        Ok(McpSignInEntryReading {
-            address,
-            callback: None,
-            owner_client_secret,
-        })
+        let sources = self
+            .sign_in_sources(&request.binding, request.provider_account_id.as_ref())
+            .await?;
+        crate::mcp::sign_in::address::read_selected(&sources, &request, selection).await
     }
 
     /// Removes the folders, and their keychain items, of MCP sign-ins a stopped daemon left, each
@@ -140,34 +69,54 @@ impl ClaudeDriver {
         .await
     }
 
-    // Where an MCP sign-in reads its server's entry and saved sign-in, the administrator's MCP file
-    // and settings files read from the system's managed settings folder.
-    async fn sign_in_sources(&self) -> Result<ClaudeMcpSignInSources<'_>, DriverError> {
-        let folder = DESCRIPTOR.managed_settings_folder();
-        let managed_mcp_servers = read_managed_mcp_servers(folder.as_deref()).await;
+    /// The exact profile declaring this binding. An address read cannot start a distribution.
+    pub(crate) async fn sign_in_sources(
+        &self,
+        binding: &sidekicks_contracts::mcp::server::McpServerBindingRef,
+        account: Option<&sidekicks_contracts::provider::account::record::ProviderAccountId>,
+    ) -> Result<ClaudeMcpSignInSources<'_>, DriverError> {
+        let guest = match binding_distribution(binding) {
+            Some(place) => Some(
+                account_guest(
+                    &self.sources.spawner,
+                    &self.sources.command_search,
+                    &DESCRIPTOR,
+                    GuestTarget::Running(place),
+                    account.map(|id| (id, self.sources.ports.provider_account_registry.as_ref())),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let folder = match &guest {
+            Some(guest) => guest
+                .managed_settings
+                .as_ref()
+                .map(|dir| guest.host_path(dir)),
+            None => DESCRIPTOR.managed_settings_folder(),
+        };
+        let managed = read_managed_mcp_servers(folder.as_deref()).await;
         Ok(ClaudeMcpSignInSources {
             administrator_settings_folder: folder,
-            ..self.sign_in_sources_for(managed_mcp_servers).await?
+            ..self.sign_in_sources_for(managed, guest).await?
         })
     }
 
-    /// Where an MCP sign-in reads its server's entry and saved sign-in: the person's files as the
-    /// base environment places them, the terminal config folder, and `managed_mcp_servers`, the servers of
-    /// the administrator's MCP file, `None` where none is deployed, with no managed settings
-    /// folder.
+    /// Read the installation's config and plugins without crossing to a host profile.
     pub(crate) async fn sign_in_sources_for(
         &self,
         managed_mcp_servers: Option<Map<String, Value>>,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
     ) -> Result<ClaudeMcpSignInSources<'_>, DriverError> {
-        let (person, plugin_home) = self.mcp_config_in(None).await?;
+        let (person, plugin_home) = self.mcp_config_in(guest.as_deref()).await?;
         Ok(ClaudeMcpSignInSources {
             person,
             plugin_home,
             managed_mcp_servers,
             administrator_settings_folder: None,
-            data_folder: &self.sources.data_folder,
-            account_servers: &self.account_servers,
-            credentials: &self.credentials,
+            driver: self,
+            storage_environment: self.sources.base_environment.snapshot(),
+            guest,
         })
     }
 

@@ -40,7 +40,7 @@ use rmcp::transport::auth::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_PROOF_HEADER_NAME};
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
+
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::BEARER_AUTHORIZATION_SCHEME;
@@ -274,11 +274,10 @@ impl SignInAuthorizer {
                 store.mark_needs_sign_in(None).await?;
                 return Err(SignInAuthorizationError::SignInRequired);
             };
-            if let (Some(held_issuer), Some(issuer)) = (
+            if !issuer_matches(
                 held.credentials.issuer.as_deref(),
                 metadata.issuer.as_deref(),
-            ) && !is_same_issuer(held_issuer, issuer)
-            {
+            ) {
                 tracing::warn!(
                     "an MCP server's authorization server changed, so its sign-in is forgotten"
                 );
@@ -344,7 +343,7 @@ impl SignInAuthorizer {
         found: Option<&Arc<HeldSignIn>>,
     ) -> Result<(String, Arc<HeldSignIn>), SignInAuthorizationError> {
         let found = found.ok_or(SignInAuthorizationError::SignInRequired)?;
-        let access_token = match &found.owner_client_binding {
+        let access_token = match &found.owner_client {
             Some(binding) if is_owner_client_renewal_due(found) => {
                 let manager = self.renewing_as(found, Some(binding)).await?;
                 let renewed = retry_refused_proof(|| manager.refresh_token()).await;
@@ -421,12 +420,16 @@ impl SignInAuthorizer {
     async fn renewing_as(
         &self,
         held: &Arc<HeldSignIn>,
-        owner_client: Option<&McpServerBindingRef>,
+        owner_client: Option<&crate::sign_in::server::SignInSource>,
     ) -> Result<MappedMutexGuard<'_, AuthorizationManager>, SignInAuthorizationError> {
         let owner_secret = match owner_client {
             Some(binding) => self
                 .owner_client_secrets
-                .read_owner_client_secret(binding)
+                .review(
+                    binding,
+                    &held.server_address,
+                    Some(&held.credentials.client_id),
+                )
                 .await
                 .map_err(SignInAuthorizationError::OwnerClientSecret)?,
             None => None,
@@ -547,7 +550,7 @@ impl SignInAuthorizer {
         if !is_held_token_refused {
             return Ok(true);
         }
-        let owner_client = held.owner_client_binding.as_ref();
+        let owner_client = held.owner_client.as_deref();
         let manager = self.renewing_as(&held, owner_client).await?;
         let renewed = retry_refused_proof(|| manager.refresh_token()).await;
         drop(manager);
@@ -655,10 +658,14 @@ fn is_owner_client_renewal_due(held: &HeldSignIn) -> bool {
     remaining < OWNER_CLIENT_RENEWAL_MARGIN.as_secs()
 }
 
-// Whether `left` and `right` name one authorization server: equal once a slash ending either is
-// dropped, whatever its path, since a provider may keep an issuer with or without one.
-fn is_same_issuer(left: &str, right: &str) -> bool {
-    left.strip_suffix('/').unwrap_or(left) == right.strip_suffix('/').unwrap_or(right)
+/// A recorded issuer must still be present before sending this grant. Providers can
+/// report the same issuer with or without its trailing slash.
+pub(super) fn issuer_matches(expected: Option<&str>, reported: Option<&str>) -> bool {
+    expected.is_none_or(|left| {
+        reported.is_some_and(|right| {
+            left.strip_suffix('/').unwrap_or(left) == right.strip_suffix('/').unwrap_or(right)
+        })
+    })
 }
 
 // The `Authorization` value presenting `access_token` under `scheme`, kept out of any print.

@@ -29,6 +29,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::sign_in::server::{SignInSource, authority::SignInReview};
 use async_trait::async_trait;
 use rmcp::transport::auth::{
     AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials,
@@ -36,7 +37,6 @@ use rmcp::transport::auth::{
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -86,7 +86,7 @@ pub(crate) struct HeldSignIn {
     /// issued to that client: its secret is read again through the binding's provider at each
     /// renewal and revocation, so a rotated secret is sent and none is kept here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) owner_client_binding: Option<McpServerBindingRef>,
+    pub(crate) owner_client: Option<Box<SignInSource>>,
     /// The address of the authorization server's metadata the sign-in read in place of
     /// discovery, which its revocation reads again; `None` where the sign-in discovered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +182,7 @@ enum SecretsOnSave {
     },
     // A sign-in attempt's own, which replace the held ones.
     Attempt {
+        review: Option<Box<SignInReview>>,
         // Only the current generation may save the attempt.
         since: SignInGeneration,
         // The server's address as its binding declares it, kept in the item.
@@ -191,7 +192,7 @@ enum SecretsOnSave {
         // The secret the server issued its client, or none for a public client and an owner's.
         client_secret: Option<SecretString>,
         // The binding naming the owner's client the attempt signs in as, or none for any other.
-        owner_client_binding: Option<McpServerBindingRef>,
+        owner_client: Option<Box<SignInSource>>,
         // The metadata address the attempt read in place of discovery, or none where it
         // discovered.
         authorization_server_metadata_url: Option<String>,
@@ -339,11 +340,12 @@ impl SignInCustody {
             digest,
             address,
             SecretsOnSave::Attempt {
+                review: None,
                 since,
                 server_address: address.clone(),
                 dpop_key,
                 client_secret,
-                owner_client_binding: None,
+                owner_client: None,
                 authorization_server_metadata_url: None,
             },
         )
@@ -492,25 +494,21 @@ impl McpCredentialStore {
         self
     }
 
-    /// This store, recording beside the sign-in an attempt's save keeps that its client is the
-    /// one the server's owner issued, which `binding`'s entry names, where one is given: the
-    /// secret is then read again through the binding's provider at each renewal and revocation,
-    /// so the attempt's copy of it is not kept. A held sign-in's store is left as it is.
-    pub(crate) fn signing_in_as_owner_client(
-        mut self,
-        binding: Option<&McpServerBindingRef>,
-    ) -> Self {
-        if let (
-            SecretsOnSave::Attempt {
-                client_secret,
-                owner_client_binding,
-                ..
-            },
-            Some(binding),
-        ) = (&mut self.secrets_on_save, binding)
+    /// Recheck the same source before committing the exchange. Keep its identity in the
+    /// keychain only when it is needed to read a rotating owner secret again.
+    pub(super) fn for_attempt(mut self, check: SignInReview, is_owner: bool) -> Self {
+        if let SecretsOnSave::Attempt {
+            review,
+            client_secret,
+            owner_client,
+            ..
+        } = &mut self.secrets_on_save
         {
-            *client_secret = None;
-            *owner_client_binding = Some(binding.clone());
+            if is_owner {
+                *client_secret = None;
+                *owner_client = Some(Box::new(check.source.clone()));
+            }
+            *review = Some(Box::new(check));
         }
         self
     }
@@ -638,6 +636,16 @@ impl CredentialStore for McpCredentialStore {
     // credentials kept aside to be revoked, an attempt's once the server was signed out after the
     // attempt began, and a kept save marks the server signed in, all under the custody's lock.
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        if let SecretsOnSave::Attempt {
+            review: Some(review),
+            ..
+        } = &self.secrets_on_save
+        {
+            review
+                .check()
+                .await
+                .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+        }
         let mut state = self.server.held.lock().await;
         let sign_in = match &self.secrets_on_save {
             SecretsOnSave::Held { renewal } => {
@@ -654,8 +662,7 @@ impl CredentialStore for McpCredentialStore {
                     credentials,
                     dpop_key: original.and_then(|held| held.dpop_key.clone()),
                     client_secret: original.and_then(|held| held.client_secret.clone()),
-                    owner_client_binding: original
-                        .and_then(|held| held.owner_client_binding.clone()),
+                    owner_client: original.and_then(|held| held.owner_client.clone()),
                     authorization_server_metadata_url: original
                         .and_then(|held| held.authorization_server_metadata_url.clone()),
                 };
@@ -676,8 +683,9 @@ impl CredentialStore for McpCredentialStore {
                 server_address,
                 dpop_key,
                 client_secret,
-                owner_client_binding,
+                owner_client,
                 authorization_server_metadata_url,
+                ..
             } => {
                 if self.server.generation.load(Ordering::Acquire) != since.0 {
                     return Err(AuthError::CredentialStoreError(
@@ -690,7 +698,7 @@ impl CredentialStore for McpCredentialStore {
                     credentials,
                     dpop_key: dpop_key.clone(),
                     client_secret: client_secret.clone(),
-                    owner_client_binding: owner_client_binding.clone(),
+                    owner_client: owner_client.clone(),
                     authorization_server_metadata_url: authorization_server_metadata_url.clone(),
                 }
             }
@@ -770,7 +778,10 @@ impl fmt::Debug for HeldSignIn {
             .field("credentials", &self.credentials)
             .field("dpop_key", &self.dpop_key)
             .field("client_secret", &self.client_secret)
-            .field("owner_client_binding", &self.owner_client_binding)
+            .field(
+                "owner_client",
+                &self.owner_client.as_ref().map(|owner| &owner.binding),
+            )
             .field(
                 "has_authorization_server_metadata_url",
                 &self.authorization_server_metadata_url.is_some(),

@@ -33,8 +33,10 @@ use std::sync::{Arc, Mutex, Weak};
 use futures::future::BoxFuture;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
@@ -517,11 +519,13 @@ impl OwedSignOuts {
     // no longer reads, counted in flight until the answered hold drops.
     async fn owe(
         &self,
-        binding: &McpServerBindingRef,
+        declaration: &McpServerDeclaration,
+        accounts: Option<&[ProviderAccountId]>,
     ) -> Result<McpRemovalSignOutHold, McpRefusal> {
+        let binding = &declaration.binding;
         let declared = self
             .targets
-            .read_declared_address(binding)
+            .read_declared_address(declaration, accounts)
             .await
             .map_err(|error| {
                 tracing::warn!(
@@ -747,9 +751,10 @@ impl OwedSignOuts {
 impl McpRemovalSignOut for OwedSignOuts {
     fn owe_sign_out<'a>(
         &'a self,
-        binding: &'a McpServerBindingRef,
+        declaration: &'a McpServerDeclaration,
+        accounts: Option<&'a [ProviderAccountId]>,
     ) -> BoxFuture<'a, Result<McpRemovalSignOutHold, McpRefusal>> {
-        Box::pin(self.owe(binding))
+        Box::pin(self.owe(declaration, accounts))
     }
 
     fn settle_owed_sign_outs(&self) -> BoxFuture<'_, ()> {

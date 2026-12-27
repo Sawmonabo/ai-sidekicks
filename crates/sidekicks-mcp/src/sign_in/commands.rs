@@ -77,7 +77,7 @@ impl McpSignInCommands {
                         .targets
                         .read(&binding, request.idempotency_key().clone())
                         .await?;
-                    let authorization_url = if read.is_native {
+                    let authorization_url = if read.target.source.native {
                         self.sign_ins
                             .launch_native(&read.target, &read.provider_accounts)
                             .await?
@@ -122,7 +122,7 @@ impl McpSignInCommands {
                 &binding,
                 || async {
                     let driver = self.sign_ins.providers.lookup(binding.provider())?;
-                    let (declaration, _, mut accounts) =
+                    let (declaration, candidates, mut accounts) =
                         self.targets.find_declaration(&binding).await?;
                     if declaration.native_signed_in.is_some() {
                         let account = accounts.remove(binding.provider());
@@ -145,7 +145,7 @@ impl McpSignInCommands {
                     } else {
                         let address = self
                             .targets
-                            .read_sign_out_address(&declaration, &accounts)
+                            .read_sign_out_address(&declaration, &candidates, &accounts)
                             .await?;
                         let digest = self
                             .owed
@@ -187,7 +187,7 @@ impl McpSignInCommands {
         };
         if let Err(error) = self
             .owed
-            .note_declared(&target.binding, &server.address)
+            .note_declared(&target.source.binding, &server.address)
             .await
         {
             tracing::warn!(

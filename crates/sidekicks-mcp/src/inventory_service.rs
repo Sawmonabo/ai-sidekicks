@@ -474,7 +474,7 @@ impl McpInventoryService {
     pub(crate) async fn read_every_declaration(
         &self,
         extra_roots: &[PlacedPath],
-    ) -> Result<Vec<(ProviderId, Vec<McpServerDeclaration>)>, McpInventoryError> {
+    ) -> Result<Vec<(ProviderId, McpProviderDeclarations)>, McpInventoryError> {
         let mut context = self.read_context().await?;
         context.extra_roots = extra_roots.to_vec();
         let mut declarations = Vec::new();
@@ -495,9 +495,14 @@ impl McpInventoryService {
             }
             declarations.push((
                 provider.clone(),
-                rows.into_iter()
-                    .map(|(_key, row)| row.declaration)
-                    .collect(),
+                McpProviderDeclarations {
+                    accounts: provider_account_ids(provider, &context)?,
+                    declarations: rows
+                        .into_iter()
+                        .map(|(_key, row)| row.declaration)
+                        .collect(),
+                    unread,
+                },
             ));
         }
         Ok(declarations)
@@ -682,8 +687,9 @@ impl McpInventoryService {
         let signed_in = if let Some((targets, custody)) = self.sign_ins.get()
             && let (Some(targets), Some(custody)) = (targets.upgrade(), custody.upgrade())
         {
+            let accounts = provider_account_ids(provider, context)?;
             targets
-                .signed_in_bindings(&custody, provider, driver, &rows)
+                .signed_in_bindings(&custody, provider, driver, &rows, &accounts, &unread)
                 .await
                 .map_err(McpInventoryError::SignIns)?
         } else {
@@ -756,6 +762,24 @@ impl McpInventoryContext {
             .cloned()
             .collect()
     }
+}
+
+/// No configured account is different from a failed policy read on every account.
+pub(crate) fn readable_accounts(
+    accounts: &[ProviderAccountId],
+    unread: &McpUnreadConfig,
+) -> Option<Vec<ProviderAccountId>> {
+    let allowed: Vec<_> = accounts
+        .iter()
+        .filter(|id| {
+            !unread
+                .accounts
+                .iter()
+                .any(|failed| &failed.provider_account_id == *id)
+        })
+        .cloned()
+        .collect();
+    (accounts.is_empty() || !allowed.is_empty()).then_some(allowed)
 }
 
 // The ids of `provider`'s stored accounts in `context`. Fails with `AccountId` where one's id is

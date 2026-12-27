@@ -384,11 +384,27 @@ pub(crate) async fn read_claude_credential_file<Stored: DeserializeOwned>(
     let Some(folder) = claude_credential_folder(environment) else {
         return Ok(None);
     };
-    let Some(bytes) = tokio::fs::read(folder.join(CLAUDE_CREDENTIALS_FILE))
-        .await
-        .map(Zeroizing::new)
-        .none_if_missing()
-        .map_err(ClaudeCredentialReadError::File)?
+    read_credentials_in(&folder).await
+}
+
+/// Read one file from the selected installation only. A guest never falls back to the
+/// host keychain. Keep the same bound and held-file checks as other private profile input.
+pub(crate) async fn read_credentials_in<Stored: DeserializeOwned>(
+    folder: &std::path::Path,
+) -> Result<Option<Stored>, ClaudeCredentialReadError> {
+    let Some(bytes) = sidekicks_std::file::bounded_read::read_within_ceiling(
+        &folder.join(CLAUDE_CREDENTIALS_FILE),
+        |path| {
+            crate::session::settings_file::read_setup_file(
+                path,
+                crate::session::settings_file::SetupFile::Isolated,
+            )
+        },
+    )
+    .await
+    .map(Zeroizing::new)
+    .none_if_missing()
+    .map_err(ClaudeCredentialReadError::File)?
     else {
         return Ok(None);
     };
@@ -464,7 +480,14 @@ fn read_handed_token_scopes(environment: &[(String, String)]) -> Vec<String> {
 /// where named, the default home where it is named empty, else the config home, in NFC. `None`
 /// where no home is known at all.
 pub(crate) fn claude_credential_folder(environment: &[(String, String)]) -> Option<PathBuf> {
-    let rules = PathRules::NATIVE;
+    credential_folder(environment, PathRules::NATIVE)
+}
+
+/// Resolve the original disk's private credential location using that disk's path rules.
+pub(crate) fn credential_folder(
+    environment: &[(String, String)],
+    rules: PathRules,
+) -> Option<PathBuf> {
     let folder = match rules.environment_value(environment, SECURE_STORAGE_FOLDER_VARIABLE) {
         Some("") => claude_home_places(environment, rules)?.config_folder,
         Some(folder) => PathBuf::from(folder),

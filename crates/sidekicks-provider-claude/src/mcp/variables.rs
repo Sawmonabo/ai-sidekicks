@@ -318,11 +318,17 @@ pub(super) fn expand_entry_variables(
     }
 }
 
-/// A remote server's `url` with each `${VAR}` and `${VAR:-default}` filled from `environment` as
-/// Claude Code fills it before connecting, a covered credential name read as empty whether set or
-/// not; a variable with no value and no default is left as written.
-pub(crate) fn expand_remote_address(url: &str, environment: &[(String, String)]) -> String {
-    expand_variables(url, environment, ValueSink::Remote)
+/// Only endpoint variables may cross into a private sign-in. Never forward credentials
+/// covered by Claude Code, even for an authorized account.
+pub(super) fn sign_in_settings<'a>(
+    text: &'a str,
+    settings: &'a serde_json::Map<String, Value>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    VARIABLE.captures_iter(text).filter_map(move |capture| {
+        let name = capture.get(1)?.as_str();
+        let value = settings.get(name)?.as_str()?;
+        (!is_covered(name, Some(value), ValueSink::Remote)).then_some((name, value))
+    })
 }
 
 /// `entry` with a plugin's placeholders filled in every text it holds, its member names left as
@@ -360,13 +366,14 @@ fn fill_plugin_placeholders(value: &str, plugin: &ClaudePluginPlaceholders) -> S
     }
 }
 
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+        .expect("the variable pattern compiles")
+});
+
 // `value` with each `${VAR}` filled from `environment`'s last setting of `VAR`, a set value, even
 // an empty one, before any default, and each covered name read as empty.
 fn expand_variables(value: &str, environment: &[(String, String)], sink: ValueSink) -> String {
-    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-            .expect("the variable pattern compiles")
-    });
     VARIABLE
         .replace_all(value, |captures: &Captures<'_>| {
             let name = &captures[1];

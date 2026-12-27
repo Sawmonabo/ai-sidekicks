@@ -17,7 +17,6 @@ use super::ClaudeSignInError;
 use crate::account::credentials::{
     ClaudeSignInReader, ClaudeStoredCredentials, read_claude_credential_file,
 };
-use crate::mcp::variables::expand_remote_address;
 
 /// One saved MCP sign-in as Claude Code writes it in its stored credentials, each member read
 /// leniently, since a stub for another server may lack any of them. It derives no `Debug`, since
@@ -83,11 +82,12 @@ fn is_held(secret: &SecretString) -> bool {
 pub(super) async fn read_saved_sign_in(
     credentials: &ClaudeSignInReader,
     environment: &[(String, String)],
+    declared: &str,
     name: &McpServerName,
     address: &McpServerAddress,
 ) -> Result<ClaudeSavedSignInReading, ClaudeSignInError> {
     let from_file = match read_claude_credential_file(environment).await {
-        Ok(Some(stored)) => read_claude_saved_sign_in(stored, environment, name, address),
+        Ok(Some(stored)) => read_claude_saved_sign_in(stored, declared, name, address),
         Ok(None) => Err(ClaudeSignInError::NoSavedSignIn),
         Err(error) => Err(ClaudeSignInError::CredentialsUnreadable(error)),
     };
@@ -95,7 +95,7 @@ pub(super) async fn read_saved_sign_in(
         return from_file;
     }
     let from_keychain = match credentials.read_keychain_record(environment).await {
-        Ok(Some(stored)) => read_claude_saved_sign_in(stored, environment, name, address),
+        Ok(Some(stored)) => read_claude_saved_sign_in(stored, declared, name, address),
         // Nothing in the keychain to read or remove: the file's outcome stands.
         Ok(None) => return from_file,
         Err(error) => Err(ClaudeSignInError::CredentialsUnreadable(error)),
@@ -120,14 +120,13 @@ pub(super) async fn read_saved_sign_in(
 }
 
 /// The sign-in `stored` holds for the server `name` at `address`, matched by the saved name and
-/// address, never by Claude Code's key, whose hash Claude Code computes; a saved address that does
-/// not name the server as written is read again with its variables filled from `environment`, the
-/// sign-in process's own, as an address saved as the entry declares it. The expiry Claude Code
+/// the effective address or the exact template of the declaration Claude Code just
+/// confirmed. No local variable substitution is trusted here. The expiry Claude Code
 /// keeps in milliseconds since the epoch, the scopes as one space-separated text. Fails with
 /// `NoSavedSignIn` when none with an access token matches.
 pub(super) fn read_claude_saved_sign_in(
     stored: ClaudeStoredCredentials,
-    environment: &[(String, String)],
+    declared: &str,
     name: &McpServerName,
     address: &McpServerAddress,
 ) -> Result<ClaudeSavedSignInReading, ClaudeSignInError> {
@@ -137,8 +136,7 @@ pub(super) fn read_claude_saved_sign_in(
         .find_map(|mut sign_in| {
             let is_match = sign_in.server_name.as_deref() == Some(name.as_str())
                 && sign_in.server_url.as_deref().is_some_and(|url| {
-                    names_server_at(url, address)
-                        || names_server_at(&expand_remote_address(url, environment), address)
+                    names_server_at(url, address) || (declared.contains("${") && url == declared)
                 });
             let access_token = sign_in.access_token.take().filter(is_held)?;
             is_match.then_some((sign_in, access_token))
@@ -176,6 +174,13 @@ pub(super) fn complete_client(
     configured_client_id: Option<String>,
 ) -> Result<ProviderSignInTakeover, ClaudeSignInError> {
     let mut takeover = saved.takeover;
+    if saved.has_client_id
+        && configured_client_id
+            .as_ref()
+            .is_some_and(|id| id != &takeover.client_id)
+    {
+        return Err(ClaudeSignInError::NoClient);
+    }
     if !saved.has_client_id {
         takeover.client_id = configured_client_id.ok_or(ClaudeSignInError::NoClient)?;
     }

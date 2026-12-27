@@ -38,7 +38,6 @@ use rmcp::transport::auth::{
 use secrecy::ExposeSecret as _;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::web_address::WebAddress;
@@ -128,8 +127,9 @@ pub(super) enum ProviderFlowsTried {
 // ends it, kept by the service under its id.
 struct RunningFlow {
     is_native: bool,
-    binding: McpServerBindingRef,
-    address: McpServerAddress,
+    review: crate::sign_in::server::authority::SignInReview,
+    issuer: Option<String>,
+    metadata_address: Option<Url>,
     digest: ServerAddressDigest,
     provider: ProviderId,
     // The `client_id` the server's owner issued, where the entry names one.
@@ -142,6 +142,7 @@ struct RunningFlow {
 // The owner of a provider flow's receiver: it hands the browser's first return to the driver and
 // shows the browser the flow's outcome.
 struct BrowserReturnForward {
+    review: crate::sign_in::server::authority::SignInReview,
     browser_return: Mutex<Option<oneshot::Sender<Url>>>,
     outcome: watch::Receiver<Option<bool>>,
     // The receiver, kept once a return was handed on until it has served its result page:
@@ -178,11 +179,11 @@ impl SignInService {
         accounts: &ProviderAccounts,
     ) -> Result<WebAddress, SignInLaunchError> {
         let unsupported = || McpRefusal::ServerSignInUnsupported {
-            binding: Box::new(target.binding.clone()),
+            binding: Box::new(target.source.binding.clone()),
             reason: McpServerSignInUnsupportedReason::NoProviderFlow,
         };
         let account = accounts
-            .get(target.binding.provider())
+            .get(target.source.binding.provider())
             .ok_or_else(unsupported)?;
         let server = super::service::addressed_server(target).ok_or_else(unsupported)?;
         let signed = self.custody.signed_in_servers();
@@ -197,24 +198,24 @@ impl SignInService {
                 && super::server::requires_proof(&self.custody, &digest, &server.address)
                     .await
                     .map_err(|source| McpRefusal::ServerSignInFailed {
-                        binding: Box::new(target.binding.clone()),
+                        binding: Box::new(target.source.binding.clone()),
                         source: Box::new(source),
                     })?
             {
                 return Err(McpRefusal::ServerSignInUnsupported {
-                    binding: Box::new(target.binding.clone()),
+                    binding: Box::new(target.source.binding.clone()),
                     reason: McpServerSignInUnsupportedReason::ProofOfPossessionRequired,
                 }
                 .into());
             }
         }
-        let digest = native_flow_key(&target.binding, account);
+        let digest = native_flow_key(&target.source.binding, account);
         let press = self.begin_press(target, server, &digest).await;
         match self.run_provider_flow(&press, None, accounts, true).await? {
             ProviderFlowStart::Opened(url) => Ok(url),
             ProviderFlowStart::NoneAdmits {
                 failure: Some(error),
-            } => Err(error.into_launch_error(&target.binding)),
+            } => Err(error.into_launch_error(&target.source.binding)),
             ProviderFlowStart::NoneAdmits { failure: None } => Err(unsupported().into()),
         }
     }
@@ -249,13 +250,13 @@ impl SignInService {
         let digest = press.digest;
         let failed =
             |source: Box<dyn std::error::Error + Send + Sync>| McpRefusal::ServerSignInFailed {
-                binding: Box::new(target.binding.clone()),
+                binding: Box::new(target.source.binding.clone()),
                 source,
             };
         let stop = self.revocations.token().child_token();
         self.keep_provider_flow(press, stop.clone().drop_guard())
             .map_err(|error| failed(Box::new(error)))?;
-        let binding_provider = McpBindingKey::of(&target.binding).provider;
+        let binding_provider = McpBindingKey::of(&target.source.binding).provider;
         let mut candidates: Vec<(ProviderId, Arc<dyn ProviderDriver>)> = self
             .providers
             .drivers()
@@ -275,7 +276,10 @@ impl SignInService {
         // The daemon's receiver, bound for the first driver whose flow can return to it.
         let mut listener: Option<RedirectListener> = None;
         for (provider, driver) in candidates {
-            if is_native && provider != binding_provider {
+            let same_provider = provider == binding_provider;
+            let owner = server.owner_client.as_ref();
+            if !same_provider && (is_native || owner.is_some_and(|owner| owner.client_id.is_some()))
+            {
                 continue;
             }
             let Some(provider_account_id) = provider_accounts.get(&provider) else {
@@ -317,11 +321,17 @@ impl SignInService {
             let (authorization_url, opened) = oneshot::channel();
             let request = ProviderSignInTakeoverRequest {
                 provider_account_id: provider_account_id.clone(),
-                binding: target.binding.clone(),
+                binding: target.source.binding.clone(),
                 root_folder: target.root_folder.clone(),
                 server_address: server.address.clone(),
                 every_project_rows: target.every_project_rows.clone(),
                 project_rows: target.project_rows.clone(),
+                owner_client_id: owner.and_then(|owner| owner.client_id.clone()),
+                profile: if same_provider {
+                    target.source.profile.clone()
+                } else {
+                    None
+                },
                 owner_client_secret: server
                     .owner_client
                     .as_ref()
@@ -361,14 +371,22 @@ impl SignInService {
                     drop(listener);
                     self.end_provider_flow(digest, press.generation);
                     return Err(McpRefusal::ServerSignInUnsupported {
-                        binding: Box::new(target.binding.clone()),
+                        binding: Box::new(target.source.binding.clone()),
                         reason: McpServerSignInUnsupportedReason::UnusableMetadata,
                     });
                 };
+                if press.review.check().await.is_err()
+                    || stop.is_cancelled()
+                    || self.custody.generation(digest) != press.generation
+                {
+                    self.end_provider_flow(digest, press.generation);
+                    return Err(failed(Box::new(LaunchEnded)));
+                }
                 let running = RunningFlow {
                     is_native,
-                    binding: target.binding.clone(),
-                    address: server.address.clone(),
+                    review: press.review.clone(),
+                    issuer: press.issuer.clone(),
+                    metadata_address: press.metadata_address.clone(),
                     digest: digest.clone(),
                     provider,
                     owner_client_id: server
@@ -420,7 +438,7 @@ impl SignInService {
         provider_accounts: &ProviderAccounts,
         tried: &mut ProviderFlowsTried,
     ) -> ControlFlow<Result<WebAddress, SignInLaunchError>, OAuthClientConfig> {
-        let binding = Box::new(press.target.binding.clone());
+        let binding = Box::new(press.target.source.binding.clone());
         let (admitted_provider, refusal_if_none_admits) = match client {
             SignInClient::OwnClient(own_client) => return ControlFlow::Continue(own_client),
             SignInClient::Unsupported { reason } => {
@@ -482,6 +500,7 @@ impl SignInService {
         let (browser_return, listener) = daemon_receiver.unzip();
         let (outcome, outcome_watch) = watch::channel(None);
         let forward = Arc::new(BrowserReturnForward {
+            review: running.review.clone(),
             browser_return: Mutex::new(browser_return),
             outcome: outcome_watch,
             parked: Mutex::new(None),
@@ -540,7 +559,12 @@ impl SignInService {
             Ok(Some(Ok(ProviderCredentialDestination::Custody(takeover)))) => {
                 self.keep_takeover(running, *takeover).await
             }
-            Ok(Some(Ok(ProviderCredentialDestination::Native))) => None,
+            Ok(Some(Ok(ProviderCredentialDestination::Native))) => running
+                .review
+                .check()
+                .await
+                .err()
+                .map(|_| SignInFailureReason::SignInNotSaved),
             Ok(Some(Err(error))) => {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
@@ -575,7 +599,7 @@ impl SignInService {
         }
         if let Err(error) = append_sign_in_completed(
             &self.events,
-            &running.binding,
+            &running.review.source.binding,
             &running.client_idempotency_key,
             failure,
         )
@@ -621,19 +645,29 @@ impl SignInService {
         takeover: ProviderSignInTakeover,
     ) -> Option<SignInFailureReason> {
         let is_owner_client = running.owner_client_id.as_deref() == Some(&takeover.client_id);
+        if (running.owner_client_id.is_some() && !is_owner_client)
+            || !crate::sign_in::authorizer::issuer_matches(
+                running.issuer.as_deref(),
+                takeover.issuer.as_deref(),
+            )
+        {
+            return Some(SignInFailureReason::SignInNotSaved);
+        }
         let saved = self
             .custody
             .attempt_credential_store(
                 &running.digest,
-                &running.address,
+                &running.review.address,
                 running.generation,
                 None,
                 takeover.client_secret.clone(),
             )
-            .signing_in_as_owner_client(is_owner_client.then_some(&running.binding))
+            .recording_metadata_address(running.metadata_address.as_ref())
+            .for_attempt(running.review.clone(), is_owner_client)
             .save(stored_credentials(takeover, SystemTime::now()))
             .await;
-        if self.owns_flow(running)
+        if saved.is_ok()
+            && self.owns_flow(running)
             && let Err(error) = self
                 .admitted_clients
                 .record_admitted_provider(&running.digest, &running.provider)
@@ -716,7 +750,9 @@ impl RedirectCallbackOwner for BrowserReturnForward {
             let Some(browser_return) = lock(&self.browser_return).take() else {
                 return CallbackAnswer::Reject;
             };
-            if browser_return.send(callback.return_url).is_err() {
+            if self.review.check().await.is_err()
+                || browser_return.send(callback.return_url).is_err()
+            {
                 return CallbackAnswer::Page(ResultPage::NotFinished);
             }
             let mut outcome = self.outcome.clone();

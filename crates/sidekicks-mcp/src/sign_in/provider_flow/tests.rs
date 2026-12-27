@@ -178,12 +178,10 @@ fn provider_target(
     provider: &ProviderId,
     server: &FakeAuthorizationServer,
 ) -> (SignInTarget, ProviderAccounts) {
-    let target = SignInTarget {
-        binding: McpServerBindingRef::User {
-            provider: provider.clone(),
-            server_name: server_name(),
-        },
-        ..addressed_target(&server.base)
+    let mut target = addressed_target(&server.base);
+    target.source.binding = McpServerBindingRef::User {
+        provider: provider.clone(),
+        server_name: server_name(),
     };
     let accounts = harness
         .service

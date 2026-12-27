@@ -20,7 +20,7 @@
 //!   not read revokes nothing, since the sign-in is already forgotten and no other address is
 //!   known to name its authorization server.
 //! - A sign-in made as the client the server's owner issued keeps no secret: the revocation reads
-//!   it again where the binding's provider keeps it, before the call's bound starts, so a
+//!   it again where the binding's provider keeps it, under the call bound, so a
 //!   revocation after the entry's removal, which leaves no secret to read, is logged unsent.
 
 use std::sync::Arc;
@@ -31,7 +31,6 @@ use reqwest::{Method, StatusCode, Url};
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, OAuthHttpClient,
 };
-use secrecy::SecretString;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_ipc::registry::HandlerError;
@@ -65,6 +64,9 @@ pub(in crate::sign_in) enum RevocationError {
     /// The metadata at the address the sign-in recorded could not be read.
     #[error("the MCP server's authorization metadata could not be read at its recorded address")]
     RecordedMetadata(#[source] NamedMetadataError),
+    /// The server no longer reports the issuer that granted this token.
+    #[error("the issuer of this MCP sign-in changed")]
+    IssuerChanged,
     /// The recorded metadata address is not a web address.
     #[error("the MCP server's recorded metadata address is not a web address")]
     RecordedAddress(#[source] url::ParseError),
@@ -145,17 +147,15 @@ pub(crate) fn revoke_on_task(
 ) {
     tokio::spawn(async move {
         let revocation = async {
-            let owner_secret = match &held.owner_client_binding {
-                Some(binding) => owner_client_secrets
-                    .read_owner_client_secret(binding)
-                    .await
-                    .map_err(RevocationError::OwnerClientSecret)?,
-                None => None,
-            };
-            let client_secret = owner_secret.as_ref().or(held.client_secret.as_ref());
             tokio::time::timeout(
                 CALL_TIMEOUT,
-                revoke(client, &address, &held, client_secret, metadata),
+                revoke(
+                    client,
+                    &address,
+                    &held,
+                    owner_client_secrets.as_ref(),
+                    metadata,
+                ),
             )
             .await
             .map_err(|_elapsed| RevocationError::TimedOut)?
@@ -213,7 +213,7 @@ async fn revoke(
     client: Arc<ServerOAuthHttpClient>,
     address: &McpServerAddress,
     held: &HeldSignIn,
-    client_secret: Option<&SecretString>,
+    reads: &dyn OwnerClientSecretReads,
     metadata: Option<AuthorizationMetadata>,
 ) -> Result<(), RevocationError> {
     let Some(refresh_token) = held
@@ -236,6 +236,20 @@ async fn revoke(
         return Ok(());
     };
     let endpoint = Url::parse(endpoint).map_err(RevocationError::Endpoint)?;
+    if !crate::sign_in::authorizer::issuer_matches(
+        held.credentials.issuer.as_deref(),
+        metadata.issuer.as_deref(),
+    ) {
+        return Err(RevocationError::IssuerChanged);
+    }
+    let owner_secret = match &held.owner_client {
+        Some(source) => reads
+            .review(source, address, Some(&held.credentials.client_id))
+            .await
+            .map_err(RevocationError::OwnerClientSecret)?,
+        None => None,
+    };
+    let client_secret = owner_secret.as_ref().or(held.client_secret.as_ref());
     client.set_dpop_key(held.dpop_key.clone());
     let mut body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("token", refresh_token.secret())
@@ -442,7 +456,7 @@ pub(crate) mod tests {
 
         let signed_out = harness
             .service
-            .sign_out(&addressed_target(&server.base).binding, &digest)
+            .sign_out(&addressed_target(&server.base).source.binding, &digest)
             .await;
 
         assert!(signed_out.is_ok(), "the sign-out completes");

@@ -24,19 +24,17 @@ use sha2::Digest as _;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_platforms::{LeftoverSweep, PathRules, Spawner, replace_file_atomically};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::sign_in::McpServerAddressRead;
 use sidekicks_provider::driver::saved_secret::read_optional_secret;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use zeroize::Zeroizing;
 
-use super::{ClaudeMcpSignInSources, read_sign_in_entry};
+use super::ClaudeMcpSignInSources;
 use crate::account::credentials::{
-    CLAUDE_CREDENTIALS_FILE, ClaudeCredentialReadError, ClaudeSignInReader,
-    ClaudeStoredClientSecrets, claude_credential_folder, read_claude_credential_file,
+    CLAUDE_CREDENTIALS_FILE, ClaudeCredentialReadError, ClaudeStoredClientSecrets,
+    claude_credential_folder, credential_folder, read_claude_credential_file, read_credentials_in,
 };
-use crate::mcp::config::{ClaudeServerEntryReader, HEADERS_MEMBER, OAUTH_MEMBER, URL_MEMBER};
+use crate::mcp::config::{HEADERS_MEMBER, OAUTH_MEMBER, URL_MEMBER};
 use crate::mcp::organization::MANAGED_MCP_SERVERS_SETTING;
-use crate::mcp::variables::expand_remote_address;
 use crate::session::settings_file::{find_claude_setting, read_claude_managed_settings};
 use crate::spawn::environment::claude_home_places;
 
@@ -109,28 +107,24 @@ struct HelperOutput {
     client_secret: Option<SecretString>,
 }
 
-/// Reads the secret of the client the server's owner issued for `request`'s entry, the entry read
-/// as a sign-in reads it from `sources`, with `environment` the person's own as a Claude Code
-/// process fills an entry from: an organization's helper is run there with `spawner` in the
-/// environment's home, else the daemon's, and the credentials are read from the folder it names,
-/// else the keychain item `credentials` reads for it. `None` where the entry names no client id or
-/// no secret is kept for it. Fails as the entry's read does, as the credentials cannot be read and
-/// as the helper fails.
-pub(crate) async fn read_claude_owner_client_secret(
+// Never copy a helper or plaintext secret into an injected server entry. A client
+// issued by the owner gets its secret only through the isolated credential file.
+pub(super) fn remove_secret_sources(entry: &mut Map<String, Value>) {
+    entry.remove(crate::mcp::config::HEADERS_HELPER_MEMBER);
+    if let Some(oauth) = entry.get_mut(OAUTH_MEMBER).and_then(Value::as_object_mut) {
+        oauth.remove(CLIENT_SECRET_HELPER_MEMBER);
+        oauth.remove(CLIENT_SECRET_MEMBER);
+    }
+}
+
+/// Read the selected client's secret from the same declaration that supplied the address.
+/// Only a matching administrator entry can authorize a local program.
+pub(super) async fn read_claude_owner_client_secret(
     sources: &ClaudeMcpSignInSources<'_>,
-    credentials: &ClaudeSignInReader,
-    spawner: &Spawner,
-    request: &McpServerAddressRead,
-    environment: &[(String, String)],
+    binding: &McpServerBindingRef,
+    entry: &Map<String, Value>,
+    effective: &Map<String, Value>,
 ) -> Result<Option<SecretString>, DriverError> {
-    let mut entries = ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home);
-    let entry = read_sign_in_entry(
-        sources,
-        &mut entries,
-        &request.binding,
-        request.provider_account_id.as_ref(),
-    )
-    .await?;
     let Some(oauth) = entry.get(OAUTH_MEMBER).and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -139,23 +133,35 @@ pub(crate) async fn read_claude_owner_client_secret(
     }
     // Only the organization's managed entries carry a secret or its helper; a person's file that
     // names either is never run or sent, as Claude Code's own schema for it holds neither.
-    if matches!(request.binding, McpServerBindingRef::Managed { .. }) {
+    if matches!(binding, McpServerBindingRef::Managed { .. }) {
         if let Some(helper) = non_empty_text(oauth, CLIENT_SECRET_HELPER_MEMBER) {
-            if !is_administrators_helper(sources, &request.binding, helper).await {
+            if !is_administrators_helper(sources, binding, entry).await {
                 return Err(ClaudeOwnerSecretError::HelperWithoutConsent.into());
             }
-            let folder = claude_home_places(environment, PathRules::NATIVE)
+            let mut environment = sources.driver.sources.environment_without_home(&[], &[])?;
+            sidekicks_provider::spawn_environment::remove_environment_names(
+                &mut environment,
+                &crate::spawn::environment::CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES,
+                PathRules::NATIVE,
+            );
+            let folder = claude_home_places(&environment, PathRules::NATIVE)
                 .map(|places| places.config_file_folder);
             return Ok(Some(
-                run_client_secret_helper(spawner, Path::new(helper), environment, folder).await?,
+                run_client_secret_helper(
+                    &sources.driver.sources.spawner,
+                    Path::new(helper),
+                    &environment,
+                    folder,
+                )
+                .await?,
             ));
         }
         if let Some(secret) = non_empty_text(oauth, CLIENT_SECRET_MEMBER) {
             return Ok(Some(SecretString::from(secret)));
         }
     }
-    let keys = claude_server_keys(request.binding.server_name(), &entry, environment);
-    Ok(read_stored_client_secret(credentials, environment, &keys).await?)
+    let keys = claude_server_keys(binding.server_name(), entry, effective);
+    Ok(read_stored_client_secret(sources, &keys).await?)
 }
 
 /// Writes `client_secret` into the credentials file of the Claude Code process started in
@@ -167,13 +173,14 @@ pub(crate) async fn read_claude_owner_client_secret(
 pub(crate) async fn write_claude_owner_client_secret(
     name: &McpServerName,
     entry: &Map<String, Value>,
+    effective: &Map<String, Value>,
     environment: &[(String, String)],
     client_secret: &SecretString,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let file = claude_credential_folder(environment)
         .expect("a sign-in's environment names its own config folder")
         .join(CLAUDE_CREDENTIALS_FILE);
-    let keys = claude_server_keys(name, entry, environment);
+    let keys = claude_server_keys(name, entry, effective);
     let stored = WrittenClientSecrets {
         mcp_oauth_client_config: keys
             .iter()
@@ -200,96 +207,69 @@ impl From<ClaudeOwnerSecretError> for DriverError {
 }
 
 // The keys Claude Code may file the server `name` declared by `entry` under: the entry as Claude
-// Code connects to it, its variables filled from `environment`, then as written, which a server
+// Code reports it with variables filled, then as written, which a server
 // added from JSON keeps.
 fn claude_server_keys(
     name: &McpServerName,
     entry: &Map<String, Value>,
-    environment: &[(String, String)],
+    effective: &Map<String, Value>,
 ) -> Vec<String> {
-    let mut keys = vec![claude_server_key(name, entry, Some(environment))];
-    let as_written = claude_server_key(name, entry, None);
+    let mut keys = vec![claude_server_key(name, effective)];
+    let as_written = claude_server_key(name, entry);
     if !keys.contains(&as_written) {
         keys.push(as_written);
     }
     keys
 }
 
-// Whether `helper`, named by `binding`'s entry, is the administrator's own: the entry is the one
-// the administrator's MCP file on this computer declares, or a `managedMcpServers` entry of one of
-// the administrator's managed settings files there names the same helper, which no remote delivery
-// writes. A managed settings file that cannot be read names none.
+// A remotely delivered name or helper string is insufficient. Match the declaration
+// including the endpoint and the owner client before invoking the local helper.
 async fn is_administrators_helper(
     sources: &ClaudeMcpSignInSources<'_>,
     binding: &McpServerBindingRef,
-    helper: &str,
+    entry: &Map<String, Value>,
 ) -> bool {
-    if is_in_administrator_file(sources, binding) {
+    if sources.guest.is_some() {
+        return false;
+    }
+    let name = binding.server_name().as_str();
+    if sources
+        .managed_mcp_servers
+        .as_ref()
+        .and_then(|servers| servers.get(name))
+        .and_then(Value::as_object)
+        == Some(entry)
+    {
         return true;
     }
     let Some(folder) = &sources.administrator_settings_folder else {
         return false;
     };
-    let helper_path = [
-        MANAGED_MCP_SERVERS_SETTING,
-        binding.server_name().as_str(),
-        OAUTH_MEMBER,
-        CLIENT_SECRET_HELPER_MEMBER,
-    ];
     read_claude_managed_settings(folder)
         .await
         .files
         .iter()
-        .any(|(_file, settings)| {
-            find_claude_setting(settings, &helper_path).and_then(Value::as_str) == Some(helper)
+        .any(|(_, settings)| {
+            find_claude_setting(settings, &[MANAGED_MCP_SERVERS_SETTING, name])
+                .and_then(Value::as_object)
+                == Some(entry)
         })
-}
-
-// Whether `binding`'s entry is the one the administrator's MCP file on this computer declares,
-// as the entry's read takes it before any `managedMcpServers` entry.
-fn is_in_administrator_file(
-    sources: &ClaudeMcpSignInSources<'_>,
-    binding: &McpServerBindingRef,
-) -> bool {
-    sources
-        .managed_mcp_servers
-        .as_ref()
-        .and_then(|servers| servers.get(binding.server_name().as_str()))
-        .is_some_and(Value::is_object)
 }
 
 // The key Claude Code files a server's sign-in and its kept client secret under:
 // `<name>|<the first 16 hex digits of the SHA-256 of the entry's type, url and headers>`, the
 // three written as one compact JSON object in that order, the headers `{}` where the entry has
-// none, and the url and each header filled from `environment`, where one is given, as Claude Code
-// fills them before it connects.
-fn claude_server_key(
-    name: &McpServerName,
-    entry: &Map<String, Value>,
-    environment: Option<&[(String, String)]>,
-) -> String {
-    let fill = |value: &Value| {
-        if let (Some(text), Some(environment)) = (value.as_str(), environment) {
-            Value::String(expand_remote_address(text, environment))
-        } else {
-            value.clone()
-        }
-    };
+// none. Only Claude Code supplies effective values.
+fn claude_server_key(name: &McpServerName, entry: &Map<String, Value>) -> String {
     let mut hashed = Map::new();
     // An absent member is left out, as a JSON text of an undefined member is.
     if let Some(transport) = entry.get(TYPE_MEMBER) {
         hashed.insert(TYPE_MEMBER.to_owned(), transport.clone());
     }
     if let Some(url) = entry.get(URL_MEMBER) {
-        hashed.insert(URL_MEMBER.to_owned(), fill(url));
+        hashed.insert(URL_MEMBER.to_owned(), url.clone());
     }
     let headers = match entry.get(HEADERS_MEMBER) {
-        Some(Value::Object(headers)) => Value::Object(
-            headers
-                .iter()
-                .map(|(header, value)| (header.clone(), fill(value)))
-                .collect(),
-        ),
         Some(other) if !other.is_null() => other.clone(),
         Some(_) | None => Value::Object(Map::new()),
     };
@@ -303,8 +283,7 @@ fn claude_server_key(
 // its folder's file, else the keychain item named for that folder, as the sign-in reads Claude
 // Code's saved sign-ins.
 async fn read_stored_client_secret(
-    credentials: &ClaudeSignInReader,
-    environment: &[(String, String)],
+    sources: &ClaudeMcpSignInSources<'_>,
     keys: &[String],
 ) -> Result<Option<SecretString>, ClaudeOwnerSecretError> {
     let secret_in = |mut stored: ClaudeStoredClientSecrets| {
@@ -316,6 +295,16 @@ async fn read_stored_client_secret(
                 .filter(|secret| !secret.expose_secret().is_empty())
         })
     };
+    if let Some(guest) = &sources.guest {
+        let Some(folder) = credential_folder(&guest.environment, PathRules::Posix) else {
+            return Ok(None);
+        };
+        return Ok(read_credentials_in(&guest.host_path(&folder))
+            .await
+            .map_err(ClaudeOwnerSecretError::Credentials)?
+            .and_then(secret_in));
+    }
+    let environment = &sources.storage_environment;
     if let Some(secret) = read_claude_credential_file(environment)
         .await
         .map_err(ClaudeOwnerSecretError::Credentials)?
@@ -323,7 +312,9 @@ async fn read_stored_client_secret(
     {
         return Ok(Some(secret));
     }
-    Ok(credentials
+    Ok(sources
+        .driver
+        .credentials
         .read_keychain_record(environment)
         .await
         .map_err(ClaudeOwnerSecretError::Credentials)?
@@ -487,24 +478,22 @@ mod tests {
         };
         let mut sources = fixture
             .driver
-            .sign_in_sources_for(None)
+            .sign_in_sources_for(None, None)
             .await
             .expect("the personal profile is readable");
         sources.administrator_settings_folder = administrator_settings.map(ToOwned::to_owned);
-        let environment = fixture
-            .driver
-            .sources
-            .environment_without_home(&[], &[])
-            .expect("the environment is composed");
-
-        let read = read_claude_owner_client_secret(
+        let mut entries =
+            crate::mcp::config::ClaudeServerEntryReader::new(&sources.person, &sources.plugin_home);
+        let entry = super::super::read_sign_in_entry(
             &sources,
-            &fixture.driver.credentials,
-            &fixture.driver.sources.spawner,
-            &request,
-            &environment,
+            &mut entries,
+            &request.binding,
+            request.provider_account_id.as_ref(),
         )
-        .await;
+        .await
+        .expect("the declaration is readable");
+        let read =
+            read_claude_owner_client_secret(&sources, &request.binding, &entry, &entry).await;
 
         match read {
             Err(DriverError::Internal(error)) => error,

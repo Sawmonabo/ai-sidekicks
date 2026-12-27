@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
@@ -42,7 +41,7 @@ use crate::driver::contract::params_and_results::{
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
     McpNativeSignIn, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
-    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
+    McpSignInSelection, ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
@@ -878,16 +877,10 @@ pub trait ProviderDriver:
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>>;
 
     /// Reads the owner secret into memory if configured. Fails if the secret cannot be read.
-    fn read_mcp_owner_client_secret(
-        &self,
-        request: McpServerAddressRead,
-    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>>;
-
-    /// Reads the address, redirect and requested secret. Fails for missing or unreadable entries.
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,
-        is_owner_client_secret_read: bool,
+        selection: McpSignInSelection,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>>;
 
     /// Match the metadata to a run on the conversation that sent the request.

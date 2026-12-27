@@ -19,12 +19,12 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     BEARER_TOKEN_TYPE, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
-    NoPersonServerEntry, ProviderSignInFailure, ProviderSignInTakeover,
-    ProviderSignInTakeoverRequest,
+    McpSignInPurpose, McpSignInSelection, NoPersonServerEntry, ProviderSignInFailure,
+    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::mcp_server::address::names_server_at;
-use sidekicks_provider::driver::mcp_server::read::binding_project;
+use sidekicks_provider::driver::mcp_server::read::{McpServerSignInSettings, binding_project};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::saved_secret::{read_optional_secret, read_secret};
 use sidekicks_provider::wsl::GuestHome;
@@ -42,7 +42,9 @@ use crate::app_server_protocol::{
 };
 use crate::config_read::read_codex_config;
 use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
-use crate::mcp::config::server_entry::{URL_MEMBER, owner_client_id, read_owner_client_secret};
+use crate::mcp::config::server_entry::{
+    URL_MEMBER, owner_client_id, read_codex_server_entry, read_owner_client_secret,
+};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
@@ -187,16 +189,25 @@ pub(crate) async fn sign_in_with_codex_client(
         .read(&request.binding, request.root_folder.as_deref())
         .await?
         .filter(|entry| {
-            entry
-                .get(URL_MEMBER)
-                .and_then(Value::as_str)
-                .is_some_and(|url| names_server_at(url, &request.server_address))
+            request.owner_client_id.as_deref() == owner_client_id(entry)
+                && entry
+                    .get(URL_MEMBER)
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| names_server_at(url, &request.server_address))
         })
         .ok_or_else(|| {
             DriverError::from(NoPersonServerEntry {
                 binding: request.binding.clone(),
             })
         })?;
+    if let Some(expected) = &request.profile
+        && expected != &entry_profile(guest.as_deref(), home_folder, &request.binding, &entry)?.0
+    {
+        return Err(NoPersonServerEntry {
+            binding: request.binding,
+        }
+        .into());
+    }
     let callback_settings = entries
         .read_callback_settings(&request.binding, request.root_folder.as_deref())
         .await?;
@@ -244,33 +255,13 @@ pub(crate) async fn read_codex_server_addresses(
     readings
 }
 
-/// The secret the client of `request`'s server entry holds, read as Codex reads it for a sign-in:
-/// from the entry its config or the plugin's file declares; `None` where the entry names no id
-/// and secret. Fails with [`DriverError::NoPersonServerEntry`] for a connector and an entry that
-/// is gone, and as the entry's read fails.
-pub(crate) async fn read_codex_owner_client_secret(
-    registry: &CodexServiceRegistry,
-    home_folder: &Path,
-    request: McpServerAddressRead,
-) -> Result<Option<SecretString>, DriverError> {
-    let entry = CodexServerEntryReader::new(registry, home_folder)
-        .read(&request.binding, request.root_folder.as_deref())
-        .await?
-        .ok_or_else(|| {
-            DriverError::from(NoPersonServerEntry {
-                binding: request.binding.clone(),
-            })
-        })?;
-    Ok(read_owner_client_secret(&entry))
-}
-
 /// Reads the entry once at the selected installation. Only an issued client carries
 /// a deferred redirect read. Refuse a missing entry or a change of registration kind.
 pub(crate) async fn read_codex_sign_in_entry(
     registry: &Arc<CodexServiceRegistry>,
     home_folder: &Path,
     request: McpServerAddressRead,
-    is_owner_client_secret_read: bool,
+    selection: McpSignInSelection,
 ) -> Result<McpSignInEntryReading, DriverError> {
     let guest = registry.mcp_guest(&request.binding, None).await?;
     let mut entries = CodexServerEntryReader::new(registry, home_folder).for_session(guest.clone());
@@ -280,15 +271,22 @@ pub(crate) async fn read_codex_sign_in_entry(
     let address = read_entry_address(entry.as_ref(), &request.binding)?;
     let entry = entry.expect("an entry whose address read is present");
     let client_id = owner_client_id(&entry).map(str::to_owned);
-    if client_id.is_some() != is_owner_client_secret_read {
+    let (profile, settings) =
+        entry_profile(guest.as_deref(), home_folder, &request.binding, &entry)?;
+    if !selection.accepts(settings.as_ref(), &address, &profile) {
         return Err(NoPersonServerEntry {
             binding: request.binding,
         }
         .into());
     }
-    let owner_client_secret = read_owner_client_secret(&entry);
+    let owner_client_secret = (selection.reads_secret()
+        && matches!(address, McpServerAddressReading::Declared(_)))
+    .then(|| read_owner_client_secret(&entry))
+    .flatten();
     let callback = match (client_id, &address) {
-        (Some(client_id), McpServerAddressReading::Declared(server)) => {
+        (Some(client_id), McpServerAddressReading::Declared(server))
+            if matches!(selection.purpose, McpSignInPurpose::Launch) =>
+        {
             let settings = entries
                 .read_callback_settings(&request.binding, request.root_folder.as_deref())
                 .await?;
@@ -306,10 +304,34 @@ pub(crate) async fn read_codex_sign_in_entry(
         _ => None,
     };
     Ok(McpSignInEntryReading {
+        profile,
         address,
         callback,
         owner_client_secret,
     })
+}
+
+fn entry_profile(
+    guest: Option<&GuestHome>,
+    home: &Path,
+    binding: &McpServerBindingRef,
+    entry: &Map<String, Value>,
+) -> Result<
+    (
+        sidekicks_contracts::release_manifest::Sha256Hex,
+        Option<McpServerSignInSettings>,
+    ),
+    DriverError,
+> {
+    let settings = read_codex_server_entry(&Value::Object(entry.clone()), binding)
+        .ok_or_else(|| NoPersonServerEntry {
+            binding: binding.clone(),
+        })?
+        .sign_in_settings;
+    let installed = guest.map(|guest| guest.host_path(&guest.user_home));
+    let profile =
+        McpSignInSelection::profile(installed.as_deref().unwrap_or(home), settings.as_ref())?;
+    Ok((profile, settings))
 }
 
 impl From<CodexSignInError> for DriverError {

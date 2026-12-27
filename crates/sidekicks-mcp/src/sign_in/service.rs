@@ -108,7 +108,7 @@ pub(crate) struct SignInTarget {
     pub(crate) client_idempotency_key: ClientUuid,
     /// The binding: its provider, scope and server name name the sign-in to a person and on the
     /// completion event.
-    pub(crate) binding: McpServerBindingRef,
+    pub(crate) source: crate::sign_in::server::SignInSource,
     /// How the binding's server is reached.
     pub(crate) server: SignInServer,
     /// The folder on this computer the binding's project root is read at, which a provider's flow
@@ -270,13 +270,13 @@ impl SignInService {
     ) -> Result<WebAddress, SignInLaunchError> {
         let unsupported = |reason| {
             SignInLaunchError::from(McpRefusal::ServerSignInUnsupported {
-                binding: Box::new(target.binding.clone()),
+                binding: Box::new(target.source.binding.clone()),
                 reason,
             })
         };
         let failed = |source: Box<dyn std::error::Error + Send + Sync>| {
             SignInLaunchError::from(McpRefusal::ServerSignInFailed {
-                binding: Box::new(target.binding.clone()),
+                binding: Box::new(target.source.binding.clone()),
                 source,
             })
         };
@@ -290,7 +290,7 @@ impl SignInService {
             .digest(&server.address)
             .await
             .map_err(|error| SignInLaunchError::from(McpRefusal::from(error)))?;
-        let press = self.begin_press(target, server, &digest).await;
+        let mut press = self.begin_press(target, server, &digest).await;
         let http_client = Arc::new(self.pools.server_client(&server.address));
         let mut manager = AuthorizationManager::new_with_oauth_http_client(
             server.address.as_str(),
@@ -339,6 +339,8 @@ impl SignInService {
             .get(ISSUER_IN_RESPONSE)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        press.issuer.clone_from(&metadata.issuer);
+        press.metadata_address.clone_from(&metadata_address);
         let expected_issuer = ExpectedIssuer::new(metadata.issuer.clone(), is_issuer_in_response);
         let is_dpop = metadata
             .additional_fields
@@ -436,9 +438,7 @@ impl SignInService {
         http_client.set_dpop_key(dpop_key.clone());
         let client_secret = own_client.client_secret.map(SecretString::from);
         // The owner's client is the one signed in as wherever the entry names its id.
-        let owner_client_binding = owner
-            .is_some_and(|owner| owner.client_id.is_some())
-            .then_some(&target.binding);
+        let is_owner_client = owner.is_some_and(|owner| owner.client_id.is_some());
         manager.set_credential_store(
             self.custody
                 .attempt_credential_store(
@@ -449,7 +449,7 @@ impl SignInService {
                     client_secret.clone(),
                 )
                 .recording_metadata_address(metadata_address.as_ref())
-                .signing_in_as_owner_client(owner_client_binding),
+                .for_attempt(press.review.clone(), is_owner_client),
         );
         let page = match open_authorization_page(
             &manager,
@@ -491,6 +491,11 @@ impl SignInService {
             ));
         };
 
+        press
+            .review
+            .check()
+            .await
+            .map_err(|error| failed(Box::new(error)))?;
         // Scopes the daemon picked may be refused; scopes the entry pins are the entry's to fix.
         let scope_retry = (entry_scopes.is_empty() && !scopes.is_empty()).then(|| ScopeRetry {
             http_client,
@@ -630,7 +635,7 @@ fn named_metadata_scopes(metadata: &AuthorizationMetadata) -> Vec<String> {
 
 /// The target's server when its binding is one a sign-in reaches: an address, never a connector.
 pub(super) fn addressed_server(target: &SignInTarget) -> Option<&AddressedServer> {
-    if matches!(target.binding, McpServerBindingRef::Connector { .. }) {
+    if matches!(target.source.binding, McpServerBindingRef::Connector { .. }) {
         return None;
     }
     match &target.server {

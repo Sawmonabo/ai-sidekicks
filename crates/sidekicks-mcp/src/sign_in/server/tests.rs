@@ -170,6 +170,10 @@ pub(crate) fn answer_address_read(
 /// A sign-in's entry reading at `address`, with no callback of the provider's own and no secret.
 pub(crate) fn entry_reading(address: McpServerAddressReading) -> McpSignInEntryReading {
     McpSignInEntryReading {
+        profile: sidekicks_contracts::canonical_json::digest_canonical_json(&json!(
+            DECLARED_ADDRESS
+        ))
+        .expect("a digest"),
         address,
         callback: None,
         owner_client_secret: None,
@@ -200,12 +204,13 @@ async fn a_target_read_carries_its_bindings_environment_rows(
     )]);
     let asked = Arc::new(Mutex::new(None));
     let asked_by_driver = Arc::clone(&asked);
-    driver.expect_read_mcp_sign_in_entry().times(1).return_once(
-        move |request, _is_owner_client_secret_read| {
+    driver
+        .expect_read_mcp_sign_in_entry()
+        .times(1)
+        .return_once(move |request, _selection| {
             *asked_by_driver.lock().expect("never poisoned") = Some(request);
             Box::pin(ready(Ok(entry_reading(declared(DECLARED_ADDRESS)))))
-        },
-    );
+        });
     let sources = test_sources(vec![Arc::new(driver)]).await;
     let connection = sources.database.reader();
     for row in project_and_mount_rows(PROJECT_ID, None) {

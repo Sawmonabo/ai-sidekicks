@@ -58,7 +58,7 @@ fn address() -> McpServerAddress {
     McpServerAddress::new(SERVER_ADDRESS).expect("a test address is a web address")
 }
 
-/// The environment rows of `entries`, each a name and its value.
+/// The person's server under this provider.
 pub(super) fn user_binding() -> McpServerBindingRef {
     McpServerBindingRef::User {
         provider: DESCRIPTOR.provider_id(),
@@ -124,6 +124,8 @@ fn request(
         every_project_rows: Vec::new(),
         project_rows: Vec::new(),
         owner_client_secret: None,
+        owner_client_id: None,
+        profile: None,
         lifetime: Duration::from_secs(30),
         authorization_url,
         browser_return: ProviderSignInReturn::ThroughDaemonReceiver {
@@ -164,7 +166,7 @@ fn a_saved_sign_in_matches_by_name_and_address_and_its_expiry_reads_in_milliseco
 
     let read = read_claude_saved_sign_in(
         serde_json::from_value(file).expect("Claude Code's credentials parse"),
-        &[],
+        SERVER_ADDRESS,
         &name(),
         &address(),
     )
@@ -324,9 +326,7 @@ async fn a_sign_in_beside_a_managed_file_passes_no_servers_file(
     let driver = Arc::clone(&scripted.driver);
     let signing_in = tokio::spawn(async move {
         sign_in_with_claude_client(
-            &*driver.starts,
-            driver.sign_in_sources_for(Some(servers)).await?,
-            |folder| driver.sign_in_environment(folder, &[], &[]),
+            driver.sign_in_sources_for(Some(servers), None).await?,
             request,
         )
         .await

@@ -95,11 +95,16 @@ impl AttemptRedemption {
     // that page's `state`: `None` where it keeps none, or where the page could not be opened,
     // which settles the return as the failure it carried.
     async fn restart_without_scopes(&self, service: &SignInService) -> Option<CallbackAnswer> {
-        let (manager, retry) =
+        let (manager, retry, review) =
             service.change_attempt(&self.digest, self.generation, |attempt| {
                 let attempt = attempt.as_mut()?;
-                Some((Arc::clone(&attempt.manager), attempt.scope_retry.take()?))
+                Some((
+                    Arc::clone(&attempt.manager),
+                    attempt.scope_retry.take()?,
+                    attempt.review.clone(),
+                ))
             })?;
+        review.check().await.ok()?;
         let page = match retry.open_page(&manager).await {
             Ok(page) => page,
             Err(error) => {
@@ -191,6 +196,12 @@ async fn settle(
             tracing::info!("the authorization server sent an MCP sign-in back with an error");
             Some(SignInFailureReason::CallbackCarriedError)
         }
+        AuthorizationResponse::Code(_)
+            if attempt.review.check().await.is_err()
+                || service.custody.generation(&digest) != generation =>
+        {
+            Some(SignInFailureReason::CodeNotRedeemed)
+        }
         AuthorizationResponse::Code(code) => redeem(&attempt, &code, callback.issuer.as_deref())
             .await
             .err(),
@@ -201,7 +212,7 @@ async fn settle(
     }
     if let Err(error) = append_sign_in_completed(
         &service.events,
-        &attempt.binding,
+        &attempt.review.source.binding,
         &attempt.client_idempotency_key,
         failure,
     )
@@ -456,7 +467,10 @@ mod tests {
             held.client_secret.is_none(),
             "the owner's secret is not kept"
         );
-        assert_eq!(held.owner_client_binding.as_ref(), Some(&target.binding));
+        assert_eq!(
+            held.owner_client.as_ref().map(|source| &source.binding),
+            Some(&target.source.binding)
+        );
         let completions = Value::from(harness.completions()).to_string();
         assert!(completions.contains("success"), "{completions}");
         assert!(!completions.contains(OWNER_CLIENT_SECRET), "{completions}");

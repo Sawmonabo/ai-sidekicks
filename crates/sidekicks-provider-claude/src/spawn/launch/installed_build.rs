@@ -676,9 +676,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         start: ClaudeMcpSignInStart,
     ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>> {
         async move {
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, start.environment)
-                    .await?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    start.guest.as_ref(),
+                    start.environment,
+                )
+                .await?;
             let servers_file = start.servers_file.into_iter().flat_map(|servers_file| {
                 [
                     CLAUDE_NO_MCP_SERVERS.to_owned(),
@@ -696,7 +702,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     &executable,
                     arguments,
                     start.folder,
-                    Some(start.provider_account_id),
+                    start.provider_account_id,
                     None,
                 )
                 .await?;

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
-use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
@@ -41,8 +40,8 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
-    ProviderSignInTakeoverRequest,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, McpSignInSelection,
+    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::contract::{ProviderDriver, ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
@@ -842,20 +841,12 @@ impl ProviderDriver for ClaudeDriver {
         self.read_mcp_server_addresses(requests).boxed()
     }
 
-    fn read_mcp_owner_client_secret(
-        &self,
-        request: McpServerAddressRead,
-    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
-        self.read_mcp_owner_client_secret(request).boxed()
-    }
-
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,
-        is_owner_client_secret_read: bool,
+        selection: McpSignInSelection,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
-        self.read_mcp_sign_in_entry(request, is_owner_client_secret_read)
-            .boxed()
+        self.read_mcp_sign_in_entry(request, selection).boxed()
     }
 
     fn calling_run(

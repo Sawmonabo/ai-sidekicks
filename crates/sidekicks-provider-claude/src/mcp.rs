@@ -66,7 +66,11 @@ pub(crate) async fn read_claude_mcp_servers(
         let result = async {
             let guest = sidekicks_provider::wsl::prepare_home(
                 &driver.sources.spawner,
-                &place,
+                if request.is_refresh {
+                    sidekicks_provider::wsl::GuestTarget::Current(&place)
+                } else {
+                    sidekicks_provider::wsl::GuestTarget::Running(&place)
+                },
                 &crate::DESCRIPTOR,
                 None,
             )

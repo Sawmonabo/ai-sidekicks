@@ -10,14 +10,18 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use secrecy::SecretString;
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use tokio::sync::oneshot;
 use url::Url;
 
 use crate::driver::contract::error::DriverError;
+use crate::driver::mcp_server::address::names_server_at;
+use crate::driver::mcp_server::read::McpServerSignInSettings;
 
 /// Sign-ins that stay in a single provider account, including its own credential storage.
 pub trait McpNativeSignIn: Send + Sync {
@@ -62,6 +66,10 @@ pub struct ProviderSignInTakeoverRequest {
     /// for a provider whose own client reads it only where the driver puts it; `None` where the
     /// entry names no such client or no secret is kept for it.
     pub owner_client_secret: Option<SecretString>,
+    /// The reviewed client on the original provider, before handing a secret to its flow.
+    pub owner_client_id: Option<String>,
+    /// Identity of the reviewed declaration when using the same provider.
+    pub profile: Option<Sha256Hex>,
     /// How long the flow waits for the person in the browser before it ends unfinished.
     pub lifetime: Duration,
     /// Takes the authorization address the person's browser opens, sent once.
@@ -169,9 +177,91 @@ pub enum McpServerAddressReading {
     Unreadable,
 }
 
+/// The declaration approved for this account and the operation that needs it.
+pub struct McpSignInSelection {
+    /// The provider's original settings. These can contain private addresses.
+    pub settings: Option<McpServerSignInSettings>,
+    /// Only a launch can acquire a redirect. A callback check never asks for a secret.
+    pub purpose: McpSignInPurpose,
+}
+
+/// Which parts of the selected entry may be read.
+pub enum McpSignInPurpose {
+    /// Prepare the first authorization request.
+    Launch,
+    /// Confirm the original endpoint before a pending exchange or a saved grant is used.
+    Review {
+        /// The original whole address.
+        address: McpServerAddress,
+        /// The private profile and client declaration used at launch.
+        profile: Sha256Hex,
+        /// Only renewal and revocation need the current secret.
+        needs_secret: bool,
+    },
+}
+
+impl McpSignInSelection {
+    /// Compare the selected profile and client settings. Rotating headers are not part of a grant.
+    /// The authorization server can rotate the client secret independently.
+    pub fn profile(
+        installation: impl serde::Serialize,
+        settings: Option<&McpServerSignInSettings>,
+    ) -> Result<Sha256Hex, DriverError> {
+        let identity = serde_json::to_value((
+            installation,
+            settings.map(|settings| {
+                (
+                    &settings.client_id,
+                    &settings.callback_url,
+                    &settings.authorization_server_metadata_url,
+                    settings.asks_offline_access_where_listed,
+                )
+            }),
+        ))
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        digest_canonical_json(&identity).map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// Check before running a helper or taking a secret out of the provider's store.
+    pub fn accepts(
+        &self,
+        settings: Option<&McpServerSignInSettings>,
+        reading: &McpServerAddressReading,
+        found_profile: &Sha256Hex,
+    ) -> bool {
+        settings == self.settings.as_ref()
+            && match &self.purpose {
+                McpSignInPurpose::Launch => true,
+                McpSignInPurpose::Review {
+                    address, profile, ..
+                } => {
+                    profile == found_profile
+                        && matches!(reading,
+                McpServerAddressReading::Declared(found) if names_server_at(found.as_str(), address))
+                }
+            }
+    }
+
+    /// Only an existing client can have a secret.
+    pub fn reads_secret(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.client_id.is_some())
+            && !matches!(
+                self.purpose,
+                McpSignInPurpose::Review {
+                    needs_secret: false,
+                    ..
+                }
+            )
+    }
+}
+
 /// What a sign-in to one server reads from its entry in one read of the provider's config. Its
 /// `Debug` names no address and no secret.
 pub struct McpSignInEntryReading {
+    /// Profile and client declaration used for this reading.
+    pub profile: Sha256Hex,
     /// The whole address the entry declares.
     pub address: McpServerAddressReading,
     /// The redirect the provider's own client sends, where the provider's rule sets one.

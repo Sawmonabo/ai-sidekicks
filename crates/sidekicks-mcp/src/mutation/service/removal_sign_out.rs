@@ -3,7 +3,8 @@
 //! has answered, signing the server out where no binding still names it.
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 
 use crate::errors::McpRefusal;
 
@@ -16,14 +17,15 @@ pub struct McpRemovalSignOutHold {
 
 /// Owes and settles the sign-out a removed binding's server is due.
 pub trait McpRemovalSignOut: Send + Sync {
-    /// Owes the sign-out of the server `binding` names, before its removal is written, answering
+    /// Owes the sign-out of the server `declaration` names, before its removal is written, answering
     /// the hold that keeps a settle from clearing it until the removal has answered, and keeps one
     /// that began before then from clearing it at all, so the removal's own settle decides it.
     /// Refuses `provider.unavailable` when the binding's address cannot be read and
     /// `mcp.bindingStoreUnavailable` when the record is not kept, so nothing is written.
     fn owe_sign_out<'a>(
         &'a self,
-        binding: &'a McpServerBindingRef,
+        declaration: &'a McpServerDeclaration,
+        accounts: Option<&'a [ProviderAccountId]>,
     ) -> BoxFuture<'a, Result<McpRemovalSignOutHold, McpRefusal>>;
 
     /// Settles every owed sign-out: signs out each server no binding still names and clears its

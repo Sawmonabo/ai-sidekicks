@@ -293,7 +293,18 @@ impl McpMutationService {
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
         let owed = match &self.removal_sign_out {
-            Some(removal_sign_out) => removal_sign_out.owe_sign_out(&binding).await?,
+            Some(removal_sign_out) => {
+                let declaration = read
+                    .declarations
+                    .iter()
+                    .find(|entry| entry.binding == binding)
+                    .expect("removal checked the declared binding");
+                let accounts =
+                    crate::inventory_service::readable_accounts(&read.accounts, &read.unread);
+                removal_sign_out
+                    .owe_sign_out(declaration, accounts.as_deref())
+                    .await?
+            }
             None => McpRemovalSignOutHold::default(),
         };
         let key = McpBindingKey::of(&binding);
