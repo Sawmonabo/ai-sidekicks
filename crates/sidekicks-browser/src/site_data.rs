@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use url::Url;
 
-use crate::cdp::{Connection, Page, Result, field};
+use crate::cdp::{Connection, Page, Result, SignInTarget, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
 use crate::pages::Store;
@@ -54,7 +54,7 @@ struct SignIn {
     page: Arc<Mutex<Option<Page>>>,
     // Withdraw access immediately. Keep the target for another close attempt
     // and the source for any handoff still waiting on the origin index.
-    retiring: Mutex<Option<Page>>,
+    retiring: Mutex<Option<SignInTarget>>,
     source: Option<Arc<Connection>>,
     closed: CancellationToken,
 }
@@ -734,10 +734,6 @@ impl<L: PageLink + 'static> Browser<L> {
             page.headless = Some(crate::host::viewport::Headless::default());
             page
         };
-        page.events()
-            .sign_in
-            .set(Arc::clone(&origins))
-            .map_err(|_| Refusal::NoPage)?;
         page.input_owner()
             .files
             .attach(self.staging(), None, &page_id);
@@ -749,7 +745,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.data.sign_ins.lock().await.insert(
             page_id.clone(),
             Arc::new(SignIn {
-                origins,
+                origins: Arc::clone(&origins),
                 viewer: viewer.clone(),
                 owner,
                 page: Arc::clone(&entry),
@@ -759,7 +755,9 @@ impl<L: PageLink + 'static> Browser<L> {
             }),
         );
         let ready = async {
-            let commands = held.as_ref().ok_or(Refusal::NoPage)?.commands(None);
+            let page = held.as_ref().ok_or(Refusal::NoPage)?;
+            page.observe_sign_in(&origins)?;
+            let commands = page.commands(None);
             commands
                 .prepare_display(PreviewZoomFactor::new(1.0).expect("normal zoom"))
                 .await?;
@@ -838,11 +836,10 @@ impl<L: PageLink + 'static> Browser<L> {
 
     async fn close_sign_in_target(&self, id: &PreviewPageId, entry: &SignIn) -> Result<()> {
         let mut retiring = entry.retiring.lock().await;
-        if let Some(page) = entry.page.lock().await.take() {
-            *retiring = Some(page);
-        }
-        if let Some(page) = retiring.as_ref() {
-            crate::choosers::picker::release(page).await;
+        let page = entry.page.lock().await.take();
+        if let Some(page) = page {
+            *retiring = Some(page.retire_sign_in());
+            crate::choosers::picker::release(&page).await;
         }
         let cleanup = self.staging().end_sign_in(id).await;
         if let Some(page) = retiring.as_ref() {

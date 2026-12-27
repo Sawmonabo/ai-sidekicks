@@ -21,6 +21,7 @@ use crate::screencast::DeviceInput;
 use crate::tools::{Admission, Expired};
 
 mod children;
+pub(crate) use children::SignInTarget;
 
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
@@ -127,6 +128,7 @@ struct Signals {
 
 struct Attachment {
     load: Weak<Signals>,
+    sign_in: Option<Weak<crate::site_data::SignInOrigins>>,
     awaiting_policy: bool,
 }
 
@@ -206,12 +208,8 @@ impl Routing {
             }
         } else if let Some(method) = frame.method
             && let (Some(session), Some(params)) = (frame.session_id, frame.params)
-            && let Some(load) = {
-                let loads = lock(&self.loads);
-                loads.get(session).and_then(|entry| entry.load.upgrade())
-            }
+            && let Some((load, params)) = self.page_event(session, method, params)?
         {
-            let params: Value = serde_json::from_str(params.get())?;
             if method == "Page.frameNavigated" {
                 load.input.dismiss();
             }
@@ -707,10 +705,7 @@ pub(crate) struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        self.load.events.cast.end();
-        self.input_owner().files.closed();
-        let owner = Arc::downgrade(&self.load);
-        lock(&self.connection.routing.loads).retain(|_, entry| !entry.load.ptr_eq(&owner));
+        self.end_access();
     }
 }
 
