@@ -146,10 +146,10 @@ impl CodexDriver {
 }
 
 impl super::CodexDriverParts {
-    /// Serialize a permission move or an independent agent's next opening with turn starts.
+    /// Serialize a settings move or an independent agent's next opening with turn starts.
     /// Wait outside the slot for an interrupted turn to release a required fork.
     /// Fails if the session closes, the wait expires or the change fails.
-    pub(super) async fn change_before_turn<Answer>(
+    pub(crate) async fn change_before_turn<Answer>(
         &self,
         session_id: SessionId,
         change: impl Fn(
@@ -525,10 +525,23 @@ impl CodexDriver {
             (None, None) => {}
             (Some(before), Some(after))
                 if Arc::ptr_eq(&before.service, &after.service)
-                    && before.thread_id == after.thread_id => {}
+                    && before.thread_id == after.thread_id
+                    && before.model == after.model => {}
             _ => return Err(crate::service::command::changed_command_home().into()),
         }
-        Ok(join_codex_model_windows(models, &windows))
+        let mut models = join_codex_model_windows(models, &windows);
+        if params.independent_agent.is_none()
+            && let Some(view) = live
+            && view.model == crate::capabilities::RESERVE_MODEL
+            && view
+                .service
+                .thread_model_provider(&view.thread_id)
+                .as_deref()
+                == Some(crate::config_read::OPENAI_PROVIDER_ID)
+        {
+            crate::capabilities::reserve_choices(&view.service, &mut models)?;
+        }
+        Ok(models)
     }
 
     /// The capabilities, tools and version of the build Codex runs, read live on a scratch home

@@ -94,7 +94,7 @@ const SELECT_TAGS_SQL: &str =
 // answers NULL, which the outer select drops. Each newest pick takes the newest readable row, so a
 // damaged or skipped newer one never hides the fact before it.
 //
-// The notices that stand: the newest build move until the next message is sent, and each distinct
+// The notices that stand: the latest usage card, the newest build move until the next message, and each distinct
 // provider warning, whose count the session keeps. A crash loop, a restart and an ignored settings
 // file are rows of the conversation, read from the log like any row.
 static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -108,6 +108,7 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     let message_sent = SessionEventType::UserMessageSent.as_str();
     let readable_lease = readable_event_sql("lease");
     let readable_binding = readable_event_sql("binding");
+    let readable_usage = readable_event_sql("usage");
     let readable_updated = readable_event_sql("updated");
     let readable_sent = readable_event_sql("sent");
     let readable_warning = readable_event_sql("warning");
@@ -142,6 +143,13 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
      WHERE session_id = @session_id AND type = '{binding_changed}'
        AND {readable_binding}
      GROUP BY json_extract(payload, '$.agentId')
+    UNION ALL
+    SELECT MAX(sequence)
+      FROM session_events AS usage
+     WHERE session_id = @session_id AND type = '{notice_posted}'
+       AND json_extract(payload, '$.kind') = 'usageNoticeChanged'
+       AND json_extract(payload, '$.inheritedFromParent') IS NULL
+       AND {readable_usage}
     UNION ALL
     SELECT MAX(sequence)
       FROM session_events AS updated

@@ -11,6 +11,7 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::usage::ModelRerouteScope;
+use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -172,9 +173,26 @@ impl SessionLead {
         actor: DeviceId,
         resolved: ResolvedModel,
     ) -> SessionEvent {
-        let to = AgentProviderBinding {
+        let selection = LastLeadModel {
             model_id: resolved.model_id,
             larger_window: resolved.larger_window,
+            ..LastLeadModel::from(&self.binding)
+        };
+        self.provider_selection_change(session_id, landed_provider_account_id, actor, &selection)
+    }
+
+    /// Keep effort, model and window together when the provider selected all three.
+    pub(super) fn provider_selection_change(
+        self,
+        session_id: SessionId,
+        landed_provider_account_id: ProviderAccountId,
+        actor: DeviceId,
+        selection: &LastLeadModel,
+    ) -> SessionEvent {
+        let to = AgentProviderBinding {
+            model_id: selection.model_id.clone(),
+            effort: selection.effort.clone(),
+            larger_window: selection.larger_window,
             ..self.binding.clone()
         };
         SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {

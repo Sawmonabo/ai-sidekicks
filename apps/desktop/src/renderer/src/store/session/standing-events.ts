@@ -110,6 +110,7 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
     case "session.notice.posted": {
       const notice = payloadOf(event, "session.notice.posted");
       if (notice?.kind === "providerUpdated") return notice.kind;
+      if (notice?.kind === "usageNoticeChanged" && !notice.inheritedFromParent) return notice.kind;
       // Match the service's grouping, including distinct reasons under the same summary.
       return notice?.kind === "providerWarning"
         ? JSON.stringify([notice.source, notice.text, notice.details])

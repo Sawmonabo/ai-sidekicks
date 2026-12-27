@@ -43,8 +43,12 @@ use crate::transport::connection::{
 };
 use crate::usage_limit_signal::{
     CodexRateLimitObservation, codex_epoch_seconds_to_wire_instant, observe_codex_rate_limit_read,
-    read_codex_epoch_seconds,
+    observe_codex_rate_limit_windows, read_codex_epoch_seconds,
 };
+
+mod answers;
+pub(crate) mod live;
+mod notice;
 
 /// Offer a lower-credit model after the lead rests. The engine checks the run and dismissals
 /// before issuing any request, off the session's task so another turn need never wait for it.
@@ -120,7 +124,7 @@ pub(crate) fn offer_lower_credit_model(
 fn uses_openai_quota(service: &CodexService, thread_id: &str) -> bool {
     service.is_serving()
         && !service.is_coming_back()
-        && service.dependencies().switching.held_login().is_none()
+        && (!service.uses_handed_login() || service.dependencies().switching.held_login().is_none())
         && service.thread_model_provider(thread_id).as_deref() == Some(OPENAI_PROVIDER_ID)
 }
 
@@ -161,7 +165,7 @@ impl LowerCreditLookup {
         let credential_generation = timeout_at(
             deadline,
             self.catalog
-                .verified_generation(service, &self.account, &self.login),
+                .verified_generation(service, &self.account, Some(&self.login)),
         )
         .await??;
         // The writer checks this login and the shared deadline before each send. Once queued,
@@ -410,6 +414,19 @@ impl CodexRateLimitFiling {
         self.file_reading(service, Filing::Record).await;
     }
 
+    async fn send(
+        service: &CodexService,
+        requests: CodexRequests<'_>,
+        workspace: Option<&str>,
+        params: GetAccountRateLimitsParams,
+    ) -> Result<(u64, Box<serde_json::value::RawValue>), CodexError> {
+        let (ticket, hook) = service.rate_limit_read_hook(workspace.map(str::to_owned));
+        let reply = requests
+            .request_ordered(ACCOUNT_RATE_LIMITS_READ_METHOD, &params, hook)
+            .await?;
+        Ok((ticket, reply))
+    }
+
     // Sends the read on `service` and reads its reply, keeping its readings at the answer's place.
     async fn request(
         service: &CodexService,
@@ -421,13 +438,7 @@ impl CodexRateLimitFiling {
         if credit_details {
             params.exclude_reset_credit_details = None;
         }
-        let reply = requests
-            .request_ordered(
-                ACCOUNT_RATE_LIMITS_READ_METHOD,
-                &params,
-                service.rate_limit_read_hook(workspace.map(str::to_owned)),
-            )
-            .await?;
+        let (_, reply) = Self::send(service, requests, workspace, params).await?;
         let reply: Value =
             serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
                 detail: "The Codex app-server \"account/rateLimits/read\" response could not be \
@@ -441,7 +452,7 @@ impl CodexRateLimitFiling {
                 cause: None,
             });
         }
-        let observation = observe_codex_rate_limit_read(&reply);
+        let observation = observe_codex_rate_limit_windows(&reply);
         let read = CodexRateLimitRead {
             windows: compose_codex_quota_windows(&observation),
             plan: reply

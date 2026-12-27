@@ -9,12 +9,15 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::machine::settings::LastLeadModel;
+use sidekicks_contracts::provider::account::methods::ProviderUsageAccount;
 use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::events::usage::{UsageModelSwitch, UsageNotice};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -29,6 +32,41 @@ pub mod test_host;
 
 /// A failure the run engine reports to a driver, kept whole.
 pub type RunHostError = Box<dyn Error + Send + Sync>;
+
+/// The exact loaded conversation for a provider-directed model decision.
+#[derive(Clone)]
+pub struct UsageLead {
+    /// The lead's session.
+    pub session_id: SessionId,
+    /// Its current runtime.
+    pub binding_id: RuntimeBindingId,
+    /// The login on which the provider reported the allowance.
+    pub account: ProviderUsageAccount,
+}
+
+/// The latest provider notice and lead selection in one session snapshot.
+pub struct UsageReading {
+    /// The selection stored with this session.
+    pub selected: LastLeadModel,
+    /// A manual change can supersede the provider's decision even on the same model.
+    pub lead_revision: i64,
+    /// The previous notice, including any move that still needs reconciliation.
+    pub notice: Option<UsageNotice>,
+    /// The identity a later settlement must match.
+    pub notice_revision: Option<i64>,
+}
+
+/// One conditional notice write. A confirmed model change travels in the same transaction.
+pub struct UsageWrite {
+    /// The selection revision used for this decision.
+    pub lead_revision: i64,
+    /// The notice revision used for this decision.
+    pub notice_revision: Option<i64>,
+    /// The intended or confirmed state.
+    pub notice: UsageNotice,
+    /// A confirmed settings update, when one occurred.
+    pub switched: Option<(LastLeadModel, UsageModelSwitch)>,
+}
 
 /// A provider's suggestion for an idle lead. Check the session and dismissals before looking up
 /// the target, then check the binding, account, generation and model again before posting.
@@ -174,6 +212,14 @@ pub trait RunHost: Send + Sync {
         run_id: RunId,
         state: ProviderOutputSpeedState,
     ) -> BoxFuture<'_, Result<(), RunHostError>>;
+
+    /// Read or conditionally change the current usage notice on this idle lead.
+    /// An unavailable or superseded authority answers none. Storage failures propagate.
+    fn usage_notice(
+        &self,
+        lead: UsageLead,
+        change: Option<UsageWrite>,
+    ) -> BoxFuture<'_, Result<Option<UsageReading>, RunHostError>>;
 
     /// Offers a lower-credit model once after a turn. Fails on a lookup or storage error.
     fn offer_lower_credit_model(

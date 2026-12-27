@@ -36,6 +36,42 @@ export function LimitAction({
   );
 }
 
+/** Keep one limit action unavailable while it runs and announce a refusal in place. */
+export function LimitButton({
+  label,
+  act,
+  first = false,
+}: {
+  readonly label: string;
+  readonly act: () => Promise<string | undefined>;
+  readonly first?: boolean;
+}): React.JSX.Element {
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState<string>();
+  return (
+    <>
+      {!first && " · "}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={pending}
+        onClick={() => {
+          setPending(true);
+          setFailure(undefined);
+          void act()
+            .then(setFailure)
+            .finally(() => setPending(false));
+        }}
+      >
+        {label}
+      </button>
+      {failure === undefined ? null : (
+        <AnnouncedLine element="span" words={failure} politeness="assertive" />
+      )}
+    </>
+  );
+}
+
 function ContinueRun({
   event,
   session,
@@ -59,38 +95,5 @@ function ContinueRun({
           : undefined;
       }}
     />
-  );
-}
-
-function LimitButton({
-  label,
-  act,
-}: {
-  readonly label: string;
-  readonly act: () => Promise<string | undefined>;
-}): React.JSX.Element {
-  const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<string>();
-  return (
-    <>
-      {" · "}
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={pending}
-        onClick={() => {
-          setPending(true);
-          setFailure(undefined);
-          void act()
-            .then(setFailure)
-            .finally(() => setPending(false));
-        }}
-      >
-        {label}
-      </button>
-      {failure === undefined ? null : (
-        <AnnouncedLine element="span" words={failure} politeness="assertive" />
-      )}
-    </>
   );
 }

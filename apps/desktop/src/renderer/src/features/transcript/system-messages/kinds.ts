@@ -82,6 +82,7 @@ import { knownRefusalCause } from "#renderer/lib/code-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import {
   formatByteQuantity,
+  formatClockTime,
   formatCompactCount,
   formatCount,
   formatUsdMicros,
@@ -114,6 +115,7 @@ export interface SystemMessageContext extends BindingMessageContext {
   /** An override may reach the live tail while its block is on a detached page. */
   readonly approvals?: Readonly<Record<string, StoredEntity>>;
   readonly interruptedTurns?: ReadonlyMap<string, number>;
+  readonly usageRow?: string | undefined;
   readonly places: SettingsFilePlaces | undefined;
 }
 
@@ -150,6 +152,8 @@ export type SystemMessageKind =
   | "reviewer-flagged"
   | "reviewer-denied"
   | "model-switched"
+  | "usage-model-switched"
+  | "usage-notice"
   | "output-speed-unavailable"
   | "level-unavailable"
   | "steered-words-blocked"
@@ -452,6 +456,42 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       return {
         label: `${MODEL_SWITCHED_LABEL} · ${sentence}`,
         detail: move.explanation ?? rerouteReason(move),
+      };
+    },
+  },
+  "usage-model-switched": {
+    noticeKind: "usageModelSwitched",
+    read: (row) => {
+      const { switched } = row.payload as unknown as Notice<"usageModelSwitched">;
+      const words = switched.restored
+        ? `Automatically switched back to ${switched.displayName} because ordinary usage is available again.`
+        : `Automatically switched to ${switched.displayName} due to usage limits.`;
+      return { label: `${MODEL_SWITCHED_LABEL} · ${words}` };
+    },
+  },
+  "usage-notice": {
+    noticeKind: "usageNoticeChanged",
+    read: (row, context) => {
+      const event = row.payload as unknown as Notice<"usageNoticeChanged">;
+      const { card, account, route } = event.notice;
+      if (!card || (route && route.phase !== "temporary")) return undefined;
+      const { locale } = context;
+      const shown = (words: string) =>
+        card.resetsAt && locale
+          ? words.replaceAll("{time}", formatClockTime(card.resetsAt, locale, "minute"))
+          : words;
+      const active =
+        !event.inheritedFromParent &&
+        context.usageRow === row.id &&
+        context.accounts?.some(
+          (login) =>
+            login.accountId === account.accountId &&
+            login.credentialGeneration === account.credentialGeneration,
+        );
+      return {
+        label: shown(card.title),
+        ...(card.description ? { detail: shown(card.description) } : {}),
+        ...(active ? { usage: event } : {}),
       };
     },
   },

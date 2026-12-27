@@ -10,6 +10,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
 import { ReviewerDecision } from "../../rows/ReviewerDecision.js";
+import { UsageActions } from "./UsageActions.js";
 import { LimitAction } from "./LimitAction.js";
 import { TurnRetry } from "./TurnRetry.js";
 import { ForkPrompt } from "../../rows/ForkPrompt.js";
@@ -129,6 +130,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       {systemMessage.aside === undefined ? null : <SideQuestion {...systemMessage.aside} />}
       {systemMessage.detail === undefined ? null : (
         <div className="meridian-system-message__detail">{systemMessage.detail}</div>
+      )}
+      {systemMessage.usage && (
+        <UsageActions key={systemMessage.rowId} event={systemMessage.usage} />
       )}
       {systemMessage.lastLines === undefined ? null : (
         <pre className="meridian-system-message__last-lines">{systemMessage.lastLines}</pre>

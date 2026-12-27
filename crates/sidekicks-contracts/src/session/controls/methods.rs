@@ -18,9 +18,11 @@ use crate::mcp::server::{McpServerName, McpServerStatus};
 use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::provider::account::methods::ProviderUsageAccount;
 use crate::provider::declaration::ProviderDeclarationText;
 use crate::provider::driver::compaction::SessionContextCompactResponse;
 use crate::provider::id::ProviderId;
+use crate::release_manifest::Sha256Hex;
 use crate::run::queue::{AgentQueueItemCreateResponse, FirstSendDestination};
 use crate::session::cost::{SessionBudgetState, TokensPerRun, UsdMicros};
 use crate::session::id::SessionId;
@@ -45,6 +47,35 @@ pub use commands::{
 pub struct SessionAddressedRequest {
     /// The session.
     pub session_id: SessionId,
+}
+
+/// A response to the specific provider occurrence shown in the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionUsageAnswerRequest {
+    /// The lead's session.
+    pub session_id: SessionId,
+    /// The offered action and its original identity.
+    pub answer: SessionUsageAnswer,
+}
+
+/// The selected action. A client cannot pick a different destination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionUsageAnswer {
+    /// Settle the active card on the temporary model.
+    Continue {
+        /// The login on which the notice appeared.
+        account: ProviderUsageAccount,
+        /// The exact notice the person saw.
+        occurrence: Sha256Hex,
+    },
 }
 
 /// The acknowledgment an operation with nothing more to say answers with.
@@ -591,6 +622,13 @@ methods! {
                 WorkspaceRootUnavailable,
             ],
         },
+        /// Answers a usage notice in this session.
+        SessionUsageRespond = mutation "session.usage.respond" {
+            mutating: true,
+            params: SessionUsageAnswerRequest,
+            result: SessionAcknowledgment,
+            refusals: [SessionNotFound, SessionAlreadyClosed, SessionChangeRefused, ProviderNotFound, ProviderUnavailable, ProviderTimeout],
+        },
         /// Sets the session's mode.
         SessionModeUpdate = mutation "session.mode.update" {
             mutating: true,
@@ -766,6 +804,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<SessionAddressedRequest>(),
         Definition::read::<SessionAcknowledgment>(),
+        Definition::read::<SessionUsageAnswer>(),
+        Definition::read::<SessionUsageAnswerRequest>(),
         Definition::read::<PermissionLevel>(),
         Definition::read::<SessionPermissionLevelUpdateRequest>(),
         Definition::read::<SessionPermissionLevelUpdateResponse>(),

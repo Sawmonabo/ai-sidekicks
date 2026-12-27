@@ -791,10 +791,18 @@ impl CodexDriver {
             routed,
             context_start,
         } = opened;
-        let service = Arc::clone(&record.service);
+        let independent = record
+            .thread_settings
+            .agent
+            .is_some()
+            .then(|| Arc::clone(&record.service));
         let intake = CodexSessionIntake::new(record, routing, Arc::clone(parts), context_start);
         self.tasks.spawn(intake.run(receiver, routed));
-        self.read_rate_limits_once(parts, service);
+        if let Some(service) = independent
+            && service.attached_sessions().is_empty()
+        {
+            self.read_rate_limits_once(parts, service);
+        }
     }
 
     // Retire on every service before releasing the session claim. Only closing the
@@ -820,8 +828,7 @@ impl CodexDriver {
         }
     }
 
-    // Reads the account's rate limits after its service's first start; recovery reads them again
-    // after each restart and reconnect.
+    // A standalone agent has no lead to apply usage notices. Read without opting in.
     fn read_rate_limits_once(
         &self,
         parts: &Arc<CodexDriverParts>,

@@ -255,6 +255,15 @@ impl CodexSessionViews {
         }
         let previous = views.insert(record.session_id, next);
         drop(views);
+        if let Some(view) = &previous {
+            if !Arc::ptr_eq(&view.service, &record.service) {
+                view.service.wake_limit_watch(false);
+            } else if view.model != record.thread_settings.model
+                || (!view.open_turn_ids.is_empty() && record.active_turns.is_empty())
+            {
+                record.service.wake_limit_watch(false);
+            }
+        }
         if previous.is_none_or(|view| {
             view.model != record.thread_settings.model
                 || view.daybreak != record.daybreak
@@ -269,10 +278,12 @@ impl CodexSessionViews {
 
     /// Takes `session_id`'s view away as its record is let go; its kept paths stay.
     pub(crate) fn remove(&self, session_id: SessionId) {
-        if self.lock().remove(&session_id).is_some()
-            && let Some(reports) = self.binding_reports.port()
-        {
-            reports.binding_changed(session_id);
+        let removed = self.lock().remove(&session_id);
+        if let Some(view) = removed {
+            view.service.wake_limit_watch(false);
+            if let Some(reports) = self.binding_reports.port() {
+                reports.binding_changed(session_id);
+            }
         }
     }
 

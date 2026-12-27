@@ -162,6 +162,7 @@ impl<Written> WriteWithResend<Written> {
 // log's end, and the place in the log of the message its opening queue item sent, `None` for a
 // turn no sent message opened; the write decides whether that prompt is new.
 struct TurnStartReading {
+    usage_settlement: Option<SessionEventDraft>,
     turn_number: SafeInt<1>,
     standing: EpochPosition,
     opening_sequence: Option<SafeInt<0>>,
@@ -293,7 +294,12 @@ impl RunEngine {
                 &SessionEvent::AgentTurnStarted(payload),
             )?;
             match self
-                .append(draft, transactional_prelude, Vec::new(), None)
+                .append(
+                    draft,
+                    transactional_prelude,
+                    reading.usage_settlement.into_iter().collect(),
+                    None,
+                )
                 .await
             {
                 Ok(receipt) => {
@@ -714,6 +720,9 @@ impl RunEngine {
                     None => None,
                 };
                 Ok::<_, RunEngineError>(TurnStartReading {
+                    usage_settlement: super::usage_notice::settle_at_turn(
+                        reader, session_id, &run_id, log_end,
+                    )?,
                     turn_number,
                     standing,
                     opening_sequence,

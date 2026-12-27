@@ -34,7 +34,7 @@ export function WorkspaceLimitActions({
 }
 
 /** The provider can also offer this action under its own label in a usage notice. */
-function WorkspaceEmail({
+export function WorkspaceEmail({
   account,
   kind,
   label,

@@ -86,6 +86,7 @@ pub mod test_fixture;
 pub(crate) mod turns;
 pub mod undo;
 mod unresolved_interventions;
+mod usage_notice;
 pub(crate) mod usage_tallies;
 
 /// The statements the engine's reads prepare on a pooled connection: the run's row, the workspace

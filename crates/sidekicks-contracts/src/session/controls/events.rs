@@ -38,6 +38,8 @@ use crate::wire::integer::SafeInt;
 use crate::wire::text::{ComposedText, FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
 
+pub mod usage;
+
 /// The `session.sideQuestion.answered` payload: the person's question and the provider's answer,
 /// each as written. The aside never enters the conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -457,6 +459,28 @@ pub enum SessionNotice {
         #[schemars(with = "bool")]
         is_end_unread: Option<bool>,
     },
+    /// An automatic model switch accepted by the provider.
+    UsageModelSwitched {
+        /// The session that changed.
+        session_id: SessionId,
+        /// The visible receipt. It has no actions of its own.
+        switched: usage::UsageModelSwitch,
+    },
+    /// The current remedy and the destination to restore when ordinary usage returns.
+    UsageNoticeChanged {
+        /// The session that owns both the card and its retained model.
+        session_id: SessionId,
+        /// The latest notice state, including an unfinished settings update.
+        notice: Box<usage::UsageNotice>,
+        /// A fork preserves prior receipts but takes no action on a copied notice.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        inherited_from_parent: Option<True>,
+    },
     /// A lower-cost model the provider offered after the lead's turn ended.
     LowerCreditModelOffered {
         /// The session receiving the suggestion.
@@ -648,6 +672,8 @@ impl SessionNotice {
             | Self::LevelMoved { .. }
             | Self::ProviderUpdated { .. }
             | Self::ProviderRestarted { .. }
+            | Self::UsageModelSwitched { .. }
+            | Self::UsageNoticeChanged { .. }
             | Self::LowerCreditModelOffered { .. }
             | Self::OutputSpeedUnavailable { .. }
             | Self::SteeredWordsBlocked { .. }
@@ -798,6 +824,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RunSafetyBufferingUpdatedPayload>(),
         Definition::read::<ProviderWarningSource>(),
         Definition::read::<MainCheckoutOperation>(),
+        Definition::read::<usage::UsageLimitTarget>(),
+        Definition::read::<usage::UsageLimitAction>(),
+        Definition::read::<usage::UsageNotice>(),
+        Definition::read::<usage::UsageRoute>(),
+        Definition::read::<usage::UsagePhase>(),
+        Definition::read::<usage::UsageModelSwitch>(),
+        Definition::read::<usage::UsageLimitCard>(),
         Definition::read::<SessionNoticePostedPayload>(),
         Definition::read::<ModerationReviewSignal>(),
         Definition::read::<ApprovalReviewerFlaggedPayload>(),

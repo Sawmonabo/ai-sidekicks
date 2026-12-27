@@ -223,7 +223,11 @@ impl Prefix {
         envelope.session_id = self.session_id;
         let mut event = SessionEvent::from_payload(kind, &envelope.payload)?;
         if let SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
-            SessionNotice::LowerCreditModelOffered {
+            SessionNotice::UsageNoticeChanged {
+                inherited_from_parent,
+                ..
+            }
+            | SessionNotice::LowerCreditModelOffered {
                 inherited_from_parent,
                 ..
             },

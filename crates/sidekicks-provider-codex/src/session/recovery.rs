@@ -371,7 +371,9 @@ impl CodexServiceRecovery {
             report_restarted(service, cause, ended.as_ref(), &resumed);
             self.announce_restart(service, &resumed).await;
         }
-        if let Err(error) = self.dependencies.rate_limits.read(service).await {
+        if !service.attached_sessions().is_empty() {
+            service.wake_limit_watch(true);
+        } else if let Err(error) = self.dependencies.rate_limits.read(service).await {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "the codex account's rate limits could not be read after its service came back"

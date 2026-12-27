@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
 };
@@ -17,7 +17,9 @@ use sidekicks_contracts::run::failure_cause::UsageWorkspaceRole;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::record_readers::read_present_member;
 
+use self::banner::CodexBanner;
 use crate::service::command::catalog::CatalogCredential;
+pub(crate) mod banner;
 
 /// The allowance or workspace credits the provider reported spent.
 #[derive(Clone, Debug)]
@@ -54,6 +56,8 @@ pub(crate) const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
 /// over them.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct CodexLimitWindows {
+    name: Option<ProviderToken>,
+    normal_model: Option<ProviderToken>,
     primary: Option<Value>,
     secondary: Option<Value>,
     has_credits: Option<bool>,
@@ -68,103 +72,6 @@ struct CodexRateLimitReached {
     limit_id: String,
 }
 
-// Only keep the models a presentable account banner covers. Copy, actions and destinations
-// are untrusted and need not survive the read to decide the lower-credit suggestion.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CodexBanner {
-    // Keep a withdrawal in the overlay even if later pushes return to the original mark.
-    Withdrawn,
-    Account,
-    Model(ProviderToken),
-    Fallback {
-        blocked: String,
-        replacements: Vec<String>,
-    },
-}
-
-impl CodexBanner {
-    fn read(raw: &Value) -> Option<Self> {
-        let banner = raw.as_object()?;
-        let kind = banner.get("banner_type")?.as_str()?;
-        let title = banner.get("title")?.as_str()?;
-        let description = banner.get("description")?.as_str()?;
-        let actions = banner.get("ctas")?.as_array()?;
-        let replacements = match banner.get("fallback_model_slugs") {
-            Some(slugs) => slugs.as_array()?.as_slice(),
-            None => &[],
-        };
-        if title.len() > 1024
-            || title.trim().is_empty()
-            || title.lines().count() > 3
-            || description.len() > 4096
-            || description.lines().count() > 12
-            || actions.len() > 8
-            || actions.iter().any(|cta| {
-                cta.get("action").and_then(Value::as_str).is_none()
-                    || cta.get("label").and_then(Value::as_str).is_none()
-            })
-            || read_present_member(banner, "reset_at").is_some_and(|at| !at.is_i64())
-            || read_present_member(banner, "request_url").is_some_and(|url| !url.is_string())
-            || banner
-                .get("presentation")
-                .is_some_and(|mode| !matches!(mode.as_str(), Some("inline" | "dismissible")))
-            || replacements.len() > 16
-        {
-            return None;
-        }
-        let valid_slug = |value: &Value| {
-            value.as_str().is_some_and(|slug| {
-                slug.len() <= 256 && !slug.trim().is_empty() && !slug.chars().any(char::is_control)
-            })
-        };
-        let blocked = read_present_member(banner, "blocked_model_slug");
-        let model = read_present_member(banner, "model_slug");
-        if blocked.is_some_and(|slug| !valid_slug(slug))
-            || !replacements.iter().all(valid_slug)
-            || model.is_some_and(|slug| !slug.is_string())
-        {
-            return None;
-        }
-        if kind == "luna_reserve" {
-            return Some(Self::Account);
-        }
-        if let Some(blocked) = blocked
-            && !replacements.is_empty()
-        {
-            return Some(Self::Fallback {
-                blocked: blocked.as_str()?.to_owned(),
-                replacements: replacements
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
-            });
-        }
-        let Some(model) = model else {
-            return Some(Self::Account);
-        };
-        // The native model_slug is unbounded. A longer ID cannot match any selected model.
-        let model = model.as_str()?;
-        if model.chars().nth(PROVIDER_WIRE_TOKEN_MAX_LEN).is_some() {
-            return None;
-        }
-        ProviderToken::new(model.to_owned()).ok().map(Self::Model)
-    }
-
-    fn applies_to(&self, selected: &str) -> bool {
-        match self {
-            Self::Withdrawn => false,
-            Self::Account => true,
-            Self::Model(model) => model.as_str() == selected,
-            // A fallback notice describes the accepted replacement, never the pending move.
-            Self::Fallback {
-                blocked,
-                replacements,
-            } => blocked != selected && replacements.iter().any(|name| name == selected),
-        }
-    }
-}
-
 /// What the account's rate-limit readings say so far: each limit's windows, kept per `limitId` and
 /// never merged across limits, and the one reached mark. A complete read replaces it whole; a
 /// push, which is sparse, is merged member by member into its own limit.
@@ -173,9 +80,66 @@ pub(crate) struct CodexRateLimitObservation {
     windows_by_limit_id: BTreeMap<String, CodexLimitWindows>,
     reached: Option<CodexRateLimitReached>,
     banner: Option<CodexBanner>,
+    // Only an identity-checked full reply can authorize leaving a temporary model.
+    ordinary_usage_recovered: bool,
 }
 
 impl CodexRateLimitObservation {
+    /// Use the fastest cadence required by ordinary usage or a selected model's bucket.
+    pub(crate) fn refresh_interval(&self, models: &std::collections::HashSet<&str>) -> Duration {
+        let peak = self
+            .windows_by_limit_id
+            .iter()
+            .filter(|(id, windows)| {
+                id.as_str() == CODEX_DEFAULT_LIMIT_ID
+                    || windows
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| models.contains(name.as_str()))
+            })
+            .flat_map(|(_, windows)| windows.primary.iter().chain(windows.secondary.iter()))
+            .filter_map(|window| window.get("usedPercent")?.as_f64())
+            .reduce(f64::max)
+            .unwrap_or_default();
+        Duration::from_secs(if peak >= 99.0 {
+            5
+        } else if peak >= 90.0 {
+            15
+        } else if peak >= 75.0 {
+            30
+        } else {
+            60
+        })
+    }
+
+    /// Which ordinary model supplies the displayed settings for this active quota alias.
+    pub(crate) fn normal_model(&self, alias: &str) -> Option<&str> {
+        self.windows_by_limit_id
+            .values()
+            .find(|bucket| {
+                bucket
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == alias)
+            })?
+            .normal_model
+            .as_ref()
+            .map(ProviderToken::as_str)
+    }
+
+    /// The provider's applicable remedy, withdrawn on a conflicting update.
+    pub(crate) fn notice(&self) -> Option<&Arc<banner::UsageBanner>> {
+        match &self.banner {
+            Some(CodexBanner::Presented(banner)) => Some(banner),
+            Some(CodexBanner::Withdrawn) | None => None,
+        }
+    }
+
+    /// A complete reply confirmed ordinary usage, with no subsequent stop.
+    pub(crate) fn recovered(&self) -> bool {
+        self.ordinary_usage_recovered
+    }
+
     /// Whether the ordinary allowance warrants checking for a lower-credit model. Only Codex's
     /// own bucket can trigger the suggestion. A backend notice takes precedence.
     pub(crate) fn approaching_limit(&self, selected_model: &str) -> bool {
@@ -190,7 +154,7 @@ impl CodexRateLimitObservation {
         !self
             .banner
             .as_ref()
-            .is_some_and(|banner| banner.applies_to(selected_model))
+            .is_some_and(|banner| banner.suppresses_offer(selected_model))
             && (blocked || windows.has_credits != Some(true))
             && windows
                 .primary
@@ -230,6 +194,14 @@ impl CodexRateLimitObservation {
                 .windows_by_limit_id
                 .entry(limit_id.clone())
                 .or_default();
+            if pushed_windows.name.is_some() {
+                windows.name.clone_from(&pushed_windows.name);
+            }
+            if pushed_windows.normal_model.is_some() {
+                windows
+                    .normal_model
+                    .clone_from(&pushed_windows.normal_model);
+            }
             if let Some(primary) = &pushed_windows.primary {
                 windows.primary = Some(primary.clone());
             }
@@ -237,6 +209,9 @@ impl CodexRateLimitObservation {
                 windows.secondary = Some(secondary.clone());
             }
             windows.has_credits = pushed_windows.has_credits.or(windows.has_credits);
+            if pushed_windows.spend_control_reached == Some(true) {
+                self.ordinary_usage_recovered = false;
+            }
             windows.spend_control_reached = pushed_windows
                 .spend_control_reached
                 .or(windows.spend_control_reached);
@@ -251,6 +226,7 @@ impl CodexRateLimitObservation {
 
     // A different explicit cause makes the old remedy stale. Sparse omissions have no effect.
     fn record_reached(&mut self, reached: CodexRateLimitReached) {
+        self.ordinary_usage_recovered = false;
         if self
             .reached
             .as_ref()
@@ -319,6 +295,35 @@ pub(crate) fn codex_epoch_seconds_to_wire_instant(epoch_seconds: f64) -> Option<
 /// `rateLimitsByLimitId`, else from `rateLimits` under its own limit id. Nothing earlier survives
 /// it, a reached mark included.
 pub(crate) fn observe_codex_rate_limit_read(reply: &Value) -> CodexRateLimitObservation {
+    let mut observation = observe_codex_rate_limit_windows(reply);
+    // The complete reply's banner belongs to the whole set of buckets. Subsequent pushes
+    // can withdraw it, including those laid back over the reply while the read was out.
+    observation.banner = CodexBanner::read(reply);
+    // Even an unsupported banner prevents recovery. Only the provider's authenticated
+    // full-read result can authorize a return, never a reset time or a derived percentage.
+    if let (Some(allowed), Some(snapshot)) = (
+        reply.get("ordinaryUsageAllowed").and_then(Value::as_bool),
+        reply.get("rateLimits").and_then(Value::as_object),
+    ) {
+        let credits = snapshot.get("credits").is_some_and(|credits| {
+            credits.get("hasCredits") == Some(&Value::Bool(true))
+                || credits.get("unlimited") == Some(&Value::Bool(true))
+        });
+        observation.ordinary_usage_recovered = (allowed || credits)
+            && reply
+                .get("accountId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+            && reply.get("rateLimitUpsell").is_none_or(Value::is_null)
+            && read_present_member(snapshot, "spendControlReached")
+                .is_none_or(|value| value == &Value::Bool(false))
+            && read_present_member(snapshot, "rateLimitReachedType").is_none();
+    }
+    observation
+}
+
+/// Extract the windows for a direct account read without parsing a live session's notice.
+pub(crate) fn observe_codex_rate_limit_windows(reply: &Value) -> CodexRateLimitObservation {
     let mut observation = CodexRateLimitObservation::default();
     if let Some(snapshots) = reply.get("rateLimitsByLimitId").and_then(Value::as_object) {
         for (limit_id, snapshot) in snapshots {
@@ -329,9 +334,6 @@ pub(crate) fn observe_codex_rate_limit_read(reply: &Value) -> CodexRateLimitObse
     } else if let Some(snapshot) = reply.get("rateLimits").and_then(Value::as_object) {
         merge_codex_rate_limit_snapshot(&mut observation, read_codex_limit_id(snapshot), snapshot);
     }
-    // The complete reply's banner belongs to the whole set of buckets. Subsequent pushes
-    // can withdraw it, including those laid back over the reply while the read was out.
-    observation.banner = reply.get("rateLimitUpsell").and_then(CodexBanner::read);
     observation
 }
 
@@ -412,6 +414,12 @@ fn merge_codex_rate_limit_snapshot(
         .windows_by_limit_id
         .entry(limit_id.clone())
         .or_default();
+    if let Some(name) = read_present_member(snapshot, "limitName").and_then(Value::as_str) {
+        windows.name = ProviderToken::new(name.to_owned()).ok();
+    }
+    if let Some(slug) = read_present_member(snapshot, "normalModelSlug").and_then(Value::as_str) {
+        windows.normal_model = ProviderToken::new(slug.to_owned()).ok();
+    }
     if let Some(primary) = read_present_member(snapshot, "primary") {
         windows.primary = Some(primary.clone());
     }
@@ -426,6 +434,9 @@ fn merge_codex_rate_limit_snapshot(
     }
     if let Some(reached) = snapshot.get("spendControlReached").and_then(Value::as_bool) {
         windows.spend_control_reached = Some(reached);
+        if reached {
+            observation.ordinary_usage_recovered = false;
+        }
     }
     if let Some(reached_type) = read_present_member(snapshot, "rateLimitReachedType") {
         observation.record_reached(CodexRateLimitReached {

@@ -104,11 +104,7 @@ impl CatalogCredential {
     }
 
     /// Whether this registration can still identify the account's original sign-in.
-    pub(in crate::service) fn available(
-        &self,
-        service: &CodexService,
-        account: &ProviderAccountId,
-    ) -> bool {
+    pub(crate) fn available(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
         !self.active.is_cancelled()
             && service
                 .dependencies()
@@ -224,12 +220,12 @@ impl CatalogLogin {
         &self,
         service: &CodexService,
         account: &ProviderAccountId,
-        original: &Arc<CancellationToken>,
+        original: Option<&Arc<CancellationToken>>,
     ) -> Result<CredentialGeneration, CodexError> {
         let login = self.credential.as_ref().ok_or_else(changed_command_home)?;
         if !self.home_verified
             || !self.owner.belongs_to(account)
-            || !Arc::ptr_eq(&login.active, original)
+            || original.is_some_and(|original| !Arc::ptr_eq(&login.active, original))
         {
             return Err(changed_command_home());
         }

@@ -1,3 +1,4 @@
+import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
@@ -19,7 +20,10 @@ import {
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import { useSettingsFilePlaces } from "../../system-messages/hooks/useSettingsFilePlaces.js";
-import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import {
+  payloadOf,
+  type ProjectedSessionEvent,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
 import { type SessionStoreState } from "#renderer/store/session/state.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
@@ -129,7 +133,33 @@ export function useTranscriptProjection(
   const clock = useClock();
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
-  const needsAccounts = useMemo(() => transcript.some(namesSwitchedAccount), [transcript]);
+  const usageRow = useMemo(() => {
+    if (child !== undefined) return undefined;
+    const latest = standingEvents.find(
+      (event) => payloadOf(event, "session.notice.posted")?.kind === "usageNoticeChanged",
+    );
+    if (!latest) return undefined;
+    const state = payloadOf(latest, "session.notice.posted");
+    if (state?.kind !== "usageNoticeChanged" || !state.notice.card || state.inheritedFromParent)
+      return undefined;
+    const superseded = standingEvents.some((event) => {
+      const change = payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
+      return (
+        change !== undefined &&
+        !change.inheritedFromParent &&
+        change.agentId === agentId &&
+        event.sequence > latest.sequence &&
+        (change.landedProviderAccountId !== state.notice.account.accountId ||
+          change.to.providerName !== change.from.providerName ||
+          change.to.modelId !== change.from.modelId)
+      );
+    });
+    return superseded ? undefined : latest.id;
+  }, [agentId, child, standingEvents]);
+  const needsAccounts = useMemo(
+    () => usageRow !== undefined || transcript.some(namesSwitchedAccount),
+    [usageRow, transcript],
+  );
   const registry = useProviderAccountRead(bridge, clock, needsAccounts);
   const accounts = registry.state.kind === "loaded" ? registry.state.value.accounts : undefined;
   const links = useSessionChildRunLinks(parentStore, () =>
@@ -146,6 +176,7 @@ export function useTranscriptProjection(
   const messageContext = useMemo<SystemMessageContext>(
     () => ({
       providers,
+      usageRow,
       agentId,
       childRunId,
       places,
@@ -154,7 +185,17 @@ export function useTranscriptProjection(
       locale,
       approvals,
     }),
-    [providers, agentId, childRunId, places, interruptedTurns, accounts, locale, approvals],
+    [
+      providers,
+      usageRow,
+      agentId,
+      childRunId,
+      places,
+      interruptedTurns,
+      accounts,
+      locale,
+      approvals,
+    ],
   );
   const deriveHeldWindow = useCallback(
     (heldTranscript: readonly ProjectedSessionEvent[]) =>

@@ -4,6 +4,7 @@ import type { LeadTurnRetry } from "@ai-sidekicks/contracts/run/queue";
 import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
 import type {
   AgentRunStepLimitReachedPayload,
+  SessionNoticePostedPayload,
   SessionSideQuestionAnsweredPayload,
 } from "@ai-sidekicks/contracts/session/controls/events";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
@@ -17,6 +18,7 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  readonly usage?: Extract<SessionNoticePostedPayload, { kind: "usageNoticeChanged" }>;
   readonly retry?: {
     readonly turn: LeadTurnRetry;
     readonly cause: Extract<

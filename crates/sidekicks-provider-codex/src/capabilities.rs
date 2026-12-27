@@ -2,7 +2,7 @@
 //! narrowed by the zero-turn probe of the build the version reading describes, and the
 //! `model/list` pages driven to their end into the picker's models.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -78,8 +78,8 @@ struct CodexModelCatalogReader {
     models: Vec<ProviderModel>,
     // When resolving a pick, read its effort on the same page as the model.
     selected_model: Option<CatalogText>,
-    selected_effort: Option<CatalogText>,
-    selected_visible: bool,
+    // The provider's effort and visibility for each exact picker row.
+    defaults: HashMap<String, (CatalogText, bool)>,
     programs: Option<crate::daybreak::Programs>,
     has_daybreak: bool,
     lacks_program_evidence: bool,
@@ -179,10 +179,16 @@ pub(crate) async fn read_codex_lead_model(
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };
+    let effort = effort.or_else(|| {
+        catalog
+            .defaults
+            .get(model.as_str())
+            .map(|(default, _)| default.clone())
+    });
     Ok(CodexLeadModel {
         listed: Some(catalog.seen_ids.contains(model.as_str())),
         id: model,
-        effort: effort.or(catalog.selected_effort),
+        effort,
     })
 }
 
@@ -218,17 +224,87 @@ pub(crate) async fn read_daybreak_availability(
 pub(crate) async fn read_lower_credit_model(
     connection: CodexRequests<'_>,
 ) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
-    let target = CatalogText::new(LOWER_CREDIT_MODEL.to_owned())
-        .expect("the built-in model slug fits the provider token");
-    let catalog = read_catalog(connection, Some(target), Some(OPENAI_PROVIDER_ID), false).await?;
-    if !catalog.selected_visible {
+    let Some((row, effort)) =
+        read_usage_model(connection, &[LOWER_CREDIT_MODEL], false, None).await?
+    else {
         return Ok(None);
+    };
+    Ok((row.id.as_str() == LOWER_CREDIT_MODEL).then_some((row, effort)))
+}
+
+/// Resolve provider-ordered slugs on one bounded catalog read. A hidden model requires
+/// a Reserve instruction. The picker id may be an alias for the routing slug.
+pub(crate) async fn read_usage_model(
+    connection: CodexRequests<'_>,
+    candidates: &[&str],
+    reserve: bool,
+    effort: Option<&str>,
+) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
+    let catalog = read_catalog(connection, None, Some(OPENAI_PROVIDER_ID), reserve).await?;
+    for &candidate in candidates {
+        let Some((row, default)) = catalog.models.iter().find_map(|row| {
+            let toggle = row.effort_toggle.as_ref()?;
+            let (default, visible) = catalog.defaults.get(row.id.as_str())?;
+            (toggle.model.as_str() == candidate
+                && (*visible || (reserve && candidate == RESERVE_MODEL)))
+                .then_some((row, default))
+        }) else {
+            continue;
+        };
+        let effort = row
+            .effort_levels
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|level| Some(level.as_str()) == effort)
+            .unwrap_or(default);
+        return Ok(Some((row.clone(), effort.clone())));
     }
-    Ok(catalog
-        .models
-        .into_iter()
-        .find(|row| row.id.as_str() == LOWER_CREDIT_MODEL)
-        .zip(catalog.selected_effort))
+    Ok(None)
+}
+
+/// A live Reserve route borrows presentation and effort settings from its ordinary
+/// model. Keep the route, and never expose it as the default for a new conversation.
+pub(crate) fn reserve_choices(
+    service: &crate::service::supervisor::CodexService,
+    models: &mut Vec<ProviderModel>,
+) -> Result<(), DriverError> {
+    let reading = service.rate_limit_reading().observation;
+    let find = |slug: &str| {
+        models.iter().find(|row| {
+            !row.larger_window
+                && row
+                    .effort_toggle
+                    .as_ref()
+                    .is_some_and(|toggle| toggle.model.as_str() == slug)
+        })
+    };
+    let mut reserve = reading
+        .normal_model(RESERVE_MODEL)
+        .and_then(find)
+        .or_else(|| find(LOWER_CREDIT_MODEL))
+        .cloned()
+        .ok_or_else(|| {
+            DriverError::from(ModelCatalogUnreadable {
+                provider: DESCRIPTOR.provider_id(),
+                reply_name: MODEL_LIST_METHOD,
+                detail: "Luna model settings are unavailable. Try again in a moment.".to_owned(),
+            })
+        })?;
+    reserve.id = CatalogText::new(RESERVE_MODEL.to_owned()).expect("the native slug fits");
+    reserve.is_default = false;
+    if let Some(toggle) = &mut reserve.effort_toggle {
+        toggle.model = reserve.id.clone();
+        toggle.can_enable = false;
+        toggle.requires_ordinary_usage = !reading.recovered();
+    }
+    if reading.recovered() {
+        models.retain(|row| row.id != reserve.id);
+    } else {
+        models.clear();
+    }
+    models.push(reserve);
+    Ok(())
 }
 
 async fn read_catalog(
@@ -384,8 +460,10 @@ impl CodexModelCatalogReader {
             .map_or(is_default, |selected| selected == &id)
         {
             self.selected_model = Some(id.clone());
-            self.selected_effort = default_effort.clone();
-            self.selected_visible = visible && model.as_ref() == Some(&id);
+        }
+        if let Some(effort) = &default_effort {
+            self.defaults
+                .insert(id.as_str().to_owned(), (effort.clone(), visible));
         }
         let effort_toggle = model.map(|model| {
             persistent_toggle(
@@ -572,8 +650,7 @@ impl Default for CodexModelCatalogReader {
             provider: DESCRIPTOR.provider_id(),
             models: Vec::new(),
             selected_model: None,
-            selected_effort: None,
-            selected_visible: false,
+            defaults: HashMap::new(),
             programs: None,
             has_daybreak: false,
             lacks_program_evidence: false,

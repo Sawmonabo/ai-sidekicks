@@ -41,6 +41,31 @@ impl CodexSessionIntake {
         };
         let parts = Arc::clone(&self.parts);
         match call {
+            CodexLifecycleCall::AnswerUsage {
+                admission,
+                answer,
+                reply,
+            } => {
+                let outcome = if admission.begin() {
+                    record.answer_usage(&parts, &answer).await
+                } else {
+                    Ok(false)
+                };
+                let _unheard = reply.send(outcome);
+            }
+            CodexLifecycleCall::ApplyUsage {
+                admission,
+                read,
+                thread,
+                reply,
+            } => {
+                let result = if !admission.begin() || thread != record.thread_id {
+                    Ok(())
+                } else {
+                    read.apply(record, &parts).await
+                };
+                let _unheard = reply.send(result);
+            }
             CodexLifecycleCall::LoginRestored {
                 refresh_tools,
                 account,

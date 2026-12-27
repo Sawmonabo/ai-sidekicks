@@ -14,6 +14,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::service::command::catalog::CatalogCredential;
@@ -37,6 +38,10 @@ pub(super) struct CodexRateLimitReadings {
     reads_out: BTreeMap<u64, CodexRateLimitObservation>,
     // How many complete reads were sent.
     reads_sent: u64,
+    // Only a surviving opted-in reply can authorize an automatic model change.
+    applied: Option<u64>,
+    // One receiver for all attached leads. Increment for a new payer or a usage failure.
+    live: watch::Sender<u64>,
 }
 
 /// The readings as one filing takes them: the account they are read under, the readings, and
@@ -66,6 +71,7 @@ impl CodexRateLimitReadings {
             .filter(|login| login.available(service, &account));
         if self.credential.is_some() || selected.is_some() {
             self.reads_out.clear();
+            self.applied = None;
             self.observation = CodexRateLimitObservation::default();
             self.credential = selected;
         }
@@ -77,6 +83,7 @@ impl CodexRateLimitReadings {
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
         self.select_login(service);
         if is_codex_hard_stop(update) {
+            self.applied = None;
             self.reads_out.clear();
         } else {
             for pushed in self.reads_out.values_mut() {
@@ -88,6 +95,7 @@ impl CodexRateLimitReadings {
             return false;
         }
         self.observation = merged;
+        self.live.send_modify(|_| {});
         self.arrival += 1;
         true
     }
@@ -114,6 +122,7 @@ impl CodexRateLimitReadings {
         self.reads_out = self.reads_out.split_off(&sent);
         let mut observation = observe_codex_rate_limit_read(reply);
         observation.lay_pushes_over(&pushed);
+        self.applied = Some(sent);
         self.replace(observation);
     }
 
@@ -144,12 +153,61 @@ impl CodexRateLimitReadings {
     fn restart(&mut self) {
         self.observation = CodexRateLimitObservation::default();
         self.credential = None;
+        self.applied = None;
+        self.live.send_modify(|serial| *serial += 1);
         self.reads_out.clear();
         self.arrival += 1;
     }
 }
 
 impl CodexService {
+    /// Start one cadence for this service, or wake its existing reader.
+    pub(crate) fn watch_limits(&self, fresh_login: bool) -> Option<watch::Receiver<u64>> {
+        let routing = self.lock_routing();
+        let live = &routing.rate_limits.live;
+        if live.receiver_count() == 0 {
+            Some(live.subscribe())
+        } else {
+            live.send_modify(|serial| *serial += u64::from(fresh_login));
+            None
+        }
+    }
+
+    /// Retire the last lead's reader unless another lead arrived during the check.
+    pub(crate) fn finish_limit_watch(
+        &self,
+        watch: watch::Receiver<u64>,
+    ) -> Option<watch::Receiver<u64>> {
+        let _routing = self.lock_routing();
+        if watch.has_changed().unwrap_or(false) {
+            return Some(watch);
+        }
+        drop(watch);
+        None
+    }
+
+    /// Recompute cadence after a route change, or read immediately after a usage refusal.
+    pub(crate) fn wake_limit_watch(&self, immediate: bool) {
+        self.lock_routing()
+            .rate_limits
+            .live
+            .send_modify(|serial| *serial += u64::from(immediate));
+    }
+
+    /// A full reply keeps its authority through sparse updates, until a stop or a newer read.
+    pub(crate) fn live_limits(
+        &self,
+        ticket: u64,
+        account: &ProviderAccountId,
+    ) -> Option<CodexRateLimitObservation> {
+        let routing = self.lock_routing();
+        let readings = &routing.rate_limits;
+        (readings.applied == Some(ticket)
+            && self.provider_account_id().as_ref() == Some(account)
+            && readings.credential.as_ref()?.available(self, account))
+        .then(|| readings.observation.clone())
+    }
+
     /// The original login's withdrawal token, only while this payer's ordinary usage merits
     /// a lower-credit offer. Never consult an account the service has already left.
     pub(crate) fn lower_credit_login(
@@ -182,20 +240,24 @@ impl CodexService {
     /// since it was sent laid over it, replaces the readings, unless a hard stop or a read sent
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
-    pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> CodexAnswerHook {
+    pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> (u64, CodexAnswerHook) {
         let sent = {
             let mut routing = self.lock_routing();
             routing.rate_limits.select_login(self);
             routing.rate_limits.send_read()
         };
         let routing = Arc::clone(&self.routing);
-        Box::new(move |answer: Option<&RawValue>| {
-            let reply = answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
-            let reply = reply
-                .as_ref()
-                .filter(|value| crate::rate_limits::matches_workspace(value, workspace.as_deref()));
-            lock(&routing).rate_limits.answer_read(sent, reply);
-        })
+        (
+            sent,
+            Box::new(move |answer: Option<&RawValue>| {
+                let reply =
+                    answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
+                let reply = reply.as_ref().filter(|value| {
+                    crate::rate_limits::matches_workspace(value, workspace.as_deref())
+                });
+                lock(&routing).rate_limits.answer_read(sent, reply);
+            }),
+        )
     }
 
     /// Change payer and clear the old readings together, in order with received frames.

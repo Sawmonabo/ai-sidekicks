@@ -590,6 +590,14 @@ impl CodexFrameDelivery {
                 .and_then(|error| error.error_kind.clone())
         });
         let is_too_long = error_kind.as_deref() == Some(CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR);
+        let usage = match &final_error {
+            Some(error) => error.usage.as_deref(),
+            None => frame.usage,
+        };
+        let current_payer = usage.is_none_or(|receipt| {
+            receipt.payer == record.provider_account_id
+                && receipt.login.available(&record.service, &receipt.payer)
+        });
         let failure_cause = if is_too_long {
             None
         } else {
@@ -597,10 +605,7 @@ impl CodexFrameDelivery {
                 record,
                 turn_id,
                 error_kind.as_deref(),
-                match &final_error {
-                    Some(error) => error.usage.as_deref(),
-                    None => frame.usage,
-                },
+                usage,
                 &self.dependencies.provider_accounts,
             )
             .await
@@ -621,6 +626,14 @@ impl CodexFrameDelivery {
         else {
             return;
         };
+        if error_kind.as_deref() == Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR)
+            && matches!(&terminal.change.entry, RunStateEntry::Failed { .. })
+            && record.thread_settings.agent.is_none()
+            && current_payer
+            && record.service.serves_account(&record.provider_account_id)
+        {
+            record.service.wake_limit_watch(true);
+        }
         // Persist the refusal before cutting the oversized turn so even restart recovery
         // can return it to the person. Report whether the cut succeeded with the failure.
         if is_too_long && matches!(&terminal.change.entry, RunStateEntry::Failed { .. }) {

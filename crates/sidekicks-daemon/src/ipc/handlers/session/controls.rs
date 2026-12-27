@@ -15,14 +15,15 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandEntry, ProviderCommandListResponse,
 };
 use sidekicks_contracts::session::controls::methods::{
-    SessionAddressedRequest, SessionAutoCompactUpdate, SessionAutoCompactUpdateRequest,
-    SessionCodeReviewStart, SessionCodeReviewStartRequest, SessionCommandAnswer,
-    SessionContextCompact, SessionContextCompactRequest, SessionModeUpdate,
+    SessionAcknowledgment, SessionAddressedRequest, SessionAutoCompactUpdate,
+    SessionAutoCompactUpdateRequest, SessionCodeReviewStart, SessionCodeReviewStartRequest,
+    SessionCommandAnswer, SessionContextCompact, SessionContextCompactRequest, SessionModeUpdate,
     SessionModeUpdateRequest, SessionModeUpdateResponse, SessionPermissionLevelUpdate,
     SessionPermissionLevelUpdateRequest, SessionPermissionLevelUpdateResponse,
     SessionProviderCommandAnswer, SessionProviderCommandList, SessionProviderCommandRequest,
     SessionProviderCommandSubscribe, SessionServerPrompt, SessionSideQuestionAsk,
-    SessionSideQuestionAskRequest, SessionSideQuestionAskResponse, SideQuestionId,
+    SessionSideQuestionAskRequest, SessionSideQuestionAskResponse, SessionUsageAnswerRequest,
+    SessionUsageRespond, SideQuestionId,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -153,6 +154,35 @@ pub(crate) fn register_session_controls(
         move |request: SessionCodeReviewStartRequest, _context: HandlerContext| {
             let methods = Arc::clone(&reviewing);
             async move { Ok(methods.run_queue.queue_review(request).await?) }.boxed()
+        },
+    )?;
+    let usage = Arc::clone(&methods);
+    registry.register::<SessionUsageRespond, _>(
+        move |request: SessionUsageAnswerRequest, _context: HandlerContext| {
+            let methods = Arc::clone(&usage);
+            async move {
+                let session_id = request.session_id;
+                let refused = || {
+                    DomainError::new(
+                        "This usage notice is no longer available.",
+                        RefusalCode::SessionChangeRefused,
+                    )
+                };
+                let (_, driver) = methods.sources.resolve_driver(session_id).await?;
+                methods
+                    .provider_sessions
+                    .resume_after_restart(session_id)
+                    .await?;
+                if !driver
+                    .answer_usage_notice(request)
+                    .ok_or_else(refused)?
+                    .await?
+                {
+                    return Err(refused().into());
+                }
+                Ok(SessionAcknowledgment { session_id })
+            }
+            .boxed()
         },
     )?;
     let answering = Arc::clone(&methods);

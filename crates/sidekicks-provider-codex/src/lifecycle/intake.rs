@@ -127,17 +127,19 @@ impl CodexUnfiledPlace {
 }
 
 impl CodexDriverParts {
-    fn publish_session(&self, record: &CodexSessionRecord) {
+    fn publish_session(self: &Arc<Self>, record: &CodexSessionRecord) {
         if self.views.show(record) {
+            self.watch_limits(record, false);
             self.provider_commands.refresh(record.session_id);
         }
     }
 
     // A confirmed payer can list skills and disable an enabled preference even
     // when its Daybreak access is still absent after the login hold.
-    async fn publish_login(&self, record: &mut CodexSessionRecord) {
+    async fn publish_login(self: &Arc<Self>, record: &mut CodexSessionRecord) {
         record.observe_daybreak().await;
         self.views.show(record);
+        self.watch_limits(record, true);
         self.provider_commands.refresh(record.session_id);
     }
 }

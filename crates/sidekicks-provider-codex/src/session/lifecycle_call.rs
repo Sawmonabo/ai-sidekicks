@@ -46,6 +46,26 @@ impl CodexChangeAdmission {
 /// A driver call on a session's record. When a call expects an answer, a dropped
 /// `reply` means the session's task let the record go first.
 pub(crate) enum CodexLifecycleCall {
+    /// Respond on the same actor that handles automatic moves.
+    AnswerUsage {
+        /// The session still belongs to this request when the actor takes it.
+        admission: CodexChangeAdmission,
+        /// The user's selection, with the original occurrence.
+        answer: sidekicks_contracts::session::controls::methods::SessionUsageAnswer,
+        /// True only when the answer was stored.
+        reply: oneshot::Sender<Result<bool, CodexError>>,
+    },
+    /// Apply one live usage reading to the idle lead that received it.
+    ApplyUsage {
+        /// The send and slot holds are still active at acceptance.
+        admission: CodexChangeAdmission,
+        /// The selected account and ordered native reading.
+        read: Arc<crate::rate_limits::live::LiveUsage>,
+        /// The exact conversation, even if a fork is queued.
+        thread: String,
+        /// Whether the provider and log settled the move.
+        reply: oneshot::Sender<Result<(), CodexError>>,
+    },
     /// Recheck payer-dependent facts once a switch or restoration releases its hold.
     LoginRestored {
         /// Only a sign-out followed by restoration still owes a tool grant refresh.

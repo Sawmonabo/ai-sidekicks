@@ -208,6 +208,8 @@ pub(crate) struct CodexThreadReading {
     pub(crate) agent_role: Option<String>,
     /// The model the thread runs on, `None` where it names none or a blank one.
     pub(crate) model: Option<String>,
+    /// A loaded model's current effort. Native null represents the model default.
+    pub(crate) reasoning_effort: Option<RequestedEffort>,
     /// Whether Codex takes direct input to the thread, an approval of a reviewer's block among it:
     /// its `canAcceptDirectInput`, else `false` only for a multi-agent v2 helper.
     pub(crate) can_accept_direct_input: bool,
@@ -237,9 +239,8 @@ struct SteerReply {
 /// The thread the `thread/read` reply `reply` names, or `None` when it carries no readable thread.
 /// A member that does not read as its type reads as absent, never making the thread unreadable.
 pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading> {
-    let thread = read_codex_object::<ThreadReply>(reply.get())
-        .and_then(|reply| reply.thread)
-        .and_then(|thread| read_codex_object::<ThreadReadingMembers>(thread.get()))?;
+    let data = read_codex_object::<ThreadReply>(reply.get())?.thread?;
+    let thread = read_codex_object::<ThreadReadingMembers>(data.get())?;
     let source = thread
         .source
         .and_then(|source| serde_json::from_str::<Value>(source.get()).ok());
@@ -284,6 +285,8 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         agent_role: thread
             .agent_role
             .and_then(|role| read_codex_given_text(&role)),
+        reasoning_effort: read_codex_object::<ReasoningEffortReply>(data.get())
+            .map(|reply| reply.reasoning_effort),
         model: thread.model.and_then(|model| read_codex_given_text(&model)),
         can_accept_direct_input: thread
             .can_accept_direct_input

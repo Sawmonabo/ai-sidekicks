@@ -17,7 +17,9 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
-use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
+use sidekicks_contracts::session::controls::methods::{
+    SessionCommandAnswer, SessionUsageAnswerRequest,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -767,13 +769,19 @@ pub trait ProviderDriver:
         params: UpdateSessionModeParams,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Answers, before any run is made, a command whose provider command would change more than
-    /// this session, applying it to the session alone; a driver with no such command answers
-    /// `NotAnswered` for every text.
+    /// Apply a session-only command before a run. All other text returns `NotAnswered`.
     fn answer_session_command(
         &self,
         params: AnswerSessionCommandParams,
     ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>>;
+
+    /// Settle an offered usage action on its originating lead. None where unsupported.
+    fn answer_usage_notice(
+        &self,
+        _request: SessionUsageAnswerRequest,
+    ) -> Option<BoxFuture<'_, Result<bool, DriverError>>> {
+        None
+    }
 
     /// Asks on a copy. A closed session drops the answer and a failed turn fails the call.
     fn ask_side_question(

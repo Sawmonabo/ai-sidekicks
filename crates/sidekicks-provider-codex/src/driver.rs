@@ -16,7 +16,9 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
-use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
+use sidekicks_contracts::session::controls::methods::{
+    SessionCommandAnswer, SessionUsageAnswerRequest,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -737,6 +739,13 @@ impl ProviderDriver for CodexDriver {
         params: AnswerSessionCommandParams,
     ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>> {
         self.answer_session_command(params).boxed()
+    }
+
+    fn answer_usage_notice(
+        &self,
+        request: SessionUsageAnswerRequest,
+    ) -> Option<BoxFuture<'_, Result<bool, DriverError>>> {
+        Some(self.settle_usage_notice(request).boxed())
     }
 
     fn ask_side_question(

@@ -29,7 +29,8 @@ use tokio::sync::{Notify, oneshot};
 use crate::driver::test_registry::new_run_id;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::{
-    DaemonTurnHeld, LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
+    DaemonTurnHeld, LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError, UsageLead,
+    UsageReading, UsageWrite,
 };
 use crate::run::delivery::{
     InboundDelivery, InboundOutcome, LateAppendableRow, MachineScopedRow, RunSetupRefusal,
@@ -406,6 +407,14 @@ impl RunHost for RecordingRunEngine {
         _state: ProviderOutputSpeedState,
     ) -> BoxFuture<'_, Result<(), RunHostError>> {
         async { Ok(()) }.boxed()
+    }
+
+    fn usage_notice(
+        &self,
+        _lead: UsageLead,
+        _change: Option<UsageWrite>,
+    ) -> BoxFuture<'_, Result<Option<UsageReading>, RunHostError>> {
+        async { Ok(None) }.boxed()
     }
 
     fn offer_lower_credit_model(
