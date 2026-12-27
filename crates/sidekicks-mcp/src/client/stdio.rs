@@ -7,7 +7,7 @@
 //!   onto its folder when it is a relative path and found along that environment's `PATH` when it
 //!   is a bare name.
 //! - Its error output goes to the service log line by line and into the bounded tail its exit
-//!   carries, so a server that dies at its start says why.
+//!   carries, so a server that dies during startup or later says why.
 //! - It closes as the protocol asks: its input closed, 2 s, `SIGTERM` to its group, 2 s, then a
 //!   kill of the group; a connection dropped unclosed kills it at once.
 
@@ -15,7 +15,7 @@ use std::error::Error;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -43,11 +43,10 @@ use sidekicks_provider::spawn_environment::{
     remove_environment_names,
 };
 use sidekicks_provider::wsl::{self, GuestCommand};
-use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
+use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
-use sidekicks_workflow::secrets::redaction::{RunRedaction, StreamScrubber};
+use sidekicks_workflow::secrets::redaction::RunRedaction;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -72,7 +71,26 @@ type ErrorOutputTail = OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
 
 /// How a stdio server's process ended: its exit with its error output's tail, or why its end
 /// could not be read.
-pub(crate) type ProcessEnd = Result<ProcessExit, Arc<io::Error>>;
+pub(super) type ProcessEnd = Result<ProcessExit, Arc<ProcessWaitError>>;
+
+/// The output can arrive before a guest disconnects without returning an exit status.
+#[derive(Debug, thiserror::Error)]
+#[error("could not read how the tool server ended")]
+pub(super) struct ProcessWaitError {
+    #[source]
+    cause: io::Error,
+    /// The same terminal text the exit would have carried.
+    pub(super) output: String,
+}
+
+/// The last lines of a process that exited during startup or after connecting.
+pub(super) fn process_output(exit: &ProcessExit) -> &str {
+    match exit {
+        ProcessExit::Code(end) => end.output_tail.as_str(),
+        ProcessExit::Signal(end) => end.output_tail.as_str(),
+        ProcessExit::Silent(end) => end.output_tail.as_str(),
+    }
+}
 
 /// A tool server the daemon starts as a child and talks to over its standard input and output.
 #[derive(Serialize, Deserialize)]
@@ -112,7 +130,7 @@ impl McpServerSandbox {
         self,
         spawner: &Spawner,
         scope: &McpConnectionScope,
-        scrubber: StreamScrubber,
+        redaction: RunRedaction,
         profiles: Vec<serde_json::Value>,
     ) -> io::Result<ServerPipes> {
         let mut sandbox = self.policy.command;
@@ -133,7 +151,7 @@ impl McpServerSandbox {
                 child.ends,
                 Some(child.error),
                 &scope.server_name,
-                scrubber,
+                redaction,
                 child.exit,
             ),
         })
@@ -149,7 +167,7 @@ impl ServerPipes {
         spawner: &Spawner,
         server: McpStdioServer,
         server_name: McpServerName,
-        scrubber: StreamScrubber,
+        redaction: RunRedaction,
         opening: Option<McpServerOpening>,
     ) -> io::Result<Self> {
         let daemon_pid = std::process::id();
@@ -178,7 +196,7 @@ impl ServerPipes {
                 let input = child.inner_mut().stdin().take();
                 let error = child.inner_mut().stderr().take();
                 // A canceled caller drops the spawner's reply. Install the group reaper first.
-                let process = StdioProcess::supervise(child, error, &server_name, scrubber);
+                let process = StdioProcess::supervise(child, error, &server_name, redaction);
                 let (Some(output), Some(input)) = (output, input) else {
                     return Err(io::Error::other(
                         "the tool server's standard streams were not piped",
@@ -288,7 +306,7 @@ impl McpServerConnection {
         };
         let environment = compose_server_environment(base, &server.environment, rules)?;
         // A server can echo its entry's values in a failure, split over several writes.
-        let scrubber = RunRedaction::new(
+        let redaction = RunRedaction::new(
             &server
                 .environment
                 .iter()
@@ -296,8 +314,7 @@ impl McpServerConnection {
                 .chain(server.arguments.iter())
                 .map(|value| SecretString::from(value.as_str()))
                 .collect::<Vec<_>>(),
-        )
-        .stream();
+        );
         if scope.distribution.is_some()
             && names_windows_program(&server.program.to_string_lossy(), &server.arguments)
         {
@@ -319,7 +336,7 @@ impl McpServerConnection {
         }
         let pipes = if let Some(sandbox) = scope.sandbox.take() {
             let mut pipes = start
-                .launch(sandbox.start(spawner, &scope, scrubber, sandbox_profiles))
+                .launch(sandbox.start(spawner, &scope, redaction, sandbox_profiles))
                 .await?;
             if let Err(error) = start.launch(pipes.send_server(server)).await {
                 drop((pipes.input, pipes.output));
@@ -348,7 +365,7 @@ impl McpServerConnection {
                 child.ends,
                 Some(child.error),
                 &scope.server_name,
-                scrubber,
+                redaction,
                 async move { child.exit.await.map_err(io::Error::other)? },
             );
             ServerPipes {
@@ -362,7 +379,7 @@ impl McpServerConnection {
                     spawner,
                     server,
                     scope.server_name.clone(),
-                    scrubber,
+                    redaction,
                     opening,
                 ))
                 .await?
@@ -374,15 +391,17 @@ impl McpServerConnection {
         Self::open(transport, raw, scope, start).boxed().await
     }
 
-    /// How a stdio server's process ended, once it did: closed, killed or on its own, the tail
-    /// of its error output beside it; `None` at once for a server at an address.
-    #[expect(
-        dead_code,
-        reason = "the session's tool-server connection opener shows a server that ended unasked \
-                  as failed, with what it wrote"
-    )]
-    pub(crate) async fn wait_for_process_end(&self) -> Option<ProcessEnd> {
-        Some(self.process.as_ref()?.end().await)
+    /// A descendant can still hold the pipes after the server itself exited.
+    pub(super) fn process_ended(&self) -> bool {
+        self.process.as_ref().is_some_and(|process| {
+            process.end.has_changed().is_err() || process.end.borrow().is_some()
+        })
+    }
+
+    /// Follow only the supervisor's result. The wait keeps neither the transport nor the
+    /// process alive. A server at an address has no process to watch.
+    pub(super) fn wait_for_process_end(&self) -> Option<impl Future<Output = ProcessEnd> + use<>> {
+        self.process.as_ref().map(StdioProcess::end)
     }
 }
 
@@ -393,14 +412,14 @@ impl StdioProcess {
         child: Box<dyn ChildWrapper>,
         error_output: Option<tokio::process::ChildStderr>,
         server_name: &McpServerName,
-        scrubber: StreamScrubber,
+        redaction: RunRedaction,
     ) -> Self {
         let (ends, asked) = ChildEnds::new();
         Self::observed(
             Arc::new(ends),
             error_output,
             server_name,
-            scrubber,
+            redaction,
             supervise_child(child, asked),
         )
     }
@@ -409,49 +428,52 @@ impl StdioProcess {
         ends: Arc<ChildEnds>,
         error_output: Option<impl AsyncRead + Unpin + Send + 'static>,
         server_name: &McpServerName,
-        scrubber: StreamScrubber,
+        redaction: RunRedaction,
         exit: impl Future<Output = io::Result<sidekicks_platforms::ChildExit>> + Send + 'static,
     ) -> Self {
-        let tail = Arc::new(Mutex::new(ErrorOutputTail::new()));
-        let reader = error_output.map(|error_output| {
-            tokio::spawn(read_error_output(
-                error_output,
-                server_name.as_str().to_owned(),
-                Arc::clone(&tail),
-                scrubber,
-            ))
-        });
+        let server = server_name.as_str().to_owned();
         let (published, end) = watch::channel(None);
         tokio::spawn(async move {
-            let status = exit.await;
-            if let Some(mut reader) = reader
-                && tokio::time::timeout(ERROR_OUTPUT_DRAIN, &mut reader)
-                    .await
-                    .is_err()
-            {
-                // Other holders can outlive the process. Keep the tail up to this point.
-                reader.abort();
+            let mut tail = ErrorOutputTail::new();
+            let status = match error_output {
+                Some(error_output) => {
+                    read_error_output(error_output, &server, &mut tail, &redaction, exit).await
+                }
+                None => exit.await,
+            };
+            // Stripping a color or cursor sequence can bring parts of a private value
+            // together again. Check the displayed text before the final tail cut.
+            if let std::borrow::Cow::Owned(clean) = redaction.scrub(tail.shown_text()) {
+                tail = ErrorOutputTail::new();
+                tail.push(clean.as_bytes());
             }
-            let tail = std::mem::replace(&mut *lock(&tail), ErrorOutputTail::new());
-            published.send_replace(Some(
-                status
-                    .map(|exit| compose_process_exit(exit, tail))
-                    .map_err(Arc::new),
-            ));
+            published.send_replace(Some(match status {
+                Ok(exit) => Ok(compose_process_exit(exit, tail)),
+                Err(cause) => Err(Arc::new(ProcessWaitError {
+                    cause,
+                    output: sidekicks_ipc::redaction::sanitize_failure_reason(
+                        &tail.into_text(),
+                        PROVIDER_FAILURE_DETAIL_MAX_LEN,
+                    ),
+                })),
+            }));
         });
         Self { ends, end }
     }
 
     /// How the process ended, once it did.
-    pub(super) async fn end(&self) -> ProcessEnd {
+    fn end(&self) -> impl Future<Output = ProcessEnd> + use<> {
         let mut end = self.end.clone();
-        match end.wait_for(Option::is_some).await {
-            Ok(ended) => ended
-                .clone()
-                .expect("the wait returns only once the end is published"),
-            Err(_supervisor_gone) => Err(Arc::new(io::Error::other(
-                "the tool server's process was no longer waited on",
-            ))),
+        async move {
+            match end.wait_for(Option::is_some).await {
+                Ok(ended) => ended
+                    .clone()
+                    .expect("the wait returns only once the end is published"),
+                Err(_supervisor_gone) => Err(Arc::new(ProcessWaitError {
+                    cause: io::Error::other("the tool server's process was no longer waited on"),
+                    output: NO_OUTPUT.to_owned(),
+                })),
+            }
         }
     }
 
@@ -575,18 +597,19 @@ async fn supervise_child(
     Ok(read_child_exit(&status?, asked_end))
 }
 
-/// Reads `error_output` to its end, chunk by chunk, into `tail` and line by line into the service
-/// log under `server`, each line cut at 4 KiB so a line that never ends holds no more.
+/// Waits for the process while reading its error output into the tail and logging each line
+/// up to 4 KiB. Drains briefly after exit in case another process still holds the pipe.
 async fn read_error_output(
     error_output: impl AsyncRead + Unpin,
-    server: String,
-    tail: Arc<Mutex<ErrorOutputTail>>,
-    mut scrubber: StreamScrubber,
-) {
+    server: &str,
+    tail: &mut ErrorOutputTail,
+    redaction: &RunRedaction,
+    exit: impl Future<Output = io::Result<sidekicks_platforms::ChildExit>>,
+) -> io::Result<sidekicks_platforms::ChildExit> {
     let mut line = Vec::new();
     let what = format!("the error output of tool server '{server}'");
     let mut record = |chunk: &[u8]| {
-        lock(&tail).push(chunk);
+        tail.push(chunk);
         for piece in chunk.split_inclusive(|byte| *byte == b'\n') {
             let (body, is_line_end) = match piece.split_last() {
                 Some((b'\n', body)) => (body, true),
@@ -595,16 +618,31 @@ async fn read_error_output(
             let room = LOGGED_LINE_MAX_BYTES.saturating_sub(line.len());
             line.extend_from_slice(&body[..body.len().min(room)]);
             if is_line_end {
-                log_error_output_line(&server, &line);
+                log_error_output_line(server, &line);
                 line.clear();
             }
         }
     };
-    read_output_chunks(error_output, &what, |chunk| record(&scrubber.push(chunk))).await;
+    let mut scrubber = redaction.stream();
+    let status = {
+        let reading =
+            read_output_chunks(error_output, &what, |chunk| record(&scrubber.push(chunk)));
+        tokio::pin!(reading, exit);
+        tokio::select! {
+            biased;
+            status = &mut exit => {
+                let _drain = tokio::time::timeout(ERROR_OUTPUT_DRAIN, reading).await;
+                status
+            }
+            () = &mut reading => exit.await,
+        }
+    };
+    // Even a timed-out drain owes the last bytes held back for a split secret.
     record(&scrubber.finish());
     if !line.is_empty() {
-        log_error_output_line(&server, &line);
+        log_error_output_line(server, &line);
     }
+    status
 }
 
 fn log_error_output_line(server: &str, line: &[u8]) {
@@ -673,7 +711,7 @@ mod tests {
             child,
             None,
             &scope.server_name,
-            super::RunRedaction::new(&[]).stream(),
+            super::RunRedaction::new(&[]),
         );
         let (opened, _server) = start_test_server(
             scope,

@@ -391,12 +391,10 @@ macro_rules! inventory_entry {
                 #[schemars(with = "WireInstant")]
                 #[garde(dive)]
                 observed_at: Option<WireInstant>,
-                /// Why the server reads `failed` where a read outside every session decided it:
-                /// the machine probe's reading, in the provider's words or the daemon's line where
-                /// the provider gave none, or the provider's own verdict on the plugin that
-                /// declares the server, read with the provider's plugin list. Present only while
-                /// one of those decides a `failed` status, with no credential, address query or
-                /// file path in it.
+                /// Why the server reads `failed`, from the deciding stdio leg, the machine
+                /// probe or the provider's verdict on the plugin that declares the server.
+                /// Present only while that reading decides the failure, with no credential,
+                /// address query or file path in it.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",

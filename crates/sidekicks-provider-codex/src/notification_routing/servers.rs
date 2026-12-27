@@ -4,7 +4,9 @@
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusProducer};
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerReading, McpServerStatusEmission, McpServerStatusProducer,
+};
 
 use super::{CodexRoutableFrame, report};
 use crate::app_server_protocol::MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
@@ -13,6 +15,7 @@ use crate::mcp::status_list::{
     ServerScope, combine_registrations, list_codex_mcp_server_statuses, statuses_by_name,
 };
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::tools::normalize_codex_mcp_server_status_notification;
 
 /// Reports only startups for this live conversation. Helpers have no separate status leg.
@@ -83,7 +86,7 @@ pub(super) async fn report_mcp_server_startup(
             .map(|(_, row)| row.clone())
             .reduce(combine_registrations)
         {
-            producer.report_status(summary);
+            report_reading(record.daemon_tool_servers.as_ref(), &producer, summary);
         }
     }
     for rejection in read.rejections {
@@ -126,8 +129,28 @@ async fn list_settled_mcp_servers(record: &CodexSessionRecord, producer: &McpSer
         proxy.remember_statuses(&listed);
     }
     for row in statuses_by_name(listed.rows, &record.mcp_server_startups.readings).into_values() {
-        producer.report_status(row);
+        report_reading(record.daemon_tool_servers.as_ref(), producer, row);
     }
+}
+
+// A startup or listing can describe the listener after its server has already failed.
+// Keep the current connection's failure until that connection starts again.
+fn report_reading(
+    servers: Option<&CodexDaemonToolServers>,
+    producer: &McpServerStatusProducer,
+    mut reading: McpServerStatusEmission,
+) {
+    if reading.reading != McpServerReading::SwitchedOff
+        && let Some(current) = servers
+            .and_then(|servers| servers.external.connection(reading.server_name.as_str()))
+            .and_then(|connection| connection.upgrade())
+            .map(|connection| connection.status())
+        && current.reading == McpServerReading::Observed(McpServerStatus::Failed)
+    {
+        reading.reading = current.reading;
+        reading.failure_text = current.failure_text;
+    }
+    producer.report_status(reading);
 }
 
 fn active_apps(record: &CodexSessionRecord) -> Vec<McpServerName> {

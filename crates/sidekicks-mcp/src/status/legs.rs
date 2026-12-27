@@ -171,9 +171,9 @@ impl McpLegs {
     }
 
     /// Applies one server's reading from a leg, `binding` being the effective binding the leg
-    /// serves it from. A notice goes out when the leg's own status changed. A switch-off takes the
-    /// leg out of the aggregate with a `sessionEnded`, its last status kept, and a leg that now
-    /// serves the name from another binding leaves the old one the same way. A switched-off leg
+    /// serves it from. A notice goes out when the leg's status or failure text changes.
+    /// A switch-off takes the leg out of the aggregate with a `sessionEnded`, keeping its last
+    /// status. A leg serving another binding leaves the old one the same way. A switched-off leg
     /// that reports again counts as new on the binding. A reading that lists the server's tools
     /// replaces the leg's list, and one that lists none leaves it. A retired leg's reading changes
     /// nothing.
@@ -214,6 +214,7 @@ impl McpLegs {
         // switched off, so its return reads as new; the entry the leg held for the name on another
         // binding, when it moved; and whether a switch-off took the leg out of this binding's
         // aggregate.
+        let mut failure_changed = false;
         let (previous, moved_from, is_new_on_binding, has_left_aggregate) =
             match leg.servers.entry(update.server_name) {
                 Entry::Occupied(mut held) if held.get().binding_key == key => {
@@ -225,7 +226,9 @@ impl McpLegs {
                             server.status = Some(status);
                             server.failed_reason = update.failed_reason;
                             server.is_switched_off = false;
-                            // The newest text, so a later notice this leg decides quotes it.
+                            // The transport can close before the process's last error arrives.
+                            failure_changed = status == McpServerStatus::Failed
+                                && server.failure_text != update.failure_text;
                             server.failure_text.clone_from(&update.failure_text);
                         }
                         // The last status and its text stay; the leg leaves the aggregate, answered
@@ -284,7 +287,7 @@ impl McpLegs {
             );
         }
         if let McpServerReading::Observed(status) = update.reading
-            && previous != Some(status)
+            && (previous != Some(status) || failure_changed)
         {
             outcome.changes.push(StatusChange {
                 binding_key: key,
@@ -402,8 +405,8 @@ impl McpLegs {
     }
 
     /// `key`'s status, the legs in its aggregate, its server's newest tools (the newest list a
-    /// live leg in the aggregate reported, else the probe's) and the probe's failure text where
-    /// its reading decides a `failed` status; `unknown` with no leg and no tools for a binding
+    /// live leg in the aggregate reported, else the probe's) and the failure text of the deciding
+    /// reading for a `failed` status; `unknown` with no leg and no tools for a binding
     /// nothing reports.
     pub(super) fn reading(&self, key: &McpBindingKey) -> McpBindingStatusReading {
         let Some(binding_status) = self.bindings.get(key) else {
@@ -412,7 +415,7 @@ impl McpLegs {
                 legs: Vec::new(),
                 observed_at: None,
                 tools: Arc::default(),
-                probe_failure_reason: None,
+                failure_text: None,
             };
         };
         let fold = fold(&self.legs, key, binding_status);
@@ -424,13 +427,12 @@ impl McpLegs {
         let legs: Vec<McpServerLegStatus> = live_servers(&self.legs, key, binding_status)
             .map(|(leg_id, server, status)| leg_status(leg_id, server, status))
             .collect();
-        // With no live leg in the aggregate the probe's reading is the one that decides.
-        let probe_failure_reason = (legs.is_empty() && fold.status == McpServerStatus::Failed)
+        let failure_text = (fold.status == McpServerStatus::Failed)
             .then_some(fold.failure_text)
             .flatten();
         McpBindingStatusReading {
             status: fold.status,
-            probe_failure_reason,
+            failure_text,
             legs,
             observed_at: fold.observed_at,
             tools: leg_tools

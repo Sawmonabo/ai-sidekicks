@@ -118,6 +118,10 @@
   font-weight: 600;
 }
 
+.meridian-mcp__detail > .meridian-settings-page__state--failed {
+  white-space: pre-wrap;
+}
+
 .meridian-mcp__detail-block {
   display: flex;
   flex-direction: column;

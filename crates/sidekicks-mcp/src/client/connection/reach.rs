@@ -11,7 +11,6 @@ use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_platforms::Spawner;
@@ -21,7 +20,7 @@ use sidekicks_std::output_tail::NO_OUTPUT;
 
 use super::{McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection};
 use crate::client::http::{McpRequestAuthorizer, NoAuthorization};
-use crate::client::stdio::{McpServerBaseEnvironment, McpStdioServer};
+use crate::client::stdio::{McpServerBaseEnvironment, McpStdioServer, process_output};
 use crate::sign_in::service::SignInService;
 
 impl McpServerConnection {
@@ -161,12 +160,7 @@ fn start_error(
         return Box::new(error);
     };
     let (cause, tail) = if let McpConnectionError::ProcessFailedStart { cause, exit } = &error {
-        let tail = match &**exit {
-            ProcessExit::Code(end) => end.output_tail.as_str(),
-            ProcessExit::Signal(end) => end.output_tail.as_str(),
-            ProcessExit::Silent(end) => end.output_tail.as_str(),
-        };
-        (&**cause, tail)
+        (&**cause, process_output(exit))
     } else {
         (&error, NO_OUTPUT)
     };

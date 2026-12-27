@@ -78,7 +78,10 @@ impl McpInventoryService {
                 status_reading.status,
                 status_reading.observed_at,
                 status_reading
-                    .probe_failure_reason
+                    .failure_text
+                    .filter(|_| {
+                        legs.is_none() || matches!(config, McpServerConfigView::Stdio { .. })
+                    })
                     .and_then(|text| failure_reason_text(&text)),
             ),
         };

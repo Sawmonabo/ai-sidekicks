@@ -42,6 +42,7 @@ use crate::client::requests::{PageCursors, RequestWait};
 use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::sign_in::service::SignInService;
 
+mod exit;
 mod grants;
 
 /// The front of the provider's configured servers, registered on the daemon's tool routes.
@@ -383,7 +384,9 @@ impl ConfiguredServer {
         connection: &Arc<McpServerConnection>,
         registration: Option<&RuntimeBindingId>,
     ) -> Result<(), ErrorData> {
-        if self.route.registration(&self.server.binding)?.as_ref() == registration
+        if !self.standing.is_stopping()
+            && !self.standing.is_closed()
+            && connection.require_registration(registration).is_ok()
             && self
                 .standing
                 .current()
@@ -451,6 +454,16 @@ impl ConfiguredServer {
         failure: Option<String>,
         tools: Option<Vec<McpListedTool>>,
     ) {
+        // A late listing or transport error cannot replace the process's last words.
+        if status != McpServerStatus::Starting
+            && failure.is_none()
+            && self
+                .standing
+                .current()
+                .is_some_and(|live| live.process_ended())
+        {
+            return;
+        }
         let current = {
             let mut reading = lock(&self.status);
             reading.reading = McpServerReading::Observed(status);
@@ -519,7 +532,7 @@ impl ConfiguredServer {
                 self.report_failure(classify_failure(&error));
                 ErrorData::internal_error(error.to_string(), None)
             })? {
-                if live.service.is_closed() {
+                if live.service.is_closed() || live.process_ended() {
                     return Err(self.request_error(ServiceError::TransportClosed));
                 }
                 return Ok(live);
@@ -602,7 +615,9 @@ impl ConfiguredServer {
                         "The tool server could not be reached",
                     )
                 };
-                self.report(status, Some(message.to_owned()), None);
+                let reason =
+                    exit::startup_output(error.as_ref()).unwrap_or_else(|| message.to_owned());
+                self.report(status, Some(reason), None);
                 return Err(ErrorData::internal_error(message, None));
             }
         };
@@ -631,6 +646,7 @@ impl ConfiguredServer {
         }
         *lock(&self.listing) = ToolPages::default();
         self.report(McpServerStatus::Connected, None, None);
+        self.follow_process(&connection, registration);
         client.registration_changed(&self.key);
         client.prompt_watchers.notify(self.key.0);
         Ok(connection)

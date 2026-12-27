@@ -65,8 +65,8 @@ pub(crate) struct McpBindingStatusReading {
     /// The server's tools in the newest list a live leg in the aggregate reported, else the
     /// machine probe's, shared with the register rather than copied; empty where none is held.
     pub(crate) tools: Arc<[McpListedTool]>,
-    /// The machine probe's newest failure reason, where its reading decides a `failed` status.
-    pub(crate) probe_failure_reason: Option<String>,
+    /// The text of the live leg or machine probe that decided a `failed` status.
+    pub(crate) failure_text: Option<String>,
 }
 
 /// How many changed lists a session's server feed may fall behind before it reads its list again
