@@ -352,12 +352,12 @@ pub(super) fn read_snapshot(
             revoke_pending_on_machine_ids: pending,
         });
     }
+    let owner = read_user(store, user)?.ok_or_else(|| {
+        AccountStoreError::Row(serde::de::Error::custom("missing device list owner"))
+    })?;
     Ok(DeviceListSnapshot {
-        user_handle: read_user(store, user)?
-            .ok_or_else(|| {
-                AccountStoreError::Row(serde::de::Error::custom("missing device list owner"))
-            })?
-            .identity_ref,
+        user_handle: owner.identity_ref.clone(),
+        account: owner.account(),
         statement_head: list.head,
         machines,
         devices,

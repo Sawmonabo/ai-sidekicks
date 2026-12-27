@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
+use crate::account::methods::AccountReadResponse;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::machine::id::MachineId;
 use crate::machine::settings::NotificationKindSwitches;
@@ -148,6 +149,9 @@ pub struct PasskeyEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceListSnapshot {
+    /// The active account and current label for its passkeys.
+    #[garde(dive)]
+    pub account: AccountReadResponse,
     /// The signed-in user’s WebAuthn handle, for the authenticator’s credential list.
     pub user_handle: UserHandle,
     /// The latest statement reflected in these rows, `null` only before the chain opens.

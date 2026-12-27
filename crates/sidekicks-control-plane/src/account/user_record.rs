@@ -14,6 +14,7 @@ use sidekicks_contracts::webauthn::ceremony::UserHandle;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use super::devices::Change;
 use super::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
@@ -29,6 +30,16 @@ pub(crate) struct UserRecord {
     pub(crate) display_name: FreeFormText<{ usize::MAX }>,
     /// The user handle.
     pub(crate) identity_ref: UserHandle,
+}
+
+impl UserRecord {
+    /// The signed-in account's projection on reads and the device stream.
+    pub(super) fn account(self) -> AccountReadResponse {
+        AccountReadResponse {
+            user_id: self.id,
+            display_name: self.display_name,
+        }
+    }
 }
 
 /// The user `user_id` names, or `None` when there is none.
@@ -57,10 +68,7 @@ pub(super) async fn read_account<S: SharedAccountStore, V, L>(
             &routes.store,
             move |store, caller| -> RouteOutcome<AccountReadResponse> {
                 Ok(read_user(store, &caller.claims.user_id)?
-                    .map(|user| AccountReadResponse {
-                        user_id: user.id,
-                        display_name: user.display_name,
-                    })
+                    .map(UserRecord::account)
                     .ok_or(ControlPlaneRefusal::Unauthenticated(
                         AuthenticationFault::TokenInvalid,
                     )))
@@ -80,9 +88,9 @@ pub(super) async fn update_name<S: SharedAccountStore, V, L>(
 ) -> Result<Json<AccountNameUpdateResponse>, ControlPlaneRefusal> {
     let clock = routes.clock;
     let outcome = caller
-        .run_step(
-            &routes.store,
-            move |store, caller| -> RouteOutcome<AccountNameUpdateResponse> {
+        .run_update(
+            &routes,
+            move |store, caller, changes| -> RouteOutcome<AccountNameUpdateResponse> {
                 let updated_at = WireInstant::from_timestamp(clock()?)
                     .expect("the clock reads a four-digit year");
                 store.execute(
@@ -92,6 +100,7 @@ pub(super) async fn update_name<S: SharedAccountStore, V, L>(
                         SqlValue::Text(caller.claims.user_id.clone()),
                     ],
                 )?;
+                changes.record(&caller.claims.user_id, Change::Refresh);
                 Ok(Ok(AccountNameUpdateResponse { updated_at }))
             },
         )

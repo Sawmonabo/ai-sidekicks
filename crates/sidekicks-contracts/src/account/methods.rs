@@ -228,7 +228,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "The hosted account's name, chain opening and export.",
     definitions: &[
         Definition::read::<AccountChainOpenRequest>(),
-        Definition::read::<AccountReadResponse>().checked(),
+        Definition::read::<AccountReadResponse>(),
         Definition::read::<AccountNameUpdateRequest>(),
         Definition::read::<AccountNameUpdateResponse>(),
         Definition::read::<AccountRecord>(),
