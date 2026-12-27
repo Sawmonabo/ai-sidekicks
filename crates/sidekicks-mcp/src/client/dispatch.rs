@@ -56,24 +56,23 @@ pub struct McpToolDispatch {
     recorder: McpTaskHandleRecorder,
 }
 
-/// Why a call was not dispatched.
+/// Why a call was not dispatched. The dispatch writes no new receipt on these paths.
+/// An agent retains responsibility for its receipt claimed before tool selection.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpToolDispatchError {
-    /// The caller canceled before the call was sent; no receipt was written.
+    /// The caller canceled before the call was sent.
     #[error("the tool call was canceled before it was sent")]
     Canceled,
-    /// The session's connections closed before the call was sent; no receipt was written.
+    /// The session's connections closed before the call was sent.
     #[error("the session's tool-server connections closed")]
     SessionClosed,
-    /// The client is stopping: before the call was sent, no receipt written; or the call ended
-    /// without the server's answer as the client stopped, its receipt left in flight.
+    /// The client is stopping. A claim with no answer stays in flight for recovery.
     #[error("the tool-server client is stopping")]
     ClientStopping,
-    /// No connection to the server is live in the session; no receipt was written.
+    /// No connection to the server is live in the session.
     #[error("the tool server is not connected in this session")]
     NotConnected,
-    /// The server's tools, which say whether the tool takes a task, could not be read; no receipt
-    /// was written.
+    /// The server's tools, which say whether the tool takes a task, could not be read.
     #[error("the tool server's tools could not be read")]
     ToolsRead(#[source] McpRequestError),
     /// The receipt was not written, so the call was not sent.
@@ -298,11 +297,17 @@ impl McpToolDispatch {
             let race = if standing.is_stopping() {
                 Some(CallRace::ClientStopping)
             } else if standing.is_closed() {
+                if call.claimed.is_some() {
+                    return Err(McpToolDispatchError::SessionClosed);
+                }
                 Some(CallRace::Settled(
                     Ok(McpToolCallEnd::Canceled),
                     CommandOutcome::Unknown,
                 ))
             } else if cancellation.is_cancelled() || withdrawn {
+                if call.claimed.is_some() {
+                    return Err(McpToolDispatchError::Canceled);
+                }
                 Some(CallRace::Canceled)
             } else if !tool.is_current(standing)
                 || !registration.is_ok_and(|expected| {

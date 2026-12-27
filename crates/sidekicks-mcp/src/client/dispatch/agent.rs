@@ -241,19 +241,25 @@ impl AgentCallReceipt {
                     ErrorData::internal_error("The server returned an invalid tool result", None)
                 })
             }
-            Ok(McpToolCallEnd::Canceled) => Err(canceled()),
+            // A dropped request sends a one-way cancellation. Only a confirmed task
+            // cancellation has a known outcome and can be reported as stopped.
+            Ok(McpToolCallEnd::Canceled) if dispatched.outcome == CommandOutcome::Failed => {
+                Err(canceled())
+            }
             Ok(McpToolCallEnd::Failed { error } | McpToolCallEnd::TaskUnknown { error })
             | Err(McpToolCallError::Request(McpRequestError::Refused { error, .. })) => Err(
                 serde_json::from_value(Value::Object(error)).unwrap_or_else(|_| {
                     ErrorData::internal_error("The server returned an invalid tool error", None)
                 }),
             ),
-            Ok(McpToolCallEnd::ConnectionClosed | McpToolCallEnd::InputLost) => {
-                Err(ErrorData::internal_error(
-                    "The tool's outcome is unknown. The call was not repeated.",
-                    None,
-                ))
-            }
+            Ok(
+                McpToolCallEnd::Canceled
+                | McpToolCallEnd::ConnectionClosed
+                | McpToolCallEnd::InputLost,
+            ) => Err(ErrorData::internal_error(
+                "The tool's outcome is unknown. The call was not repeated.",
+                None,
+            )),
             Err(
                 McpToolCallError::Service(ServiceError::McpError(error))
                 | McpToolCallError::Request(McpRequestError::Service(ServiceError::McpError(error))),
