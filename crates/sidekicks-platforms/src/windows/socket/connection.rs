@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, FALSE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
+use crate::windows::error_codes::win32_code;
 use crate::windows::process_user::ProcessUser;
 use crate::windows::socket::path::is_local_pipe_path;
 
@@ -63,8 +64,7 @@ async fn open_pipe(socket_path: &Path) -> io::Result<File> {
     loop {
         match options.open(socket_path) {
             Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed())
-                    && attempt < PIPE_BUSY_ATTEMPTS =>
+                if win32_code(&error) == Some(ERROR_PIPE_BUSY) && attempt < PIPE_BUSY_ATTEMPTS =>
             {
                 attempt += 1;
                 tokio::time::sleep(PIPE_BUSY_WAIT).await;

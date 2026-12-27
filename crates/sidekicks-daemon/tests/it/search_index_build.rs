@@ -5,13 +5,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use sidekicks_daemon::daemon::schema::schema_parts;
-use sidekicks_platforms::{PinnedProcess, pin_child_process, process_table};
+use sidekicks_platforms::{PinnedProcess, ProcessTable, pin_child_process};
 use sidekicks_session::search::index::live::test_services::TestDaemonServices;
 use sidekicks_session::search::index::live::{LiveIndex, LiveIndexOptions};
 use sidekicks_store::database::connection::writer_open::SEARCH_INDEX_FOLDER_NAME;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::helpers::{daemon_program, spawner};
 
@@ -90,47 +89,14 @@ fn store_titled_sessions(database: &TestDatabase) {
     transaction.commit().expect("the test's sessions commit");
 }
 
-/// The build's process: a child of this test process whose command line names `index_folder`,
-/// since other tests in this binary start the same program. The command lines are read only for
-/// this process's children, which keeps each read of the table cheap.
-fn find_build_process(system: &mut System, index_folder: &Path) -> Option<Pid> {
-    let test_process = Pid::from_u32(std::process::id());
-    // Processes only: a thread is listed as a child of its process, and is never the build.
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().without_tasks(),
-    );
-    let children: Vec<Pid> = system
-        .processes()
-        .values()
-        .filter(|process| process.parent() == Some(test_process))
-        .map(sysinfo::Process::pid)
-        .collect();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&children),
-        true,
-        ProcessRefreshKind::nothing()
-            .without_tasks()
-            .with_cmd(UpdateKind::Always),
-    );
-    children.into_iter().find(|child| {
-        system.process(*child).is_some_and(|process| {
-            process
-                .cmd()
-                .iter()
-                .any(|argument| argument == index_folder.as_os_str())
-        })
-    })
-}
-
 /// Waits for the build's process to appear and pins it, so its exit can be read after the close
 /// has ended it.
 async fn pin_build_process(index_folder: &Path) -> PinnedProcess {
-    let mut system = process_table();
+    let mut table = ProcessTable::default();
     loop {
-        if let Some(build) = find_build_process(&mut system, index_folder) {
-            return pin_child_process(build.as_u32()).expect("the build's process is pinned");
+        // Other tests start the same program. Only this build names the index folder.
+        if let Some(build) = table.find_child(std::process::id(), Some(index_folder.as_os_str())) {
+            return pin_child_process(build).expect("the build's process is pinned");
         }
         tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
     }

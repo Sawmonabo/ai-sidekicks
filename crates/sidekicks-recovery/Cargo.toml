@@ -29,7 +29,6 @@ sidekicks-queue.workspace = true
 sidekicks-session.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
-sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

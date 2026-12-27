@@ -29,7 +29,7 @@ use crate::windows::process_start::launch::{
     LaunchedProcess, ProcessLaunch, compose_checked_command_line, launch_extended_process,
 };
 use crate::windows::tool_memory_cap::open_memory_job;
-use crate::windows::wide_text::{refuse_nul, wide_text};
+use crate::windows::wide_text::{refuse_nul, wide_string};
 
 /// A suspended tool and the job owning its descendants.
 pub(crate) struct ConsoleCommand {
@@ -56,15 +56,10 @@ pub(crate) fn start(
     let program = locate_program(command.get_program(), cwd, &environment)?;
     let argument_zero = argument_zero.unwrap_or(program.as_os_str());
     let mut command_line = compose_checked_command_line(argument_zero, command.get_args())?;
-    let mut program = wide_text(program.as_os_str())?;
-    program.push(0);
+    let program = wide_string(program.as_os_str())?;
     let environment = compose_environment_block(&environment)?;
     let working_folder = cwd
-        .map(|directory| {
-            let mut wide = wide_text(directory.as_os_str())?;
-            wide.push(0);
-            Ok::<_, io::Error>(wide)
-        })
+        .map(|directory| wide_string(directory.as_os_str()))
         .transpose()?;
 
     let job = create_kill_on_close_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;

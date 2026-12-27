@@ -23,8 +23,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
+use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{current_process, open_process};
-use crate::windows::wide_text::{read_wide_string, wide_text};
+use crate::windows::wide_text::{read_wide_string, wide_string};
 
 /// The user a process's token names, kept in the token's own record, which holds the user's id.
 pub(crate) struct ProcessUser {
@@ -151,8 +152,7 @@ pub(crate) fn read_user_sid_text() -> io::Result<String> {
 /// Resolve the account name Windows reports to the same SID form as the process token.
 /// Fails for an embedded NUL or if Windows cannot resolve the name or format the SID.
 pub(crate) fn account_sid_text(name: &OsStr) -> io::Result<String> {
-    let mut name = wide_text(name)?;
-    name.push(0);
+    let name = wide_string(name)?;
     let mut bytes = 0;
     let mut units = 0;
     let mut kind = 0;
@@ -169,7 +169,7 @@ pub(crate) fn account_sid_text(name: &OsStr) -> io::Result<String> {
         );
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.cast_signed()) {
+    if win32_code(&error) != Some(ERROR_INSUFFICIENT_BUFFER) {
         return Err(error);
     }
     let mut sid = vec![0_u32; (bytes as usize).div_ceil(size_of::<u32>())];
@@ -216,8 +216,7 @@ impl UserOnlyDescriptor {
 
     /// The descriptor the SDDL text `sddl` writes. Fails if the system refuses the text.
     pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let mut sddl = wide_text(OsStr::new(sddl))?;
-        sddl.push(0);
+        let sddl = wide_string(OsStr::new(sddl))?;
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: the SDDL is a live NUL-ended UTF-16 string, and the call writes a descriptor
         // it allocates, which `Drop` frees.

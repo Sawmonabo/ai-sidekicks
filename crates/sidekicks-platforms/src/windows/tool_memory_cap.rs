@@ -30,7 +30,7 @@ use super::known_folder::system_folder;
 use super::pinned_process::{PinnedProcess, current_process, end_job_processes};
 use super::process_containment::{apply_job_limits, create_named_job, job_has_active_processes};
 use super::process_user::{ProcessUser, UserOnlyDescriptor, restricting_sid, sid_text};
-use super::wide_text::wide_text;
+use super::wide_text::wide_string;
 use crate::{Spawner, ToolMemoryCap};
 
 const WRAPPER_ENDED: usize = 1;
@@ -103,8 +103,7 @@ pub(crate) async fn limit_command(wrapper: PinnedProcess, bytes: u64) -> io::Res
 
 /// Opens the job for assignment only. No child inherits this handle.
 pub(crate) fn open_memory_job(name: &str) -> io::Result<OwnedHandle> {
-    let mut name = wide_text(OsStr::new(name))?;
-    name.push(0);
+    let name = wide_string(OsStr::new(name))?;
     // SAFETY: the name is terminated and lives through the call.
     let handle = unsafe { OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, FALSE, name.as_ptr()) };
     if handle.is_null() {

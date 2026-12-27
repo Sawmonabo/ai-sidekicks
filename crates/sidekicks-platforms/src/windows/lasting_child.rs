@@ -32,7 +32,7 @@ use crate::windows::process_start::launch::{
     LaunchedProcess, ProcessLaunch, compose_checked_command_line, launch_extended_process,
 };
 use crate::windows::process_user::UserOnlyDescriptor;
-use crate::windows::wide_text::wide_text;
+use crate::windows::wide_text::wide_string;
 
 // The start of every lasting child's job name; random bytes follow it.
 const JOB_NAME_PREFIX: &str = "ai-sidekicks-lasting-";
@@ -85,15 +85,13 @@ fn spawn_in_job(command: LastingCommand, policy: ParentJobPolicy) -> io::Result<
     let standard_stream = duplicate_inheritable(null_device.as_handle())?;
     let error_output = duplicate_inheritable(command.error_output.as_handle())?;
     drop(command.error_output);
-    let mut program = wide_text(command.program.as_os_str())?;
+    let program = wide_string(command.program.as_os_str())?;
     let mut command_line = compose_checked_command_line(
         command.program.as_os_str(),
         command.arguments.iter().map(OsStr::new),
     )?;
-    program.push(0);
     let environment = compose_environment_block(&command.environment)?;
-    let mut working_folder = wide_text(command.working_folder.as_os_str())?;
-    working_folder.push(0);
+    let working_folder = wide_string(command.working_folder.as_os_str())?;
 
     let jobs = [job.as_handle()];
     let inherited = [standard_stream.as_handle(), error_output.as_handle()];

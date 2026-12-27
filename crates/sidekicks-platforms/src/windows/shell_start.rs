@@ -26,6 +26,7 @@ use crate::shell_folder_start::windows::program_name;
 use crate::shell_start::{ShellStart, ShellStartError};
 use crate::windows::child_command::exit_with_child_status;
 use crate::windows::command_wrapper::enable_shell_marks;
+use crate::windows::error_codes::win32_code;
 use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::shell_start_confirmation::receive_launch;
 
@@ -104,16 +105,17 @@ pub fn run_shell_start(daemon_pid: u32) -> Result<(), ShellStartError> {
 /// The shell mode for a test parent. Returns only on failure.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_shell_start_stand_in() -> io::Error {
-    let own_id = sysinfo::Pid::from_u32(std::process::id());
-    let mut system = crate::process_table();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[own_id]), true);
-    let Some(parent) = system.process(own_id).and_then(sysinfo::Process::parent) else {
-        return io::Error::new(
-            io::ErrorKind::NotFound,
-            "the stand-in's parent could not be read",
-        );
+    let parent = match crate::windows::process_start::read_parent_id(&crate::this_process()) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return io::Error::new(
+                io::ErrorKind::NotFound,
+                "the stand-in's parent could not be read",
+            );
+        }
+        Err(error) => return error,
     };
-    match run_shell_start(parent.as_u32()) {
+    match run_shell_start(parent) {
         Ok(()) => io::Error::other("the shell's failure was reported to its parent"),
         Err(error) => io::Error::other(error),
     }
@@ -121,7 +123,7 @@ pub fn run_shell_start_stand_in() -> io::Error {
 
 /// Reads process, console and storage limits from the system's refusal.
 pub(crate) fn resource_failure(error: &io::Error) -> Option<TerminalStartFailure> {
-    match error.raw_os_error()?.cast_unsigned() {
+    match win32_code(error)? {
         ERROR_NOT_ENOUGH_MEMORY
         | ERROR_OUTOFMEMORY
         | ERROR_NOT_ENOUGH_QUOTA

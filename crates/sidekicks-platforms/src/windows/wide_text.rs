@@ -25,6 +25,13 @@ pub(crate) fn wide_text(text: &OsStr) -> io::Result<Vec<u16>> {
     Ok(text.encode_wide().collect())
 }
 
+/// A NUL-terminated Windows string. Rejects any embedded NUL before adding the terminator.
+pub(crate) fn wide_string(text: &OsStr) -> io::Result<Vec<u16>> {
+    let mut units = wide_text(text)?;
+    units.push(0);
+    Ok(units)
+}
+
 /// The NUL-terminated wide string at `text`, copied without its NUL.
 ///
 /// # Safety

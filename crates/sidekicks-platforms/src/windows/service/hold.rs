@@ -14,17 +14,16 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::run_folder::RUN_FOLDER_NAME;
+use crate::windows::error_codes::win32_code;
 use crate::windows::process_user::{UserOnlyDescriptor, read_user_sid_text};
-use crate::windows::wide_text::wide_text;
+use crate::windows::wide_text::wide_string;
 
 fn name(suffix: &str) -> io::Result<Vec<u16>> {
     let text = format!(
         r"Global\{RUN_FOLDER_NAME}-service-{}{suffix}",
         read_user_sid_text()?
     );
-    let mut wide = wide_text(OsStr::new(&text))?;
-    wide.push(0);
-    Ok(wide)
+    wide_string(OsStr::new(&text))
 }
 
 /// The name exists exactly while the owning process holds this non-inheritable handle.
@@ -92,7 +91,7 @@ fn exists(suffix: &str) -> io::Result<bool> {
     let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, FALSE, name.as_ptr()) };
     if handle.is_null() {
         let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
+        return if win32_code(&error) == Some(ERROR_FILE_NOT_FOUND) {
             Ok(false)
         } else {
             Err(error)

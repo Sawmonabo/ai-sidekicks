@@ -565,7 +565,7 @@ pub use process::containment::{
 };
 pub use process::identity::{pin_identified_process, process_identity};
 pub use process::start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
-pub use process::tree::{end_processes, process_table, tree_under};
+pub use process::tree::{ProcessChildren, ProcessTable, ProcessUsage, end_processes};
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};

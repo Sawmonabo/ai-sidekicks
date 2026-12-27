@@ -29,7 +29,7 @@ use crate::windows::error_codes::win32_code;
 use crate::windows::handle_wait::HandleWait;
 use crate::windows::lasting_child::is_lasting_job_name;
 use crate::windows::process_containment::job_has_active_processes;
-use crate::windows::wide_text::wide_text;
+use crate::windows::wide_text::wide_string;
 
 // The boot every record and identity names: Windows keeps no mark of a boot that a change of the
 // clock leaves alone, so no boot is told apart, and a process's creation time, one instant across
@@ -300,8 +300,7 @@ fn open_recorded_job(record: &ProcessRecord, name: &str) -> io::Result<Option<Ow
             ),
         ));
     }
-    let mut wide_name = wide_text(OsStr::new(name))?;
-    wide_name.push(0);
+    let wide_name = wide_string(OsStr::new(name))?;
     // SAFETY: the name is a live NUL-ended UTF-16 string; the call answers a new handle or null.
     let raw_job = unsafe {
         OpenJobObjectW(
@@ -435,7 +434,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rstest::rstest;
-    use sysinfo::{Pid, ProcessesToUpdate};
 
     use super::{PinnedProcess, job_has_active_processes, read_exit_code};
     use crate::child_command::ChildEnd;
@@ -630,15 +628,9 @@ mod tests {
     // A child of process `parent`, pinned, once one has started; fails the test after ten seconds.
     fn find_child_of(parent: u32) -> PinnedProcess {
         let give_up_at = Instant::now() + Duration::from_secs(10);
-        let mut system = crate::process_table();
+        let mut table = crate::ProcessTable::default();
         loop {
-            system.refresh_processes(ProcessesToUpdate::All, true);
-            let found = system
-                .processes()
-                .iter()
-                .find(|(_, process)| process.parent().map(Pid::as_u32) == Some(parent))
-                .map(|(id, _)| id.as_u32());
-            if let Some(id) = found {
+            if let Some(id) = table.find_child(parent, None) {
                 return pin_child_process(id).expect("the grandchild pins");
             }
             assert!(Instant::now() < give_up_at, "the child started no process");

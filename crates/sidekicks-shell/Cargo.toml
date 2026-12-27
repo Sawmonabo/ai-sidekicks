@@ -25,7 +25,6 @@ sidekicks-provider.workspace = true
 sidekicks-std.workspace = true
 sidekicks-terminal.workspace = true
 sidekicks-workspace.workspace = true
-sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std"] }

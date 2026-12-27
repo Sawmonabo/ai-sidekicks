@@ -11,9 +11,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sidekicks_platforms::process_table;
+use sidekicks_platforms::ProcessTable;
 use sidekicks_std::mutex_lock::lock;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::time::{Instant, Sleep};
 use tracing::warn;
 
@@ -46,7 +45,7 @@ pub(crate) enum ShellProcessorTimeError {
 /// Reads the shells' processor time through one process table it keeps between readings.
 #[derive(Clone)]
 pub(crate) struct ShellProcessorTimeReader {
-    system: Arc<Mutex<System>>,
+    table: Arc<Mutex<ProcessTable>>,
 }
 
 impl<Read, Reading, ReadError> RecoveryStallWatch<Read>
@@ -100,7 +99,7 @@ impl ShellProcessorTimeReader {
     /// A reader with an empty process table, which keeps no process file open between readings.
     pub(crate) fn new() -> Self {
         Self {
-            system: Arc::new(Mutex::new(process_table())),
+            table: Arc::default(),
         }
     }
 
@@ -110,26 +109,10 @@ impl ShellProcessorTimeReader {
         &self,
         shell_pids: Vec<u32>,
     ) -> Result<Option<ShellProcessorTimes>, ShellProcessorTimeError> {
-        let system = Arc::clone(&self.system);
-        tokio::task::spawn_blocking(move || {
-            let mut system = lock(&system);
-            let pids: Vec<Pid> = shell_pids.iter().copied().map(Pid::from_u32).collect();
-            // An ended shell's entry is dropped, so it reads as missing.
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&pids),
-                true,
-                ProcessRefreshKind::nothing().with_cpu(),
-            );
-            shell_pids
-                .iter()
-                .map(|pid| {
-                    let process = system.process(Pid::from_u32(*pid))?;
-                    Some((*pid, Duration::from_millis(process.accumulated_cpu_time())))
-                })
-                .collect::<Option<ShellProcessorTimes>>()
-        })
-        .await
-        .map_err(ShellProcessorTimeError::Interrupted)
+        let table = Arc::clone(&self.table);
+        tokio::task::spawn_blocking(move || lock(&table).processor_times(&shell_pids))
+            .await
+            .map_err(ShellProcessorTimeError::Interrupted)
     }
 }
 

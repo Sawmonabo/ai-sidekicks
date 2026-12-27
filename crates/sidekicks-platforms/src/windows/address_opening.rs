@@ -18,15 +18,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, WSF_VISIBLE};
 
 use crate::address_opening::no_handler_error;
-use crate::windows::wide_text::wide_text;
+use crate::windows::error_codes::win32_code;
+use crate::windows::wide_text::wide_string;
 
 /// Opens `address` in the application registered for its scheme, showing no dialog of the
 /// shell's own. Fails with `NotFound` when no application is registered for it
 /// (`ERROR_NO_ASSOCIATION`), with `InvalidInput` when it holds a NUL, and with the system's error
 /// for any other refusal.
 pub fn open_address(address: &str) -> io::Result<()> {
-    let mut file = wide_text(OsStr::new(address))?;
-    file.push(0);
+    let file = wide_string(OsStr::new(address))?;
     // The shell may hand the address to an extension reached through COM, so the thread joins an
     // apartment first; one the thread already joined in another mode serves as it is.
     // SAFETY: the reserved argument is null, as the call requires.
@@ -59,9 +59,7 @@ pub fn open_address(address: &str) -> io::Result<()> {
     }
     match failure {
         None => Ok(()),
-        Some(error) if error.raw_os_error() == Some(ERROR_NO_ASSOCIATION.cast_signed()) => {
-            Err(no_handler_error())
-        }
+        Some(error) if win32_code(&error) == Some(ERROR_NO_ASSOCIATION) => Err(no_handler_error()),
         Some(error) => Err(error),
     }
 }

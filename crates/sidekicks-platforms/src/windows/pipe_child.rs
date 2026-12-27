@@ -31,7 +31,7 @@ use crate::windows::process_start::handles::duplicate_inheritable;
 use crate::windows::process_start::launch::{
     LaunchedProcess, ProcessLaunch, compose_checked_command_line, launch_extended_process,
 };
-use crate::windows::wide_text::wide_text;
+use crate::windows::wide_text::wide_string;
 
 // The start of the names of the pipe the child reads and the one it writes; the daemon's id and
 // random bytes follow.
@@ -126,8 +126,7 @@ fn start(command: LastingCommand, protocol: Protocol) -> io::Result<(PipeChild, 
         )),
         Protocol::Wsl => None,
     };
-    let mut program = wide_text(command.program.as_os_str())?;
-    program.push(0);
+    let program = wide_string(command.program.as_os_str())?;
     let mut command_line = compose_checked_command_line(
         command.program.as_os_str(),
         command
@@ -137,8 +136,7 @@ fn start(command: LastingCommand, protocol: Protocol) -> io::Result<(PipeChild, 
             .chain(pipe_argument.as_deref().map(OsStr::new)),
     )?;
     let environment = compose_environment_block(&command.environment)?;
-    let mut working_folder = wide_text(command.working_folder.as_os_str())?;
-    working_folder.push(0);
+    let working_folder = wide_string(command.working_folder.as_os_str())?;
 
     let (streams, limits, flags) = match protocol {
         Protocol::DevTools => (

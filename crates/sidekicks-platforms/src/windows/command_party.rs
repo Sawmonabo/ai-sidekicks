@@ -44,7 +44,7 @@ use crate::windows::process_start::launch::{
     ProcessLaunch, compose_checked_command_line, launch_extended_process,
 };
 use crate::windows::process_user::{UserOnlyDescriptor, read_user_sid_text};
-use crate::windows::wide_text::wide_text;
+use crate::windows::wide_text::wide_string;
 
 // An inherited handle number, removed when the protected wrapper claims it.
 const PARTY_EXIT_VARIABLE: &str = "SIDEKICKS_COMMAND_PARTY_EXIT_HANDLE";
@@ -206,8 +206,7 @@ fn start_protected_party(
     let thread_descriptor = thread_access()?;
     let process_security = security_attributes(&process_descriptor);
     let thread_security = security_attributes(&thread_descriptor);
-    let mut program = wide_text(program.as_os_str())?;
-    program.push(0);
+    let program = wide_string(program.as_os_str())?;
     let mut command_line =
         compose_checked_command_line(name, words.iter().map(OsString::as_os_str))?;
     let exit_pipe = report_exit_early.then(exit_pipe).transpose()?;

@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::daemon::status::DaemonWslDistributionStatus;
-use sidekicks_platforms::{Spawner, process_table, tree_under, wsl};
+use sidekicks_platforms::{ProcessTable, Spawner, wsl};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::processor_bound::processor_count;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// One reading over a process and every process under it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,8 +48,8 @@ pub(crate) struct ProcessTreeUsageReader {
 
 // The process table and each process's processor time at its last reading.
 struct ReaderState {
-    system: System,
-    last_readings: HashMap<Pid, ProcessorReading>,
+    table: ProcessTable,
+    last_readings: HashMap<u32, ProcessorReading>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +64,7 @@ impl ProcessTreeUsageReader {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(ReaderState {
-                system: process_table(),
+                table: ProcessTable::default(),
                 last_readings: HashMap::new(),
             })),
         }
@@ -108,51 +107,30 @@ impl ProcessTreeUsageReader {
         root_pid: u32,
     ) -> Result<ProcessTreeUsage, ProcessTreeUsageError> {
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || lock(&state).read(Pid::from_u32(root_pid)))
+        tokio::task::spawn_blocking(move || lock(&state).read(root_pid))
             .await
             .map_err(ProcessTreeUsageError::Interrupted)
     }
 }
 
 impl ReaderState {
-    fn read(&mut self, root: Pid) -> ProcessTreeUsage {
-        // Pids and parents only, to find the tree; then processor and memory for the tree alone.
-        // Neither lists threads: a thread is listed as a child of its process and reports its
-        // process's memory, so it would count as a second process of the tree.
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().without_tasks(),
-        );
-        let tree = tree_under(&self.system, root);
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&tree),
-            true,
-            ProcessRefreshKind::nothing()
-                .without_tasks()
-                .with_cpu()
-                .with_memory(),
-        );
+    fn read(&mut self, root: u32) -> ProcessTreeUsage {
+        let tree = self.table.tree_usage(root);
         let read_at = Instant::now();
         let mut core_percent = 0.0;
         let mut resident_bytes: u64 = 0;
-        let mut readings = HashMap::with_capacity(tree.len());
-        for pid in &tree {
-            // A process that ended between the two refreshes counts for nothing.
-            let Some(process) = self.system.process(*pid) else {
-                continue;
-            };
-            resident_bytes = resident_bytes.saturating_add(process.memory());
+        let mut readings = HashMap::with_capacity(tree.size_hint().1.unwrap_or_default());
+        for process in tree {
+            resident_bytes = resident_bytes.saturating_add(process.resident_bytes);
             let reading = ProcessorReading {
-                accumulated_cpu_time: Duration::from_millis(process.accumulated_cpu_time()),
+                accumulated_cpu_time: process.processor_time,
                 read_at,
             };
-            let last = self.last_readings.get(pid).copied();
-            if let Some(share) = core_share(last, reading, Duration::from_secs(process.run_time()))
-            {
+            let last = self.last_readings.get(&process.pid).copied();
+            if let Some(share) = core_share(last, reading, process.run_time) {
                 core_percent += share;
             }
-            readings.insert(*pid, reading);
+            readings.insert(process.pid, reading);
         }
         // Only the tree's processes are kept, so the readings never outgrow the tree.
         self.last_readings = readings;

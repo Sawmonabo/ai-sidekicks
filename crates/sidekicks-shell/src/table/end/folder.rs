@@ -22,8 +22,8 @@ use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DOES_SHELL_MODE_KEEP_ITS_FOLDER, PinnedProcess, ShellLaunchFailure, end_processes,
-    pin_running_process, process_table,
+    DOES_SHELL_MODE_KEEP_ITS_FOLDER, PinnedProcess, ProcessChildren, ProcessTable,
+    ShellLaunchFailure, end_processes, pin_running_process,
 };
 use sidekicks_provider::driver::child_records::nonce_search::{
     find_processes_carrying_nonces, pin_carrier,
@@ -35,7 +35,6 @@ use sidekicks_workspace::folder::canonical_path::{
 };
 use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
 use sidekicks_workspace::trust_envelope::is_contained_within;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::watch;
 use tokio::task::JoinError;
 
@@ -443,17 +442,13 @@ fn read_trees(
     if roots.is_empty() && carried.is_empty() {
         return Ok((Vec::new(), HashSet::new()));
     }
-    let mut system = process_table();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().without_tasks(),
-    );
+    let mut table = ProcessTable::default();
+    let children = table.refresh_parents();
     let mut trees = Vec::new();
     let mut seen = HashSet::new();
     for (shell, process, folder) in roots {
         trees.push(ProcessTree::pin(
-            &system,
+            &children,
             process,
             Some(shell),
             folder,
@@ -463,11 +458,10 @@ fn read_trees(
     // Prefer topmost carriers, but try a child independently if its parent disappeared.
     let mut candidates: Vec<_> = carried.keys().copied().collect();
     candidates.sort_unstable_by_key(|&id| {
-        let parent = system
-            .process(Pid::from_u32(id))
-            .and_then(sysinfo::Process::parent);
         (
-            parent.is_some_and(|parent| carried.contains_key(&parent.as_u32())),
+            table
+                .parent_id(id)
+                .is_some_and(|parent| carried.contains_key(&parent)),
             id,
         )
     });
@@ -475,22 +469,13 @@ fn read_trees(
         if !seen.contains(&id)
             && let Some(process) = pin_carrier(id, &carried[&id])?
         {
-            trees.push(ProcessTree::pin(&system, process, None, None, &mut seen)?);
+            trees.push(ProcessTree::pin(&children, process, None, None, &mut seen)?);
         }
     }
-    let pids: Vec<_> = seen.into_iter().map(Pid::from_u32).collect();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&pids),
-        true,
-        ProcessRefreshKind::nothing()
-            .without_tasks()
-            .with_cwd(UpdateKind::Always),
-    );
+    let folders = table.working_folders(seen);
     for entry in trees.iter_mut().flat_map(|tree| &mut tree.processes) {
         if entry.working_folder.is_none()
-            && let Some(folder) = system
-                .process(Pid::from_u32(entry.process.id()))
-                .and_then(sysinfo::Process::cwd)
+            && let Some(&folder) = folders.get(&entry.process.id())
             && entry.process.record()?.is_some()
         {
             entry.working_folder = Some(folder.to_owned());
@@ -501,14 +486,14 @@ fn read_trees(
 
 impl ProcessTree {
     fn pin(
-        system: &System,
+        children: &ProcessChildren,
         root: PinnedProcess,
         shell: Option<TerminalId>,
         working_folder: Option<PathBuf>,
         seen: &mut HashSet<u32>,
     ) -> io::Result<Self> {
         seen.insert(root.id());
-        let descendants = root.pin_descendants(system);
+        let descendants = root.pin_descendants(children);
         let mut processes = vec![TreeProcess {
             process: root,
             parent: None,

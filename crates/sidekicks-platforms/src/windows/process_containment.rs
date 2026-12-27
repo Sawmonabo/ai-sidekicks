@@ -31,12 +31,13 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 
-use crate::process::tree::tree_order;
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{is_process_in_job, open_process};
 use crate::windows::process_user::UserOnlyDescriptor;
-use crate::windows::wide_text::wide_text;
-use crate::{ParentProcess, PinnedProcess, pin_running_process, read_parent_process};
+use crate::windows::wide_text::wide_string;
+use crate::{
+    ParentProcess, PinnedProcess, ProcessChildren, pin_running_process, read_parent_process,
+};
 
 /// Random bytes in a job name, encoded as lowercase hex.
 pub(crate) const JOB_NAME_RANDOM_BYTES: usize = 16;
@@ -163,15 +164,17 @@ pub(crate) fn pin_shell_job(root: &PinnedProcess) -> io::Result<Option<Vec<(Pinn
     drop(job);
     drop(jobs);
     // A detached member still belongs to this shell, even when its immediate parent is gone.
+    let mut children = ProcessChildren::default();
     let mut parents = HashMap::new();
     for (&id, process) in &members {
         let parent = match read_parent_process(process)? {
             ParentProcess::Pinned(parent) if members.contains_key(&parent.id()) => parent.id(),
             ParentProcess::Pinned(_) | ParentProcess::Root | ParentProcess::Ended => root.id(),
         };
+        children.add(parent, id);
         parents.insert(id, parent);
     }
-    let order = tree_order(root.id(), parents.iter().map(|(&id, &parent)| (parent, id)));
+    let order = children.under(root.id());
     Ok(Some(
         order
             .into_iter()
@@ -267,8 +270,7 @@ pub(crate) fn create_named_job(
         lpSecurityDescriptor: descriptor.as_raw(),
         bInheritHandle: FALSE,
     };
-    let mut wide_name = wide_text(OsStr::new(&name))?;
-    wide_name.push(0);
+    let wide_name = wide_string(OsStr::new(&name))?;
     // SAFETY: the call takes nothing and sets the thread's last error, which the creation below
     // leaves alone for a new job.
     unsafe { SetLastError(0) };
@@ -355,7 +357,7 @@ mod tests {
 
     use super::{assign_to_job, contain_daemon_descendants, hold_in_own_job};
     use crate::test_program::this_test_program;
-    use crate::{pin_child_process, process_table};
+    use crate::{ProcessChildren, pin_child_process};
 
     /// The daemon's stand-in's test.
     const DAEMON_STAND_IN: &str =
@@ -431,7 +433,7 @@ mod tests {
         let mut detached = command.spawn().expect("the detached member starts");
         assign_to_job(job.job.as_handle(), detached.id()).expect("the member joins the job");
         let root = pin_child_process(child.id()).expect("the child is pinned");
-        let mut members = root.pin_descendants(&process_table());
+        let mut members = root.pin_descendants(&ProcessChildren::default());
         assert_eq!(members.len(), 1);
         let (member, parent) = members.pop().expect("one member").expect("the member pins");
         assert_eq!((member.id(), parent), (detached.id(), child.id()));

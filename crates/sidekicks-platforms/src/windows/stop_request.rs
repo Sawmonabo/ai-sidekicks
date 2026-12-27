@@ -4,6 +4,7 @@
 //! `WM_QUERYENDSESSION` at once and holds `WM_ENDSESSION` until the daemon's stop has run or four
 //! seconds have passed, inside the five Windows gives such a program before it ends it.
 
+use std::ffi::OsStr;
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -17,6 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassExW,
     TranslateMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
 };
+
+use crate::windows::wide_text::wide_string;
 
 // The hidden window's class name.
 const WINDOW_CLASS_NAME: &str = "ai-sidekicks-service-session-end";
@@ -123,10 +126,7 @@ fn run_session_end_window(opened: &SyncSender<io::Result<()>>) {
 
 // Registers the hidden window's class and opens it, never shown. Fails with the system's error.
 fn open_session_end_window() -> io::Result<()> {
-    let class_name: Vec<u16> = WINDOW_CLASS_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let class_name = wide_string(OsStr::new(WINDOW_CLASS_NAME))?;
     // SAFETY: a null name answers this program's own module, which needs no release.
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let class = WNDCLASSEXW {
