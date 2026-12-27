@@ -37,13 +37,6 @@ export function SecretField(props: {
       secret.secretId === recordId && (status === "active" || status === "removed"),
   );
 
-  function ownerCurrent(): boolean {
-    if (record?.secret.scope === "shared" || secrets.projectsCurrent()) return true;
-    secrets.retryProjects();
-    inspection.editing.report("Projects changed. Check the owner and try again.");
-    return false;
-  }
-
   function close(): void {
     show(undefined);
     retry();
@@ -197,7 +190,6 @@ export function SecretField(props: {
           disabled={busy && editor !== "manage"}
           onOpenChange={(next) => {
             if (busy) return;
-            if (next) secrets.checkOwners(selected);
             show(next ? "manage" : undefined);
             update.reset();
             remove.reset();
@@ -246,10 +238,9 @@ export function SecretField(props: {
                 <SecretValue
                   key={record.secret.secretId}
                   label="Replace value"
-                  submit={(secretValue) => {
-                    if (ownerCurrent())
-                      update.take({ secretId: record.secret.secretId, secretValue });
-                  }}
+                  submit={(secretValue) =>
+                    update.take({ secretId: record.secret.secretId, secretValue })
+                  }
                 />
               )}
               <WorkflowPopover
@@ -258,12 +249,7 @@ export function SecretField(props: {
                 disabled={busy}
                 title={`Delete ${selected.name} · ${record.owner}?`}
               >
-                <Popover.Close
-                  disabled={busy}
-                  onClick={() => {
-                    if (ownerCurrent()) remove.take(record.secret.secretId);
-                  }}
-                >
+                <Popover.Close disabled={busy} onClick={() => remove.take(record.secret.secretId)}>
                   Delete
                 </Popover.Close>
               </WorkflowPopover>

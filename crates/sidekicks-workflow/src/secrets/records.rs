@@ -40,8 +40,9 @@ macro_rules! with_owner {
     };
 }
 
-const LIST: &str = "SELECT id, scope, scope_ref, name, created_at FROM workflow_secrets
-    WHERE removal_requested_at IS NULL ORDER BY name, scope, scope_ref";
+const LIST: &str = "SELECT s.id, s.scope, s.scope_ref, s.name, s.created_at, p.id IS NULL
+    FROM workflow_secrets AS s LEFT JOIN projects AS p ON p.id = s.scope_ref
+    WHERE s.removal_requested_at IS NULL ORDER BY s.name, s.scope, s.scope_ref";
 const PENDING: &str = "SELECT id FROM workflow_secrets
     WHERE removal_requested_at IS NOT NULL OR removal_slot IS NOT NULL ORDER BY id LIMIT 64";
 const OWED: &str = "SELECT value_slot, removal_slot, removal_requested_at IS NOT NULL
@@ -304,6 +305,7 @@ impl WorkflowSecretRecords {
                 name,
                 created_at,
                 scope_ref,
+                is_project_removed: false,
             },
             None => WorkflowSecretSummary::Shared {
                 secret_id,
@@ -443,6 +445,7 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<WorkflowSecretSummary> {
             name,
             created_at,
             scope_ref: text_column(row, 2, |text| ProjectId::new(&text))?,
+            is_project_removed: row.get(5)?,
         },
         WorkflowSecretScope::Shared => WorkflowSecretSummary::Shared {
             secret_id,

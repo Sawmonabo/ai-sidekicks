@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type {
   WorkflowLeafParamSpec,
@@ -26,7 +26,6 @@ export function useWorkflowSecrets(
   const locale = useClockLocale();
   const feed = projectListFeedFor(bridge);
   const projects = useProjectList(feed, enabled);
-  const [beforeCheck, setBeforeCheck] = useState<typeof projects>();
   const { state, retry } = useWorkflowQuery(
     bridge,
     enabled ? "workflow.secret.list" : undefined,
@@ -35,12 +34,10 @@ export function useWorkflowSecrets(
     { shouldRetryFailedReads: true },
   );
   const served = projects.status === "served" && projects.isCurrent?.() !== false;
-  const verified = served && beforeCheck !== undefined && beforeCheck !== projects;
   const owners = useMemo(() => projectLabels(served ? projects.projects : []), [projects, served]);
   const choices = useMemo(
-    () =>
-      groupSecrets(state.kind === "loaded" ? state.value.secrets : [], owners, verified, locale),
-    [state, owners, verified, locale],
+    () => groupSecrets(state.kind === "loaded" ? state.value.secrets : [], owners, locale),
+    [state, owners, locale],
   );
   return {
     state,
@@ -48,21 +45,6 @@ export function useWorkflowSecrets(
     projects,
     owners,
     choices,
-    projectsCurrent: () =>
-      served && projectLists.stateOf(feed) === projects && projects.isCurrent?.() !== false,
-    // A list can predate a newly created secret. Check absent owners on opening Manage,
-    // leaving any in-flight first delivery or automatic retry to the feed.
-    checkOwners: (choice: SecretChoice) => {
-      const previous = projectLists.stateOf(feed);
-      setBeforeCheck(previous);
-      if (
-        previous.status === "served" &&
-        previous.isCurrent?.() !== false &&
-        (projects !== previous || choice.records.some(({ status }) => status !== "active"))
-      ) {
-        projectLists.reread(feed);
-      }
-    },
     retryProjects: () => projectLists.reread(feed),
   };
 }
@@ -116,7 +98,6 @@ function projectLabels(projects: readonly ProjectListEntry[]): ReadonlyMap<Proje
 function groupSecrets(
   rows: readonly WorkflowSecretSummary[],
   owners: ReadonlyMap<ProjectId, string>,
-  verified: boolean,
   locale: string,
 ): ReadonlyMap<string, SecretChoice> {
   const choices = new Map<string, SecretChoice>();
@@ -124,12 +105,8 @@ function groupSecrets(
   for (const secret of rows) {
     const ref = secretReference(secret);
     const group: SecretChoice = choices.get(ref) ?? { name: secret.name, records: [] };
-    const owner = secret.scope === "shared" ? "Shared" : owners.get(secret.scopeRef);
-    if (owner !== undefined) {
-      group.records.push({ secret, owner, status: "active" });
-    } else if (!verified) {
-      group.records.push({ secret, owner: "Unavailable project", status: "unknown" });
-    } else {
+    // A project feed can still be catching up. Only the service can confirm a removal.
+    if (secret.scope === "project" && secret.isProjectRemoved) {
       const date = formatDate(secret.createdAt, locale);
       const time = formatClockTime(secret.createdAt, locale);
       const label = `${REMOVED_PROJECT}${date} at ${time}`;
@@ -143,6 +120,13 @@ function groupSecrets(
       }
       removed.set(key, record);
       group.records.push(record);
+    } else {
+      const owner = secret.scope === "shared" ? "Shared" : owners.get(secret.scopeRef);
+      group.records.push(
+        owner === undefined
+          ? { secret, owner: "Unavailable project", status: "unknown" }
+          : { secret, owner, status: "active" },
+      );
     }
     choices.set(ref, group);
   }

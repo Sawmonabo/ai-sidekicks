@@ -839,11 +839,10 @@ type WorkflowSecretScope = "project" | "shared";
 type WorkflowSecretId = string & { readonly __brand: "WorkflowSecretId" }; // a UUID the daemon mints
 // A run resolves project references in its own project. Outside one, it resolves only shared ones.
 type WorkflowSecretPlace = { scope: "project"; scopeRef: ProjectId } | { scope: "shared" };
-type WorkflowSecretSummary = WorkflowSecretPlace & {
-  secretId: WorkflowSecretId;
-  name: string;
-  createdAt: string;
-};
+type WorkflowSecretSummary = { secretId: WorkflowSecretId; name: string; createdAt: string } & (
+  | { scope: "project"; scopeRef: ProjectId; isProjectRemoved: boolean }
+  | { scope: "shared" }
+);
 
 // WorkflowSecretList — workflow.secret.list. No request fields. The chooser receives metadata
 // for shared and project secrets, including records kept after a project was forgotten.

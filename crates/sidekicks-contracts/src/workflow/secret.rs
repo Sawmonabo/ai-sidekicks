@@ -201,9 +201,10 @@ impl JsonSchema for WorkflowSecretValue {
 }
 
 /// Declares a union over a secret's place, `project` with the project record's id or `shared` with
-/// none, the members every place carries spelled once.
+/// none. Only replies include the project owner's standing.
 macro_rules! workflow_secret_place {
-    ($(#[$attribute:meta])+ pub enum $name:ident { $($members:tt)* }) => {
+    ($(#[$attribute:meta])+ pub enum $name:ident { $($members:tt)* }
+        $(project { $($project:tt)* })?) => {
         $(#[$attribute])+
         pub enum $name {
             /// A project's secret, visible to the runs that work in that project.
@@ -211,6 +212,7 @@ macro_rules! workflow_secret_place {
                 $($members)*
                 /// The project record's id.
                 scope_ref: ProjectId,
+                $($($project)*)?
             },
             /// A shared secret, visible to every run on this machine.
             Shared {
@@ -246,6 +248,10 @@ workflow_secret_place! {
         /// When the record was created, unchanged by replacement.
         #[garde(dive)]
         created_at: WireInstant,
+    }
+    project {
+        /// Whether the project has been forgotten, leaving the secret available for deletion.
+        is_project_removed: bool,
     }
 }
 
