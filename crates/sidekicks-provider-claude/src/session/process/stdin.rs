@@ -366,7 +366,7 @@ async fn write_lines<Input>(
             () = lost => Err(LineFailure::Withdrawn(
                 guard.as_ref().and_then(LineGuard::refusal).unwrap_or_else(input_closed)
             )),
-            written = write_whole_line(&mut input, &line.bytes, &mut accepted, guard.as_ref()) => written,
+            written = write_whole_line(&mut input, &line.bytes, &mut accepted, guard.as_ref(), &closed) => written,
         };
         match written {
             Ok(()) => answer(&mut line, ClaudeWriteAttempt::Written),
@@ -395,6 +395,7 @@ async fn write_whole_line<Input>(
     bytes: &[u8],
     written: &mut usize,
     guard: Option<&LineGuard>,
+    closed: &CancellationToken,
 ) -> Result<(), LineFailure>
 where
     Input: AsyncWrite + Unpin,
@@ -432,6 +433,10 @@ where
                 return Poll::Ready(Some(Err(LineFailure::Withdrawn(
                     io::ErrorKind::Interrupted.into(),
                 ))));
+            }
+            // A reset can revoke the channel between two immediately ready writes.
+            if closed.is_cancelled() {
+                return Poll::Ready(Some(Err(LineFailure::Input(input_closed()))));
             }
             match Pin::new(&mut *input).poll_write(context, &bytes[*written..]) {
                 Poll::Pending => {

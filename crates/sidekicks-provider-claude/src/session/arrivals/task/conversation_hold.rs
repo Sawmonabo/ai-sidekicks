@@ -77,18 +77,49 @@ impl ClaudeSessionTask {
     /// Takes one frame once a resumed process named the session it runs, holding a lead frame
     /// that names none before then, and what queues behind it, until one does.
     pub(super) async fn arrive_frame(&mut self, routed: Box<ClaudeRoutedFrame>) {
+        let is_lead = routed.frame.observation.subagent_id.is_none();
+        let frame_kind = routed.frame.observation.frame_kind.as_str();
+        // The process may report missing lines after its last result, even after
+        // a reset. Deliver only to the original session while it drains this channel.
+        if is_lead && frame_kind == "system/session_writes_lost" {
+            let slots = &self.services.self_started.start.slots;
+            if slots.binds_channel(self.live.session_id, &self.live.channel) {
+                self.services
+                    .delivery
+                    .report_lost_writes(&self.stream, &self.live, &routed.frame.text, frame_kind)
+                    .await;
+            }
+            return;
+        }
         if !self.is_bound() {
             return;
         }
-        let is_lead = routed.frame.observation.subagent_id.is_none();
-        let reading = is_lead.then(|| self.stream.read_resumed_conversation(&routed.frame.text));
+        let reading = is_lead.then(|| {
+            self.stream
+                .read_resumed_conversation(frame_kind, &routed.frame.text)
+        });
         match reading {
             Some(ClaudeConversationReading::Unnamed) => {
                 self.hold_arrival(ClaudeHeldArrival::Frame(routed)).await;
             }
+            Some(ClaudeConversationReading::Reset { replacement }) => {
+                tracing::warn!(
+                    session_id = %self.live.session_id,
+                    original = %self.live.provider_session_id,
+                    ?replacement,
+                    "Claude Code replaced the conversation"
+                );
+                self.take_held_arrivals().await;
+                self.stop_other_conversation(
+                    routed.turn_at_read.lead.clone(),
+                    frame_kind,
+                    None,
+                    "conversation reset",
+                )
+                .await;
+            }
             Some(ClaudeConversationReading::Other { resumed, named }) => {
                 self.take_held_arrivals().await;
-                let frame_kind = routed.frame.observation.frame_kind.as_str();
                 let lead = routed.turn_at_read.lead.clone();
                 let opening = Some(&routed.frame);
                 let cause = format!("resumed {resumed}, named {named}");
@@ -170,7 +201,7 @@ impl ClaudeSessionTask {
             .delivery
             .fail_other_conversation(&self.stream, lead, frame_kind)
             .await;
-        if !is_failed {
+        if !is_failed && frame_kind != "conversation_reset" {
             let what = "Claude Code did not reopen the conversation and no run failed for it";
             self_started_turns::report(live, frame_kind, what, cause);
         }

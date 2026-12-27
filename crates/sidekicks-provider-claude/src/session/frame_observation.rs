@@ -374,8 +374,7 @@ impl ClaudeStreamFrameRead {
     /// Only the explicit, structured startup refusal disables the sandbox.
     pub(crate) fn sandbox_refusal(&self) -> Option<SandboxRefusal> {
         let reason = self.startup_failure_reason.as_deref()?;
-        if self.agent_id.is_some()
-            || self.parent_tool_use_id.is_some()
+        if !self.is_lead()
             || self.frame_type() != "result"
             || self.subtype.as_deref() != Some("error_during_execution")
             || reason != "sandbox_required_unavailable"
@@ -406,7 +405,26 @@ impl ClaudeStreamFrameRead {
         // Use the same helper identity for immediate observations and later routing.
         frame.agent_id = filter_non_empty(frame.agent_id);
         frame.parent_tool_use_id = filter_non_empty(frame.parent_tool_use_id);
+        if frame.resets_conversation() {
+            frame.subtype = None;
+        }
         Some(frame)
+    }
+
+    fn is_lead(&self) -> bool {
+        self.agent_id.is_none() && self.parent_tool_use_id.is_none()
+    }
+
+    /// The trigger is informational. Any lead reset invalidates the old input pipe.
+    pub(crate) fn resets_conversation(&self) -> bool {
+        self.is_lead() && self.frame_type() == "conversation_reset"
+    }
+
+    /// This exit report may refer to a transcript from before a reset.
+    pub(crate) fn reports_lost_writes(&self) -> bool {
+        self.is_lead()
+            && self.frame_type() == "system"
+            && self.subtype.as_deref() == Some("session_writes_lost")
     }
 
     /// The frame's `type`, empty when it names none.
@@ -417,10 +435,7 @@ impl ClaudeStreamFrameRead {
     /// A helper's reports never alter the lead. Update both send guards before
     /// recording, admission or routing can wait.
     pub(crate) fn report_declarations(&self, listener: &dyn ClaudeProcessListener) {
-        if self.agent_id.is_some()
-            || self.parent_tool_use_id.is_some()
-            || self.frame_type() != "system"
-        {
+        if !self.is_lead() || self.frame_type() != "system" {
             return;
         }
         if matches!(self.subtype.as_deref(), Some("init" | "status"))

@@ -167,6 +167,8 @@ pub(crate) struct ClaudeOutputReader {
     asked_ids: HashMap<String, OpenRequest>,
     // Takes each frame and request in order.
     listener: Arc<dyn ClaudeProcessListener>,
+    // A reset retires the original channel even before the session task sees the frame.
+    reset: bool,
     // The session turn a lead `result` releases, for a session's process.
     turn_holds: Option<ClaudeTurnHolds>,
     // How many start-up hooks are running, which `initialize`'s wait does not count.
@@ -215,6 +217,7 @@ impl ClaudeOutputReader {
             asked_ids: HashMap::new(),
             listener,
             turn_holds,
+            reset: false,
             startup_hooks,
             ends,
             unmapped_lines: OnceReportedDiagnostics::default(),
@@ -322,6 +325,28 @@ impl ClaudeOutputReader {
         }
         let text = decode_inbound_json(stripped);
         let frame = ClaudeStreamFrameRead::read(&text);
+        if self.reset
+            && !frame
+                .as_ref()
+                .is_some_and(ClaudeStreamFrameRead::reports_lost_writes)
+        {
+            record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line).await;
+            return ControlFlow::Continue(());
+        }
+        if self.turn_holds.is_some()
+            && frame
+                .as_ref()
+                .is_some_and(ClaudeStreamFrameRead::resets_conversation)
+        {
+            // Never wait for recording or a busy session task before revoking the writer.
+            // Continue draining final disk warnings but leave the old turn to recovery.
+            self.reset = true;
+            if let Some(ends) = self.ends.upgrade() {
+                ends.ask(ChildEnd::Stop);
+            }
+            replies.input.close();
+            replies.pending.clear();
+        }
         if let Some(frame) = &frame {
             if let Some(reason) = frame.sandbox_refusal() {
                 self.requests.note_sandbox_refusal(reason);

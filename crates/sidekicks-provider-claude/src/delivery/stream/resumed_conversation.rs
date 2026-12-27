@@ -14,6 +14,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_std::mutex_lock::lock;
+use uuid::Uuid;
 
 use super::body::read_frame_members;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
@@ -61,6 +62,11 @@ pub(crate) enum ClaudeConversationReading {
     Taken,
     /// It names no session while a resume waits to be named, so it is held until a frame does.
     Unnamed,
+    /// The CLI discarded the original conversation. A missing id is still a reset.
+    Reset {
+        /// Its new transcript, if the provider supplied a valid id.
+        replacement: Option<Uuid>,
+    },
     /// It names another session than the conversation resumed.
     Other {
         /// The conversation the process was resumed on.
@@ -71,6 +77,14 @@ pub(crate) enum ClaudeConversationReading {
 }
 
 impl ClaudeSessionStream {
+    /// The run whose turn this stream actually opened, even if its hold moved.
+    pub(super) fn open_turn_run(&self) -> Option<ClaudeBoundRun> {
+        self.lock().turn.as_ref().map(|turn| ClaudeBoundRun {
+            run_id: turn.run_id,
+            binding_id: turn.binding_id.clone(),
+        })
+    }
+
     /// Record only the interrupted turn's explicit answer. An ordinary resume has none.
     pub(crate) fn expect_resume_prompt(
         &self,
@@ -173,7 +187,22 @@ impl ClaudeSessionStream {
 
     /// Reads the session the lead frame `text` names while a resume waits to be named: the first
     /// frame naming one settles the wait, and latches the stream where it names another session.
-    pub(crate) fn read_resumed_conversation(&self, text: &str) -> ClaudeConversationReading {
+    pub(crate) fn read_resumed_conversation(
+        &self,
+        frame_kind: &str,
+        text: &str,
+    ) -> ClaudeConversationReading {
+        if frame_kind == "conversation_reset" {
+            *lock(&self.resumed_conversation) = None;
+            self.is_answering_other_conversation
+                .store(true, Ordering::Release);
+            let replacement = read_frame_members(text).and_then(|members| {
+                read_non_empty_string(&members, "new_conversation_id")?
+                    .parse()
+                    .ok()
+            });
+            return ClaudeConversationReading::Reset { replacement };
+        }
         let Some(resumed) = lock(&self.resumed_conversation).clone() else {
             return ClaudeConversationReading::Taken;
         };
@@ -214,6 +243,77 @@ impl ClaudeSessionStream {
 }
 
 impl ClaudeDeliveryStream {
+    /// An exit warning describes missing writes, independently of the turn result.
+    pub(crate) async fn report_lost_writes(
+        &self,
+        session: &ClaudeSessionStream,
+        live: &LiveClaudeSession,
+        text: &str,
+        frame_kind: &str,
+    ) {
+        let members = read_frame_members(text).unwrap_or_default();
+        let mut transcript = false;
+        let mut config = false;
+        let mut other = false;
+        if let Some(lost) = members.get("lost").and_then(|lost| lost.as_array()) {
+            for item in lost {
+                match item.as_str() {
+                    Some("transcript") => transcript = true,
+                    Some("global_config") => config = true,
+                    _ => other = true,
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        if transcript {
+            let mut here = false;
+            let mut elsewhere = false;
+            if let Some(ids) = members
+                .get("transcript_session_ids")
+                .and_then(|v| v.as_array())
+            {
+                for id in ids
+                    .iter()
+                    .filter_map(|id| id.as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    if id == live.provider_session_id {
+                        here = true;
+                    } else {
+                        elsewhere = true;
+                    }
+                }
+            }
+            missing.push(match (here, elsewhere) {
+                (true, false) => "some messages from this conversation",
+                (true, true) => "some messages from this and other conversations",
+                (false, true) => "some messages from other conversations",
+                (false, false) => "some conversation messages",
+            });
+        }
+        if config {
+            missing.push("changes to ~/.claude.json");
+        }
+        if missing.is_empty() || other {
+            missing.push("some session data");
+        }
+        let action = match read_non_empty_string(&members, "error_code") {
+            Some("EDQUOT") => "Your storage quota is full. Free up space or increase the quota.",
+            Some("ENOSPC") => "The disk is full. Free up space before continuing.",
+            _ => "Check available disk space and file permissions before continuing.",
+        };
+        let words = format!(
+            "Claude Code couldn’t save {}. {action}",
+            missing.join(" and ")
+        );
+        self.send_warning(
+            session,
+            FreeFormText::new(words).expect("bounded write-loss notice fits"),
+            frame_kind,
+        )
+        .await;
+    }
+
     /// Fails the run holding the session's turn as its resumed process ran another conversation,
     /// or named none in time, read off a frame of `frame_kind`: `lead` as the reader stamped it,
     /// else the one holding it now, with the provider's failure and the person's recovery. Its
@@ -225,11 +325,26 @@ impl ClaudeDeliveryStream {
         lead: Option<ClaudeBoundRun>,
         frame_kind: &str,
     ) -> bool {
-        // Why the run failed when its resumed process did not run the conversation resumed.
-        const CLAUDE_OTHER_CONVERSATION_DETAIL: &str =
-            "Claude Code did not reopen the conversation";
+        let reset = frame_kind == "conversation_reset";
+        let detail = if reset {
+            "Claude Code started a new conversation. Reopen the original session before continuing."
+        } else {
+            "Claude Code did not reopen the conversation"
+        };
+        let detail = FreeFormText::new(detail.to_owned()).expect("conversation notice fits");
         let routes = &self.dependencies.routes;
-        let Some(lead) = lead.or_else(|| routes.lead_run_on(session.session_id)) else {
+        let Some(lead) = lead.or_else(|| {
+            if reset {
+                // A later start may already be waiting on the closed pipe. Only
+                // an actual open turn can supply a missing reader attribution.
+                session.open_turn_run()
+            } else {
+                routes.lead_run_on(session.session_id)
+            }
+        }) else {
+            if reset {
+                self.send_warning(session, detail, frame_kind).await;
+            }
             return false;
         };
         let failed = RunStateReport {
@@ -240,10 +355,7 @@ impl ClaudeDeliveryStream {
                 RunStateEntry::Failed {
                     intended_close: None,
                     failure_cause: None,
-                    provider_failure_detail: Some(
-                        FreeFormText::new(CLAUDE_OTHER_CONVERSATION_DETAIL.to_owned())
-                            .expect("the other conversation's words fit a failure's detail"),
-                    ),
+                    provider_failure_detail: Some(detail),
                     process_exit: None,
                 },
             )

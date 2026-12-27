@@ -127,12 +127,8 @@ impl ClaudeDeliveryStream {
             })
     }
 
-    /// Takes one frame the reader routed off `session`'s process, whole and untrusted, on the
-    /// session's task. Only a frame the router projects, routes with no identity or carves out as
-    /// a helper's request is delivered; what routing read off any frame (a helper's start or end,
-    /// the usage it metered, a settled output speed) is delivered whatever its route, and a
-    /// helper's own calls and tasks are read for the session's running commands.
-    /// `is_reviewed` says the session runs reviewed, whose turn end captures the reviewer's blocks.
+    /// Deliver a routed frame in order, including each settled tier, helper and metered
+    /// request. Reviewed sessions also retain the reviewer's blocks at the turn end.
     pub(crate) async fn take_frame(
         &self,
         session: &ClaudeSessionStream,
@@ -182,6 +178,8 @@ impl ClaudeDeliveryStream {
         if matches!(
             kind,
             ClaudeWireFrameKind::SystemSessionTitleChanged
+                | ClaudeWireFrameKind::ConversationReset
+                | ClaudeWireFrameKind::SystemSessionWritesLost
                 | ClaudeWireFrameKind::SystemCommandsChanged
                 | ClaudeWireFrameKind::SystemThinkingTokens
                 | ClaudeWireFrameKind::SystemHookStarted
@@ -290,10 +288,7 @@ impl ClaudeDeliveryStream {
             return after;
         }
         let is_result = kind.is_result();
-        // Claude Code's report of a background task, written with no model turn, opens and ends no
-        // turn a run the daemon opened holds, whether the reader found it held or it was taken
-        // since, nor the session's own `/compact`'s turn once open; it ends only a turn its own
-        // `system/init` opened.
+        // A background notification with no model turn cannot end a daemon or command turn.
         if is_result
             && is_claude_task_notification_result(&frame.text)
             && (!is_turn_ending
@@ -330,13 +325,7 @@ impl ClaudeDeliveryStream {
             &members,
             frame.observation.result_input_uuid,
         );
-        let open_turn = is_result
-            .then(|| session.lock().turn.clone())
-            .flatten()
-            .map(|turn| ClaudeBoundRun {
-                run_id: turn.run_id,
-                binding_id: turn.binding_id,
-            });
+        let open_turn = is_result.then(|| session.open_turn_run()).flatten();
         let turn = if turn_at_read.lead.is_some() {
             turn_at_read
         } else {
@@ -427,7 +416,12 @@ impl ClaudeDeliveryStream {
             || matches!(
                 kind,
                 ClaudeWireFrameKind::StreamEvent | ClaudeWireFrameKind::Assistant
-            );
+            )
+            || (session.is_independent_agent
+                && matches!(
+                    kind,
+                    ClaudeWireFrameKind::SystemApiRetry | ClaudeWireFrameKind::SystemApiError
+                ));
         let may_open = is_model_frame
             || turn.opening.as_ref().is_none_or(|opening| {
                 opening.permits(
@@ -609,6 +603,8 @@ impl ClaudeDeliveryStream {
             // Read above: the session's name, the tasks, a sent message's fate, the quota and the
             // turn's end.
             ClaudeWireFrameKind::SystemSessionTitleChanged
+            | ClaudeWireFrameKind::ConversationReset
+            | ClaudeWireFrameKind::SystemSessionWritesLost
             | ClaudeWireFrameKind::SystemSessionStateChanged
             | ClaudeWireFrameKind::SystemCommandsChanged
             | ClaudeWireFrameKind::SystemTaskStarted

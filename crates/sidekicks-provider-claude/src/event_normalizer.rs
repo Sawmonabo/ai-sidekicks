@@ -101,6 +101,12 @@ pub(crate) enum ClaudeWireFrameKind {
     /// The name at startup and after changes, including echoes of the daemon's own renames.
     #[strum(serialize = "system/session_title_changed")]
     SystemSessionTitleChanged,
+    /// The process discarded its transcript and started a different conversation.
+    #[strum(serialize = "conversation_reset")]
+    ConversationReset,
+    /// A final report of transcript or settings writes the process lost.
+    #[strum(serialize = "system/session_writes_lost")]
+    SystemSessionWritesLost,
     /// The session's activity, including autonomous work between model turns.
     #[strum(serialize = "system/session_state_changed")]
     SystemSessionStateChanged,
@@ -334,6 +340,8 @@ impl ClaudeWireFrameKind {
             | Self::SystemPluginInstall
             | Self::SystemCommandsChanged
             | Self::SystemSessionTitleChanged
+            | Self::ConversationReset
+            | Self::SystemSessionWritesLost
             | Self::SystemSessionStateChanged
             | Self::SystemWorkerShuttingDown
             | Self::ControlRequestCanUseTool
