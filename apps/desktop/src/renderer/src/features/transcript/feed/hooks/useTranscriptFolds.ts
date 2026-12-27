@@ -37,7 +37,7 @@ export interface TranscriptFolds {
   /** The system messages whose summary was opened, by row id; every other one is closed. */
   readonly openedSummaryRowIds: ReadonlySet<string>;
   /** Open a system message's summary, or close an open one. */
-  readonly toggleSummary: (rowId: string) => void;
+  readonly toggleSummary: (rowId: string | readonly string[]) => void;
   /** The windows of the session's long runs. The same object for the session's lifetime. */
   readonly runCallWindows: RunCallWindows;
   /** How many times a reader moved a run's window: a new number repaints. */
@@ -161,8 +161,8 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
   );
   const publishOpenedSummaryRowIds = openedSummaryRowIdsState.publish;
   const toggleSummary = useCallback(
-    (rowId: string) => {
-      foldState.toggleSummary(rowId);
+    (rowId: string | readonly string[]) => {
+      for (const key of typeof rowId === "string" ? [rowId] : rowId) foldState.toggleSummary(key);
       publishOpenedSummaryRowIds(new Set(foldState.openedSummaryRowIds));
     },
     [foldState, publishOpenedSummaryRowIds],

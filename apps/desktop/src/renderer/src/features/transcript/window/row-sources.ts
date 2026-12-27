@@ -38,7 +38,17 @@ export function rowSourceSpanReader(
     spanByRunId ??= runSpans(unfurledWindow.rows);
     return spanByRunId.get(runId);
   };
-  return (rowKey) => {
+  const spanOf = (rowKey: string): RowSourceSpan | undefined => {
+    const reads = transcriptWindow.reads?.byKey.get(rowKey);
+    if (reads) {
+      let span: RowSourceSpan | undefined;
+      for (const { row } of reads.members) {
+        const member = spanOf(row.id);
+        if (!member) return undefined;
+        span = span ? widestSpan([span, member]) : member;
+      }
+      return span;
+    }
     const runGroup = transcriptWindow.runGroupByHeaderKey.get(rowKey);
     if (runGroup !== undefined) {
       const heldSpan = runGroupSpan(runGroup.rowIds, unfurledWindow.rowsByKey);
@@ -76,6 +86,7 @@ export function rowSourceSpanReader(
       ...(childRun === undefined ? [] : [childRun]),
     ]);
   };
+  return spanOf;
 }
 
 /** A run group's first and last row, or `undefined` when the log holds neither. */

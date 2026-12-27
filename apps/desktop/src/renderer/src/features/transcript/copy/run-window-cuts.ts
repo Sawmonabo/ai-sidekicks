@@ -3,6 +3,7 @@
 // does, never the edge line's count. A selection that reaches an edge line takes the whole stretch
 // the line stands for.
 
+import type { RowSelection } from "../viewport/selection/record.js";
 import { readRunWindowEdgeKey, type RunWindowEdgeRow } from "../runs/call-window.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 
@@ -19,16 +20,31 @@ export function hasRunWindowEdge(
 /**
  * `rowKeys`, drawn from `drawnWindow`, with each edge line of a run's window in place of the drawn
  * rows of its run group the window cut on that side, in reading order. The keys come back as they
- * are when none is an edge line.
+ * are when no edge or read disclosure stands for underlying calls.
  */
 export function rowKeysWithRunWindowCuts(
   rowKeys: readonly string[],
   drawnWindow: TranscriptWindowModel,
+  selection?: RowSelection,
 ): readonly string[] {
-  if (!hasRunWindowEdge(rowKeys, drawnWindow)) {
+  if (!drawnWindow.reads && !hasRunWindowEdge(rowKeys, drawnWindow)) {
     return rowKeys;
   }
   return rowKeys.flatMap((rowKey) => {
+    // An open stretch already has every member below it. A folded one stands for them
+    // in reading order, including repetitions of the same file.
+    const reads = drawnWindow.reads?.byKey.get(rowKey);
+    if (reads) {
+      // Preserve the endpoint when the person selected only part of the list of links.
+      if (
+        selection &&
+        [selection.start, selection.end].some(
+          (end) => end.at === "row" && end.rowKey === rowKey && end.position !== undefined,
+        )
+      )
+        return [rowKey];
+      return reads.openedKeys.length ? [] : reads.members.map(({ row }) => row.id);
+    }
     const edgeRow = readRunWindowEdgeKey(rowKey, drawnWindow.runGroupByHeaderKey);
     return edgeRow === undefined ? [rowKey] : cutRowIdsOf(edgeRow, drawnWindow);
   });
@@ -45,7 +61,8 @@ function cutRowIdsOf(
   const drawnRowIds = runGroup.drawnRowPositions.flatMap(
     (position) => runGroup.rowIds[position] ?? [],
   );
-  const isCut = (rowId: string): boolean => !drawnWindow.rowsByKey.has(rowId);
+  const isCut = (rowId: string): boolean =>
+    !drawnWindow.rowsByKey.has(rowId) && !drawnWindow.reads?.hiddenByRowId.has(rowId);
   if (edge === "earlier") {
     const firstHeld = drawnRowIds.findIndex((rowId) => !isCut(rowId));
     return drawnRowIds.slice(0, firstHeld === -1 ? drawnRowIds.length : firstHeld);

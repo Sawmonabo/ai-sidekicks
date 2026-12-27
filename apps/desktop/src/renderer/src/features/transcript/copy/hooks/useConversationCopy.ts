@@ -275,7 +275,7 @@ export function useConversationCopy(source: ConversationCopySource): {
         signal,
         selection,
         patches: capturePatches?.(signal),
-        rowKeys: rowKeysWithRunWindowCuts(drawnKeys, windows.transcriptWindow),
+        rowKeys: rowKeysWithRunWindowCuts(drawnKeys, windows.transcriptWindow, selection),
         unfurledWindow: windows.unfurledWindow,
         endRowElement: (rowKey) => selectionTracker.endRowElement(rowKey),
         drawnSourceOf: sourceOf,
@@ -425,6 +425,7 @@ export function useConversationCopy(source: ConversationCopySource): {
           rowKeys: rowKeysWithRunWindowCuts(
             drawnKeys.slice(first, last + 1),
             windows.transcriptWindow,
+            copy.selection,
           ),
           unfurledWindow: windows.unfurledWindow,
           endRowElement: (rowKey) => copy.endRows.elementOf(rowKey),

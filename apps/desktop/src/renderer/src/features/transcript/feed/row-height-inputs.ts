@@ -98,6 +98,7 @@ export function rowHeightKindOf(
   drawing: RowDrawing,
   rowKey: string,
 ): RowHeightKind {
+  if (transcriptWindow.reads?.byKey.has(rowKey)) return "tool-call-collapsed";
   if (transcriptWindow.undone?.labelByKey.has(rowKey) === true) {
     return "system-message";
   }

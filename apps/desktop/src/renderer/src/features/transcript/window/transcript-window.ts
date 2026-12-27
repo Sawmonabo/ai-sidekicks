@@ -10,6 +10,7 @@
 // entities, so new run facts over the same log seal again only the groups whose header they move.
 // A whole derivation carries each stretch's count of the rows the store let go to the next one.
 
+import type { ReadStretches } from "../runs/read-stretches.js";
 import { hasToolBody } from "../rows/kind.js";
 import { canOpenCommand } from "#renderer/store/session/commands.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -62,6 +63,8 @@ export interface TranscriptWindowModel {
     readonly labelByKey: ReadonlyMap<string, string>;
     readonly hidingKeyByRowId: ReadonlyMap<string, string>;
   };
+  /** Consecutive file reads within a drawn run stretch. The underlying calls keep their ids. */
+  readonly reads?: ReadStretches;
   /** The virtualizer's identity list; the viewport keys its reconcile on it. */
   readonly viewportRows: readonly ViewportRow[];
   readonly rowsByKey: ReadonlyMap<string, ProjectedTranscriptRow>;

@@ -79,3 +79,18 @@ button.meridian-tool-card__path:is(:hover, :focus-visible) {
   margin: 0;
   font: inherit;
 }
+
+/* Let a stretch of file links wrap instead of clipping its later names. */
+.meridian-transcript-reads .meridian-tool-card__subject {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--meridian-space-2);
+  overflow: visible;
+  white-space: normal;
+}
+
+.meridian-transcript-reads .meridian-tool-card__path {
+  display: inline;
+  overflow-wrap: anywhere;
+  text-align: start;
+}

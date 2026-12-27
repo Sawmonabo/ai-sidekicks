@@ -81,6 +81,7 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
   return {
     ...toolLabelOf(input, result, row.toolHandoff, ending ? "Command" : "Tool"),
     originalName,
+    isFileRead: action?.kind === "fileRead",
     argument,
     file,
     cell: action?.notebookCellId,
@@ -200,6 +201,7 @@ export function toolResultLine(heading: ToolRowHeading, output: PublishedText | 
 
 /** The same heading drives the row, Find, the group counts and a copy of an undrawn row. */
 interface ToolRowHeading extends ToolLabel {
+  readonly isFileRead: boolean;
   readonly originalName: string | undefined;
   readonly argument: string;
   readonly cell: string | undefined;

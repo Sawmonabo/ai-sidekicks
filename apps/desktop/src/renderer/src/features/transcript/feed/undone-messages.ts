@@ -1,3 +1,4 @@
+import { foldAdjacentReads } from "../runs/read-stretches.js";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
@@ -9,7 +10,14 @@ import { FilteredMap } from "../window/map-views.js";
 import type { TranscriptWindowModel } from "../window/transcript-window.js";
 
 /** Group adjacent cuts after invisible events have left the list, before measuring or painting. */
-export function foldUndoneMessages(
+export function foldDrawnSummaries(
+  drawn: TranscriptWindowModel,
+  opened: ReadonlySet<string>,
+): TranscriptWindowModel {
+  return foldAdjacentReads(foldUndoneMessages(drawn, opened), opened);
+}
+
+function foldUndoneMessages(
   drawn: TranscriptWindowModel,
   opened: ReadonlySet<string>,
 ): TranscriptWindowModel {

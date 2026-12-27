@@ -1,12 +1,8 @@
 import { useContext, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { COMMAND_OUTPUT_TAIL_BYTES } from "@ai-sidekicks/contracts/command";
-import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
-import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
-import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
@@ -38,6 +34,7 @@ import {
   toolRowHeadingOf,
 } from "./tool-heading.js";
 import { toolArguments } from "./tool-arguments.js";
+import { ToolFile } from "./ToolFile.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
 import { ReviewerDecision } from "./ReviewerDecision.js";
@@ -186,53 +183,6 @@ function useInvocation(props: ToolRowProps, argument: string) {
       <ToolInput input={input} subject={clipped ? undefined : argument} row={props} />
     ),
   };
-}
-
-function ToolFile({
-  file,
-  label,
-  cell,
-}: {
-  readonly file: TranscriptFile;
-  readonly label: string;
-  readonly cell: string | undefined;
-}): React.JSX.Element {
-  const files = useContext(WorkspaceFiles);
-  const open = files?.open;
-  const { run, refusal } = useWorkspaceOpen(files ?? WorkspaceFiles, file.path);
-  const separator = Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")) + 1;
-  const path = (
-    <>
-      <bdi dir="rtl" className="meridian-tool-card__directory" data-hover-label-overflow="">
-        <bdi dir="ltr">{label.slice(0, separator)}</bdi>
-      </bdi>
-      <bdi className="meridian-tool-card__filename">{label.slice(separator)}</bdi>
-      {cell && <Chip mono label={cell} />}
-    </>
-  );
-  return open ? (
-    <>
-      <button
-        className="meridian-tool-card__path"
-        type="button"
-        data-copy-as-text=""
-        aria-label={`Open ${[label, cell].filter(Boolean).join(" ")}`}
-        onClick={(event) => {
-          event.stopPropagation();
-          run((signal) => open(file, signal));
-        }}
-      >
-        {path}
-      </button>
-      {refusal && (
-        <span data-copy-excluded="">
-          <InlineRefusal {...refusal} />
-        </span>
-      )}
-    </>
-  ) : (
-    <span className="meridian-tool-card__path">{path}</span>
-  );
 }
 
 function ReviewerLines({ row }: Pick<ToolRowProps, "row">): React.JSX.Element | null {

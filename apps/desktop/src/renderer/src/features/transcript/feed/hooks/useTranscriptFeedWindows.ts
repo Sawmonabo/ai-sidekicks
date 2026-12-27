@@ -50,7 +50,8 @@ import {
   type TranscriptHistory,
 } from "../../history/hooks/useTranscriptHistory.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
-import { foldUndoneMessages } from "../undone-messages.js";
+import { fileReadOf, readDisclosureKey } from "../../runs/read-stretches.js";
+import { foldDrawnSummaries } from "../undone-messages.js";
 import { DrawnRowFilter, isDrawnRow } from "../drawn-rows.js";
 import {
   RenderedRowDrawing,
@@ -265,12 +266,16 @@ export function useTranscriptFeedWindows(
       const runGroup = runGroupFoldingAway(rowId, logWindow, foldedLogWindow);
       const hidden = drawnWindow.undone?.hidingKeyByRowId;
       const disclosure = hidden?.get(rowId) ?? (runGroup && hidden?.get(runGroup.key));
-      if (disclosure !== undefined) {
-        toggleSummary(disclosure);
-      }
-      if (runGroup === undefined) {
-        return disclosure !== undefined;
-      }
+      const reveal: string[] = [];
+      if (disclosure !== undefined) reveal.push(disclosure);
+      const readKey =
+        drawnWindow.reads?.hiddenByRowId.get(rowId) ??
+        ((runGroup || disclosure) && fileReadOf(logWindow.rowsByKey.get(rowId))
+          ? readDisclosureKey(rowId)
+          : undefined);
+      if (readKey !== undefined && !folds.openedSummaryRowIds.has(readKey)) reveal.push(readKey);
+      if (reveal.length) toggleSummary(reveal);
+      if (runGroup === undefined) return reveal.length > 0;
       foldsOpenRunGroup(runGroup.key);
       foldsOpenRunStretchAt(runGroup, rowId, runWindowInputs.measureOf(logWindow));
       return true;
@@ -282,6 +287,7 @@ export function useTranscriptFeedWindows(
       foldsOpenRunStretchAt,
       runWindowInputs,
       drawnWindow,
+      folds.openedSummaryRowIds,
       toggleSummary,
     ],
   );
@@ -538,7 +544,7 @@ export function useTranscriptFeedWindows(
       );
       return {
         unfurledWindow: waitingTailJoin.join(derivedWindow, waitingTail),
-        transcriptWindow: foldUndoneMessages(
+        transcriptWindow: foldDrawnSummaries(
           new DrawnRowFilter().filter(
             waitingTailJoin.join(
               new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {

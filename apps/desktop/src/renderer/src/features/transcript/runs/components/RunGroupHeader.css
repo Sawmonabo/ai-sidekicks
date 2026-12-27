@@ -14,6 +14,10 @@
   border-radius: var(--meridian-radius-sm);
 }
 
+.meridian-run-group-header__disclosure[aria-expanded="true"] > .meridian-glyph {
+  rotate: 90deg;
+}
+
 .meridian-run-group-header__disclosure:hover {
   background: var(--meridian-surface-sunken);
 }

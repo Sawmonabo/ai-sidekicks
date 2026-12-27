@@ -9,6 +9,7 @@ import {
   type RunCallWindows,
   type RunWindowEdge as RunWindowEdgeName,
 } from "../../runs/call-window.js";
+import { ReadStretchRow } from "../../runs/components/ReadStretchRow.js";
 import { RunGroupHeader } from "../../runs/components/RunGroupHeader.js";
 import { RunWindowEdge } from "../../runs/components/RunWindowEdge.js";
 import { type RunGroup } from "../../runs/groups.js";
@@ -33,7 +34,7 @@ export interface TranscriptRowDispatchOptions {
   /** Fold or open a run group, holding its header where it stands. */
   readonly toggleRunGroup: (runGroupKey: string) => void;
   /** Open or close a system message's summary, holding its row where it stands. */
-  readonly toggleSummary: (rowId: string, summaryKey?: string) => void;
+  readonly toggleSummary: (rowId: string, summaryKey?: string | readonly string[]) => void;
   /** The windows of the session's long runs, which an edge line counts the calls beyond. */
   readonly runCallWindows: RunCallWindows;
   /** Open the next stretch of a long run beyond `edge`, holding the reading position. */
@@ -51,6 +52,20 @@ export interface TranscriptRowDispatchProps extends TranscriptRowDispatchOptions
 /** Draws one key of the viewport's list as the thing it names. */
 export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.JSX.Element {
   const { transcriptWindow } = props;
+  const reads = transcriptWindow.reads?.byKey.get(props.row.key);
+  if (reads) {
+    return (
+      <div className="meridian-transcript-run-member">
+        <ReadStretchRow
+          stretch={reads}
+          changingRowIds={props.changingRowIds}
+          onToggle={() =>
+            props.toggleSummary(reads.key, reads.openedKeys.length ? reads.openedKeys : reads.key)
+          }
+        />
+      </div>
+    );
+  }
   const label = transcriptWindow.undone?.labelByKey.get(props.row.key);
   if (label !== undefined) {
     const isOpen = props.openedSummaryRowIds.has(props.row.key);
