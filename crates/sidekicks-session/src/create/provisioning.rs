@@ -379,6 +379,7 @@ impl SessionCreation {
                     .map_err(|failure| finish_failure(session_id, failure)),
             );
         }
+        outcomes.extend(self.retire_unclaimed_workflows().await?);
         outcomes.extend(self.finish_each_provisioning(None).await?);
         outcomes.extend(self.hand_unseeded_hand_offs_to_port(None).await?);
         settle_all(outcomes, "finishing the creates a stop left part way")?;

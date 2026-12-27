@@ -245,6 +245,7 @@ impl WorkflowRunStarter {
         Ok(CheckedStart {
             sandbox_background_browser,
             fire: None,
+            activation: Default::default(),
             definition_id: version.definition_id,
             workflow_name: body.name,
             trigger_node: WorkflowRunTrigger {

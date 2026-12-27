@@ -27,6 +27,9 @@ use crate::runs::step_payload::{StepPayloadReadError, StepPayloadWriteError};
 /// Why a start did not end in an outcome; nothing of the run was written.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WorkflowRunStartError {
+    /// A socket caller withdrew before the write was admitted.
+    #[error("the workflow start was canceled")]
+    Canceled,
     /// The start was refused: `workflow.run.startDenied`, `workflow.run.projectOnProjectSession`,
     /// `project.notFound`, `workflow.run.inputRequired`, `workflow.run.repositoryRequired`,
     /// `workflow.run.providerRequired`, `workflow.run.nodeKindUnavailable` or
@@ -153,6 +156,17 @@ pub(crate) enum WorkflowRunStartError {
 }
 
 impl WorkflowRunStartError {
+    /// A lost callback grant and a canceled socket request have distinct replies.
+    pub(super) fn append(error: SessionEventAppendError, agent: bool) -> Self {
+        match error {
+            SessionEventAppendError::Append(EventAppendError::Canceled) if agent => {
+                Self::Refused(crate::agent_tools::expired())
+            }
+            SessionEventAppendError::Append(EventAppendError::Canceled) => Self::Canceled,
+            other => Self::Append(other),
+        }
+    }
+
     /// The start's error for a payload of its own, its trigger input or its pins, that could not
     /// be reserved or stored.
     pub(super) fn from_start_payload(error: ReservedPayloadError) -> Self {
@@ -173,9 +187,7 @@ impl From<WorkflowRunStartError> for HandlerError {
     /// binding's refusal answer their refusals; any other failure is a fault in the daemon.
     fn from(error: WorkflowRunStartError) -> Self {
         match error {
-            WorkflowRunStartError::Append(SessionEventAppendError::Append(
-                EventAppendError::Canceled,
-            )) => Self::Refused(crate::agent_tools::expired()),
+            WorkflowRunStartError::Canceled => Self::Canceled,
             WorkflowRunStartError::Refused(refusal)
             | WorkflowRunStartError::Session(WorkingFolderReadError::Refused(refusal))
             | WorkflowRunStartError::Binding(RunSetupGateError::Refused(refusal)) => {

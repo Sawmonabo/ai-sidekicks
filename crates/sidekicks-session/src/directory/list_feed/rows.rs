@@ -143,7 +143,7 @@ pub(super) struct SessionListRow {
     pub(super) row_position: i64,
     /// The session.
     pub(super) session_id: SessionId,
-    /// Its entry; `None` for a project session with no project, which shows no entry.
+    /// Its entry, absent for a project session with no project or a workflow reservation.
     pub(super) entry: Option<SessionListEntry>,
 }
 
@@ -189,6 +189,11 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
         }),
     };
     let entry = match shape {
+        SessionShape::Chat
+            if workflow_definition_id.is_some() && is_create_unfinished.is_some() =>
+        {
+            None
+        }
         SessionShape::Chat => Some(SessionListEntry::Chat(SessionListChatEntry {
             place,
             workflow_definition_id,

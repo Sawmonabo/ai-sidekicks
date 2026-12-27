@@ -41,7 +41,8 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::events::session::appender::SessionEventEmitError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use tokio::sync::mpsc;
 
 use super::WorkflowEngine;
@@ -83,7 +84,18 @@ pub struct WorkflowSession<'a> {
     /// Where this run will execute.
     pub placement: WorkflowPlacement,
     /// The first run holds the workflow's claim until it is accepted or dropped.
-    pub create: Option<BoxFuture<'a, Result<(), SessionEventEmitError>>>,
+    pub create: Option<Box<WorkflowReservation<'a>>>,
+}
+
+/// A session in preparation for its first run. The reservation holds the
+/// definition lock through admission and any cleanup of an unused session.
+pub struct WorkflowReservation<'a> {
+    /// The provisioning row needed to bind a workspace or publish payloads.
+    pub created: SessionEventDraft,
+    /// The claim, name and activation to publish with the first run.
+    pub activation: SessionEventLinkage,
+    /// Closes only this unused reservation on refusal or a chain hold.
+    pub retire: BoxFuture<'a, Result<(), HandlerError>>,
 }
 
 /// Resolves the session holding runs a chat did not request.
@@ -115,8 +127,10 @@ struct Route {
 }
 
 /// The answer written with a run. The hash covers the method as well as the request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct RunReceipt {
+    /// Socket cancellation stays with the pending command, outside the stored response.
+    pub(super) cancellation: Option<AppendCancellation>,
     /// The stable operation whose start and replay share a place in the queue.
     pub(crate) key: ClientUuid,
     hash: WorkflowContentHash,
@@ -162,8 +176,9 @@ impl WorkflowEngine {
             builder,
             |request| (&request.client_idempotency_key, None),
             |commands, request, device, receipt| async move {
-                let (start, session) = commands.route(request, device, receipt, false).await?;
-                commands.engine.reserve().await?.start(start, session).await
+                let (start, session, permit) =
+                    commands.admit(request, device, receipt, false).await?;
+                permit.start(start, session).await
             },
         )?;
         commands.register::<WorkflowNodeExecute, _>(
@@ -182,7 +197,7 @@ impl WorkflowEngine {
                 )
             },
             |commands, request, device_id, receipt| async move {
-                let permit = commands.engine.reserve().await?;
+                let permit = commands.reserve(receipt.socket()).await?;
                 let source_run_id = request.workflow_run_id;
                 let run = permit
                     .starter
@@ -206,7 +221,7 @@ impl WorkflowEngine {
                 )
             },
             |commands, request, device_id, receipt| async move {
-                let permit = commands.engine.reserve().await?;
+                let permit = commands.reserve(receipt.socket()).await?;
                 let run = permit
                     .starter
                     .rerun(
@@ -308,7 +323,9 @@ impl RunCommands {
                 let keys = Arc::clone(&commands.engine.starts.keys);
                 async move {
                     let (key, source) = identify(&request);
-                    let receipt = RunReceipt::new(key.clone(), method, &request, source)?;
+                    let mut receipt = RunReceipt::new(key.clone(), method, &request, source)?;
+                    let cancel = AppendCancellation::from(cancellation.clone());
+                    receipt.cancellation = Some(cancel.clone());
                     // Answer a replay even while paused. A resend can race the original, so
                     // recheck under the key after release, never holding a key in the queue.
                     let turn = if let Some(pending) = pending {
@@ -327,7 +344,11 @@ impl RunCommands {
                         receipt.key.clone(),
                         async move {
                             let _turn = turn;
-                            match receipt.prior::<M>(&commands.engine).await? {
+                            match cancel
+                                .prepare(receipt.prior::<M>(&commands.engine))
+                                .await
+                                .ok_or(HandlerError::Canceled)??
+                            {
                                 Some(response) => Ok(response),
                                 None => start(commands, request, device, receipt).await,
                             }
@@ -356,8 +377,8 @@ impl RunCommands {
         device_id: DeviceId,
         receipt: RunReceipt,
     ) -> Result<WorkflowNodeExecuteResponse, HandlerError> {
-        let (start, session) = self
-            .route(
+        let (start, session, permit) = self
+            .admit(
                 WorkflowRunStartRequest {
                     client_idempotency_key: request.client_idempotency_key,
                     workflow_version_id: request.workflow_version_id,
@@ -375,11 +396,39 @@ impl RunCommands {
             node_id: request.node_id,
             scope: request.scope,
         };
-        self.engine
-            .reserve()
-            .await?
-            .execute(start, node_run, session)
+        permit.execute(start, node_run, session).await
+    }
+
+    async fn reserve(&self, cancel: &AppendCancellation) -> Result<StartPermit<'_>, HandlerError> {
+        cancel
+            .prepare(self.engine.reserve())
             .await
+            .ok_or(HandlerError::Canceled)?
+    }
+
+    // Reserve after routing. An armed trigger can hold the workflow's session
+    // lock while waiting for a tick permit, so no caller can reverse that order.
+    async fn admit(
+        &self,
+        request: WorkflowRunStartRequest,
+        device_id: DeviceId,
+        receipt: RunReceipt,
+        is_node_run: bool,
+    ) -> Result<
+        (
+            WorkflowRunStart,
+            Option<WorkflowSession<'_>>,
+            StartPermit<'_>,
+        ),
+        HandlerError,
+    > {
+        let cancel = receipt.socket().clone();
+        let (start, session) = cancel
+            .prepare(self.route(request, device_id, receipt, is_node_run))
+            .await
+            .ok_or(HandlerError::Canceled)??;
+        let permit = self.reserve(&cancel).await?;
+        Ok((start, session, permit))
     }
 
     async fn route(
@@ -503,6 +552,12 @@ fn read_route(
 }
 
 impl RunReceipt {
+    fn socket(&self) -> &AppendCancellation {
+        self.cancellation
+            .as_ref()
+            .expect("every socket command carries cancellation")
+    }
+
     /// Bind a native tool call or socket key to its original typed request.
     /// Refuse values that cannot be hashed in canonical form.
     pub(crate) fn new(
@@ -517,6 +572,7 @@ impl RunReceipt {
             key,
             hash,
             source,
+            cancellation: None,
             retry: method == Retry::DESCRIPTOR.method,
             own_folder: false,
             node_plan: None,

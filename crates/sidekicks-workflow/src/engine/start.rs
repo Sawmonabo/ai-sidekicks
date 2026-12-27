@@ -43,7 +43,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
+    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_store::machine::registry::MachineRegistry;
@@ -77,6 +77,7 @@ use self::retry::RetriedRun;
 pub(super) use self::retry::WorkflowRunRetry;
 use super::commands::RunReceipt;
 
+mod admission;
 mod check;
 mod errors;
 mod folder;
@@ -198,6 +199,7 @@ pub(crate) enum WorkflowStartOutcome {
 struct CheckedStart {
     sandbox_background_browser: bool,
     fire: Option<crate::triggers::FireReceipt>,
+    activation: SessionEventLinkage,
     definition_id: WorkflowDefinitionId,
     workflow_name: WorkflowName,
     trigger_node: WorkflowRunTrigger,
@@ -406,45 +408,16 @@ impl WorkflowRunStarter {
             .await
     }
 
-    // Starts `start`'s run once its checks passed, as `start` says, retrying `retried` where one
-    // is given, naming the node run's target where it is one, and replaying the earlier steps
-    // `replayed` holds, a node run's or a retry's.
-    async fn start_checked(
+    async fn prepare_and_write(
         &self,
         start: WorkflowRunStart,
         checked: CheckedStart,
         retried: Option<&RetriedRun>,
         node_run: (Option<WorkflowNodeRun>, Option<StartedNodeRun>),
-        session: Option<super::WorkflowSession<'_>>,
+        workflow_run_id: WorkflowRunId,
+        cancel: Option<AppendCancellation>,
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
-        let workflow_run_id = checked
-            .fire
-            .as_ref()
-            .map_or_else(mint_run_id, |fire| fire.run_id);
-        // Held until the start returns, so a leftover sweep leaves what it stores or binds alone.
-        let _under_way = self.runs_under_way.hold(workflow_run_id);
         let is_run_owned = checked.project_root.is_some();
-        if let Some(reserved) = &session {
-            reserved.verify(&start, &checked)?;
-        }
-        let create = session.and_then(|reserved| reserved.create);
-        // Check before creating a session or binding a workspace for a held start.
-        if (is_run_owned || create.is_some())
-            && let Some(chain_root_run_id) = self.held_chain(&start.chain).await?
-        {
-            return Ok(WorkflowStartOutcome::HeldOnChain { chain_root_run_id });
-        }
-        let cancel = match &start.arrival {
-            WorkflowStartArrival::Agent(cancel) => Some(cancel.clone()),
-            WorkflowStartArrival::Person | WorkflowStartArrival::Trigger => None,
-        };
-        crate::agent_tools::admit(cancel.as_ref())?;
-        if let Some(create) = create {
-            create.await.map_err(|error| match error {
-                SessionEventEmitError::Draft(error) => WorkflowRunStartError::Draft(error),
-                SessionEventEmitError::Append(error) => WorkflowRunStartError::Append(error),
-            })?;
-        }
         // What a start that makes no run cannot clean up, each on the one sequence of its run.
         let mut faults = self.recorder.ended_run_faults();
         let prepared = match self
@@ -602,6 +575,7 @@ impl WorkflowRunStarter {
         node_run: (Option<WorkflowNodeRun>, Option<StartedNodeRun>),
         stored: &mut StartPayloads<'_>,
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
+        let agent = matches!(start.arrival, WorkflowStartArrival::Agent(_));
         let WorkflowRunStart {
             workflow_version_id,
             session_id,
@@ -704,7 +678,9 @@ impl WorkflowRunStarter {
         if let Some(receipt) = receipt {
             transactional_prelude.push(receipt.statement(workflow_run_id, session_id));
         }
+        transactional_prelude.extend(checked.activation.transactional_prelude);
         let mut linkage = SessionEventLinkage {
+            preceding_events: checked.activation.preceding_events,
             cancel_before_queue: prepared.cancel_before_queue.clone(),
             occurred_at: Some(prepared.started_at.clone()),
             transactional_prelude,
@@ -841,7 +817,7 @@ impl WorkflowRunStarter {
                 Some(binding) if error.refused_statement_index() == Some(context_index) => Err(
                     WorkflowRunStartError::Binding(context_write_refusal(binding, error)),
                 ),
-                Some(_) | None => Err(WorkflowRunStartError::Append(error)),
+                Some(_) | None => Err(WorkflowRunStartError::append(error, agent)),
             },
         }
     }

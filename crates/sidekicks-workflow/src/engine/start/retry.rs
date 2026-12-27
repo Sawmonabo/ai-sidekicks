@@ -83,7 +83,7 @@ const FIRST_STEP_INPUT_SQL: &str = "SELECT input_ref FROM workflow_steps
 
 /// A retry from a named step: the run it retries, the node whose failed step runs again, and who
 /// asked for it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct WorkflowRunRetry {
     /// The command the retry answers, absent on a start made without a client.
     pub(in crate::engine) receipt: Option<super::RunReceipt>,
