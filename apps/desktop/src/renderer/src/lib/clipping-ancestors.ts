@@ -9,7 +9,9 @@
 // the axes, but `happy-dom` (the `renderer` tier's document) reports the empty string
 // for both axes of an element styled with the shorthand alone.
 
-import { getComputedStyle, getWindow } from "@floating-ui/utils/dom";
+import { getComputedStyle, isElement, isHTMLElement } from "@floating-ui/utils/dom";
+import { SCROLL_GEOMETRY_EPSILON_PX } from "./scroll/geometry/sample.js";
+import type { WindowSide } from "./scroll/window-side.js";
 
 /**
  * The computed `overflow` values that clip a descendant.
@@ -51,13 +53,7 @@ export function overflowAxesOf(style: CSSStyleDeclaration): {
  * scroll.
  */
 export function* clippingAncestorsOf(element: Element): Generator<HTMLElement> {
-  let ancestor = element.parentElement;
-  while (ancestor !== null) {
-    if (styleClipsItsContents(getComputedStyle(ancestor))) {
-      yield ancestor;
-    }
-    ancestor = ancestor.parentElement;
-  }
+  for (const { element: ancestor } of clippingBoxes(element.parentElement)) yield ancestor;
 }
 
 /**
@@ -65,7 +61,7 @@ export function* clippingAncestorsOf(element: Element): Generator<HTMLElement> {
  * where none does and the window scrolls.
  */
 export function nearestVerticalScrollerOf(element: Element): HTMLElement | undefined {
-  return verticalScrollersOf(element).next().value;
+  return verticalScrollersOf(element.parentElement).next().value?.element;
 }
 
 /**
@@ -73,7 +69,7 @@ export function nearestVerticalScrollerOf(element: Element): HTMLElement | undef
  * is taller than it. `undefined` when none does and the document scrolls it.
  */
 export function scrollingAncestorOf(element: Element): HTMLElement | undefined {
-  for (const scroller of verticalScrollersOf(element)) {
+  for (const { element: scroller } of verticalScrollersOf(element.parentElement)) {
     if (scroller.scrollHeight > scroller.clientHeight) {
       return scroller;
     }
@@ -81,15 +77,53 @@ export function scrollingAncestorOf(element: Element): HTMLElement | undefined {
   return undefined;
 }
 
-function* verticalScrollersOf(element: Element): Generator<HTMLElement, undefined> {
-  const ownerWindow = getWindow(element);
-  for (const ancestor of clippingAncestorsOf(element)) {
-    const { vertical } = overflowAxesOf(ownerWindow.getComputedStyle(ancestor));
-    if (SCROLLING_OVERFLOW_VALUES.some((value) => value === vertical)) {
-      yield ancestor;
-    }
+/**
+ * A vertical gesture starts on the target itself. Does a box before the outer scroller
+ * take it? At its end the next box can take over, unless chaining was explicitly disabled.
+ */
+export function innerBoxTakesScroll(
+  target: EventTarget | null,
+  outer: HTMLElement,
+  side?: WindowSide,
+): boolean {
+  if (!isElement(target) || !outer.contains(target)) return false;
+  const first = isHTMLElement(target) ? target : target.parentElement;
+  for (const { element, style } of verticalScrollersOf(first, outer)) {
+    if (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none")
+      return true;
+    const maximum = element.scrollHeight - element.clientHeight;
+    if (maximum <= 0) continue;
+    if (side === undefined) return true;
+    const remaining = side === "head" ? element.scrollTop : maximum - element.scrollTop;
+    if (remaining >= SCROLL_GEOMETRY_EPSILON_PX) return true;
   }
-  return undefined;
+  return false;
+}
+
+interface ClippingBox {
+  readonly element: HTMLElement;
+  readonly style: CSSStyleDeclaration;
+}
+
+function* verticalScrollersOf(
+  first: HTMLElement | null,
+  until?: HTMLElement,
+): Generator<ClippingBox, undefined> {
+  for (const box of clippingBoxes(first, until)) {
+    const { vertical } = overflowAxesOf(box.style);
+    if (SCROLLING_OVERFLOW_VALUES.some((value) => value === vertical)) yield box;
+  }
+}
+
+function* clippingBoxes(first: HTMLElement | null, until?: HTMLElement): Generator<ClippingBox> {
+  for (
+    let element = first;
+    element !== null && element !== until;
+    element = element.parentElement
+  ) {
+    const style = getComputedStyle(element);
+    if (styleClipsItsContents(style)) yield { element, style };
+  }
 }
 
 function styleClipsItsContents(style: CSSStyleDeclaration): boolean {

@@ -213,7 +213,9 @@ export class ScrollController {
       if (!isNearSuppliedEdge) {
         this.#quantization.observe(requestedScrollTop, appliedScrollTop);
       }
-      this.#publishGeometry("scroll");
+      // A selection drag is a reader gesture. Let its native scroll event supply the input
+      // timestamp. A sample here would hide that event and let follow undo the drag.
+      if (caller !== "selection-edge-scroll") this.#publishGeometry("scroll");
       return { caller, requestedScrollTop, appliedScrollTop, wasSkipped: false };
     } finally {
       this.#writeDepth -= 1;
@@ -501,6 +503,7 @@ function isAskedOnce(caller: ScrollCaller): boolean {
     case "hold-reading-position":
     case "prune-compensation":
     case "measurement-compensation":
+    case "selection-edge-scroll":
     case "reorder-edge-scroll":
       return false;
   }
@@ -524,6 +527,7 @@ function isFollowWrite(caller: ScrollCaller): boolean {
     case "settings-control-landing":
     case "pane-reveal":
     case "gone-session-control":
+    case "selection-edge-scroll":
     case "reorder-edge-scroll":
       return false;
   }

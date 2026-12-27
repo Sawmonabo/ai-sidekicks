@@ -2,6 +2,8 @@
 // them on the scroll container and its document and tells the frame what the reader did; every
 // decision about the window, the position and the selection stays with the frame.
 
+import { SelectionDrag, type SelectionDragOptions } from "./selection/drag.js";
+import { innerBoxTakesScroll } from "#renderer/lib/clipping-ancestors.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isChordPress, type KeyChord } from "#renderer/lib/chord/convention/selection-keys.js";
 import { type WindowSide } from "#renderer/lib/scroll/window-side.js";
@@ -9,12 +11,7 @@ import { isAltGraphPress } from "#shared/chord.js";
 import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 
 /** What the reader's input asks of the frame, each call made as the input is heard. */
-export interface ViewportReaderInputOptions {
-  /**
-   * The reader acted on the log at `inputAtMs`, which may scroll it, toward `towardSide` when the
-   * input says which way.
-   */
-  readonly noteReaderInput: (inputAtMs: number, towardSide?: WindowSide) => void;
+export interface ViewportReaderInputOptions extends SelectionDragOptions {
   /** A press in the box began or ended; a selection dragged past an edge scrolls it meanwhile. */
   readonly notePointerDown: (isDown: boolean) => void;
   /** The box's scroll sequence ended: its `scrollend`, which a fling's momentum holds back. */
@@ -27,19 +24,18 @@ export interface ViewportReaderInputOptions {
   readonly jumpToHead: () => void;
   /** The platform's press for a view's end, End among them, on the log: its last row, following. */
   readonly jumpToTail: () => void;
-  /**
-   * The reader pulled toward `side`, which owes a pass where the box stands there; the input was
-   * noted first.
-   */
-  readonly reviewPullAt: (side: WindowSide) => void;
 }
 
 /** Hears the reader's input on one scroll container at a time and reports it to the frame. */
 export class ViewportReaderInput {
   readonly #options: ViewportReaderInputOptions;
+  /** The press that can carry a text selection along an edge of this box. */
+  public readonly drag: SelectionDrag;
+  #pointerId: number | undefined;
   #scrollContainer: HTMLElement | undefined;
-  /** Where the reader's touch on the log started, so the direction of a drag is told. */
-  #touchStartYPx: number | undefined;
+  /** Last touch position, so reversing direction inside an inner box stays in that box. */
+  #lastTouchYPx: number | undefined;
+  #touchStartsInsideBox = false;
 
   /**
    * The platform's presses for Select All and for a view's start and end pressed on the log
@@ -85,29 +81,44 @@ export class ViewportReaderInput {
 
   /** A wheel turned past an end of the log the box already stands at. */
   readonly #onScrollContainerWheel = (event: WheelEvent): void => {
-    const side = event.deltaY < 0 ? "head" : event.deltaY > 0 ? "tail" : undefined;
+    if (event.defaultPrevented || event.ctrlKey || event.deltaY === 0 || !this.#scrollContainer)
+      return;
+    const side = event.deltaY < 0 ? "head" : "tail";
+    if (innerBoxTakesScroll(event.target, this.#scrollContainer, side)) return;
     this.#options.noteReaderInput(event.timeStamp, side);
-    if (side !== undefined) {
-      this.#options.reviewPullAt(side);
-    }
+    this.#options.reviewPullAt(side);
   };
 
   readonly #onScrollContainerTouchStart = (event: TouchEvent): void => {
+    this.#lastTouchYPx = event.touches[0]?.clientY;
+    this.#touchStartsInsideBox =
+      this.#scrollContainer !== undefined &&
+      innerBoxTakesScroll(event.target, this.#scrollContainer);
+    if (this.#touchStartsInsideBox) return;
     this.#options.noteReaderInput(event.timeStamp);
     this.#options.noteTouchStart(event.timeStamp);
-    this.#touchStartYPx = event.touches[0]?.clientY;
   };
 
   /** A drag past an end of the log the box already stands at: down toward the head, up the tail. */
   readonly #onScrollContainerTouchMove = (event: TouchEvent): void => {
     const touchYPx = event.touches[0]?.clientY;
-    const touchStartYPx = this.#touchStartYPx;
-    if (touchStartYPx === undefined || touchYPx === undefined || touchYPx === touchStartYPx) {
-      this.#options.noteReaderInput(event.timeStamp);
+    const previousYPx = this.#lastTouchYPx;
+    this.#lastTouchYPx = touchYPx;
+    if (
+      event.defaultPrevented ||
+      !this.#scrollContainer ||
+      previousYPx === undefined ||
+      touchYPx === undefined ||
+      touchYPx === previousYPx
+    )
       return;
-    }
-    const side = touchYPx > touchStartYPx ? "head" : "tail";
+    const side = touchYPx > previousYPx ? "head" : "tail";
+    if (innerBoxTakesScroll(event.target, this.#scrollContainer, side)) return;
     this.#options.noteReaderInput(event.timeStamp, side);
+    if (this.#touchStartsInsideBox) {
+      this.#touchStartsInsideBox = false;
+      this.#options.noteTouchStart(event.timeStamp);
+    }
     this.#options.reviewPullAt(side);
   };
 
@@ -116,23 +127,41 @@ export class ViewportReaderInput {
   };
 
   /** A press in the box, where a selection dragged past an edge scrolls it with no other input. */
-  readonly #onScrollContainerPointerDown = (): void => {
+  readonly #onScrollContainerPointerDown = (event: PointerEvent): void => {
+    if (this.#pointerId !== undefined) return;
+    this.#pointerId = event.pointerId;
     this.#options.notePointerDown(true);
-  };
-
-  /** The press ends wherever the pointer is; a pointer moving with no button held ended it too. */
-  readonly #onDocumentPointerRelease = (event: PointerEvent): void => {
-    if (event.type !== "pointermove" || event.buttons === 0) {
-      this.#options.notePointerDown(false);
+    if (
+      !event.defaultPrevented &&
+      event.button === 0 &&
+      event.pointerType !== "touch" &&
+      this.#scrollContainer
+    ) {
+      this.drag.start(this.#scrollContainer);
     }
   };
 
-  readonly #onWindowBlur = (): void => {
+  /** The press ends wherever the pointer is; a pointer moving with no button held ended it too. */
+  readonly #onDocumentPointer = (event: PointerEvent): void => {
+    if (this.#pointerId === undefined || this.#pointerId !== event.pointerId) return;
+    if (event.type !== "pointermove" || event.buttons === 0) {
+      this.#endPress();
+    } else if ((event.buttons & 1) === 1) {
+      this.drag.move(event);
+    } else {
+      this.drag.stop();
+    }
+  };
+
+  readonly #endPress = (): void => {
+    this.drag.stop();
+    this.#pointerId = undefined;
     this.#options.notePointerDown(false);
   };
 
   public constructor(options: ViewportReaderInputOptions) {
     this.#options = options;
+    this.drag = new SelectionDrag(options);
   }
 
   /** Hear the reader's input on `scrollContainer` and its document, in place of any box before. */
@@ -149,9 +178,9 @@ export class ViewportReaderInput {
     scrollContainer.addEventListener("scrollend", this.#onScrollContainerScrollEnd);
     scrollContainer.addEventListener("pointerdown", this.#onScrollContainerPointerDown);
     for (const type of POINTER_RELEASE_EVENTS) {
-      scrollContainer.ownerDocument.addEventListener(type, this.#onDocumentPointerRelease);
+      scrollContainer.ownerDocument.addEventListener(type, this.#onDocumentPointer, true);
     }
-    scrollContainer.ownerDocument.defaultView?.addEventListener("blur", this.#onWindowBlur);
+    scrollContainer.ownerDocument.defaultView?.addEventListener("blur", this.#endPress);
     this.#scrollContainer = scrollContainer;
   }
 
@@ -164,16 +193,10 @@ export class ViewportReaderInput {
     this.#scrollContainer?.removeEventListener("scrollend", this.#onScrollContainerScrollEnd);
     this.#scrollContainer?.removeEventListener("pointerdown", this.#onScrollContainerPointerDown);
     for (const type of POINTER_RELEASE_EVENTS) {
-      this.#scrollContainer?.ownerDocument.removeEventListener(
-        type,
-        this.#onDocumentPointerRelease,
-      );
+      this.#scrollContainer?.ownerDocument.removeEventListener(type, this.#onDocumentPointer, true);
     }
-    this.#scrollContainer?.ownerDocument.defaultView?.removeEventListener(
-      "blur",
-      this.#onWindowBlur,
-    );
-    this.#options.notePointerDown(false);
+    this.#scrollContainer?.ownerDocument.defaultView?.removeEventListener("blur", this.#endPress);
+    this.#endPress();
     this.#scrollContainer = undefined;
   }
 }

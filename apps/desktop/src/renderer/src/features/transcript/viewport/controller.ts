@@ -291,6 +291,9 @@ export class ViewportController {
       },
     });
     this.#readerInput = new ViewportReaderInput({
+      clock: options.clock,
+      scroll: this.scroll,
+      measurements: this.measurements,
       noteReaderInput: (inputAtMs, towardSide) => {
         this.#edgeJump.dropOwedLanding();
         this.anchor.noteReaderInput(inputAtMs, towardSide);
@@ -315,18 +318,10 @@ export class ViewportController {
           this.#releasePointerHold = undefined;
         }
       },
-      selectWholeConversation: () => {
-        this.selection.selectWholeConversation();
-      },
-      jumpToHead: () => {
-        this.#edgeJump.jump("head");
-      },
-      jumpToTail: () => {
-        this.jumpToTail();
-      },
-      reviewPullAt: (side) => {
-        this.#reviewPullAt(side);
-      },
+      selectWholeConversation: () => this.selection.selectWholeConversation(),
+      jumpToHead: () => this.#edgeJump.jump("head"),
+      jumpToTail: () => this.jumpToTail(),
+      reviewPullAt: (side) => this.#reviewPullAt(side),
     });
     this.#teardown.push(
       // No publication for a scroll sample: it changes nothing the snapshot carries, and the
@@ -352,6 +347,7 @@ export class ViewportController {
           this.#anchorCapture.captureFrom(geometry);
         }
         this.#reviewWindowAfter(geometry);
+        this.#readerInput.drag.resumeAtEdge();
         this.#drawnBand.review();
       }),
       this.anchor.subscribe((state) => {

@@ -94,9 +94,8 @@
 /*
  * The summary in the provider's own words, in the text face with its line breaks kept. Cut at
  * whole lines of its own type, at the share of the visible flow the component sets, or at the
- * bounded list's height before the flow is measured, and scrolled inside itself past that, a
- * scroll that reaches its end never carrying on into the conversation; content-box, so the
- * padding is drawn around whole lines.
+ * bounded list's height before the flow is measured. It scrolls inside itself up to its edge.
+ * Content-box keeps the padding around whole lines.
  */
 .meridian-system-message__summary {
   box-sizing: content-box;
@@ -108,7 +107,6 @@
   margin-block-start: var(--meridian-space-1);
   padding: var(--meridian-space-2);
   overflow: auto;
-  overscroll-behavior: contain;
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-sm);
   background: var(--meridian-surface-sunken);

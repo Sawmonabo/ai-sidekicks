@@ -30,6 +30,7 @@
  * view: one just opened or brought forward, and one the keyboard moves focus to.
  * `gone-session-control` is a screen bringing back into view the control whose press led into a
  * session that was gone by the time the window stepped back to that screen.
+ * `selection-edge-scroll` follows the focus of a selection dragged near either end of the log.
  * `reorder-edge-scroll` is a pointer reorder carrying the list it moves in along, frame by frame,
  * while the dragged item is held near one of its ends.
  */
@@ -48,6 +49,7 @@ export const SCROLL_CALLERS = [
   "settings-control-landing",
   "pane-reveal",
   "gone-session-control",
+  "selection-edge-scroll",
   "reorder-edge-scroll",
 ] as const;
 
