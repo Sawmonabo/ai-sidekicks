@@ -485,6 +485,18 @@ impl UsageAxisCounts {
         self.combined(other, u64::max)
     }
 
+    /// Counts in a provider total still unaccounted for by measured requests.
+    #[must_use]
+    pub fn uncovered_by(self, measured: Self) -> Self {
+        let mut remainder = Self::default();
+        for &axis in UsageTokenAxis::VARIANTS {
+            if let Some(count) = self.get(axis) {
+                remainder.set(axis, count.saturating_sub(measured.get(axis).unwrap_or(0)));
+            }
+        }
+        remainder
+    }
+
     fn combined(self, other: Self, combine: fn(u64, u64) -> u64) -> Self {
         let axis = |left, right| combine_count(left, right, combine);
         Self {
@@ -603,14 +615,13 @@ pub fn compose_one_turn_spend(
     let figures = delta.row_figures()?;
     Some(WindowTurnSpend {
         model_id,
-        pricing_model_id: None,
-        reported_cost: None,
         speed,
         input_tokens: figures.input,
         output_tokens: figures.output,
         cache_read_tokens: figures.cache_read,
         cache_write_tokens: figures.cache_write,
         reasoning_tokens: figures.reasoning,
+        ..WindowTurnSpend::default()
     })
 }
 

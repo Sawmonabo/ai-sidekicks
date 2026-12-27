@@ -205,14 +205,8 @@ impl Bench {
         let turn_id = mint_sessionless_turn_id();
         let spend = WindowTurnSpend {
             model_id: Some(FreeFormText::new(model.to_owned()).expect("a model id")),
-            pricing_model_id: None,
-            reported_cost: None,
-            speed: None,
             input_tokens: SafeInt::new(7),
-            output_tokens: None,
-            cache_read_tokens: None,
-            cache_write_tokens: None,
-            reasoning_tokens: None,
+            ..WindowTurnSpend::default()
         };
         run_write_statements(
             &self.log.writer,
@@ -223,8 +217,6 @@ impl Bench {
                 &instant(THIS_START),
                 &instant(THIS_START),
                 &spend,
-                None,
-                None,
                 None,
                 turn,
                 turn.map(|_| true),

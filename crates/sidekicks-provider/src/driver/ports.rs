@@ -21,7 +21,7 @@ use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::writer::DatabaseWriter;
 
@@ -322,8 +322,6 @@ pub struct SessionlessRequest {
     pub provider_account_id: ProviderAccountId,
     /// When the provider observed it.
     pub occurred_at: WireInstant,
-    /// The region the provider processed it in, in the word its pricer reads; `None` for none.
-    pub processing_region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// What it spent, at its model and tier.
     pub spend: WindowTurnSpend,
     /// The provider turn containing this request.
@@ -332,8 +330,6 @@ pub struct SessionlessRequest {
     pub billing_uses_plan: Option<bool>,
     /// The total as the provider counted it, for matching a cumulative charge.
     pub total_tokens: Option<SafeInt<0>>,
-    /// The hosted web searches it ran; `None` for none.
-    pub web_search_requests: Option<SafeInt<0>>,
     /// Its sighting, which a session's later sighting of the same request is passed over by, and
     /// which passes it over where a session's sighting priced it first; `None` for none.
     pub sighting: Option<UsageSighting>,

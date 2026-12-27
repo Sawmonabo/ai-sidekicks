@@ -602,10 +602,9 @@ pub trait ProviderMemoryImportLegs: Send + Sync {
     ) -> io::Result<Vec<MemoryImportStore>>;
 }
 
-/// What one request of a smallest turn in an account's home spent, as the provider reported it:
-/// the model and tier it ran at and its own token counts, each absent where the provider reported
-/// none, never zero.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The provider's model, price selectors and measured counts for one request outside a session.
+/// A missing measurement stays absent even when another request reported a zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowTurnSpend {
     /// The model the request ran on, as the provider names it.
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
@@ -615,6 +614,12 @@ pub struct WindowTurnSpend {
     pub reported_cost: Option<UsdMicros>,
     /// The speed tier it ran at, in the provider's word; `None` at the standard rates.
     pub speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    /// The processing region when the provider reports a regional price.
+    pub processing_region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    /// Cache-write tokens at the longer lifetime, included in the total written.
+    pub cache_write_extended_tokens: Option<SafeInt<0>>,
+    /// The hosted web searches it ran.
+    pub web_search_requests: Option<SafeInt<0>>,
     /// The input tokens, with the cache's read and written tokens taken out.
     pub input_tokens: Option<SafeInt<0>>,
     /// The output tokens.

@@ -554,8 +554,6 @@ impl ObserverShared {
                     None,
                     None,
                     None,
-                    None,
-                    None,
                 )
             })
             .collect();
@@ -574,7 +572,7 @@ impl ObserverShared {
                     model_id: spend.model_id.clone(),
                     pricing_model_id: spend.pricing_model_id.clone(),
                     speed: spend.speed.clone(),
-                    processing_region: None,
+                    processing_region: spend.processing_region.clone(),
                 },
                 // Written held, so the hand-off has no row to mark.
                 row_ids: Vec::new(),

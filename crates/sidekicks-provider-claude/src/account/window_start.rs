@@ -12,15 +12,17 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderTokenLimitsLegs, ProviderWindowTurnLegs,
-    WindowScope, WindowTurnAnswer, WindowTurnReceipt,
+    WindowScope, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
+use sidekicks_provider::pricing::quote::{row_token_sum, split_figure};
 use sidekicks_provider::usage_delta_accountant::{
     UsageAxisCounts, compose_window_turn_spend, reported_cost,
 };
@@ -103,64 +105,139 @@ impl Drop for MessageFallback<'_> {
     }
 }
 
+// Keep measured requests separate even when the result gives one price for their
+// model. Each can have its own speed, region and cache lifetime.
+#[derive(Default)]
+struct WindowModel {
+    rows: Vec<WindowTurnSpend>,
+    measured: UsageAxisCounts,
+    searches: u64,
+}
+
+impl WindowModel {
+    // The result can cover additional calls that sent no assistant message.
+    fn settle(
+        mut self,
+        entry: &ClaudeModelCost,
+        stated: UsageAxisCounts,
+        spend: &mut Vec<WindowTurnSpend>,
+    ) {
+        let cost =
+            stated_figure(entry).and_then(|figure| reported_cost(DESCRIPTOR.provider_id(), figure));
+        let unseen = stated.uncovered_by(self.measured);
+        let searches = entry
+            .web_search_requests
+            .and_then(|count| count.checked_sub(self.searches))
+            .filter(|count| *count > 0);
+        if unseen.has_usage()
+            || searches.is_some()
+            || (self.rows.is_empty() && cost.is_some_and(|amount| amount.0.get() > 0))
+        {
+            let mut extra = compose_window_turn_spend(
+                DESCRIPTOR.provider_id(),
+                Some(entry.model_id.clone()),
+                None,
+                unseen,
+            );
+            extra.processing_region = self
+                .rows
+                .last()
+                .and_then(|row| row.processing_region.clone());
+            extra.web_search_requests = searches.and_then(SafeInt::new);
+            self.rows.push(extra);
+        }
+        for row in &mut self.rows {
+            row.pricing_model_id.clone_from(&entry.pricing_model_id);
+        }
+        if let Some(cost) = cost {
+            let weights: Vec<_> = self
+                .rows
+                .iter()
+                .map(|row| {
+                    row_token_sum(&[
+                        row.input_tokens,
+                        row.output_tokens,
+                        row.cache_read_tokens,
+                        row.cache_write_tokens,
+                        row.reasoning_tokens,
+                    ])
+                })
+                .collect();
+            for (row, share) in self.rows.iter_mut().zip(split_figure(cost, &weights)) {
+                row.reported_cost = Some(share);
+            }
+        }
+        spend.extend(self.rows);
+    }
+}
+
 impl SmallestTurn {
-    // A result already covers the lead's streamed messages on each named model.
-    // Keep missing models from the stream and never add the process totals.
+    // Prefer the message's exact request, then any additional usage the per-model result
+    // reports. Without model figures this one-turn process's total can fill a gap.
     fn confirm_spend(&self, costs: &[ClaudeModelCost], usage: UsageAxisCounts) {
         let messages = std::mem::take(&mut lock(&self.messages).messages);
         let mut by_model: HashMap<_, _> = costs
             .iter()
-            .map(|entry| (&entry.model_id, (UsageAxisCounts::default(), None)))
+            .map(|entry| (&entry.model_id, WindowModel::default()))
             .collect();
         let mut spend = Vec::new();
-        for message in messages
-            .into_iter()
-            .filter(|message| message.counts.has_usage())
-        {
-            if let Some((counts, speed)) = message
-                .request
-                .model_id
-                .as_ref()
-                .and_then(|id| by_model.get_mut(id))
+        let mut streamed = UsageAxisCounts::default();
+        for message in messages {
+            let request = message.request;
+            let searches = request.web_search_requests.unwrap_or(0);
+            if !message.counts.has_usage()
+                && searches == 0
+                && request.cache_write_extended_tokens.unwrap_or(0) == 0
             {
-                *counts = counts.added(message.counts);
-                *speed = message.request.speed;
-            } else if costs.is_empty() || message.request.model_id.is_some() {
-                spend.push(compose_window_turn_spend(
-                    DESCRIPTOR.provider_id(),
-                    message.request.model_id,
-                    message.request.speed,
-                    message.counts,
-                ));
+                continue;
+            }
+            let mut row = compose_window_turn_spend(
+                DESCRIPTOR.provider_id(),
+                request.model_id,
+                request.speed,
+                message.counts,
+            );
+            row.processing_region = request.processing_region;
+            row.cache_write_extended_tokens =
+                request.cache_write_extended_tokens.and_then(SafeInt::new);
+            row.web_search_requests = request.web_search_requests.and_then(SafeInt::new);
+            if let Some(model) = row.model_id.as_ref().and_then(|id| by_model.get_mut(id)) {
+                model.measured = model.measured.added(message.counts);
+                model.searches = model.searches.saturating_add(searches);
+                model.rows.push(row);
+            } else if costs.is_empty() || row.model_id.is_some() {
+                streamed = streamed.added(message.counts);
+                spend.push(row);
             }
         }
-        let single = by_model.len() == 1 && spend.is_empty();
+        let is_only_model = by_model.len() == 1 && spend.is_empty();
         for entry in costs {
-            let Some((streamed, speed)) = by_model.remove(&entry.model_id) else {
+            let Some(model) = by_model.remove(&entry.model_id) else {
                 continue;
             };
-            let mut counts = entry.counts.larger(streamed);
-            if single && !counts.has_usage() {
-                counts = usage;
+            let stated = if is_only_model && !entry.counts.has_usage() {
+                usage
+            } else {
+                entry.counts
+            };
+            model.settle(entry, stated, &mut spend);
+        }
+        if costs.is_empty() || spend.is_empty() {
+            let remaining = usage.uncovered_by(streamed);
+            if remaining.has_usage() {
+                spend.push(self.initial_spend(remaining));
             }
-            let cost = stated_figure(entry)
-                .and_then(|figure| reported_cost(DESCRIPTOR.provider_id(), figure));
-            if !counts.has_usage() && cost.is_none_or(|amount| amount.0.get() == 0) {
-                continue;
-            }
-            let mut reading = compose_window_turn_spend(
-                DESCRIPTOR.provider_id(),
-                Some(entry.model_id.clone()),
-                speed,
-                counts,
-            );
-            reading.pricing_model_id.clone_from(&entry.pricing_model_id);
-            reading.reported_cost = cost;
-            spend.push(reading);
         }
         if !spend.is_empty() {
             self.receipt.confirm(WindowTurnAnswer::Spent(spend));
         }
+    }
+
+    fn initial_spend(&self, counts: UsageAxisCounts) -> WindowTurnSpend {
+        let model_id = lock(&self.model_id)
+            .take()
+            .and_then(|model_id| FreeFormText::new(model_id).ok());
+        compose_window_turn_spend(DESCRIPTOR.provider_id(), model_id, None, counts)
     }
 }
 
@@ -456,28 +533,20 @@ impl ClaudeProcessListener for SmallestTurn {
                     .as_ref()
                     .map_or_default(|usage| usage.cumulative);
                 let costs = frame.observation.model_costs.as_deref().unwrap_or_default();
-                if !costs.is_empty() || !usage.has_usage() {
-                    self.confirm_spend(costs, usage);
-                    if self.receipt.answer().is_some() {
-                        return;
-                    }
-                }
-                // Failed turns can still report usage. With no counts, only an
-                // explicit success confirms a turn.
-                if !usage.has_usage()
-                    && (is_error
-                        || self.receipt.token_refused()
-                        || !matches!(kind, ClaudeWireFrameKind::ResultSuccess))
-                {
-                    self.receipt.confirm(WindowTurnAnswer::Refused);
+                self.confirm_spend(costs, usage);
+                if self.receipt.answer().is_some() {
                     return;
                 }
-                let model_id = lock(&self.model_id)
-                    .take()
-                    .and_then(|model_id| FreeFormText::new(model_id).ok());
-                let spend =
-                    compose_window_turn_spend(DESCRIPTOR.provider_id(), model_id, None, usage);
-                self.receipt.confirm(WindowTurnAnswer::Spent(vec![spend]));
+                // With no spend, only an explicit success confirms a turn.
+                let answer = if is_error
+                    || self.receipt.token_refused()
+                    || !matches!(kind, ClaudeWireFrameKind::ResultSuccess)
+                {
+                    WindowTurnAnswer::Refused
+                } else {
+                    WindowTurnAnswer::Spent(vec![self.initial_spend(usage)])
+                };
+                self.receipt.confirm(answer);
             }
             Some(_) | None => {}
         }

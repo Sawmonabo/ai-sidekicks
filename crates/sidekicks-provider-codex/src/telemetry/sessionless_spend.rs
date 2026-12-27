@@ -350,18 +350,17 @@ impl CodexSessionlessSpend {
                 response.service_tier.clone(),
                 response.counts,
             );
-            let Some(spend) = spend else {
+            let Some(mut spend) = spend else {
                 refuse_response(&response, "a count is past the wire's range");
                 continue;
             };
+            spend.processing_region.clone_from(&processing_region);
             let request = SessionlessRequest {
                 provider: DESCRIPTOR.provider_id(),
                 billing_uses_plan: accounts.uses_plan(&provider_account_id),
                 provider_account_id,
                 occurred_at: observed_instant(response.observed_at_ms),
-                processing_region: processing_region.clone(),
                 spend,
-                web_search_requests: None,
                 sighting: response.export_sighting(),
                 billing_turn: if (can_identify_turn || response.turn_id.is_some())
                     && self.turn_costs.get().is_some()
@@ -479,7 +478,7 @@ fn log_waiting(request: &SessionlessRequest, response: &CodexCompletedResponse) 
         cache_read_tokens = count(spend.cache_read_tokens),
         cache_write_tokens = count(spend.cache_write_tokens),
         reasoning_tokens = count(spend.reasoning_tokens),
-        web_search_requests = count(request.web_search_requests),
+        web_search_requests = count(spend.web_search_requests),
         "a codex response's charge outside any session waits to be written"
     );
 }

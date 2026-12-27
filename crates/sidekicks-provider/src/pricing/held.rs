@@ -615,8 +615,6 @@ impl RequestHeldListener for HeldRequestRepricing {
                         &request.occurred_at,
                         &daemon_started_at,
                         &request.spend,
-                        request.web_search_requests,
-                        request.processing_region.as_ref(),
                         request.sighting.as_ref(),
                         request.billing_turn.as_ref(),
                         request.billing_uses_plan,
@@ -667,7 +665,7 @@ impl RequestHeldListener for HeldRequestRepricing {
                         model_id: request.spend.model_id,
                         pricing_model_id: request.spend.pricing_model_id,
                         speed: request.spend.speed,
-                        processing_region: request.processing_region,
+                        processing_region: request.spend.processing_region,
                     });
                 }
             }

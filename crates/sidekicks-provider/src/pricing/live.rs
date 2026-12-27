@@ -32,6 +32,7 @@ use crate::driver::ports::{DriverPorts, HeldRequest, RequestHeldListener};
 use crate::port::usage_sink::{PricedRequest, PricedUsageRow, RecordedUsage, UsageSink};
 use crate::pricing::BoxedError;
 use crate::pricing::list::PriceTable;
+use crate::pricing::quote::row_token_sum;
 use crate::pricing::rule::{RequestPricer, RequestPricing};
 use crate::pricing::store::HeldPriceList;
 use crate::usage_delta_accountant::{MeteredUsageDelta, resolve_cost_update_provenance};
@@ -131,7 +132,10 @@ impl LivePricing {
             .collect();
         let weights: Vec<u64> = match &table_shares {
             Some(shares) => shares.iter().map(|share| share.0.get()).collect(),
-            None => rows.iter().map(|row| row_token_sum(&row.row)).collect(),
+            None => rows
+                .iter()
+                .map(|row| row_token_sum(&row.row.tokens))
+                .collect(),
         };
         let table_pass = || match table_shares {
             Some(shares) => RequestPricing::Priced {
@@ -377,15 +381,6 @@ fn group_requests(rows: &[LiveUsageRow]) -> Vec<KeyRequests<'_>> {
         }
     }
     keys
-}
-
-// The row's tokens summed, its weight where the table prices none of the request.
-fn row_token_sum(row: &UnpricedUsageRow) -> u64 {
-    row.tokens
-        .iter()
-        .flatten()
-        .map(|count| count.get())
-        .fold(0, u64::saturating_add)
 }
 
 fn recorded_usage(live: &LiveUsageRow) -> RecordedUsage {

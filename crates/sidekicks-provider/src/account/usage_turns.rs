@@ -38,6 +38,7 @@ use sidekicks_store::events::projection::{
     ProjectionContradiction, SessionProjection, SessionProjectionFold,
 };
 use sidekicks_store::events::session::appender::UnsequencedEventEnvelope;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::driver::contract::account::WindowTurnSpend;
 
@@ -77,12 +78,14 @@ WHERE account.account_id = @account_id";
 const INSERT_SESSIONLESS_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
   (turn_id, account_id, provider, occurred_at, model_id, input_tokens, output_tokens,
    cache_read_tokens, cache_write_tokens, reasoning_tokens, speed, processing_region,
-   web_search_requests, observed_credential_generation, daemon_started_at, is_held,
+   cache_write_extended_tokens, web_search_requests, observed_credential_generation,
+   daemon_started_at, is_held,
    billing_thread_id, billing_turn_id, billing_account_plan, billing_uses_plan, total_tokens,
    pricing_model_id, cost_usd_micros, cost_source)
 SELECT @turn_id, account_id, provider, @occurred_at, @model_id, @input_tokens, @output_tokens,
   @cache_read_tokens, @cache_write_tokens, @reasoning_tokens, @speed, @processing_region,
-  @web_search_requests, COALESCE(@generation, credential_generation), @daemon_started_at,
+  @cache_write_extended_tokens, @web_search_requests,
+  COALESCE(@generation, credential_generation), @daemon_started_at,
   @cost_usd_micros IS NULL AND (@billing_thread IS NULL OR @billing_uses_plan IS 0),
   @billing_thread, @billing_turn,
   CASE WHEN @billing_thread IS NOT NULL THEN observed_account_plan END,
@@ -122,6 +125,19 @@ const KEEP_PENDING_PRICING_SQL: &str = "
    WHERE usage.session_id = ? AND usage.cost_usd_micros IS NULL
      AND usage.model_id IS NOT NULL AND usage.pricing_model_id IS NOT NULL
   ON CONFLICT(turn_id) DO NOTHING";
+
+// A repair can permanently skip a damaged range after an interrupted replay.
+// Retire those names after saving pending rows so this clear covers both sets.
+static DROP_SKIPPED_PRICING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "DELETE FROM usage_rebuild_pricing AS pending
+          WHERE pending.session_id = ? AND EXISTS (
+            SELECT 1 FROM session_events AS event
+             WHERE event.id = pending.turn_id AND event.session_id = pending.session_id
+               AND NOT {})",
+        outside_skipped_ranges_sql("event")
+    )
+});
 
 // Only the session's own rows: a turn no session owns has no session and survives.
 const CLEAR_USAGE_TURNS_SQL: &str = "DELETE FROM provider_account_usage_turns WHERE session_id = ?";
@@ -188,8 +204,6 @@ pub fn sessionless_usage_turn_statement(
     occurred_at: &WireInstant,
     daemon_started_at: &WireInstant,
     spend: &WindowTurnSpend,
-    web_search_requests: Option<SafeInt<0>>,
-    processing_region: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     sighting: Option<&UsageSighting>,
     billing_turn: Option<&UsageBillingTurn>,
     billing_uses_plan: Option<bool>,
@@ -222,9 +236,13 @@ pub fn sessionless_usage_turn_statement(
         nullable_text_binding("@speed", spend.speed.as_ref().map(BoundedText::as_str)),
         nullable_text_binding(
             "@processing_region",
-            processing_region.map(BoundedText::as_str),
+            spend.processing_region.as_ref().map(BoundedText::as_str),
         ),
-        count_binding("@web_search_requests", web_search_requests),
+        count_binding(
+            "@cache_write_extended_tokens",
+            spend.cache_write_extended_tokens,
+        ),
+        count_binding("@web_search_requests", spend.web_search_requests),
         count_binding("@total_tokens", total_tokens),
         text_binding("@daemon_started_at", daemon_started_at.as_str()),
     ];
@@ -271,16 +289,20 @@ impl SessionProjection for UsageTurnsProjection {
     }
 
     fn clear_statements(&self, session_id: &SessionId) -> Vec<WriteStatement> {
-        [KEEP_PENDING_PRICING_SQL, CLEAR_USAGE_TURNS_SQL]
-            .into_iter()
-            .map(|sql| WriteStatement {
-                sql: Cow::Borrowed(sql),
-                bindings: StatementBindings::Positional(vec![Value::Text(
-                    session_id.text().as_str().to_owned(),
-                )]),
-                expected_row_count: None,
-            })
-            .collect()
+        [
+            KEEP_PENDING_PRICING_SQL,
+            DROP_SKIPPED_PRICING_SQL.as_str(),
+            CLEAR_USAGE_TURNS_SQL,
+        ]
+        .into_iter()
+        .map(|sql| WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Positional(vec![Value::Text(
+                session_id.text().as_str().to_owned(),
+            )]),
+            expected_row_count: None,
+        })
+        .collect()
     }
 
     fn fold(&self, _session_id: &SessionId) -> Box<dyn SessionProjectionFold> {

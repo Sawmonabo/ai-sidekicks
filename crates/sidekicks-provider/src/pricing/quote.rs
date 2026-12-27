@@ -198,10 +198,19 @@ pub fn quote_request_rows(
     Ok(split_figure(quote_request(table, &whole)?, &row_quotes))
 }
 
+/// Weight of one row when the provider supplies a cost and the table supplies no quotes.
+pub fn row_token_sum(tokens: &[Option<SafeInt<0>>; 5]) -> u64 {
+    tokens
+        .iter()
+        .flatten()
+        .map(|count| count.get())
+        .fold(0, u64::saturating_add)
+}
+
 /// Shares one request's figure across its rows by weight: each share but the last is the floor of
 /// its weighted part and the last takes the remainder, so the shares add up to the figure. The
 /// whole figure goes on the last share when every weight is zero; no weights give no shares.
-pub(crate) fn split_figure(figure: UsdMicros, weights: &[u64]) -> Vec<UsdMicros> {
+pub fn split_figure(figure: UsdMicros, weights: &[u64]) -> Vec<UsdMicros> {
     let Some((_, leading_weights)) = weights.split_last() else {
         return Vec::new();
     };
