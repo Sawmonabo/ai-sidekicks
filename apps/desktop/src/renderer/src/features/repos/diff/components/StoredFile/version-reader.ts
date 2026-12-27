@@ -2,13 +2,14 @@
 // the file, the comparison worker and the rows the reader returns to after scrolling.
 
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+import type { ArtifactReadResponse } from "@ai-sidekicks/contracts/artifacts/operations";
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import { REQUEST_UNSENDABLE_CODE } from "#shared/daemon/forwarding.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
-import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
+import { RefusalError, refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { hashOf } from "#renderer/lib/text/hash.js";
 import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
 import type { WorkerPort } from "#renderer/lib/worker-port.js";
@@ -36,6 +37,8 @@ export interface FileVersion {
   readonly number: number;
   readonly count: number;
   readonly pages: FilePages | undefined;
+  /** The manifest survives even if the payload has expired. */
+  readonly failure?: Refusal;
 }
 
 /** A removed row reads from the preceding version. Other rows belong to the selected one. */
@@ -77,6 +80,7 @@ export class VersionComparison {
     const result = await readVersion(bridge, file.id, file.number - 1, clock, signal);
     if (result.status === "refused") return result;
     const previous = result.value;
+    if (previous.failure) return { status: "refused", refusal: previous.failure };
     if (!previous.pages || !file.pages) return { status: "served", value: undefined };
     const comparison = new VersionComparison(
       previous.pages,
@@ -320,7 +324,28 @@ export async function readVersion(
   signal: AbortSignal,
 ): Promise<DaemonReply<FileVersion>> {
   const first = await readArtifactWindow(rangeRead(bridge, clock, signal), artifactId, version, 0);
-  if (first.status === "refused") return first;
+  if (first.status === "refused") {
+    // Only the initial selection needs to recover its group. Subsequent steps
+    // already have a number and Compare has no independent version controls.
+    if (
+      version !== undefined ||
+      first.refusal.code === REQUEST_UNSENDABLE_CODE ||
+      isReadAbandoned(signal)
+    )
+      return first;
+    const stored = await callDaemon(
+      bridge,
+      "artifact.read",
+      { artifactId, payloadSelection: { kind: "none" } },
+      { signal },
+    );
+    return stored.status === "served"
+      ? {
+          status: "served",
+          value: { ...versionOf(stored.value), pages: undefined, failure: first.refusal },
+        }
+      : first;
+  }
   const { reply } = first.value;
   const { manifest, versionNumber } = reply;
   const read: ReadBytes = async (offset, length, rangeSignal) => {
@@ -340,22 +365,34 @@ export async function readVersion(
       isSavedFolder(manifest) || reply.naturalSize || reply.pdfPreview
         ? undefined
         : await FilePages.open(first.value, manifest.size, read, signal);
-    const fileName = manifest.metadata["fileName"];
+    return { status: "served", value: { ...versionOf(reply), pages } };
+  } catch (error) {
     return {
       status: "served",
       value: {
-        id: manifest.id,
-        path: reply.workspacePath,
-        name: typeof fileName === "string" ? fileName : undefined,
-        createdAt: manifest.createdAt,
-        number: versionNumber,
-        count: reply.versionCount,
-        pages,
+        ...versionOf(reply),
+        pages: undefined,
+        failure: coerceToRefusal(error, "artifacts"),
       },
     };
-  } catch (error) {
-    return { status: "refused", refusal: coerceToRefusal(error, "artifacts") };
   }
+}
+
+function versionOf({
+  manifest,
+  workspacePath,
+  versionNumber,
+  versionCount,
+}: ArtifactReadResponse): Omit<FileVersion, "pages" | "failure"> {
+  const fileName = manifest.metadata["fileName"];
+  return {
+    id: manifest.id,
+    path: workspacePath,
+    name: typeof fileName === "string" ? fileName : undefined,
+    createdAt: manifest.createdAt,
+    number: versionNumber,
+    count: versionCount,
+  };
 }
 
 // Bound the worker's token count even for a payload made entirely of blank lines. Each input

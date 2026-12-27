@@ -28,11 +28,8 @@ export function StoredFile({
   line,
   session,
 }: StoredFileProps): React.JSX.Element {
-  const [selection, setSelection] = useState<{
-    number: number;
-    count: number;
-    name: string | undefined;
-  }>();
+  const [selection, setSelection] =
+    useState<Pick<FileVersion, "number" | "count" | "name" | "path">>();
   const [latestCount, setLatestCount] = useState(0);
   const [compare, setCompare] = useState(false);
   const clock = useClock();
@@ -42,33 +39,38 @@ export function StoredFile({
   );
   const { reply, retry } = useDaemonRead(read);
   const file = reply?.status === "served" ? reply.value : undefined;
+  const failure = reply?.status === "refused" ? reply.refusal : file?.failure;
   const version = file ?? selection;
   // The file and its controls share one artifact group. New writes advance only its count.
   const count = Math.max(version?.count ?? 0, latestCount);
-  const title = file?.path ?? name ?? version?.name;
+  const title = version?.path ?? name ?? version?.name;
   const locale = useClockLocale();
   function step(direction: number): void {
     if (version === undefined) return;
-    setSelection({ number: version.number + direction, count, name: version.name });
+    setSelection({
+      number: version.number + direction,
+      count,
+      name: version.name,
+      path: version.path,
+    });
     setCompare(false);
   }
   return (
     <div className="meridian-stored-file">
       <div className="meridian-stored-file__path">
         {title && <FilePathLabel path={title} />}
-        {file?.path &&
+        {version?.path &&
           (session ? (
             <SavedPathActions
-              key={file.id}
               bridge={bridge}
               session={session}
-              path={file.path}
-              id={file.id}
+              path={version.path}
+              id={artifactId}
               line={line}
               onVersionCount={setLatestCount}
             />
           ) : (
-            <FileActions path={file.path} />
+            <FileActions path={version.path} />
           ))}
       </div>
       {version && (
@@ -102,6 +104,7 @@ export function StoredFile({
             <button
               type="button"
               aria-pressed={compare}
+              disabled={failure !== undefined}
               onClick={() => setCompare((value) => !value)}
             >
               Compare
@@ -109,8 +112,8 @@ export function StoredFile({
           )}
         </div>
       )}
-      {reply?.status === "refused" ? (
-        <FileReadFailure failure={reply.refusal} retry={retry} />
+      {failure ? (
+        <FileReadFailure failure={failure} retry={version ? () => step(0) : retry} />
       ) : file === undefined ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       ) : file.pages === undefined ? (
@@ -132,8 +135,8 @@ interface StoredFileProps {
   readonly name: string | undefined;
 }
 
-// Only the version on screen can offer a live editor action. Loading the previous bytes for
-// Compare never authorizes a second file or delays displaying the saved text.
+// One path watch spans the whole group. Stepping, retrying a payload or
+// comparing never renews the live editor grant for a changed file.
 function SavedPathActions({
   bridge,
   session,
