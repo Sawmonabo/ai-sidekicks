@@ -122,7 +122,7 @@ impl ProviderDriver for CodexDriver {
             })?;
             Ok(GenerationLimits {
                 window,
-                message_characters: Some(1_048_576),
+                message_characters: Some(crate::input_limit::MAX_USER_INPUT_TEXT_CHARS),
             })
         }
         .boxed()

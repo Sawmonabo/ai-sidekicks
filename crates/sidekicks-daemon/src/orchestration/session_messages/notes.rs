@@ -50,6 +50,7 @@ struct PendingSender {
     tool: bool,
     prompt: bool,
     retry: Option<(String, NoteReceipt)>,
+    checked_through: i64,
 }
 
 enum Note {
@@ -97,13 +98,20 @@ impl PendingNotes {
         }
     }
 
-    fn clear(&self, session_id: SessionId, revision: u64, boundary: DeliveryBoundary) {
+    fn clear(
+        &self,
+        session_id: SessionId,
+        revision: u64,
+        boundary: DeliveryBoundary,
+        recheck: bool,
+    ) {
         let mut senders = lock(&self.senders);
         if let Some(sender) = senders.get_mut(&session_id)
             && sender.revision == revision
         {
-            if boundary == DeliveryBoundary::Tool && sender.prompt {
+            if recheck || (boundary == DeliveryBoundary::Tool && sender.prompt) {
                 sender.tool = false;
+                sender.prompt = true;
             } else {
                 senders.remove(&session_id);
             }
@@ -206,9 +214,14 @@ impl SessionMessageService {
         let Ok(hold) = self.notes.claims.try_acquire(session_id) else {
             return Ok(None);
         };
-        let Some((revision, retry)) = lock(&self.notes.senders)
-            .get(&session_id)
-            .map(|sender| (sender.revision, sender.retry.clone()))
+        let Some((revision, retry, checked_through)) =
+            lock(&self.notes.senders).get(&session_id).map(|sender| {
+                (
+                    sender.revision,
+                    sender.retry.clone(),
+                    sender.checked_through,
+                )
+            })
         else {
             return Ok(None);
         };
@@ -216,7 +229,8 @@ impl SessionMessageService {
             self.settle_notes(session_id, &claim, receipt).await?;
         }
         if boundary == DeliveryBoundary::Prompt {
-            self.check_claims(session_id, &submission).await?;
+            self.check_claims(session_id, &submission, checked_through)
+                .await?;
         }
         let damage = Arc::clone(&self.directory.read_damaged_from_sequence);
         let (notes, ids, recheck) = self
@@ -269,10 +283,7 @@ impl SessionMessageService {
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         if notes.is_empty() {
-            self.notes.clear(session_id, revision, boundary);
-            if recheck {
-                self.notes.mark(session_id, DeliveryBoundary::Prompt);
-            }
+            self.notes.clear(session_id, revision, boundary, recheck);
             return Ok(None);
         }
         // Resolve at most one batch. Missing files get the usual markers.
@@ -368,6 +379,7 @@ impl SessionMessageService {
         &self,
         session: SessionId,
         submission: &NoteSubmission,
+        checked_through: i64,
     ) -> Result<(), DriverError> {
         let Some(receipts) = &submission.receipts else {
             return Ok(());
@@ -379,20 +391,27 @@ impl SessionMessageService {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let mut statement = reader.prepare(
-                    "SELECT DISTINCT submission, json_extract(submission, '$.input'),
-                         json_extract(submission, '$.digest')
+                    "SELECT submission, json_extract(submission, '$.input'),
+                         json_extract(submission, '$.digest'), MIN(sequence) AS first_note
                  FROM session_delivery_notes
                  WHERE session_id = ?1 AND submission IS NOT NULL
                    AND json_extract(submission, '$.check')
                    AND json_extract(submission, '$.provider') = ?2
                    AND json_extract(submission, '$.conversation') = ?3
-                 LIMIT ?4",
+                 GROUP BY submission
+                 ORDER BY first_note <= ?4, first_note LIMIT ?5",
                 )?;
                 let rows = statement.query_map(
-                    rusqlite::params![session.to_string(), provider.as_str(), thread, BATCH_LIMIT],
+                    rusqlite::params![
+                        session.to_string(),
+                        provider.as_str(),
+                        thread,
+                        checked_through,
+                        BATCH_LIMIT
+                    ],
                     |row| {
                         Ok((
-                            row.get::<_, String>(0)?,
+                            (row.get::<_, String>(0)?, row.get::<_, i64>(3)?),
                             NoteProof {
                                 input: row.get(1)?,
                                 digest: row.get(2)?,
@@ -404,8 +423,13 @@ impl SessionMessageService {
             })
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        if pending.is_empty() {
+        let Some(((_, last), _)) = pending.last() else {
             return Ok(());
+        };
+        // Advance even when the history read is incomplete. A permanently uncertain
+        // batch must not prevent later inputs from ever being verified.
+        if let Some(sender) = lock(&self.notes.senders).get_mut(&session) {
+            sender.checked_through = *last;
         }
         let (claims, proofs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
         let results = match receipts.check(&submission.conversation, proofs).await {
@@ -419,7 +443,7 @@ impl SessionMessageService {
                 return Ok(());
             }
         };
-        for (claim, receipt) in claims.into_iter().zip(results) {
+        for ((claim, _), receipt) in claims.into_iter().zip(results) {
             self.settle_notes(session, &claim, receipt).await?;
         }
         Ok(())

@@ -36,7 +36,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::app_server_protocol::TURN_START_METHOD;
 use crate::attachments::{compose_codex_text_input, resolve_codex_turn_message};
-use crate::input_limit::message_too_large_refusal;
+use crate::input_limit::{message_too_large_refusal, remaining_characters};
 use crate::output_speed::CodexSettledOutputSpeed;
 use crate::run::control::interrupt_codex_run;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
@@ -466,7 +466,12 @@ impl CodexRunStart {
             params
                 .input
                 .insert(0, compose_codex_text_input(String::new()));
-            let available_bytes = send.connection.request_room(TURN_START_METHOD, params);
+            // Escaped JSON takes at least one byte per scalar. Limit the note to both
+            // the transport room and the remaining characters of the composed prompt.
+            let available_bytes = send
+                .connection
+                .request_room(TURN_START_METHOD, params)
+                .min(remaining_characters(&params.input));
             params.input.remove(0);
             let submission = NoteSubmission {
                 boundary: DeliveryBoundary::Prompt,
@@ -494,6 +499,14 @@ impl CodexRunStart {
         } else {
             None
         };
+        // Plugin exclusions are read at serialization and can grow while the note
+        // reservation is on disk. Keep the prompt when the notes no longer fit.
+        let omitted =
+            receipt.is_some() && send.connection.request_room(TURN_START_METHOD, params) == 0;
+        if omitted {
+            params.input.remove(0);
+        }
+        let mut confirmed = false;
         let outcome = if let Some(held) = &answer {
             let key = held.answer.message_id;
             let pending = inbound
@@ -511,10 +524,11 @@ impl CodexRunStart {
                     held.dispatch.as_ref(),
                 )
                 .await;
-            let (outcome, confirmed) = pending
+            let (outcome, received) = pending
                 .started(&send.connection, &send.thread_id, replied)
                 .await;
-            if confirmed {
+            if received {
+                confirmed = true;
                 held.answer.confirm();
             }
             outcome
@@ -554,9 +568,13 @@ impl CodexRunStart {
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
         };
         let received = match &outcome {
-            CodexTurnStartOutcome::Started { .. } => NoteReceipt::Accepted,
+            CodexTurnStartOutcome::Started { .. } if confirmed => NoteReceipt::Accepted,
             CodexTurnStartOutcome::NotStarted(_) => NoteReceipt::Refused,
-            CodexTurnStartOutcome::Unclear(_) => NoteReceipt::Unconfirmed,
+            // Codex can return a turn before the prompt hook runs. Only a confirmed
+            // input settles its notes. Other starts wait for the next history check.
+            CodexTurnStartOutcome::Started { .. } | CodexTurnStartOutcome::Unclear(_) => {
+                NoteReceipt::Unconfirmed
+            }
         };
         if received != NoteReceipt::Refused
             && let Some(held) = answer
@@ -567,7 +585,12 @@ impl CodexRunStart {
             .settle_turn(inbound, run_id, send.accepted, outcome)
             .await;
         if let Some(settle) = receipt
-            && let Err(error) = settle(received).await
+            && let Err(error) = settle(if omitted {
+                NoteReceipt::Refused
+            } else {
+                received
+            })
+            .await
         {
             tracing::error!(
                 error = &error as &(dyn std::error::Error + 'static),

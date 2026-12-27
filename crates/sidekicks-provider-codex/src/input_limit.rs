@@ -9,7 +9,24 @@ use sidekicks_contracts::run::queue::refusals::SessionMessageTooLargeDetails;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 
+use crate::app_server_protocol::UserInput;
 use crate::session::errors::CodexError;
+
+/// Codex counts Unicode scalars across every text item in a single input.
+pub(crate) const MAX_USER_INPUT_TEXT_CHARS: usize = 1 << 20;
+
+/// Room for optional text after composing the person's input, including attachment references.
+pub(crate) fn remaining_characters(input: &[UserInput]) -> usize {
+    input
+        .iter()
+        .fold(MAX_USER_INPUT_TEXT_CHARS, |remaining, item| {
+            if let UserInput::TextUserInput { text, .. } = item {
+                remaining.saturating_sub(text.chars().count())
+            } else {
+                remaining
+            }
+        })
+}
 
 /// The JSON-RPC code Codex answers a request whose params it refuses.
 const CODEX_INVALID_PARAMS_CODE: i64 = -32602;
