@@ -32,6 +32,7 @@ use sidekicks_ipc::domain_error::DomainError;
 
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::RunOpeningItem;
+use crate::driver::ports::MessageDispatch;
 use crate::run::delivery::RunSetupRefusal;
 
 /// A skill picked for a message as its provider listed it: its name and the file the provider
@@ -253,17 +254,40 @@ pub struct ResumeRunOutcome {
 pub struct FindTakenMessagesParams {
     /// The session.
     pub session_id: SessionId,
-    /// The run the messages were sent into.
-    pub run_id: RunId,
-    /// The ids the messages went under.
+    /// The run the messages were sent into, when already known. A peer send
+    /// can open a new turn and have no receiver run until the provider replies.
+    pub run_id: Option<RunId>,
+    /// The original logical ids. A driver resolves the physical input each went under.
     pub message_ids: Vec<QueueItemId>,
 }
 
 /// The messages of a [`FindTakenMessagesParams`] the provider's own record holds, so it took them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakenMessages {
-    /// The ids the record holds, among those asked about.
+    /// Original logical ids whose physical write the provider recorded.
     pub taken: Vec<QueueItemId>,
+    /// Dispatched ids for which neither receipt nor safe absence is established.
+    pub unreadable: Vec<QueueItemId>,
+}
+
+impl TakenMessages {
+    /// Resolve original ids without giving an unconfirmed write or an unrelated
+    /// queued item the benefit of another input's receipt.
+    pub fn from_record(
+        writes: &[MessageDispatch],
+        recorded: impl Fn(&str) -> bool,
+        absence_known: bool,
+    ) -> Self {
+        let mut result = Self::default();
+        for write in writes {
+            if recorded(write.provider_id.text().as_str()) {
+                result.taken.push(write.item_id);
+            } else if !absence_known {
+                result.unreadable.push(write.item_id);
+            }
+        }
+        result
+    }
 }
 
 /// Params of `withdraw_queued_message` (gated on `steer`): takes back a steer sent into a running

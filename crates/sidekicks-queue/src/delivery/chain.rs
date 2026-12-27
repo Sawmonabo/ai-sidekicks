@@ -23,7 +23,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::delivery::run_end::failed_delivery_outcome;
-use crate::delivery::state::{DeliveryState, HandReply, LeadHoldId, PendingReceipt};
+use crate::delivery::state::{DeliveryState, HandReply, HandRoute, LeadHoldId, PendingReceipt};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
 use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, accepts_steer, steer_of};
 
@@ -287,7 +287,10 @@ impl QueueDelivery {
             .await;
         chain_of(&self.lock_state(), session_id).mark_in_flight(None);
         match steered {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.hold_routed_input(item.id, number);
+                Ok(())
+            }
             // A refusal sent nothing, and behind a compaction it may only say the compaction ended
             // first, so the item waits for its run's own start.
             Err(DriverError::Refused(_)) if behind_hold.is_some() => {
@@ -369,7 +372,23 @@ impl QueueDelivery {
                     .settle_failed_hand(session_id, item, run_id, *number, error)
                     .await;
                 log_job_failure(session_id, item.id, settled);
+            } else {
+                // The turn accepted routing. A hook can still refuse the input.
+                self.hold_routed_input(item.id, *number);
             }
+        }
+    }
+
+    // A routing acknowledgement can precede the provider's prompt hook.
+    // An explicit refusal or echo already on the chain wins as usual.
+    fn hold_routed_input(&self, item: QueueItemId, number: u64) {
+        let mut state = self.lock_state();
+        if state.hand_of(&item).is_some_and(|hand| {
+            hand.hand_number == number
+                && hand.provider_id == Some(item)
+                && matches!(hand.route, HandRoute::Driver(handing) if !handing.kept_by_process)
+        }) {
+            state.keep_unanswered(item, false);
         }
     }
 

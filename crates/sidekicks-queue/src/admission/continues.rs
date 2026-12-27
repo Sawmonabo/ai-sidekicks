@@ -24,7 +24,8 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
 use sidekicks_session::run::read::{RunStateReader, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::{DaemonStopRefusal, RunContinueRequest};
+use sidekicks_session::run::start_request::{AfterDelivery, DaemonStopRefusal, RunContinueRequest};
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::compactions::CompactionsRun;
@@ -207,6 +208,32 @@ impl QueueAdmission {
                 return Ok(());
             }
             settled?;
+            // The turn failed after the provider recorded its input. Keep the
+            // run's failure and admit only the original, still-targeted opening.
+            if std::iter::successors(Some(&continue_error as &(dyn Error + 'static)), |&error| {
+                error.source()
+            })
+            .any(|error| error.is::<AfterDelivery>())
+            {
+                let admission = async {
+                    if let Some(current) = self.read_item(&opening).await?
+                        && current.target_run_id == Some(run_id)
+                        && is_waiting(&current)
+                    {
+                        self.record_admitted(&current, run_id).await?;
+                    }
+                    Ok::<_, QueueError>(())
+                }
+                .await;
+                return Err(match admission {
+                    Ok(()) => continue_error.into(),
+                    Err(cleanup) => QueueError::Unsettled(Box::new(CleanupFailures::new(
+                        continue_error.into(),
+                        vec![cleanup],
+                        "recording the continued opening",
+                    ))),
+                });
+            }
             let is_interrupted = self.continue_version(session_id, run_id).await? == Some(version);
             let error = QueueError::from(continue_error);
             if is_invalid_transition(&error) || !is_turn_taken_refusal(&error) && !is_interrupted {

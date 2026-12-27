@@ -137,7 +137,7 @@ impl QueueDelivery {
     ) -> Result<(), DeliveryError> {
         let continued = {
             let mut state = self.lock_state();
-            // A successful helper resume can precede the hook. Its message is still withdrawable.
+            // The routing answer can precede a helper hook or a user input echo.
             for handed in state
                 .hands_mut()
                 .filter(|handed| handed.session_id == session_id && handed.run_id == run_id)
@@ -148,6 +148,9 @@ impl QueueDelivery {
                     handing,
                 } = handed.route
                 {
+                    if handed.provider_id == Some(handed.write_key) {
+                        handed.receipt.get_or_insert(PendingReceipt::Unanswered);
+                    }
                     handed.route = HandRoute::Driver(handing);
                 }
             }
@@ -202,6 +205,15 @@ impl QueueDelivery {
         settled: &[QueueItemId],
         taken: &[QueueItemId],
     ) -> Result<(), DeliveryError> {
+        let mut exhausted = Vec::new();
+        for &id in settled {
+            let kept = self.lock_state().hand_of(&id).is_some_and(|hand| {
+                hand.session_id == session_id && hand.run_id == run_id && hand.needs_record()
+            });
+            if kept && !taken.contains(&id) && !self.allow_delivery_retry(session_id, id).await? {
+                exhausted.push(id);
+            }
+        }
         // Every receipt in this reply is final, even if the first write fails.
         let mut freed = None;
         let confirmed = {
@@ -216,6 +228,15 @@ impl QueueDelivery {
                 }
                 if taken.contains(&id) {
                     state.report(id, HandReply::Taken(run_id));
+                    confirmed.push(id);
+                } else if exhausted.contains(&id) {
+                    state.report(
+                        id,
+                        HandReply::Refused(failed_delivery(
+                            QueueItemDeliveryFailureCause::HandFailed,
+                            None,
+                        )),
+                    );
                     confirmed.push(id);
                 } else if matches!(hand.receipt, Some(PendingReceipt::Checking { .. })) {
                     state.report(id, HandReply::GivenBack);

@@ -545,10 +545,9 @@ impl RunPauseControl {
         }
     }
 
-    /// Settles as taken every message a resume of `run_id` kept, once the provider reports the run
-    /// running again, which shows it took the resume they went with. Fails as the admission's
-    /// write fails.
-    pub(crate) async fn settle_kept_as_taken(
+    /// A subsequent continue says nothing about an earlier input. While the run
+    /// is live admit exact receipts only, retaining every other hand until its end.
+    pub(crate) async fn confirm_kept(
         &self,
         session_id: SessionId,
         run_id: RunId,
@@ -559,8 +558,25 @@ impl RunPauseControl {
         if kept.is_empty() {
             return Ok(());
         }
+        let (run, bound) = self.read_run(run_id).await?;
+        if run.session_id != session_id {
+            return Err(RunRefusal::NotFound { run_id }.into());
+        }
+        let driver = resolve_live_run_driver(&self.providers, run_id, bound)?;
+        let found = driver
+            .find_taken_messages(FindTakenMessagesParams {
+                session_id,
+                run_id: Some(run_id),
+                message_ids: kept.clone(),
+            })
+            .await
+            .map_err(RunPauseError::Driver)?;
+        let taken: Vec<_> = kept
+            .into_iter()
+            .filter(|id| found.taken.contains(id))
+            .collect();
         continued
-            .settle_kept(&hold, run_id, &kept, &kept)
+            .settle_kept(&hold, run_id, &taken, &taken)
             .await
             .map_err(RunPauseError::KeptNotSettled)
     }
@@ -608,15 +624,35 @@ impl RunPauseControl {
             let found = driver
                 .find_taken_messages(FindTakenMessagesParams {
                     session_id: run.session_id,
-                    run_id,
+                    run_id: Some(run_id),
                     message_ids: message_ids.clone(),
                 })
                 .await;
             let settled = match found {
-                Ok(TakenMessages { taken }) => continued
-                    .settle_kept(hold, run_id, &message_ids, &taken)
-                    .await
-                    .map_err(RunPauseError::KeptNotSettled),
+                Ok(TakenMessages { taken, unreadable }) => {
+                    let known: Vec<_> = message_ids
+                        .into_iter()
+                        .filter(|id| !unreadable.contains(id))
+                        .collect();
+                    let settled = continued
+                        .settle_kept(hold, run_id, &known, &taken)
+                        .await
+                        .map_err(RunPauseError::KeptNotSettled);
+                    if unreadable.is_empty() {
+                        settled
+                    } else {
+                        let failure = RunPauseError::RecordUnreadable {
+                            driver: DriverError::Internal(
+                                "The provider could not confirm delivery.".into(),
+                            ),
+                            give_back: continued.fail_kept(hold, run_id, &unreadable).await.err(),
+                        };
+                        match settled {
+                            Ok(()) => Err(failure),
+                            Err(error) => Err(not_settled(error, Box::new(failure))),
+                        }
+                    }
+                }
                 Err(unanswered @ DriverError::Unanswered(_)) => {
                     Err(RunPauseError::RecordUnanswered(unanswered))
                 }
@@ -750,16 +786,14 @@ impl RunPauseControl {
 }
 
 impl RunPauses for RunPauseControl {
-    fn settle_kept_as_taken<'pauses>(
+    fn confirm_kept<'pauses>(
         &'pauses self,
         session_id: SessionId,
         run_id: RunId,
         continued: &'pauses dyn ContinuedMessages,
     ) -> BoxFuture<'pauses, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            Ok(RunPauseControl::settle_kept_as_taken(self, session_id, run_id, continued).await?)
-        }
-        .boxed()
+        async move { Ok(RunPauseControl::confirm_kept(self, session_id, run_id, continued).await?) }
+            .boxed()
     }
 }
 

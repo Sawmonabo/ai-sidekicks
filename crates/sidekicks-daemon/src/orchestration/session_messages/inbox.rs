@@ -96,7 +96,7 @@ impl SessionMessageService {
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
                 continue;
             }
-            self.drain_running(target, None).await?;
+            self.drain_running(target).await?;
             let outcome = self
                 .states
                 .watch_inbox(target, delivery.message_id.to_string());

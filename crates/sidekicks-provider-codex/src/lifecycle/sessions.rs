@@ -12,7 +12,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
@@ -41,8 +40,8 @@ use crate::service::home::CodexConversationHome;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, CodexSessionSlotState};
+use crate::session::history::find_codex_receipts;
 use crate::session::history::record::read_codex_record_after;
-use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
@@ -650,42 +649,29 @@ impl CodexDriver {
         Ok(Some((service, thread_id)))
     }
 
-    /// Look up a task result or a continue by the id of its first message. A continue sends
-    /// every message in one turn under that id. Fails if the conversation cannot be read.
+    /// Only a recorded client id can settle its input. A missing conversation
+    /// cannot distinguish an unsent message from one not yet projected.
     pub(crate) async fn find_taken_messages(
         &self,
         params: FindTakenMessagesParams,
     ) -> Result<TakenMessages, DriverError> {
-        let Some(first) = params.message_ids.first() else {
-            return Ok(TakenMessages { taken: Vec::new() });
-        };
+        let writes = self
+            .ports
+            .message_taken
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .written_messages(params.session_id, params.message_ids)
+            .await?;
+        if writes.is_empty() {
+            return Ok(TakenMessages::default());
+        }
         let Some((service, thread_id)) = self.session_conversation(params.session_id).await? else {
-            return Ok(TakenMessages { taken: Vec::new() });
+            return Err(DriverError::Internal(
+                "Codex has no conversation to check for this message.".into(),
+            ));
         };
-        let first = first.to_string();
-        let listing = find_codex_turn(
-            &*service.connection()?,
-            &thread_id,
-            CodexSoughtMessage {
-                message_id: &first,
-                opener_id: None,
-                turn_id: None,
-            },
-        )
-        .await?;
-        let taken: Vec<QueueItemId> = match listing {
-            CodexTurnListing::Listed { .. } => params.message_ids,
-            CodexTurnListing::Unlisted | CodexTurnListing::Empty => Vec::new(),
-            CodexTurnListing::Indeterminate => {
-                return Err(CodexError::Transport {
-                    detail: "Codex could not confirm whether the conversation took the message."
-                        .to_owned(),
-                    cause: None,
-                }
-                .into());
-            }
-        };
-        Ok(TakenMessages { taken })
+        let connection = service.connection()?;
+        Ok(find_codex_receipts(&connection, &thread_id, &writes).await?)
     }
 
     // Sends `turn/interrupt` for every open turn of each live session on a service the daemon does

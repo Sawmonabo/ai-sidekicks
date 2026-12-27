@@ -477,7 +477,13 @@ async fn a_pass_under_the_stop_intent_admits_the_messages_the_provider_took() {
             .returning(move |params| {
                 let taken = params.message_ids[..1].to_vec();
                 lock(&asked).push(params);
-                async move { Ok(TakenMessages { taken }) }.boxed()
+                async move {
+                    Ok(TakenMessages {
+                        taken,
+                        ..TakenMessages::default()
+                    })
+                }
+                .boxed()
             });
     }
     let fixture =
@@ -496,7 +502,12 @@ async fn a_pass_under_the_stop_intent_admits_the_messages_the_provider_took() {
 
     let asked: Vec<(RunId, Vec<QueueItemId>)> = lock(&asked)
         .iter()
-        .map(|params| (params.run_id, params.message_ids.clone()))
+        .map(|params| {
+            (
+                params.run_id.expect("recovery names the stopping run"),
+                params.message_ids.clone(),
+            )
+        })
         .collect();
     assert_eq!(asked, vec![(run_id, vec![taken, returned])]);
     assert_ended_by_the_stop(&fixture, session_id, run_id);

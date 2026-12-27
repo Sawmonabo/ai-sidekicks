@@ -125,10 +125,9 @@ pub trait ContinuedMessages: Send + Sync {
 
 /// The pause and continue of runs, as a driver reaches them once a continue's answer came.
 pub trait RunPauses: Send + Sync {
-    /// Settles as taken every message a continue of `run_id` kept, once the provider reports the
-    /// run running again, which shows it took the continue they went with. Fails as the queue's
-    /// admission of them fails.
-    fn settle_kept_as_taken<'pauses>(
+    /// Admit earlier messages only when their original ids appear on record.
+    /// Fails if the provider record or admission cannot be read or written.
+    fn confirm_kept<'pauses>(
         &'pauses self,
         session_id: SessionId,
         run_id: RunId,

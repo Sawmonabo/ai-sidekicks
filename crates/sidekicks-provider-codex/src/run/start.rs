@@ -16,10 +16,12 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
+use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt, MessageTakenListener};
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
@@ -62,6 +64,8 @@ pub(crate) struct CodexRunStartDependencies {
     pub(crate) tasks: TaskTracker,
     /// The sessions' slots, through which a start reaches a session's queue.
     pub(crate) slots: Arc<CodexSessionSlots>,
+    /// The queue records the membership of each physical input before dispatch.
+    pub(crate) message_taken: Arc<PortRegistration<Arc<dyn MessageTakenListener>>>,
     /// Only the session lead takes delivery notes.
     pub(crate) readings: Option<Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>>,
     /// The config forks a turn waits for and runs first.
@@ -123,6 +127,41 @@ impl CodexRunStart {
         }
     }
 
+    /// Reserve one client id for this input. Fails before sending if a queue item changed.
+    pub(super) async fn reserve_input(
+        &self,
+        session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> Result<(), CodexError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.dependencies
+            .message_taken
+            .require_port()
+            .map_err(|cause| CodexError::PortFailed {
+                port: "message_taken",
+                cause: Box::new(cause),
+            })?
+            .prepare_input(session_id, items)
+            .await
+            .map_err(CodexError::Driver)
+    }
+
+    /// Preserve this steer's own pending hand if a later one in the same resume fails.
+    pub(super) fn keep_routed_steer(&self, session_id: SessionId, id: QueueItemId) {
+        if let Some(queue) = self.dependencies.message_taken.port() {
+            queue.message_receipt(
+                session_id,
+                MessageDispatch {
+                    item_id: id,
+                    provider_id: id,
+                },
+                MessageReceipt::Unanswered { priority: false },
+            );
+        }
+    }
+
     /// Requests withdrawal of a start in flight, returning false when there is none.
     /// A turn already accepted stays routed if Codex cannot confirm its interrupt.
     pub(crate) fn withdraw_turn_start(&self, run_id: RunId) -> bool {
@@ -180,6 +219,8 @@ impl CodexRunStart {
         let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
         // Before the run's route is recorded: the end of its own interrupted turn forgets it.
         wait_out_stopped_turns(&inbound, &deadline).await?;
+        self.reserve_input(session_id, vec![opening.message_id])
+            .await?;
         let binding = CodexRunBinding {
             session_id,
             binding_id: opening.binding_id.clone(),

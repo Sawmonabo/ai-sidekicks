@@ -209,6 +209,7 @@ impl EstablishedBriefTarget {
 /// proves it absent, so the provider never holds the brief twice.
 fn send_once(gateway: Arc<dyn BriefTargetGateway>, turn: BriefTurn) -> SharedDelivery {
     async move {
+        let mut retried = false;
         let disposition = loop {
             match gateway.send_brief_turn(turn.clone()).await {
                 BriefSendOutcome::Sent => break BriefDeliveryDisposition::Delivered,
@@ -220,7 +221,7 @@ fn send_once(gateway: Arc<dyn BriefTargetGateway>, turn: BriefTurn) -> SharedDel
                     retry_if_absent,
                 } => match gateway.find_brief(&turn).await {
                     Ok(true) => break BriefDeliveryDisposition::ReceiptOnly { cause },
-                    Ok(false) if retry_if_absent => {}
+                    Ok(false) if retry_if_absent && !retried => retried = true,
                     Ok(false) => break BriefDeliveryDisposition::Unconfirmed { cause },
                     Err(cause) => break BriefDeliveryDisposition::Failed { cause },
                 },

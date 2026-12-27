@@ -37,9 +37,9 @@ use sidekicks_session::queue_store::staged_set::take_sent_attachments_statement;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemRecord,
     admit_undelivered_statement, cancel_undelivered_statement, continue_waiting_statement,
-    current_interrupted_lead_run_statement, dispatch_statement, insert_queue_item_statement,
-    leave_queued_statement, no_live_lead_run_statement, placement_statements, retarget_statement,
-    run_live_statement, session_takes_messages_statement, supersede_undelivered_statement,
+    current_interrupted_lead_run_statement, insert_queue_item_statement, leave_queued_statement,
+    no_live_lead_run_statement, placement_statements, retarget_statement, run_live_statement,
+    session_takes_messages_statement, supersede_undelivered_statement,
 };
 use sidekicks_session::run::agent::{FirstSendAction, first_send_guard};
 use sidekicks_session::run::projection::insert_queued_run_statement;
@@ -225,16 +225,12 @@ impl QueueRecorder {
         }
     }
 
-    /// Commit the id the provider can echo before the driver writes the frame.
+    /// Reserve every item in one physical write before exposing it to the provider.
     pub(crate) async fn record_dispatch(
         &self,
-        session_id: SessionId,
-        item_id: QueueItemId,
-        previous: Option<QueueItemId>,
-        provider_id: QueueItemId,
+        statements: Vec<WriteStatement>,
     ) -> Result<(), QueueRecordError> {
-        let statement = dispatch_statement(session_id, item_id, previous, provider_id);
-        self.writer.write(vec![statement]).await?;
+        self.writer.write(statements).await?;
         Ok(())
     }
 

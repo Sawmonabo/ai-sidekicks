@@ -2,6 +2,9 @@
 //! Codex page by page, since a resume asks only for the newest turn.
 
 mod import;
+mod receipts;
+
+pub(crate) use receipts::find_codex_receipts;
 
 use std::collections::HashSet;
 
@@ -70,12 +73,48 @@ pub(crate) struct CodexListedTurn {
     pub(crate) turn: Box<RawValue>,
 }
 
-// The members of a page the readers read; an absent or empty `nextCursor` ends the paging.
+// Ordinary reads accept a missing cursor at the end. To prove a negative
+// receipt the provider must explicitly finish each list.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "WirePage")]
 struct CodexPage {
     data: Vec<Box<RawValue>>,
     next_cursor: Option<String>,
+    has_cursor: bool,
+    items_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePage {
+    data: Vec<Box<RawValue>>,
+    #[serde(default)]
+    next_cursor: PageCursor,
+    items_revision: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum PageCursor {
+    Present(Option<String>),
+    #[default]
+    #[serde(skip)]
+    Missing,
+}
+
+impl From<WirePage> for CodexPage {
+    fn from(page: WirePage) -> Self {
+        let (next_cursor, has_cursor) = match page.next_cursor {
+            PageCursor::Present(cursor) => (cursor, true),
+            PageCursor::Missing => (None, false),
+        };
+        Self {
+            data: page.data,
+            next_cursor,
+            has_cursor,
+            items_revision: page.items_revision,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,6 +146,7 @@ struct ListedItemEntry {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListedUserMessage {
+    id: Option<String>,
     #[serde(rename = "type")]
     item_type: Option<String>,
     client_id: Option<String>,
@@ -389,19 +429,7 @@ pub(crate) async fn read_codex_turn_reply(
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     loop {
-        let params = ThreadItemsListParams {
-            cursor: cursor.clone().map(CodexItemsCursor::Page),
-            defer_images: None,
-            defer_output: None,
-            limit: None,
-            sort_direction: Some(SortDirection::Desc),
-            thread_id: thread_id.to_owned(),
-            turn_id: Some(turn_id.to_owned()),
-        };
-        let reply = connection
-            .request(THREAD_ITEMS_LIST_METHOD, &params)
-            .await?;
-        let page = read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")?;
+        let page = read_newest_items(connection, thread_id, Some(turn_id), cursor).await?;
         let newest_reply = page.data.iter().find_map(|entry| {
             let item = read_codex_object::<ListedItemEntry>(entry.get())?.item?;
             read_codex_object::<ListedAgentMessage>(item.get())
@@ -577,6 +605,28 @@ pub(crate) async fn find_turn_item(
             return Ok(false);
         }
     }
+}
+
+// Newest first, across the conversation for receipts or in one turn for its reply.
+async fn read_newest_items(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    cursor: Option<String>,
+) -> Result<CodexPage, CodexError> {
+    let params = ThreadItemsListParams {
+        cursor: cursor.map(CodexItemsCursor::Page),
+        defer_images: None,
+        defer_output: None,
+        limit: None,
+        sort_direction: Some(SortDirection::Desc),
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.map(str::to_owned),
+    };
+    let reply = connection
+        .request(THREAD_ITEMS_LIST_METHOD, &params)
+        .await?;
+    read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")
 }
 
 // One turn's items from the given cursor, in order from oldest to newest.

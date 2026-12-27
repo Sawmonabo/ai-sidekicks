@@ -40,6 +40,8 @@ pub trait PausedMessages: Send + Sync {
 
 /// The original send, referenced by its first event even after a provider gives it back.
 pub struct HeldMessage {
+    /// Provider sends reserved under the original id, including a possible lost answer.
+    pub attempts: u8,
     /// Original event containing the words and attachments.
     pub source_event_id: String,
     /// The sending session.
@@ -55,12 +57,15 @@ pub fn enqueue_statement(
     target: SessionId,
     source: SessionId,
     source_event_id: &str,
+    recovering: bool,
 ) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_paused_message_queue
-            (target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at)
-          SELECT @target, COALESCE(MAX(arrival_sequence), 0) + 1, @source, @event, @now
+            (target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at, attempts)
+          SELECT @target, COALESCE(MAX(arrival_sequence), 0) + 1, @source, @event, @now,
+              COALESCE((SELECT attempts FROM session_open_sends
+                 WHERE @recovering AND source_event_id = @event AND target_session_id = @target AND source_session_id = @source), 0)
           FROM session_paused_message_queue WHERE target_session_id = @target
           ON CONFLICT (target_session_id, source_event_id) DO NOTHING",
         ),
@@ -68,9 +73,36 @@ pub fn enqueue_statement(
             text_binding("@target", target.text().as_str()),
             text_binding("@source", source.text().as_str()),
             text_binding("@event", source_event_id),
+            ("@recovering".into(), i64::from(recovering).into()),
             text_binding("@now", WireInstant::now().as_str()),
         ]),
         expected_row_count: None,
+    }
+}
+
+/// Reserve before dispatch, or undo only a hand the driver explicitly left queued.
+/// An answer lost between the provider and the receipt write consumes the attempt.
+pub fn attempt_statement(held: &HeldMessage, reserve: bool) -> WriteStatement {
+    let attempts = i64::from(held.attempts);
+    let (previous, next) = if reserve {
+        (attempts, attempts + 1)
+    } else {
+        (attempts + 1, attempts)
+    };
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_paused_message_queue SET attempts = @next
+             WHERE target_session_id = @target AND source_session_id = @source
+               AND source_event_id = @event AND attempts = @previous",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@target", held.send.target_session_id.text().as_str()),
+            text_binding("@source", held.source_session_id.text().as_str()),
+            text_binding("@event", &held.source_event_id),
+            ("@previous".into(), previous.into()),
+            ("@next".into(), next.into()),
+        ]),
+        expected_row_count: Some(1),
     }
 }
 
@@ -178,7 +210,7 @@ pub fn read_open_send(
 pub fn next_held(reader: &Connection, target: SessionId) -> rusqlite::Result<Option<HeldMessage>> {
     reader
         .prepare_cached(
-            "SELECT q.source_event_id, q.source_session_id, e.payload, 0
+            "SELECT q.source_event_id, q.source_session_id, e.payload, 0, q.attempts
         FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
         WHERE q.target_session_id = ?1 ORDER BY q.arrival_sequence LIMIT 1",
         )?
@@ -196,13 +228,13 @@ pub fn held_for(
     reader
         .prepare_cached(
             "SELECT q.source_event_id, q.source_session_id,
-          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 0
+          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 0, q.attempts
         FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
         WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))
         UNION ALL
         SELECT q.source_event_id, q.source_session_id,
-          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 1
+          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 1, q.attempts
         FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.latest_event_id
         WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))",
@@ -223,6 +255,7 @@ fn held_message(row: &Row<'_>) -> rusqlite::Result<HeldMessage> {
     Ok(HeldMessage {
         source_event_id: row.get(0)?,
         handed_over: row.get(3)?,
+        attempts: row.get(4)?,
         source_session_id: text_column(row, 1, |text| SessionId::new(&text))?,
         send: text_column(row, 2, |text| serde_json::from_str(&text))?,
     })
@@ -262,8 +295,10 @@ pub fn open_send_statement(
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_open_sends
-                (message_id, source_session_id, target_session_id, source_event_id, latest_event_id)
-            VALUES (@messageId, @source, @target, @original, @latest)
+                (message_id, source_session_id, target_session_id, source_event_id, latest_event_id, attempts)
+            VALUES (@messageId, @source, @target, @original, @latest,
+                COALESCE((SELECT attempts FROM session_paused_message_queue
+                  WHERE target_session_id = @target AND source_session_id = @source AND source_event_id = @original), 1))
             ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id",
         ),
         bindings: StatementBindings::Named(vec![

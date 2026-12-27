@@ -35,7 +35,7 @@ pub(super) enum HandRoute {
         /// Kept by a resume whose outcome is unknown: no later continue reads it until that
         /// outcome is settled.
         is_kept: bool,
-        /// The provider confirms a native helper's messages when the hook reads its reply.
+        /// Wait for a native helper hook or a user input echo before admission.
         waits_for_hook: bool,
         /// How the provider the resume went to takes messages.
         handing: MessageHanding,
@@ -299,6 +299,16 @@ impl DeliveryState {
             return;
         };
         if !hand.is_confirmed() {
+            // A continue can steer several messages independently. A refusal
+            // of a later steer must not give an earlier routed input back.
+            if let HandRoute::Continue {
+                is_kept,
+                waits_for_hook: true,
+                ..
+            } = &mut hand.route
+            {
+                *is_kept = true;
+            }
             hand.blocks_followers |= priority;
             if let PendingReceipt::Checking { was_unanswered, .. } =
                 hand.receipt.get_or_insert(PendingReceipt::Unanswered)
@@ -410,6 +420,25 @@ impl DeliveryState {
             return false;
         }
         hand.provider_id = Some(provider_id);
+        true
+    }
+
+    /// A registered client input can be one steer or an entire continue.
+    /// Routing it does not confirm delivery. Only its physical opener can.
+    pub(super) fn bind_input(
+        &mut self,
+        item: QueueItemId,
+        number: u64,
+        opener: QueueItemId,
+    ) -> bool {
+        if !self.bind_dispatch(item, number, opener) {
+            return false;
+        }
+        let hand = self.handed.get_mut(&item).expect("the input just bound");
+        hand.write_key = opener;
+        if let HandRoute::Continue { waits_for_hook, .. } = &mut hand.route {
+            *waits_for_hook = true;
+        }
         true
     }
 

@@ -31,6 +31,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
+use crate::delivery::QueueDelivery;
 use crate::error::QueueError;
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
@@ -184,6 +185,7 @@ pub(crate) enum OpeningAnswer {
 
 // Each gateway owns one run start, including the files and skills on the original message.
 struct OpeningGateway {
+    delivery: QueueDelivery,
     is_seed: bool,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
@@ -204,15 +206,75 @@ pub(crate) fn prepare_delivery(
     Ok(posture)
 }
 
+impl OpeningGateway {
+    // The original params retain the id, attachments, turn settings and first
+    // attempt. A retry gets a fresh posture and must fit the durable allowance.
+    async fn attempt(&self) -> Result<StartRunParams, QueueError> {
+        let retry = {
+            let params = lock(&self.params);
+            params
+                .delivery
+                .is_some()
+                .then_some((params.opening.session_id, params.opening.message_id))
+        };
+        if let Some((session_id, id)) = retry
+            && !self.delivery.allow_delivery_retry(session_id, id).await?
+        {
+            return Err(DriverError::Internal(
+                "The provider could not confirm the retried message.".into(),
+            )
+            .into());
+        }
+        let mut params = lock(&self.params);
+        prepare_delivery(&self.sessions, &mut params)?;
+        Ok(params.clone())
+    }
+
+    async fn received(&self) -> Result<bool, DriverError> {
+        let (session_id, run_id, id) = {
+            let params = lock(&self.params);
+            (
+                params.opening.session_id,
+                params.run_id,
+                params.opening.message_id,
+            )
+        };
+        let found = self
+            .driver
+            .find_taken_messages(FindTakenMessagesParams {
+                session_id,
+                run_id: Some(run_id),
+                message_ids: vec![id],
+            })
+            .await?;
+        match found.taken.as_slice() {
+            [taken] if *taken == id => Ok(true),
+            [] if found.unreadable.is_empty() => Ok(false),
+            [] => Err(DriverError::Internal(
+                "The provider could not confirm delivery.".into(),
+            )),
+            _ => Err(DriverError::Internal(
+                "The provider returned a receipt for another message.".into(),
+            )),
+        }
+    }
+
+    fn sent(&self) -> OpeningAnswer {
+        OpeningAnswer::Started(
+            lock(&self.params)
+                .delivery
+                .as_ref()
+                .and_then(RunDelivery::sent),
+        )
+    }
+}
+
 impl BriefTargetGateway for OpeningGateway {
     fn send_brief_turn(&self, turn: BriefTurn) -> BoxFuture<'_, BriefSendOutcome> {
         async move {
-            let mut params = {
-                let mut params = lock(&self.params);
-                if let Err(error) = prepare_delivery(&self.sessions, &mut params) {
-                    return BriefSendOutcome::NotSent(Arc::new(error));
-                }
-                params.clone()
+            let mut params = match self.attempt().await {
+                Ok(params) => params,
+                Err(error) => return BriefSendOutcome::NotSent(Arc::new(error)),
             };
             let RunOpeningItem::Message { content, .. } = &mut params.opening.item else {
                 unreachable!("admission leaves reviews queued behind a separate brief turn");
@@ -234,40 +296,57 @@ impl BriefTargetGateway for OpeningGateway {
         .boxed()
     }
 
-    fn find_brief(&self, turn: &BriefTurn) -> BoxFuture<'_, Result<bool, BriefSendError>> {
-        let message_id = turn.message_id;
-        let run_id = turn.run_id;
-        let session_id = lock(&self.params).opening.session_id;
+    fn find_brief(&self, _turn: &BriefTurn) -> BoxFuture<'_, Result<bool, BriefSendError>> {
         async move {
-            if self.is_seed {
-                return Ok(
-                    confirm_seed(self.driver.as_ref(), session_id, run_id, message_id).await,
-                );
-            }
-            let found = self
-                .driver
-                .find_taken_messages(FindTakenMessagesParams {
-                    session_id,
-                    run_id,
-                    message_ids: vec![message_id],
-                })
+            self.received()
                 .await
-                .map_err(|error| Arc::new(error) as BriefSendError)?;
-            Ok(found.taken.contains(&message_id))
+                .map_err(|error| Arc::new(error) as BriefSendError)
         }
         .boxed()
     }
 }
 
-/// Starts the first turn with the person's words appended when present, looking up an
-/// uncertain delivery before another send. Fails if the driver cannot deliver the turn.
-pub(crate) async fn deliver_brief(
-    brief: &ComposedBrief,
+/// Send the original opening and check unanswered message writes under their
+/// original ids. A receipt cannot restore the driver's abandoned turn. Reviews
+/// have no user input receipt and are never retried here.
+pub(crate) async fn send_opening(
+    brief: Option<&ComposedBrief>,
+    delivery: QueueDelivery,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
     params: StartRunParams,
     is_seed: bool,
 ) -> Result<OpeningAnswer, QueueError> {
+    let Some(brief) = brief else {
+        let message = matches!(params.opening.item, RunOpeningItem::Message { .. });
+        let gateway = OpeningGateway {
+            delivery,
+            is_seed,
+            driver,
+            sessions,
+            params: Mutex::new(params),
+        };
+        for attempt in 0..=1 {
+            let input = gateway.attempt().await?;
+            match gateway.driver.start_run(input).await {
+                Ok(()) => return Ok(gateway.sent()),
+                Err(error @ DriverError::Unanswered(_)) if message => {
+                    match gateway.received().await {
+                        Ok(true) => return Ok(OpeningAnswer::ReceiptOnly(error)),
+                        Ok(false) if !is_seed && attempt == 0 => continue,
+                        Ok(false) => {}
+                        Err(lookup) => tracing::warn!(
+                            error = &lookup as &(dyn Error + 'static),
+                            "could not confirm the opening message"
+                        ),
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("only the original attempt permits a retry");
+    };
     let text = match &params.opening.item {
         RunOpeningItem::Message { content, .. } if !content.as_str().is_empty() => {
             brief.with_persons_message(content.as_str())
@@ -278,6 +357,7 @@ pub(crate) async fn deliver_brief(
     let message_id = params.opening.message_id;
     let destination = params.opening.binding_id.as_str().to_owned();
     let gateway = Arc::new(OpeningGateway {
+        delivery,
         is_seed,
         driver,
         sessions,
@@ -295,12 +375,7 @@ pub(crate) async fn deliver_brief(
         BriefDeliveryDisposition::Unconfirmed { cause } => {
             Err(QueueError::Driver(DriverError::shared(cause)))
         }
-        BriefDeliveryDisposition::Delivered => Ok(OpeningAnswer::Started(
-            lock(&gateway.params)
-                .delivery
-                .as_ref()
-                .and_then(RunDelivery::sent),
-        )),
+        BriefDeliveryDisposition::Delivered => Ok(gateway.sent()),
         BriefDeliveryDisposition::Failed { cause } => Err(QueueError::Switch(Box::new(
             BriefDeliveryFailed(Arc::clone(cause)),
         ))),
@@ -311,55 +386,6 @@ pub(crate) async fn deliver_brief(
 #[error("the provider could not take the hand-over brief")]
 struct BriefDeliveryFailed(#[source] BriefSendError);
 
-/// An empty lookup can also mean there is no readable conversation.
-async fn confirm_seed(
-    driver: &dyn ProviderDriver,
-    session_id: SessionId,
-    run_id: RunId,
-    id: QueueItemId,
-) -> bool {
-    match driver
-        .find_taken_messages(FindTakenMessagesParams {
-            session_id,
-            run_id,
-            message_ids: vec![id],
-        })
-        .await
-    {
-        Ok(answer) => answer.taken == [id],
-        Err(lookup) => {
-            tracing::warn!(
-                %session_id, %run_id, error = &lookup as &(dyn Error + 'static),
-                "could not confirm the hand-off seed"
-            );
-            false
-        }
-    }
-}
-
-/// Check an unanswered seed once. A receipt cannot restore the driver's routing.
-pub(crate) async fn send_opening(
-    driver: &dyn ProviderDriver,
-    params: StartRunParams,
-    is_seed: bool,
-    delivery: RunDelivery,
-) -> Result<OpeningAnswer, DriverError> {
-    let (session_id, run_id, id) = (
-        params.opening.session_id,
-        params.run_id,
-        params.opening.message_id,
-    );
-    match driver.start_run(params).await {
-        Ok(()) => Ok(OpeningAnswer::Started(delivery.sent())),
-        Err(error @ DriverError::Unanswered(_))
-            if is_seed && confirm_seed(driver, session_id, run_id, id).await =>
-        {
-            Ok(OpeningAnswer::ReceiptOnly(error))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Settle a confirmed delivery even if the run has no live driver or the switch write fails.
 pub(crate) async fn finish_opening(
     session_id: SessionId,
@@ -368,8 +394,9 @@ pub(crate) async fn finish_opening(
     started: Result<OpeningAnswer, QueueError>,
 ) -> Result<ExecutionPosture, Box<dyn Error + Send + Sync>> {
     let delivered = started.is_ok();
+    let confirmed = matches!(started, Ok(OpeningAnswer::ReceiptOnly(_)));
     let after_send = |error: Box<dyn Error + Send + Sync>| -> Box<dyn Error + Send + Sync> {
-        if carries_seed_or_brief && delivered {
+        if confirmed || (carries_seed_or_brief && delivered) {
             Box::new(AfterDelivery(error))
         } else {
             error

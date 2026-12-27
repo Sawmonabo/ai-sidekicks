@@ -530,7 +530,7 @@ impl RestartSettle {
                 Err(TakenAskError::Read(failure)) => return Err(failure.into()),
                 Err(TakenAskError::Pool(failure)) => return Err(failure.into()),
             };
-        Ok(messages.read(driver.as_ref()).await.taken)
+        Ok(messages.read(driver.as_ref(), None).await.taken)
     }
 
     /// Settle the startup snapshot once. Only a session still closed for its rebuild

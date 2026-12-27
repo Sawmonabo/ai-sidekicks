@@ -167,7 +167,7 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
     resumed.expect_message_handing().return_const(HANDS_AT_ONCE);
     resumed
         .expect_find_taken_messages()
-        .returning(|_| async { Ok(TakenMessages { taken: Vec::new() }) }.boxed());
+        .returning(|_| async { Ok(TakenMessages::default()) }.boxed());
     {
         let interrupted = Arc::clone(&interrupted);
         resumed

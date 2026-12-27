@@ -8,7 +8,6 @@ use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::message_handing::PlanHandMoment;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_queue::delivery::QueueDelivery;
@@ -24,8 +23,8 @@ pub(crate) struct WaitingMessages {
     seeds: Vec<QueueItemId>,
 }
 
-/// An unanswered continue waits for its next settle. A plan delivery has no surviving
-/// hand after restart, so a failed lookup keeps that item out of automatic delivery.
+/// Recovery cannot leave an unanswered write to an in-memory hand that no
+/// longer exists. Uncertain messages stay out of automatic delivery.
 #[derive(Default)]
 pub(crate) struct Receipts {
     /// Items the provider took.
@@ -79,7 +78,11 @@ impl WaitingMessages {
     }
 
     /// A continue, a build steer and a seed opening each need their own receipt.
-    pub(crate) async fn read(self, driver: &dyn ProviderDriver) -> Receipts {
+    pub(crate) async fn read(
+        self,
+        driver: &dyn ProviderDriver,
+        retry: Option<&QueueDelivery>,
+    ) -> Receipts {
         let Self {
             session_id,
             run_id,
@@ -109,17 +112,31 @@ impl WaitingMessages {
             let result = driver
                 .find_taken_messages(FindTakenMessagesParams {
                     session_id,
-                    run_id,
+                    run_id: Some(run_id),
                     message_ids: ids.clone(),
                 })
                 .await;
             match result {
-                // An empty answer can also mean that no conversation is available. A
-                // missing seed receipt must never authorize a second automatic opening.
-                Ok(found) if kind == Some(PlanMessageKind::Seed) && found.taken != ids => {
-                    receipts.unreadable.extend(ids);
+                Ok(found) => {
+                    for id in ids {
+                        if found.taken.contains(&id) {
+                            receipts.taken.push(id);
+                        } else if found.unreadable.contains(&id)
+                            || kind == Some(PlanMessageKind::Seed)
+                        {
+                            receipts.unreadable.push(id);
+                        } else if let Some(delivery) = retry {
+                            match delivery.allow_delivery_retry(session_id, id).await {
+                                Ok(true) => {}
+                                Ok(false) => receipts.unreadable.push(id),
+                                Err(error) => {
+                                    tracing::warn!(%session_id, %run_id, %error, "could not reserve a message retry");
+                                    receipts.unreadable.push(id);
+                                }
+                            }
+                        }
+                    }
                 }
-                Ok(found) => receipts.taken.extend(found.taken),
                 Err(error) => {
                     tracing::warn!(
                         %session_id,
@@ -127,9 +144,7 @@ impl WaitingMessages {
                         error = &error as &(dyn Error + 'static),
                         "the provider could not confirm delivery of queued messages"
                     );
-                    if kind.is_some() || !matches!(error, DriverError::Unanswered(_)) {
-                        receipts.unreadable.extend(ids);
-                    }
+                    receipts.unreadable.extend(ids);
                 }
             }
         }

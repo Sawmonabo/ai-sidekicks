@@ -79,6 +79,7 @@ CREATE TABLE queue_items (
   payload                TEXT NOT NULL DEFAULT '{{}}', -- JSON
   -- The provider id kept on a fork or reserved before a write. Otherwise use id.
   provider_message_id    TEXT,
+  delivery_retry         INTEGER CHECK (delivery_retry IN (0, 1)),
   -- The run the item is delivered into; NULL on an orchestration-authored item, which is admitted
   -- as a new run.
   target_run_id          TEXT,

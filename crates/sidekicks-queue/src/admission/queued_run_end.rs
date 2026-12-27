@@ -20,7 +20,7 @@ use sidekicks_provider::driver::error_causes::driver_setup_failure;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::interventions::interrupt_queue::QueuedChildStop;
-use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
+use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
@@ -51,8 +51,8 @@ static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_
             .expect("the fallback is non-blank and within the cap")
     });
 
-/// A seed or message delivered with a brief commits with the run, even when
-/// recording the start fails. An unsent ordinary brief keeps the draft path.
+/// A confirmed opening commits with the run even if its driver lost the
+/// answer. An unsent switch message keeps the existing draft path.
 pub(super) fn opening_delivery<'attempt>(
     item: &'attempt QueueItemRecord,
     run_id: RunId,
@@ -60,13 +60,18 @@ pub(super) fn opening_delivery<'attempt>(
     receipt: &'attempt mut Option<QueueItemOutcome>,
 ) -> Option<RunningCompanions<'attempt>> {
     let is_seed = item.body.is_hand_off_seed();
-    if !is_seed && !carries_brief {
+    if !carries_brief
+        && !matches!(
+            item.body,
+            QueueItemBody::Message(_) | QueueItemBody::PlanMessage { .. }
+        )
+    {
         return None;
     }
     Some(RunningCompanions::Opening(Box::new(move |failure| {
         let outcome = match failure {
             None => QueueItemOutcome::Admitted { run_id },
-            Some(_) if !is_seed => return RunWriteCompanions::default(),
+            Some(_) if !is_seed && carries_brief => return RunWriteCompanions::default(),
             Some(error) => {
                 let uncertain =
                     std::iter::successors(Some(error as &(dyn Error + 'static)), |&cause| {
@@ -78,6 +83,9 @@ pub(super) fn opening_delivery<'attempt>(
                             Some(DriverError::Unanswered(_))
                         )
                     });
+                if !is_seed && !uncertain {
+                    return RunWriteCompanions::default();
+                }
                 let cause = if uncertain {
                     QueueItemDeliveryFailureCause::ProviderRecordUnreadable
                 } else {

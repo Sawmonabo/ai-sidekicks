@@ -710,15 +710,12 @@ impl ClaudeDriver {
         .map(Some)
     }
 
-    /// The messages a process that ended took, read from the conversation it wrote: the live
-    /// process's own, which resumed it, else the one the last ended process wrote. Fails as the
-    /// file cannot be read, and when the driver knows no conversation of the session.
+    /// Confirm physical ids. Only a stopped process can prove absence.
     pub(crate) async fn find_taken_messages(
         &self,
         params: FindTakenMessagesParams,
     ) -> Result<TakenMessages, DriverError> {
         let session_id = params.session_id;
-        let file = self.record_file(session_id).await?;
         let messages = self
             .sources
             .ports
@@ -727,6 +724,10 @@ impl ClaudeDriver {
             .map_err(internal)?
             .written_messages(session_id, params.message_ids)
             .await?;
+        if messages.is_empty() {
+            return Ok(TakenMessages::default());
+        }
+        let file = self.record_file(session_id).await?;
         let asked: Vec<String> = messages
             .iter()
             .map(|message| message.provider_id.to_string())
@@ -734,17 +735,11 @@ impl ClaudeDriver {
         let found = find_claude_taken_messages(&file, &asked)
             .await
             .map_err(internal)?;
-        Ok(TakenMessages {
-            taken: messages
-                .into_iter()
-                .filter(|message| {
-                    found
-                        .iter()
-                        .any(|uuid| uuid == message.provider_id.text().as_str())
-                })
-                .map(|message| message.item_id)
-                .collect(),
-        })
+        Ok(TakenMessages::from_record(
+            &messages,
+            |id| found.taken.contains(id),
+            found.complete && self.starts_process(session_id),
+        ))
     }
 
     /// Deletes Claude Code's own copy of each of the session's conversations from the home that

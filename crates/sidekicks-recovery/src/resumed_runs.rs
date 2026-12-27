@@ -226,7 +226,7 @@ impl ResumedRunsFinalize {
         let Some(messages) = WaitingMessages::of(delivery, live, &waiting) else {
             return Ok((answered, None));
         };
-        let receipts = messages.read(driver).await;
+        let receipts = messages.read(driver, Some(delivery)).await;
         delivery
             .admit_taken_after_restart(run_id, &receipts.taken)
             .await?;
@@ -558,8 +558,8 @@ mod tests {
                     records_read
                         .lock()
                         .expect("the reads are writable")
-                        .push(params.run_id);
-                    async { Ok(TakenMessages { taken: Vec::new() }) }.boxed()
+                        .push(params.run_id.expect("recovery names the resumed run"));
+                    async { Ok(TakenMessages::default()) }.boxed()
                 });
         }
         let fixture = fixture(driver).await;
@@ -712,8 +712,9 @@ mod tests {
                 let found = match record {
                     Record::Holds => Ok(TakenMessages {
                         taken: params.message_ids,
+                        ..TakenMessages::default()
                     }),
-                    Record::Lacks => Ok(TakenMessages { taken: Vec::new() }),
+                    Record::Lacks => Ok(TakenMessages::default()),
                     Record::Unreadable => Err(DriverError::from(session_process_unavailable(
                         params.session_id,
                     ))),

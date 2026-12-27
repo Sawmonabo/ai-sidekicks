@@ -148,7 +148,13 @@ async fn a_run_ended_under_the_resume_is_not_moved(
     let database = move_run_under_the_resume(&mut driver, ended_as);
     driver.expect_find_taken_messages().returning(|params| {
         let taken = params.message_ids;
-        async move { Ok(TakenMessages { taken }) }.boxed()
+        async move {
+            Ok(TakenMessages {
+                taken,
+                ..TakenMessages::default()
+            })
+        }
+        .boxed()
     });
     let fixture = fixture(driver, "paused").await;
     *database.lock().expect("the run reads") = Some((fixture.database.path(), fixture.run_id));

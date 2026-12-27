@@ -396,13 +396,16 @@ impl CodexRunControl {
                 input,
             )
             .await?;
+            self.dependencies
+                .run_start
+                .keep_routed_steer(params.session_id, message_id);
         }
         Ok(())
     }
 
     // Starts a paused run's next turn with the messages that waited for it and their files, after
     // Codex's continuation words where the continue owes the cut work its continuation, then
-    // settles as taken the messages earlier continues of the run kept with no answer back.
+    // checks the receipts of earlier continues that had no answer back.
     async fn continue_run(
         &self,
         inbound: &CodexSessionInboundSender,
@@ -442,6 +445,13 @@ impl CodexRunControl {
             );
             client_message_ids.push(message.id.to_string());
         }
+        self.dependencies
+            .run_start
+            .reserve_input(
+                session_id,
+                params.messages.iter().map(|message| message.id).collect(),
+            )
+            .await?;
         let turn = CodexTurnRequest {
             held_target: None,
             messages,
@@ -464,21 +474,20 @@ impl CodexRunControl {
                 &CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT),
             )
             .await?;
-        self.settle_kept_as_taken(session_id, run_id).await;
+        self.confirm_kept(session_id, run_id).await;
         Ok(())
     }
 
-    // Codex's answer named the continue's turn, so it runs again: the messages an earlier continue
-    // of the run sent with no answer back reached it. A failed settle is reported, since the run
-    // runs either way.
-    async fn settle_kept_as_taken(&self, session_id: SessionId, run_id: RunId) {
+    // A new turn may expose earlier receipts. Its own routing answer cannot
+    // prove any of them, so leave unresolved hands for terminal settlement.
+    async fn confirm_kept(&self, session_id: SessionId, run_id: RunId) {
         let settled = match (
             self.dependencies.run_pauses.require_port(),
             self.dependencies.continued_messages.require_port(),
         ) {
             (Ok(pauses), Ok(continued)) => {
                 pauses
-                    .settle_kept_as_taken(session_id, run_id, continued.as_ref())
+                    .confirm_kept(session_id, run_id, continued.as_ref())
                     .await
             }
             (Err(error), _) | (_, Err(error)) => Err(Box::new(error) as _),
@@ -500,7 +509,9 @@ impl CodexRunControl {
         message: WaitingMessage,
     ) -> BoxFuture<'static, Result<Vec<UserInput>, DriverError>> {
         let attachments = Arc::clone(&self.dependencies.attachments);
+        let start = Arc::clone(&self.dependencies.run_start);
         async move {
+            let id = message.id;
             let message = resolve_codex_turn_message(
                 &*attachments,
                 &session_id,
@@ -513,6 +524,7 @@ impl CodexRunControl {
                 port: "attachments",
                 cause,
             })?;
+            start.reserve_input(session_id, vec![id]).await?;
             Ok(compose_codex_message_input(&[message]))
         }
         .boxed()

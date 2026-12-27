@@ -297,6 +297,14 @@ impl MessageTakenListener for RecordingPorts {
         })))
     }
 
+    fn prepare_input(
+        &self,
+        _session_id: SessionId,
+        _items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn written_messages(
         &self,
         _session_id: SessionId,

@@ -16,6 +16,7 @@ use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -28,8 +29,9 @@ use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
-    HeldMessage, PausedMessages, delivered_statement, enqueue_statement, held_for, is_open_send,
-    next_held, open_send_statement, open_sends, queued_targets, read_open_send,
+    HeldMessage, PausedMessages, attempt_statement, delivered_statement, enqueue_statement,
+    held_for, is_open_send, next_held, open_send_statement, open_sends, queued_targets,
+    read_open_send,
 };
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
@@ -55,6 +57,7 @@ enum Progress<'a> {
     Pending(&'a ToolSender),
     Continued(&'a HeldMessage),
     Reading(&'a str),
+    Recovering(&'a str),
 }
 
 impl PausedMessages for SessionMessageService {
@@ -135,7 +138,7 @@ impl SessionMessageService {
                     );
                 }
             } else if self.accepting(target).await? {
-                self.drain_running(target, None).await?;
+                self.drain_running(target).await?;
             }
         }
         Ok(())
@@ -228,7 +231,7 @@ impl SessionMessageService {
         self.write_move(send, &context, None, Progress::Initial(receipt))
             .await?;
         if !self.paused(session).await? {
-            self.drain_running(session, Some(id)).await?;
+            self.drain_running(session).await?;
             let _subscribers = self.incoming.send(session);
         }
         Ok(true)
@@ -255,7 +258,7 @@ impl SessionMessageService {
             .await?;
         if let Some((event_id, mut send)) = pending {
             send.state = SessionMessageState::Queued;
-            self.write_move(send, context, None, Progress::Reading(&event_id))
+            self.write_move(send, context, None, Progress::Recovering(&event_id))
                 .await?;
         }
         Ok(())
@@ -281,7 +284,7 @@ impl SessionMessageService {
         } else {
             // A continue may have moved to running just before the gate opened.
             if !context.is_terminal_target {
-                self.drain_running(target, None).await?;
+                self.drain_running(target).await?;
             }
             self.hand_over(delivery.clone(), context, sender).await?
         };
@@ -349,16 +352,12 @@ impl SessionMessageService {
 
     async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
         if self.accepting(target).await? && !self.paused(target).await? {
-            self.drain_running(target, None).await?;
+            self.drain_running(target).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn drain_running(
-        &self,
-        target: SessionId,
-        fresh_task: Option<QueueItemId>,
-    ) -> Result<(), SessionSendError> {
+    pub(super) async fn drain_running(&self, target: SessionId) -> Result<(), SessionSendError> {
         while !self.stop.is_cancelled() {
             let next = self
                 .directory
@@ -368,6 +367,13 @@ impl SessionMessageService {
                 })
                 .await?;
             let Some(held) = next else { break };
+            if held.send.target_session_id != target
+                || held.send.source_session_id != held.source_session_id.text().as_str()
+            {
+                return Err(SessionSendError::Internal(
+                    "The queued message belongs to another exchange.".into(),
+                ));
+            }
             let context = SendContext::restored(held.source_session_id, &held.send);
             let delivery = SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(target),
@@ -381,12 +387,9 @@ impl SessionMessageService {
                 })?,
             };
             let mut send = held.send.clone();
-            // An earlier daemon may have lost the provider's echo, even before it committed
-            // the handoff. Check by the original id before offering the result a second time.
-            if matches!(&delivery.kind, SessionMessageKind::TaskResult { .. })
-                && Some(delivery.message_id) != fresh_task
-                && let Some(run_id) = context.run_id
-            {
+            if held.attempts > 0 {
+                // A restart can lose a provider answer even before the handoff
+                // event commits. Never treat a failed lookup as an absent id.
                 let (_, _, driver) = read_session_driver::<SessionSendError>(
                     &self.directory.pool,
                     &self.directory.providers,
@@ -397,45 +400,60 @@ impl SessionMessageService {
                 let lookup = driver
                     .find_taken_messages(FindTakenMessagesParams {
                         session_id: target,
-                        run_id,
+                        run_id: send.receiver_run_id,
                         message_ids: vec![delivery.message_id],
                     })
                     .await;
                 match lookup {
-                    Ok(result) if result.taken.contains(&delivery.message_id) => {
+                    Ok(result) if result.taken == [delivery.message_id] => {
                         send.state = SessionMessageState::Delivered;
-                        self.write_move(send, &context, None, Progress::Continued(&held))
-                            .await?;
-                        continue;
                     }
-                    Ok(_) => {}
+                    Ok(result)
+                        if result.unreadable.is_empty()
+                            && result.taken.is_empty()
+                            && held.attempts == 1 => {}
+                    Ok(_) => {
+                        send.state = SessionMessageState::NotDelivered;
+                        send.reason = Some("The provider could not confirm delivery.".to_owned());
+                    }
                     Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn std::error::Error + 'static),
-                            session_id = %target,
-                            "could not verify a task notification, leaving it queued"
-                        );
-                        break;
+                        tracing::warn!(error = &error as &(dyn std::error::Error + 'static), session_id = %target, "could not verify a queued message");
+                        send.state = SessionMessageState::NotDelivered;
+                        send.reason = Some("The provider could not confirm delivery.".to_owned());
                     }
                 }
+                if matches!(
+                    send.state,
+                    SessionMessageState::Delivered | SessionMessageState::NotDelivered
+                ) {
+                    self.write_move(send, &context, None, Progress::Continued(&held))
+                        .await?;
+                    continue;
+                }
             }
+            self.writer
+                .write(vec![attempt_statement(&held, true)])
+                .await
+                .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             self.states.open(&delivery, context.clone(), None);
             match self.hand_over(delivery, &context, None).await {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.close(&send.message_id);
+                    self.writer
+                        .write(vec![attempt_statement(&held, false)])
+                        .await
+                        .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
                     break;
                 }
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
-                Err(error)
-                    if matches!(&send.content, Some(SessionMessageKind::TaskResult { .. })) =>
-                {
+                Err(error @ SessionSendError::Driver(DriverError::Unanswered(_))) => {
                     // A transport failure can come after the provider took the message.
                     // Keep its original id for the history check on the next drain.
                     self.states.close(&send.message_id);
                     tracing::warn!(
                         error = &error as &(dyn std::error::Error + 'static),
                         session_id = %target,
-                        "could not confirm a task notification, leaving it queued"
+                        "could not confirm a message, leaving it queued"
                     );
                     break;
                 }
@@ -634,10 +652,9 @@ impl SessionMessageService {
                 }
                 envelope.id.as_str()
             }
-            Progress::Reading(id) => id,
+            Progress::Reading(id) | Progress::Recovering(id) => id,
             Progress::Continued(held) => held.source_event_id.as_str(),
         };
-        writes.push(open_send_statement(&send, event_id, envelope.id.as_str()));
         if send.state == SessionMessageState::Delivered {
             let run = send.receiver_run_id.map(|id| id.to_string());
             writes.extend(super::waits::wait_receipt(
@@ -648,8 +665,17 @@ impl SessionMessageService {
         }
         if send.state == SessionMessageState::Queued {
             writes.push(session_takes_messages_statement(&target));
-            writes.push(enqueue_statement(target, source, event_id));
+            // A provider explicitly returning a message has not taken it.
+            // Only recovery of a lost answer transfers a pending reservation.
+            writes.push(enqueue_statement(
+                target,
+                source,
+                event_id,
+                matches!(progress, Progress::Recovering(_)),
+            ));
         }
+        // Transfer the attempt count before removing the previous receipt.
+        writes.push(open_send_statement(&send, event_id, envelope.id.as_str()));
         if let Progress::Continued(held) = progress {
             writes.push(delivered_statement(held));
         }

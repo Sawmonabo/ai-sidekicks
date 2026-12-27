@@ -291,6 +291,19 @@ impl CodexFrameDelivery {
                         turn_id: turn_id.to_owned(),
                     });
                 }
+                (Some(message_id), None)
+                    if thread_id == record.thread_id
+                        && record
+                            .delivery
+                            .turn_opening_by_turn_id
+                            .get(turn_id)
+                            .is_some_and(|opening| opening.opening == Some(message_id)) =>
+                {
+                    dispatch.taken_messages.push(CodexTakenMessage {
+                        message_id,
+                        turn_id: turn_id.to_owned(),
+                    });
+                }
                 // A decline's words land in their turn but are no message the queue holds.
                 (
                     _,

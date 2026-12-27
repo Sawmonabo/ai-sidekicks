@@ -125,7 +125,14 @@ pub trait MessageTakenListener: Send + Sync {
         item_id: QueueItemId,
     ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>>;
 
-    /// Read the last write of each item, in order, without reserving another.
+    /// Reserve one client id for the items actually packed into the same input.
+    fn prepare_input(
+        &self,
+        session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Read the last write of each item, omitting queue items never dispatched.
     fn written_messages(
         &self,
         session_id: SessionId,

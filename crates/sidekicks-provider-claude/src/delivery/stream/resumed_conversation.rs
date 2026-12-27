@@ -159,8 +159,8 @@ impl ClaudeSessionStream {
             tokio::time::timeout(crate::session::transport::CLAUDE_REQUEST_DEADLINE, read).await
         {
             let mut prompts = self.lock_prompts();
-            for uuid in found {
-                let _taken = prompts.record_taken(self.session_id, &uuid, None);
+            for uuid in ids.iter().filter(|id| found.taken.contains(*id)) {
+                let _taken = prompts.record_taken(self.session_id, uuid, None);
             }
         }
     }

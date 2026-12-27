@@ -50,8 +50,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 
 use super::{Placed, QueueAdmission};
 use crate::agent_switch::{
-    HandOverDelivery, OpeningAnswer, RunTarget, SettledRunBinding, deliver_brief, finish_opening,
-    prepare_delivery, send_opening,
+    HandOverDelivery, OpeningAnswer, RunTarget, SettledRunBinding, finish_opening, send_opening,
 };
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
@@ -616,7 +615,7 @@ impl QueueAdmission {
             None => (self.read_run_agent(session_id, run_id).await?, None),
         };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
-        let mut params = StartRunParams {
+        let params = StartRunParams {
             run_id,
             opening: RunOpening {
                 session_id,
@@ -641,21 +640,15 @@ impl QueueAdmission {
             output_schema: None,
             step_bound,
         };
-        if let Some((_, Some(brief))) = binding {
-            deliver_brief(
-                brief,
-                driver,
-                Arc::clone(&self.deps.provider_sessions),
-                params,
-                is_seed,
-            )
-            .await
-        } else {
-            let delivery = prepare_delivery(&self.deps.provider_sessions, &mut params)?;
-            send_opening(driver.as_ref(), params, is_seed, delivery)
-                .await
-                .map_err(QueueError::from)
-        }
+        send_opening(
+            binding.and_then(|(_, brief)| brief),
+            self.deps.delivery.clone(),
+            driver,
+            Arc::clone(&self.deps.provider_sessions),
+            params,
+            is_seed,
+        )
+        .await
     }
 }
 

@@ -47,6 +47,7 @@ use self::hand_back::{hand_back_bindings, read_hand_back_reason};
 use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
 mod bridge_task;
+pub mod dispatch;
 pub mod hand_back;
 mod insert;
 mod lead_run;
@@ -535,30 +536,6 @@ pub fn leave_queued_statement(
     }
 }
 
-/// Reserve a physical id before a provider write. A concurrent withdrawal,
-/// cancellation or replacement dispatch must not transfer this reservation.
-pub fn dispatch_statement(
-    session_id: SessionId,
-    item: QueueItemId,
-    previous: Option<QueueItemId>,
-    provider_id: QueueItemId,
-) -> WriteStatement {
-    WriteStatement {
-        sql: "UPDATE queue_items SET provider_message_id = @next
-                WHERE session_id = @session AND id = @item AND state = @queued
-                  AND provider_message_id IS @previous"
-            .into(),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@session", session_id.text().as_str()),
-            text_binding("@item", item.text().as_str()),
-            text_binding("@queued", <&'static str>::from(QueueItemState::Queued)),
-            nullable_text_binding("@previous", previous.map(|id| id.to_string()).as_deref()),
-            text_binding("@next", provider_id.text().as_str()),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// Admits an item to the run that actually took it, only while it still reads not delivered.
 pub fn admit_undelivered_statement(
     id: &QueueItemId,
@@ -683,23 +660,6 @@ impl<'reader> QueueItemReader<'reader> {
     /// A reader over `reader`, the daemon's read-only connection.
     pub fn new(reader: &'reader Connection) -> Self {
         Self { reader }
-    }
-
-    /// The id reserved by the last dispatch, with a null column distinguishing
-    /// the first send from a new hand after the provider returned the message.
-    pub fn dispatch_id(
-        &self,
-        session_id: SessionId,
-        item: QueueItemId,
-    ) -> rusqlite::Result<Option<QueueItemId>> {
-        self.reader
-            .prepare_cached(
-                "SELECT provider_message_id FROM queue_items
-                              WHERE session_id = ?1 AND id = ?2",
-            )?
-            .query_row([session_id.to_string(), item.to_string()], |row| {
-                optional_text_column(row, 0, |text| QueueItemId::new(&text))
-            })
     }
 
     /// The runs with a public queue waiting for them, in dispatch order, without reading bodies.

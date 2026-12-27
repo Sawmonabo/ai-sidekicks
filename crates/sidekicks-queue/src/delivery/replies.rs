@@ -115,7 +115,7 @@ impl QueueDelivery {
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, DeliveryError>(
                     QueueItemReader::new(reader)
-                        .dispatch_id(session_id, item_id)
+                        .dispatch(session_id, item_id)
                         .optional()?,
                 )
             })
@@ -130,7 +130,11 @@ impl QueueDelivery {
                 provider_id: item_id,
             });
         };
-        let provider_id = if previous.is_some() {
+        let provider_id = if let Some(id) = previous.provider_id
+            && previous.retry_used == Some(false)
+        {
+            id
+        } else if previous.provider_id.is_some() {
             QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id")
         } else {
             item_id
@@ -138,7 +142,12 @@ impl QueueDelivery {
         self.shared
             .deps
             .recorder
-            .record_dispatch(session_id, item_id, previous, provider_id)
+            .record_dispatch(vec![previous.change(
+                session_id,
+                item_id,
+                provider_id,
+                (previous.retry_used == Some(false)).then_some(true),
+            )])
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         if let Some(number) = number
@@ -154,6 +163,123 @@ impl QueueDelivery {
         })
     }
 
+    /// Authorize a single resend after the provider has confirmed absence and stopped
+    /// taking the original input. A crash after authorization cannot renew a spent retry.
+    pub async fn allow_delivery_retry(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<bool, DeliveryError> {
+        let previous = self
+            .shared
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, DeliveryError>(
+                    QueueItemReader::new(reader)
+                        .dispatch(session_id, item_id)
+                        .optional()?,
+                )
+            })
+            .await?;
+        // Peer messages and a standalone brief have no queue row.
+        let Some(previous) = previous else {
+            return Ok(true);
+        };
+        let Some(provider_id) = previous.provider_id else {
+            return Ok(true);
+        };
+        if let Some(used) = previous.retry_used {
+            return Ok(!used);
+        }
+        self.shared
+            .deps
+            .recorder
+            .record_dispatch(vec![previous.change(
+                session_id,
+                item_id,
+                provider_id,
+                Some(false),
+            )])
+            .await?;
+        Ok(true)
+    }
+
+    // The queue ids in one native input share only its actual opener. Commit
+    // the complete membership before the provider can see any of the words.
+    async fn reserve_input(
+        &self,
+        session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> Result<(), DriverError> {
+        let Some(&opener) = items.first() else {
+            return Ok(());
+        };
+        let stale = || DriverError::Internal("the message's hand has changed".into());
+        let mut hands = Vec::new();
+        {
+            let state = self.lock_state();
+            for &id in &items {
+                if let Some(hand) = state.hand_of(&id) {
+                    if !hand.dispatched
+                        || hand.session_id != session_id
+                        || hand.is_confirmed()
+                        || hand.provider_id.is_some()
+                    {
+                        return Err(stale());
+                    }
+                    hands.push((id, hand.hand_number));
+                }
+            }
+        }
+        let writes = self
+            .shared
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let queue = QueueItemReader::new(reader);
+                let mut writes = Vec::new();
+                for item in items {
+                    let Some(previous) = queue.dispatch(session_id, item).optional()? else {
+                        continue;
+                    };
+                    if previous.retry_used.is_some()
+                        && (previous.retry_used == Some(true)
+                            || previous.provider_id != Some(opener))
+                    {
+                        return Ok(None);
+                    }
+                    writes.push(previous.change(
+                        session_id,
+                        item,
+                        opener,
+                        previous.retry_used.map(|_| true),
+                    ));
+                }
+                Ok::<_, DeliveryError>(Some(writes))
+            })
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .ok_or_else(|| {
+                DriverError::Internal("the queued message cannot be retried under this id".into())
+            })?;
+        if !writes.is_empty() {
+            self.shared
+                .deps
+                .recorder
+                .record_dispatch(writes)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        }
+        let mut state = self.lock_state();
+        for (id, number) in hands {
+            if !state.bind_input(id, number, opener) {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the exact write at restart. Some ids come from a peer's inbox,
     /// which has no queue row and uses its own id on the wire.
     async fn read_dispatches(
@@ -166,20 +292,23 @@ impl QueueDelivery {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let queue = QueueItemReader::new(reader);
-                items
-                    .into_iter()
-                    .map(|item_id| {
-                        let provider_id = queue
-                            .dispatch_id(session_id, item_id)
-                            .optional()?
-                            .flatten()
-                            .unwrap_or(item_id);
-                        Ok::<_, DeliveryError>(MessageDispatch {
-                            item_id,
-                            provider_id,
-                        })
-                    })
-                    .collect()
+                let mut messages = Vec::new();
+                for item_id in items {
+                    let provider_id = match queue.dispatch(session_id, item_id).optional()? {
+                        Some(write) => {
+                            let Some(id) = write.provider_id else {
+                                continue;
+                            };
+                            id
+                        }
+                        None => item_id,
+                    };
+                    messages.push(MessageDispatch {
+                        item_id,
+                        provider_id,
+                    });
+                }
+                Ok::<_, DeliveryError>(messages)
             })
             .await
             .map_err(|error: DeliveryError| DriverError::Internal(Box::new(error)))
@@ -190,24 +319,28 @@ impl QueueDelivery {
         if state.receipts_closed {
             return;
         }
-        let Some(hand) = state.hand_of(&item_id) else {
-            return;
-        };
-        if !hand.dispatched
-            || hand.session_id != session_id
-            || hand.is_confirmed()
-            || matches!(reply, HandReply::Taken(id) if id != hand.run_id)
-        {
-            return;
+        let mut matching: Vec<_> = state
+            .hands()
+            .filter(|(id, hand)| {
+                (**id == item_id
+                    || (hand.write_key == item_id && hand.provider_id == Some(item_id)))
+                    && hand.dispatched
+                    && hand.session_id == session_id
+                    && !hand.is_confirmed()
+                    && !matches!(reply, HandReply::Taken(id) if id != hand.run_id)
+            })
+            .map(|(id, hand)| (hand.hand_number, *id))
+            .collect();
+        matching.sort_unstable_by_key(|(number, _)| *number);
+        for (number, id) in matching {
+            let job = ChainJob::Reply {
+                item_id: id,
+                expected: Some(number),
+                reply: reply.clone(),
+                provider_id: None,
+            };
+            self.push_job(&mut state, session_id, job);
         }
-        let expected = Some(hand.hand_number);
-        let job = ChainJob::Reply {
-            item_id,
-            expected,
-            reply,
-            provider_id: None,
-        };
-        self.push_job(&mut state, session_id, job);
     }
 
     /// A registered prompt reports at most once. Capture and enqueue together,
@@ -278,9 +411,9 @@ impl QueueDelivery {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let current = QueueItemReader::new(reader)
-                    .dispatch_id(session_id, item_id)
+                    .dispatch(session_id, item_id)
                     .optional()?;
-                Ok(current.is_some_and(|id| id.unwrap_or(item_id) == expected))
+                Ok(current.is_some_and(|write| write.provider_id == Some(expected)))
             })
             .await
     }
@@ -341,6 +474,14 @@ impl MessageTakenListener for QueueDelivery {
         item_id: QueueItemId,
     ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
         Box::pin(self.prepare_dispatch(session_id, item_id))
+    }
+
+    fn prepare_input(
+        &self,
+        session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(self.reserve_input(session_id, items))
     }
 
     fn written_messages(

@@ -281,6 +281,7 @@ impl TestCodexSession {
         ));
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
             tasks: scripted.dependencies.tasks.clone(),
+            message_taken: Arc::clone(&ports.message_taken),
             spawn_contexts: Arc::clone(&ports.spawn_contexts),
             readings: Some(Arc::clone(&ports.session_message_readings)),
             slots: Arc::clone(&slots),

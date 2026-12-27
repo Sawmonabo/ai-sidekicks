@@ -271,38 +271,81 @@ fn outline_messages(messages: &[ClaudeSessionMessage]) -> ClaudeConversationOutl
     outline
 }
 
-/// Which of `message_uuids` the conversation holds as prompts, merged members or
-/// commands taken mid-turn, in their given order:
-/// the messages Claude Code took. Read only once the process that held them has ended, since a
-/// live process keeps a message past its turn's end and takes it later; the caller retries a read
-/// that fails. Opens nothing for an empty list, stops once every uuid is found, and fails with
-/// the file's open or read failure.
+/// Confirmed prompts, merged members and commands taken mid-turn.
+#[derive(Default)]
+pub(crate) struct ClaudeReceipts {
+    /// Matching physical UUIDs only.
+    pub(crate) taken: HashSet<String>,
+    /// Every byte of an unchanged record was accounted for.
+    pub(crate) complete: bool,
+}
+
+// A malformed UUID or merged list cannot be silently dropped when the
+// absence of a single member could authorize sending the message again.
+#[derive(Deserialize)]
+struct ReceiptEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    uuid: Option<String>,
+    #[serde(rename = "mergedSendUuids")]
+    merged: Option<Vec<String>>,
+    attachment: Option<ConversationAttachment>,
+}
+
+/// Fail if the record cannot be opened or read. A partial record can still
+/// confirm an exact match. Only a finished process can establish absence.
 pub(crate) async fn find_claude_taken_messages(
     file: &Path,
     message_uuids: &[String],
-) -> io::Result<Vec<String>> {
+) -> io::Result<ClaudeReceipts> {
+    let mut receipts = ClaudeReceipts::default();
     if message_uuids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(receipts);
     }
     let mut unfound: HashSet<&str> = message_uuids.iter().map(String::as_str).collect();
-    let mut found = HashSet::new();
-    read_entries(file, |entry| {
+    let opened = tokio::fs::File::open(file).await?;
+    let before = opened.metadata().await?;
+    let mut valid_bytes = 0_u64;
+    let mut complete = true;
+    let mut saw_input = false;
+    let end = read_conversation_lines::<ReceiptEntry>(opened, file, 0, |line| {
+        let entry = line.entry;
+        complete &= line.is_terminated && !entry.kind.is_empty();
+        valid_bytes += line.text.len() as u64 + 1;
         let mut take = |id: &str| {
             if unfound.remove(id) {
-                found.insert(id.to_owned());
+                receipts.taken.insert(id.to_owned());
             }
         };
-        if entry.entry_type.as_deref() == Some("user") {
-            if let Some(id) = entry.message_id() {
+        let command = entry
+            .attachment
+            .as_ref()
+            .and_then(ConversationAttachment::queued_command_id);
+        if entry.kind == "user" {
+            if let Some(id) = command
+                .or(entry.uuid.as_deref())
+                .filter(|id| !id.is_empty())
+            {
                 take(id);
+                saw_input = true;
+            } else {
+                complete = false;
             }
-            if let Some(merged) = &entry.merged_send_uuids {
-                for member in &merged.0 {
-                    take(member);
+            if let Some(merged) = entry.merged {
+                for member in merged {
+                    complete &= !member.is_empty();
+                    take(&member);
                 }
             }
-        } else if let Some(source) = entry.queued_command_id() {
-            take(source);
+        } else if let Some(id) = command {
+            take(id);
+            saw_input = true;
+        } else if entry.kind == "attachment" {
+            let kind = entry
+                .attachment
+                .as_ref()
+                .and_then(|item| item.attachment_type.as_deref());
+            complete &= !matches!(kind, None | Some("" | "queued_command"));
         }
         if unfound.is_empty() {
             ControlFlow::Break(())
@@ -311,11 +354,19 @@ pub(crate) async fn find_claude_taken_messages(
         }
     })
     .await?;
-    Ok(message_uuids
-        .iter()
-        .filter(|uuid| found.contains(*uuid))
-        .cloned()
-        .collect())
+    // The shared reader skips malformed and over-limit lines. They may hold
+    // the missing receipt, as may an unterminated final line.
+    if !unfound.is_empty()
+        && complete
+        && saw_input
+        && valid_bytes == end
+        && end == before.len()
+        && let Ok(after) = tokio::fs::metadata(file).await
+        && let (Ok(start), Ok(finish)) = (before.modified(), after.modified())
+    {
+        receipts.complete = end == after.len() && start == finish;
+    }
+    Ok(receipts)
 }
 
 /// Lists the project folders of `config_folder` for the files of each of `session_ids`. Fails with
@@ -616,6 +667,14 @@ async fn read_entries(
     Ok(())
 }
 
+impl ConversationAttachment {
+    fn queued_command_id(&self) -> Option<&str> {
+        self.source_uuid.as_deref().filter(|uuid| {
+            !uuid.is_empty() && self.attachment_type.as_deref() == Some("queued_command")
+        })
+    }
+}
+
 impl ConversationEntry {
     fn timestamp(&self) -> Option<Timestamp> {
         self.timestamp.as_deref()?.parse().ok()
@@ -648,9 +707,7 @@ impl ConversationEntry {
     fn queued_command_id(&self) -> Option<&str> {
         self.attachment
             .as_ref()
-            .filter(|attachment| attachment.attachment_type.as_deref() == Some("queued_command"))
-            .and_then(|attachment| attachment.source_uuid.as_deref())
-            .filter(|source_uuid| !source_uuid.is_empty())
+            .and_then(ConversationAttachment::queued_command_id)
     }
 
     // The id the person's message was sent with, as rewind and the SDK's fork match.
@@ -700,6 +757,7 @@ impl Lenient for MessageContent {
 }
 
 lenient_object!(
+    ReceiptEntry,
     ConversationEntry,
     ConversationMessage,
     ContentBlock,
