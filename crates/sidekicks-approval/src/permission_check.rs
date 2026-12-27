@@ -641,6 +641,25 @@ impl PermissionCheck {
                 && card.input_digest == ask.input_digest
                 && (!bound_target || ask.input_digest.is_some())
         };
+        let orphaned_answers = approvals.orphaned_answers();
+        // Both paths hold the card lock. Recheck the original authority after
+        // the last wait and before consuming this call's single durable answer.
+        let claim = async |card: StoredApprovalRequest| -> Result<Option<ToolCallVerdict>, PermissionCheckError> {
+            let Some(resolution) = card.resolution else {
+                return Ok(None);
+            };
+            if ask.standing.as_ref().is_some_and(|held| !held.is_current()) {
+                return Ok(Some(ToolCallVerdict::Settled(deny_by_policy(
+                    CallbackToolStanding::REFUSAL,
+                ))));
+            }
+            Ok(orphaned_answers.claim_call(card.approval_request_id).await?.then(|| {
+                ToolCallVerdict::Settled(decided_outcome(
+                    resolution.decision,
+                    resolution.decline_reason,
+                ))
+            }))
+        };
         let pending = approvals
             .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())
             .await?;
@@ -685,22 +704,13 @@ impl PermissionCheck {
                     settled,
                 })));
             }
-            if let Some(resolution) = current.resolution
-                && approvals
-                    .orphaned_answers()
-                    .claim_call(approval_request_id)
-                    .await?
-            {
-                return Ok(Some(ToolCallVerdict::Settled(decided_outcome(
-                    resolution.decision,
-                    resolution.decline_reason,
-                ))));
+            if let Some(verdict) = claim(current).await? {
+                return Ok(Some(verdict));
             }
         }
         let Some(input_digest) = ask.input_digest.clone() else {
             return Ok(None);
         };
-        let orphaned_answers = approvals.orphaned_answers();
         for card in orphaned_answers
             .read_call_requests(run_id, input_digest)
             .await?
@@ -712,17 +722,8 @@ impl PermissionCheck {
                 .settlements
                 .acquire(card.approval_request_id)
                 .await;
-            if orphaned_answers
-                .claim_call(card.approval_request_id)
-                .await?
-            {
-                let resolution = card
-                    .resolution
-                    .expect("a card whose answer was kept holds its answer");
-                return Ok(Some(ToolCallVerdict::Settled(decided_outcome(
-                    resolution.decision,
-                    resolution.decline_reason,
-                ))));
+            if let Some(verdict) = claim(card).await? {
+                return Ok(Some(verdict));
             }
         }
         Ok(None)
