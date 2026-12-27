@@ -18,6 +18,9 @@ use super::store::WorkflowDefinitionStoreError;
 /// Why a save was refused; nothing was saved for either. Each answers its own code.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DefinitionRefusal {
+    /// Another draft replaced the one the builder submitted.
+    #[error("The workflow draft changed")]
+    DraftChanged,
     /// The original grant ended before a save reached the writer or package resolver.
     #[error(transparent)]
     Expired(DomainError),
@@ -56,6 +59,9 @@ impl From<DefinitionRefusal> for DomainError {
     fn from(refusal: DefinitionRefusal) -> Self {
         let message = refusal.to_string();
         match refusal {
+            DefinitionRefusal::DraftChanged => {
+                DomainError::new(message, RefusalCode::WorkflowDraftChanged)
+            }
             DefinitionRefusal::Expired(reason) => reason,
             DefinitionRefusal::Refused { findings } => {
                 let details = WorkflowDefinitionRefusedDetails {

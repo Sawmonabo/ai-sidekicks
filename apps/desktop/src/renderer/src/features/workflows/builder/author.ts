@@ -45,6 +45,7 @@ export type BuilderReading = WorkflowQuery<{
 
 /** One initial read. A list refresh cannot replace edits under the pointer. */
 export interface EditorStart extends BoundDocument {
+  readonly held: WorkflowDraftReadResponse["draft"];
   readonly saved: WorkflowDefinitionReadResponse | undefined;
   /** Package locks for unchanged steps come from this version, even after further edits. */
   readonly restoredVersion?: number | undefined;

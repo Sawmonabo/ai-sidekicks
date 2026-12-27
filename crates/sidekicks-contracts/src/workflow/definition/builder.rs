@@ -242,6 +242,14 @@ pub struct WorkflowPinDataUpdateResponse {
     pub node_id: WorkflowNodeId,
     /// Whether it is pinned.
     pub pinned: bool,
+    /// When this write removed a local override from the held draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    pub draft_updated_at: Option<WireInstant>,
 }
 
 // The builder's draft

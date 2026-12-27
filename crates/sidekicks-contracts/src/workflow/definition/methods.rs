@@ -19,17 +19,17 @@ use crate::wire::record::Record;
 use crate::wire::text::{NonEmptyText, branded_text};
 use crate::wire::{Never, True};
 use crate::workflow::definition::builder::{
-    WorkflowBackgroundBrowser, WorkflowBackgroundBrowserUpdateRequest,
-    WorkflowBackgroundBrowserUpdateResponse, WorkflowDefinitionSettingResponse,
-    WorkflowDraftReadRequest, WorkflowDraftReadResponse, WorkflowDraftUpdateRequest,
-    WorkflowDraftUpdateResponse, WorkflowEnabledUpdateRequest, WorkflowEnabledUpdateResponse,
-    WorkflowExpressionPreviewRequest, WorkflowExpressionPreviewResponse,
-    WorkflowLayoutUpdateRequest, WorkflowPermissionLevelUpdateRequest,
-    WorkflowPermissionLevelUpdateResponse, WorkflowPinDataUpdateRequest,
-    WorkflowPinDataUpdateResponse, WorkflowProviderUpdateRequest, WorkflowProviderUpdateResponse,
-    WorkflowTagsUpdateRequest, WorkflowWebhookLastFire, WorkflowWebhookListenerReadRequest,
-    WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateRequest,
-    WorkflowWebhookTokenRotateResponse,
+    NewWorkflowDraft, SavedWorkflowDraft, WorkflowBackgroundBrowser,
+    WorkflowBackgroundBrowserUpdateRequest, WorkflowBackgroundBrowserUpdateResponse,
+    WorkflowDefinitionSettingResponse, WorkflowDraftReadRequest, WorkflowDraftReadResponse,
+    WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse, WorkflowEnabledUpdateRequest,
+    WorkflowEnabledUpdateResponse, WorkflowExpressionPreviewRequest,
+    WorkflowExpressionPreviewResponse, WorkflowLayoutUpdateRequest,
+    WorkflowPermissionLevelUpdateRequest, WorkflowPermissionLevelUpdateResponse,
+    WorkflowPinDataUpdateRequest, WorkflowPinDataUpdateResponse, WorkflowProviderUpdateRequest,
+    WorkflowProviderUpdateResponse, WorkflowTagsUpdateRequest, WorkflowWebhookLastFire,
+    WorkflowWebhookListenerReadRequest, WorkflowWebhookListenerReadResponse,
+    WorkflowWebhookTokenRotateRequest, WorkflowWebhookTokenRotateResponse,
 };
 use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowNodeKindId,
@@ -130,6 +130,15 @@ pub struct WorkflowDefinitionCreateRequest {
     pub document: WorkflowDocument,
     /// Where the create comes from.
     pub origin: WorkflowCreateOrigin,
+    /// For a new workflow, the exact draft to clear. Omitting it requires no draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NewWorkflowDraft")]
+    #[garde(dive)]
+    pub expected_draft: Option<Box<NewWorkflowDraft>>,
 }
 
 /// The `workflow.definition.create` result: the new definition and its first version, with what a
@@ -509,6 +518,15 @@ pub struct WorkflowDefinitionUpdateRequest {
     )]
     #[schemars(with = "WorkflowBuilderSave")]
     pub builder_save: Option<WorkflowBuilderSave>,
+    /// For a builder save, the exact draft held. Omitting it requires no draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SavedWorkflowDraft")]
+    #[garde(dive)]
+    pub expected_draft: Option<Box<SavedWorkflowDraft>>,
     /// On a Restore, the older version the document repeats.
     #[serde(
         default,
@@ -633,7 +651,7 @@ methods! {
             mutating: true,
             params: WorkflowDefinitionCreateRequest,
             result: WorkflowDefinitionCreateResponse,
-            refusals: [WorkflowDefinitionRefused, WorkflowVersionNotFound],
+            refusals: [WorkflowDefinitionRefused, WorkflowVersionNotFound, WorkflowDraftChanged],
         },
         /// Reads one definition at a version, the latest by default.
         WorkflowDefinitionRead = query "workflow.definition.read" {
@@ -672,6 +690,7 @@ methods! {
                 WorkflowDefinitionNotFound,
                 WorkflowVersionNotFound,
                 WorkflowVersionStale,
+                WorkflowDraftChanged,
                 WorkflowDefinitionRefused,
             ],
         },

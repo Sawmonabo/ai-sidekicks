@@ -251,16 +251,20 @@ impl WorkflowDefinitionStore {
             },
             clear_draft_pin_statement(definition_id, &request.node_id, &updated_at),
         ];
-        match self.writer.write(statements).await {
-            Ok(_) => self.changes_for_clients.definition(definition_id),
+        let results = match self.writer.write(statements).await {
+            Ok(results) => {
+                self.changes_for_clients.definition(definition_id);
+                results
+            }
             Err(WriteError::Refused { .. }) => {
                 return Err(self
                     .refusal_for_missed_version(definition_id, version)
                     .await);
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         Ok(WorkflowPinDataUpdateResponse {
+            draft_updated_at: (results[1].row_count != 0).then_some(updated_at),
             definition_id,
             node_id: request.node_id.clone(),
             pinned: request.items.is_some(),

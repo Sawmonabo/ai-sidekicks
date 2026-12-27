@@ -7,6 +7,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
   WorkflowDefinitionId,
+  WorkflowNodeId,
   WorkflowLayout,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
@@ -30,11 +31,13 @@ export class WorkflowDraftWriter {
   constructor(
     bridge: PlatformBridge,
     clock: Clock,
+    held: WorkflowDraft | null,
     report: (failure: string | undefined, explicit: boolean) => void,
   ) {
     this.#bridge = bridge;
     this.#clock = clock;
     this.#report = report;
+    this.#lastWrite = held ?? undefined;
   }
   /** Layout edits can be waiting on the timer even when the version has no changes. */
   public get isSaved(): boolean {
@@ -82,11 +85,19 @@ export class WorkflowDraftWriter {
     }
     return this.#failure === undefined;
   }
-  public saved(): void {
+  /** The same pin write can remove a local override from the stored draft. */
+  public pinCleared(nodeId: WorkflowNodeId, updatedAt: WorkflowDraft["updatedAt"]): void {
+    const held = this.#lastWrite;
+    if (held?.document.pinData?.[nodeId] === undefined) return;
+    const pinData = { ...held.document.pinData };
+    delete pinData[nodeId];
+    this.#lastWrite = { ...held, updatedAt, document: { ...held.document, pinData } };
+  }
+  public saved(remaining: WorkflowDraft | undefined): void {
     this.#recovery = undefined;
     this.#failure = undefined;
     this.#layout = undefined;
-    this.#lastWrite = undefined;
+    this.#lastWrite = remaining;
   }
   async #write(): Promise<void> {
     const request = this.#draft;

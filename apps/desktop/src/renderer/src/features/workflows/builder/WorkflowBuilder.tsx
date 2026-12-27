@@ -153,6 +153,7 @@ export function WorkflowBuilder(
   const draft = choice === "saved" ? undefined : held;
   const document = source?.document ?? draft?.document ?? saved?.document ?? blankWorkflow();
   const next: EditorStart = {
+    held,
     saved,
     ...withLayout(document, kinds),
     kinds,

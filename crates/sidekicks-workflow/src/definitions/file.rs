@@ -151,6 +151,7 @@ pub(crate) async fn import_definition(
     .await
     .map_err(|error| HandlerError::Internal(Box::new(error)))??;
     let create = WorkflowDefinitionCreateRequest {
+        expected_draft: None,
         origin: WorkflowCreateOrigin::FileImport {},
         document,
     };

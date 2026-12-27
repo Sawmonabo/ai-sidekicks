@@ -45,7 +45,9 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 
 use crate::definitions::content_hash::{WorkflowDocumentHash, hash_workflow_body};
-use crate::definitions::drafts::clear_workflow_draft_statement;
+use crate::definitions::drafts::{
+    check_new_draft, check_saved_draft, clear_workflow_draft_statement,
+};
 use crate::definitions::errors::{DefinitionRefusal, name_taken, refuse_unless_empty};
 use crate::definitions::library::{WorkflowLibrary, name_holder_statement};
 use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
@@ -333,14 +335,7 @@ impl WorkflowDefinitionStore {
                     .await?,
             };
             return self
-                .insert_workflow(
-                    definition_id,
-                    document,
-                    &first_version,
-                    &author,
-                    request.origin,
-                    provider,
-                )
+                .insert_workflow(definition_id, request, &first_version, &author, provider)
                 .await?
                 .ok_or_else(|| name_taken().into());
         };
@@ -391,10 +386,9 @@ impl WorkflowDefinitionStore {
             if let Some(created) = self
                 .insert_workflow(
                     definition_id,
-                    document,
+                    request,
                     &first_version,
                     &author,
-                    request.origin,
                     source_provider.as_ref(),
                 )
                 .await?
@@ -570,8 +564,15 @@ impl WorkflowDefinitionStore {
             insert_version,
             read_saved_version,
         ];
-        if author.is_user() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
-            statements.push(clear_workflow_draft_statement(Some(definition_id)));
+        let draft_check = statements.len();
+        if author.is_user() && request.builder_save.is_some() {
+            statements.push(
+                check_saved_draft(definition_id, None, request.expected_draft.as_deref())
+                    .ok_or(DefinitionRefusal::DraftChanged)?,
+            );
+            if !retry_packages {
+                statements.push(clear_workflow_draft_statement(Some(definition_id)));
+            }
         }
         statements.push(cleanup::prune_statement(
             definition_id,
@@ -590,6 +591,11 @@ impl WorkflowDefinitionStore {
                 statement_index: NAME_CHECK_INDEX,
                 ..
             }) => return Err(name_taken().into()),
+            Err(WriteError::Refused {
+                statement_index, ..
+            }) if statement_index == draft_check => {
+                return Err(DefinitionRefusal::DraftChanged.into());
+            }
             Err(WriteError::Refused { .. }) => {
                 return Err(self
                     .refusal_for_missed_version(definition_id, request.expected_version_number)
@@ -621,12 +627,13 @@ impl WorkflowDefinitionStore {
     async fn insert_workflow(
         &self,
         definition_id: WorkflowDefinitionId,
-        document: &WorkflowDocument,
+        request: &WorkflowDefinitionCreateRequest,
         first_version: &FirstVersion<'_>,
         author: &WorkflowSaveAuthor,
-        origin: WorkflowCreateOrigin,
         provider: Option<&ProviderId>,
     ) -> Result<Option<WorkflowDefinitionCreateResponse>, WorkflowDefinitionStoreError> {
+        let document = &request.document;
+        let origin = request.origin;
         let FirstVersion {
             name,
             hash:
@@ -704,7 +711,9 @@ impl WorkflowDefinitionStore {
                 expected_row_count: None,
             },
         ]);
+        let draft_check = statements.len();
         if author.is_user() && matches!(origin, WorkflowCreateOrigin::NewWorkflowDraft {}) {
+            statements.push(check_new_draft(request.expected_draft.as_deref()));
             statements.push(clear_workflow_draft_statement(None));
         }
         crate::agent_tools::admit(author.cancel_before_queue.as_ref())
@@ -732,6 +741,14 @@ impl WorkflowDefinitionStore {
                     workflow_version_id,
                 })
                 .into());
+            }
+            (
+                Err(WriteError::Refused {
+                    statement_index, ..
+                }),
+                _,
+            ) if statement_index == draft_check => {
+                return Err(DefinitionRefusal::DraftChanged.into());
             }
             (Err(error), _) => return Err(error.into()),
         }

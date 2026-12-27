@@ -212,13 +212,13 @@ export function useEditing(
   const [draftFailure, setDraftFailure] = useState<WorkflowEditing["draftFailure"]>();
   const writer = useMemo(
     () =>
-      new WorkflowDraftWriter(bridge, clock, (words, explicit) => {
+      new WorkflowDraftWriter(bridge, clock, start.held, (words, explicit) => {
         setDraftFailure((previous) => {
           if (words === undefined) return undefined;
           return !explicit && previous?.words === words ? previous : { words };
         });
       }),
-    [bridge, clock],
+    [bridge, clock, start.held],
   );
   const promoted = useRef<string | undefined>(undefined);
   const handles = useMemo(() => new WorkflowHandles(), []);
@@ -289,7 +289,7 @@ export function useEditing(
     setSaved(candidate);
     report(undefined);
     if (unanswered.edit === edit) {
-      writer.saved();
+      writer.saved(unanswered.request.builderSave === "retryPackages" ? lastWrite : undefined);
       setDraftFailure(undefined);
       setSaveIssues([]);
       const next = withLayout(localDraft(candidate.document, candidate), start.kinds);
@@ -302,8 +302,7 @@ export function useEditing(
         }),
       }));
     } else {
-      // The save may have cleared even a later draft written from this editor.
-      // Record the current revision against the version just proved durable.
+      // An edit made while the save was settling may still need the new version.
       writer.rebase(draftRequest(candidate, current));
     }
     // The version is durable. A missing reply cannot authorize launching or leaving now.
@@ -315,6 +314,7 @@ export function useEditing(
     saving,
     saved,
     latest,
+    lastWrite,
     writer,
     edit,
     current,
@@ -476,6 +476,8 @@ export function useEditing(
         report(refusedActWords("save test data", reply.refusal));
         return false;
       }
+      if (reply.value.draftUpdatedAt !== undefined)
+        writer.pinCleared(nodeId, reply.value.draftUpdatedAt);
       function clearOverride(revision: Revision): Revision {
         if (revision.document.pinData?.[nodeId] === undefined) return revision;
         return { ...revision, document: withPin(revision.document, nodeId, null) };
@@ -544,6 +546,10 @@ export function useEditing(
       if (unanswered) {
         reading.retry();
         if (chain.kind === "failed" && chain.retryStanding === "spent") chainRead.retry();
+        // Even a different Restore can start from an unchanged draft. A guarded
+        // replacement proves the old save cannot still commit before we retry.
+        if (writer.isSaved && writer.lastWrite === unanswered.request.expectedDraft)
+          writer.schedule(draftRequest(saved, status.current.revision), false);
       }
       if (!(await keepDraft())) {
         // The writer already reports a failed save beside Save and Leave.
@@ -551,12 +557,14 @@ export function useEditing(
           ? undefined
           : "Couldn’t restore this version · Couldn’t keep the draft";
       }
+      const held = writer.lastWrite;
       let result: WorkflowDefinitionCreateResponse;
       if (saved === undefined) {
         result = unwrapDaemonReply(
           await callDaemon(bridge, "workflow.definition.create", {
             document: ready,
             origin: { kind: "newWorkflowDraft" },
+            ...(held && held.definitionId === undefined && { expectedDraft: held }),
           }),
         );
       } else {
@@ -564,13 +572,14 @@ export function useEditing(
           definitionId: saved.id,
           expectedVersionNumber: saved.versionNumber,
           builderSave: retry ? "retryPackages" : "draft",
+          ...(held?.definitionId !== undefined && { expectedDraft: held }),
           document: ready,
           ...(retry || source === undefined ? {} : { restoredVersionNumber: source }),
         };
         const reply = await callDaemon(bridge, "workflow.definition.update", request);
-        if (answerLost(reply) && !unanswered) {
+        if (answerLost(reply)) {
           writer.checkSave();
-          setUnanswered({ request, edit, before: reading.state, draft: writer.lastWrite });
+          setUnanswered({ request, edit, before: reading.state });
           reading.retry();
         }
         const { pinData, ...version } = unwrapDaemonReply(reply);
@@ -594,7 +603,7 @@ export function useEditing(
         });
       }
       setUnanswered(undefined);
-      writer.saved();
+      writer.saved(retry ? held : undefined);
       setDraftFailure(undefined);
       report(undefined);
       if (restoredBody === undefined)

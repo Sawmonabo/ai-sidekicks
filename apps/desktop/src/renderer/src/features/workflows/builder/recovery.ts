@@ -11,7 +11,6 @@ export interface UnansweredUpdate {
   readonly request: WorkflowDefinitionUpdateRequest;
   readonly edit: object;
   readonly before: BuilderReading["state"];
-  readonly draft: WorkflowDraft | undefined;
 }
 
 /** Compare the submitted graph and pin edits. Layout, tags and other pins change independently. */
@@ -35,7 +34,7 @@ export function matchingUpdate(
   if (
     held &&
     (!deepEqual(held, lastWrite) ||
-      (request.builderSave === "draft" && lastWrite === unanswered.draft))
+      (request.builderSave === "draft" && lastWrite === request.expectedDraft))
   )
     return undefined;
   const { layout: _layout, tags: _tags, pinData, ...submitted } = request.document;

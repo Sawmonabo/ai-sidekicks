@@ -9,9 +9,10 @@ use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::builder::{
-    NewWorkflowDraft, SavedWorkflowDraft, SavedWorkflowDraftUpdateRequest, WorkflowDraft,
-    WorkflowDraftReadResponse, WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse,
+    NewWorkflowDraft, SavedWorkflowDraft, WorkflowDraft, WorkflowDraftReadResponse,
+    WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse,
 };
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDraftDocument, WorkflowNodeId,
@@ -44,7 +45,7 @@ const CHECK_DRAFT_SQL: &str = "SELECT 1
   FROM (SELECT MAX(version_number) AS latest FROM workflow_versions
     WHERE definition_id = @definition_id)
   LEFT JOIN workflow_drafts AS held ON held.definition_id = @definition_id
-  WHERE latest = @version
+  WHERE (@version IS NULL OR latest = @version)
     AND held.based_on_version_number IS @expected_base
     AND held.restored_version_number IS @expected_restored
     AND held.document_json IS @expected_document
@@ -144,7 +145,19 @@ impl WorkflowDraftStore {
         &self,
         request: &WorkflowDraftUpdateRequest,
     ) -> Result<WorkflowDraftUpdateResponse, WorkflowDraftError> {
-        let updated_at = WireInstant::now();
+        let mut updated_at = WireInstant::now();
+        // Even a retry of the same document must supersede an unanswered save.
+        if let WorkflowDraftUpdateRequest::Saved(saved) = request
+            && let Some(Some(held)) = &saved.expected_draft
+            && held.updated_at.as_str() >= updated_at.as_str()
+        {
+            updated_at = held
+                .updated_at
+                .timestamp()
+                .and_then(|time| time.checked_add(jiff::SignedDuration::from_millis(1)).ok())
+                .and_then(WireInstant::from_timestamp)
+                .ok_or(WorkflowDraftError::Changed)?;
+        }
         let (definition_id, based_on_version_number, restored_version_number, document) =
             match request {
                 WorkflowDraftUpdateRequest::Saved(saved) => (
@@ -184,7 +197,13 @@ impl WorkflowDraftStore {
                 let definition_id = saved.definition_id;
                 let mut statements = vec![live_definition_statement(definition_id)];
                 if let Some(held) = &saved.expected_draft {
-                    statements.push(check_draft_statement(saved, held.as_deref())?);
+                    let version = saved
+                        .based_on_version_number
+                        .ok_or(WorkflowDraftError::Changed)?;
+                    statements.push(
+                        check_saved_draft(definition_id, Some(version), held.as_deref())
+                            .ok_or(WorkflowDraftError::Changed)?,
+                    );
                 }
                 statements.push(upsert);
                 match self.writer.write(statements).await {
@@ -203,53 +222,72 @@ impl WorkflowDraftStore {
     }
 }
 
-// Check inside the upsert's transaction so neither a concurrent save nor another
-// editor's draft can land between recovery's comparison and replacement.
-fn check_draft_statement(
-    saved: &SavedWorkflowDraftUpdateRequest,
+/// Guard a builder save or recovery write inside its transaction. A recovery also
+/// checks the version here. A save already checked it when updating the definition.
+pub(crate) fn check_saved_draft(
+    definition_id: WorkflowDefinitionId,
+    version: Option<SafeInt<1>>,
     held: Option<&SavedWorkflowDraft>,
-) -> Result<WriteStatement, WorkflowDraftError> {
-    let version = saved
-        .based_on_version_number
-        .ok_or(WorkflowDraftError::Changed)?;
-    if held.is_some_and(|draft| draft.definition_id != saved.definition_id) {
-        return Err(WorkflowDraftError::Changed);
+) -> Option<WriteStatement> {
+    if held.is_some_and(|draft| draft.definition_id != definition_id) {
+        return None;
     }
-    Ok(WriteStatement {
+    Some(check_draft_statement(
+        definition_id.text().as_str(),
+        version,
+        held.and_then(|draft| draft.based_on_version_number),
+        held.and_then(|draft| draft.restored_version_number),
+        held.map(|draft| (&draft.document, &draft.updated_at)),
+    ))
+}
+
+/// Guard creation against replacing the draft for another new workflow.
+pub(crate) fn check_new_draft(held: Option<&NewWorkflowDraft>) -> WriteStatement {
+    check_draft_statement(
+        NEW_WORKFLOW_DRAFT_KEY,
+        None,
+        None,
+        None,
+        held.map(|draft| (&draft.document, &draft.updated_at)),
+    )
+}
+
+fn check_draft_statement(
+    key: &str,
+    version: Option<SafeInt<1>>,
+    base: Option<SafeInt<1>>,
+    restored: Option<SafeInt<1>>,
+    held: Option<(&WorkflowDraftDocument, &WireInstant)>,
+) -> WriteStatement {
+    WriteStatement {
         sql: Cow::Borrowed(CHECK_DRAFT_SQL),
         bindings: StatementBindings::Named(vec![
-            text_binding("@definition_id", saved.definition_id.text().as_str()),
+            text_binding("@definition_id", key),
             (
                 Cow::Borrowed("@version"),
-                Value::Integer(i64::from(version)),
+                Value::from(version.map(i64::from)),
             ),
             (
                 Cow::Borrowed("@expected_base"),
-                Value::from(
-                    held.and_then(|draft| draft.based_on_version_number)
-                        .map(i64::from),
-                ),
+                Value::from(base.map(i64::from)),
             ),
             (
                 Cow::Borrowed("@expected_restored"),
-                Value::from(
-                    held.and_then(|draft| draft.restored_version_number)
-                        .map(i64::from),
-                ),
+                Value::from(restored.map(i64::from)),
             ),
             (
                 Cow::Borrowed("@expected_document"),
-                Value::from(held.map(|draft| {
-                    serde_json::to_string(&draft.document).expect("a draft document writes as JSON")
+                Value::from(held.map(|(document, _)| {
+                    serde_json::to_string(document).expect("a draft document writes as JSON")
                 })),
             ),
             (
                 Cow::Borrowed("@expected_time"),
-                Value::from(held.map(|draft| draft.updated_at.as_str().to_owned())),
+                Value::from(held.map(|(_, time)| time.as_str().to_owned())),
             ),
         ]),
         expected_row_count: Some(1),
-    })
+    }
 }
 
 /// The held draft `definition_id` names, or the new workflow's with none.

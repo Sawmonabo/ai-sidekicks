@@ -268,6 +268,7 @@ impl WorkflowTools {
             definition_id,
             document: input.document,
             builder_save: None,
+            expected_draft: None,
             expected_version_number: input.expected_version_number,
             restored_version_number: input.restored_version_number,
         };
@@ -388,6 +389,7 @@ impl WorkflowTools {
             definition_id,
             document,
             builder_save: None,
+            expected_draft: None,
             expected_version_number: input.expected_version_number,
             restored_version_number: None,
         };

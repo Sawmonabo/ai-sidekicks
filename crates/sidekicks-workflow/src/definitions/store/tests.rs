@@ -51,7 +51,13 @@ async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
 
     // A pin from a run supersedes that node's draft pin, leaving local pins on new nodes.
     let mut change = update(nightly, "Nightly");
+    let Some(WorkflowDraft::Saved(original)) =
+        drafts.read(Some(nightly)).await.expect("draft").draft
+    else {
+        panic!("the saved workflow has a draft");
+    };
     let retry = WorkflowDefinitionUpdateRequest {
+        expected_draft: Some(Box::new(original)),
         builder_save: Some(WorkflowBuilderSave::RetryPackages),
         document: saved_document("Nightly", "notes.md"),
         ..change.clone()
@@ -83,6 +89,7 @@ async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
         panic!("a pin leaves the draft held");
     };
     assert_eq!(held.restored_version_number, SafeInt::new(1));
+    change.expected_draft = Some(Box::new(held.clone()));
     let edits = held
         .document
         .pin_data
@@ -182,6 +189,7 @@ async fn a_save_refuses_a_secret_its_params_cannot_resolve(
     let refused = store
         .create(
             &WorkflowDefinitionCreateRequest {
+                expected_draft: None,
                 document: serde_json::from_value(document).expect("the test's document reads"),
                 origin: WorkflowCreateOrigin::FileImport {},
             },
@@ -239,6 +247,7 @@ async fn a_save_refuses_a_tool_binding_carrying_a_policy(
     let saved = store
         .create(
             &WorkflowDefinitionCreateRequest {
+                expected_draft: None,
                 document: serde_json::from_value(document).expect("the test's document reads"),
                 origin: WorkflowCreateOrigin::FileImport {},
             },
@@ -386,6 +395,7 @@ async fn create_from(
     store
         .create(
             &WorkflowDefinitionCreateRequest {
+                expected_draft: None,
                 document: saved_document(name, path),
                 origin,
             },
@@ -441,6 +451,7 @@ fn update(definition_id: WorkflowDefinitionId, name: &str) -> WorkflowDefinition
         expected_version_number: SafeInt::new(1).expect("one is a version number"),
         document: saved_document(name, "changed.md"),
         builder_save: None,
+        expected_draft: None,
         restored_version_number: None,
     }
 }
