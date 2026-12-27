@@ -33,6 +33,7 @@ import {
   type TerminalLeaseState,
 } from "../../lease/state.js";
 import { useOpenOutputFocused } from "../hooks/useOpenOutputFocused.js";
+import type { TakeShellFocus } from "../hooks/useShellFocus.js";
 import { usePasteEndedLine } from "../hooks/usePasteEndedLine.js";
 import type { ShellHistory } from "../history.js";
 import { ShellScreen } from "./ShellScreen.js";
@@ -54,7 +55,7 @@ export interface ShellBodyProps {
   readonly isActive: boolean;
   readonly history: ShellHistory;
   /** Whether the body takes the focus once its emulator is on screen: a shell this pane opened. */
-  readonly isFocusedOnOpen: boolean;
+  readonly takeFocus: TakeShellFocus | undefined;
 }
 
 /** One shell's lease line, live emulator, exit line and refusal line, or why it did not start. */
@@ -94,7 +95,7 @@ function startFailureWords(
 }
 
 function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
-  const { bridge, sessionId, sessionStore, frameStore, shell, isShown, isFocusedOnOpen } = props;
+  const { bridge, sessionId, sessionStore, frameStore, shell, isShown, takeFocus } = props;
   const { terminalId, status } = shell;
   const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
   // An unlinked report carries no handshake. Keep typing into the same device's queue until
@@ -126,7 +127,7 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const { outputSubscriptionId, resizeShell } = output;
   const { adapter, attach } = useOpenOutputFocused(
     output.openOutput,
-    isFocusedOnOpen,
+    takeFocus,
     props.history,
     terminalId,
   );

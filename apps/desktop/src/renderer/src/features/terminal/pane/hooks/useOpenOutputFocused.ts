@@ -5,11 +5,12 @@ import type { ShellHistory } from "../history.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
 import type { ShellOutputSink } from "../output-writer.js";
+import type { TakeShellFocus } from "./useShellFocus.js";
 
 /** Keep one stream across focus changes. The shell list and the open reply can race. */
 export function useOpenOutputFocused(
   openOutput: (sink: ShellOutputSink) => Unsubscribe,
-  isFocusedOnOpen: boolean,
+  takeFocus: TakeShellFocus | undefined,
   history: ShellHistory,
   terminalId: TerminalId,
 ): {
@@ -31,7 +32,7 @@ export function useOpenOutputFocused(
     [openOutput, history, terminalId],
   );
   useEffect(() => {
-    if (isFocusedOnOpen) adapter?.focus();
-  }, [adapter, isFocusedOnOpen]);
+    if (adapter && takeFocus?.()) adapter.focus();
+  }, [adapter, takeFocus]);
   return { adapter, attach };
 }

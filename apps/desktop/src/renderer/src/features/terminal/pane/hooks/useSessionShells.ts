@@ -27,6 +27,7 @@ import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests
 import type { ShellHistory } from "../history.js";
 import { isLinkLoss } from "../link.js";
 import { forgetUnlistedShells } from "../bridge-shells.js";
+import { useShellFocus, type TakeShellFocus } from "./useShellFocus.js";
 
 /** The session's shells in tab order and the one shown, with the acts the tab strip sends. */
 export interface SessionShells {
@@ -39,12 +40,10 @@ export interface SessionShells {
   /** The pair on screen, in top-to-bottom order, while the pane is split. */
   readonly split: ShellPair | undefined;
   readonly toggleSplit: () => void;
-  /** The shell whose body takes focus after a tab selection, open or close. */
-  readonly openedTerminalId: TerminalId | undefined;
+  /** The active shell or, after closing the last tab, the empty pane's plus. */
+  readonly takeFocus: TakeShellFocus | undefined;
   /** Whether a shell this pane asked for is not yet on the list. */
   readonly isOpening: boolean;
-  /** Whether this pane sent the newest close, so an emptied strip hands the focus to its `+`. */
-  readonly hasClosedHere: boolean;
   /** The shells another device holds whose close waits on the person's answer. */
   readonly heldShellsAsked: readonly TerminalListEntry[];
   /** Why the list could not be opened again, or a shell could not be opened, closed or moved. */
@@ -82,7 +81,6 @@ export function useSessionShells(
     () => ({
       ...UNREAD_SESSION_SHELLS,
       activeTerminalId: history.active,
-      openedTerminalId: isPassive ? undefined : history.active,
       split: history.split,
       shownTerminalIds: history.split ?? [],
     }),
@@ -97,23 +95,32 @@ export function useSessionShells(
 
   const newestOpen = useRef<string | undefined>(undefined);
   const handoff = useRef<SessionId | undefined>(undefined);
+  const reserveFocus = useShellFocus(sessionId);
+  const visitFocus = useRef<TakeShellFocus | undefined>(undefined);
+  useLayoutEffect(() => {
+    visitFocus.current = isPassive ? undefined : reserveFocus(true);
+  }, [reserveFocus, sessionId, isPassive]);
   useLayoutEffect(
     () =>
       requests?.onTerminal(sessionId, (terminalId) => {
         handoff.current = sessionId;
         newestOpen.current = undefined;
-        publish((current) => afterOpen(current, terminalId));
+        const focus = reserveFocus();
+        publish((current) => afterOpen(current, terminalId, focus));
       }),
-    [sessionId, requests, publish],
+    [sessionId, requests, publish, reserveFocus],
   );
   const requestShell = useCallback(
-    (splitFrom?: TerminalId) => {
+    (focus: TakeShellFocus | undefined, splitFrom?: TerminalId) => {
       const clientIdempotencyKey = crypto.randomUUID();
       newestOpen.current = clientIdempotencyKey;
       publish((current) => ({
         ...current,
         openingCount: current.openingCount + 1,
-        hasClosedHere: false,
+        awaitedTerminalId: undefined,
+        splitFrom: undefined,
+        focus: undefined,
+        refusal: undefined,
       }));
       void callDaemon(bridge, "terminal.open", {
         sessionId,
@@ -128,14 +135,14 @@ export function useSessionShells(
           if (clientIdempotencyKey !== newestOpen.current) return settled;
           const { terminalId } = reply.value;
           // The list frame and the reply race; whichever comes second makes the tab active.
-          return afterOpen(settled, terminalId, splitFrom);
+          return afterOpen(settled, terminalId, focus, splitFrom);
         });
       });
     },
     [bridge, publish, sessionId],
   );
 
-  const openShell = useCallback(() => requestShell(), [requestShell]);
+  const openShell = useCallback(() => requestShell(reserveFocus()), [requestShell, reserveFocus]);
   const toggleSplit = useCallback(() => {
     const { activeTerminalId, split, terminals } = value;
     if (activeTerminalId === undefined) return;
@@ -144,17 +151,21 @@ export function useSessionShells(
       return;
     }
     const other = terminals?.find((shell) => shell.terminalId !== activeTerminalId);
+    const focus = reserveFocus();
     if (other === undefined) {
-      requestShell(activeTerminalId);
+      requestShell(focus, activeTerminalId);
       return;
     }
+    newestOpen.current = undefined;
     publish((current) => ({
       ...current,
       split: [activeTerminalId, other.terminalId],
       activeTerminalId: other.terminalId,
-      openedTerminalId: other.terminalId,
+      awaitedTerminalId: undefined,
+      splitFrom: undefined,
+      focus,
     }));
-  }, [value, requestShell, publish]);
+  }, [value, requestShell, publish, reserveFocus]);
 
   useEffect(() => {
     let isFirstRead = true;
@@ -170,35 +181,37 @@ export function useSessionShells(
         sessionId,
         frame.terminals.map((shell) => shell.terminalId),
       );
-      const deliberateOpen = isFirstRead && !isPassive;
+      const deliberateOpen = isFirstRead && !isPassive && handoff.current !== sessionId;
+      const focus = deliberateOpen ? visitFocus.current : undefined;
       publish((current) => ({
         ...current,
-        ...activeShellAfter(current, frame.terminals, deliberateOpen),
+        ...activeShellAfter(current, frame.terminals, focus),
         terminals: frame.terminals,
         heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
           frame.terminals.some((shell) => shell.terminalId === asked),
         ),
       }));
-      if (deliberateOpen && frame.terminals.length === 0 && handoff.current !== sessionId) {
-        openShell();
+      if (deliberateOpen && frame.terminals.length === 0) {
+        requestShell(focus);
       }
       handoff.current = undefined;
       isFirstRead = false;
     });
-  }, [bridge, openShell, publish, sessionId, isPassive]);
+  }, [bridge, requestShell, publish, sessionId, isPassive]);
 
   const selectShell = useCallback(
     (terminalId: TerminalId, focusBody = true) => {
       newestOpen.current = undefined;
+      const focus = focusBody ? reserveFocus() : undefined;
       publish((current) => ({
         ...current,
         activeTerminalId: terminalId,
         awaitedTerminalId: undefined,
         splitFrom: undefined,
-        openedTerminalId: focusBody ? terminalId : undefined,
+        focus,
       }));
     },
-    [publish],
+    [publish, reserveFocus],
   );
 
   const sendClose = useCallback(
@@ -208,10 +221,9 @@ export function useSessionShells(
         terminalId,
         ...(isForced ? { force: true } : {}),
       }).then((reply) => {
+        // A successful sibling must leave this batch's refusal visible in either reply order.
+        if (reply.status === "served") return;
         publish((current) => {
-          if (reply.status === "served") {
-            return { ...current, refusal: undefined };
-          }
           if (reply.refusal.code !== HELD_BY_OTHER_DEVICE || isForced) {
             return { ...current, refusal: reply.refusal };
           }
@@ -233,10 +245,12 @@ export function useSessionShells(
           thisDeviceId,
         ),
       );
+      const closing = { terminalIds, focus: reserveFocus() };
       // Joined to a question still open, so a shell already asked about stays asked.
       publish((current) => ({
         ...current,
-        hasClosedHere: true,
+        closing,
+        refusal: undefined,
         heldTerminalIdsAsked: [
           ...current.heldTerminalIdsAsked,
           ...held.filter((terminalId) => !current.heldTerminalIdsAsked.includes(terminalId)),
@@ -248,19 +262,22 @@ export function useSessionShells(
         }
       }
     },
-    [publish, sendClose, terminals, thisDeviceId],
+    [publish, sendClose, terminals, thisDeviceId, reserveFocus],
   );
   const heldTerminalIdsAsked = value.heldTerminalIdsAsked;
   const answerCloseQuestion = useCallback(
     (isConfirmed: boolean) => {
-      publish((current) => ({ ...current, heldTerminalIdsAsked: [] }));
+      const closing = isConfirmed
+        ? { terminalIds: heldTerminalIdsAsked, focus: reserveFocus() }
+        : undefined;
+      publish((current) => ({ ...current, heldTerminalIdsAsked: [], closing }));
       if (isConfirmed) {
         for (const terminalId of heldTerminalIdsAsked) {
           sendClose(terminalId, true);
         }
       }
     },
-    [heldTerminalIdsAsked, publish, sendClose],
+    [heldTerminalIdsAsked, publish, sendClose, reserveFocus],
   );
 
   const reorderShell = useCallback(
@@ -277,7 +294,7 @@ export function useSessionShells(
       if (reply.status === "refused") return reply.refusal;
       publish((current) =>
         current.terminals?.some((shell) => shell.terminalId === terminalId)
-          ? { ...current, activeTerminalId: terminalId, openedTerminalId: undefined }
+          ? { ...current, activeTerminalId: terminalId, focus: undefined }
           : current,
       );
       return undefined;
@@ -291,9 +308,8 @@ export function useSessionShells(
     toggleSplit,
     activeTerminalId: value.activeTerminalId,
     shownTerminalIds: value.shownTerminalIds,
-    openedTerminalId: value.openedTerminalId,
+    takeFocus: value.awaitedTerminalId === undefined ? value.focus : undefined,
     isOpening: value.openingCount > 0 || value.awaitedTerminalId !== undefined,
-    hasClosedHere: value.hasClosedHere,
     heldShellsAsked: (terminals ?? []).filter((shell) =>
       heldTerminalIdsAsked.includes(shell.terminalId),
     ),
@@ -320,9 +336,11 @@ interface SessionShellsState {
   readonly splitFrom: TerminalId | undefined;
   /** A shell this pane opened that the list does not carry yet. */
   readonly awaitedTerminalId: TerminalId | undefined;
-  readonly openedTerminalId: TerminalId | undefined;
+  readonly focus: TakeShellFocus | undefined;
+  readonly closing:
+    | { readonly terminalIds: readonly TerminalId[]; readonly focus: TakeShellFocus }
+    | undefined;
   readonly openingCount: number;
-  readonly hasClosedHere: boolean;
   readonly heldTerminalIdsAsked: readonly TerminalId[];
   readonly refusal: Refusal | undefined;
 }
@@ -334,9 +352,9 @@ const UNREAD_SESSION_SHELLS: SessionShellsState = {
   split: undefined,
   splitFrom: undefined,
   awaitedTerminalId: undefined,
-  openedTerminalId: undefined,
+  focus: undefined,
+  closing: undefined,
   openingCount: 0,
-  hasClosedHere: false,
   heldTerminalIdsAsked: [],
   refusal: undefined,
 };
@@ -388,11 +406,12 @@ function withActiveShellShown(
 function afterOpen(
   current: SessionShellsState,
   terminalId: TerminalId,
+  focus: TakeShellFocus | undefined,
   splitFrom?: TerminalId,
 ): SessionShellsState {
   return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
-    ? { ...current, ...shownAfterOpen(terminalId, splitFrom), refusal: undefined }
-    : { ...current, awaitedTerminalId: terminalId, splitFrom, refusal: undefined };
+    ? { ...current, ...shownAfterOpen(terminalId, splitFrom), focus }
+    : { ...current, awaitedTerminalId: terminalId, splitFrom, focus };
 }
 
 function shownAfterOpen(
@@ -404,7 +423,6 @@ function shownAfterOpen(
     splitFrom: undefined,
     activeTerminalId: terminalId,
     awaitedTerminalId: undefined,
-    openedTerminalId: terminalId,
   };
 }
 
@@ -412,20 +430,16 @@ function shownAfterOpen(
 function activeShellAfter(
   current: SessionShellsState,
   terminals: readonly TerminalListEntry[],
-  deliberateOpen: boolean,
+  firstFocus: TakeShellFocus | undefined,
 ): Partial<SessionShellsState> {
   const isListed = (terminalId: TerminalId | undefined): boolean =>
     terminals.some((shell) => shell.terminalId === terminalId);
-  const { activeTerminalId, awaitedTerminalId, openedTerminalId } = current;
+  const { activeTerminalId, awaitedTerminalId, closing } = current;
   if (awaitedTerminalId !== undefined && isListed(awaitedTerminalId)) {
     return shownAfterOpen(awaitedTerminalId, current.splitFrom);
   }
   if (isListed(activeTerminalId)) {
-    return {
-      activeTerminalId,
-      awaitedTerminalId,
-      openedTerminalId: deliberateOpen ? activeTerminalId : openedTerminalId,
-    };
+    return firstFocus ? { focus: firstFocus } : {};
   }
   const closedIndex =
     current.terminals?.findIndex((shell) => shell.terminalId === activeTerminalId) ?? -1;
@@ -435,10 +449,11 @@ function activeShellAfter(
   return {
     activeTerminalId: neighbor?.terminalId,
     awaitedTerminalId,
-    openedTerminalId:
-      deliberateOpen ||
-      (closedIndex >= 0 && (current.hasClosedHere || openedTerminalId === activeTerminalId))
-        ? neighbor?.terminalId
-        : undefined,
+    focus:
+      awaitedTerminalId !== undefined
+        ? current.focus
+        : activeTerminalId && closing?.terminalIds.includes(activeTerminalId)
+          ? closing.focus
+          : firstFocus,
   };
 }

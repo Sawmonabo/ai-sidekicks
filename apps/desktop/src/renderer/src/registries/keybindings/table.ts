@@ -26,6 +26,7 @@ import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { CommandRegistry } from "../commands/registry.js";
 import { captureCommandResult } from "../commands/refusal.js";
+import { terminalTargets } from "../commands/terminal.js";
 import type { Keybinding } from "../commands/keybinding.js";
 import { chordMatchesEvent } from "./chord.js";
 import {
@@ -249,11 +250,9 @@ export class KeybindingTable {
 
   #dispatch(prepared: PreparedBinding, event: KeyboardEvent, context: WhenClauseContext): boolean {
     const report = captureCommandResult();
-    const outcome = this.#registry.invoke(
-      prepared.binding.commandId,
-      context,
-      undefined,
-      "shortcut",
+    const withSource = terminalTargets.capture(isHTMLElement(event.target) ? event.target : null);
+    const outcome = withSource(() =>
+      this.#registry.invoke(prepared.binding.commandId, context, undefined, "shortcut"),
     );
     if (outcome.status !== "ran") {
       // Only a press that ran something is consumed; a refused binding leaves the key to others.

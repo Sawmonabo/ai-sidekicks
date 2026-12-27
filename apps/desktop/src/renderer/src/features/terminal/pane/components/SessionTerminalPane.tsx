@@ -142,7 +142,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
           kind="empty"
           placement="block"
           title="No active terminal"
-          action={<OpenShellButton onOpen={openShell} isFocusedOnMount={shells.hasClosedHere} />}
+          action={<OpenShellButton onOpen={openShell} takeFocus={shells.takeFocus} />}
         />
         {refusalLine}
       </>
@@ -165,7 +165,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
             <button type="button" className="meridian-clickable-word" onClick={shells.toggleSplit}>
               {split === undefined ? "Split terminal" : "Join terminals"}
             </button>
-            <OpenShellButton onOpen={openShell} isFocusedOnMount={false} />
+            <OpenShellButton onOpen={openShell} />
           </>
         }
       />
@@ -201,7 +201,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
                 history={history}
                 isShown={isShown}
                 isActive={isActive}
-                isFocusedOnOpen={isFocused && terminalId === shells.openedTerminalId}
+                takeFocus={isActive && isFocused ? shells.takeFocus : undefined}
               />
               {isTop ? (
                 <>

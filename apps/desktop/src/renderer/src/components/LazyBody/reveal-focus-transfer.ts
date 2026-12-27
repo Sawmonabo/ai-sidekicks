@@ -40,6 +40,11 @@ export class RevealFocusTransfer {
       };
   }
 
+  /** The mounted frame while this view and pane can receive deferred focus. */
+  public get frame(): HTMLElement | undefined {
+    return this.#frame;
+  }
+
   /** The reading-again line can replace just the retry button, leaving the frame mounted. */
   public focusBeforeRetry(button: HTMLButtonElement | null): void {
     if (button && button.ownerDocument.activeElement === button && this.#frame?.contains(button))

@@ -2,7 +2,7 @@
 // transcript is mounted when one is pressed. They are contributed at composition so they and
 // their chords exist from the first frame. A closed transcript takes no press.
 
-import { performTerminalFind } from "#renderer/registries/commands/terminal.js";
+import { terminalTargets } from "#renderer/registries/commands/terminal.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -37,7 +37,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.find",
       title: "Find in this session",
-      description: "Opens the find box over the transcript, or refocuses it.",
+      description: "Opens or refocuses Find in the conversation or the focused terminal.",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["search", "grep"],
@@ -132,7 +132,7 @@ export function registerTranscriptCommands(
             act === "closeFind" ||
             act === "stepFindNext" ||
             act === "stepFindPrevious") &&
-          performTerminalFind(act)
+          terminalTargets.performFind(act)
         )
           return;
         transcript.perform(act, readCommandWindow());

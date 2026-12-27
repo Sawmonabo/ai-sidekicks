@@ -1,4 +1,5 @@
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { PublishedValue } from "#renderer/lib/published-value.js";
 import { readCommandWindow } from "./command-window.js";
 
@@ -27,6 +28,7 @@ interface TerminalTarget extends TerminalFind {
 
 class TerminalTargets {
   readonly #targets = new WeakMap<Document, TerminalTarget>();
+  readonly #source = new PublishedValue<HTMLElement | null>();
 
   /** Publish the focused session's active shell for the lifetime of the view. */
   public adopt(target: TerminalTarget): Unsubscribe {
@@ -37,33 +39,42 @@ class TerminalTargets {
     };
   }
 
+  /** Keep the opening shell across a palette's focus transfer, including in a detached pane. */
+  public capture(source: Element | null): <T>(invoke: () => T) => T {
+    const screen = source && this.#targets.get(source.ownerDocument)?.element;
+    const origin = screen?.contains(source) ? screen : null;
+    return (invoke) => {
+      const release = this.#source.publish(origin);
+      try {
+        return invoke();
+      } finally {
+        release();
+      }
+    };
+  }
+
   /** The active shell of the window in which a command was pressed. */
   public get current(): TerminalTarget | undefined {
+    const screen = this.#source.current;
+    if (screen) {
+      const target = this.#targets.get(screen.ownerDocument);
+      return target?.element === screen && isVisibleKeyTarget(screen) ? target : undefined;
+    }
     const document = readCommandWindow();
     return document === undefined ? undefined : this.#targets.get(document);
+  }
+
+  /** A retired shell's command can neither move to another tab nor open transcript Find. */
+  public performFind(act: keyof TerminalFind): boolean {
+    const screen = this.#source.current;
+    if (screen === null) return false;
+    const target = this.current;
+    if (!screen && !target?.element.contains(readCommandWindow()?.activeElement ?? null))
+      return false;
+    target?.[act]();
+    return true;
   }
 }
 
 /** Commands are registered at startup and reach the mounted emulator only at press time. */
 export const terminalTargets: TerminalTargets = new TerminalTargets();
-
-const paletteSource = new PublishedValue<Element | null>();
-
-/** Keep the focus a palette opened over for the synchronous invocation of its command. */
-export function withPaletteSource<T>(source: Element | null, invoke: () => T): T {
-  const release = paletteSource.publish(source);
-  try {
-    return invoke();
-  } finally {
-    release();
-  }
-}
-
-/** A find act belongs to the shell only if it or its own find field had focus. */
-export function performTerminalFind(act: keyof TerminalFind): boolean {
-  const target = terminalTargets.current;
-  const source = paletteSource.current ?? readCommandWindow()?.activeElement;
-  if (target === undefined || !target.element.contains(source ?? null)) return false;
-  target[act]();
-  return true;
-}

@@ -6,7 +6,7 @@ import {
   followCommandWindow,
   readCommandWindow,
 } from "#renderer/registries/commands/command-window.js";
-import { withPaletteSource } from "#renderer/registries/commands/terminal.js";
+import { terminalTargets } from "#renderer/registries/commands/terminal.js";
 import type { CommandDefinition, CommandFolder } from "#renderer/registries/commands/definition.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
 import { captureCommandResult } from "#renderer/registries/commands/refusal.js";
@@ -47,12 +47,13 @@ export function capturePaletteScope(
     commandFrame && commandFrame !== frameStore ? captureSelectedView(commandFrame) : undefined;
   const opener = previousOpener ?? {
     element: document.activeElement,
+    withSource: terminalTargets.capture(document.activeElement),
     isCurrent: hostIsCurrent,
     hadModal: frameStore?.getState().isModalDialogOpen,
   };
   const element = opener.isCurrent() ? opener.element : null;
-  const source = owner === document ? element : (owner?.activeElement ?? null);
-  const commands = registry.commandsFor(context);
+  const withSource = element ? opener.withSource : terminalTargets.capture(null);
+  const commands = withSource(() => registry.commandsFor(context));
   const search = registry.paletteSearch(commands);
   const targets = new Map<NonNullable<CommandDefinition["target"]>, string | undefined>();
   for (const { target } of commands) {
@@ -107,7 +108,7 @@ export function capturePaletteScope(
         return;
       }
       const report = captureCommandResult();
-      const outcome = withPaletteSource(source, () => registry.invoke(command.id, context, folder));
+      const outcome = withSource(() => registry.invoke(command.id, context, folder));
       if (outcome.status === "ran") {
         report(outcome.command, outcome.completion, folder);
       }
@@ -117,6 +118,7 @@ export function capturePaletteScope(
 
 interface PaletteOpener {
   readonly element: Element | null;
+  readonly withSource: ReturnType<typeof terminalTargets.capture>;
   readonly isCurrent: () => boolean;
   readonly hadModal: boolean | undefined;
 }
