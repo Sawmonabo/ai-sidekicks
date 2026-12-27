@@ -294,7 +294,7 @@ impl ClaudeSessionTask {
                     .observe_sandbox(live, handshake.sandbox_enabled)
                     .await;
                 if let Some(servers) = &handshake.mcp_servers {
-                    live.report_mcp_servers(servers, frame_kind);
+                    live.report_mcp_servers(servers, frame_kind, None);
                 }
                 services
                     .inspector_reads

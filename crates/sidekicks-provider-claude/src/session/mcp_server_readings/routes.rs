@@ -21,7 +21,9 @@ use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
+use super::{ClaudeMcpDeclarations, ClaudeMcpServerReadings};
 use crate::lifecycle::ClaudeDriver;
+use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
 use crate::mcp::organization::{MANAGED_SETTINGS_SOURCE, read_claude_organization_servers};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
@@ -61,6 +63,26 @@ impl LiveClaudeSession {
         hash.finalize()
     }
 
+    fn mcp_load(
+        &self,
+        rows: &[ClaudeMcpServerStatusRow],
+        sink: &McpServerStatusProducer,
+        readings: &ClaudeMcpServerReadings,
+        restrictions: &ClaudeMcpRestrictions,
+    ) -> ClaudeMcpLoad {
+        let mut load = ClaudeMcpLoad::read(
+            rows,
+            sink.project_root(),
+            Some(self.admitted_provider_account_id()),
+            &readings.local_server_names,
+            restrictions.clone(),
+        );
+        load.restrictions
+            .invalid
+            .clone_from(&readings.invalid_servers);
+        load
+    }
+
     /// Installs only the remote entries this very process loaded and left enabled. The provider
     /// keeps its own native rows, including every server with provider-managed credentials.
     pub(super) async fn update_mcp_routes(
@@ -68,23 +90,20 @@ impl LiveClaudeSession {
         reply: &ClaudeMcpStatusReply,
         sink: &McpServerStatusProducer,
         read: &mut McpServerStatusIngestResult,
-        declarations: &Arc<()>,
+        declarations: &ClaudeMcpDeclarations,
     ) {
         let Some(rows) = reply.servers.as_ref().map(|list| list.0.as_slice()) else {
             return;
         };
+        let Some(restrictions) = declarations.as_ref() else {
+            return;
+        };
         let bindings = {
             let readings = lock(&self.mcp_server_readings);
-            let mut load = crate::mcp::loads::ClaudeMcpLoad::read(
-                rows,
-                sink.project_root(),
-                Some(self.admitted_provider_account_id()),
-                &readings.local_server_names,
-                readings.restrictions.clone(),
-            );
-            load.restrictions
-                .invalid
-                .clone_from(&readings.invalid_servers);
+            if !readings.is_current(declarations) {
+                return;
+            }
+            let load = self.mcp_load(rows, sink, &readings, restrictions);
             let bindings = load.bindings.clone();
             // An app-only launch exclusion says nothing about an organization's policy.
             if load.root.is_some()
@@ -142,7 +161,7 @@ impl LiveClaudeSession {
         };
         {
             let mut readings = lock(&self.mcp_server_readings);
-            if readings.is_ended {
+            if !readings.is_current(declarations) {
                 return;
             }
             sink.replace_reported_bindings(bindings.clone());
@@ -160,9 +179,7 @@ impl LiveClaudeSession {
             }
             readings.lifetimes.clone_from(&lifetimes);
             readings.bindings.clone_from(&bindings);
-            if Arc::ptr_eq(&readings.declarations, declarations)
-                && let Some(programs) = &mut readings.programs
-            {
+            if let Some(programs) = &mut readings.programs {
                 reply.update_programs(programs);
             }
             blocked.extend(readings.blocked_until_relaunch.iter().cloned());
@@ -175,7 +192,13 @@ impl LiveClaudeSession {
         };
         let managed = self.managed_transports(rows).await;
         let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
-        let installed = lock(&self.mcp_server_readings).installed.clone();
+        let installed = {
+            let readings = lock(&self.mcp_server_readings);
+            if !readings.is_current(declarations) {
+                return;
+            }
+            readings.installed.clone()
+        };
         let mut eligible = BTreeSet::new();
         let mut offered = Vec::new();
         let caller = self.task_caller();
@@ -268,12 +291,18 @@ impl LiveClaudeSession {
                 reaches.retain(|name, _| kept.contains(name.as_str()));
             }
         }
+        if !lock(&self.mcp_server_readings).is_current(declarations) {
+            return;
+        }
         if let Err(error) = servers.front(offered.clone()).await {
             self.route_failure("the signed-in tool server registration", &error);
             if let Err(error) = servers.front(Vec::new()).await {
                 self.route_failure("retiring stale tool server registrations", &error);
             }
             lock(&self.mcp_server_readings).fronted.clear();
+            return;
+        }
+        if !lock(&self.mcp_server_readings).is_current(declarations) {
             return;
         }
         let names = servers
@@ -286,6 +315,9 @@ impl LiveClaudeSession {
         }
         let accepted = {
             let mut readings = lock(&self.mcp_server_readings);
+            if !readings.is_current(declarations) {
+                return;
+            }
             reaches.retain(|name, _| {
                 readings.installed.contains(name.as_str()) && names.contains(name.as_str())
             });
@@ -300,18 +332,88 @@ impl LiveClaudeSession {
         }
         // Removing an SDK name clears that name's tools from Claude Code. Restore them from
         // the admitted native connection only if the server is still switched on.
+        let mut reconnected = BTreeSet::new();
         for name in installed.difference(&accepted) {
-            if eligible.contains(name)
-                && let Err(error) = self
-                    .channel
-                    .send_control_request(ClaudeControlRequest::McpReconnect {
-                        server_name: name.clone(),
-                    })
-                    .await
+            if !eligible.contains(name) {
+                continue;
+            }
+            if !lock(&self.mcp_server_readings).is_current(declarations) {
+                return;
+            }
+            reconnected.insert(name.as_str());
+            if let Err(error) = self
+                .channel
+                .send_control_request(ClaudeControlRequest::McpReconnect {
+                    server_name: name.clone(),
+                })
+                .await
             {
                 self.route_failure("the native tool server reconnect", &error);
             }
         }
+        if !reconnected.is_empty() && lock(&self.mcp_server_readings).is_current(declarations) {
+            self.read_reconnected(&reconnected, sink, read, declarations)
+                .await;
+        }
+    }
+
+    // A reconnect can change the native tool list even on a refused connection.
+    // Read it once for the batch, without reinstalling SDK routes or replacing
+    // other servers' registration errors with their native status.
+    async fn read_reconnected(
+        &self,
+        names: &BTreeSet<&str>,
+        sink: &McpServerStatusProducer,
+        read: &mut McpServerStatusIngestResult,
+        declarations: &ClaudeMcpDeclarations,
+    ) {
+        let Some((answer, mut current)) = self.native_mcp_status(Some(names)).await else {
+            return;
+        };
+        let (Some(rows), Some(restrictions)) = (answer.servers, declarations.as_ref()) else {
+            return;
+        };
+        let mut readings = lock(&self.mcp_server_readings);
+        if !readings.is_current(declarations) {
+            return;
+        }
+        let load = self.mcp_load(&rows.0, sink, &readings, restrictions);
+        // Do not inherit a grant from a different or missing native declaration.
+        let mut refreshed = HashMap::new();
+        for row in current.emissions {
+            refreshed
+                .entry(row.server_name.clone())
+                .and_modify(|prior| *prior = None)
+                .or_insert(Some(row));
+        }
+        let before = readings.bindings.len();
+        read.emissions.retain_mut(|row| {
+            let name = &row.server_name;
+            if !names.contains(name.as_str()) {
+                return true;
+            }
+            if let Some(binding) = load.bindings.get(name)
+                && readings.bindings.get(name) == Some(binding)
+                && let Some(Some(replacement)) = refreshed.remove(name)
+            {
+                *row = replacement;
+                return true;
+            }
+            readings.bindings.remove(name);
+            readings.lifetimes.remove(name);
+            if let Some(overrides) = &mut readings.overrides {
+                overrides.remove(name);
+            }
+            false
+        });
+        if readings.bindings.len() != before {
+            read.emissions.retain(|row| {
+                !names.contains(row.server_name.as_str())
+                    || readings.bindings.contains_key(&row.server_name)
+            });
+            sink.replace_reported_bindings(readings.bindings.clone());
+        }
+        read.rejections.append(&mut current.rejections);
     }
 
     // A managed status masks the address. Only the same process's effective settings may fill it.

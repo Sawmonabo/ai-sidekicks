@@ -473,8 +473,12 @@ impl LiveClaudeSession {
         if decision == McpToolDecision::Provider
             && mode != ClaudePermissionMode::BypassPermissions
             && lock(&self.mcp_server_readings)
-                .restrictions
-                .needs_tool_approval(tool.server_name.as_str(), delivered)
+                .declarations
+                .as_ref()
+                .as_ref()
+                .is_none_or(|settings| {
+                    settings.needs_tool_approval(tool.server_name.as_str(), delivered)
+                })
         {
             decision = McpToolDecision::Ask;
         }

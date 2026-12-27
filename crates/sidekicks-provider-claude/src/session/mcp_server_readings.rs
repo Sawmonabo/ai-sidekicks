@@ -29,6 +29,7 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
+use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
@@ -42,6 +43,9 @@ mod tool_calls;
 
 pub(crate) use tool_calls::{ClaudeCallbackAtRead, ClaudeMcpCallName};
 
+// Each invalidation has its own identity even before effective settings are available.
+type ClaudeMcpDeclarations = Arc<Option<ClaudeMcpRestrictions>>;
+
 /// What one process's leg holds: the last reading of each server it reported, by name, the
 /// person's own servers of the last read in its order, `None` before the first, and whether the
 /// leg has ended. Its lock is never held across an await.
@@ -50,7 +54,6 @@ pub(crate) struct ClaudeMcpServerReadings {
     refresh: Arc<tokio::sync::Mutex<()>>,
     local_server_names: Vec<String>,
     invalid_servers: Vec<String>,
-    restrictions: crate::mcp::loads::ClaudeMcpRestrictions,
     loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     bindings: HashMap<McpServerName, McpServerBindingRef>,
     // A failed switch read withholds every reported binding until the next successful read.
@@ -61,7 +64,8 @@ pub(crate) struct ClaudeMcpServerReadings {
     programs: Option<HashMap<String, Arc<ClaudeMcpProgram>>>,
     // A config change retires reads of the old declarations even if a later
     // list shows the same names and switches again.
-    declarations: Arc<()>,
+    // None while a settings change awaits the new effective restrictions.
+    declarations: ClaudeMcpDeclarations,
     fronted: HashMap<McpServerName, McpServerReach>,
     installed: BTreeSet<String>,
     overrides: Option<McpToolOverrides>,
@@ -75,16 +79,20 @@ pub(crate) struct ClaudeMcpServerReadings {
 }
 
 impl ClaudeMcpServerReadings {
+    fn is_current(&self, declarations: &ClaudeMcpDeclarations) -> bool {
+        !self.is_ended && Arc::ptr_eq(&self.declarations, declarations)
+    }
+
     /// Keeps the sources of dynamic entries from the command line of this very process.
     pub(crate) fn new(
         local_server_names: Vec<String>,
-        restrictions: crate::mcp::loads::ClaudeMcpRestrictions,
+        restrictions: ClaudeMcpRestrictions,
         loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     ) -> Self {
         Self {
             local_server_names,
             programs: Some(HashMap::new()),
-            restrictions,
+            declarations: Arc::new(Some(restrictions)),
             loads,
             ..Self::default()
         }
@@ -223,7 +231,12 @@ impl LiveClaudeSession {
     /// answer it came from: each emission reaches the status sink, each rejection is recorded, and
     /// the readings replace the last ones. Nothing is reported once the leg has ended, or for a
     /// process whose spawn was bound to no sink.
-    pub(crate) fn report_mcp_servers(&self, read: &McpServerStatusIngestResult, wire_type: &str) {
+    pub(crate) fn report_mcp_servers(
+        &self,
+        read: &McpServerStatusIngestResult,
+        wire_type: &str,
+        declarations: Option<&ClaudeMcpDeclarations>,
+    ) {
         for rejection in &read.rejections {
             emit_driver_diagnostic(&DriverDiagnosticRecord {
                 provider: DESCRIPTOR.provider_id(),
@@ -242,7 +255,7 @@ impl LiveClaudeSession {
         // Held while the sink takes the readings, so an end between the check and a report never
         // lets a reading through after the leg ended; the sink returns at once.
         let mut readings = lock(&self.mcp_server_readings);
-        if readings.is_ended {
+        if readings.is_ended || declarations.is_some_and(|current| !readings.is_current(current)) {
             return;
         }
         readings.last_readings.clear();
@@ -340,7 +353,9 @@ impl LiveClaudeSession {
     }
 
     /// A settings change can withdraw a grant before the fresh readings reach the session.
-    pub(crate) fn invalidate_mcp_settings(&self) -> Arc<()> {
+    /// A missing status answer leaves overrides unresolved until the next confirmed list.
+    /// That fallback to asking the person is not a stored approval preference.
+    pub(crate) fn invalidate_mcp_settings(&self) -> ClaudeMcpDeclarations {
         let mut readings = lock(&self.mcp_server_readings);
         readings.overrides = None;
         readings.programs = None;
@@ -364,22 +379,21 @@ impl LiveClaudeSession {
                     answer.response.as_deref(),
                 );
                 let mut readings = lock(&self.mcp_server_readings);
-                if !Arc::ptr_eq(&declarations, &readings.declarations) {
+                if !readings.is_current(&declarations) {
                     return;
                 }
-                readings.restrictions = crate::mcp::loads::ClaudeMcpRestrictions::read(&settings);
+                readings.declarations = Arc::new(Some(ClaudeMcpRestrictions::read(&settings)));
                 if settings.effective.is_some() {
                     // Only the next status can confirm a program under these settings.
-                    readings.declarations = Arc::default();
                     readings.programs = Some(HashMap::new());
                 }
             }
             Err(error) => {
                 let mut readings = lock(&self.mcp_server_readings);
-                if !Arc::ptr_eq(&declarations, &readings.declarations) {
+                if !readings.is_current(&declarations) {
                     return;
                 }
-                readings.restrictions = crate::mcp::loads::ClaudeMcpRestrictions::default();
+                readings.declarations = Arc::new(Some(ClaudeMcpRestrictions::default()));
                 drop(readings);
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
@@ -396,19 +410,40 @@ impl LiveClaudeSession {
     /// the process's leg; the refresh of a live leg calls it too. A process whose spawn was bound
     /// to no sink, or whose leg ended, is not asked; a refused or unanswered read is recorded and
     /// changes no reading.
-    pub(crate) async fn read_mcp_status(&self) {
+    pub(crate) async fn read_mcp_status(&self) -> McpServerStatusIngestResult {
         let Some(sink) = self.spawn_bound_legs.on_mcp_server_status.as_ref() else {
-            return;
+            return McpServerStatusIngestResult::default();
         };
         let refresh = Arc::clone(&lock(&self.mcp_server_readings).refresh);
         let _turn = refresh.lock().await;
         let declarations = {
             let readings = lock(&self.mcp_server_readings);
             if readings.is_ended {
-                return;
+                return McpServerStatusIngestResult::default();
             }
             Arc::clone(&readings.declarations)
         };
+        let Some((reply, mut read)) = self.native_mcp_status(None).await else {
+            return McpServerStatusIngestResult::default();
+        };
+        // A switch needs this request's own answer, never the previous display row.
+        // Only confirmed settings may replace bindings, tools and approvals.
+        if declarations.is_some() {
+            self.update_mcp_routes(&reply, sink, &mut read, &declarations)
+                .await;
+            self.report_mcp_servers(&read, "mcp_status", Some(&declarations));
+        }
+        if lock(&self.mcp_server_readings).is_current(&declarations) {
+            read
+        } else {
+            McpServerStatusIngestResult::default()
+        }
+    }
+
+    async fn native_mcp_status(
+        &self,
+        selected: Option<&BTreeSet<&str>>,
+    ) -> Option<(ClaudeMcpStatusReply, McpServerStatusIngestResult)> {
         let answer = match self
             .channel
             .send_control_request(ClaudeControlRequest::McpStatus {})
@@ -422,18 +457,20 @@ impl LiveClaudeSession {
                     "the MCP server status read",
                     &error,
                 );
-                return;
+                return None;
             }
         };
         let mut reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
         if let Some(rows) = &mut reply.servers {
-            rows.0.retain(|row| !row.is_sdk());
+            rows.0.retain(|row| {
+                !row.is_sdk()
+                    && selected.is_none_or(|names| {
+                        row.name.as_deref().is_some_and(|name| names.contains(name))
+                    })
+            });
         }
-        if let Some(mut read) = normalize_claude_mcp_status_reply(&reply) {
-            self.update_mcp_routes(&reply, sink, &mut read, &declarations)
-                .await;
-            self.report_mcp_servers(&read, "mcp_status");
-        }
+        let read = normalize_claude_mcp_status_reply(&reply)?;
+        Some((reply, read))
     }
 
     /// Ends the process's leg on its status sink, once, as the process ends; a read answered

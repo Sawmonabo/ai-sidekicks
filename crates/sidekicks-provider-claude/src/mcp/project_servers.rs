@@ -19,7 +19,7 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::mcp_server::project_servers::{
     ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
-use sidekicks_provider::driver::mcp_server::status::SessionSwitchOffs;
+use sidekicks_provider::driver::mcp_server::status::{McpServerReading, SessionSwitchOffs};
 use sidekicks_provider::wsl::{GuestHome, prepare_home};
 use sidekicks_std::keyed_lock::KeyedLock;
 
@@ -448,13 +448,18 @@ async fn switch_live_process(
             enabled,
         })
         .await;
-    live.read_mcp_status().await;
-    let is_switched = live.reported_tool_servers().is_some_and(|servers| {
-        servers
-            .iter()
-            .any(|server| server.server_name == *server_name && server.status.is_some() == enabled)
-    });
-    if is_switched {
+    let read = live.read_mcp_status().await;
+    let mut rows = read
+        .emissions
+        .iter()
+        .filter(|row| row.server_name == *server_name);
+    // The connection itself can fail even though the switch took effect.
+    let switched = match rows.next().map(|row| row.reading) {
+        None | Some(McpServerReading::Observed(McpServerStatus::Unknown)) => false,
+        Some(McpServerReading::SwitchedOff) => !enabled,
+        Some(McpServerReading::Observed(_)) => enabled,
+    };
+    if switched && rows.next().is_none() {
         return Ok(());
     }
     let error = answer.err();

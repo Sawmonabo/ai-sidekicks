@@ -269,7 +269,13 @@ pub(crate) fn scripted_live_session(
         task_ended: SetOnce::new(),
         served_bindings: Mutex::default(),
         messaging_socket: None,
-        mcp_server_readings: Mutex::default(),
+        mcp_server_readings: Mutex::new(
+            crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
+                Vec::new(),
+                Default::default(),
+                Arc::default(),
+            ),
+        ),
         is_self_started_turn_interrupted: AtomicBool::new(false),
     }
 }
