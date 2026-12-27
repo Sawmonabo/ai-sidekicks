@@ -138,7 +138,7 @@ impl StagedAttachmentStore {
         };
         pipeline
             .store(Some(covered.spool), manifest, |manifest| async {
-                let mut write = published_manifest_write(manifest);
+                let mut write = published_manifest_write(manifest, None);
                 let now = &write.manifest.created_at;
                 write.statements.push(WriteStatement {
                     sql: Cow::Borrowed(

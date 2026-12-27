@@ -215,6 +215,8 @@ CREATE TABLE workflow_runs (
                             CHECK(parent_step_json IS NULL OR json_valid(parent_step_json)),
   -- The run whose private folder this run uses. Finished children can outlive that record.
   folder_run_id             TEXT,
+  -- A chat's managed mount is held until purge, even after the chat becomes a project.
+  chat_mount_id             TEXT CHECK(chat_mount_id IS NULL OR folder_run_id IS NULL),
   -- A retry's predecessor. The start event's retriedMode preserves the original trigger
   -- and posting behavior. If absent, follow retained predecessors in the same session.
   -- NULL on other runs. Run ids are event-sourced, so no foreign key.

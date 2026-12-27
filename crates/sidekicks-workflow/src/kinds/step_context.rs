@@ -390,29 +390,28 @@ pub(crate) struct StepContextParts {
 }
 
 impl StepContext {
-    /// Registers the absolute path the step is about to write.
-    pub(crate) fn record_file_write(&self, path: &std::path::Path) {
-        self.file_writes.step_edit(self.step.workflow_run_id, path);
-        lock(&self.written_paths).push(path.to_owned());
+    /// Confirm the path for triggers and Review only after replacement succeeds.
+    pub(crate) fn begin_file_write(&self, path: PathBuf) -> impl FnOnce() + '_ {
+        let write = self.file_writes.step_edit(self.step.workflow_run_id, &path);
+        move || {
+            write.written();
+            lock(&self.written_paths).push(path);
+        }
     }
 
     /// Persists the step's paths in one write before reporting its outcome.
     pub(crate) async fn save_file_writes(&self) -> Result<(), PortError> {
         let paths = std::mem::take(&mut *lock(&self.written_paths));
-        if !paths.is_empty() {
-            self.file_writes
-                .save(
-                    &self.step.workflow_run_id.to_string(),
-                    Some(&self.step.node_id),
-                    &paths,
-                )
-                .await?;
+        if paths.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let run = self.step.workflow_run_id.to_string();
+        self.file_writes
+            .save(&run, Some(&self.step.node_id), &paths)
+            .await
     }
 
-    /// The context built from `parts`, its redaction masking each of its secrets before any record
-    /// the step makes.
+    /// Builds a context that masks secrets before the step writes any record.
     pub(crate) fn new(parts: StepContextParts) -> Self {
         let StepContextParts {
             file_writes,

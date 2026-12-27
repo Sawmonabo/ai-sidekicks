@@ -100,7 +100,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   ["workflow.secret.nameTaken" satisfies RefusalCode]: "This name is already in use here",
   ["workflow.secret.notFound" satisfies RefusalCode]: "Secret not found",
   ["workflow.secret.storeUnavailable" satisfies RefusalCode]: "Credential store unavailable",
-  [WORKFLOW_RUN_NOT_DELETABLE_CODE]: "Cancel this run first",
+  [WORKFLOW_RUN_NOT_DELETABLE_CODE]: "This run is still in use",
   [WORKFLOW_RUN_RESUME_NOT_PARKED_CODE]: "This run is not parked",
   [WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE]: "This run is waiting for an answer",
   [WORKFLOW_RUN_STILL_RUNNING_CODE]: "This run is still going",

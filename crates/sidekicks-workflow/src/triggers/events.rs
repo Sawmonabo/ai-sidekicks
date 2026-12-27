@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -15,6 +16,8 @@ use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowStartedBy, WorkflowTriggerKind,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
+use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -23,12 +26,10 @@ use tokio::sync::{Notify, watch};
 
 use super::{Armed, Definition, Source, TriggerServices, Worker, delivery::Occurrence};
 use crate::engine::ports::PortError;
+use crate::runs::ownership::workflow_owners_sql;
 
 const PAGE: usize = 32;
-const EVENTS: &[SessionEventType] = &[
-    SessionEventType::AgentRunCompleted,
-    SessionEventType::AgentRunInterrupted,
-    SessionEventType::AgentRunFailed,
+const OTHER_EVENTS: &[SessionEventType] = &[
     SessionEventType::ApprovalApproved,
     SessionEventType::ApprovalRejected,
     SessionEventType::ArtifactPublished,
@@ -39,40 +40,34 @@ const EVENTS: &[SessionEventType] = &[
 ];
 
 static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
-    let types = EVENTS
-        .iter()
-        .map(|kind| format!("'{}'", kind.as_str()))
-        .collect::<Vec<_>>()
-        .join(",");
+    let types = sql_list_of(OTHER_EVENTS.iter().map(|kind| kind.as_str()));
     format!(
         "SELECT rowid,session_id,sequence FROM session_events
-         WHERE rowid>?1 AND historical=0 AND type IN ({types})
-         ORDER BY rowid LIMIT {PAGE}"
+         WHERE rowid>?1 AND historical=0 AND type IN ({terminal}, {types})
+         ORDER BY rowid LIMIT {PAGE}",
+        terminal = *RUN_TERMINAL_EVENT_TYPES_SQL,
     )
 });
 
-// Read only eligible rows. In particular, no JSON join may inspect an unreadable payload.
+// Only the typed event's indexed owner can link an occurrence to a workflow.
 static EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let owners = workflow_owners_sql(
+        "SELECT rowid, session_id, COALESCE(workflow_run_id, run_id) FROM eligible",
+    );
     format!(
-        "WITH eligible AS MATERIALIZED (
+        "WITH RECURSIVE eligible AS MATERIALIZED (
             SELECT event.rowid,event.type,event.session_id,event.occurred_at,event.payload,
                    event.run_id,event.workflow_run_id
             FROM session_events event
             WHERE event.rowid IN (SELECT value FROM json_each(?1)) AND {readable}
-         )
+         ), {owners}
          SELECT event.rowid,event.type,event.session_id,event.occurred_at,event.payload,
                 source.id,source.chain_root_run_id,version.definition_id,
-                EXISTS (SELECT 1 FROM workflow_runs member
-                        WHERE member.chain_root_run_id=source.chain_root_run_id
-                        AND member.chain_from_error=1)
+                COALESCE(source.chain_from_error, 0)
             FROM eligible event
-            LEFT JOIN runs agent ON agent.run_id=event.run_id
-            LEFT JOIN approval_requests approval
-                ON approval.id=json_extract(event.payload,'$.approvalRequestId')
-            LEFT JOIN workflow_runs source ON source.id=COALESCE(event.workflow_run_id,
-                json_extract(event.payload,'$.workflowRunId'),
-                agent.parent_run_id,approval.workflow_run_id)
+            LEFT JOIN owners source ON source.origin=event.rowid
             LEFT JOIN workflow_versions version ON version.id=source.workflow_version_id
+            WHERE event.workflow_run_id IS NULL OR source.id IS NOT NULL
             ORDER BY event.rowid",
         readable = outside_skipped_ranges_sql("event")
     )
@@ -103,7 +98,8 @@ pub(super) fn attach(
         ) {
             chains.notify_one();
         }
-        if EVENTS.contains(&kind)
+        if RunStateEventType::try_from(kind).is_ok_and(|event| event.state().is_terminal())
+            || OTHER_EVENTS.contains(&kind)
             || matches!(
                 kind,
                 SessionEventType::WorkflowGateResolved | SessionEventType::WorkflowRunDeleted
@@ -233,7 +229,7 @@ impl Filter {
         let chain = match event.root {
             Some(chain_root_run_id) => WorkflowRunChainPlace::Joins {
                 chain_root_run_id,
-                is_from_error: self.errors,
+                is_from_error: self.errors || event.from_error,
             },
             None => WorkflowRunChainPlace::Starts {},
         };

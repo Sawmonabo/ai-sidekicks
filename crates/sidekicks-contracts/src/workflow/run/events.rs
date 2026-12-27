@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::id::ProviderId;
+use crate::repo::mount::RepoMountId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::integer::SafeInt;
@@ -108,7 +109,7 @@ workflow_run_event! {
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[garde(allow_unvalidated)]
-    #[garde(custom(|payload: &Self, (): &()| names_its_input_and_retried_run(payload)))]
+    #[garde(custom(|payload: &Self, (): &()| validate_start(payload)))]
     #[schemars(extend(
         "anyOf" = [
             { "required": ["inputRef"], "properties": { "inputRef": true } },
@@ -128,8 +129,16 @@ workflow_run_event! {
         },
         "else" = { "properties": { "retriedWorkflowRunId": false, "retriedMode": false } },
         "not" = {
-            "properties": { "pinData": true, "pinDataRef": true },
-            "required": ["pinData", "pinDataRef"]
+            "anyOf": [
+                {
+                    "properties": { "pinData": true, "pinDataRef": true },
+                    "required": ["pinData", "pinDataRef"]
+                },
+                {
+                    "properties": { "folderRunId": true, "chatMountId": true },
+                    "required": ["folderRunId", "chatMountId"]
+                }
+            ]
         },
     ))]
     pub struct WorkflowRunStartedPayload {
@@ -154,6 +163,14 @@ workflow_run_event! {
         )]
         #[schemars(with = "WorkflowRunId")]
         pub folder_run_id: Option<WorkflowRunId>,
+        /// The managed chat folder this run keeps if its session converts to a project.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RepoMountId")]
+        pub chat_mount_id: Option<RepoMountId>,
         /// The trigger node that started it.
         pub trigger: WorkflowRunTrigger,
         /// Its place in its chain.
@@ -231,10 +248,13 @@ workflow_run_event! {
     }
 }
 
-/// Refuses a started payload that leaves its trigger's input out unless it starts a node run or a
-/// retry, the runs that may reuse their trigger's step, one that names a retried run on a run that
-/// is no retry or none on a retry, and one that carries its pins both inline and stored.
-fn names_its_input_and_retried_run(payload: &WorkflowRunStartedPayload) -> garde::Result {
+/// Checks the folder owner, pin storage, trigger input and retry references together.
+fn validate_start(payload: &WorkflowRunStartedPayload) -> garde::Result {
+    if payload.folder_run_id.is_some() && payload.chat_mount_id.is_some() {
+        return Err(garde::Error::new(
+            "a run cannot use both a private folder and a managed chat folder",
+        ));
+    }
     if payload.pin_data.is_some() && payload.pin_data_ref.is_some() {
         return Err(garde::Error::new(
             "a run's start carries its pins inline or as a stored payload, never both",

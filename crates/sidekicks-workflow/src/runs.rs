@@ -11,6 +11,7 @@ pub mod deletion;
 pub mod files;
 pub mod gate_resolution;
 pub(crate) mod invalid_cursor;
+pub(crate) mod ownership;
 pub mod projection;
 pub mod record;
 pub(crate) mod spent_account;

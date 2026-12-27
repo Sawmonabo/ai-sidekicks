@@ -338,7 +338,7 @@ session_events! {
         = "session.providerStatus.reported" => optional,
     /// Emitted when an approval request is refused, and by whom.
     ApprovalRejected(ApprovalResolvedPayload) = "approval.rejected"
-        => held,
+        => held in held,
     /// Emitted when an ask ends unanswered and can no longer be answered.
     ApprovalCanceled(ApprovalCanceledPayload) = "approval.canceled"
         => held,
@@ -487,7 +487,7 @@ session_events! {
         => held,
     /// Emitted when an approval request is granted, and by whom.
     ApprovalApproved(ApprovalResolvedPayload) = "approval.approved"
-        => held,
+        => held in held,
     /// Emitted when the provider's own reviewer blocks an action.
     ApprovalReviewerDenied(ApprovalReviewerDeniedPayload) = "approval.reviewer.denied"
         => required,
@@ -531,9 +531,8 @@ session_events! {
         "repoMount.health.changed",
     /// Emitted when admission refuses an `agent.run.create`; no run or queue item is left.
     AgentRunRejected(AgentRunRejectedPayload) = "agent.run.rejected",
-    /// Emitted in the write of every artifact's manifest; its payload keeps members it does not
-    /// know.
-    ArtifactPublished(ArtifactPublicationPayload) = "artifact.published" => optional,
+    /// Emitted when a producer publishes an artifact, including a run claiming reserved inputs.
+    ArtifactPublished(ArtifactPublicationPayload) = "artifact.published" => optional in optional,
     /// Emitted when the provider refuses a turn, names a fallback model and asks to retry or edit.
     AgentRunRefusalChoiceRequested(AgentRunRefusalChoiceRequestedPayload) =
         "agent.run.refusalChoice.requested" => required,

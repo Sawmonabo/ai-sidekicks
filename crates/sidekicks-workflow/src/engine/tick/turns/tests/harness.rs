@@ -390,6 +390,7 @@ impl Harness {
         let creation = WorkflowRunCreation {
             parent_step: None,
             folder_run_id: None,
+            chat_mount_id: None,
             workflow_run_id: base.run_id,
             workflow_version_id: base.workflow_version_id,
             session_id: base.session_id,
@@ -410,6 +411,7 @@ impl Harness {
             &SessionEvent::WorkflowRunStarted(WorkflowRunStartedPayload {
                 parent_step: None,
                 folder_run_id: None,
+                chat_mount_id: None,
                 session_id: base.session_id,
                 workflow_run_id: base.run_id,
                 definition_id: base.workflow_id,

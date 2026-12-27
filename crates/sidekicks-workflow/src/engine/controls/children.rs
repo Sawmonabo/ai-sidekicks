@@ -17,21 +17,15 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::{WorkflowRunControlError, WorkflowRunControls};
-use crate::runs::record::{finished_run_condition, parked_run_condition};
+use crate::runs::record::{
+    finished_run_condition, parked_run_condition, unfinished_descendants_sql,
+};
 
 static DESCENDANTS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH RECURSIVE family(id) AS (
-        SELECT ?1 UNION ALL
-        SELECT child.id FROM family
-          JOIN workflow_runs AS child ON child.parent_step_json IS NOT NULL
-            AND json_extract(child.parent_step_json, '$.workflowRunId') = family.id
-    )
-    SELECT run.id FROM family JOIN workflow_runs AS run ON run.id = family.id
-    WHERE run.id <> ?1 AND NOT {finished} AND (?2 = 0 OR {parked})
-    ORDER BY run.started_at, run.id",
-        finished = finished_run_condition("run"),
-        parked = parked_run_condition("run")
+        "{descendants} AND (?2 = 0 OR {parked}) ORDER BY member.started_at, member.id",
+        descendants = unfinished_descendants_sql("?1"),
+        parked = parked_run_condition("member")
     )
 });
 

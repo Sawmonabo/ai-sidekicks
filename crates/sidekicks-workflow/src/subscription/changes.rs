@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::runs::cost::ChargeSource;
 use serde_json::Value;
+use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::streaming::{STREAM_BEHIND_MAX_BYTES, STREAM_BEHIND_MAX_EVENTS};
 use sidekicks_contracts::session::id::SessionId;
@@ -156,6 +157,16 @@ impl Listener {
                     ChargeSource::Price(event.sequence),
                 ));
             }
+            return Ok(());
+        }
+        // Approvals and publications also name their producer, without changing a workflow row.
+        if !matches!(
+            kind.category(),
+            EventCategory::WorkflowLifecycle
+                | EventCategory::WorkflowPhaseLifecycle
+                | EventCategory::WorkflowParallelCoordination
+                | EventCategory::WorkflowGateResolution
+        ) {
             return Ok(());
         }
         let payload = envelope.payload();

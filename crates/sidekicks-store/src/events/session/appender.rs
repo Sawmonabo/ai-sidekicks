@@ -311,8 +311,13 @@ impl SessionEventDraft {
         event: &SessionEvent,
     ) -> Result<Self, SessionEventDraftError> {
         let mut draft = Self::checked(session_id, actor, event)?;
-        draft.historical = true;
+        draft.mark_historical();
         Ok(draft)
+    }
+
+    /// Keeps imported history visible without treating it as a new occurrence.
+    pub fn mark_historical(&mut self) {
+        self.historical = true;
     }
 
     fn checked(

@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::repo::mount::WorkspaceId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
-use crate::wire::Never;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::text::{NonEmptyText, branded_text};
+use crate::wire::{Never, True};
 use crate::workflow::definition::document::{WorkflowDefinitionId, WorkflowVersionId};
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::records::WorkflowLiveStep;
@@ -168,6 +168,14 @@ macro_rules! workflow_run_summary {
             pub cost: Option<WorkflowCost>,
             /// The Keep mark the row shows.
             pub keep: bool,
+            /// A finished run cannot be deleted yet because another run still needs it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "True")]
+            pub is_needed_by_another_run: Option<True>,
             /// The run's own summary line, which a `Write a summary` step writes; absent until one
             /// does.
             #[serde(

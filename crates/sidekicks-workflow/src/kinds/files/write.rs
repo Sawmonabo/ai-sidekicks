@@ -89,6 +89,7 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
         Contents::Text(rendered(body))
     };
     let target = destination.target.clone();
+    let written = context.begin_file_write(target.clone());
     if let Some(mut stream) = guest.take() {
         tokio::select! {
             () = context.cancel.cancelled() => return Err(failed("The write was canceled.")),
@@ -108,7 +109,7 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
             .await
             .map_err(failed)?;
     }
-    context.record_file_write(&target);
+    written();
     if !item.json.0.is_object() {
         item.json.0 = json!({"data": item.json.0.take()});
     }
@@ -234,7 +235,7 @@ fn replace(
         }
         Ok(())
     };
-    replace_regular_file_while(
+    let replaced = replace_regular_file_while(
         root,
         relative,
         ReplacementMode::Create(0o644),
@@ -252,6 +253,9 @@ fn replace(
             check()?;
             Ok(RegularFileChange::Replace)
         },
-    )
-    .map(drop)
+    )?;
+    if !replaced {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(())
 }

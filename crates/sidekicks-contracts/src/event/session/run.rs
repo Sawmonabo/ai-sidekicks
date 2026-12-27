@@ -95,13 +95,13 @@ pub(super) fn session_tool_run(update: &SessionToolUpdate) -> Option<EventRun> {
 /// One arm of [`SessionEvent::workflow_run_id`]: the pattern that binds the payload where its
 /// workflow run is read, then the run read from it, as the arm's `in` rule in the registration
 /// table says: `workflow_run` for a `workflowRunId`, `workflow_run(function)` for a payload union,
-/// `none` for a workflow event no workflow run of its session owns, and no rule for an event of
-/// another category.
+/// `optional` for an optional workflow id, `held` for an approval holder and `none` or no rule
+/// when no workflow run owns the event.
 macro_rules! event_workflow_run {
     (@binding $payload:ident $(none)?) => {
         _
     };
-    (@binding $payload:ident workflow_run $(($read:ident))?) => {
+    (@binding $payload:ident $rule:ident $(($read:ident))?) => {
         $payload
     };
     ($payload:ident $(none)?) => {
@@ -112,6 +112,17 @@ macro_rules! event_workflow_run {
     };
     ($payload:ident workflow_run($read:ident)) => {
         Some($read($payload))
+    };
+    ($payload:ident optional) => {
+        $payload.workflow_run_id
+    };
+    ($payload:ident held) => {
+        match &$payload.holder {
+            $crate::approval::holder::ApprovalHolder::Wait {
+                workflow_run_id, ..
+            } => Some(*workflow_run_id),
+            $crate::approval::holder::ApprovalHolder::Run { .. } => None,
+        }
     };
 }
 

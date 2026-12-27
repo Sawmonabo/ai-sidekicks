@@ -1,11 +1,7 @@
-//! Writes one published artifact's manifest and then its payload reference, in the write that
-//! appends its `artifact.published`, behind checks that its session still exists and that its run,
-//! when it names one, is one of the session's, so a purge cannot land between the checks and the
-//! rows and an acknowledged artifact is never without its event. The manifest goes first because
-//! the reference names it. Every producer of artifacts writes through here, and its write runs
-//! inside the store's exclusion for the payload's key. The same checks run before a producer spools
-//! anything, so a payload for a session or run that is not there is refused before it costs a
-//! write.
+//! Checks the session and producer in the write that stores the manifest and its payload
+//! reference, under the store's exclusion for the payload key. A reserved workflow input
+//! publishes with the run start that claims it. All other producers append the publication
+//! in the manifest write. The manifest goes first because the reference names it.
 //!
 //! A chat's file or folder is one group of manifests per path of its chat folder, whichever chat
 //! holding the folder wrote it, each write a new manifest whose version number is the group's next,
@@ -35,6 +31,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_platforms::WallClock;
@@ -173,10 +170,33 @@ pub(crate) struct PublishedManifestWrite {
 
 /// The write of `manifest`'s row and its payload reference with its `artifact.published`, for a
 /// producer that appends them in its own event's write.
-pub(crate) fn published_manifest_write(mut manifest: PublishedManifest) -> PublishedManifestWrite {
+pub(crate) fn published_manifest_write(
+    mut manifest: PublishedManifest,
+    workflow_run_id: Option<WorkflowRunId>,
+) -> PublishedManifestWrite {
     let mut statements = vec![session_exists_statement(&manifest.session_id)];
     if let Some(run_id) = &manifest.run_id {
         statements.push(run_in_session_statement(&manifest.session_id, run_id));
+    }
+    if let Some(owner) = workflow_run_id {
+        // A start reserves its exact inputs before the run exists. Every other publication
+        // needs a live owner in this session, even after a long spool.
+        statements.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "SELECT 1 WHERE EXISTS (
+                    SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2
+                 ) OR EXISTS (
+                    SELECT 1 FROM workflow_payload_reservations
+                     WHERE workflow_run_id = ?1 AND session_id = ?2 AND artifact_id = ?3
+                 )",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                owner.to_string().into(),
+                manifest.session_id.to_string().into(),
+                manifest.artifact_id.to_string().into(),
+            ]),
+            expected_row_count: Some(1),
+        });
     }
     let preview = manifest.preview.take();
     let manifest = append_manifest_rows(&mut statements, manifest, None);
@@ -211,6 +231,7 @@ pub(crate) fn published_manifest_write(mut manifest: PublishedManifest) -> Publi
             session_id: manifest.session_id,
             artifact_id: Some(manifest.id),
             run_id: manifest.run_id,
+            workflow_run_id,
             diff_artifact_id: None,
             rest: serde_json::Map::new(),
         }),
@@ -527,23 +548,26 @@ mod tests {
         let clock = WallClockTimer::new().expect("the test arms a wall clock");
 
         let checked = check_artifact_owner(&store.reads, store.session_id, Some(run_id)).await;
-        let written = published_manifest_write(PublishedManifest {
-            artifact_id: mint_artifact_id(),
-            session_id: store.session_id,
-            run_id: Some(run_id),
-            created_by: None,
-            client_idempotency_key: None,
-            artifact_type: ArtifactType::WorkflowOutput,
-            content_hash: ContentHash::of_sha256(&[0; 32]),
-            size_bytes: SafeInt::ZERO,
-            media_type: "text/plain".to_owned(),
-            natural_size: None,
-            preview: None,
-            metadata: JsonRecord::new(BTreeMap::new()).expect("an empty record"),
-            workspace_path: None,
-            plan_id: None,
-            created_at: manifest_created_at(&clock),
-        })
+        let written = published_manifest_write(
+            PublishedManifest {
+                artifact_id: mint_artifact_id(),
+                session_id: store.session_id,
+                run_id: Some(run_id),
+                created_by: None,
+                client_idempotency_key: None,
+                artifact_type: ArtifactType::WorkflowOutput,
+                content_hash: ContentHash::of_sha256(&[0; 32]),
+                size_bytes: SafeInt::ZERO,
+                media_type: "text/plain".to_owned(),
+                natural_size: None,
+                preview: None,
+                metadata: JsonRecord::new(BTreeMap::new()).expect("an empty record"),
+                workspace_path: None,
+                plan_id: None,
+                created_at: manifest_created_at(&clock),
+            },
+            None,
+        )
         .append(&store.appender, None)
         .await;
 

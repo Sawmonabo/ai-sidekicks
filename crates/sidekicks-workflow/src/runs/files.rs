@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use rusqlite::{Connection, params};
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::git::local::DiffFileStep;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
@@ -18,27 +18,29 @@ use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::engine::ports::PortError;
+use crate::runs::ownership::workflow_owners_sql;
+use crate::runs::record::queued_steps_sql;
 
 // A nested helper's opening belongs to its immediate parent. Only the outermost agent has
 // a workflow step in its queued event. A non-workflow edit inserts no rows.
-const STORE: &str = "WITH RECURSIVE owners(id, child) AS (
-    SELECT @writer, NULL
-    UNION ALL
-    SELECT agent.parent_run_id, agent.run_id FROM owners
-      JOIN runs AS agent ON agent.run_id = owners.id WHERE agent.parent_run_id IS NOT NULL
-  ), step AS MATERIALIZED (
-    SELECT run.id, run.workflow_version_id, COALESCE(@node, (
-        SELECT json_extract(queued.payload, '$.workflow.step.nodeId')
-          FROM session_events AS queued
-         WHERE queued.session_id = run.session_id AND queued.run_id = owners.child
-           AND queued.type = @queued LIMIT 1
-    )) AS node_id FROM owners JOIN workflow_runs AS run ON run.id = owners.id
+static STORE: LazyLock<String> = LazyLock::new(|| {
+    let owners = workflow_owners_sql("SELECT @writer, NULL, @writer");
+    format!(
+        "WITH RECURSIVE {owners}, step AS MATERIALIZED (
+    SELECT owners.id, owners.workflow_version_id, COALESCE(@node, (
+        SELECT node_id FROM ({openings}) AS queued
+         WHERE queued.session_id = owners.session_id AND queued.run_id = owners.child
+           AND queued.workflow_run_id = owners.id LIMIT 1
+    )) AS node_id FROM owners
   )
   INSERT INTO workflow_step_files (workflow_run_id, workflow_version_id, node_id, changed_at, path)
     SELECT step.id, step.workflow_version_id, step.node_id, @at, path.value
       FROM step, json_each(@paths) AS path WHERE step.node_id IS NOT NULL
   ON CONFLICT(workflow_run_id, path, changed_at) DO UPDATE SET
-    workflow_version_id = excluded.workflow_version_id, node_id = excluded.node_id";
+    workflow_version_id = excluded.workflow_version_id, node_id = excluded.node_id",
+        openings = queued_steps_sql(),
+    )
+});
 
 /// Records one batch while the writer's step is on the run's current version.
 pub(crate) async fn record_step_files(
@@ -51,11 +53,10 @@ pub(crate) async fn record_step_files(
         return Ok(());
     }
     let statement = WriteStatement {
-        sql: Cow::Borrowed(STORE),
+        sql: Cow::Borrowed(STORE.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@writer", run),
             nullable_text_binding("@node", node.map(WorkflowNodeId::as_str)),
-            text_binding("@queued", SessionEventType::AgentRunQueued.as_str()),
             text_binding("@at", WireInstant::now().as_str()),
             text_binding("@paths", &serde_json::to_string(paths)?),
         ]),

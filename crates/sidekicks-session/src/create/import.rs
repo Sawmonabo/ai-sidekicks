@@ -308,6 +308,19 @@ impl ImportedLead<'_> {
         turn: ImportedTurn,
         appends: &mut Vec<Append>,
     ) -> Result<(), SessionEventDraftError> {
+        let first = appends.len();
+        self.append_history(turn, appends)?;
+        for (draft, _) in &mut appends[first..] {
+            draft.mark_historical();
+        }
+        Ok(())
+    }
+
+    fn append_history(
+        &self,
+        turn: ImportedTurn,
+        appends: &mut Vec<Append>,
+    ) -> Result<(), SessionEventDraftError> {
         let session_id = self.session_id;
         let run_id = turn.run_id;
         if !turn.rows.is_empty()

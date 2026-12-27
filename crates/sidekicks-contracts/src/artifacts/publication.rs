@@ -16,6 +16,7 @@ use crate::wire::attachment::Bytes;
 use crate::wire::id::ClientUuid;
 use crate::wire::record::{JsonRecord, prototype_free, prototype_free_names};
 use crate::wire::text::NonEmptyText;
+use crate::workflow::run::id::WorkflowRunId;
 
 /// Publishes one artifact in a single call. The daemon hashes the payload's bytes, so the digest
 /// and size are never the caller's to declare, and it reads the recorded type from the bytes. A
@@ -90,6 +91,14 @@ pub struct ArtifactPublicationPayload {
     )]
     #[schemars(with = "RunId")]
     pub run_id: Option<RunId>,
+    /// The publishing workflow, including a run reusing another run's output.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowRunId")]
+    pub workflow_run_id: Option<WorkflowRunId>,
     /// The diff artifact that came with it.
     #[serde(
         default,

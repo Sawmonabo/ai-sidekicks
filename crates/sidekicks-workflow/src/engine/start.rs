@@ -51,9 +51,7 @@ use sidekicks_workspace::project::records::{AttachedProjectRoot, session_project
 use sidekicks_workspace::run_setup_gates::execution_root::context::{
     RunContextBinding, SessionRunBinder, context_statement, context_write_refusal,
 };
-use sidekicks_workspace::working_folder::{
-    SessionWorkingFolder, read_mount_environment_rows, read_project_environment_rows,
-};
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_mount_environment_rows};
 use tokio_util::sync::CancellationToken;
 
 use crate::definitions::kept_values::WorkflowKeptValueStore;
@@ -522,7 +520,6 @@ impl WorkflowRunStarter {
         binding: Option<&RunContextBinding>,
         chain: &WorkflowRunChainPlace,
     ) -> Result<ScopeReads, WorkflowRunStartError> {
-        let session = checked.session.clone();
         let bound_mount = binding.map(RunContextBinding::repo_mount_id);
         let chain_root_run_id = match chain {
             WorkflowRunChainPlace::Joins {
@@ -533,11 +530,13 @@ impl WorkflowRunStarter {
         let (environment_rows, project, chain_root) = self
             .pool
             .read(ReadLength::Short, move |connection| {
-                let environment_rows = match bound_mount {
-                    Some(repo_mount_id) => read_mount_environment_rows(connection, repo_mount_id)?,
-                    None => read_project_environment_rows(connection, &session)?,
+                let (environment_rows, project) = match bound_mount {
+                    Some(repo_mount_id) => (
+                        read_mount_environment_rows(connection, repo_mount_id)?,
+                        read_session_project(connection, &session_id)?,
+                    ),
+                    None => (Vec::new(), None),
                 };
-                let project = read_session_project(connection, &session_id)?;
                 let chain_root = match chain_root_run_id {
                     Some(root) => Some(
                         read_chain_question(connection, &root)?
@@ -628,6 +627,7 @@ impl WorkflowRunStarter {
             started_by: started_by.clone(),
             parent_step: parent_step.clone(),
             folder_run_id,
+            chat_mount_id: prepared.chat_mount_id,
             chain: chain.clone(),
             execution_context: prepared
                 .binding
@@ -651,6 +651,7 @@ impl WorkflowRunStarter {
                 started_by,
                 parent_step,
                 folder_run_id,
+                chat_mount_id: prepared.chat_mount_id,
                 trigger: checked.trigger_node.clone(),
                 chain: chain.clone(),
                 provider: checked.provider.clone(),
@@ -705,6 +706,7 @@ impl WorkflowRunStarter {
             linkage.transactional_prelude.extend(fire.statements);
             linkage.preceding_events.push(fire.event);
         }
+        linkage.preceding_events.extend(stored.take_publications());
         // A joining run's count on its chain's first run is that first run's session's event, so
         // a rebuild of that session counts it; it shares the run's write and its instant.
         let joined = match (&chain, scope_reads.chain_root_session) {
@@ -781,8 +783,6 @@ impl WorkflowRunStarter {
                     kept_values: Arc::from(scope_reads.kept_values),
                     project: if let Some(call) = caller {
                         call.project
-                    } else if folder_run_id.is_some() {
-                        None
                     } else {
                         project_id.or(scope_reads.project)
                     },

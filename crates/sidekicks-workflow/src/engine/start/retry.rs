@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowVersionId};
@@ -27,6 +28,7 @@ use sidekicks_contracts::workflow::run::trigger::{
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_held_chat_folder};
 
 use super::pins::read_started_pins;
 use super::{
@@ -50,7 +52,7 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
        JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
       WHERE workspace.workflow_run_id = run.id),
     {pins}, {reference},
-    run.folder_run_id IS NOT NULL
+    run.folder_run_id IS NOT NULL, run.chat_mount_id
   FROM workflow_runs AS run
   WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
@@ -124,6 +126,7 @@ struct SourceRun {
     pin_data_ref: Option<WorkflowPayloadRef>,
     latest_step_status: Option<WorkflowStepStatus>,
     own_folder: bool,
+    chat_folder: Option<SessionWorkingFolder>,
 }
 
 impl WorkflowRunStarter {
@@ -180,7 +183,9 @@ impl WorkflowRunStarter {
             chain: WorkflowRunChainPlace::Starts {},
             input: Some(input),
         };
-        let checked = self.check(&start, None, start.mode, None).await?;
+        let checked = self
+            .check(&start, None, start.mode, source.chat_folder)
+            .await?;
         let retried = (start.mode == WorkflowRunMode::Retry).then_some(RetriedRun {
             workflow_run_id,
             first_mode: source.first_mode,
@@ -241,7 +246,12 @@ impl WorkflowRunStarter {
         // A retry honors the pins its source run's start event stores, whatever its workflow pins
         // now, as the reload of a run does.
         let mut checked = self
-            .check(&start, None, WorkflowRunMode::Retry, None)
+            .check(
+                &start,
+                None,
+                WorkflowRunMode::Retry,
+                source.chat_folder.take(),
+            )
             .await?;
         let pin_data = read_started_pins(
             &*self.payloads,
@@ -310,10 +320,15 @@ fn read_source_run(
     let run_text = run_id.text();
     let source = connection
         .prepare_cached(SOURCE_RUN_SQL.as_str())?
-        .query_row(named_params! { "@run_id": run_text.as_str() }, |row| {
+        .query_map(named_params! { "@run_id": run_text.as_str() }, |row| {
+            let session_id = text_column(row, 1, |text| SessionId::new(&text))?;
+            let chat_folder = optional_text_column(row, 9, |text| RepoMountId::new(&text))?
+                .map(|mount| read_held_chat_folder(connection, &session_id, mount))
+                .transpose()?;
             Ok(SourceRun {
                 workflow_version_id: text_column(row, 0, |text| WorkflowVersionId::new(&text))?,
-                session_id: text_column(row, 1, |text| SessionId::new(&text))?,
+                session_id,
+                chat_folder,
                 status: text_column(row, 2, closed_word)?,
                 trigger: text_column(row, 3, |text| serde_json::from_str(&text))?,
                 first_mode: optional_text_column(row, 4, closed_word)?,
@@ -323,8 +338,9 @@ fn read_source_run(
                 latest_step_status: None,
                 own_folder: row.get(8)?,
             })
-        })
-        .optional()?;
+        })?
+        .next()
+        .transpose()?;
     let Some(mut source) = source else {
         return Ok(None);
     };

@@ -32,9 +32,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::stored_column::{
     optional_text_column, text_column, unsigned_integer_column,
 };
-use sidekicks_workspace::working_folder::{
-    read_mount_environment_rows, read_project_environment_rows, read_working_folder,
-};
+use sidekicks_workspace::working_folder::read_mount_environment_rows;
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
@@ -169,10 +167,9 @@ impl PreviewSource {
         id: WorkflowDefinitionId,
         node: &WorkflowNodeId,
     ) -> Result<Option<Self>, PortError> {
-        let Some((run_id, trigger, mount, own_folder, execution_index)) = connection
+        let Some((run_id, trigger, mount, execution_index)) = connection
             .query_row(
-                "SELECT run.id, run.trigger_json, workspace.repo_mount_id,
-                run.folder_run_id IS NOT NULL, step.execution_index
+                "SELECT run.id, run.trigger_json, workspace.repo_mount_id, step.execution_index
              FROM workflow_versions AS version
              JOIN workflow_runs AS run ON run.workflow_version_id = version.id
              JOIN workflow_steps AS step ON step.workflow_run_id = run.id
@@ -193,8 +190,7 @@ impl PreviewSource {
                         text_column(row, 0, |text| WorkflowRunId::new(&text))?,
                         text_column(row, 1, |text| serde_json::from_str(&text))?,
                         optional_text_column(row, 2, |text| RepoMountId::new(&text))?,
-                        row.get::<_, bool>(3)?,
-                        unsigned_integer_column(row, 4)?,
+                        unsigned_integer_column(row, 3)?,
                     ))
                 },
             )
@@ -224,11 +220,7 @@ impl PreviewSource {
         let session = &run.run.session_id;
         let environment_rows = match mount {
             Some(mount) => read_mount_environment_rows(connection, mount)?,
-            None if own_folder => Vec::new(),
-            None => read_project_environment_rows(
-                connection,
-                &read_working_folder(connection, session)?,
-            )?,
+            None => Vec::new(),
         };
         let variables = read_run_events(connection, session, &[run_id])?
             .into_values()

@@ -24,6 +24,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, returned_text, safe_int_column, text_column, unsigned_integer_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_workflow::engine::ports::artifacts::{
     ArtifactStream, RunPayloadCleanup, StepArtifact, StepPayloadSource,
 };
@@ -233,16 +234,34 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         artifact_id: ArtifactId,
         source: StepPayloadSource,
         item_count: u64,
+        on_start: Option<&'call mut Vec<SessionEventDraft>>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
-            let publish = |manifest| {
-                published_manifest_write(manifest).append(&self.publisher.appender, None)
+            let owner = match &source {
+                StepPayloadSource::Bytes(_) => step.workflow_run_id,
+                StepPayloadSource::Reused { owner, .. } => *owner,
+            };
+            let publish = |manifest| async move {
+                let publication = published_manifest_write(manifest, Some(owner));
+                if let Some(events) = on_start {
+                    // An unaccepted start can still be refused or held. Its reservation guards
+                    // the bytes until the run commits or the start's cleanup removes them.
+                    self.writer.write(publication.statements).await?;
+                    events.push(
+                        publication
+                            .event
+                            .with_occurred_at(publication.manifest.created_at),
+                    );
+                } else {
+                    publication.append(&self.publisher.appender, None).await?;
+                }
+                Ok::<_, ArtifactError>(())
             };
             match source {
                 StepPayloadSource::Bytes(bytes) => {
                     let payload = step_payload(
                         session_id,
-                        step.workflow_run_id,
+                        owner,
                         step,
                         artifact_id,
                         bytes.into(),
@@ -255,7 +274,7 @@ impl StepPayloadArtifacts for WorkflowPayloads {
                 StepPayloadSource::Reused {
                     session_id: original_session,
                     artifact_id: original,
-                    owner,
+                    ..
                 } => {
                     let (hash, size, _) =
                         read_step_attachment(&self.publisher.reads, original_session, original)

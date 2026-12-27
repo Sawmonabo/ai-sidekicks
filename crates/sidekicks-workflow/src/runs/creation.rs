@@ -11,6 +11,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -36,12 +37,12 @@ static INSERT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         "INSERT INTO workflow_runs (
     id, workflow_version_id, session_id, provider, sandbox_background_browser, status, mode, trigger_json, node_run_json,
     parent_step_json, retried_run_id, started_by, chain_root_run_id, chain_from_error, chain_run_count,
-    chain_kept_going, kept, started_at, folder_run_id
+    chain_kept_going, kept, started_at, folder_run_id, chat_mount_id
   ) VALUES (
     @id, @workflow_version_id, @session_id, @provider, @sandbox_background_browser, '{new_run}', @mode, @trigger_json,
     @node_run_json, @parent_step_json, @retried_run_id, @started_by, @chain_root_run_id,
     @chain_from_error,
-    @chain_run_count, @chain_kept_going, 0, @started_at, @folder_run_id
+    @chain_run_count, @chain_kept_going, 0, @started_at, @folder_run_id, @chat_mount_id
   )"
     )
 });
@@ -57,7 +58,7 @@ static REBUILT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     status = excluded.status, mode = excluded.mode,
     trigger_json = excluded.trigger_json, node_run_json = excluded.node_run_json,
     parent_step_json = excluded.parent_step_json,
-    folder_run_id = excluded.folder_run_id,
+    folder_run_id = excluded.folder_run_id, chat_mount_id = excluded.chat_mount_id,
     retried_run_id = excluded.retried_run_id, started_by = excluded.started_by,
     started_at = excluded.started_at, finished_at = NULL, error_json = NULL, summary = NULL,
     chain_root_run_id = excluded.chain_root_run_id,
@@ -126,6 +127,8 @@ pub(crate) struct WorkflowRunCreation {
     pub(crate) parent_step: Option<WorkflowStepKey>,
     /// The run that owns the private working folder, if any.
     pub(crate) folder_run_id: Option<WorkflowRunId>,
+    /// The original chat mount, independent of the session's current shape.
+    pub(crate) chat_mount_id: Option<RepoMountId>,
     /// Its place in its chain.
     pub(crate) chain: WorkflowRunChainPlace,
     /// The guarded write of the run's execution context row, present only for a run that works in
@@ -337,6 +340,14 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
                     .as_ref()
                     .map(UuidText::as_str),
             ),
+            nullable_text_binding(
+                "@chat_mount_id",
+                creation
+                    .chat_mount_id
+                    .map(|id| id.text())
+                    .as_ref()
+                    .map(UuidText::as_str),
+            ),
             nullable_text_binding("@node_run_json", node_run_json.as_deref()),
             nullable_text_binding(
                 "@retried_run_id",
@@ -400,6 +411,7 @@ mod tests {
             started_by: WorkflowStartedBy::Schedule {},
             parent_step: None,
             folder_run_id: None,
+            chat_mount_id: None,
             chain,
             execution_context: None,
             provider: None,

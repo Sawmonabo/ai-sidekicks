@@ -145,6 +145,7 @@ pub(super) fn summary(entry: StoredWorkflowRunListEntry) -> Result<WorkflowRunSu
         wait_cause,
         resume_at,
         step_count,
+        needed_by_another_run,
         cost,
     } = entry;
     let duration = run
@@ -174,6 +175,7 @@ pub(super) fn summary(entry: StoredWorkflowRunListEntry) -> Result<WorkflowRunSu
                 started_by: run.started_by,
                 started_at: run.started_at,
                 step_count, cost, keep: run.keep, summary: run.summary,
+                is_needed_by_another_run: needed_by_another_run.then(Default::default),
                 duration_ms: $duration, live_step: $live, resume_at: $resume,
                 $(wait_cause: $cause,)?
             }

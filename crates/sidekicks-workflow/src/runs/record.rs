@@ -240,6 +240,23 @@ pub fn finished_run_condition(alias: &str) -> String {
     )
 }
 
+/// The unfinished descendants of the run identified by the SQL expression `root`.
+/// A caller that did not wait may already have finished. Walk through it, but only
+/// return the runs a cancel or resume can still reach.
+pub(crate) fn unfinished_descendants_sql(root: &str) -> String {
+    format!(
+        "WITH RECURSIVE family(id) AS (
+        SELECT {root} UNION
+        SELECT child.id FROM family
+          JOIN workflow_runs AS child ON child.parent_step_json IS NOT NULL
+            AND json_extract(child.parent_step_json, '$.workflowRunId') = family.id
+    )
+    SELECT member.id FROM family JOIN workflow_runs AS member ON member.id = family.id
+    WHERE member.id <> {root} AND NOT {finished}",
+        finished = finished_run_condition("member")
+    )
+}
+
 /// The SQL condition that holds while the question of the chain whose first run's id is the SQL
 /// expression `root` waits. A held trigger has no run or step until the question is approved.
 pub fn chain_question_waiting_condition(root: &str) -> String {

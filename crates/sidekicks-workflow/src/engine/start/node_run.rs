@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::events::{WorkflowNodeRun, WorkflowStartedReusedStep};
@@ -95,10 +96,7 @@ impl WorkflowRunStarter {
             node_run.scope,
         );
         let plan_trigger_id = trigger_id.clone();
-        let own_folder = start
-            .receipt
-            .as_ref()
-            .is_some_and(|receipt| receipt.own_folder);
+        let in_chat = checked.session.shape == SessionShape::Chat;
         let (mut plan, pins, trigger_steps) = self
             .pool
             .read(ReadLength::Short, move |connection| {
@@ -107,7 +105,7 @@ impl WorkflowRunStarter {
                 // Step data is reused only from runs that worked in this run's repository.
                 let project = match named_project {
                     Some(project) => Some(project),
-                    None if own_folder => None,
+                    None if in_chat => None,
                     None => read_session_project(connection, &session_id)?,
                 };
                 let project = project.as_ref();

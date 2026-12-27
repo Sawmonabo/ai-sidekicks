@@ -215,7 +215,7 @@ impl ArtifactPublishService {
                     media_type: request.media_type.as_str().to_owned(),
                     metadata: request.metadata.unwrap_or_else(empty_metadata),
                 },
-                |manifest| published_manifest_write(manifest).append(&self.appender, None),
+                |manifest| published_manifest_write(manifest, None).append(&self.appender, None),
             )
             .await?;
         Ok(ArtifactPublishResponse { manifest })

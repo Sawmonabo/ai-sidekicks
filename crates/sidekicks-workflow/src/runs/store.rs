@@ -209,7 +209,9 @@ static SUMMARY_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{origin}, (SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = run.id)
           AS step_count, {LIVE_STEP_COLUMNS}, live.wait_cause AS waiting_cause,
-          live.resume_at AS waiting_resume_at",
+          live.resume_at AS waiting_resume_at,
+          CASE WHEN run.finished_at IS NOT NULL THEN {needed} ELSE 0 END AS needed_by_another_run",
+        needed = crate::runs::deletion::NEEDED_BY_ANOTHER_RUN.as_str(),
         origin = CHAT_ORIGIN.as_str(),
     )
 });
@@ -324,6 +326,8 @@ pub(crate) struct StoredWorkflowRunListEntry {
     pub(crate) cost: Option<WorkflowCost>,
     /// How many steps it has.
     pub(crate) step_count: SafeInt<0>,
+    /// Another run still needs this finished record to resume or recover.
+    pub(crate) needed_by_another_run: bool,
     /// What the live step waits on.
     pub(crate) wait_cause: Option<WorkflowWaitCause>,
     /// When that step's account wait resumes itself, where one is armed.
@@ -782,6 +786,7 @@ fn list_entry_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkflowRunListE
         cost: None,
         live_step: live_step_from_row(row)?,
         step_count: safe_int_column(row, column(row, "step_count")?)?,
+        needed_by_another_run: row.get(column(row, "needed_by_another_run")?)?,
         wait_cause: optional_text_column(row, column(row, "waiting_cause")?, closed_word)?,
         resume_at: optional_text_column(
             row,

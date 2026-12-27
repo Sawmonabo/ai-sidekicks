@@ -64,7 +64,7 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE version.definition_id = @definition_id AND step.node_id = @node_id
     AND (step.status IN ({settled})
       OR (step.status = '{canceled}' AND step.cancellation_reason = '{merge}'))
-    AND CASE WHEN run.folder_run_id IS NULL THEN COALESCE(
+    AND CASE WHEN run.folder_run_id IS NULL AND run.chat_mount_id IS NULL THEN COALESCE(
       (SELECT mount.project_id FROM run_execution_contexts AS context
          JOIN workspaces AS workspace ON workspace.id = context.workspace_id
          JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id

@@ -75,8 +75,10 @@ export function retryAvailability(
   return isSuperseded ? { kind: "refused", reason: "Retry · this step has a later run" } : ALLOWED;
 }
 
-/** Only a run that has ended carries a duration and can be deleted. */
+/** A finished run can still hold a result or a link needed by another run. */
 export function deleteRunAvailability(run: WorkflowRunSummary): RunControlAvailability {
+  if (run.isNeededByAnotherRun)
+    return { kind: "refused", reason: "Another workflow run still needs this run." };
   return run.durationMs === undefined ? DELETE_REFUSED : ALLOWED;
 }
 

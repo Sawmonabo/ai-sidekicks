@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::mount::WorkspaceId;
+use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowTriggerNode, WorkflowVersionId,
@@ -45,7 +45,7 @@ const EXISTING_CHILD: &str = "SELECT id FROM workflow_runs
 const CHILD_START: &str = "SELECT version.id, parent.chain_root_run_id, parent.chain_from_error,
     mount.project_id, json_extract(version.definition_body, '$.trigger'), armed.config_hash,
     CASE WHEN workspace.workflow_run_id IS NULL THEN context.workspace_id END,
-    parent.folder_run_id
+    parent.folder_run_id, parent.chat_mount_id
   FROM workflow_runs AS parent
   JOIN workflow_definitions AS definition ON definition.id = ?2 AND definition.deleted_at IS NULL
   JOIN workflow_versions AS version ON version.definition_id = definition.id
@@ -68,6 +68,8 @@ pub(crate) struct ChildCall {
     pub(super) session_workspace: Option<WorkspaceId>,
     /// The private working folder's original owner through nested calls.
     pub(super) folder_run_id: Option<WorkflowRunId>,
+    /// The caller's managed chat, even after a conversion.
+    pub(super) chat_mount_id: Option<RepoMountId>,
     /// The repository of the parent's checkout, independent of the session's current one.
     pub(super) project: Option<ProjectId>,
     trigger_hash: String,
@@ -97,6 +99,8 @@ impl ChildCall {
                 AND parent.finished_at IS NULL AND step.finished_at IS NULL
                 AND step.execution_index = @execution_index AND step.attempt = @attempt
                 AND step.node_id = @node_id AND source.released_at IS NULL
+                AND parent.chat_mount_id IS child.chat_mount_id
+                AND parent.folder_run_id IS child.folder_run_id
                 AND original.repo_mount_id IS target.repo_mount_id
                 AND source.execution_root IS bound.execution_root
                 AND source.checkout_identity IS bound.checkout_identity"
@@ -254,32 +258,42 @@ fn read_child(
     {
         return Ok(Child::Existing(child));
     }
-    let (version, root, from_error, project, trigger, armed, session_workspace, folder_run_id) =
-        connection
-            .prepare_cached(CHILD_START)?
-            .query_row(
-                [
-                    parent_text.as_str(),
-                    workflow.text().as_str(),
-                    session_id.text().as_str(),
-                ],
-                |row| {
-                    Ok((
-                        text_column(row, 0, |text| WorkflowVersionId::new(&text))?,
-                        text_column(row, 1, |text| WorkflowRunId::new(&text))?,
-                        row.get(2)?,
-                        optional_text_column(row, 3, |text| ProjectId::new(&text))?,
-                        text_column(row, 4, |text| {
-                            serde_json::from_str::<WorkflowTriggerNode>(&text)
-                        })?,
-                        row.get::<_, Option<String>>(5)?,
-                        optional_text_column(row, 6, |text| WorkspaceId::new(&text))?,
-                        optional_text_column(row, 7, |text| WorkflowRunId::new(&text))?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or("The selected workflow is no longer available.")?;
+    let (
+        version,
+        root,
+        from_error,
+        project,
+        trigger,
+        armed,
+        session_workspace,
+        folder_run_id,
+        chat_mount_id,
+    ) = connection
+        .prepare_cached(CHILD_START)?
+        .query_row(
+            [
+                parent_text.as_str(),
+                workflow.text().as_str(),
+                session_id.text().as_str(),
+            ],
+            |row| {
+                Ok((
+                    text_column(row, 0, |text| WorkflowVersionId::new(&text))?,
+                    text_column(row, 1, |text| WorkflowRunId::new(&text))?,
+                    row.get(2)?,
+                    optional_text_column(row, 3, |text| ProjectId::new(&text))?,
+                    text_column(row, 4, |text| {
+                        serde_json::from_str::<WorkflowTriggerNode>(&text)
+                    })?,
+                    row.get::<_, Option<String>>(5)?,
+                    optional_text_column(row, 6, |text| WorkspaceId::new(&text))?,
+                    optional_text_column(row, 7, |text| WorkflowRunId::new(&text))?,
+                    optional_text_column(row, 8, |text| RepoMountId::new(&text))?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or("The selected workflow is no longer available.")?;
     let kind: WorkflowTriggerKind = closed_word(trigger.kind.0.as_str().to_owned())?;
     let trigger_hash = crate::triggers::trigger_config_hash(&trigger)?;
     if kind != WorkflowTriggerKind::SubWorkflow
@@ -324,6 +338,7 @@ fn read_child(
             folder,
             session_workspace,
             folder_run_id,
+            chat_mount_id,
             project,
             trigger_hash,
         })),

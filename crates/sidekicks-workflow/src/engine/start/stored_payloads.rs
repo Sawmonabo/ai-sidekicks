@@ -10,6 +10,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use crate::engine::payload_reservations::{
     ReservedPayloadError, forget_payloads, forget_run_statement, reserve_payload_ids,
@@ -27,6 +28,7 @@ pub(crate) struct StartPayloads<'start> {
     session_id: SessionId,
     workflow_run_id: WorkflowRunId,
     stored: Vec<ArtifactId>,
+    publications: Vec<SessionEventDraft>,
 }
 
 impl<'start> StartPayloads<'start> {
@@ -43,13 +45,14 @@ impl<'start> StartPayloads<'start> {
             session_id,
             workflow_run_id,
             stored: Vec::new(),
+            publications: Vec::new(),
         }
     }
 
     /// Give a replayed payload a reserved manifest owned by this run. Fails if the
     /// original is gone or the store cannot write the new reference.
     pub(crate) async fn reuse(
-        &self,
+        &mut self,
         session_id: SessionId,
         step: &WorkflowStepKey,
         original: ArtifactId,
@@ -67,6 +70,7 @@ impl<'start> StartPayloads<'start> {
                     owner: self.workflow_run_id,
                 },
                 item_count,
+                Some(&mut self.publications),
             )
             .await
             .map_err(StepPayloadWriteError::Artifact)
@@ -82,7 +86,14 @@ impl<'start> StartPayloads<'start> {
     ) -> Result<WorkflowPayloadRef, ReservedPayloadError> {
         let prepared = prepare_step_payload(items)?;
         self.reserve(prepared.artifact_id()).await?;
-        Ok(prepared.write(self.payloads, self.session_id, step).await?)
+        Ok(prepared
+            .write(
+                self.payloads,
+                self.session_id,
+                step,
+                Some(&mut self.publications),
+            )
+            .await?)
     }
 
     /// `bytes`, holding `item_count` entries, reserved under the start's run and then stored under
@@ -104,10 +115,16 @@ impl<'start> StartPayloads<'start> {
                 artifact_id,
                 StepPayloadSource::Bytes(bytes),
                 item_count,
+                Some(&mut self.publications),
             )
             .await
             .map_err(StepPayloadWriteError::Artifact)?;
         Ok(artifact_id)
+    }
+
+    /// Publish the reserved inputs only in the transaction that accepts their owner.
+    pub(crate) fn take_publications(&mut self) -> Vec<SessionEventDraft> {
+        std::mem::take(&mut self.publications)
     }
 
     /// The statement the run's own write deletes the run's reservations with, which leaves its

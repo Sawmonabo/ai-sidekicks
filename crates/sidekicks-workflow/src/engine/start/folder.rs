@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -32,6 +33,8 @@ pub(super) struct PreparedStart {
     pub(super) folder: RunFolder,
     /// Its binding in a workspace, where it works in a project's repository.
     pub(super) binding: Option<RunContextBinding>,
+    /// The managed mount held by this chat, independent of later conversion.
+    pub(super) chat_mount_id: Option<RepoMountId>,
     /// Still needed unless a new session worktree was reserved for this start.
     pub(super) cancel_before_queue: Option<AppendCancellation>,
 }
@@ -95,9 +98,22 @@ impl WorkflowRunStarter {
                 (None, SessionShape::Chat) => None,
             }
         };
+        let mut chat_mount_id = None;
         let folder = if let Some(binding) = &binding {
             RunFolder::Session(binding.execution_root().to_path_buf())
         } else if let Some(folder) = &checked.session.working_folder {
+            chat_mount_id = match &start.parent_step {
+                Some(call) => call.chat_mount_id,
+                None => Some(
+                    checked
+                        .session
+                        .repository
+                        .as_ref()
+                        .filter(|repository| !repository.is_project())
+                        .ok_or_else(super::check::placement_changed)?
+                        .repo_mount_id,
+                ),
+            };
             RunFolder::Session(folder.clone())
         } else {
             let folder = workflow_run_folder(
@@ -117,6 +133,7 @@ impl WorkflowRunStarter {
             started_at,
             folder,
             binding,
+            chat_mount_id,
             cancel_before_queue,
         })
     }

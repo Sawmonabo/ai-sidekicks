@@ -11,6 +11,7 @@ use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_store::events::session::appender::SessionEventDraft;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Notify;
 
@@ -160,6 +161,7 @@ impl StepPayloadArtifacts for KeptPayloads {
                 artifact_id,
                 StepPayloadSource::Bytes(bytes),
                 1,
+                None,
             )
             .await?;
             Ok(reference)
@@ -173,6 +175,7 @@ impl StepPayloadArtifacts for KeptPayloads {
         artifact_id: ArtifactId,
         source: StepPayloadSource,
         item_count: u64,
+        _on_start: Option<&'call mut Vec<SessionEventDraft>>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         let limit = *self.write_limit.lock().expect("the test's payloads lock");
         let hold = *self.hold_limit.lock().expect("the test's payloads lock");

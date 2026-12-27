@@ -157,7 +157,7 @@ impl PlansService {
                     mut statements,
                     event: published,
                     manifest,
-                } = published_manifest_write(manifest);
+                } = published_manifest_write(manifest, None);
                 statements.push(insert_plan_statement(&proposed, &created_at));
                 let take_statements = statements.len();
                 let event = SessionEventDraft::of_session(

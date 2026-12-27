@@ -1,7 +1,6 @@
 //! A step's file outputs use the same admission, private spools and store as uploads. A
 //! reference to an existing artifact skips the spool and acquires the same content lock.
 
-use std::borrow::Cow;
 use std::io::{self, Cursor};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +16,6 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_std::utf8_stream::Utf8Check;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
 use tokio::fs::File;
@@ -165,21 +163,8 @@ impl ArtifactPublishService {
         tokio::spawn(async move {
             let result = pipeline
                 .store(spool.clone(), manifest, |manifest| {
-                    let mut publication = published_manifest_write(manifest);
-                    if is_tab {
-                        // A deletion may have committed while the tab was being spooled.
-                        publication.statements.push(WriteStatement {
-                            sql: Cow::Borrowed(
-                                "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
-                            ),
-                            bindings: StatementBindings::Positional(vec![
-                                run_id.to_string().into(),
-                                session_id.to_string().into(),
-                            ]),
-                            expected_row_count: Some(1),
-                        });
-                    }
-                    publication.append(&appender, Some(cancel.clone().into()))
+                    published_manifest_write(manifest, Some(run_id))
+                        .append(&appender, Some(cancel.clone().into()))
                 })
                 .await;
             let result = match (spool, result) {

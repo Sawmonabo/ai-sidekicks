@@ -23,6 +23,7 @@ use sidekicks_contracts::workflow::run::step::record::{
     WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP, WorkflowPayloadRef, WorkflowStepKey,
 };
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use crate::engine::ports::artifacts::StepPayloadSource;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
@@ -127,7 +128,7 @@ pub(crate) async fn write_step_payload(
     items: &[WorkflowItem],
 ) -> Result<WorkflowPayloadRef, StepPayloadWriteError> {
     prepare_step_payload(items)?
-        .write(payloads, session_id, step)
+        .write(payloads, session_id, step, None)
         .await
 }
 
@@ -203,6 +204,7 @@ impl PreparedStepPayload {
         payloads: &dyn StepPayloadArtifacts,
         session_id: SessionId,
         step: &WorkflowStepKey,
+        on_start: Option<&mut Vec<SessionEventDraft>>,
     ) -> Result<WorkflowPayloadRef, StepPayloadWriteError> {
         if let (
             Some(bytes),
@@ -220,6 +222,7 @@ impl PreparedStepPayload {
                     *artifact_id,
                     StepPayloadSource::Bytes(bytes),
                     item_count.get(),
+                    on_start,
                 )
                 .await
                 .map_err(StepPayloadWriteError::Artifact)?;

@@ -34,7 +34,7 @@ impl RunTurnCommit {
         }
         let artifact_id = self.reserved_id().await?;
         let written = prepare_artifact_payload(artifact_id, items)?
-            .write(&*self.payloads, self.keys.session_id, step)
+            .write(&*self.payloads, self.keys.session_id, step, None)
             .await;
         if matches!(written, Err(StepPayloadWriteError::Artifact(_))) {
             self.keep_reservation(artifact_id);

@@ -37,6 +37,7 @@ const PROJECT_ENVIRONMENT_ROWS_SQL: &str = "SELECT project.environment_rows
 
 // The session's shape, the root of its newest workspace of its own whose state carries a live root,
 // the session's place, and that workspace's mount and its lineage while it is attached.
+// A recorded chat mount selects only the managed folder this session still holds.
 static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let probe_bearing_states = sql_list_of(
         WorkspaceState::VARIANTS
@@ -60,12 +61,16 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
       ON workspace.id = (SELECT id FROM workspaces
                           WHERE session_id = sessions.id AND fs_root IS NOT NULL
                             AND state IN ({probe_bearing_states})
+                            AND (?2 IS NULL OR repo_mount_id = ?2)
                             AND workflow_run_id IS NULL
                           ORDER BY created_at DESC, id DESC
                           LIMIT 1)
     LEFT JOIN repo_mounts AS mount
       ON mount.id = workspace.repo_mount_id AND mount.state = '{attached}'
-   WHERE sessions.id = ?"
+   WHERE sessions.id = ?1
+     AND (?2 IS NULL OR (mount.managed_session_id IS NOT NULL AND mount.place IS sessions.place
+       AND EXISTS (SELECT 1 FROM managed_folder_holds AS holder
+                   WHERE holder.session_id = sessions.id AND holder.repo_mount_id = mount.id)))"
     )
 });
 
@@ -154,39 +159,68 @@ pub fn read_working_folder(
     reader: &Connection,
     session_id: &SessionId,
 ) -> Result<SessionWorkingFolder, WorkingFolderReadError> {
-    reader
-        .prepare_cached(WORKING_FOLDER_SQL.as_str())?
-        .query_row([session_id.text().as_str()], |row| {
-            Ok(SessionWorkingFolder {
-                shape: text_column(row, 0, closed_word)?,
-                working_folder: row.get::<_, Option<String>>(1)?.map(PathBuf::from),
-                place: place_column(row, 2)?,
-                repository: match optional_text_column(row, 3, |text| RepoMountId::new(&text))? {
-                    Some(repo_mount_id) => Some(WorkingFolderRepository {
-                        repo_mount_id,
-                        project_id: optional_text_column(row, 13, |text| {
-                            sidekicks_contracts::project::ProjectId::new(&text)
-                        })?,
-                        repository_root: PathBuf::from(row.get::<_, String>(4)?),
-                        managed_session_id: optional_text_column(row, 5, |text| {
-                            SessionId::new(&text)
-                        })?,
-                        lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
-                        vcs_type: text_column(row, 7, closed_word)?,
-                        checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
-                        workspace_id: text_column(row, 9, |text| WorkspaceId::new(&text))?,
-                        workspace_updated_at: text_column(row, 10, WireInstant::try_from)?,
-                        common: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
-                        checkout_tree: optional_text_column(row, 12, |text| {
-                            WorktreeId::new(&text)
-                        })?,
-                    }),
-                    None => None,
-                },
-            })
-        })
+    read_folder(reader, session_id, None)
         .optional()?
         .ok_or_else(|| session_not_found(session_id).into())
+}
+
+/// Read the chat folder a run recorded, even after conversion to a project. Fails
+/// if this session no longer holds the named managed mount or its root is unavailable.
+pub fn read_held_chat_folder(
+    reader: &Connection,
+    session_id: &SessionId,
+    mount: RepoMountId,
+) -> rusqlite::Result<SessionWorkingFolder> {
+    let mut folder = read_folder(reader, session_id, Some(mount))?;
+    // The held folder retains the scope it had before conversion.
+    folder.shape = SessionShape::Chat;
+    Ok(folder)
+}
+
+fn read_folder(
+    reader: &Connection,
+    session_id: &SessionId,
+    chat_mount: Option<RepoMountId>,
+) -> rusqlite::Result<SessionWorkingFolder> {
+    let chat_mount = chat_mount.map(|mount| mount.text());
+    reader
+        .prepare_cached(WORKING_FOLDER_SQL.as_str())?
+        .query_row(
+            (
+                session_id.text().as_str(),
+                chat_mount.as_ref().map(|id| id.as_str()),
+            ),
+            |row| {
+                Ok(SessionWorkingFolder {
+                    shape: text_column(row, 0, closed_word)?,
+                    working_folder: row.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    place: place_column(row, 2)?,
+                    repository: match optional_text_column(row, 3, |text| RepoMountId::new(&text))?
+                    {
+                        Some(repo_mount_id) => Some(WorkingFolderRepository {
+                            repo_mount_id,
+                            project_id: optional_text_column(row, 13, |text| {
+                                sidekicks_contracts::project::ProjectId::new(&text)
+                            })?,
+                            repository_root: PathBuf::from(row.get::<_, String>(4)?),
+                            managed_session_id: optional_text_column(row, 5, |text| {
+                                SessionId::new(&text)
+                            })?,
+                            lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
+                            vcs_type: text_column(row, 7, closed_word)?,
+                            checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
+                            workspace_id: text_column(row, 9, |text| WorkspaceId::new(&text))?,
+                            workspace_updated_at: text_column(row, 10, WireInstant::try_from)?,
+                            common: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
+                            checkout_tree: optional_text_column(row, 12, |text| {
+                                WorktreeId::new(&text)
+                            })?,
+                        }),
+                        None => None,
+                    },
+                })
+            },
+        )
 }
 
 /// Why a project's environment rows could not be read.

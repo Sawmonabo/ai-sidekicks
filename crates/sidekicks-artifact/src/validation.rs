@@ -159,7 +159,7 @@ impl ArtifactPipeline {
                     .await??;
         }
         self.store(Some(payload.spool), manifest, |manifest| {
-            let mut write = published_manifest_write(manifest);
+            let mut write = published_manifest_write(manifest, None);
             write.statements.extend(staging);
             write.append(appender, cancel_before_queue)
         })

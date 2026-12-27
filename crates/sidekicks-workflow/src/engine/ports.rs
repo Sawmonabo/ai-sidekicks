@@ -49,6 +49,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::{
     WorkflowCost, WorkflowStepKey, WorkflowStepProcessExit,
 };
+use sidekicks_store::events::session::appender::SessionEventDraft;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -449,8 +450,7 @@ pub trait StepPayloadArtifacts: Send + Sync {
         run_id: WorkflowRunId,
     ) -> rusqlite::Result<Vec<WorkflowBinaryRef>>;
 
-    /// Gives a post's files their own references in the destination session. Write the returned
-    /// statements in the transaction that appends the post with those updated references.
+    /// Copies file references into the destination session in the transaction appending the post.
     fn post_files(
         &self,
         files: &mut [WorkflowBinaryRef],
@@ -472,9 +472,8 @@ pub trait StepPayloadArtifacts: Send + Sync {
         output: artifacts::StepArtifact,
     ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>>;
 
-    /// Stores `source`, a payload of `item_count` items from `step`, in `session_id` as
-    /// `artifact_id`, an id the caller minted, so a reservation can name it before the write.
-    /// Fails when the artifact cannot be written, with part of it possibly stored.
+    /// Stores the payload under its reserved id or fails with a possibly partial write.
+    /// A start collects publication events to commit with its run.
     fn write<'call>(
         &'call self,
         session_id: SessionId,
@@ -482,6 +481,7 @@ pub trait StepPayloadArtifacts: Send + Sync {
         artifact_id: ArtifactId,
         source: artifacts::StepPayloadSource,
         item_count: u64,
+        on_start: Option<&'call mut Vec<SessionEventDraft>>,
     ) -> BoxFuture<'call, Result<(), PortError>>;
 
     /// The bytes of `artifact_id`. Fails when the artifact cannot be read.
@@ -490,8 +490,7 @@ pub trait StepPayloadArtifacts: Send + Sync {
         artifact_id: &'call ArtifactId,
     ) -> BoxFuture<'call, Result<Vec<u8>, PortError>>;
 
-    /// Removes an unreferenced step payload, matching its original run when supplied.
-    /// Missing, retained or differently owned artifacts stay untouched. Fails on a store error.
+    /// Removes only unreferenced payloads matching any supplied owner. Fails on a store error.
     fn delete<'call>(
         &'call self,
         artifact_id: &'call ArtifactId,
@@ -780,6 +779,7 @@ impl StepPayloadArtifacts for RefusingPorts {
         _artifact_id: ArtifactId,
         _source: artifacts::StepPayloadSource,
         _item_count: u64,
+        _on_start: Option<&'call mut Vec<SessionEventDraft>>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }

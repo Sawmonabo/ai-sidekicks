@@ -56,6 +56,7 @@ pub(super) struct Watch {
     patterns: Vec<String>,
     deadline: watch::Receiver<Instant>,
     pending: BTreeMap<PathBuf, Observation>,
+    pending_slots: usize,
     batch: Batch,
 }
 
@@ -77,8 +78,8 @@ pub(super) struct Change {
 struct Observation {
     kind: Kind,
     writer: FileObservation,
-    // Each path occupies one place until coalesced or taken for comparison.
-    _slot: OwnedSemaphorePermit,
+    // A repeated path keeps another slot only when it adds a distinct writer.
+    slots: OwnedSemaphorePermit,
 }
 
 impl Watch {
@@ -171,7 +172,7 @@ impl Watch {
                             let observation = Observation {
                                 kind,
                                 writer,
-                                _slot: slot,
+                                slots: slot,
                             };
                             let change = Change {
                                 id,
@@ -214,20 +215,24 @@ impl Watch {
             patterns,
             deadline,
             pending: BTreeMap::new(),
+            pending_slots: 0,
             batch: Batch::Idle,
         })
     }
 
-    fn observe(&mut self, path: PathBuf, mut change: Observation) {
-        if change.kind == Kind::Change
-            && self
-                .pending
-                .get(&path)
-                .is_some_and(|event| event.kind == Kind::Add)
-        {
-            change.kind = Kind::Add;
+    fn observe(&mut self, path: PathBuf, change: Observation) {
+        if let Some(previous) = self.pending.get_mut(&path) {
+            if change.kind != Kind::Change || previous.kind != Kind::Add {
+                previous.kind = change.kind;
+            }
+            if !previous.writer.merge(change.writer) {
+                return;
+            }
+            previous.slots.merge(change.slots);
+        } else {
+            self.pending.insert(path, change);
         }
-        self.pending.insert(path, change);
+        self.pending_slots += 1;
     }
 }
 
@@ -361,7 +366,7 @@ impl Armed {
                     && self.definition.waiting.is_none()
                     && !watch.pending.is_empty()
                     // No accepted observation for this watch is still in the shared inbox.
-                    && watch.capacity.available_permits() + watch.pending.len() == PENDING_PATHS =>
+                    && watch.capacity.available_permits() + watch.pending_slots == PENDING_PATHS =>
             {
                 Some(*watch.deadline.borrow())
             }
@@ -420,6 +425,7 @@ impl Worker {
                 .is_some_and(|deadline| deadline <= now)
                 && let Source::Files(watch) = &mut armed.source
             {
+                watch.pending_slots = 0;
                 watch.batch = Batch::Comparing(tasks.spawn(compare(
                     armed.definition.id,
                     Arc::clone(&self.services.engine),

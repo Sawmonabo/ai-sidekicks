@@ -532,7 +532,7 @@ impl Prefix {
                     cause: None,
                 });
                 self.appends.push((
-                    SessionEventDraft::of_session(session_id, &event)?,
+                    SessionEventDraft::copied(session_id, None, &event)?,
                     SessionEventLinkage::default(),
                 ));
             }
@@ -556,7 +556,7 @@ impl Prefix {
                 &state_change_swap_of(&event).expect("a stopped run has a transition"),
             ));
             self.appends.push((
-                SessionEventDraft::of_session(session_id, &event)?,
+                SessionEventDraft::copied(session_id, None, &event)?,
                 SessionEventLinkage::default(),
             ));
         }

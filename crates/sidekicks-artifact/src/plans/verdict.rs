@@ -502,7 +502,7 @@ impl PlanVerdicts {
                     mut statements,
                     event,
                     manifest,
-                } = published_manifest_write(manifest);
+                } = published_manifest_write(manifest, None);
                 // Keep the session and run checks at their original indexes. Only a
                 // duplicate copy counts as success when its guard refuses the append.
                 let guard_index = statements.len();

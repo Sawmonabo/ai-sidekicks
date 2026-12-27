@@ -63,8 +63,8 @@ use crate::engine::ports::PortError;
 use crate::engine::ports::artifacts::RunPayloadCleanup;
 use crate::not_found::WorkflowNotFound;
 use crate::runs::record::{
-    GOING_RUN_STATUSES_SQL, RunProgress, StoredInstantBound, finished_run_condition,
-    parked_run_condition, read_run_progress, stored_instant_bound,
+    RunProgress, StoredInstantBound, chain_starts_held_condition, finished_run_condition,
+    parked_run_condition, read_run_progress, stored_instant_bound, unfinished_descendants_sql,
 };
 
 mod folders;
@@ -90,21 +90,34 @@ pub const WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY: usize = 4;
 /// writer longer while other sessions' writes wait.
 const RUNS_PER_DELETE_WRITE: usize = 100;
 
-// A run that is neither going nor parked. A chain's first run holds the chain's
-// count and its answer, which a later run of the chain needs while it is either, so the first run
-// is not deletable while one is. A private folder can also be in use by a child whose
-// caller did not wait for it, even when the folder owner joined a chain already in progress.
+/// A finished run can still own a chain question, a path to an active descendant,
+/// or the sole receipt and output a caller must rejoin after restart.
+pub(super) static NEEDED_BY_ANOTHER_RUN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(EXISTS (SELECT 1 FROM workflow_runs AS later
+    WHERE later.chain_root_run_id = run.id AND later.id <> run.id AND NOT {finished})
+  OR (run.chain_root_run_id = run.id AND {held})
+  OR EXISTS (SELECT 1 FROM workflow_runs AS borrower
+    WHERE borrower.folder_run_id = run.id AND borrower.finished_at IS NULL)
+  OR EXISTS ({descendants})
+  OR EXISTS (SELECT 1 FROM workflow_steps AS caller
+    WHERE run.parent_step_json IS NOT NULL
+      AND caller.workflow_run_id = json_extract(run.parent_step_json, '$.workflowRunId')
+      AND caller.node_id = json_extract(run.parent_step_json, '$.nodeId')
+      AND caller.attempt = json_extract(run.parent_step_json, '$.attempt')
+      AND caller.execution_index = json_extract(run.parent_step_json, '$.executionIndex')
+      AND caller.finished_at IS NULL))",
+        finished = finished_run_condition("later"),
+        held = chain_starts_held_condition("run.id"),
+        descendants = unfinished_descendants_sql("run.id"),
+    )
+});
+
 static DELETABLE_RUN_CONDITION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{finished_run}
-  AND NOT EXISTS (SELECT 1 FROM workflow_runs AS later
-    WHERE later.chain_root_run_id = run.id AND later.id <> run.id
-      AND (later.status IN ({going}) OR {parked_later}))
-  AND NOT EXISTS (SELECT 1 FROM workflow_runs AS child
-    WHERE child.folder_run_id = run.id AND child.finished_at IS NULL)",
-        finished_run = finished_run_condition("run"),
-        going = *GOING_RUN_STATUSES_SQL,
-        parked_later = parked_run_condition("later"),
+        "{} AND NOT {}",
+        finished_run_condition("run"),
+        *NEEDED_BY_ANOTHER_RUN
     )
 });
 
@@ -169,8 +182,7 @@ static REMOVABLE_RUNS_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Matches the run only while it may be deleted, so a write that starts with it refuses a run still
-// going or parked, and a chain's first run while a later run is either.
+// A write refuses a run still going, parked or needed by another run.
 static DELETABLE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT run.id FROM workflow_runs AS run
@@ -240,9 +252,9 @@ pub(crate) enum WorkflowRunNotDeletable {
         /// Where it stands.
         status: WorkflowRunStatus,
     },
-    /// The run is a chain's first run and a later run of the chain is going or parked.
-    #[error("A later run of its chain is still going. Cancel it first.")]
-    LaterChainRunGoing {
+    /// Another run still needs this record for control or recovery.
+    #[error("Another workflow run still needs this run.")]
+    NeededByAnotherRun {
         /// The run.
         workflow_run_id: WorkflowRunId,
         /// Where it stands.
@@ -261,7 +273,7 @@ impl From<WorkflowRunNotDeletable> for DomainError {
             workflow_run_id,
             status,
         }
-        | WorkflowRunNotDeletable::LaterChainRunGoing {
+        | WorkflowRunNotDeletable::NeededByAnotherRun {
             workflow_run_id,
             status,
         }) = refusal;
@@ -533,8 +545,8 @@ impl WorkflowRunDeletion {
     /// The same write appends `workflow.run.deleted` and records the original folders
     /// for removal. Unconfirmed cleanup remains due after a restart. Fails with
     /// [`WorkflowRunDeletionError::NotDeletable`] for a new, running or waiting run, a failed run
-    /// parked, and a chain's first run while a later run of its chain is one of
-    /// those, and with [`WorkflowRunDeletionError::NotFound`] for a run there is none of, writing
+    /// parked, or a finished run another run still needs, and with
+    /// [`WorkflowRunDeletionError::NotFound`] for a run there is none of, writing
     /// nothing either way. [`WorkflowRunDeletionError::Incomplete`] reports failures
     /// and includes the run only when its deletion committed.
     pub(crate) async fn delete(
@@ -748,8 +760,7 @@ impl WorkflowRunDeletion {
     }
 
     // Why a delete was refused, read after the refusal: there is no such run, it is still going,
-    // it is parked, or it is a chain's first run and a later run of the chain is
-    // going or parked.
+    // it is parked, or another run still needs it.
     async fn refusal(&self, workflow_run_id: WorkflowRunId) -> WorkflowRunDeletionError {
         let progress = self
             .pool
@@ -770,7 +781,7 @@ impl WorkflowRunDeletion {
                         workflow_run_id,
                         status,
                     },
-                    RunProgress::Finished => WorkflowRunNotDeletable::LaterChainRunGoing {
+                    RunProgress::Finished => WorkflowRunNotDeletable::NeededByAnotherRun {
                         workflow_run_id,
                         status,
                     },
