@@ -16,6 +16,7 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::port::permission_ask::ProviderRuleNotKeptError;
 
 /// `approval.notFound`: the daemon holds no ask under `approval_request_id`.
 pub(crate) fn approval_not_found(approval_request_id: ApprovalRequestId) -> DomainError {
@@ -90,11 +91,32 @@ pub(crate) fn approval_persistence_unavailable(
     .with_source(cause)
 }
 
+/// A rejected file has a provider diagnostic. Losing the reply to a write
+/// alone cannot establish that the provider rejected it.
+pub(crate) fn provider_rule_not_kept(
+    approval_request_id: ApprovalRequestId,
+    error: ProviderRuleNotKeptError,
+) -> DomainError {
+    let mut reason = ApprovalRuleSaveFailure::ProviderSaveFailed;
+    let mut detail = None;
+    if let ProviderRuleNotKeptError::Rejected(rejection) = &error {
+        let outcome = if rejection.rollback_failed {
+            reason = ApprovalRuleSaveFailure::RollbackFailed;
+            "Rule may still apply"
+        } else {
+            "Answer sent"
+        };
+        detail = Some(format!("{outcome} · {}", rejection.detail.as_str()));
+    }
+    approval_rule_not_kept(approval_request_id, reason, detail, error)
+}
+
 /// The provider received the answer. Report the rule's last confirmed state separately
 /// and retain the underlying failure for the service log.
 pub(crate) fn approval_rule_not_kept(
     approval_request_id: ApprovalRequestId,
     reason: ApprovalRuleSaveFailure,
+    detail: Option<String>,
     cause: impl Into<Box<dyn Error + Send + Sync>>,
 ) -> DomainError {
     let message = match reason {
@@ -111,8 +133,12 @@ pub(crate) fn approval_rule_not_kept(
             "The answer and rule were saved. Some active rules could not be updated."
         }
     };
+    let mut fields = json!({ "approvalRequestId": approval_request_id, "reason": reason });
+    if let Some(detail) = detail {
+        fields["providerFailureDetail"] = json!(detail);
+    }
     DomainError::new(message, RefusalCode::ApprovalRuleNotKept)
-        .with_detail(json!({ "approvalRequestId": approval_request_id, "reason": reason }))
+        .with_detail(fields)
         .with_source(cause)
 }
 

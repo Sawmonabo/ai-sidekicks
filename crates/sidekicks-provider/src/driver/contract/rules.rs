@@ -22,6 +22,7 @@ use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, Operation};
 
 use super::error::DriverError;
+use crate::port::permission_ask::{ProviderRuleNotKeptError, RuleGrantRejection};
 use crate::wsl::{GuestHome, GuestScope, GuestTarget};
 
 /// An attached project in the place where the provider reads its settings.
@@ -127,6 +128,10 @@ pub enum RuleRefusal {
     Uneditable,
     /// Changing the file would leave an invalid or ineffective edit.
     Refused(String),
+    /// The provider named the problem with a proposed edit.
+    EditRejected(String),
+    /// The call was answered but the provider rejected the new grant.
+    GrantRejected(RuleGrantRejection),
 }
 
 impl From<RuleRefusal> for DriverError {
@@ -136,6 +141,14 @@ impl From<RuleRefusal> for DriverError {
                 "This rule is managed and cannot be revoked.",
                 RefusalCode::ProviderStandingRuleUneditable,
             ),
+            RuleRefusal::GrantRejected(refusal) => {
+                return Self::RuleNotKept(ProviderRuleNotKeptError::Rejected(refusal));
+            }
+            RuleRefusal::EditRejected(detail) => DomainError::new(
+                "The provider rejected the edited rule file.",
+                RefusalCode::ProviderStandingRuleRevokeRefused,
+            )
+            .with_detail(serde_json::json!({ "providerFailureDetail": detail })),
             RuleRefusal::Refused(message) => {
                 DomainError::new(message, RefusalCode::ProviderStandingRuleRevokeRefused)
             }

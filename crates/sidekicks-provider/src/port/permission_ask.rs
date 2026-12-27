@@ -15,9 +15,11 @@ use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_policy::tool_call_approval::{
     McpBindingLifetime, McpToolAnnotations, requires_tool_call_approval,
@@ -341,14 +343,24 @@ pub enum ProviderPermissionAnswer {
     },
 }
 
-/// A driver's failure once the decision reached its provider but the rule the answer made could
-/// not be kept there; the call is answered and nothing is held.
+/// A provider's checked refusal, safe to send back from a distribution.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RuleGrantRejection {
+    /// The provider's diagnostic without source excerpts or credential material.
+    pub detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+    /// At least one changed file could not be restored.
+    pub rollback_failed: bool,
+}
+
+/// The answer reached the provider, but its rule could not be kept.
 #[derive(Debug, thiserror::Error)]
-#[error("the answer reached the provider, but the rule it made could not be kept there")]
-pub struct ProviderRuleNotKeptError {
-    /// Why the rule could not be kept.
-    #[source]
-    pub source: Box<dyn Error + Send + Sync>,
+pub enum ProviderRuleNotKeptError {
+    /// An unconfirmed write or transport failure.
+    #[error("the provider could not confirm the rule was saved")]
+    Failed(#[source] Box<dyn Error + Send + Sync>),
+    /// The provider rejected the written file. Keep the diagnostic out of logs.
+    #[error("the provider rejected the rule file")]
+    Rejected(RuleGrantRejection),
 }
 
 /// The approval pipeline's intake of admitted asks, registered through a `PortRegistration`. The

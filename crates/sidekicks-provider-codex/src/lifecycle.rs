@@ -57,6 +57,7 @@ use crate::plugins::PluginCatalog;
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::rules::CodexProjectRuleFiles;
+use crate::rules::check::RuleChecker;
 use crate::run::control::{CodexRunControl, CodexRunControlDependencies};
 use crate::run::faster_model_retry::{CodexFasterModelRetries, CodexFasterModelRetryDependencies};
 use crate::run::routes::CodexRunRoutes;
@@ -474,6 +475,12 @@ impl CodexDriver {
             ports: Arc::clone(&services.ports),
             helper_roles_folder: services.data_folder.join(CODEX_HELPER_ROLES_FOLDER_NAME),
             project_rules: Arc::new(CodexProjectRuleFiles {
+                checker: RuleChecker::Native {
+                    spawner: services.spawner.clone(),
+                    login: services.base_environment.clone(),
+                    search: Arc::clone(&services.command_search),
+                    data: services.data_folder.clone(),
+                },
                 home_folder: services.home_folder.clone(),
                 repositories: Arc::clone(&services.ports.repositories),
             }),

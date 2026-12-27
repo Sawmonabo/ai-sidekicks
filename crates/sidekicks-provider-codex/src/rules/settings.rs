@@ -24,10 +24,12 @@ use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
     RuleRevoke, RuleSources,
 };
+use sidekicks_provider::port::permission_ask::ProviderRuleNotKeptError;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::port_registration::PortRegistration;
 
 use self::reading::{HomeReads, StandingRead};
+use super::check::RuleChecker;
 use super::listing::{
     CodexRuleAccountHome, CodexRuleListingSources, HomeRuleFolders, list_codex_standing_rules,
     revoke_listed_rule,
@@ -35,7 +37,7 @@ use super::listing::{
 use super::loading::CodexRuleFolder;
 use super::login::{GuestFolders, RuleLogin, guest_personal_home};
 use super::protected_paths::{list_home_rows, push_once};
-use super::{CodexProjectRuleFiles, CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
+use super::{CodexProjectRuleFiles, CodexRulesError};
 use crate::DESCRIPTOR;
 use crate::config_read::CodexConfigRead;
 use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermissionRequirements};
@@ -70,6 +72,7 @@ struct RuleHome<Config> {
 
 #[derive(Serialize, Deserialize)]
 struct Files {
+    command: Option<String>,
     homes: Vec<CodexRuleAccountHome>,
     projects: Vec<RuleProject>,
     folders: Vec<HomeRuleFolders>,
@@ -91,6 +94,7 @@ enum Request {
     List(Files),
     Revoke(Files, ProviderStandingRuleId),
     Project {
+        command: Option<String>,
         personal: PathBuf,
         home_folder: PathBuf,
         codex_home: PathBuf,
@@ -416,7 +420,16 @@ impl ProjectEdit {
             }
             Self::Grant { .. } => None,
         };
+        let command = service
+            .dependencies()
+            .command_search
+            .override_for(
+                &DESCRIPTOR.provider_id(),
+                Some(&Place::Wsl(guest.place.clone())),
+            )
+            .await?;
         let request = Request::Project {
+            command,
             personal: selected_folder(guest, &service.launch_personal_home())?,
             home_folder: guest.user_home.clone(),
             codex_home: PathBuf::from(home.linux_path),
@@ -448,14 +461,15 @@ impl ProviderRules for CodexDriver {
             let mut read = StandingRead::new(&self.registry, &sources).await?;
             loop {
                 let files = read.files(&self.project_rules.home_folder).await?;
-                let result = files.list_in_place(&sources).await;
+                let result = files
+                    .list_in_place(&sources, &self.project_rules.checker)
+                    .await;
                 // Deduplication depends on all readers. Rebuild only if at least one
-                // account withdrew during evaluation. Removed accounts never reenter.
+                // account withdrew during a check. Removed accounts never reenter.
                 if !read.lost_account() {
-                    return Ok(RuleReading {
-                        rows: result?,
-                        ignored: read.ignored,
-                    });
+                    let mut listed = result?;
+                    listed.ignored.extend(read.ignored);
+                    return Ok(listed);
                 }
             }
         })
@@ -484,7 +498,7 @@ impl ProviderRules for CodexDriver {
                 )
                 .await?
             } else {
-                files.revoke(&id).await?
+                files.revoke(&id, &self.project_rules.checker).await?
             };
             Ok(RuleRevoke::from_read(result, &read.ignored))
         })
@@ -506,7 +520,6 @@ impl ProviderRules for CodexDriver {
                 } else {
                     PathRules::NATIVE
                 },
-                evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
             };
             // Session permissions include the independent personal denies even when
             // a managed user layer supplies all of the person's standing rules.
@@ -538,9 +551,13 @@ impl Files {
     async fn list_in_place(
         self,
         sources: &RuleSources,
-    ) -> Result<Vec<ProviderStandingRule>, DriverError> {
+        checker: &RuleChecker,
+    ) -> Result<RuleReading<ProviderStandingRule>, DriverError> {
         if self.homes.is_empty() {
-            Ok(Vec::new())
+            Ok(RuleReading {
+                rows: Vec::new(),
+                ignored: Vec::new(),
+            })
         } else if let Some(guest) = &sources.guest {
             RuleFileRequest::send(
                 &sources.spawner,
@@ -550,11 +567,11 @@ impl Files {
             )
             .await
         } else {
-            self.list().await.map_err(internal)
+            self.list(checker).await.map_err(internal)
         }
     }
 
-    fn bind_login(&mut self, services: &GuestFileServices) -> io::Result<()> {
+    fn bind_login(&mut self, services: &GuestFileServices) -> io::Result<RuleChecker> {
         for layer in self.folders.iter_mut().flat_map(|home| {
             home.home
                 .iter_mut()
@@ -562,7 +579,10 @@ impl Files {
         }) {
             layer.bind_login(&services.spawner)?;
         }
-        Ok(())
+        Ok(RuleChecker::Guest {
+            spawner: services.spawner.clone(),
+            command: self.command.take(),
+        })
     }
 
     fn sources(&self) -> CodexRuleListingSources<'_> {
@@ -571,22 +591,26 @@ impl Files {
             projects: &self.projects,
             place: self.place.as_ref(),
             path_rules: PathRules::NATIVE,
-            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
         }
     }
 
-    async fn list(&self) -> Result<Vec<ProviderStandingRule>, CodexRulesError> {
-        list_codex_standing_rules(&self.sources(), &self.folders).await
+    async fn list(
+        &self,
+        checker: &RuleChecker,
+    ) -> Result<RuleReading<ProviderStandingRule>, CodexRulesError> {
+        list_codex_standing_rules(&self.sources(), &self.folders, checker).await
     }
 
     async fn revoke(
         &self,
         id: &ProviderStandingRuleId,
+        checker: &RuleChecker,
     ) -> Result<ProviderStandingRuleRevokeOutcome, RuleRefusal> {
-        revoke_listed_rule(&self.sources(), &self.folders, id)
+        revoke_listed_rule(&self.sources(), &self.folders, id, checker)
             .await
             .map_err(|error| match error {
                 CodexRulesError::RuleInUneditedFile { .. } => RuleRefusal::Uneditable,
+                CodexRulesError::RevokeRefused { reason, .. } => RuleRefusal::EditRejected(reason),
                 _ => RuleRefusal::Refused(read_provider_words(&error.to_string()).map_or_else(
                     || "Codex could not revoke this rule.".into(),
                     |text| text.as_str().to_owned(),
@@ -741,6 +765,7 @@ pub fn serve_rule_files(
                 Ok(Ok(serde_json::to_value(selected)?))
             }
             Request::Project {
+                command,
                 personal,
                 home_folder,
                 codex_home,
@@ -751,6 +776,10 @@ pub fn serve_rule_files(
                 port.register(services.repositories)
                     .map_err(io::Error::other)?;
                 let files = CodexProjectRuleFiles {
+                    checker: RuleChecker::Guest {
+                        spawner: services.spawner.clone(),
+                        command,
+                    },
                     home_folder,
                     repositories: port,
                 };
@@ -760,9 +789,15 @@ pub fn serve_rule_files(
                         rule,
                     } => {
                         let rules: Arc<dyn CodexProjectRules> = Arc::new(files);
-                        save_project_rule(&rules, &codex_home, login, &project_folders, &rule)
+                        match save_project_rule(&rules, &codex_home, login, &project_folders, &rule)
                             .await
-                            .map_err(io::Error::other)?;
+                        {
+                            Ok(()) => {}
+                            Err(ProviderRuleNotKeptError::Rejected(rejection)) => {
+                                return Ok(Err(RuleRefusal::GrantRejected(rejection)));
+                            }
+                            Err(error) => return Err(io::Error::other(error)),
+                        }
                     }
                     ProjectEdit::Revoke {
                         mut rule_folders,
@@ -781,14 +816,14 @@ pub fn serve_rule_files(
                 Ok(Ok(Value::Null))
             }
             Request::List(mut files) => {
-                files.bind_login(&services)?;
+                let checker = files.bind_login(&services)?;
                 Ok(Ok(serde_json::to_value(
-                    files.list().await.map_err(io::Error::other)?,
+                    files.list(&checker).await.map_err(io::Error::other)?,
                 )?))
             }
             Request::Revoke(mut files, id) => {
-                files.bind_login(&services)?;
-                match files.revoke(&id).await {
+                let checker = files.bind_login(&services)?;
+                match files.revoke(&id, &checker).await {
                     Ok(outcome) => Ok(Ok(serde_json::to_value(outcome)?)),
                     Err(refusal) => Ok(Err(refusal)),
                 }

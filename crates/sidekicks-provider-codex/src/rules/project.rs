@@ -11,8 +11,11 @@ use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio_util::sync::CancellationToken;
 
+use super::check::{RuleChecker, Verdict};
 use super::file_holds::CodexRuleFileHold;
-use super::{CODEX_RULE_FILE_MODE, CodexProjectRuleWrite, CodexRulesError};
+use super::{
+    CODEX_RULE_FILE_MODE, CodexProjectRuleWrite, CodexRulesError, take_back_codex_project_rule,
+};
 use crate::plugins::accounts::files::CONTENT_LIMIT;
 
 /// The folder Codex reads, rooted above both .codex and rules in a project.
@@ -125,11 +128,17 @@ impl Destination {
         self,
         hold: &CodexRuleFileHold,
         text: String,
+        checker: &RuleChecker,
+        home: &Path,
     ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
-        let hold = hold.clone();
+        // Dropping the caller still cancels a queued write. Once it lands,
+        // the original hold stays with the check through any rollback.
         let cancelled = CancellationToken::new();
         let _withdraw = cancelled.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
+        let checker = checker.clone();
+        let home = home.to_owned();
+        let hold = hold.clone();
+        let writing = tokio::task::spawn_blocking(move || {
             let path = hold.file();
             let folder = path.parent().ok_or_else(|| changed(path))?;
             let current = self.previous.as_ref();
@@ -154,13 +163,33 @@ impl Destination {
             )
             .map_err(CodexRulesError::Write)?
             .ok_or_else(|| changed(path))?;
-            Ok(CodexProjectRuleWrite::Written(Arc::new(Grant {
-                destination: self,
-                written,
-            })))
+            Ok::<_, CodexRulesError>((
+                hold,
+                Grant {
+                    destination: self,
+                    written,
+                },
+            ))
+        });
+        tokio::spawn(async move {
+            let (hold, grant) = writing.await.map_err(CodexRulesError::WorkerStopped)??;
+            let verdict = checker.check(&home, hold.file(), grant.text()).await;
+            let change = CodexProjectRuleWrite::Written(Arc::new(grant));
+            if let Verdict::Refused(reason) = verdict {
+                let rollback = take_back_codex_project_rule(&change, &hold)
+                    .await
+                    .err()
+                    .map(Box::new);
+                return Err(CodexRulesError::Unloadable {
+                    path: hold.file().to_owned(),
+                    reason,
+                    rollback,
+                });
+            }
+            Ok(change)
         })
         .await
-        .map_err(CodexRulesError::EvaluationStopped)?
+        .map_err(CodexRulesError::WorkerStopped)?
     }
 }
 
@@ -172,6 +201,11 @@ pub(crate) struct Grant {
 }
 
 impl Grant {
+    /// Original UTF-8 output retained by the publishing operation.
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.written.bytes).expect("a grant writes a string")
+    }
+
     pub(super) async fn restore(
         self: &Arc<Self>,
         hold: &CodexRuleFileHold,
@@ -215,6 +249,6 @@ impl Grant {
             Ok(())
         })
         .await
-        .map_err(CodexRulesError::EvaluationStopped)?
+        .map_err(CodexRulesError::WorkerStopped)?
     }
 }

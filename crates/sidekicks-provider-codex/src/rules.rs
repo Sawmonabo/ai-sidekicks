@@ -5,19 +5,15 @@
 //! command's `prefix_rule` and a host's `network_rule`, and lists it in the repository's own
 //! exclude list so it stays on this machine. Revoking a command grant on a card edits only this
 //! project file. The settings page handles independent rules in other files.
-//! Codex drops every rule file's rules when one rule file does not load, so a rule Codex would
-//! refuse is refused before anything is written, and a revoke that would leave a file Codex refuses
-//! is refused with the file untouched. A prefix that could allow destructive Git stays with the
-//! daemon, which checks each command when Codex asks. The rules in
-//! force are read by evaluating every rule file Codex loads, the system's and the person's own
-//! among them, as Codex's own loader evaluates them.
+//! Settings locates calls by source span. Codex alone checks that a file loads.
+//! A prefix that could allow destructive Git stays with the daemon, which checks
+//! each command when Codex asks.
 
 use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -25,7 +21,6 @@ use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{TextError, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_std::file::atomic_write::AtomicWriteError;
@@ -35,14 +30,16 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::git::exclude::{ExcludeError, add_repository_exclude};
 
 use crate::delivery::asks::CodexProjectRules;
+use crate::rules::check::RuleChecker;
+use crate::rules::evaluator::rule_calls;
 use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_rule_files};
 use crate::rules::language::{compose_rule_lines, normalize_rule_subject};
 use crate::rules::loading::{
-    CodexRuleFolder, RuleFileOrigin, RuleFileText, evaluate_rule_files, read_if_present,
-    read_rule_file_texts,
+    CodexRuleFolder, RuleFileOrigin, RuleFileText, read_if_present, read_rule_file_texts,
 };
 use crate::session::errors::CodexError;
 
+pub(crate) mod check;
 mod evaluator;
 pub(crate) mod file_holds;
 mod language;
@@ -73,11 +70,6 @@ const CODEX_PROJECT_RULE_EXCLUDE_PATTERN: &str = "/.codex/rules/sidekicks.rules"
 // there keeps its own mode.
 const CODEX_RULE_FILE_MODE: u32 = 0o644;
 
-/// How long one read may evaluate rule files before the file it is in reads as one that did not
-/// finish, the limit the daemon's sources carry; a person's file runs whatever it computes, a loop
-/// over a huge range included.
-pub(crate) const RULE_EVALUATION_TIME_LIMIT: Duration = Duration::from_secs(5);
-
 // Held on a rule file the daemon edits across its read and write, so two edits never drop each
 // other's.
 static RULE_FILE_LOCK: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
@@ -91,9 +83,6 @@ pub(crate) enum CodexRulesError {
     /// A command rule names no word, which Codex refuses.
     #[error("a command rule names no word")]
     EmptyPattern,
-    /// A network rule's host is one Codex refuses, in Codex's words.
-    #[error("Codex refuses this network rule's host: {0}")]
-    RefusedHost(String),
     /// The project's `.codex` folder is the Codex home, whose rule files are the person's own and
     /// which Codex never reads as a project's.
     #[error("the project's .codex folder is the Codex home, which holds the person's own rules")]
@@ -126,18 +115,20 @@ pub(crate) enum CodexRulesError {
     /// The rule file could not be listed in the repository's exclude list.
     #[error("keeping the project's rule file out of commits failed")]
     Exclude(#[source] ExcludeError),
-    /// A rule file is not one Codex loads, or did not finish evaluating in time, so Codex drops
-    /// every rule file's rules.
-    #[error("Codex does not load the rule file {}: {reason}", path.display())]
+    /// The installed provider refused the project grant after the write.
+    #[error("Codex refused {}", path.display())]
     Unloadable {
-        /// The rule file.
+        /// The file as the person knows it.
         path: PathBuf,
-        /// Why, in Codex's own words, or that it did not finish.
+        /// The provider's diagnosis.
         reason: String,
+        /// A failed restore means the rejected rule may remain.
+        #[source]
+        rollback: Option<Box<CodexRulesError>>,
     },
-    /// The task evaluating the rule files ended before it answered.
-    #[error("evaluating the rule files stopped")]
-    EvaluationStopped(#[source] tokio::task::JoinError),
+    /// A blocking file read or edit ended without a result.
+    #[error("the rule file operation stopped")]
+    WorkerStopped(#[source] tokio::task::JoinError),
     /// A rule file could not be deleted once its last rule went.
     #[error("deleting the emptied rule file {} failed", path.display())]
     Delete {
@@ -205,35 +196,23 @@ impl fmt::Display for ListingSource {
     }
 }
 
-/// One rule in force in a project's rule files, with the file that holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexProjectRule {
-    /// The rule file.
-    pub(crate) file: PathBuf,
-    /// The rule, a project command or network rule.
-    pub(crate) rule: ProviderAskRule,
-}
-
 /// Where Codex reads the rules of one project's sessions.
 pub(crate) struct CodexRuleSources<'a> {
     /// The folders whose `rules/` Codex reads, low to high, as [`read_codex_rule_folders`] reads
     /// them from Codex for the working folder.
     pub(crate) rule_folders: &'a [CodexRuleFolder],
-    /// The person's home folder, in which an example's program starting `~` is read.
+    /// The home used to resolve the installed program.
     pub(crate) home_folder: &'a Path,
     /// The project's folder, the sessions' working folder, whose `.codex/rules/` holds the
     /// daemon's own rule file.
     pub(crate) project_folder: &'a Path,
-    /// How the place the sessions run in spells paths.
-    pub(crate) path_rules: PathRules,
-    /// How long one read may evaluate the rule files, [`RULE_EVALUATION_TIME_LIMIT`] for the
-    /// daemon's sessions.
-    pub(crate) evaluation_time_limit: Duration,
 }
 
 /// The project rule files the daemon edits: a rule an answer made written into a project, and a
 /// revoked one taken back out of every rule file Codex loads for the project's sessions.
 pub(crate) struct CodexProjectRuleFiles {
+    /// Checks files on the installation that owns them.
+    pub(crate) checker: RuleChecker,
     /// The person's home folder.
     pub(crate) home_folder: PathBuf,
     /// The daemon's reads of the repository a project folder belongs to.
@@ -264,23 +243,19 @@ impl CodexProjectRuleFiles {
             rule_folders,
             home_folder: &self.home_folder,
             project_folder,
-            path_rules: PathRules::NATIVE,
-            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
         };
-        match remove_codex_project_rule(codex_home, &sources, rule).await {
+        match remove_codex_project_rule(codex_home, &sources, rule, &self.checker).await {
             Err(CodexRulesError::RuleNotFound) => Ok(()),
             removed => removed,
         }
     }
 }
 
-/// Writes `rule` into `project_folder`'s own rule file, the file `hold` holds, replacing a rule of
-/// the other sense over the same subject; a file the daemon creates is first listed in the exclude
-/// list of `common_git_folder`, the repository the project folder belongs to, where it is one.
-/// Refuses, with nothing written, a kind Codex keeps no project rule on, a command with no word, a
-/// host Codex would refuse and a project whose `.codex` is `codex_home`, the session's. Answers
-/// what it changed, for a take-back.
-pub(crate) async fn write_codex_project_rule(
+/// Keep the hold through the native check and any necessary rollback.
+/// Codex sees only a private copy of the exact output of this write.
+async fn write_codex_project_rule(
+    checker: &RuleChecker,
+    home: &Path,
     codex_home: &Path,
     project_folder: &Path,
     common_git_folder: Option<&Path>,
@@ -325,7 +300,7 @@ pub(crate) async fn write_codex_project_rule(
     lines.extend(written.iter().map(String::as_str));
     let mut text = lines.join("\n");
     text.push('\n');
-    selected.write(hold, text).await
+    selected.write(hold, text, checker, home).await
 }
 
 /// Puts the project's own rule file, the file `hold` holds since the write, back as it was before
@@ -343,20 +318,14 @@ pub(crate) async fn take_back_codex_project_rule(
     }
 }
 
-/// Removes a command grant only from the project's own file and a host rule from each settings
-/// file that makes it. Each file is held while every edit is checked together and
-/// written only once all pass, as [`removal::remove_rule_calls`] does, a file left with no rule
-/// deleted. Refuses
-/// the rules [`write_codex_project_rule`] refuses; answers `RuleInUneditedFile` where a system rule
-/// file makes the rule, since the daemon never edits one and the rule would still apply,
-/// `RevokeRefused` where a call that makes it makes another rule too, which a revoke would take
-/// with it, or where an edited file would not load or still make it, each changing nothing;
-/// `RuleNotFound` where no file makes it; and fails with `Unloadable` where Codex refuses a rule
-/// file.
-pub(crate) async fn remove_codex_project_rule(
+/// Remove only literal grants. A command grant belongs to the daemon's own file,
+/// while a host grant can appear in several layers. Check every edit before
+/// applying any and never modify the system's rules.
+async fn remove_codex_project_rule(
     codex_home: &Path,
     sources: &CodexRuleSources<'_>,
     rule: &ProviderAskRule,
+    checker: &RuleChecker,
 ) -> Result<(), CodexRulesError> {
     compose_rule_lines(rule)?;
     if is_codex_home_project(sources.project_folder, codex_home).await {
@@ -392,7 +361,7 @@ pub(crate) async fn remove_codex_project_rule(
             .map(|(file, _)| (file.path.clone(), file.selected.clone()));
         let holds = hold_codex_rule_files(paths).await?;
         // Each file is read again under the holds; where one changed since, the files are read
-        // and evaluated again.
+        // and their calls located again.
         let mut is_unchanged = true;
         for (file, _) in &making {
             if read_if_present(&file.path, file.selected.as_deref(), file.origin)
@@ -423,43 +392,8 @@ pub(crate) async fn remove_codex_project_rule(
                 spans,
             })
             .collect();
-        return removal::remove_rule_calls(sources, edits, |evaluated, _| {
-            evaluated.rules.contains(&wanted)
-        })
-        .await;
+        return removal::remove_rule_calls(sources, checker, edits).await;
     }
-}
-
-/// Every allow and block Codex enforces from the project's rule files: each `.rules` file of the
-/// sources' rule folders is evaluated in turn as Codex loads them, low to high and each folder in
-/// name order, and the rules of the project layers' files are answered. A rule Codex asks on
-/// (`prompt`) is neither and is left out. Fails with `Unloadable` naming the first file Codex
-/// refuses, or one that did not finish in time, since Codex then drops every rule file's rules.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the standing-rules list, which reads a project's Codex rules for the rule list"
-    )
-)]
-pub(crate) async fn read_codex_project_rules(
-    sources: &CodexRuleSources<'_>,
-) -> Result<Vec<CodexProjectRule>, CodexRulesError> {
-    let files = read_rule_file_texts(sources).await?;
-    let mut rules = Vec::new();
-    for (file, evaluated) in evaluate_rule_files(files, sources).await? {
-        let evaluated = evaluated.map_err(|reason| CodexRulesError::Unloadable {
-            path: file.path.clone(),
-            reason,
-        })?;
-        if file.origin == RuleFileOrigin::Project {
-            rules.extend(evaluated.rules.into_iter().map(|rule| CodexProjectRule {
-                file: file.path.clone(),
-                rule,
-            }));
-        }
-    }
-    Ok(rules)
 }
 
 impl CodexProjectRules for CodexProjectRuleFiles {
@@ -480,6 +414,8 @@ impl CodexProjectRules for CodexProjectRuleFiles {
             };
             let common_git_folder = repository.map(|reading| reading.common_git_folder);
             write_codex_project_rule(
+                &self.checker,
+                &self.home_folder,
                 codex_home,
                 project_folder,
                 common_git_folder.as_deref(),
@@ -500,9 +436,7 @@ impl CodexProjectRules for CodexProjectRuleFiles {
     }
 }
 
-// Every rule file Codex reads for the project's sessions that makes `wanted`, with the places of
-// the calls that make it. Refuses with `RevokeRefused` where one of those calls makes another rule
-// too, and fails with `Unloadable` where Codex refuses a file.
+// Find only calls whose source identifies the approval's literal grant.
 async fn read_files_making_rule(
     sources: &CodexRuleSources<'_>,
     wanted: &ProviderAskRule,
@@ -513,23 +447,19 @@ async fn read_files_making_rule(
         files.retain(|file| file.origin == RuleFileOrigin::Project && file.path == own);
     }
     let mut making = Vec::new();
-    for (file, evaluated) in evaluate_rule_files(files, sources).await? {
-        let evaluated = evaluated.map_err(|reason| CodexRulesError::Unloadable {
-            path: file.path.clone(),
-            reason,
-        })?;
+    for file in files {
+        let calls = rule_calls(&file.source()).await?;
+        let Some(calls) = calls else {
+            return Err(CodexRulesError::RevokeRefused {
+                path: file.path,
+                reason: "The rule's location could not be determined.".to_owned(),
+            });
+        };
         let mut spans = Vec::new();
-        for call in evaluated.calls {
-            if !call.rules.contains(wanted) {
-                continue;
+        for call in calls {
+            if call.grant.as_ref() == Some(wanted) {
+                spans.push(call.span);
             }
-            if call.rules.iter().any(|made| made != wanted) {
-                return Err(CodexRulesError::RevokeRefused {
-                    path: file.path,
-                    reason: "the call that makes the rule makes other rules too".to_owned(),
-                });
-            }
-            spans.push(call.span);
         }
         if !spans.is_empty() {
             making.push((file, spans));

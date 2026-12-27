@@ -124,6 +124,12 @@ pub(crate) async fn run_codex_command(
             elapsed: Box::new(elapsed),
         })?;
     }
+    // Policy failures start with their load verdict. A later source excerpt
+    // can fill the entire tail, so retain the diagnostic head for this command.
+    let policy = launch
+        .arguments
+        .windows(3)
+        .any(|args| args == ["execpolicy", "check", "--rules"]);
     let mut output = CommandOutput::default();
     let (status, stderr) = run_native_command(
         spawner,
@@ -136,7 +142,11 @@ pub(crate) async fn run_codex_command(
     command_result(
         read_child_exit(&status, None),
         output.stdout,
-        &stderr,
+        if policy {
+            &stderr[..stderr.len().min(PROVIDER_FAILURE_DETAIL_MAX_LEN)]
+        } else {
+            &stderr
+        },
         events,
     )
 }

@@ -7,18 +7,19 @@ use futures::FutureExt;
 use rstest::rstest;
 use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Notify;
 
+use super::check::{RuleChecker, Verdict};
+use super::evaluator::rule_calls;
 use super::file_holds::hold_codex_project_rule_files;
+use super::listing::test_machine::{Machine, NPM_CALL};
 use super::loading::{CodexRuleFolder, RuleFileOrigin};
 use super::{
-    CodexProjectRule, CodexProjectRuleFiles, CodexProjectRuleWrite, CodexRuleSources,
-    CodexRulesError, RULE_EVALUATION_TIME_LIMIT, RULE_FILE_LOCK, read_codex_project_rules,
-    remove_codex_project_rule, resolve_lock_key, write_codex_project_rule,
+    CodexProjectRuleFiles, CodexProjectRuleWrite, CodexRuleSources, CodexRulesError,
+    RULE_FILE_LOCK, remove_codex_project_rule, resolve_lock_key, write_codex_project_rule,
 };
 use crate::delivery::asks::CodexProjectRules as _;
 
@@ -72,11 +73,15 @@ async fn a_command_revoke_changes_only_the_file_the_card_wrote() {
 // Removing a loop body would make the file unreadable. Keep the original bytes.
 #[tokio::test]
 async fn a_revoke_one_of_whose_edits_would_break_its_file_changes_no_file() {
-    let places = Places::new();
+    let mut places = Places::new();
+    places.checker = RuleChecker::Fixture(|text| {
+        assert_eq!(text, "for tool in [\"cargo\"]:\n");
+        Verdict::Refused("Expected a statement".to_owned())
+    });
     let home_text = "prefix_rule(pattern=[\"cargo\", \"build\"])\n";
     let home_file = places.write("home/rules/default.rules", home_text);
     // The call is a loop's one statement, so taking it out leaves a loop with no body.
-    let team_text = "for tool in [\"cargo\"]:\n    prefix_rule(pattern=[tool, \"build\"])\n";
+    let team_text = "for tool in [\"cargo\"]:\n    prefix_rule(pattern=[\"cargo\", \"build\"])\n";
     let team_file = places.write("project/.codex/rules/sidekicks.rules", team_text);
 
     let revoked = places.remove_rule(&allow_command("cargo build")).await;
@@ -119,6 +124,7 @@ async fn a_failed_writes_rollback_brings_back_the_rule_it_replaced_before_anothe
         .await
         .expect("the file's lock key resolves");
     let project_rules = Arc::new(CodexProjectRuleFiles {
+        checker: RuleChecker::Fixture(|_| Verdict::Accepted),
         home_folder: places.path("person"),
         repositories: Arc::new(PortRegistration::new("repositories")),
     });
@@ -212,22 +218,8 @@ async fn a_failed_writes_rollback_brings_back_the_rule_it_replaced_before_anothe
     " \u{3000}",
     Some("a command rule names no word")
 )]
-#[case::a_url(
-    ToolCallActionKind::Network,
-    "https://x",
-    Some(
-        "Codex refuses this network rule's host: network_rule host must be a hostname or IP \
-         literal (without scheme or path)"
-    )
-)]
-#[case::a_wildcard(
-    ToolCallActionKind::Network,
-    "*.example.com",
-    Some(
-        "Codex refuses this network rule's host: network_rule host must be a specific host; \
-         wildcards are not allowed"
-    )
-)]
+#[case::a_url(ToolCallActionKind::Network, "https://x", Some("invalid host"))]
+#[case::a_wildcard(ToolCallActionKind::Network, "*.example.com", Some("invalid host"))]
 #[case::a_file(
     ToolCallActionKind::FileChange,
     "src/a.rs",
@@ -239,7 +231,11 @@ async fn an_allow_codex_would_stretch_or_refuse_leaves_the_file_untouched(
     #[case] subject: &str,
     #[case] refusal: Option<&str>,
 ) {
-    let places = Places::new();
+    let mut places = Places::new();
+    places.checker = RuleChecker::Fixture(|text| {
+        assert!(text.contains("network_rule(host="), "{text}");
+        Verdict::Refused("invalid host".to_owned())
+    });
     let project = places.path("project");
     let existing = "prefix_rule(pattern=[\"ls\"], decision=\"allow\")\n";
     fs::write(rule_file(&project), existing).expect("the rule file is written");
@@ -251,7 +247,10 @@ async fn an_allow_codex_would_stretch_or_refuse_leaves_the_file_untouched(
     assert_eq!(
         outcome
             .err()
-            .map(|error: CodexRulesError| error.to_string())
+            .map(|error| match error {
+                CodexRulesError::Unloadable { reason, .. } => reason,
+                error => error.to_string(),
+            })
             .as_deref(),
         refusal
     );
@@ -262,58 +261,58 @@ async fn an_allow_codex_would_stretch_or_refuse_leaves_the_file_untouched(
 }
 
 #[tokio::test]
-async fn a_file_that_runs_past_the_time_limit_drops_every_rule() {
-    let mut places = Places::new();
-    places.evaluation_time_limit = Duration::from_millis(50);
-    let endless = places.write(
-        "project/.codex/rules/a.rules",
+async fn an_unavailable_checker_leaves_the_file_visible_without_running_it() {
+    let machine = Machine::new();
+    let endless = machine.write(
+        "trusted/.codex/rules/a.rules",
         "for i in range(2000000000):\n    for j in range(2000000000):\n        pass\n",
     );
-
-    let rule_folders = places.rule_folders();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), places.read(&rule_folders))
+    let checker = RuleChecker::Fixture(|_| Verdict::Unavailable);
+    let listed = tokio::time::timeout(Duration::from_secs(10), machine.list_with(&checker))
         .await
-        .expect("the read stops at the time limit");
+        .expect("the app never runs the loop");
 
-    assert!(
-        matches!(
-            &outcome,
-            Err(CodexRulesError::Unloadable { path, reason })
-                if *path == endless && reason == "did not finish"
-        ),
-        "{outcome:?}"
+    assert!(listed.rows.is_empty());
+    assert_eq!(listed.ignored.len(), 1);
+    assert_eq!(
+        listed.ignored[0].file.as_ref().unwrap().as_str(),
+        endless.to_str().unwrap()
+    );
+    assert_eq!(
+        listed.ignored[0].message.as_str(),
+        "Codex rule check unavailable"
     );
 }
 
 #[tokio::test]
-async fn a_broken_system_or_persons_file_drops_project_rules() {
-    let places = Places::new();
-    let rule_folders = places.rule_folders();
-    places.write(
-        "project/.codex/rules/a.rules",
-        "prefix_rule(pattern = [\"ls\"])\n",
-    );
-
-    let broken = places.write("home/rules/default.rules", "prefix_rule(pattern = [])\n");
-    assert!(matches!(
-        places.read(&rule_folders).await,
-        Err(CodexRulesError::Unloadable { path, .. }) if path == broken
-    ));
-    fs::remove_file(&broken).expect("the broken file goes");
-
-    let broken = places.write("system/rules/base.rules", "prefix_rule(pattern = [])\n");
-    assert!(matches!(
-        places.read(&rule_folders).await,
-        Err(CodexRulesError::Unloadable { path, .. }) if path == broken
-    ));
+async fn codex_names_a_refused_file_without_losing_other_files() {
+    let machine = Machine::new();
+    machine.write_rule_files();
+    let checker = RuleChecker::Fixture(|text| {
+        if text.contains("pattern = []") {
+            Verdict::Refused("invalid pattern".to_owned())
+        } else {
+            Verdict::Accepted
+        }
+    });
+    for file in ["home-a/codex/rules/broken.rules", "system/rules/base.rules"] {
+        let broken = machine.write(file, "prefix_rule(pattern = [])\n");
+        let listed = machine.list_with(&checker).await;
+        assert_eq!(listed.ignored.len(), 1);
+        let row = &listed.ignored[0];
+        assert_eq!(
+            row.file.as_ref().unwrap().as_str(),
+            broken.to_str().unwrap()
+        );
+        assert_eq!(row.message.as_str(), "invalid pattern");
+        assert!(listed.rows.iter().any(|row| row.text.as_str() == NPM_CALL));
+        fs::remove_file(&broken).expect("the broken file goes");
+    }
 }
 
-// The places a project's sessions read rules from: a system settings folder, a Codex home, a
-// project folder and the person's home folder, all under one scratch folder, and how long a read
-// may evaluate.
 struct Places {
     scratch: tempfile::TempDir,
-    evaluation_time_limit: Duration,
+    checker: RuleChecker,
 }
 
 // The Codex home, the project folder and the person's home folder.
@@ -332,7 +331,7 @@ impl Places {
         }
         Self {
             scratch,
-            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
+            checker: RuleChecker::Fixture(|_| Verdict::Accepted),
         }
     }
 
@@ -356,8 +355,6 @@ impl Places {
             rule_folders,
             project_folder: &paths.1,
             home_folder: &paths.2,
-            path_rules: PathRules::Posix,
-            evaluation_time_limit: self.evaluation_time_limit,
         }
     }
 
@@ -383,18 +380,15 @@ impl Places {
         .collect()
     }
 
-    async fn read(
-        &self,
-        rule_folders: &[CodexRuleFolder],
-    ) -> Result<Vec<CodexProjectRule>, CodexRulesError> {
-        let paths = self.paths();
-        read_codex_project_rules(&self.sources(&paths, rule_folders)).await
-    }
-
     async fn read_rules(&self) -> Vec<ProviderAskRule> {
-        let rule_folders = self.rule_folders();
-        let read = self.read(&rule_folders).await.expect("the rules read");
-        read.into_iter().map(|kept| kept.rule).collect()
+        let text = fs::read_to_string(rule_file(&self.path("project"))).expect("the file reads");
+        rule_calls(&text)
+            .await
+            .expect("the parser ran")
+            .expect("the calls read")
+            .into_iter()
+            .filter_map(|call| call.grant)
+            .collect()
     }
 
     async fn write_rule(
@@ -402,16 +396,31 @@ impl Places {
         git_folder: Option<&Path>,
         rule: &ProviderAskRule,
     ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
-        let (codex_home, project, _) = self.paths();
+        let (codex_home, project, home) = self.paths();
         let holds = hold_codex_project_rule_files(std::slice::from_ref(&project)).await?;
         let hold = holds.hold_project_rule_file(&project);
-        write_codex_project_rule(&codex_home, &project, git_folder, rule, &hold).await
+        write_codex_project_rule(
+            &self.checker,
+            &home,
+            &codex_home,
+            &project,
+            git_folder,
+            rule,
+            &hold,
+        )
+        .await
     }
 
     async fn remove_rule(&self, rule: &ProviderAskRule) -> Result<(), CodexRulesError> {
         let paths = self.paths();
         let rule_folders = self.rule_folders();
-        remove_codex_project_rule(&paths.0, &self.sources(&paths, &rule_folders), rule).await
+        remove_codex_project_rule(
+            &paths.0,
+            &self.sources(&paths, &rule_folders),
+            rule,
+            &self.checker,
+        )
+        .await
     }
 }
 

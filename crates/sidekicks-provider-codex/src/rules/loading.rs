@@ -1,21 +1,16 @@
-//! The rule files Codex loads for a working folder, read and evaluated as Codex loads them: the
+//! The rule files Codex loads for a working folder, read from each active layer: the
 //! folders come from the config layers Codex itself reports enabled for that folder, low to high,
 //! so Codex's layer order and its trust decide which project folders count, and each folder's
-//! `rules/*.rules` is listed in name order and evaluated in turn.
+//! `rules/*.rules` is listed in name order.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use serde::de::IgnoredAny;
-use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
-use sidekicks_std::mutex_lock::lock;
 
-use super::evaluator::{EvaluatedRuleFile, RuleFileEvaluator};
 use super::project::Directory;
 use super::{CODEX_RULE_FILE_EXTENSION, CODEX_RULES_FOLDER, CodexRuleSources, CodexRulesError};
 use crate::config_read::{
@@ -28,10 +23,6 @@ use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
-
-// How much longer than the time limit a read waits on the evaluating thread, for one long call
-// that never reaches starlark's cancel check, before the read answers without it.
-const RULE_EVALUATION_WAIT_MARGIN: Duration = Duration::from_secs(1);
 
 /// One folder whose `rules/` Codex reads rule files from, as one enabled config layer names it.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -66,7 +57,7 @@ pub(super) struct RuleFileText {
     pub(super) path: PathBuf,
     /// Resolved original entry for direct and copied personal rules.
     pub(super) selected: Option<PathBuf>,
-    /// Apply the one-time migration during evaluation only.
+    /// Apply the one-time migration only to the checked and displayed source.
     pub(super) legacy: bool,
     /// Its original text.
     pub(super) text: String,
@@ -262,60 +253,15 @@ pub(super) async fn read_rule_file_texts(
     Ok(files)
 }
 
-/// Each file evaluated in turn by one evaluator, as Codex's loader carries one across them, away
-/// from the async workers, up to the first file Codex refuses, after which Codex loads none. The
-/// evaluation stops at the sources' time limit; a call that runs on past it without reaching
-/// starlark's check is left to its thread, and the file it is in fails as `Unloadable`, one that
-/// did not finish. Fails with `EvaluationStopped` where the evaluating task ended unanswered.
-pub(super) async fn evaluate_rule_files(
-    files: Vec<RuleFileText>,
-    sources: &CodexRuleSources<'_>,
-) -> Result<Vec<(RuleFileText, Result<EvaluatedRuleFile, String>)>, CodexRulesError> {
-    let Some(first_file) = files.first() else {
-        return Ok(Vec::new());
-    };
-    let running_file = Arc::new(Mutex::new(first_file.path.clone()));
-    let evaluator_running_file = Arc::clone(&running_file);
-    let evaluator_path_rules = sources.path_rules;
-    let working_folder = sources.project_folder.to_string_lossy().into_owned();
-    let home_folder = sources.home_folder.to_string_lossy().into_owned();
-    let time_limit = sources.evaluation_time_limit;
-    let mut evaluation = tokio::task::spawn_blocking(move || {
-        let evaluator = RuleFileEvaluator::new(evaluator_path_rules, working_folder, home_folder);
-        let deadline = Instant::now() + time_limit;
-        let mut evaluated = Vec::with_capacity(files.len());
-        for file in files {
-            file.path.clone_into(&mut lock(&evaluator_running_file));
-            let masked = file
-                .legacy
-                .then(|| crate::plugins::accounts::files::legacy::masked(&file.text));
-            let outcome = evaluator.evaluate(
-                &file.path.to_string_lossy(),
-                masked.as_deref().unwrap_or(&file.text),
-                deadline,
-            );
-            let is_refused = outcome.is_err();
-            evaluated.push((file, outcome));
-            if is_refused {
-                break;
-            }
+impl RuleFileText {
+    /// The effective source preserves every original byte offset.
+    pub(super) fn source(&self) -> std::borrow::Cow<'_, str> {
+        if self.legacy {
+            crate::plugins::accounts::files::legacy::masked(&self.text).into()
+        } else {
+            self.text.as_str().into()
         }
-        evaluated
-    });
-    let waited = wait_within(
-        Pin::new(&mut evaluation),
-        time_limit + RULE_EVALUATION_WAIT_MARGIN,
-        None,
-    )
-    .await;
-    let Some(finished) = waited else {
-        let path = lock(&running_file).clone();
-        return Err(CodexRulesError::Unloadable {
-            path,
-            reason: "did not finish".to_owned(),
-        });
-    };
-    finished.map_err(CodexRulesError::EvaluationStopped)
+    }
 }
 
 /// Codex reads regular files in name order, skipping links. Run on a disk worker.

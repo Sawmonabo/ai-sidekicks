@@ -322,6 +322,10 @@ impl<'a> StandingRead<'a> {
             })
             .unzip();
         Ok(Files {
+            command: sources
+                .guest
+                .as_ref()
+                .and_then(|guest| guest.command.clone()),
             homes,
             projects: sources.projects.clone(),
             folders,

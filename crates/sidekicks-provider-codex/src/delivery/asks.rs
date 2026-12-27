@@ -35,7 +35,7 @@ use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
     CommandRuleOffer, McpToolAsk, McpToolDecision, PermissionAskPort, ProviderAskAction,
     ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
-    ProviderRuleNotKeptError,
+    ProviderRuleNotKeptError, RuleGrantRejection,
 };
 use sidekicks_provider::port::question::{QuestionPort, QuestionReply};
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
@@ -86,8 +86,10 @@ pub(crate) async fn save_project_rule(
     login: crate::rules::RuleLogin,
     project_folders: &[std::path::PathBuf],
     rule: &ProviderAskRule,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let holds = hold_codex_project_rule_files(project_folders).await?;
+) -> Result<(), ProviderRuleNotKeptError> {
+    let holds = hold_codex_project_rule_files(project_folders)
+        .await
+        .map_err(|error| ProviderRuleNotKeptError::Failed(Box::new(error)))?;
     write_into_project_folders(
         project_folders,
         rule,
@@ -111,8 +113,31 @@ pub(crate) async fn save_project_rule(
         },
         Vec::new(),
     )
-    .await?;
-    Ok(())
+    .await
+    .map_err(|error| {
+        if let CodexRulesError::Unloadable {
+            path,
+            reason,
+            rollback,
+        } = error.original()
+        {
+            let rollback_failed = rollback.is_some() || !error.cleanup_failures().is_empty();
+            if rollback_failed {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "rule rollback failed"
+                );
+            }
+            let message = format!("{} · {reason}", path.display());
+            let detail = sidekicks_provider::driver::contract::error::read_provider_words(&message)
+                .expect("a rejected rule identifies its file");
+            return ProviderRuleNotKeptError::Rejected(RuleGrantRejection {
+                detail,
+                rollback_failed,
+            });
+        }
+        ProviderRuleNotKeptError::Failed(Box::new(error))
+    })
 }
 
 /// Writes a project's rule into one of the project's working folders, or takes back what it wrote.
@@ -370,12 +395,9 @@ impl CodexAskHandOff {
         if let Some(made_rule) = made_rule
             && made_rule.rule.kind == RememberedScopeKind::Project
         {
-            let rule_not_kept = |source: Box<dyn Error + Send + Sync>| {
-                DriverError::RuleNotKept(ProviderRuleNotKeptError { source })
-            };
             service
                 .check_personal_home()
-                .map_err(|error| rule_not_kept(Box::new(error)))?;
+                .map_err(|error| ProviderRuleNotKeptError::Failed(Box::new(error)))?;
             if let Some(guest) = &service.dependencies().guest {
                 crate::rules::settings::ProjectEdit::Grant {
                     project_folders: made_rule.project_folders.clone(),
@@ -383,7 +405,10 @@ impl CodexAskHandOff {
                 }
                 .send(&service, guest)
                 .await
-                .map_err(|error| rule_not_kept(Box::new(error)))?;
+                .map_err(|error| match error {
+                    DriverError::RuleNotKept(refusal) => refusal,
+                    other => ProviderRuleNotKeptError::Failed(Box::new(other)),
+                })?;
             } else {
                 save_project_rule(
                     &self.dependencies.project_rules,
@@ -392,8 +417,7 @@ impl CodexAskHandOff {
                     &made_rule.project_folders,
                     &made_rule.rule,
                 )
-                .await
-                .map_err(rule_not_kept)?;
+                .await?;
             }
         }
         Ok(())

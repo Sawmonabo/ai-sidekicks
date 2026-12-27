@@ -6,7 +6,6 @@ use sidekicks_platforms::PathRules;
 
 use super::{HomeReplies, list_home_rows};
 use crate::config_read::permission_profiles::CodexPermissionRequirements;
-use crate::rules::RULE_EVALUATION_TIME_LIMIT;
 use crate::rules::listing::test_machine::{TRUSTED_MOUNT, file_path, mount, pattern};
 use crate::rules::listing::{CodexRuleListingSources, CodexRuleProject};
 
@@ -30,7 +29,6 @@ fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
         projects: &projects,
         place: None,
         path_rules: PathRules::Posix,
-        evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
     };
     let home_reply = home_reply();
     let project_reply = project_reply(&home_reply);

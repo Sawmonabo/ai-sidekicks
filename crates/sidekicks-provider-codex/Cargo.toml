@@ -11,7 +11,6 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
-anyhow.workspace = true
 # The loopback stand-in endpoint the compaction calibration runs a provider build against.
 axum = { workspace = true, features = ["http1", "tokio"] }
 base16ct.workspace = true

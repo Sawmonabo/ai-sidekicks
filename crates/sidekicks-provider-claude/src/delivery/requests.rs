@@ -349,8 +349,8 @@ impl ClaudeInboundRequests {
             .answer_rules
             .keep(live, &made_rule)
             .await
-            .map_err(|error: ClaudeAnswerRuleError| ProviderRuleNotKeptError {
-                source: Box::new(error),
+            .map_err(|error: ClaudeAnswerRuleError| {
+                ProviderRuleNotKeptError::Failed(Box::new(error))
             })?;
         Ok(())
     }

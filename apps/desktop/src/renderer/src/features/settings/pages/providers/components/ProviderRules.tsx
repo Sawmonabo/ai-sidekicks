@@ -225,7 +225,7 @@ function Notices({
       <div key={key} className="meridian-settings-page__aside">
         {row.file === undefined
           ? placedPath(`${section.name} settings`, row.place)
-          : `${section.name} ignored ${placedPath(row.file, row.place)}`}
+          : `${section.name} · ${placedPath(row.file, row.place)}`}
         {" · "}
         {providerSentences(row.message)}
         {ref !== undefined && <OpenSettingsFile onOpen={() => bridge.native.openInEditor(ref)} />}

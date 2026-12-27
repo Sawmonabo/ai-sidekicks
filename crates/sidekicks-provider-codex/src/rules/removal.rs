@@ -1,7 +1,5 @@
-//! Taking rule calls out of rule files: every byte of each file but the calls kept, the edited
-//! texts evaluated together beside the files Codex reads with them, and nothing written unless
-//! every edit passes; a file left with no rule is deleted. Both revokes, the settings page's and
-//! an approval's, edit files this way.
+//! Keep all original bytes outside the selected calls, check the edited
+//! snapshots with Codex, then publish to the same held entries.
 
 use std::io;
 use std::ops::Range;
@@ -14,9 +12,9 @@ use sidekicks_std::file::atomic_write::write_and_flush_while;
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use tokio_util::sync::CancellationToken;
 
-use super::evaluator::EvaluatedRuleFile;
+use super::check::{RuleChecker, Verdict};
 use super::file_holds::CodexRuleFileHold;
-use super::loading::{RuleFileOrigin, evaluate_rule_files, read_rule_file_texts};
+use super::loading::{RuleFileOrigin, read_rule_file_texts};
 use super::project::Directory;
 use super::{CodexRuleSources, CodexRulesError, rule_lines};
 
@@ -33,15 +31,12 @@ pub(super) struct RuleFileEdit {
     pub(super) spans: Vec<Range<usize>>,
 }
 
-/// Takes each edit's calls out of its text, evaluates every edited text together beside the files
-/// `sources` reads, and only then writes each file, or deletes one left with no rule line. Refuses
-/// with `RevokeRefused`, every file untouched, where an edited file would not load or
-/// `still_makes_rule` finds the rule in it; fails with `Unloadable`, every file untouched, where
-/// another file does not load, and with `Write` or `Delete` where a file cannot be changed.
+/// Hold every original through the final conditional writes. A provider
+/// rejection of any edited snapshot leaves all files untouched.
 pub(super) async fn remove_rule_calls(
     sources: &CodexRuleSources<'_>,
+    checker: &RuleChecker,
     edits: Vec<RuleFileEdit>,
-    still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
     let mut selected = Vec::new();
     for edit in edits {
@@ -75,7 +70,7 @@ pub(super) async fn remove_rule_calls(
             kept: take_out_calls(edit.text, edit.spans),
         });
     }
-    check_edited_files(sources, &selected, still_makes_rule).await?;
+    check_edited_files(sources, checker, &selected).await?;
     let login = sources
         .rule_folders
         .iter()
@@ -90,7 +85,7 @@ pub(super) async fn remove_rule_calls(
         Ok(())
     })
     .await
-    .map_err(CodexRulesError::EvaluationStopped)?
+    .map_err(CodexRulesError::WorkerStopped)?
 }
 
 struct SelectedEdit {
@@ -175,14 +170,12 @@ fn take_out_calls(mut text: String, mut spans: Vec<Range<usize>>) -> String {
     text
 }
 
-// Evaluates the files `sources` reads with each of `edited` in place of its file's text, as Codex
-// would load them once they are written; refuses with `RevokeRefused` where an edited file does
-// not load or `still_makes_rule` finds the rule in it, and fails with `Unloadable` where another
-// file does not load.
+// Re-read the layers to confirm the same file and migration source. Only
+// edited files need a provider process.
 async fn check_edited_files(
     sources: &CodexRuleSources<'_>,
+    checker: &RuleChecker,
     edited: &[SelectedEdit],
-    still_makes_rule: impl Fn(&EvaluatedRuleFile, &str) -> bool,
 ) -> Result<(), CodexRulesError> {
     let mut files = read_rule_file_texts(sources).await?;
     for edit in edited {
@@ -195,28 +188,13 @@ async fn check_edited_files(
             })
             .ok_or_else(|| changed(&edit.hold))?;
         edit.kept.clone_into(&mut file.text);
-    }
-    for (file, evaluated) in evaluate_rule_files(files, sources).await? {
-        let is_edited = edited.iter().any(|edit| edit.hold.file() == file.path);
-        let evaluated = match evaluated {
-            Ok(evaluated) => evaluated,
-            Err(reason) if is_edited => {
-                return Err(CodexRulesError::RevokeRefused {
-                    path: file.path,
-                    reason,
-                });
-            }
-            Err(reason) => {
-                return Err(CodexRulesError::Unloadable {
-                    path: file.path,
-                    reason,
-                });
-            }
-        };
-        if is_edited && still_makes_rule(&evaluated, &file.text) {
+        if let Verdict::Refused(reason) = checker
+            .check(sources.home_folder, &file.path, &file.source())
+            .await
+        {
             return Err(CodexRulesError::RevokeRefused {
-                path: file.path,
-                reason: "the file still makes the rule".to_owned(),
+                path: file.path.clone(),
+                reason,
             });
         }
     }

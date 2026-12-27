@@ -14,13 +14,15 @@ use sidekicks_contracts::provider::settings::rules::{
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::contract::rules::RuleReading;
 
 use super::{
-    CodexRuleAccountHome, CodexRuleListingSources, CodexRuleProject, HomeRuleFolders, list_rules,
-    revoke_listed_rule,
+    CodexRuleAccountHome, CodexRuleListingSources, CodexRuleProject, HomeRuleFolders,
+    list_codex_standing_rules, revoke_listed_rule,
 };
+use crate::rules::CodexRulesError;
+use crate::rules::check::{RuleChecker, Verdict};
 use crate::rules::loading::{CodexRuleFolder, RuleFileOrigin};
-use crate::rules::{CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 
 /// A call written across lines with a comment inside and odd spacing, which a rendering would not
 /// give back as written.
@@ -126,7 +128,6 @@ impl Machine {
             projects: &self.projects,
             place: None,
             path_rules: PathRules::NATIVE,
-            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
         }
     }
 
@@ -144,12 +145,19 @@ impl Machine {
 
     /// The machine's standing rules.
     pub(crate) async fn list(&self) -> Vec<ProviderStandingRule> {
-        list_rules(&self.sources(), &self.rule_folders)
+        self.list_with(&RuleChecker::Fixture(|_| Verdict::Accepted))
+            .await
+            .rows
+    }
+
+    /// Read the listing with the specified provider response.
+    pub(in crate::rules) async fn list_with(
+        &self,
+        checker: &RuleChecker,
+    ) -> RuleReading<ProviderStandingRule> {
+        list_codex_standing_rules(&self.sources(), &self.rule_folders, checker)
             .await
             .expect("the rules list")
-            .into_iter()
-            .map(|listed| listed.rule)
-            .collect()
     }
 
     /// The revoke of the rule `rule_id` names over the machine's rule folders.
@@ -157,7 +165,14 @@ impl Machine {
         &self,
         rule_id: &ProviderStandingRuleId,
     ) -> Result<ProviderStandingRuleRevokeOutcome, CodexRulesError> {
-        revoke_listed_rule(&self.sources(), &self.rule_folders, rule_id).await
+        let checker = RuleChecker::Fixture(|text| {
+            assert!(
+                text.starts_with(';') || text == "for word in [\"ls\"]:\n",
+                "{text}"
+            );
+            Verdict::Refused("Expected a statement".to_owned())
+        });
+        revoke_listed_rule(&self.sources(), &self.rule_folders, rule_id, &checker).await
     }
 }
 

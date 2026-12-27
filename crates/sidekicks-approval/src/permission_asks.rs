@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest, ApprovalResolveResponse,
-    ApprovalRuleSaveFailure, RememberedScopeKind,
+    RememberedScopeKind,
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -71,7 +71,7 @@ use crate::permission_check::{
     BLOCKED_BY_RULE_REFUSAL, PermissionCheck, PermissionCheckError, ProviderAskVerdict,
     card_input_digest,
 };
-use crate::refusals::approval_rule_not_kept;
+use crate::refusals::{approval_rule_not_kept, provider_rule_not_kept};
 use crate::rules::{ApprovalRuleError, ApprovalRules, RuleWriteHold};
 use crate::service::{ApprovalService, ApprovalServiceError, ResolveAnswer, ResolvedAnswer};
 use crate::store::{
@@ -527,6 +527,7 @@ impl PermissionAsks {
                             approval_rule_not_kept(
                                 card.approval_request_id,
                                 error.record_failure(&made),
+                                None,
                                 error,
                             )
                         })?;
@@ -534,12 +535,7 @@ impl PermissionAsks {
                 Ok(())
             }
             Err(PermissionAskError::Driver(DriverError::RuleNotKept(not_kept))) => {
-                Err(approval_rule_not_kept(
-                    card.approval_request_id,
-                    ApprovalRuleSaveFailure::ProviderSaveFailed,
-                    not_kept,
-                )
-                .into())
+                Err(provider_rule_not_kept(card.approval_request_id, not_kept).into())
             }
             Err(error) => Err(error),
         }
