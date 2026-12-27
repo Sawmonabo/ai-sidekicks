@@ -7,10 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::{
-    EventKind,
-    event::{ModifyKind, RenameMode},
-};
+use notify::EventKind;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -33,6 +30,8 @@ use crate::engine::ports::PortError;
 use crate::globs::{BATCH, Patterns, glob_path, matches};
 
 const QUIET: Duration = Duration::from_millis(250);
+// The glob runtime's input limit is independent of the number of paths in one burst.
+const PENDING_PATHS: usize = 16_384;
 
 #[derive(Deserialize)]
 struct Options {
@@ -52,6 +51,7 @@ enum Kind {
 /// An armed native watch with a pending batch of relative paths.
 pub(super) struct Watch {
     reader: AbortHandle,
+    capacity: Arc<Semaphore>,
     root: PathBuf,
     patterns: Vec<String>,
     deadline: Option<Instant>,
@@ -138,34 +138,53 @@ impl Watch {
             .map_err(|error| unavailable(error.to_string()))?;
         let root = watch.root.clone();
         let engine = Arc::clone(&services.engine);
+        let capacity = Arc::new(Semaphore::new(PENDING_PATHS));
+        let slots = Arc::clone(&capacity);
         let reader = tokio::spawn(async move {
             // Only this watch waits when its batch fills. Keep draining the
             // shared worker so it can dispatch the comparison and other watches.
-            let capacity = Arc::new(Semaphore::new(BATCH));
             let reader = tokio::task::id();
             loop {
                 match watch.next_event().await {
                     Ok(event) => {
-                        for (index, path) in event.paths.into_iter().enumerate() {
-                            let Some(kind) = change_kind(event.kind, index) else {
-                                continue;
-                            };
-                            if !events.contains(&kind) || !path.starts_with(&watch.root) {
+                        let kind = match event.kind {
+                            EventKind::Create(_) => Kind::Add,
+                            EventKind::Remove(_) => Kind::Unlink,
+                            EventKind::Modify(_) => Kind::Change,
+                            EventKind::Any | EventKind::Access(_) | EventKind::Other => continue,
+                        };
+                        if !events.contains(&kind) {
+                            continue;
+                        }
+                        for path in event.paths {
+                            if !path.starts_with(&watch.root) {
                                 continue;
                             }
                             let writer = engine.observe_path(&path);
-                            let Ok(slot) = Arc::clone(&capacity).acquire_owned().await else {
+                            let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
                                 return;
                             };
-                            let observation = Observation { kind, writer, _slot: slot };
-                            let change = Change { id, reader, path, observation };
+                            let observation = Observation {
+                                kind,
+                                writer,
+                                _slot: slot,
+                            };
+                            let change = Change {
+                                id,
+                                reader,
+                                path,
+                                observation,
+                            };
                             if changes.send(change).await.is_err() {
                                 return;
                             }
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%id, error = &error as &(dyn Error + 'static), "a workflow file watch lost its connection");
+                        tracing::warn!(
+                            %id, error = &error as &(dyn Error + 'static),
+                            "a workflow file watch lost its connection"
+                        );
                         let original = watch.root.clone();
                         drop(watch);
                         watch = loop {
@@ -174,7 +193,8 @@ impl Watch {
                                 Ok(next) if next.root == original => break next,
                                 Ok(_) => tracing::warn!(%id, "the watched directory changed"),
                                 Err(error) => tracing::warn!(
-                                    %id, error = &error as &(dyn Error + 'static), "the watched directory is unavailable"
+                                    %id, error = &error as &(dyn Error + 'static),
+                                    "the watched directory is unavailable"
                                 ),
                             }
                         };
@@ -185,6 +205,7 @@ impl Watch {
         .abort_handle();
         Ok(Self {
             reader,
+            capacity,
             root,
             patterns,
             deadline: None,
@@ -203,27 +224,7 @@ impl Watch {
             change.kind = Kind::Add;
         }
         self.pending.insert(path, change);
-        self.deadline = Some(if self.pending.len() >= BATCH {
-            Instant::now()
-        } else {
-            Instant::now() + QUIET
-        });
-    }
-}
-
-fn change_kind(event: EventKind, index: usize) -> Option<Kind> {
-    match event {
-        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-            Some(Kind::Add)
-        }
-        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-            Some(Kind::Unlink)
-        }
-        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-            Some(if index == 0 { Kind::Unlink } else { Kind::Add })
-        }
-        EventKind::Modify(_) => Some(Kind::Change),
-        EventKind::Any | EventKind::Access(_) | EventKind::Other => None,
+        self.deadline = Some(Instant::now() + QUIET);
     }
 }
 
@@ -240,6 +241,7 @@ impl Drop for Watch {
 pub(super) type Comparison = Result<Option<Occurrence>, PortError>;
 
 async fn compare(
+    id: WorkflowDefinitionId,
     engine: Arc<WorkflowEngine>,
     pending: BTreeMap<PathBuf, Observation>,
     root: PathBuf,
@@ -252,12 +254,16 @@ async fn compare(
         .into_iter()
         .map(|(path, change)| (path, (change.kind, change.writer)))
         .collect::<Vec<_>>();
-    let mut mask = Vec::with_capacity(entries.len());
-    let mut size = entries.len();
+    let mut mask = vec![false; entries.len()];
+    let mut remaining = (0..entries.len())
+        .step_by(BATCH)
+        .map(|start| (start, (start + BATCH).min(entries.len())))
+        .rev()
+        .collect::<Vec<_>>();
     let mut batch = (entries, patterns, root);
-    while mask.len() < batch.0.len() {
-        let start = mask.len();
-        let end = (start + size).min(batch.0.len());
+    let mut failed = Vec::new();
+    let mut retrying = false;
+    while let Some((start, end)) = remaining.pop() {
         let outcome;
         (batch, outcome) = tokio::task::spawn_blocking(move || {
             let (entries, patterns, root) = &batch;
@@ -275,13 +281,30 @@ async fn compare(
         })
         .await?;
         match outcome {
-            Ok(matched) => mask.extend(matched),
-            Err(reason) => {
-                tracing::warn!(%reason, "retrying a workflow file comparison");
-                // A large group can exceed one matcher invocation's budget.
-                size = (end - start).div_ceil(2);
-                tokio::time::sleep(RETRY_AFTER).await;
+            Ok(matched) => {
+                if matched.len() != end - start {
+                    return Err("the file matcher returned an incomplete result".into());
+                }
+                mask[start..end].copy_from_slice(&matched);
             }
+            Err(_) if end - start > 1 => {
+                let middle = usize::midpoint(start, end);
+                remaining.push((middle, end));
+                remaining.push((start, middle));
+            }
+            Err(_) if !retrying => failed.push((start, end)),
+            Err(reason) => {
+                tracing::error!(
+                    %id, path = %batch.0[start].0.display(), %reason,
+                    "could not match this file after retrying, continuing with the other paths"
+                );
+            }
+        }
+        if remaining.is_empty() && !failed.is_empty() {
+            tracing::warn!(%id, count = failed.len(), "retrying workflow file comparisons");
+            tokio::time::sleep(RETRY_AFTER).await;
+            retrying = true;
+            remaining = std::mem::take(&mut failed);
         }
     }
     let (entries, _, _) = batch;
@@ -331,7 +354,10 @@ impl Armed {
     fn file_deadline(&self) -> Option<Instant> {
         match &self.source {
             Source::Files(watch)
-                if matches!(watch.batch, Batch::Idle) && self.definition.waiting.is_none() =>
+                if matches!(watch.batch, Batch::Idle)
+                    && self.definition.waiting.is_none()
+                    // No accepted observation for this watch is still in the shared inbox.
+                    && watch.capacity.available_permits() + watch.pending.len() == PENDING_PATHS =>
             {
                 watch.deadline
             }
@@ -392,6 +418,7 @@ impl Worker {
             {
                 watch.deadline = None;
                 watch.batch = Batch::Comparing(tasks.spawn(compare(
+                    armed.definition.id,
                     Arc::clone(&self.services.engine),
                     std::mem::take(&mut watch.pending),
                     watch.root.clone(),
@@ -422,7 +449,10 @@ impl Worker {
                 }
                 Ok(None) => Batch::Idle,
                 Err(error) => {
-                    tracing::error!(%id, error = error.as_ref() as &(dyn Error + 'static), "a file batch could not be compared");
+                    tracing::error!(
+                        %id, error = error.as_ref() as &(dyn Error + 'static),
+                        "a file batch could not be compared"
+                    );
                     Batch::Idle
                 }
             };

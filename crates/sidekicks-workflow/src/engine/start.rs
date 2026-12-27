@@ -421,7 +421,7 @@ impl WorkflowRunStarter {
         // What a start that makes no run cannot clean up, each on the one sequence of its run.
         let mut faults = self.recorder.ended_run_faults();
         let prepared = match self
-            .prepare(start.session_id, workflow_run_id, &checked, cancel)
+            .prepare(&start, workflow_run_id, &checked, cancel)
             .await
         {
             Ok(prepared) => prepared,

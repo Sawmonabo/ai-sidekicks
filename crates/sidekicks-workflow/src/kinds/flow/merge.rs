@@ -18,7 +18,8 @@ const MAX_FIELD_MATCHES: usize = 10_000;
 /// The input count determines the handles even before the mode runs.
 pub(super) fn params() -> Value {
     json!([
-        {"id":"numberInputs","type":"number","label":"Number of inputs","default":DEFAULT_FLOW_BRANCHES},
+        {"id":"numberInputs","type":"number","label":"Number of inputs",
+         "default":DEFAULT_FLOW_BRANCHES},
         {"id":"mode","type":"select","label":"Mode","required":true,"default":"append","options":[
             {"value":"append","label":"Append"},
             {"value":"combineByField","label":"Combine by field"},
@@ -26,9 +27,11 @@ pub(super) fn params() -> Value {
             {"value":"chooseBranch","label":"Choose branch"},
             {"value":"firstToArrive","label":"First to arrive"}
         ]},
-        {"id":"field","type":"string","label":"Field","required":true,"showWhen":{"mode":["combineByField"]},
+        {"id":"field","type":"string","label":"Field","required":true,
+         "showWhen":{"mode":["combineByField"]},
          "help":format!("Keep all matches, up to {MAX_FIELD_MATCHES} items.")},
-        {"id":"input","type":"number","label":"Input","default":1,"showWhen":{"mode":["chooseBranch"]}}
+        {"id":"input","type":"number","label":"Input","default":1,
+         "showWhen":{"mode":["chooseBranch"]}}
     ])
 }
 

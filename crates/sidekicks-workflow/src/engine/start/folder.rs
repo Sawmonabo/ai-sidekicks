@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -13,7 +12,7 @@ use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workspace::run_setup_gates::execution_root::context::RunContextBinding;
 
-use super::{CheckedStart, WorkflowRunStartError, WorkflowRunStarter};
+use super::{CheckedStart, WorkflowRunStart, WorkflowRunStartError, WorkflowRunStarter};
 
 /// The folder a run works in: the session's, or its own, which the start made and removes when it
 /// ends without a run.
@@ -53,12 +52,13 @@ impl WorkflowRunStarter {
     // own folder where neither binds and the session has none.
     pub(super) async fn prepare(
         &self,
-        session_id: SessionId,
+        start: &WorkflowRunStart,
         workflow_run_id: WorkflowRunId,
         checked: &CheckedStart,
         mut cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<PreparedStart, WorkflowRunStartError> {
         let started_at = WireInstant::now();
+        let session_id = start.session_id;
         let binding = match (&checked.project_root, checked.session.shape) {
             (Some(root), _) => Some(
                 self.binder
@@ -76,7 +76,7 @@ impl WorkflowRunStarter {
                         &mut cancel_before_queue,
                     )
                     .await
-                    .map_err(WorkflowRunStartError::Binding)?,
+                    .map_err(|error| WorkflowRunStartError::session_binding(error, start))?,
             ),
             (None, SessionShape::Chat) => None,
         };

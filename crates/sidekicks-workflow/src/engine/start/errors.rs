@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -16,6 +17,7 @@ use sidekicks_store::machine::registry::MachineRegistryReadError;
 use sidekicks_workspace::run_setup_gates::RunSetupGateError;
 use sidekicks_workspace::working_folder::{ProjectEnvironmentReadError, WorkingFolderReadError};
 
+use super::WorkflowRunStart;
 use crate::definitions::kept_values::WorkflowKeptValueError;
 use crate::definitions::stored_document::StoredDocumentError;
 use crate::definitions::versions::history::WorkflowVersionsError;
@@ -156,6 +158,22 @@ pub(crate) enum WorkflowRunStartError {
 }
 
 impl WorkflowRunStartError {
+    /// A first worktree consumes the cancellation check at reservation. Only a withdrawn
+    /// socket command turns that refusal into cancellation. A lost callback grant stays refused.
+    pub(super) fn session_binding(error: RunSetupGateError, start: &WorkflowRunStart) -> Self {
+        if let RunSetupGateError::Refused(refusal) = &error
+            && refusal.code == RefusalCode::AuthCallerRefused
+            && start
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.cancellation.as_ref())
+                .is_some_and(|socket| socket.is_canceled())
+        {
+            return Self::Canceled;
+        }
+        Self::Binding(error)
+    }
+
     /// A lost callback grant and a canceled socket request have distinct replies.
     pub(super) fn append(error: SessionEventAppendError, agent: bool) -> Self {
         match error {

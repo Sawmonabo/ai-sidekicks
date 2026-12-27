@@ -1,7 +1,6 @@
 //! Watches run where the files live. The distribution arms and filters inotify on its own
 //! disk, so even a rescan crosses the channel only as bounded change notices.
 
-use sidekicks_std::missing_entry::is_missing_entry;
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -13,6 +12,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{HeldFolder, HeldFolderPlace, Spawner, inotify_watch_ceiling};
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Mutex;
 
@@ -21,6 +21,8 @@ use crate::git::worktree::watch::ReadWatchCeiling;
 use crate::git::worktree::watch::ignored_paths::{
     TreeCoverage, count_git_folder_watches, count_kept_folders, git_folder_roots,
 };
+
+mod events;
 
 /// An operation on the distribution's own files and kernel watches.
 #[derive(Serialize, Deserialize)]
@@ -363,7 +365,7 @@ pub async fn serve(
     }
 }
 
-/// A recursive watch that retains event kinds and rename pairs for workflow triggers.
+/// A recursive watch that reports both sides of a rename in order.
 pub struct EventWatch {
     /// The parent for a file or the directory itself, resolved in the target place.
     pub root: PathBuf,
@@ -371,11 +373,7 @@ pub struct EventWatch {
 }
 
 enum Events {
-    Native {
-        _watcher: RecommendedWatcher,
-        changes: tokio::sync::mpsc::Receiver<notify::Result<notify::Event>>,
-        overflow: Arc<std::sync::atomic::AtomicBool>,
-    },
+    Native(Box<events::Native>),
     Distribution(WslStream),
 }
 
@@ -395,64 +393,17 @@ impl EventWatch {
     }
 
     async fn native(path: PathBuf) -> io::Result<Self> {
-        tokio::task::spawn_blocking(move || {
-            if !path.is_absolute() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Choose an absolute file or folder path.",
-                ));
-            }
-            let path = std::fs::canonicalize(path)?;
-            let root = if path.is_file() {
-                path.parent().unwrap_or(&path).to_owned()
-            } else {
-                path.clone()
-            };
-            let (feed, changes) = tokio::sync::mpsc::channel(super::FEED_CAPACITY);
-            let overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let lost = Arc::clone(&overflow);
-            let mut watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if event.as_ref().is_ok_and(|event| event.kind.is_access()) {
-                        return;
-                    }
-                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                        feed.try_send(event)
-                    {
-                        lost.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                })
-                .map_err(io::Error::other)?;
-            watcher
-                .watch(&path, notify::RecursiveMode::Recursive)
-                .map_err(io::Error::other)?;
-            Ok(Self {
-                root,
-                events: Events::Native {
-                    _watcher: watcher,
-                    changes,
-                    overflow,
-                },
-            })
+        let (root, watch) = events::Native::open(&path).await?;
+        Ok(Self {
+            root,
+            events: Events::Native(Box::new(watch)),
         })
-        .await?
     }
 
     /// Wait for one file event. A failed watch must be replaced before processing more events.
     pub async fn next_event(&mut self) -> io::Result<notify::Event> {
         match &mut self.events {
-            Events::Native {
-                changes, overflow, ..
-            } => {
-                let event = changes
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::other("The file watch ended."))?;
-                if overflow.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    return Err(io::Error::other("The file watch fell behind."));
-                }
-                event.map_err(io::Error::other)
-            }
+            Events::Native(watch) => watch.next().await,
             Events::Distribution(stream) => stream.read_reply().await,
         }
     }
