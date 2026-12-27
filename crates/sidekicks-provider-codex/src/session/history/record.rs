@@ -10,7 +10,7 @@ use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
@@ -40,6 +40,7 @@ use crate::delivery::rows::{
     is_codex_tool_item, item_key, item_type, read_codex_item_completed_row, read_codex_item_prose,
     read_codex_tool_start_row, read_duration_ms, read_tool_failure_status, recorded_server,
 };
+use crate::run::helper_move::is_codex_helper_move_note;
 use crate::thread::view::request_thread_reading;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexPageCursors,
@@ -127,6 +128,9 @@ pub(crate) async fn read_codex_record_after(
             }
             let mut key = item_key(run.run_id, id, &item);
             if kind == USER_MESSAGE_ITEM_TYPE {
+                if is_helper_move_note(&item) {
+                    continue;
+                }
                 let client = read_non_empty_string(&item, "clientId");
                 // A helper's native assignment and a delivered peer message
                 // belong to their own lifecycles. A client id alone proves neither.
@@ -378,6 +382,14 @@ impl RecordedItems {
             }
         }
     }
+}
+
+/// The app steers a move into an existing turn. Its echo is neither a prompt
+/// nor a new opening, even after the in-memory steer has been forgotten.
+pub(super) fn is_helper_move_note(item: &Map<String, Value>) -> bool {
+    read_non_empty_string(item, "clientId")
+        .and_then(|id| QueueItemId::new(id).ok())
+        .is_some_and(is_codex_helper_move_note)
 }
 
 /// One native prompt shared by full imports and restart comparisons.

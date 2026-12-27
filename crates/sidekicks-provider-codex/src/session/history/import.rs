@@ -25,7 +25,7 @@ use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_workspace::wsl::{distribution_place, placed_path};
 
-use super::record::{RecordedItems, recorded_codex_item, recorded_prompt};
+use super::record::{RecordedItems, is_helper_move_note, recorded_codex_item, recorded_prompt};
 use super::{CODEX_TURNS_PAGE_LIMIT, read_turns_page};
 use crate::app_server_protocol::{
     THREAD_LIST_METHOD, THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
@@ -349,8 +349,9 @@ fn map_item(
     shells: &Arc<[PathBuf]>,
 ) -> Result<(), CodexError> {
     if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) {
-        if let Some(prompt) =
-            recorded_prompt(item, turn.occurred_at.clone()).map_err(CodexError::Driver)?
+        if !is_helper_move_note(item)
+            && let Some(prompt) =
+                recorded_prompt(item, turn.occurred_at.clone()).map_err(CodexError::Driver)?
         {
             turn.rows.push(ImportedRow::Prompt(prompt));
         }
