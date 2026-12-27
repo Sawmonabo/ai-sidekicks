@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { app } from "electron";
 import { APP_BUNDLE_IDENTIFIER, APP_DISPLAY_NAME } from "@ai-sidekicks/contracts/app-identity";
-import type { InstallRecovery } from "../contract.js";
+import type { InstallRecovery, RelaunchInstaller } from "../contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "../detached.js";
 import {
   checkArtifact,
@@ -49,11 +49,16 @@ foreach ($file in @($env:PREVIOUS, $env:CURRENT)) {
 
 /** NSIS stores the complete per-user installer until the replacement installs. */
 export const windowsInstallRecovery: InstallRecovery = {
+  destination: installedExecutable,
+
   async keepPreviousInstall(copyId, staged) {
     const version = app.getVersion();
     const feed = await packagedFeed();
     const cache = path.join(knownFolder(LOCAL_APP_DATA), feed.updaterCacheDirName);
-    if (path.relative(path.join(cache, "pending"), path.dirname(staged.downloadedFile)) !== "")
+    if (
+      path.extname(staged.downloadedFile).toLowerCase() !== ".exe" ||
+      path.relative(path.join(cache, "pending"), path.dirname(staged.downloadedFile)) !== ""
+    )
       throw new Error("The download is outside the installed updater's cache.");
     const { previous, next } = await releaseDigests(feed, "exe", version, staged);
     const copy = retainedInstaller(copyId);
@@ -66,6 +71,7 @@ export const windowsInstallRecovery: InstallRecovery = {
         checkPrevious();
         checkNext();
       },
+      handOff: (relaunch) => runInstaller(staged.downloadedFile, relaunch),
     };
   },
 
@@ -86,14 +92,19 @@ export const windowsInstallRecovery: InstallRecovery = {
       throw new Error("The installation changed during the update.");
     checkNext();
     checkPrevious();
-    // The native relauncher waits until this process releases the installed files.
-    relaunch({ execPath: copy, args: ["--updated", "/S", "--force-run", "/currentuser"] });
+    runInstaller(copy, relaunch);
   },
 
   async discardPreviousInstall(copyId) {
     await discardArtifact(retainedInstaller(copyId));
   },
 };
+
+// The native relauncher waits for the installed files. Never retry an NSIS
+// refusal through the shell or with elevated privileges.
+function runInstaller(file: string, relaunch: RelaunchInstaller): void {
+  relaunch({ execPath: file, args: ["--updated", "/S", "--force-run", "/currentuser"] });
+}
 
 // Use the account's known folders even if the launching process redirected
 // LOCALAPPDATA, SystemRoot or PATH. Keep the native binding lazy on other hosts.
@@ -127,19 +138,24 @@ function installationKey(): string {
   );
 }
 
+async function installedExecutable(): Promise<string> {
+  const executable = app.getPath("exe");
+  if (
+    !DAEMON_OPERATING_SYSTEMS.win32.isAbsoluteLocalPath(executable) ||
+    path.basename(executable) !== APP_DISPLAY_NAME + ".exe" ||
+    (await realpath(executable)) !== executable
+  )
+    throw new Error("The installed app could not be located.");
+  return executable;
+}
+
 async function verifyInstall(
   publisher: string | string[] | undefined,
   previous: string,
   current: string,
 ): Promise<string> {
-  const executable = app.getPath("exe");
-  if (
-    !publisher ||
-    !DAEMON_OPERATING_SYSTEMS.win32.isAbsoluteLocalPath(executable) ||
-    path.basename(executable) !== APP_DISPLAY_NAME + ".exe" ||
-    (await realpath(executable)) !== executable
-  )
-    throw new Error("The installed app has no verified Windows publisher.");
+  if (!publisher) throw new Error("The installed app has no verified Windows publisher.");
+  const executable = await installedExecutable();
   const system = knownFolder(SYSTEM);
   const shell = path.join(system, "WindowsPowerShell", "v1.0");
   const { stdout } = await promisify(execFile)(

@@ -91,6 +91,8 @@ export type RelaunchInstaller = (options?: RelaunchOptions) => void;
 
 /** A previous installation, kept privately until the replacement service answers. */
 export interface InstallRecovery {
+  /** The canonical destination shared by the original and replacement app. */
+  destination(): Promise<string>;
   /** Retain the authenticated installation and bind this attempt to its destination. */
   keepPreviousInstall(
     copyId: string,
@@ -99,8 +101,8 @@ export interface InstallRecovery {
     readonly fingerprint: string;
     /** Refuse a replacement of a verified file while the receipt was being written. */
     readonly checkFiles?: () => void;
-    /** An image can be exchanged in place without an external installer. */
-    readonly swap?: (relaunch: RelaunchInstaller) => void;
+    /** Schedule only the install checked above. Otherwise use the platform updater. */
+    readonly handOff?: (relaunch: RelaunchInstaller) => void;
   }>;
   /** Reauthenticate the bytes independently of the receipt before scheduling the launch. */
   putBackPreviousInstall(
@@ -180,4 +182,15 @@ export interface MainOperatingSystem
    * compile-time test build flag, so a release bundle carries none of it.
    */
   readonly unobtrusiveWindows?: UnobtrusiveWindows;
+}
+
+/** A completed swap whose launch and reversal both failed. Preserve the receipt
+ * and retry only the launch of the checked replacement. */
+export class PendingRelaunch extends Error {
+  public readonly retry: () => Promise<void>;
+
+  public constructor(retry: () => Promise<void>, cause: unknown) {
+    super("The installation changed but the app could not reopen.", { cause });
+    this.retry = retry;
+  }
 }

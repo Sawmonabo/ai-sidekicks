@@ -1,3 +1,5 @@
+import { setTimeout as pause } from "node:timers/promises";
+import { HANDSHAKE_DEADLINE_MS } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type {
   DaemonRepairingDetails,
   DaemonRepairProgress,
@@ -57,11 +59,12 @@ export async function isLinkedProcessRunning(
   identity: ProcessIdentity,
 ): Promise<boolean> {
   const found = await helper.readProcessIdentity(identity.processId);
-  return (
-    found?.processId === identity.processId &&
-    found.bootId === identity.bootId &&
-    found.processStartTime === identity.processStartTime
-  );
+  return sameProcess(found, identity);
+}
+
+/** Only a same-release, compatible responder can open the desktop. */
+export function requiresRestart(handshake: ClientHelperHandshake): boolean {
+  return handshake.restartOnly || !handshake.initializeResponse.compatible;
 }
 
 /** One link and the service process it reaches, when known. */
@@ -74,14 +77,53 @@ export interface CurrentLink {
  * has already checked its responder. A loss invalidates the earlier answer. */
 export class OpeningLink {
   #current: ClientHelperHandshake | "lost" | undefined;
+  #checking: AbortController | undefined;
 
   public update(state: ClientHelperLinkState): void {
     if (state === "quiet" || state === "open") return;
+    this.#checking?.abort();
     this.#current = typeof state === "object" ? state.reopened : "lost";
+  }
+
+  /** The socket opens before startup recovery can fail. Count each lost attempt,
+   * accepting only a running response from this exact, still-admitted link. */
+  public async waitUntilReady(
+    helper: Pick<ClientHelperProcess, "call">,
+    handshake: ClientHelperHandshake,
+    version: string,
+  ): Promise<void> {
+    this.#checking = new AbortController();
+    const signal = AbortSignal.any([
+      this.#checking.signal,
+      AbortSignal.timeout(HANDSHAKE_DEADLINE_MS),
+    ]);
+    let delay = 50;
+    for (;;) {
+      const status = await helper.call("daemon.status.read", {}, signal);
+      signal.throwIfAborted();
+      if (
+        !sameProcess(status.processIdentity, handshake.verifiedProcess) ||
+        status.version !== version
+      )
+        throw new Error("The background service changed during startup.");
+      if (status.processState === "running") return;
+      if (status.processState !== "starting")
+        throw new Error("The background service did not finish starting.");
+      await pause(delay, undefined, { signal });
+      delay = Math.min(1_000, delay * 2);
+    }
   }
 
   public current(initial: ClientHelperHandshake): ClientHelperHandshake {
     if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
     return this.#current ?? initial;
   }
+}
+
+function sameProcess(found: ProcessIdentity | undefined, identity: ProcessIdentity): boolean {
+  return (
+    found?.processId === identity.processId &&
+    found.bootId === identity.bootId &&
+    found.processStartTime === identity.processStartTime
+  );
 }

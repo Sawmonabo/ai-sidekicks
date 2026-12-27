@@ -42,9 +42,13 @@ import {
 } from "#renderer/hooks/useDaemonStartAction.js";
 import type { DrawnBootCover } from "./hooks/useBootCover.js";
 
+const RESTORING_VERSION = "Restoring the previous version…";
+
 /** What a window hands its boot cover. */
 export interface BootCoverProps {
   readonly cover: DrawnBootCover;
+  /** The installed pair is being recovered or needs a deliberate retry. */
+  readonly updateRecovery?: "restarting" | "error" | undefined;
   /** Restore controls for saved sessions that prevented startup. */
   readonly recovery?: ReactNode;
   /** Asks main to start the service again with a full set of attempts: the card's `Retry`. */
@@ -59,16 +63,19 @@ export interface BootCoverProps {
 /** The boot cover, holding the working line or the not-answering card, fading once answered. */
 export function BootCover(props: BootCoverProps): React.JSX.Element {
   const { cover } = props;
+  const restoring = props.updateRecovery === "restarting" && cover.content.kind === "notAnswering";
   const clock = useClock();
   return (
     <div
       ref={cover.coverRef}
       className="meridian-boot-cover"
       data-fading={cover.isFading ? "" : undefined}
-      data-not-answering={cover.content.kind === "notAnswering" ? "" : undefined}
+      data-not-answering={cover.content.kind === "notAnswering" && !restoring ? "" : undefined}
       inert={cover.isFading}
       aria-busy={
-        props.connection ? props.connection.remote === undefined : cover.content.kind === "working"
+        props.connection
+          ? props.connection.remote === undefined
+          : restoring || cover.content.kind === "working"
       }
       onTransitionEnd={cover.onTransitionEnd}
       onTransitionCancel={cover.onTransitionEnd}
@@ -80,6 +87,9 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
           <>
             {/* The first working line stands; the card, a failure, is said even when drawn first. */}
             <StandingContent>
+              {restoring ? (
+                <WorkingLine line={[RESTORING_VERSION]} spokenLine={RESTORING_VERSION} />
+              ) : null}
               {cover.content.kind === "working" ? (
                 <WorkingLine line={cover.content.line} spokenLine={cover.content.spokenLine} />
               ) : null}
@@ -91,8 +101,9 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
                 restart={props.requestRestart}
               />
             ) : null}
-            {cover.content.kind === "notAnswering" ? (
+            {cover.content.kind === "notAnswering" && !restoring ? (
               <NotAnsweringCard
+                updateFailed={props.updateRecovery === "error"}
                 cannotStart={cover.content.cannotStart}
                 recovery={props.recovery}
                 requestStart={props.requestStart}
@@ -231,6 +242,7 @@ function WorkingLine(props: {
 
 /** The service's own reason takes the place of a generic connection failure. */
 function NotAnsweringCard(props: {
+  readonly updateFailed: boolean;
   readonly requestStart: DaemonStartCall;
   readonly cannotStart: MainProcessState["cannotStart"];
   readonly recovery: ReactNode;
@@ -239,26 +251,33 @@ function NotAnsweringCard(props: {
   const failure =
     props.cannotStart === undefined ? undefined : describeCannotStart(props.cannotStart);
   const title = failure?.title ?? NOT_ANSWERING_MESSAGE;
+  const detail = [
+    failure?.detail,
+    props.updateFailed ? "Couldn’t finish recovering from the update." : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const restoreSessions =
+    props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null;
   return (
     <div className="meridian-boot-cover__card-line">
       <AnnouncedLine
-        element={failure === undefined ? "span" : "div"}
-        words={failure?.detail === undefined ? title : `${title} ${failure.detail}`}
+        element={failure === undefined && !detail ? "span" : "div"}
+        words={detail ? `${title} ${detail}` : title}
         politeness="assertive"
       >
         {title}
-        {failure?.detail === undefined ? null : <div>{failure.detail}</div>}
+        {detail ? <div>{detail}</div> : null}
         {failure?.folder === undefined ? null : (
           <div>
             Folder <WireFigure value={failure.folder} />
           </div>
         )}
       </AnnouncedLine>{" "}
+      {restoreSessions ? props.recovery : null}
       {props.cannotStart?.reason === "turnedOffInLoginItems" ? (
         <OpenLoginItems />
-      ) : props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null ? (
-        props.recovery
-      ) : (
+      ) : !restoreSessions || props.updateFailed ? (
         <TryAgainButton
           word="Retry"
           onPress={() => {
@@ -267,7 +286,7 @@ function NotAnsweringCard(props: {
             });
           }}
         />
-      )}
+      ) : null}
     </div>
   );
 }

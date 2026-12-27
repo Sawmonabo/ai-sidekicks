@@ -251,9 +251,9 @@ export type UpdateState = (
   | { readonly status: "verifying" }
   | { readonly status: "ready"; readonly version: string }
   | { readonly status: "waiting"; readonly waitingOn: DaemonWorkInFlight }
-  | { readonly status: "restarting" }
+  | { readonly status: "restarting"; readonly recovering?: true }
   | { readonly status: "rolledBack"; readonly version: string }
-  | { readonly status: "error"; readonly step: UpdateFailedStep }
+  | { readonly status: "error"; readonly step: UpdateFailedStep; readonly recovering?: true }
 ) & {
   /** The version the updater found, on an arm that names one. */
   readonly version?: string;

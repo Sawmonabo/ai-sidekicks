@@ -10,6 +10,7 @@ export async function finishInstall(
   desktop: DesktopInstall,
   system: MainOperatingSystem,
   retry: boolean,
+  onRestore: () => void,
 ): Promise<UpdateRecord | undefined> {
   const { install, latest } = record;
   if (!install) return record;
@@ -42,7 +43,7 @@ export async function finishInstall(
       await saveRecord(folder, next, system);
       return next;
     }
-    await clearRecord(folder);
+    await clearRecord(folder, system);
     return undefined;
   }
 
@@ -53,6 +54,7 @@ export async function finishInstall(
   }
 
   await desktop.supervisor.rollbackInstall(async () => {
+    onRestore();
     await saveRecord(
       folder,
       { latest, install: { ...install, phase: "restoring", cause: "serviceStartFailed" } },

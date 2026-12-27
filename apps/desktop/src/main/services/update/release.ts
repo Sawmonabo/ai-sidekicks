@@ -1,5 +1,6 @@
 // Main keeps release identity, presentation and recovery state. Only the
 // stock updater supplies a selected download from its own cache.
+import { createHash } from "node:crypto";
 import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { RELEASE_VERSION_MAX_LEN } from "@ai-sidekicks/contracts/release-manifest";
@@ -8,11 +9,11 @@ import semver from "semver";
 import * as z from "zod/mini";
 
 import { readOwnedPath } from "../../operating-system/ownership.js";
+import type { MainOperatingSystem } from "../../operating-system/contract.js";
 import { isMissingPath } from "../missing-path.js";
-import { writeOwnerOnlyJsonFile, type OwnerOnlyFileOperatingSystem } from "../owner-only-file.js";
+import { writeOwnerOnlyJsonFile } from "../owner-only-file.js";
 
 const MAX_RECORD_BYTES = 512 * 1024;
-const RECORD_NAME = "updater-state.json";
 const MAX_NOTES = 64 * 1024;
 const version = z.string().check(
   z.maxLength(RELEASE_VERSION_MAX_LEN),
@@ -92,8 +93,9 @@ export function offeredRelease(info: UpdateInfo, latest?: Release): Release {
 export async function readRecord(
   userData: string,
   installed: string,
+  system: MainOperatingSystem,
 ): Promise<UpdateRecord | undefined> {
-  const file = path.join(userData, RECORD_NAME);
+  const file = await recordFile(userData, system);
   const entry = readOwnedPath(file, "privateFile");
   if (entry === undefined || entry.size > BigInt(MAX_RECORD_BYTES)) return undefined;
   let stored: unknown;
@@ -135,16 +137,26 @@ export async function readRecord(
 }
 
 /** Publish a complete decision before the installer or rollback touches the bundle. */
-export function saveRecord(
+export async function saveRecord(
   userData: string,
   record: UpdateRecord,
-  system: OwnerOnlyFileOperatingSystem,
+  system: MainOperatingSystem,
 ): Promise<void> {
-  return writeOwnerOnlyJsonFile(path.join(userData, RECORD_NAME), record, system);
+  return writeOwnerOnlyJsonFile(await recordFile(userData, system), record, system);
 }
 
 /** Only the running matching release supersedes its pending install record. */
-export async function clearRecord(userData: string): Promise<void> {
-  const file = path.join(userData, RECORD_NAME);
+export async function clearRecord(userData: string, system: MainOperatingSystem): Promise<void> {
+  const file = await recordFile(userData, system);
   if (readOwnedPath(file, "privateFile")) await unlink(file);
+}
+
+// Two installations may share a profile and even a version. Resolve the same
+// destination on either side of a swap, including before a copy has been made.
+async function recordFile(userData: string, system: MainOperatingSystem): Promise<string> {
+  const target = await system.installRecovery.destination();
+  const key = createHash("sha256")
+    .update(JSON.stringify([system.platform, process.arch, target]))
+    .digest("hex");
+  return path.join(userData, "updater-state-" + key + ".json");
 }

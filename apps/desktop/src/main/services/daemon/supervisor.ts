@@ -39,6 +39,7 @@ import {
   isLinkedProcessRunning,
   OpeningLink,
   repairProgressOf,
+  requiresRestart,
   waitForStartedService,
 } from "./link/handshake.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
@@ -61,6 +62,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
   #startingLink: OpeningLink | undefined;
+  #pendingRelease: string | undefined;
   #maintenance: "erase" | "restore" | "update" | undefined;
   #releaseWait: AbortController | undefined;
   #withdrawRestart: AbortController | undefined;
@@ -168,6 +170,11 @@ export class DaemonSupervisor implements ClientHelperListener {
   /** Retry immediately with a full set of attempts when no start or link is active. */
   public requestStart(): void {
     this.#startNow(true);
+  }
+
+  /** An install needs a completed service startup before a link can open the desktop. */
+  public requireReadyRelease(version: string): void {
+    this.#pendingRelease = version;
   }
 
   /** Keep the client through socket retries and replace a service that exits or stops answering. */
@@ -348,12 +355,8 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
   }
 
-  /**
-   * The quit: send `daemon.flush` alone and wait for its answer, and for an ending still under
-   * way, then let the service go as `dispose` does. A refusal is an answer; with no link up there
-   * is nothing to flush. The quit's own wait bounds both. Nothing starts once the quit begins, so
-   * a `Restart` the quit interrupts leaves no new service.
-   */
+  /** Flush the live link and await any ending within the quit's bound. A quit
+   * interrupting a restart leaves no new service. */
   public async flushAtQuit(): Promise<void> {
     this.#phase = "quitting";
     this.#releaseWait?.abort();
@@ -371,11 +374,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
   }
 
-  /**
-   * Let the service go at quit: stop every timer, cancel a pending start and end the client
-   * helper, which closes main's connection. The service is never signaled, and nothing starts
-   * afterward.
-   */
+  /** Stop retries and close the client helper without signaling the service. */
   public dispose(): Promise<void> {
     this.#phase = "disposed";
     this.#releaseWait?.abort();
@@ -500,6 +499,14 @@ export class DaemonSupervisor implements ClientHelperListener {
     try {
       await this.#options.loginAgent?.recheckTakeover(this.#canRefresh);
       handshake = opening.current(handshake);
+      if (
+        this.#pendingRelease &&
+        !requiresRestart(handshake) &&
+        !this.#options.loginAgent?.takeoverPending
+      ) {
+        await opening.waitUntilReady(this.#helper, handshake, this.#pendingRelease);
+        if (opening.current(handshake) !== handshake) throw new Error(NOT_CONNECTED_MESSAGE);
+      }
     } catch (readFailure) {
       this.#helper.closeLink();
       this.#startFailed(readFailure);
@@ -517,11 +524,11 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   #publishLink(handshake: ClientHelperHandshake): void {
-    const { verifiedProcess: identity, initializeResponse, restartOnly } = handshake;
+    const { verifiedProcess: identity, initializeResponse } = handshake;
     this.#current = { identity };
     this.#cannotStart = undefined;
-    const startedByApp = this.#startedByApp(identity);
-    const mismatch = restartOnly || !initializeResponse.compatible;
+    const startedByApp = identity.processId === this.#liveStartedService()?.processId;
+    const mismatch = requiresRestart(handshake);
     if (mismatch || this.#options.loginAgent?.takeoverPending) {
       if (mismatch && (startedByApp || handshake.verifiedLaunch)) {
         this.#helper.closeLink();
@@ -539,6 +546,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       );
       return;
     }
+    this.#pendingRelease = undefined;
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
     this.#log.write({
@@ -612,10 +620,6 @@ export class DaemonSupervisor implements ClientHelperListener {
     return this.#phase === "linked" && this.#link.state.connection.kind === "connected"
       ? this.#current?.identity
       : undefined;
-  }
-
-  #startedByApp(identity: ProcessIdentity | undefined): boolean {
-    return identity !== undefined && identity.processId === this.#liveStartedService()?.processId;
   }
 
   // Watch each launch once, even if the same process loses its socket repeatedly.
@@ -883,10 +887,8 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   #clearRetry(): void {
-    if (this.#retryTimer !== undefined) {
-      clearTimeout(this.#retryTimer);
-      this.#retryTimer = undefined;
-    }
+    clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
   }
 
   // Whether the quit has begun letting the service go. A method rather than a field read, so the

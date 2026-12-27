@@ -1,9 +1,13 @@
-// A thrown error or an asynchronous refusal leaves the running release in charge.
+// Retain both files and the receipt if the disk already changed and a relaunch failed.
 import { randomUUID } from "node:crypto";
 import { app, autoUpdater } from "electron";
 import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 
-import type { MainOperatingSystem, RelaunchInstaller } from "../../operating-system/contract.js";
+import {
+  PendingRelaunch,
+  type MainOperatingSystem,
+  type RelaunchInstaller,
+} from "../../operating-system/contract.js";
 import { relaunchArguments } from "../app-link.js";
 import type { IdleRestart } from "../daemon/service/idle-restart.js";
 import type { DaemonLink } from "../daemon/link/status.js";
@@ -14,36 +18,48 @@ import { saveRecord, type UpdateRecord } from "./release.js";
 export interface DesktopInstall {
   readonly supervisor: Pick<
     DaemonSupervisor,
-    "restartWhenIdle" | "rollbackInstall" | "requestStart"
+    "restartWhenIdle" | "rollbackInstall" | "requestStart" | "requireReadyRelease"
   >;
   readonly link: DaemonLink;
   readonly saveWindows: IdleRestart["saveWindows"];
   readonly beforeQuit: () => void;
 }
 
-/** Retain the previous install until its successor's first verified link. */
+/** Retain the previous install until its successor's service is ready. */
 export async function installRelease(
   feed: AppUpdater,
   desktop: DesktopInstall,
   system: MainOperatingSystem,
   record: UpdateRecord,
   staged: UpdateDownloadedEvent,
+  interrupted: PendingRelaunch | undefined,
 ): Promise<void> {
+  if (interrupted) {
+    await interrupted.retry();
+    desktop.beforeQuit();
+    app.quit();
+    return;
+  }
   const folder = app.getPath("userData");
   const recovery = system.installRecovery;
   const copyId = randomUUID();
   const install = { from: app.getVersion(), phase: "installing", copyId } as const;
   await saveRecord(folder, { ...record, install }, system);
   try {
-    const { fingerprint, checkFiles, swap } = await recovery.keepPreviousInstall(copyId, staged);
+    const {
+      fingerprint,
+      checkFiles,
+      handOff: schedule,
+    } = await recovery.keepPreviousInstall(copyId, staged);
     await saveRecord(folder, { ...record, install: { ...install, fingerprint } }, system);
     checkFiles?.();
-    if (!swap) {
+    if (!schedule) {
       await handOff(feed, desktop);
       return;
     }
-    swap(relaunchInstaller);
+    schedule(relaunchInstaller);
   } catch (failure) {
+    if (failure instanceof PendingRelaunch) throw failure;
     try {
       await recovery.discardPreviousInstall(copyId);
     } finally {

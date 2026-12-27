@@ -7,7 +7,7 @@ import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
 import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/preload-api.js";
 import { describeFailure } from "#shared/failure-message.js";
-import type { MainOperatingSystem } from "../../operating-system/contract.js";
+import { PendingRelaunch, type MainOperatingSystem } from "../../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { isMissingPath } from "../missing-path.js";
 import { installRelease, type DesktopInstall } from "./install.js";
@@ -31,6 +31,7 @@ export class AppUpdates {
   readonly #userData = app.getPath("userData");
   #record: UpdateRecord | undefined;
   #recovering = false;
+  #interrupted: PendingRelaunch | undefined;
   #stopRecoveryWatch: (() => void) | undefined;
   #pending: string | undefined;
   #state: UpdateState = { status: "idle" };
@@ -54,7 +55,7 @@ export class AppUpdates {
       if (blocked !== undefined) {
         updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
       } else {
-        updates.#record = await readRecord(updates.#userData, app.getVersion());
+        updates.#record = await readRecord(updates.#userData, app.getVersion(), options.system);
         const install = updates.#record?.install;
         updates.#recovering =
           install !== undefined &&
@@ -106,12 +107,15 @@ export class AppUpdates {
   /** A running desktop can perform the quit work and supervise the selected service. */
   public attach(desktop: DesktopInstall): void {
     this.#desktop = desktop;
-    if (this.#record && this.#recovering) void this.#finishInstall(this.#record, desktop);
+    if (this.#record && this.#recovering) {
+      desktop.supervisor.requireReadyRelease(app.getVersion());
+      void this.#finishInstall(this.#record, desktop);
+    }
   }
 
   /** An inspection uses no download, record write or change of the screen. */
   public request(request: Request): Promise<AppUpdateReply> {
-    if (this.#recovering) return Promise.resolve({ kind: "failed" });
+    if (this.#recovering || this.#interrupted) return Promise.resolve({ kind: "failed" });
     if (this.#restart) {
       const version = this.#record?.staged?.version;
       return Promise.resolve(
@@ -177,16 +181,28 @@ export class AppUpdates {
           );
         },
         saveWindows: desktop.saveWindows,
-        install: () => installRelease(feed, desktop, this.#options.system, staged, download.event),
+        install: () =>
+          installRelease(
+            feed,
+            desktop,
+            this.#options.system,
+            staged,
+            download.event,
+            this.#interrupted,
+          ),
       });
       if (!installed) this.#offer(release);
     } catch (failure) {
+      if (failure instanceof PendingRelaunch) this.#interrupted = failure;
       this.#options.log.write({
         level: "error",
         source: SOURCE,
         message: describeFailure(failure),
       });
-      this.#show({ status: "error", step: isVerificationFailure(failure) ? "verify" : "restart" });
+      this.#show({
+        status: "error",
+        step: !this.#interrupted && isVerificationFailure(failure) ? "verify" : "restart",
+      });
     } finally {
       this.#restart = undefined;
     }
@@ -205,9 +221,19 @@ export class AppUpdates {
     this.#stopRecoveryWatch?.();
     this.#stopRecoveryWatch = undefined;
     try {
-      if (this.#feed) this.#show({ status: "restarting" });
+      const restoring = (): void => this.#show({ status: "restarting", recovering: true });
+      const interrupted = this.#interrupted;
+      if (interrupted) {
+        restoring();
+        await desktop.supervisor.rollbackInstall(async () => {
+          await interrupted.retry();
+          app.exit(0);
+        });
+        return;
+      }
+      this.#show({ status: "restarting" });
       if (retry) desktop.supervisor.requestStart();
-      this.#record = await finishInstall(record, desktop, this.#options.system, retry);
+      this.#record = await finishInstall(record, desktop, this.#options.system, retry, restoring);
       this.#recovering = false;
       if (!this.#feed) return;
       if (this.#record?.install?.phase === "rolledBack") {
@@ -224,10 +250,11 @@ export class AppUpdates {
         source: SOURCE,
         message: describeFailure(failure),
       });
-      this.#show({ status: "error", step: "restart" });
-      // Retry in the service cover starts the supervisor directly. Settle this
-      // same install when its verified link opens, without requesting a start.
-      if (desktop.link.state.connection.kind !== "connected") {
+      if (failure instanceof PendingRelaunch) this.#interrupted = failure;
+      this.#show({ status: "error", step: "restart", recovering: true });
+      // A service may also return through a separate manual start. Never use
+      // the running desktop's link to settle an image already swapped on disk.
+      if (!this.#interrupted && desktop.link.state.connection.kind !== "connected") {
         this.#stopRecoveryWatch = desktop.link.subscribe(({ connection }) => {
           if (connection.kind === "connected") void this.#finishInstall(record, desktop);
         });

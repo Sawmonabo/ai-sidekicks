@@ -126,6 +126,14 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
   const clock = useClock();
   const cover = useBootCover(frameStore, hasServiceAnswered);
   const remote = useWindowStore(frameStore, (state) => state.mainProcessState.remote);
+  const update = props.appStores.updateReading?.reading;
+  const recovery =
+    !props.bridge.remote &&
+    update?.kind === "state" &&
+    (update.state.status === "error" || update.state.status === "restarting") &&
+    update.state.recovering
+      ? update.state.status
+      : undefined;
   return (
     <div
       className="meridian-window"
@@ -150,7 +158,12 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
       {cover === undefined ? null : (
         <BootCover
           cover={cover}
-          requestStart={props.bridge.daemon.requestStart}
+          updateRecovery={recovery}
+          requestStart={
+            recovery === "error" && props.bridge.update
+              ? props.bridge.update.requestRestart
+              : props.bridge.daemon.requestStart
+          }
           {...(props.bridge.remote
             ? { connection: { bridge: props.bridge, remote } }
             : {

@@ -3,7 +3,7 @@ import { lstat, realpath, statfs } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { app } from "electron";
-import type { InstallRecovery, RelaunchInstaller } from "../contract.js";
+import { PendingRelaunch, type InstallRecovery, type RelaunchInstaller } from "../contract.js";
 import { readOwnedPath } from "../ownership.js";
 import {
   checkArtifact,
@@ -47,6 +47,8 @@ export async function installedAppImage(): Promise<string | undefined> {
 
 /** Keep the original filename and always exchange on the outer image's own volume. */
 export const linuxInstallRecovery: InstallRecovery = {
+  destination: requiredImage,
+
   async keepPreviousInstall(copyId, staged) {
     const { image, copy } = await imagePaths(copyId);
     const version = app.getVersion();
@@ -64,7 +66,7 @@ export const linuxInstallRecovery: InstallRecovery = {
         checkPrevious();
         checkNext();
       },
-      swap: (relaunch) => exchange(image, copy, relaunch),
+      handOff: (relaunch) => exchange(image, copy, next, previous, relaunch),
     };
   },
 
@@ -83,7 +85,7 @@ export const linuxInstallRecovery: InstallRecovery = {
     const checkPrevious = await checkRetainedArtifact(copy, previous);
     checkNext();
     checkPrevious();
-    exchange(image, copy, relaunch);
+    exchange(image, copy, previous, next, relaunch);
   },
 
   async discardPreviousInstall(copyId) {
@@ -91,16 +93,27 @@ export const linuxInstallRecovery: InstallRecovery = {
   },
 };
 
-async function imagePaths(copyId: string): Promise<{ image: string; copy: string }> {
+async function requiredImage(): Promise<string> {
   const image = await installedAppImage();
   if (!image) throw new Error("The installed AppImage could not be located.");
+  return image;
+}
+
+async function imagePaths(copyId: string): Promise<{ image: string; copy: string }> {
+  const image = await requiredImage();
   return { image, copy: path.join(path.dirname(image), ".update-" + copyId, "alternate.AppImage") };
 }
 
 // The stock install unlinks the old image before running mv. Exchange the two
 // complete images in one operation instead. The private slot now holds the old
 // inode even if the desktop exits before the next launch.
-function exchange(image: string, copy: string, relaunch: RelaunchInstaller): void {
+function exchange(
+  image: string,
+  copy: string,
+  digest: string,
+  retainedDigest: string,
+  relaunch: RelaunchInstaller,
+): void {
   const { load } = createRequire(import.meta.url)("koffi") as typeof import("koffi");
   const rename = load("libc.so.6").func(
     "int renameat2(int, const char *, int, const char *, unsigned int)",
@@ -111,12 +124,24 @@ function exchange(image: string, copy: string, relaunch: RelaunchInstaller): voi
       throw new Error("The AppImage could not be exchanged.");
   };
   swap();
+  const launch = (): void => relaunch({ execPath: image, args: [] });
   try {
     chmodSync(copy, 0o700);
     // The inner executable belongs to a mount that goes away on exit.
-    relaunch({ execPath: image, args: [] });
+    launch();
   } catch (error) {
-    swap();
+    try {
+      swap();
+    } catch (failure) {
+      throw new PendingRelaunch(async () => {
+        if ((await requiredImage()) !== image) throw new Error("The AppImage moved.");
+        const check = await checkArtifact(image, digest);
+        const checkRetained = await checkRetainedArtifact(copy, retainedDigest);
+        check();
+        checkRetained();
+        launch();
+      }, failure);
+    }
     throw error;
   }
 }

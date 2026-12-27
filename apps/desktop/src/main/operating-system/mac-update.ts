@@ -16,6 +16,8 @@ const REJECTED = "rejected.app";
 
 /** Clone the running bundle on its volume and put it back only after verifying it again. */
 export const macInstallRecovery: InstallRecovery = {
+  destination: installedBundle,
+
   async keepPreviousInstall(copyId, staged) {
     const bundle = await installedBundle();
     const root = folder(copyId);
