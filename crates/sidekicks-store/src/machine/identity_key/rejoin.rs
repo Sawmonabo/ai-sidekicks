@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::account::oauth::{
     MAX_EARLIER_PROPOSALS, OAuthEarlierProposals, RECOVERY_PAIR_BYTES,
 };
+use sidekicks_contracts::account::sign_in::AccountSelection;
 use sidekicks_contracts::device::PairingId;
 use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustStatement};
 use x25519_dalek::StaticSecret;
@@ -145,6 +146,28 @@ impl Staged {
 }
 
 impl MachineIdentity {
+    /// Retire proposals only after this computer's confirmed account deletion commits.
+    /// An interrupted installation with its new pins still needs the staged keys.
+    pub async fn forget_deleted_rejoin(
+        &self,
+        deleted: &AccountSelection,
+    ) -> Result<(), IdentityKeyError> {
+        let store = &self.store;
+        let _held = store.keys.lock().await;
+        if let Some(staged) = store.staged().await?
+            && &staged.previous.account == deleted
+            && staged.previous.machine_id == store.machine_id
+        {
+            let (identity, channel) = halves(&staged.previous.keys);
+            if store.read_pin(KeyRole::Identity).await?.as_ref() == Some(identity)
+                && store.read_pin(KeyRole::Channel).await?.as_ref() == Some(channel)
+            {
+                store.keychain.remove(&store.stage_account()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Only an explicit link creates a candidate. An ordinary sign-in can recover an
     /// existing one. Refuse an intervening change of either installed key.
     pub async fn rejoin(
@@ -172,6 +195,18 @@ impl MachineIdentity {
         };
         if previous.machine_id != store.machine_id || previous.keys != installed {
             return Err(IdentityKeyError::Changed);
+        }
+        // Deletion elsewhere or an interrupted cleanup can leave an unused proposal.
+        // Require a new, locally retained enrollment of this pair at the pinned issuer.
+        if let Some(staged) = &pending
+            && staged.previous.machine_id == previous.machine_id
+            && staged.previous.addition != previous.addition
+            && staged.previous.account.expected_relay_origin
+                == previous.account.expected_relay_origin
+            && staged.previous.account.expected_user_id != previous.account.expected_user_id
+        {
+            store.keychain.remove(&store.stage_account()).await?;
+            pending = None;
         }
         match (pending, pairing) {
             (Some(staged), _) if staged.previous == previous => Ok(Some(staged.proposal())),

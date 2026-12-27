@@ -234,6 +234,9 @@ impl HostedSignIn {
             .pending_sign_out
             .take()
             .expect("the pending sign-out committed");
+        // Only the verified deletion requested here has no issuer-supplied cause.
+        // A refresh refusal alone cannot retire a pending enrollment.
+        let deleted = matches!(pending.reason, SignOut::Deleted(None));
         let original = match pending.reason {
             SignOut::Local(_) => return Ok(()),
             SignOut::Untrusted(..) => OriginalToken::Transfer {
@@ -245,6 +248,15 @@ impl HostedSignIn {
         let revoke = matches!(original, OriginalToken::Transfer { .. });
         let removed = self.services.keychain.remove(KEY_ITEM).await;
         let retired = self.revocations.retire(original, pending.retiring).await;
+        if deleted {
+            self.services
+                .identity
+                .forget_deleted_rejoin(&AccountSelection {
+                    expected_relay_origin: record.relay_origin.clone(),
+                    expected_user_id: pending.user,
+                })
+                .await?;
+        }
         if revoke {
             let owed = Arc::clone(&self.revocations);
             self.finishing
