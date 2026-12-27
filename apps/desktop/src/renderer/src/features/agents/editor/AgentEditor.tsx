@@ -49,12 +49,12 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const current = entries?.find((entry) => entry.definitionId === definitionId);
   const listed = current?.orphaned === true ? undefined : current;
   const [edit, setEdit] = useState<Edit | undefined>(() =>
-    source === undefined
+    source?.copyName === undefined
       ? undefined
       : {
           saved: undefined,
           base: openDefinition(undefined, onlyProvider),
-          draft: copyDefinition(source, entries ?? [source]),
+          draft: copyDefinition(source, source.copyName),
         },
   );
   const saved = edit?.saved ?? listed;
@@ -82,7 +82,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
     () => (readOnly || !entries ? undefined : definitionNames(entries, draft.projectId, saved)),
     [readOnly, entries, draft.projectId, saved],
   );
-  const conflict = names?.has(foldName(draft.name.trim()));
+  const conflict = names?.has(foldName(draft.name));
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({

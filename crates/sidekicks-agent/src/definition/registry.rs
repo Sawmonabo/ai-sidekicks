@@ -149,6 +149,7 @@ impl DefinitionRegistry {
         let roots = self.roots().await?;
         let guests = self.library.guest_homes().await;
         let visibility = self.library.visibility();
+        let mut names = transfer::DefinitionNames::from_rows(&rows);
         let entries = rows
             .into_iter()
             .filter(|row| {
@@ -167,7 +168,12 @@ impl DefinitionRegistry {
                     .iter()
                     .find(|root| root.place == row.place)
                     .map_or(Path::new(""), |root| root.base.as_path());
-                self.entry(row, &visibility, base)
+                let copy_name = (!row.is_orphaned)
+                    .then(|| names.copy_name(&row.place, &row.fields.name))
+                    .transpose()?;
+                let mut entry = self.entry(row, &visibility, base)?;
+                entry.copy_name = copy_name;
+                Ok::<_, HandlerError>(entry)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let changed = self.entries.send_if_modified(|current| {
@@ -240,6 +246,7 @@ impl DefinitionRegistry {
         Ok(AgentDefinitionListEntry {
             definition_id: row.definition_id,
             call_forms,
+            copy_name: None,
             name: fields.name,
             description: fields.description,
             icon: fields.icon,

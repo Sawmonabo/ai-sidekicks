@@ -17,7 +17,7 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::record::Record;
-use crate::wire::text::{FreeFormText, NonEmptyText, NulFreeText};
+use crate::wire::text::{NonEmptyText, NulFreeText};
 
 /// The whole registry and two readings folded per reply and never stored. Each reading is absent
 /// as a whole only when its source could not be read, so a card leaves its line out rather than
@@ -263,7 +263,7 @@ pub struct AgentDefinitionDeleteResponse {
 }
 
 /// Writes the chosen definitions into the folder the person picked, one Markdown file each, every
-/// binding with its account left out. An unknown id refuses the whole export.
+/// binding with its account left out. An unknown or orphaned id refuses the whole export.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -310,7 +310,7 @@ pub enum SkippedImportFileReason {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkippedImportFile {
     /// The file's name.
-    pub file_name: FreeFormText<FILE_PATH_MAX_LEN>,
+    pub file_name: NulFreeText<FILE_PATH_MAX_LEN, true>,
     /// Why it was skipped.
     pub reason: SkippedImportFileReason,
 }

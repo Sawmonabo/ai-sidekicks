@@ -11,6 +11,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { pickFolder } from "#renderer/services/daemon/folder.js";
@@ -24,6 +25,7 @@ import type { AgentDefinitionReading } from "#renderer/store/agents/hooks/useAge
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { AgentCard } from "./components/AgentCard.js";
+import { definitionChanged } from "../definitions/selection.js";
 import { matchesDefinition, toggleSelection } from "./view.js";
 import "./AgentLibrary.css";
 
@@ -75,13 +77,31 @@ export function AgentLibrary(props: {
         (order.get(right.definitionId) ?? order.size),
     );
   }, [list, query, sections, labels, deleting]);
-  const live = filtered.filter((entry) => !entry.orphaned);
-  const gone = filtered.filter((entry) => entry.orphaned);
-  const all = list?.definitions.filter((entry) => !entry.orphaned) ?? [];
-  const selected = all
-    .filter((entry) => selection?.has(entry.definitionId))
-    .map((entry) => entry.definitionId);
-  const allSelected = live.length > 0 && live.every((entry) => selection?.has(entry.definitionId));
+  const { live, gone, visible } = useMemo(() => {
+    const live = filtered.filter((entry) => !entry.orphaned);
+    return {
+      live,
+      gone: filtered.filter((entry) => entry.orphaned),
+      visible: new Map(live.map((entry) => [entry.definitionId, entry])),
+    };
+  }, [filtered]);
+  const latestVisible = useLatestRef(visible);
+  const selected = useMemo(
+    () =>
+      selection === undefined
+        ? []
+        : live
+            .filter((entry) => selection.has(entry.definitionId))
+            .map((entry) => entry.definitionId),
+    [live, selection],
+  );
+  const allSelected = live.length > 0 && selected.length === live.length;
+  useLayoutEffect(() => {
+    if (selection !== undefined && selected.length !== selection.size) {
+      setSelection(new Set(selected));
+      if (anchor !== undefined && !selected.includes(anchor)) setAnchor(undefined);
+    }
+  }, [selection, selected, anchor]);
   const active = live.find((entry) => entry.definitionId === focus) ?? live[0];
   const now = useRelativeTimesNow(
     clock,
@@ -183,6 +203,17 @@ export function AgentLibrary(props: {
       } else {
         const [first, ...rest] = ids;
         if (first === undefined) return;
+        if (
+          ids.some((id) => {
+            const original = visible.get(id);
+            return (
+              original === undefined || definitionChanged(original, latestVisible.current.get(id))
+            );
+          })
+        ) {
+          setFailure("The selection changed · Check the sidekicks and export again");
+          return;
+        }
         const reply = await callDaemon(bridge, "agent.definition.export", {
           folder,
           definitionIds: [first, ...rest],
@@ -201,7 +232,7 @@ export function AgentLibrary(props: {
   }
 
   function card(entry: AgentDefinitionListEntry): React.JSX.Element {
-    const { definitionId } = entry;
+    const { definitionId, copyName } = entry;
     return (
       <AgentCard
         key={definitionId}
@@ -224,14 +255,15 @@ export function AgentLibrary(props: {
         onDelete={(ask) => setAsking(ask ? entry : undefined)}
         onFocus={() => setFocus(definitionId)}
         onOpen={() => frameStore.navigate({ kind: "sidekicks", definition: "saved", definitionId })}
-        onDuplicate={() => props.onNew(entry)}
+        onDuplicate={copyName === undefined ? undefined : () => props.onNew(entry)}
         onExport={() => {
           void transfer([definitionId]);
         }}
         onSelect={(range) => {
           if (selection === undefined) return;
-          setSelection(toggleSelection(live, definitionId, selection, range ? anchor : undefined));
-          setAnchor(definitionId);
+          const next = toggleSelection(live, definitionId, selection, range ? anchor : undefined);
+          setSelection(next);
+          setAnchor(next.has(definitionId) ? definitionId : [...next].at(-1));
         }}
       />
     );
@@ -267,7 +299,7 @@ export function AgentLibrary(props: {
               </span>
               Import
             </button>
-            {all.length > 0 && selection === undefined && (
+            {live.length > 0 && selection === undefined && (
               <button
                 type="button"
                 className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
@@ -290,9 +322,12 @@ export function AgentLibrary(props: {
               <CatalogFailure words={refusedActWords("save ordering", reading.orderRefusal)} />
             )}
             {skips.length > 0 && (
-              <div className="meridian-agent-question">
-                {skips.map((file) => (
-                  <CatalogFailure key={file} words={`${file} · not a sidekick definition`} />
+              <div className="meridian-agent-question meridian-agent-skipped">
+                {skips.map((file, index) => (
+                  <CatalogFailure
+                    key={`${index}:${file}`}
+                    words={`${file === file.trim() && !/[\r\n\t]/u.test(file) ? file : JSON.stringify(file)} · not a sidekick definition`}
+                  />
                 ))}
                 <button
                   type="button"
@@ -342,11 +377,9 @@ export function AgentLibrary(props: {
                   disabled={busy || live.length === 0}
                   onClick={() => {
                     setSelection(
-                      allSelected
-                        ? new Set()
-                        : new Set([...selected, ...live.map((row) => row.definitionId)]),
+                      allSelected ? new Set() : new Set(live.map((row) => row.definitionId)),
                     );
-                    setAnchor(undefined);
+                    setAnchor(allSelected ? undefined : live.at(-1)?.definitionId);
                   }}
                 >
                   {allSelected ? "Select none" : "Select all"}

@@ -82,6 +82,7 @@ export function definitionNames(
   for (const row of entries) {
     if (
       row.definitionId !== saved?.definitionId &&
+      !row.orphaned &&
       row.origin === (saved?.origin ?? "ours") &&
       row.originProvider === saved?.originProvider &&
       row.projectId === projectId &&
@@ -94,14 +95,7 @@ export function definitionNames(
 }
 
 /** Duplicating a plugin's or provider's definition creates an independent editable copy. */
-export function copyDefinition(
-  entry: AgentDefinitionListEntry,
-  entries: readonly AgentDefinitionListEntry[],
-): DefinitionDraft {
-  const used = definitionNames(entries, entry.projectId);
-  const base = `${entry.name} copy`;
-  let name = base;
-  for (let suffix = 2; used.has(foldName(name)); suffix++) name = `${base} ${suffix}`;
+export function copyDefinition(entry: AgentDefinitionListEntry, name: string): DefinitionDraft {
   const draft = openDefinition(entry, undefined);
   return {
     ...draft,

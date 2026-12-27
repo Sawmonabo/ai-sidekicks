@@ -1,12 +1,11 @@
 //! Saved agents across windows. A subscriber takes the initial whole list and each subsequent
 //! revision, folding the two optional usage readings at delivery time.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_agent::definition::registry::DefinitionRegistry;
-use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentDefinitionListEntry};
+use sidekicks_contracts::agent::definition::AgentDefinitionListEntry;
 use sidekicks_contracts::agent::methods::{
     AgentDefinitionCreate, AgentDefinitionDelete, AgentDefinitionExport, AgentDefinitionImport,
     AgentDefinitionList, AgentDefinitionUpdate,
@@ -14,14 +13,12 @@ use sidekicks_contracts::agent::methods::{
 use sidekicks_contracts::session::controls::methods::{
     SessionAcknowledgment, SessionDefinitionReload,
 };
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_session::directory::lookups::session_exists;
+use sidekicks_session::run::ids::last_definition_uses;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_workflow::definitions::usage::agent_usage;
 
 mod pages;
@@ -128,8 +125,8 @@ impl DefinitionMethods {
                         None
                     }
                 };
-                let last = match last_used(&transaction) {
-                    Ok(usage) => Some(usage.into_map()),
+                let last = match last_definition_uses(&transaction) {
+                    Ok(usage) => Some(usage),
                     Err(error) => {
                         tracing::warn!(
                             error = &error as &(dyn std::error::Error + 'static),
@@ -149,22 +146,4 @@ impl DefinitionMethods {
             .await
             .map_err(HandlerError::Internal)
     }
-}
-
-fn last_used(
-    reader: &rusqlite::Connection,
-) -> rusqlite::Result<Record<AgentDefinitionId, WireInstant>> {
-    let mut statement = reader.prepare(
-        "SELECT resolved_from_definition_id, MAX(created_at) FROM agents
-         WHERE resolved_from_definition_id IS NOT NULL GROUP BY resolved_from_definition_id",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                text_column(row, 0, closed_word)?,
-                text_column(row, 1, closed_word)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    Ok(Record::new(rows).expect("agent ids are record keys"))
 }

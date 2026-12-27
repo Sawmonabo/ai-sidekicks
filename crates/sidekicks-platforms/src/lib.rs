@@ -187,8 +187,8 @@ pub mod wsl;
 
 pub use address_opening::{NO_BROWSER_OPENER, can_open_browser, can_open_browser_here};
 pub use atomic_write::{
-    AtomicWriteError, ConditionalWrite, LeftoverSweep, PublishedAddress, RunFile,
-    RunFilePublication, atomic_write_target_of, create_file_atomically,
+    AtomicWriteError, ConditionalWrite, LeftoverSweep, MAX_ATOMIC_FILE_NAME_BYTES,
+    PublishedAddress, RunFile, RunFilePublication, atomic_write_target_of, create_file_atomically,
     remove_atomic_write_leftovers, replace_file_atomically, replace_file_atomically_without_flush,
     write_file_atomically_while,
 };

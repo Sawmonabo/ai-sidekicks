@@ -7,6 +7,7 @@ import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { placedPath } from "#renderer/lib/place.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 
@@ -41,6 +42,9 @@ export function matchesDefinition(
   return [
     entry.name,
     entry.description,
+    entry.place === undefined
+      ? lastPathSegment(entry.sourcePath)
+      : entry.sourcePath.slice(entry.sourcePath.lastIndexOf("/") + 1),
     catalogOrigin(entry, providers),
     ...(entry.toolAllowlist ?? []).flatMap((name) => [
       name,
@@ -63,7 +67,7 @@ export function definitionPath(entry: AgentDefinitionListEntry): string {
   return placedPath(entry.sourcePath, entry.place);
 }
 
-/** A shift press follows the visible ordering; hidden selections survive a narrower search. */
+/** Shift adds the visible range from the last tick, in the current display order. */
 export function toggleSelection(
   rows: readonly AgentDefinitionListEntry[],
   id: AgentDefinitionId,

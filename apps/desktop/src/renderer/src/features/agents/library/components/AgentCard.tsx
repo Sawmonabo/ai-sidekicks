@@ -30,7 +30,7 @@ export function AgentCard(props: {
   readonly onDelete: (ask: boolean) => void;
   readonly onOpen: () => void;
   readonly onFocus: () => void;
-  readonly onDuplicate: () => void;
+  readonly onDuplicate: (() => void) | undefined;
   readonly onExport: () => void;
   readonly onSelect: (range: boolean) => void;
 }): React.JSX.Element {
@@ -201,14 +201,16 @@ export function AgentCard(props: {
               </button>
             ) : (
               <>
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="meridian-clickable-word"
-                  onClick={props.onDuplicate}
-                >
-                  Duplicate
-                </button>
+                {props.onDuplicate !== undefined && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="meridian-clickable-word"
+                    onClick={props.onDuplicate}
+                  >
+                    Duplicate
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={busy}

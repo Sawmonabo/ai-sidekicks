@@ -376,6 +376,14 @@ definition_record! {
         bindings: AgentListedBindings,
         /// The exact invocation spelling in each provider's session.
         pub call_forms: Record<ProviderId, AgentDefinitionCallForm>,
+        /// The suggested name for an editable copy, on live library rows only.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ToolName")]
+        pub copy_name: Option<ToolName>,
         /// Which files it came from.
         pub origin: AgentDefinitionOrigin,
         /// The provider whose own agent files hold it, exactly when `origin` is `provider`.

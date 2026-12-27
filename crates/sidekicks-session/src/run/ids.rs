@@ -2,16 +2,20 @@
 //! whether a run is one of them.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
-use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::run::agent::queued_run_agent_sql;
 
@@ -74,6 +78,39 @@ pub(crate) fn read_agent_run_ids(
             },
             |row| text_column(row, 0, |text| RunId::new(&text)),
         )?
+        .collect()
+}
+
+/// Last queued run of each saved agent, including repeated lead runs and workflow steps.
+/// A provider child names its parent's agent for routing and never counts as another use.
+/// Seek each session's queue events once, only in sessions with a saved agent.
+pub fn last_definition_uses(
+    reader: &Connection,
+) -> rusqlite::Result<BTreeMap<AgentDefinitionId, WireInstant>> {
+    let child: &'static str = ChildRunProvenance::ProviderSubagent.into();
+    let sql = format!(
+        "SELECT agent.resolved_from_definition_id, MAX(queued.occurred_at)
+           FROM (SELECT DISTINCT session_id FROM agents
+                 WHERE resolved_from_definition_id IS NOT NULL) AS scope
+           CROSS JOIN session_events AS queued
+           JOIN runs AS run ON run.session_id = queued.session_id AND run.run_id = queued.run_id
+           JOIN agents AS agent ON agent.session_id = queued.session_id AND agent.id = {agent}
+          WHERE queued.session_id = scope.session_id AND queued.type = '{queued}'
+            AND {readable} AND run.reached_by IS NOT '{child}'
+            AND agent.resolved_from_definition_id IS NOT NULL
+          GROUP BY agent.resolved_from_definition_id",
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        readable = outside_skipped_ranges_sql("queued"),
+        agent = queued_run_agent_sql("queued"),
+    );
+    reader
+        .prepare(&sql)?
+        .query_map([], |row| {
+            Ok((
+                text_column(row, 0, closed_word)?,
+                text_column(row, 1, closed_word)?,
+            ))
+        })?
         .collect()
 }
 

@@ -20,6 +20,7 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::MAX_ATOMIC_FILE_NAME_BYTES;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::sync::CancellationToken;
@@ -592,9 +593,12 @@ impl DefinitionRegistry {
             return Err(refused(AgentDefinitionRefusal::Unreadable));
         }
         let stem = name.as_str().replace(['/', '\\', ':'], "-");
-        let mut candidate = stem.clone();
-        let mut suffix = 1;
+        let mut number = 1_usize;
+        let mut suffix = String::new();
         loop {
+            // Keep the full label in the record even if the file needs a shorter stem.
+            let limit = MAX_ATOMIC_FILE_NAME_BYTES - ".md".len() - suffix.len();
+            let candidate = format!("{}{suffix}", &stem[..stem.floor_char_boundary(limit)]);
             let path = wsl::child(place, folder, &format!("{candidate}.md"));
             if !withheld(&path, blocked, place.is_some())
                 && selected.insert(fold_name(&candidate))
@@ -608,8 +612,8 @@ impl DefinitionRegistry {
             {
                 return Ok(path);
             }
-            suffix += 1;
-            candidate = format!("{stem}-{suffix}");
+            number += 1;
+            suffix = format!("-{number}");
         }
     }
 }

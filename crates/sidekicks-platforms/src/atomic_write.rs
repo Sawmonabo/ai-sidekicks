@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use crate::held_file::{AtomicLeftover, TemporaryAccess};
+use crate::held_file::{AtomicLeftover, RETIREMENT_SUFFIX, TemporaryAccess};
 use crate::regular_write::{WritePermissions, write_regular_file};
 use crate::{
     EntryIdentity, HeldFolder, HeldTemporary, RegularFileChange, ReplacementMode, flush_open_file,
@@ -20,6 +20,20 @@ pub use run_file::{PublishedAddress, RunFile, RunFilePublication};
 /// The suffix of the temporary file a write makes before its rename, which a watch for renamed
 /// records leaves out.
 pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
+
+/// Number of random ASCII characters between the target's dot and the stage suffix.
+pub(crate) const TEMPORARY_RANDOM_LENGTH: usize = 6;
+
+/// Portable byte budget for an atomic target's leaf, leaving room in a 255-byte component
+/// for both the temporary file and the directory used to retire an abandoned file.
+pub const MAX_ATOMIC_FILE_NAME_BYTES: usize = {
+    let suffix = if RETIREMENT_SUFFIX.len() > TEMPORARY_SUFFIX.len() {
+        RETIREMENT_SUFFIX
+    } else {
+        TEMPORARY_SUFFIX
+    };
+    255 - ".".len() - TEMPORARY_RANDOM_LENGTH - suffix.len()
+};
 
 // Only one app edit may replace an open file at a time, including through aliases.
 // No lock on this set spans a filesystem call. Creation is already exclusive.
@@ -509,6 +523,7 @@ pub(crate) fn temporary_for<T>(
     // TempPath must never remove a replacement after a lock or write failure.
     let temporary = tempfile::Builder::new()
         .prefix(&prefix)
+        .rand_bytes(TEMPORARY_RANDOM_LENGTH)
         .suffix(suffix)
         .disable_cleanup(true)
         .make_in(folder, |path| {

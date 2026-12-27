@@ -1,7 +1,7 @@
 //! A portable definition includes hooks and memory scope. Neither an account nor the memory
 //! folder's contents cross the machine boundary.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NulFreeText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::HeldFolder;
@@ -33,7 +33,9 @@ use super::source::{Edit, read_selected};
 use super::write::{after_rollback, check};
 use super::{DefinitionRegistry, internal, refused, store_error};
 use crate::definition::file::ours::{new_file, read_own_agent_file};
-use crate::definition::store::{AgentDefinitionStore, DefinitionOrigin, DefinitionPlace};
+use crate::definition::store::{
+    AgentDefinitionStore, DefinitionOrigin, DefinitionPlace, StoredDefinition,
+};
 use crate::errors::AgentDefinitionRefusal;
 
 /// Writes each saved definition in its portable form without account bindings. The id
@@ -90,6 +92,11 @@ impl DefinitionRegistry {
             let saved = AgentDefinitionStore::read_existing(&self.store.pool, id)
                 .await
                 .map_err(store_error)?;
+            if saved.is_orphaned {
+                return Err(refused(AgentDefinitionRefusal::NotFound {
+                    definition_id: id,
+                }));
+            }
             let mut record = saved.fields;
             without_accounts(&mut record.bindings);
             let path = self
@@ -131,13 +138,11 @@ impl DefinitionRegistry {
         };
         let blocked = self.settle(&place).await?;
         let root = self.current_root(&place, None, None).await?;
-        let mut names = AgentDefinitionStore::for_scan(&self.store.pool)
-            .await
-            .map_err(store_error)?
-            .into_iter()
-            .filter(|row| row.place == place && !row.is_orphaned)
-            .map(|row| fold_name(row.fields.name.as_str()))
-            .collect();
+        let mut names = DefinitionNames::from_rows(
+            &AgentDefinitionStore::for_scan(&self.store.pool)
+                .await
+                .map_err(store_error)?,
+        );
         let input = PathBuf::from(request.folder.as_str());
         let held = tokio::task::spawn_blocking(move || {
             HeldFolder::open_stored(&input, &input).map(Arc::new)
@@ -184,7 +189,7 @@ impl DefinitionRegistry {
             };
             let Some(mut record) = record else {
                 skipped.push(SkippedImportFile {
-                    file_name: FreeFormText::new(
+                    file_name: NulFreeText::new(
                         path.file_name()
                             .expect("a listed file")
                             .to_string_lossy()
@@ -195,7 +200,7 @@ impl DefinitionRegistry {
                 });
                 continue;
             };
-            record.name = unique_name(&record.name, &mut names)?;
+            record.name = names.import_name(&place, record.name)?;
             let target = self
                 .available_path(&root.folder, &record.name, &mut targets, &blocked, None)
                 .await?;
@@ -308,16 +313,74 @@ async fn export_file(
     .map_err(internal)?
 }
 
-fn unique_name(original: &ToolName, names: &mut HashSet<String>) -> Result<ToolName, HandlerError> {
-    let mut candidate = original.clone();
-    let mut counter = 1;
-    while !names.insert(fold_name(candidate.as_str())) {
-        counter += 1;
-        let suffix = format!("-{counter}");
-        let stem = cut_to_code_points(original.as_str(), PROVIDER_TOOL_NAME_MAX_LEN - suffix.len());
-        candidate = ToolName::new(format!("{stem}{suffix}")).map_err(internal)?;
+/// The occupied labels in each editable destination. Only imports reserve new names.
+pub(super) struct DefinitionNames {
+    held: HashSet<(DefinitionPlace, String)>,
+    next: HashMap<(DefinitionPlace, String, usize), usize>,
+}
+
+impl DefinitionNames {
+    pub(super) fn from_rows(rows: &[StoredDefinition]) -> Self {
+        let held = rows
+            .iter()
+            .filter(|row| !row.is_orphaned && row.place.origin == DefinitionOrigin::Ours)
+            .map(|row| (row.place.clone(), fold_name(row.fields.name.as_str())))
+            .collect();
+        Self {
+            held,
+            next: HashMap::new(),
+        }
     }
-    Ok(candidate)
+
+    fn import_name(
+        &mut self,
+        place: &DefinitionPlace,
+        original: ToolName,
+    ) -> Result<ToolName, HandlerError> {
+        if self
+            .held
+            .insert((place.clone(), fold_name(original.as_str())))
+        {
+            return Ok(original);
+        }
+        let name = self.copy_name(place, &original)?;
+        self.held.insert((place.clone(), fold_name(name.as_str())));
+        Ok(name)
+    }
+
+    pub(super) fn copy_name(
+        &mut self,
+        source: &DefinitionPlace,
+        original: &ToolName,
+    ) -> Result<ToolName, HandlerError> {
+        // Project copies stay with the project. Our global library lives on the host.
+        let place = DefinitionPlace {
+            origin: DefinitionOrigin::Ours,
+            project_id: source.project_id,
+            distribution: source.project_id.and(source.distribution.clone()),
+        };
+        let mut number = 1;
+        loop {
+            let suffix = if number == 1 {
+                " copy".to_owned()
+            } else {
+                format!(" copy {number}")
+            };
+            let stem =
+                cut_to_code_points(original.as_str(), PROVIDER_TOOL_NAME_MAX_LEN - suffix.len());
+            let candidate = format!("{stem}{suffix}");
+            if !self.held.contains(&(place.clone(), fold_name(&candidate))) {
+                return ToolName::new(candidate).map_err(internal);
+            }
+            // Shared long prefixes need one search, even when a new digit shortens the stem.
+            let next = self
+                .next
+                .entry((place.clone(), fold_name(stem), suffix.len()))
+                .or_insert(2);
+            *next = (*next).max(number + 1);
+            number = *next;
+        }
+    }
 }
 
 fn export_error(error: HandlerError) -> HandlerError {

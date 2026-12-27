@@ -221,6 +221,7 @@ type AgentResolvedConfiguration = {
 // One definition as the list serves it: the record, where it lives, and two provider facts, each its
 // own field and neither excluding another.
 type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
+  copyName?: string; // suggested editable name for a live row in a list or watch, absent on mutation receipts
   bindings: {
     default: AgentListedProviderBinding;
     overrides: AgentListedProviderBinding[];
@@ -349,7 +350,7 @@ interface AgentDefinitionDeleteResponse {
 // agent's memory folder are never read into a file. The daemon leaves the accounts out itself and
 // never relies on the caller to. The request carries the picked folder's token; main's relay turns
 // it into the path the daemon writes, so no path string crosses the bridge (Preload Bridge
-// Contract). An unknown id refuses the whole export; a failed write refuses with
+// Contract). An unknown or orphaned id refuses the whole export. A failed write refuses with
 // `agent.definition.exportWriteFailed`, carrying the operating system's cause.
 interface AgentDefinitionExportRequest {
   definitionIds: AgentDefinitionId[]; // one or more
@@ -361,9 +362,9 @@ interface AgentDefinitionExportResponse {
 
 // agent.definition.import — reads the definition files in the folder the person picked with the
 // platform's own dialog and creates every definition in them in one daemon transaction. It
-// only ever creates and never overwrites, suffixes a colliding name as `Duplicate` does (checked
-// against the store's unique name index), lands every definition in the global scope, because the
-// files carry nothing tied to one machine, and keeps each definition's hooks and memory scope. The
+// creates global definitions and never overwrites. A collision uses the same name as Duplicate,
+// appending ` copy`, then ` copy 2` and so on, shortening the original by whole code points to fit.
+// Names already chosen in the import count too. Each file keeps its hooks and memory scope. The
 // files carry no account, so an import never binds one. Every other file in the folder is skipped and
 // listed once with its reason, as Claude Code treats its own agents folder; no import is refused whole
 // for a file that is not a definition.
@@ -372,7 +373,7 @@ interface AgentDefinitionImportRequest {
 }
 interface AgentDefinitionImportResponse {
   definitions: AgentDefinitionListEntry[]; // the created rows, under their final, possibly suffixed, names
-  skipped: Array<{ fileName: string; reason: "notAnAgentDefinition" }>; // drawn `README.md · not an agent definition`
+  skipped: Array<{ fileName: string; reason: "notAnAgentDefinition" }>; // exact file name, including whitespace
 }
 
 // A watch announces a complete revision after edits, imports, file changes or plugin changes.

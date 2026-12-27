@@ -16,6 +16,10 @@
   display: inline-flex;
   transform: rotate(180deg);
 }
+.meridian-agent-skipped {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
 .meridian-agent-card code {
   font-family: var(--meridian-font-mono);
 }

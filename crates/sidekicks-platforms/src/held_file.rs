@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::atomic_write::TEMPORARY_SUFFIX;
+use crate::atomic_write::{TEMPORARY_RANDOM_LENGTH, TEMPORARY_SUFFIX};
 use crate::entry_identity::{EntryIdentity, require_named_entry};
 use crate::held_folder::check_child_name;
 use crate::open_file_identity;
@@ -103,7 +103,7 @@ impl<'a> AtomicLeftover<'a> {
         };
         let (target, random) = name.rsplit_once('.')?;
         if target.is_empty()
-            || random.len() != 6
+            || random.len() != TEMPORARY_RANDOM_LENGTH
             || !random.bytes().all(|byte| byte.is_ascii_alphanumeric())
             || !is_target(target)
         {
