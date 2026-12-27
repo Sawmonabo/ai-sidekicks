@@ -17,7 +17,7 @@ import { sign, issuedAt } from "./keys.js";
 import { Invitation } from "./invitation.js";
 import { register } from "./passkey.js";
 import { empty, Expired, Refused } from "./request.js";
-import { type Trust, Unverified } from "./trust.js";
+import { type Revocation, type Trust, Unverified } from "./trust.js";
 
 export type Selection = Exclude<
   ControlPlaneCallRequest,
@@ -30,6 +30,7 @@ export type SignStatement = <T extends Unsigned>(
 export class BrowserSettings {
   readonly #access: Access;
   readonly #current: () => Trust;
+  readonly #accepted: (statement: Revocation) => Promise<void>;
   readonly #keys: BrowserKeys;
   readonly #user: () => string;
   readonly #sign: SignStatement;
@@ -40,11 +41,13 @@ export class BrowserSettings {
     access: Access,
     keys: BrowserKeys,
     current: () => Trust,
+    accepted: (statement: Revocation) => Promise<void>,
     user: () => string,
     signal: AbortSignal,
   ) {
     this.#access = access;
     this.#current = current;
+    this.#accepted = accepted;
     this.#user = user;
     this.#keys = keys;
     this.#signal = signal;
@@ -117,7 +120,9 @@ export class BrowserSettings {
           kind: "machine.removed",
           machineId: choice.input.machineId,
         });
-        return this.#access.call(choice.procedure, { statement }, empty);
+        const result = await this.#access.call(choice.procedure, { statement }, empty);
+        await this.#accepted(statement);
+        return result;
       }
       case "device.rename": {
         const { deviceId, name } = choice.input;
@@ -130,7 +135,9 @@ export class BrowserSettings {
           kind: "device.revoked",
           deviceId: choice.input.deviceId,
         });
-        return this.#access.call(choice.procedure, { statement }, empty);
+        const result = await this.#access.call(choice.procedure, { statement }, empty);
+        await this.#accepted(statement);
+        return result;
       }
       case "device.forget":
         return this.#access.call(choice.procedure, choice.input, empty);
@@ -176,6 +183,7 @@ export class BrowserSettings {
       previousHash: head,
     });
     await this.#access.call("webauthn.credential.revoke", { statement }, empty);
+    await this.#accepted(statement);
   }
 }
 

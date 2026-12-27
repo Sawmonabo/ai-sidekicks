@@ -15,7 +15,7 @@ import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import type { MainProcessState } from "#shared/daemon/status-topic.js";
+import { connectionTaken, type MainProcessState } from "#shared/daemon/status-topic.js";
 import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import {
   remoteConnectionWords,
@@ -416,7 +416,12 @@ function ConnectionLine(props: {
   readonly machine: string;
   readonly remote: MainProcessState["remote"];
 }): React.JSX.Element {
-  const retry = useDaemonStartAction(props.bridge.daemon.requestStart);
+  const take = connectionTaken(props.remote?.state);
+  const retry = useDaemonStartAction(
+    take && props.bridge.web
+      ? props.bridge.web.machine.reconnect
+      : props.bridge.daemon.requestStart,
+  );
   const [failure, setFailure] = useState<Refusal>();
   const { remote, machine } = props;
   const action = remote ? remoteConnectionWords(remote.state, machine) : "Connection lost";
@@ -443,7 +448,7 @@ function ConnectionLine(props: {
         {props.canRetry ? (
           <span className="meridian-composer-retry">
             <TryAgainButton
-              word={remote?.state === "displaced" ? "Connect here" : "Retry"}
+              word={take ? "Connect here" : "Retry"}
               onPress={() => {
                 setFailure(undefined);
                 void retry().catch((error: unknown) => {

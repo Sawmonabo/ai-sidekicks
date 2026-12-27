@@ -1,6 +1,7 @@
 // One sign-in per issuer (the app's own origin). Web Locks serialize refresh rotation
 // across tabs. A stale tab can neither replace a new identity nor consume its grant.
 import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import {
   DATABASE,
   type BrowserKeys,
@@ -115,12 +116,30 @@ export async function remember(
 export async function whileLinked<T>(
   id: DeviceId,
   signal: AbortSignal,
-  change: () => Promise<T>,
+  change: (identity: Identity) => Promise<T>,
 ): Promise<T> {
   return navigator.locks.request(DATABASE, { signal }, async () => {
-    if ((await saved())?.keys.deviceId !== id) throw new SignedOut();
+    const identity = await saved();
+    if (identity?.keys.deviceId !== id) throw new SignedOut();
     signal.throwIfAborted();
-    return change();
+    return change(identity);
+  });
+}
+
+/** Only a relay displacement parks a machine across tabs. Only Connect here clears it. */
+export function relayDisplaced(
+  id: DeviceId,
+  machine: MachineId,
+  signal: AbortSignal,
+  action: "check" | "park" | "resume",
+): Promise<boolean> {
+  return whileLinked(id, signal, async (identity) => {
+    const parked = new Set(identity.displaced);
+    const before = parked.has(machine);
+    if (action === "park") parked.add(machine);
+    if (action === "resume") parked.delete(machine);
+    if (before !== parked.has(machine)) await save({ ...identity, displaced: [...parked] });
+    return parked.has(machine);
   });
 }
 

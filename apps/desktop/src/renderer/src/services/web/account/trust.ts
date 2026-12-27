@@ -28,6 +28,12 @@ export type Enrollment =
   | { type: "code"; comparison: DeviceLinkRedeemResponse; statement: DeviceLinkedStatement }
   | { type: "passkey"; hash: string; credentialId: string; signature: string };
 
+/** Signed removals that this installation can forward immediately after acceptance. */
+export type Revocation = Extract<
+  TrustStatement,
+  { kind: "device.revoked" | "machine.removed" | "account.passkey.removed" }
+>;
+
 export class Unverified extends Error {}
 
 export class Trust {
@@ -60,6 +66,13 @@ export class Trust {
 
   contains(head: string): boolean {
     return this.#positions.has(head);
+  }
+
+  /** The issuer may have delivered this exact commit before the POST finished. */
+  includes(statement: Revocation): boolean {
+    const index = this.#positions.get(statement.previousHash);
+    const recorded = index === undefined ? undefined : this.#statements[index];
+    return recorded !== undefined && hex(canonical(recorded)) === hex(canonical(statement));
   }
 
   after(head: string | null): readonly TrustStatement[] | undefined {

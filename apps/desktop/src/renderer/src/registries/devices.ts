@@ -1,5 +1,6 @@
 import type { ComponentType, HTMLAttributes, ReactNode } from "react";
 import type { MachineEntry } from "@ai-sidekicks/contracts/device";
+import type { RemoteState } from "#shared/daemon/status-topic.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { DeviceSource } from "#renderer/services/daemon/devices.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -10,7 +11,7 @@ export interface DevicesPageProps {
   readonly clock: Clock;
   readonly locale: string;
   readonly standalone?: boolean;
-  readonly browserDisplaced?: boolean;
+  readonly browserConnection?: RemoteState | undefined;
   readonly here: string | undefined;
   readonly remoteControl: boolean | undefined;
   readonly localControls: ReactNode;

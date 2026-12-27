@@ -17,7 +17,7 @@ import type { Identity } from "#renderer/store/persistence/web-account.js";
 import { Access, forget, remember, watchIdentity } from "./identity.js";
 import type { Link } from "./link.js";
 import { empty, Refused, SignedOut } from "./request.js";
-import { Trust, Unverified } from "./trust.js";
+import { type Revocation, Trust, Unverified } from "./trust.js";
 
 export interface SessionEvents {
   ready(account: WebAccount): void;
@@ -46,6 +46,7 @@ export function connect(
   const ended = new AbortController();
   const bound = AbortSignal.any([session.signal, lifetime]);
   const access = new Access(keys, bound, end, fresh?.grant.accessToken);
+  const removals = new BroadcastChannel(`sidekicks-revocations:${deviceId}`);
   const listeners = new Set<() => void>();
   let trust = new Trust();
   let state: ReturnType<WebAccount["feed"]> = "offline";
@@ -75,6 +76,12 @@ export function connect(
           throw new Unverified();
         return trust;
       },
+      async (statement) => {
+        // The tab holding a machine's channel may not be the one showing Devices.
+        bound.throwIfAborted();
+        removals.postMessage({ statements: [statement] });
+        await accept(statement);
+      },
       () => account.snapshot().userHandle,
       bound,
     ),
@@ -97,9 +104,14 @@ export function connect(
       }));
       const base = { list, displaced, keyReplacements };
       reading =
-        state === "online" && !displaced
+        state === "online" && list.statementHead === trust.head && !displaced
           ? { type: "live", ...base }
-          : { type: "held", reason: "unreachable", asOf, ...base };
+          : {
+              type: "held",
+              reason: state === "online" && !displaced ? "connecting" : "unreachable",
+              asOf,
+              ...base,
+            };
       return reading;
     },
     statementHead: () => (bound.aborted || state === "unverified" ? null : trust.head),
@@ -192,6 +204,17 @@ export function connect(
       validateDeviceStatementListResponse,
       signal,
     );
+    await commit(statements);
+  }
+
+  function accept(statement: Revocation): Promise<void> {
+    return serialized(async () => {
+      if (!trust.contains(statement.previousHash)) await extend(bound);
+      if (!trust.includes(statement)) await commit([statement]);
+    });
+  }
+
+  async function commit(statements: TrustStatement[]) {
     let next: Trust;
     try {
       next = await trust.extend(
@@ -286,7 +309,35 @@ export function connect(
     publish();
   }
   const close = watchIdentity(deviceId, (reason) => void end(reason));
-  bound.addEventListener("abort", close, { once: true });
+  removals.onmessage = ({ data }: MessageEvent<unknown>) => {
+    if (!validateDeviceStatementListResponse(data) || data.statements.length !== 1) return;
+    const [statement] = data.statements;
+    if (
+      !statement ||
+      (statement.kind !== "device.revoked" &&
+        statement.kind !== "machine.removed" &&
+        statement.kind !== "account.passkey.removed")
+    )
+      return;
+    const [signer] = statement.signatures;
+    if (
+      statement.signatures.length !== 1 ||
+      signer.signer !== "device" ||
+      signer.deviceId !== deviceId
+    )
+      return;
+    void accept(statement).catch(() => {
+      if (!bound.aborted) retry();
+    });
+  };
+  bound.addEventListener(
+    "abort",
+    () => {
+      close();
+      removals.close();
+    },
+    { once: true },
+  );
   const retry = follow(access, bound, {
     snapshot: (list) => serialized(() => snapshot(list)),
     interrupted,

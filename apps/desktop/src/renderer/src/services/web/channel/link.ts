@@ -23,6 +23,7 @@ import {
 } from "@ai-sidekicks/contracts/relay/negotiation";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
 import {
+  connectionTaken,
   remoteCompatibility,
   remoteStatus,
   type MainProcessState,
@@ -30,12 +31,15 @@ import {
 } from "#shared/daemon/status-topic.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
+import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { ReopenBackoff } from "../../transport/reopen-backoff.js";
 import type { WebAccount } from "../account.js";
+import { relayDisplaced } from "../account/identity.js";
 import { digest, hex, utf8 } from "../encoding.js";
 import { Connection, LostCall } from "./connection.js";
 import { subscribeNetworkChange } from "./network.js";
+import { ownMachine } from "./ownership.js";
 
 /** One selected destination. A carrier handover is invisible to this owner. A fresh
  * initialization publishes the edge on which the existing stream readers resume. */
@@ -103,8 +107,13 @@ export class MachineLink {
     return release;
   }
 
-  public reconnect(): void {
-    if (this.#closed || this.#current) return;
+  public reconnect(take: boolean): void {
+    if (this.#closed || this.#current || take !== connectionTaken(this.#state.remote?.state))
+      return;
+    if (take) {
+      this.#attempt?.abort();
+      this.#attempt = undefined;
+    }
     this.#parked = false;
     if (this.#wake) this.#wake();
     else this.#check(true);
@@ -156,6 +165,7 @@ export class MachineLink {
           !signal?.aborted &&
           !this.#closed &&
           !this.#parked &&
+          this.#state.remote?.state !== "anotherTab" &&
           this.#account.current(links) &&
           this.#clock.now() < deadline
         ) {
@@ -182,7 +192,7 @@ export class MachineLink {
     );
   }
 
-  #publish(state: RemoteState, retrying = false): void {
+  #publish(state?: RemoteState, retrying = false): void {
     this.#state = this.#reading(state, retrying);
     this.#changes.emit(this.#state);
   }
@@ -197,18 +207,17 @@ export class MachineLink {
       this.#attempt?.abort();
       this.#links = undefined;
       this.#attempt = undefined;
-      if (this.#state.remote?.state !== "displaced") this.#parked = false;
+      this.#parked = false;
     }
     if (!links || !entry) {
       this.#publish("unreachable");
       return;
     }
-    if (this.#parked || this.#current) return;
+    if (this.#parked || this.#current || this.#attempt) return;
     if (!explicit && !navigator.onLine) {
       this.#publish("offline", true);
       return;
     }
-    if (this.#attempt) return;
     if (!explicit && !entry.reachable && this.#account.feed() === "online") {
       if (this.#state.remote?.state !== "unreachable") this.#publish("unreachable", true);
       return;
@@ -216,7 +225,30 @@ export class MachineLink {
     this.#links = links;
     const attempt = new AbortController();
     this.#attempt = attempt;
-    void this.#run(links, attempt);
+    const take = explicit && connectionTaken(this.#state.remote?.state);
+    if (explicit) this.#publish();
+    void ownMachine(
+      this.#account.deviceId,
+      this.#machineId,
+      attempt.signal,
+      take,
+      () => this.#publish("anotherTab"),
+      async () => {
+        if (this.#state.remote?.state === "anotherTab") this.#publish();
+        await this.#run(links, attempt);
+      },
+    ).catch((error: unknown) => {
+      if (attempt.signal.aborted) return;
+      // Preemption rejects the election promise. Abort every carrier before
+      // rejoining the queue so a stale retry never contends with the new owner.
+      if (error instanceof DOMException && error.name === "AbortError") {
+        attempt.abort();
+        this.#attempt = undefined;
+        this.#parked = false;
+        this.#publish("anotherTab");
+        this.#check();
+      } else this.#park(error, attempt);
+    });
   }
 
   async #run(links: ChannelLinks, attempt: AbortController): Promise<void> {
@@ -250,7 +282,9 @@ export class MachineLink {
             error.refusal === "channel.decryptionFailed"
           )
         ) {
-          this.#park(error, attempt);
+          if (error instanceof RelayError && error.reason === "displaced")
+            await this.#displaced(attempt);
+          else this.#park(error, attempt);
           return;
         }
       } finally {
@@ -260,6 +294,26 @@ export class MachineLink {
       this.#publish(navigator.onLine ? "unreachable" : "offline", true);
       this.#backoff.noteEnded(opened);
       await this.#wait(signal);
+    }
+  }
+
+  async #displaced(attempt: AbortController): Promise<void> {
+    // Keep the connection lock until every waiting tab can see the stop. If
+    // storage fails, keep it here until Connect here or the end of this link.
+    this.#parked = true;
+    this.#publish("displaced");
+    try {
+      await relayDisplaced(this.#account.deviceId, this.#machineId, this.#account.signal, "park");
+    } catch (error) {
+      if (attempt.signal.aborted) return;
+      recordRejectedRequest("services/web/channel", "displacement-not-saved", error);
+      await new Promise<void>((resolve) =>
+        attempt.signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    }
+    if (!attempt.signal.aborted) {
+      attempt.abort();
+      this.#attempt = undefined;
     }
   }
 

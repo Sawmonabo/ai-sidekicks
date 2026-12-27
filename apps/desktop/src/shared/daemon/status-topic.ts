@@ -120,6 +120,7 @@ export interface MainProcessState {
       | "offline"
       | "unreachable"
       | "displaced"
+      | "anotherTab"
       | "keyUnverified"
       | "clientBehind"
       | "machineBehind";
@@ -135,6 +136,11 @@ export interface MainProcessState {
   readonly cannotStart: DaemonCannotStart | undefined;
   /** Only after a `Stop` that did not happen, until the next start or link. */
   readonly cannotStop: ServiceCannotStop | undefined;
+}
+
+/** Only an explicit transfer can reclaim a connection held elsewhere. */
+export function connectionTaken(state: RemoteState | undefined): boolean {
+  return state === "anotherTab" || state === "displaced";
 }
 
 /** A reason outside the agreed protocol range cannot establish a connection. */

@@ -46,6 +46,11 @@ export class WebMachine {
   public readonly machineSettings: PreloadApi["machineSettings"];
   readonly #link: MachineLink;
   readonly #shells = new ShellInputs();
+  /** Connect here is the only action allowed to displace another owner. */
+  public readonly reconnect = (): Promise<void> => {
+    this.#link.reconnect(true);
+    return Promise.resolve();
+  };
 
   public constructor(account: WebAccount, machineId: MachineId) {
     this.machineId = machineId;
@@ -75,7 +80,7 @@ export class WebMachine {
       },
       openShellInput: (id, handler) => this.#shells.open(id, handler),
       requestStart: () => {
-        this.reconnect();
+        this.#link.reconnect(false);
         return Promise.resolve();
       },
     };
@@ -152,9 +157,6 @@ export class WebMachine {
     ).value;
   }
 
-  public reconnect(): void {
-    this.#link.reconnect();
-  }
   public close(): void {
     this.#link.close();
   }

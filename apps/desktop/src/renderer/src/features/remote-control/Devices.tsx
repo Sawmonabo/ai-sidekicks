@@ -14,7 +14,9 @@ import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { WebAccount } from "#renderer/services/web/account.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { machineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { remoteConnectionWords } from "#renderer/store/window/main-process-state.js";
 import { DeviceCard, MachineCard } from "./Cards.js";
 import { DeviceLink } from "./DeviceLink.js";
 import { SharedPorts } from "./SharedPorts.js";
@@ -51,15 +53,18 @@ function Connected(props: DevicesPageProps): ReactNode {
   const { reply, retry } = useDeviceList(props.remoteControl);
   const bridge = usePlatformBridge();
   const reading =
-    bridge.web && props.browserDisplaced
+    bridge.web && props.browserConnection === "displaced"
       ? bridge.web.account.reading(true)
       : reply?.status === "served"
         ? reply.value
         : undefined;
   return (
     <>
-      {reading?.displaced && (
-        <Reconnect asOf={reading.type === "held" ? reading.asOf : undefined} />
+      {(reading?.displaced || props.browserConnection === "anotherTab") && (
+        <Reconnect
+          anotherTab={props.browserConnection === "anotherTab"}
+          asOf={reading?.displaced && reading.type === "held" ? reading.asOf : undefined}
+        />
       )}
       {props.remoteControl &&
         "daemon" in props.source &&
@@ -94,14 +99,23 @@ function Connected(props: DevicesPageProps): ReactNode {
   );
 }
 
-function Reconnect({ asOf }: { readonly asOf: string | undefined }): ReactNode {
+function Reconnect({
+  asOf,
+  anotherTab,
+}: {
+  readonly asOf: string | undefined;
+  readonly anotherTab: boolean;
+}): ReactNode {
   const bridge = usePlatformBridge();
   const edit = useRowEdit();
   const locale = useClockLocale();
   const web = bridge.web;
   const at = asOf ? formatClockTime(asOf, locale, "minute") : undefined;
   const words = web
-    ? "This device is connected somewhere else too."
+    ? remoteConnectionWords(
+        anotherTab ? "anotherTab" : "displaced",
+        machineName(web, web.machine.machineId),
+      )
     : "This computer is connected somewhere else too, so other devices cannot reach it.";
   return (
     <div className="meridian-settings-page__actions">
@@ -124,7 +138,7 @@ function Reconnect({ asOf }: { readonly asOf: string | undefined }): ReactNode {
         disabled={edit.pending}
         onClick={() =>
           web
-            ? web.machine.reconnect()
+            ? void web.machine.reconnect()
             : edit.submit(() => callDaemon(bridge.desktop?.local ?? bridge, "relay.reconnect", {}))
         }
       >
@@ -166,7 +180,7 @@ function List({
       <WireFigure value={at} hoverLabel={formatZonedDateTime(reading.asOf, locale)} />
     ) : undefined;
   const changed = (): void => {
-    if (reading.type === "held" && !page.browserDisplaced) refresh();
+    if (reading.type === "held" && page.browserConnection !== "displaced") refresh();
   };
   const common = { page, statementHead, now, historical, changed };
   const revoked = new Map(

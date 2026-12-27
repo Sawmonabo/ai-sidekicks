@@ -31,7 +31,11 @@ import {
   remoteConnectionWords,
   WAITING_FOR_WORK,
 } from "#renderer/store/window/main-process-state.js";
-import { NOT_ANSWERING_MESSAGE, type MainProcessState } from "#shared/daemon/status-topic.js";
+import {
+  connectionTaken,
+  NOT_ANSWERING_MESSAGE,
+  type MainProcessState,
+} from "#shared/daemon/status-topic.js";
 import {
   useDaemonStartAction,
   type DaemonStartCall,
@@ -106,14 +110,17 @@ function RemoteConnection({
   bridge,
   remote,
 }: NonNullable<BootCoverProps["connection"]>): React.JSX.Element {
-  const retry = useDaemonStartAction(bridge.daemon.requestStart);
+  const take = connectionTaken(remote?.state);
+  const retry = useDaemonStartAction(
+    take && bridge.web ? bridge.web.machine.reconnect : bridge.daemon.requestStart,
+  );
   const [showDevices, setShowDevices] = useState(false);
   const name = useMachineName(bridge);
   const state = remote?.state;
   const waiting =
     state === "offline" ||
     state === "unreachable" ||
-    state === "displaced" ||
+    (state !== undefined && take) ||
     state === "keyUnverified";
   const words = waiting ? remoteConnectionWords(state, name, "opening") : `Connecting to ${name}…`;
   return (
@@ -134,7 +141,7 @@ function RemoteConnection({
               );
             }}
           >
-            {state === "displaced" ? "Connect here" : "Retry"}
+            {take ? "Connect here" : "Retry"}
           </button>
         ) : null}
       </div>

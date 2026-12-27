@@ -121,10 +121,11 @@ function Account({
                     ? bridge.desktop.directory.snapshot().localId
                     : mainProcessState.deviceId)
                 }
-                browserDisplaced={
+                browserConnection={
                   bridge.web !== undefined &&
-                  mainProcessState.remote?.machineId === bridge.web.machine.machineId &&
-                  mainProcessState.remote.state === "displaced"
+                  mainProcessState.remote?.machineId === bridge.web.machine.machineId
+                    ? mainProcessState.remote.state
+                    : undefined
                 }
                 key={structuralKey([state.relayOrigin, state.userId])}
                 account={{ expectedRelayOrigin: state.relayOrigin, expectedUserId: state.userId }}
@@ -142,11 +143,11 @@ function Account({
 function SignedIn({
   bridge,
   here,
-  browserDisplaced,
+  browserConnection,
   account,
 }: Pick<SettingsPageContext, "bridge"> & {
   readonly here: string | undefined;
-  readonly browserDisplaced: boolean;
+  readonly browserConnection: DevicesPageProps["browserConnection"];
   readonly account: AccountSelection;
 }): ReactNode {
   const selected = usePlatformBridge();
@@ -163,7 +164,7 @@ function SignedIn({
       clock={clock}
       locale={locale}
       here={here}
-      browserDisplaced={browserDisplaced}
+      browserConnection={browserConnection}
       settingsTarget={linkedSettingsTarget(selected)}
       remoteControl={bridge.web ? undefined : preferences.snapshot.reading?.settings.remoteControl}
       localControls={
@@ -228,7 +229,7 @@ function Directory({
   | "remoteControl"
   | "localControls"
   | "standalone"
-  | "browserDisplaced"
+  | "browserConnection"
 > & {
   readonly selection?: AccountSelection;
   readonly settingsTarget: LinkedSettingsTarget;

@@ -1,6 +1,7 @@
 // This origin's installation only. Private keys are nonextractable CryptoKeys.
 // Session data, access tokens, link URLs and pairing secrets never enter this store.
 import { openDB, type DBSchema } from "idb";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type {
   DeviceId,
   IdentityPublicKey,
@@ -15,6 +16,8 @@ export interface Identity {
   userId: WebAuthnAuthenticationVerifyResponse["userId"];
   refreshToken: string;
   head: string;
+  /** Relay displacements survive closing this tab until the person takes the connection back. */
+  displaced?: MachineId[];
 }
 
 export interface BrowserKeys {

@@ -86,6 +86,8 @@ export function remoteConnectionWords(
       return "Connection lost";
     case "displaced":
       return "This device is connected somewhere else too.";
+    case "anotherTab":
+      return "Connected in another tab";
     case "keyUnverified":
       return `Could not verify ${machine}’s key.`;
     case "unreachable":
