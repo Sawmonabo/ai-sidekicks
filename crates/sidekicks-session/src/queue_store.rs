@@ -13,6 +13,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
@@ -323,6 +324,9 @@ pub struct HelperFollowup {
 pub struct QueueMessageBody {
     /// The words; blank on a message of files alone.
     pub content: MessageText,
+    /// Relative paths picked for display in the message, never opened or attached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<FilesystemPath>,
     /// A native helper reached through the conversation that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<Box<HelperFollowup>>,
@@ -362,6 +366,7 @@ impl QueueMessageBody {
     pub fn words(content: MessageContent) -> Self {
         Self {
             content: content.into(),
+            file_mentions: Vec::new(),
             followup: None,
             bridge_task: None,
             attachments: None,

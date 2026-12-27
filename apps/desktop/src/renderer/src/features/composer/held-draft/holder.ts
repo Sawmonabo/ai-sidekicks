@@ -33,7 +33,13 @@ import {
 } from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
-import { mergeDrafts, orderedAttachments, skillPickKey } from "./merge.js";
+import {
+  mergeDrafts,
+  orderedAttachments,
+  skillPickKey,
+  sameDraft,
+  withFileMentions,
+} from "./merge.js";
 
 /** What the composer draws beside the words: the draft's extras, its files, a refused save. */
 export interface HeldDraftReading {
@@ -227,6 +233,15 @@ export class ComposerHeldDraft {
     return this.#draftStore.read(this.#draftKey) === this.#returnedEntry ? caret : undefined;
   }
 
+  /** A file pick belongs to this line only until its last complete mention disappears. */
+  public updateFileMentions(text: string, ...picked: string[]): void {
+    const { extras } = this.#reading;
+    const next = withFileMentions(extras, text, picked);
+    if (next === extras) return;
+    this.#publish({ ...this.#reading, extras: next });
+    this.#armPause();
+  }
+
   /**
    * Add a skill picked from the command list after the ones picked before it, once. The pick rides
    * with the words only while `callForm`, the call it wrote into the line, is still in it.
@@ -250,7 +265,7 @@ export class ComposerHeldDraft {
    * since taken out of it. The pick stays held, so it rides again once its call is back.
    */
   public extrasFor(text: string): SessionDraftExtras {
-    const { extras } = this.#reading;
+    const extras = withFileMentions(this.#reading.extras, text);
     const picked = extras.skills ?? [];
     const kept = picked.filter((pick) => {
       const callForm = this.#callFormByPick.get(skillPickKey(pick));
@@ -264,8 +279,10 @@ export class ComposerHeldDraft {
   }
 
   /** Keep picks made while a session was starting, including the spelling that removes each. */
-  public transferSkillPicksTo(destination: ComposerHeldDraft, text: string): void {
-    for (const pick of this.extrasFor(text).skills ?? []) {
+  public transferPicksTo(destination: ComposerHeldDraft, text: string): void {
+    const { fileMentions, skills } = this.extrasFor(text);
+    if (fileMentions) destination.updateFileMentions(destination.#current().text, ...fileMentions);
+    for (const pick of skills ?? []) {
       const callForm = this.#callFormByPick.get(skillPickKey(pick));
       if (callForm !== undefined) destination.addSkillPick(pick, callForm);
     }
@@ -355,6 +372,11 @@ export class ComposerHeldDraft {
       this.#callFormByPick.delete(key);
     }
     const kept: SessionDraftExtras = {
+      ...withFileMentions(
+        {},
+        this.#draftStore.read(this.#draftKey)?.text ?? "",
+        extras.fileMentions,
+      ),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
       ...(extras.outputSpeedForTurn === undefined ||
@@ -482,6 +504,10 @@ export class ComposerHeldDraft {
       this.#pendingCaret = undefined;
     }
     this.#returnedExtras = {
+      ...withFileMentions({}, this.#returnedEntry?.text ?? "", [
+        ...(extras.fileMentions ?? []),
+        ...(sent?.extras.fileMentions ?? []),
+      ]),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
@@ -713,6 +739,7 @@ export class ComposerHeldDraft {
         : extras.workspaceId;
     this.#writeReturns(typed);
     this.#returnedExtras = {
+      ...withFileMentions({}, this.#returnedEntry?.text ?? "", extras.fileMentions),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
@@ -852,26 +879,6 @@ export class ComposerHeldDraft {
     this.#reading = reading;
     this.#changes.emit();
   }
-}
-
-/** Whether two drafts carry the same words and the same extras. */
-function sameDraft(left: SessionDraft, right: SessionDraft): boolean {
-  const [leftExtras, rightExtras] = [left.extras, right.extras];
-  return (
-    left.text === right.text &&
-    sameList(leftExtras.attachments ?? [], rightExtras.attachments ?? []) &&
-    sameList(
-      (leftExtras.skills ?? []).map(skillPickKey),
-      (rightExtras.skills ?? []).map(skillPickKey),
-    ) &&
-    leftExtras.outputSpeedForTurn === rightExtras.outputSpeedForTurn &&
-    leftExtras.workspaceId === rightExtras.workspaceId
-  );
-}
-
-/** Whether two lists hold the same values in the same order. */
-function sameList(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 /** A draft with no words and nothing riding with them. */

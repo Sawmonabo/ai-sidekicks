@@ -12,7 +12,7 @@ use sidekicks_contracts::repo::git_reads::WorkingTreeChangeMode;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
-    SessionFileSearchEntry, SessionFileSearchEntryKind, SessionFileSearchRequest,
+    SessionFileSearchEntry, SessionFileSearchEntryKind, SessionFileSearchInSession,
     SessionFileSearchResponse,
 };
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -61,7 +61,7 @@ async fn file_search_drops_a_link_that_does_not_stay_inside_the_folder(
 
     let response = harness
         .service
-        .search(everything(harness.session_id))
+        .search_session(everything(harness.session_id))
         .await
         .expect("the folder is searched");
 
@@ -160,7 +160,7 @@ impl Harness {
     async fn search_paths(&self) -> Vec<String> {
         let response = self
             .service
-            .search(everything(self.session_id))
+            .search_session(everything(self.session_id))
             .await
             .expect("the folder is searched");
         paths_of(&response).into_iter().map(str::to_owned).collect()
@@ -256,7 +256,7 @@ async fn harness(git: GitRunner, folder: &Path) -> Harness {
     }
 }
 
-fn everything(session_id: SessionId) -> SessionFileSearchRequest {
+fn everything(session_id: SessionId) -> SessionFileSearchInSession {
     serde_json::from_value(json!({ "sessionId": session_id, "query": "" }))
         .expect("an empty query is a request")
 }

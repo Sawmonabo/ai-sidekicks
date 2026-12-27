@@ -383,6 +383,7 @@ interface SessionPendingWorkingFolderChangedPayload {
 // `agent.queueItem.create`'s `attachments` ids on the next send.
 interface SessionDraftExtras {
   attachments?: ArtifactId[]; // the files, in staging order
+  fileMentions?: string[]; // picked relative paths still present in the text, for display only
   skills?: { name: string; folderPath: string }[]; // the skills picked, in the order picked
   outputSpeedForTurn?: string; // the speed its turn alone runs at
   workspaceId?: WorkspaceId; // the repository the run its send starts binds to
@@ -671,27 +672,23 @@ interface SearchMatchRange {
   end: number;
 }
 
-// SessionFileSearch — session.file.search, the composer's `@` list. The daemon lists the session's
-// working folder, through `git ls-files` inside a repository and a walk outside one, and answers
-// the best matching rows, best first, at most a daemon constant. A row is a path relative to the
-// working folder and its kind: inside git the folders are the listed paths' parents and the
-// repositories git lists, outside git the walked folders, and a link takes its target's kind. A
-// row whose real location is not inside the working folder is dropped. Refused `session.notFound`
-// and `session.workingFolder.missing`.
-interface SessionFileSearchRequest {
-  sessionId: SessionId;
-  query: string; // the text typed after `@`, empty for every row; at most SESSION_SEARCH_QUERY_MAX_LEN
-}
+// SessionFileSearch — session.file.search. Search the session folder or, before first send,
+// the selected project's default checkout. The daemon ranks relative paths from Git or a walk
+// and excludes every target outside the folder. Refuses session.notFound,
+// session.workingFolder.missing, repoMount.notFound, repoMount.rootResolutionFailed,
+// repoMount.outsideTrustEnvelope or workspace.rootUnavailable.
+// query is the text after @, empty for every row, at most SESSION_SEARCH_QUERY_MAX_LEN.
+type SessionFileSearchRequest =
+  | { sessionId: SessionId; projectId?: never; query: string }
+  | { projectId: ProjectId; sessionId?: never; query: string };
 interface SessionFileSearchEntry {
   path: string;
   kind: "file" | "folder";
 }
 interface SessionFileSearchResponse {
   entries: SessionFileSearchEntry[];
-  // The files listed: folders left out, files whose names no row can carry counted, and their
-  // number written to the service log once per search. That the
-  // `file` rows are at most this count is garde's check at the daemon, since Ajv's `$data`
-  // cannot count the rows of one kind.
+  // Counts files including names that cannot be shown, logged once per search. Excludes
+  // folders. The daemon checks that file rows fit this count since Ajv cannot count by kind.
   searchedFileCount: number;
 }
 

@@ -13,6 +13,7 @@ use crate::jsonrpc::streaming::stream_frame;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::Place;
+use crate::project::ProjectId;
 use crate::session::controls::events::{SessionAddedFolder, SessionWaitingChange};
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::convert::{
@@ -35,7 +36,7 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::text::{BoundedText, FreeFormText, NulFreeText, branded_text};
-use crate::wire::{False, True};
+use crate::wire::{False, Never, True};
 use crate::workflow::definition::document::WorkflowDefinitionId;
 
 /// Where a session is in its lifecycle.
@@ -630,16 +631,43 @@ pub enum SessionSearchResponse {
     Terminal(#[garde(dive)] SessionSearchTerminal),
 }
 
-/// The `session.file.search` input: the text typed after `@` in a session's draft. An empty query
-/// lists the working folder's files and folders; the list narrows as the name is typed.
+macro_rules! file_search {
+    ($name:ident, $id:ident: $kind:ty, $absent:ident) => {
+        /// One target for the composer's file search.
+        #[derive(
+            Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+        )]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        #[schemars(inline)]
+        #[garde(allow_unvalidated)]
+        pub struct $name {
+            /// The owner of the folder to search.
+            pub $id: $kind,
+            /// Never present. A search has exactly one owner.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            pub $absent: Option<Never>,
+            /// The text after `@`, empty to list all files and folders.
+            pub query: NulFreeText<SESSION_SEARCH_QUERY_MAX_LEN>,
+        }
+    };
+}
+
+file_search!(SessionFileSearchInSession, session_id: SessionId, project_id);
+file_search!(SessionFileSearchInProject, project_id: ProjectId, session_id);
+
+/// The `session.file.search` input. The daemon resolves the folder in its own place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionFileSearchRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The text typed.
-    pub query: NulFreeText<SESSION_SEARCH_QUERY_MAX_LEN>,
+#[serde(untagged)]
+pub enum SessionFileSearchRequest {
+    /// An existing session's working folder.
+    Session(#[garde(dive)] SessionFileSearchInSession),
+    /// The selected project's default checkout before first send.
+    Project(#[garde(dive)] SessionFileSearchInProject),
 }
 
 /// What a `session.file.search` row names.
@@ -798,12 +826,19 @@ methods! {
             result: SessionSearchResponse,
             refusals: [SessionSearchCursorUnresolvable],
         },
-        /// Lists a session's working-folder files and folders matching what was typed after `@`.
+        /// Lists matching files and folders for a session or a new project draft.
         SessionFileSearch = query "session.file.search" {
             mutating: false,
             params: SessionFileSearchRequest,
             result: SessionFileSearchResponse,
-            refusals: [SessionNotFound, SessionWorkingFolderMissing],
+            refusals: [
+                SessionNotFound,
+                SessionWorkingFolderMissing,
+                RepoMountNotFound,
+                RepoMountRootResolutionFailed,
+                RepoMountOutsideTrustEnvelope,
+                WorkspaceRootUnavailable,
+            ],
         },
         /// Reads the files a conversion did not copy, page by page.
         SessionConversionSkippedFileList = query "session.conversion.skippedFile.list" {

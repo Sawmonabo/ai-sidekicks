@@ -393,6 +393,9 @@ impl Default for SessionRestorePreviewResponse {
 }))]
 #[schemars(transform = add_words_or_a_file_rule)]
 pub struct SessionRestoreResend {
+    /// Relative paths picked in the text, for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<FilesystemPath>,
     /// The edited message's words; blank only where `attachments` holds a file.
     pub content: MessageText,
     /// Its files, where it has any.

@@ -518,6 +518,7 @@ impl CloudMethods {
             UserMessageSentPayload {
                 attachments: Vec::new(),
                 mentions: Vec::new(),
+                file_mentions: Vec::new(),
                 session_id: session,
                 queue_item_id: None,
                 client_idempotency_key: None,

@@ -153,6 +153,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
               sentAt,
               request.replacesQueueItemId,
               request.clientIdempotencyKey,
+              request.fileMentions,
             );
       draftStore.clear(draftKey);
       const taken = heldDraft.clearSent(draftExtras);
@@ -164,6 +165,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         sentMessages.press({
           key,
           content: body,
+          fileMentions: request.fileMentions,
           sentAt,
           ...(files.length === 0 ? {} : { files }),
         });

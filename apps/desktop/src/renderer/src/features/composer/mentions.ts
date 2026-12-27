@@ -2,7 +2,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { AgentQueueItemCreateRequest } from "@ai-sidekicks/contracts/run/queue";
 import {
   matchesMention,
-  mentionedSessions,
+  matchedMentions,
   sessionMention,
   type SessionMention,
 } from "#renderer/store/session/mentions.js";
@@ -15,7 +15,7 @@ export function addressMessage(
 ): Pick<AgentQueueItemCreateRequest, "to" | "mentions"> | undefined {
   const names = new Map<SessionId, string>();
   let to: SessionId | undefined;
-  for (const { start, entry } of mentionedSessions(text, sessions)) {
+  for (const { start, entry } of matchedMentions(text, sessions)) {
     if (start === 0 && canAddress) to = entry.id;
     else if (entry.id !== to) names.set(entry.id, entry.text);
   }

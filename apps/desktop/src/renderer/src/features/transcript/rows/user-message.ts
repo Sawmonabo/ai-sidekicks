@@ -3,7 +3,8 @@
 // message whole.
 
 import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
-import { mentionedSessions } from "#renderer/store/session/mentions.js";
+import { fileLabels, fileMention, matchedMentions } from "#renderer/store/session/mentions.js";
+import type { MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
 import { quotedQuestion } from "#renderer/store/session/events/question-reading.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -26,17 +27,34 @@ export function userMessageTextOf(row: ProjectedTranscriptRow): string | undefin
     .join("\n\n");
 }
 
+/** Keep the exact spelling in the parsed text and shorten it only at display time. */
+export function messageFileLabels(
+  row: ProjectedTranscriptRow,
+): MarkdownRenderContext["fileMentions"] {
+  const paths = projectedPayload(row)["fileMentions"] as UserMessageSentPayload["fileMentions"];
+  if (!paths?.length) return undefined;
+  const labels = new Map<string, { path: string; label: string }>();
+  for (const [path, label] of fileLabels(paths)) labels.set(fileMention(path), { path, label });
+  return labels;
+}
+
 /** Draw only names resolved at send time in the inline code face. Copy retains the original words. */
 export function userMessageMarkdownOf(row: ProjectedTranscriptRow): string | undefined {
   const text = userMessageTextOf(row);
-  const mentions = projectedPayload(row)["mentions"] as UserMessageSentPayload["mentions"];
-  if (text === undefined || !mentions?.length) return text;
+  const payload = projectedPayload(row);
+  const sessions = payload["mentions"] as UserMessageSentPayload["mentions"];
+  const paths = payload["fileMentions"] as UserMessageSentPayload["fileMentions"];
+  if (text === undefined || (!sessions?.length && !paths?.length)) return text;
+  const mentions = [
+    ...(sessions ?? []),
+    ...(paths ?? []).map((path) => ({ text: fileMention(path) })),
+  ];
   let rest = 0;
   const parts: string[] = [];
   for (const {
     start,
     entry: { text: token },
-  } of mentionedSessions(text, mentions)) {
+  } of matchedMentions(text, mentions)) {
     let width = 1;
     for (const ticks of token.matchAll(/`+/gu)) width = Math.max(width, ticks[0].length + 1);
     const fence = "`".repeat(width);

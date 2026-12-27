@@ -680,6 +680,7 @@ fn edited() -> SessionRestoreResend {
         content: MessageText::new("Try the other client".to_owned()).expect("words"),
         attachments: None,
         skills: None,
+        file_mentions: Vec::new(),
         output_speed_for_turn: None,
     }
 }

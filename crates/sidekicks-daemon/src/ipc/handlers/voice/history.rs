@@ -208,6 +208,7 @@ impl CallLog for SpokenLog {
                     UserMessageSentPayload {
                         attachments: Vec::new(),
                         mentions: Vec::new(),
+                        file_mentions: Vec::new(),
                         session_id,
                         actor: FreeFormText::new(self.device.as_str().to_owned())?,
                         device_id: Some(self.device.clone()),

@@ -225,6 +225,7 @@ impl CutMessage {
     pub(super) fn original(&self) -> SessionRestoreResend {
         SessionRestoreResend {
             content: self.body.content.clone(),
+            file_mentions: self.body.file_mentions.clone(),
             attachments: self.body.attachments.clone(),
             skills: self.body.skill_picks.clone(),
             output_speed_for_turn: self.body.output_speed_for_turn.clone(),
@@ -281,6 +282,7 @@ impl UndoReach {
             return edited;
         }
         let mut words = Vec::new();
+        let mut file_mentions = Vec::new();
         let mut attachments = Vec::new();
         let mut skills = Vec::new();
         let mut output_speed_for_turn = None;
@@ -288,6 +290,7 @@ impl UndoReach {
         for message in self.cut_messages.iter().filter(|message| message.is_resent) {
             let (content, files, picks, speed) =
                 if Some(message.queue_item_id) == self.pressed_message_id {
+                    file_mentions.extend_from_slice(&edited.file_mentions);
                     (
                         &edited.content,
                         edited.attachments.as_ref().map(|files| files.0.as_slice()),
@@ -296,6 +299,7 @@ impl UndoReach {
                     )
                 } else {
                     let body = &message.body;
+                    file_mentions.extend_from_slice(&body.file_mentions);
                     (
                         &body.content,
                         body.attachments.as_ref().map(|files| files.0.as_slice()),
@@ -318,6 +322,7 @@ impl UndoReach {
             }
         }
         SessionRestoreResend {
+            file_mentions,
             content: MessageText::new(words.join("\n\n"))
                 .expect("NUL-free words joined by a blank line stay NUL-free text"),
             attachments: (!attachments.is_empty()).then_some(AttachmentReferenceList(attachments)),

@@ -83,13 +83,13 @@ static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The files and the skill picks of the extras `held` followed by those of `returned`, as a JSON
-// object of the two lists to patch over the extras.
+// Merge each list of picks in draft order, keeping the first of repeated picks.
 fn extras_lists_sql(held: &str, returned: &str) -> String {
     format!(
-        "json_object('attachments', {attachments}, 'skills', {skills})",
+        "json_object('attachments', {attachments}, 'skills', {skills}, 'fileMentions', {paths})",
         attachments = joined_list_sql(held, returned, "$.attachments"),
         skills = joined_list_sql(held, returned, "$.skills"),
+        paths = joined_list_sql(held, returned, "$.fileMentions"),
     )
 }
 
@@ -403,6 +403,10 @@ pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
         .flat_map(|message| message.skill_picks.iter().flatten().cloned())
         .collect();
     let extras = SessionDraftExtras {
+        file_mentions: messages
+            .iter()
+            .flat_map(|message| message.file_mentions.iter().cloned())
+            .collect(),
         attachments: (!attachments.is_empty()).then_some(AttachmentReferenceList(attachments)),
         skills: (!skills.is_empty()).then_some(skills),
         output_speed_for_turn: messages

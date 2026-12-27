@@ -371,6 +371,7 @@ impl ImportedLead<'_> {
                     let sent = UserMessageSentPayload {
                         attachments: Vec::new(),
                         mentions: Vec::new(),
+                        file_mentions: Vec::new(),
                         session_id,
                         queue_item_id: None,
                         client_idempotency_key: None,

@@ -1,4 +1,4 @@
-//! `session.file.search`, the `@` search: the session's working folder listed, ranked by the
+//! `session.file.search` lists the session folder or draft's checkout, ranked by the
 //! product's one fuzzy scorer with an entry's own name before its path, and cut to a fixed count.
 //! A row whose real location is not strictly inside the working folder is dropped, so no answer
 //! follows a link out of it or back to the folder itself. A folder is walked on a task of its own
@@ -20,11 +20,14 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::git_reads::WorkingTreeChangeMode;
 use sidekicks_contracts::session::methods::{
-    SessionFileSearchEntry, SessionFileSearchEntryKind, SessionFileSearchRequest,
-    SessionFileSearchResponse,
+    SessionFileSearchEntry, SessionFileSearchEntryKind, SessionFileSearchInSession,
+    SessionFileSearchRequest, SessionFileSearchResponse,
 };
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -41,12 +44,17 @@ use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::watch::{
     FolderWatchChange, FolderWatchChangeKind, OpenFolderChangeFeed,
 };
+use sidekicks_workspace::project::records::{AttachedProjectRoot, read_project_root_on};
+use sidekicks_workspace::repo::errors::RepoRefusal;
+use sidekicks_workspace::service::WorkspaceService;
+use sidekicks_workspace::trust_envelope::components_equal;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinError;
 use tokio_util::task::TaskTracker;
 
+use crate::create::project_folder_not_attached;
 use crate::refusals::working_folder_missing;
 use crate::search::files::listing::{ListingError, WorkingFolderListing, list_working_folder};
 
@@ -288,21 +296,20 @@ impl Drop for UnsettledWalk {
 /// Why a file search was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum FileSearchError {
-    /// The session is unknown (`session.notFound`), or its working folder is not in place
-    /// (`session.workingFolder.missing`).
+    /// The session or attached project is unknown, or its folder is not in place.
     #[error(transparent)]
     Refused(#[from] DomainError),
-    /// SQLite refused the read of the session's working folder.
-    #[error("the read of the session's working folder failed")]
+    /// SQLite refused the read of the folder binding.
+    #[error("the read of the folder binding failed")]
     Read(#[from] rusqlite::Error),
     /// No read connection could be had.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
     /// The working folder could not be listed.
-    #[error("the session's working folder could not be listed")]
+    #[error("the working folder could not be listed")]
     Listing(#[source] Arc<ListingError>),
     /// The task that listed the working folder ended before it answered.
-    #[error("the listing of the session's working folder did not finish")]
+    #[error("the listing of the working folder did not finish")]
     ListingTask(#[source] Arc<JoinError>),
     /// A path's real location could not be read for a reason other than its being gone.
     #[error("a listed path's real location could not be read")]
@@ -336,7 +343,7 @@ impl From<FileSearchError> for HandlerError {
     }
 }
 
-/// Answers `session.file.search` over each session's working folder.
+/// Answers `session.file.search` over the session's working folder or draft's project.
 pub struct FileSearchService {
     pool: Arc<DatabaseReadPool>,
     git: GitRunner,
@@ -379,52 +386,100 @@ impl FileSearchService {
         self.listing_tasks.wait().await;
     }
 
-    /// The best matching files and folders, each path relative to the working folder, at most
-    /// 50. Refused `session.notFound` for an unknown session and `session.workingFolder.missing`
-    /// for a working folder that is not in place. Listing and resolution run in that folder's place.
+    /// The best matching files and folders, at most 50. Refuses an unknown session,
+    /// detached project or missing folder. Each folder's own place checks its links.
     pub async fn search(
         &self,
         request: SessionFileSearchRequest,
+        workspaces: &WorkspaceService,
+    ) -> Result<SessionFileSearchResponse, HandlerError> {
+        let project_id = match request {
+            SessionFileSearchRequest::Session(input) => {
+                return Ok(self.search_session(input).await?);
+            }
+            SessionFileSearchRequest::Project(ref input) => input.project_id,
+        };
+        let mount = self.project_root(project_id).await?;
+        // A project attached from a linked checkout binds there, not at the main repository.
+        let folder = workspaces.check_binding(mount.repo_mount_id, None).await?;
+        let response = self
+            .search_folder(SearchFolder { folder, request }, mount.place.clone())
+            .await?;
+        // Compare stored spellings, including literal backslashes in a distribution.
+        let current = self.project_root(project_id).await?;
+        if current.repo_mount_id != mount.repo_mount_id
+            || current.place != mount.place
+            || current.canonical_root.as_os_str() != mount.canonical_root.as_os_str()
+        {
+            return Err(project_folder_not_attached(project_id).into());
+        }
+        Ok(response)
+    }
+
+    async fn search_session(
+        &self,
+        input: SessionFileSearchInSession,
     ) -> Result<SessionFileSearchResponse, FileSearchError> {
-        let session_id = request.session_id;
-        let working_folder = self
+        let session_id = input.session_id;
+        let workspace = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, FileSearchError>(read_working_folder(reader, &session_id)?)
             })
             .await?;
-        let Some(folder) = working_folder.working_folder else {
-            return Err(working_folder_missing(&session_id, CANNOT_SEARCH).into());
-        };
-        if let Some(Place::Wsl(place)) = &working_folder.place {
-            let query = SearchFolder { folder, request };
+        let folder = workspace
+            .working_folder
+            .ok_or_else(|| working_folder_missing(&session_id, CANNOT_SEARCH))?;
+        let request = SessionFileSearchRequest::Session(input);
+        self.search_folder(SearchFolder { folder, request }, workspace.place)
+            .await
+    }
+
+    async fn project_root(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<AttachedProjectRoot, FileSearchError> {
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                read_project_root_on(reader, &project_id)?
+                    .ok_or_else(|| FileSearchError::from(project_folder_not_attached(project_id)))
+            })
+            .await
+    }
+
+    async fn search_folder(
+        &self,
+        query: SearchFolder,
+        place: Option<Place>,
+    ) -> Result<SessionFileSearchResponse, FileSearchError> {
+        if let Some(Place::Wsl(guest)) = &place {
             return wsl::request::<Option<SessionFileSearchResponse>>(
                 self.git.spawner(),
-                place,
+                guest,
                 &query,
             )
             .await
             .map_err(FileSearchError::Resolve)?
-            .ok_or_else(|| working_folder_missing(&session_id, CANNOT_SEARCH).into());
+            .ok_or_else(|| query.missing().into());
         }
-        let root_folder = folder.clone();
+        let root_folder = query.folder.clone();
         let root = match tokio::task::spawn_blocking(move || real_path(&root_folder))
             .await
             .map_err(FileSearchError::ResolveTask)?
         {
-            Ok(root) => root,
+            Ok(root) if query.accepts(&root) => root,
+            Ok(_) => return Err(query.missing().into()),
             Err(error) if is_gone(&error) => {
-                return Err(working_folder_missing(&session_id, CANNOT_SEARCH)
-                    .with_source(error)
-                    .into());
+                return Err(query.missing().with_source(error).into());
             }
             Err(error) => return Err(FileSearchError::Resolve(error)),
         };
+        let SearchFolder { folder, request } = query;
         let key = canonical_folder_path(&root)
             .await
             .map_err(FileSearchError::Resolve)?;
         let candidates = self
-            .listing_of(working_folder.place, folder.clone(), key)
+            .listing_of(place, folder.clone(), key)
             .await
             .map_err(|failure| match failure {
                 ListingFailure::Listing(error) => FileSearchError::Listing(error),
@@ -491,6 +546,27 @@ pub struct SearchFolder {
     request: SessionFileSearchRequest,
 }
 
+impl SearchFolder {
+    // The admitted checkout is already resolved. A new link must never widen draft search.
+    fn accepts(&self, root: &Path) -> bool {
+        matches!(self.request, SessionFileSearchRequest::Session(_))
+            || components_equal(&self.folder, root)
+    }
+
+    fn missing(&self) -> DomainError {
+        match &self.request {
+            SessionFileSearchRequest::Session(input) => {
+                working_folder_missing(&input.session_id, CANNOT_SEARCH)
+            }
+            SessionFileSearchRequest::Project(_) => RepoRefusal::RootResolutionFailed {
+                reason: RepoMountRootResolutionReason::PathNotFound,
+                detail: None,
+            }
+            .into(),
+        }
+    }
+}
+
 impl Operation for SearchFolder {
     const SERVICE: &'static str = "file-search";
 }
@@ -501,20 +577,19 @@ pub async fn search_in_distribution(
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
-    let SearchFolder { folder, request } = serde_json::from_value(arguments)?;
-    if !folder.is_absolute() {
+    let query: SearchFolder = serde_json::from_value(arguments)?;
+    if !query.folder.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a search root must be absolute",
         ));
     }
-    let root = match sidekicks_std::file::real_location::resolve_real_path(&folder).await {
-        Ok(root) => root,
-        Err(error) if is_gone(&error) => {
-            return stream.reply(&None::<SessionFileSearchResponse>).await;
-        }
-        Err(error) => return Err(error),
+    let root = match sidekicks_std::file::real_location::resolve_real_path(&query.folder).await {
+        Ok(root) if query.accepts(&root) => root,
+        Err(error) if !is_gone(&error) => return Err(error),
+        _ => return stream.reply(&None::<SessionFileSearchResponse>).await,
     };
+    let SearchFolder { folder, request } = query;
     let listing = list_working_folder(git, None, &folder)
         .await
         .map_err(io::Error::other)?;
@@ -530,16 +605,21 @@ async fn display_results(
     root: PathBuf,
     candidates: Arc<FolderCandidates>,
 ) -> Result<SessionFileSearchResponse, FileSearchError> {
-    let session_id = request.session_id;
+    let (session_id, project_id, query) = match request {
+        SessionFileSearchRequest::Session(input) => (Some(input.session_id), None, input.query),
+        SessionFileSearchRequest::Project(input) => (None, Some(input.project_id), input.query),
+    };
     if candidates.dropped_file_count > 0 {
+        let session = session_id.map(|id| id.text());
+        let project = project_id.map(|id| id.text());
         tracing::warn!(
-            session_id = session_id.text().as_str(),
+            session_id = session.as_ref().map(UuidText::as_str),
+            project_id = project.as_ref().map(UuidText::as_str),
             dropped_file_count = candidates.dropped_file_count,
             "the file search left out files whose names no row can carry"
         );
     }
     let searched_file_count = candidates.searched_file_count;
-    let query = request.query;
     let entries = tokio::task::spawn_blocking(move || {
         let ranked = ranked_entries(&candidates.entries, query.as_str());
         contained_entries(&candidates.entries, &ranked, &folder, &root)

@@ -12,6 +12,7 @@ use super::{
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::MessageAttachmentSummary;
+use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::streaming::stream_frame;
 use crate::repo::mount::WorkspaceId;
 use crate::run::id::RunId;
@@ -111,6 +112,9 @@ queue_item_summary_by_state! {
     QueueMessageSummary {
         /// The words; blank on a message of files alone.
         content: MessageText,
+        /// Relative paths picked in the text, for display only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_mentions: Vec<FilesystemPath>,
         /// The person's original skill picks, in composer order.
         #[serde(
             default,

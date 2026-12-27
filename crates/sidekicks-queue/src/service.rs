@@ -502,6 +502,7 @@ impl RunQueue {
                     followup: None,
                     bridge_task: None,
                     content: request.content,
+                    file_mentions: request.file_mentions,
                     attachments: request.attachments,
                     skills,
                     skill_picks: request.skills,

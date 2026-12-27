@@ -172,7 +172,7 @@ pub(crate) fn same_location(place: Option<&Place>, left: &Path, right: &Path) ->
 
 /// Whether `left` and `right` name one location, compared component by component in the running
 /// system's comparable form. Both are compared as given: a caller resolves links first.
-pub(crate) fn components_equal(left: &Path, right: &Path) -> bool {
+pub fn components_equal(left: &Path, right: &Path) -> bool {
     PathRules::NATIVE.comparable_components(left) == PathRules::NATIVE.comparable_components(right)
 }
 

@@ -15,6 +15,7 @@ import type {
 import { Fragment } from "react";
 
 import { isFileDestination } from "#renderer/lib/text/printed-address.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { readDeferredFenceKind } from "./rules.js";
 import type { BlockCopyRenderer } from "./block-copy-offer.js";
 import {
@@ -48,6 +49,10 @@ export interface MarkdownRenderContext {
   readonly picture?: React.ComponentType<{ readonly address: string; readonly alt: string }>;
   /** Prevents an address in a link's own label from becoming another link. */
   readonly isLinkLabel?: boolean;
+  /** Exact tokens picked in the person's message, for inert inline labels. */
+  readonly fileMentions?:
+    | ReadonlyMap<string, { readonly path: string; readonly label: string }>
+    | undefined;
   /** Link destinations from the message, including definitions in other blocks. */
   readonly linkAddresses?: ReadonlyMap<string, string>;
   /**
@@ -105,7 +110,17 @@ function renderNode(
     case "html":
       // Model HTML renders as literal text.
       return node.value;
-    case "inlineCode":
+    case "inlineCode": {
+      const mention = context.fileMentions?.get(node.value);
+      if (mention)
+        return (
+          <HoverLabel
+            text={mention.path}
+            textRole={mention.label === mention.path ? "spoken" : "description"}
+          >
+            <code className="meridian-markdown__code">{mention.label}</code>
+          </HoverLabel>
+        );
       return (
         <code className="meridian-markdown__code">
           {context.isLinkLabel || context.isReasoning || !context.isSettled ? (
@@ -115,6 +130,7 @@ function renderNode(
           )}
         </code>
       );
+    }
     case "inlineMath":
       // A formula inside a sentence, set at the sentence's size once its block has settled.
       return context.isSettled ? (

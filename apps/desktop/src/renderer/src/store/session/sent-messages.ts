@@ -49,6 +49,7 @@ export interface SentMessage {
   /** The send's own key, which its transcript row is drawn under from the press on. */
   readonly key: string;
   readonly content: string;
+  readonly fileMentions?: AgentQueueItemCreateRequest["fileMentions"];
   readonly files?: readonly SentFile[];
   readonly failedCopy?: FailedCopy;
   /** Edits keep their row key but send under the new request's key. */
@@ -219,6 +220,7 @@ export class SentMessages {
     sentAt: string,
     editOf: string,
     clientIdempotencyKey?: string,
+    fileMentions?: AgentQueueItemCreateRequest["fileMentions"],
   ): () => void {
     const restored = this.#transcript.entries.find((entry) => entry.key === key);
     const edited: SentMessage = {
@@ -227,6 +229,7 @@ export class SentMessages {
       content,
       sentAt,
       editOf,
+      fileMentions,
       ...(clientIdempotencyKey === undefined ? {} : { clientIdempotencyKey }),
     };
     this.#publish(

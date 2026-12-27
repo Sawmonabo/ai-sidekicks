@@ -45,6 +45,7 @@ static EDITED: LazyLock<SessionRestoreResend> = LazyLock::new(|| SessionRestoreR
     content: MessageText::new("Look closer".to_owned()).expect("a test message"),
     attachments: None,
     skills: None,
+    file_mentions: Vec::new(),
     output_speed_for_turn: None,
 });
 

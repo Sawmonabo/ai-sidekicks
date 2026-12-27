@@ -334,6 +334,7 @@ function returnedDraft(
 ): DraftHandBack {
   const files = [...new Map(result.draftFiles.map((file) => [file.artifactId, file])).values()];
   const skills = result.draft.flatMap((message) => message.skills ?? []);
+  const fileMentions = [...new Set(result.draft.flatMap((message) => message.fileMentions ?? []))];
   const outputSpeedForTurn = result.draft.findLast(
     (message) => message.outputSpeedForTurn !== undefined,
   )?.outputSpeedForTurn;
@@ -349,6 +350,7 @@ function returnedDraft(
       extras: {
         ...(files.length === 0 ? {} : { attachments: files.map((file) => file.artifactId) }),
         ...(skills.length === 0 ? {} : { skills }),
+        ...(fileMentions.length === 0 ? {} : { fileMentions }),
         ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
       },
       callFormByPick: new Map(),

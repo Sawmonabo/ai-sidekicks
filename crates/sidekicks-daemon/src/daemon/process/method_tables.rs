@@ -399,7 +399,11 @@ pub(crate) fn register_method_tables(
     register_restore(builder, services.restore)?;
     register_fork(builder, services.forks)?;
     register_session_snapshots(builder, services.session_snapshots)?;
-    register_session_search(builder, services.session_search)?;
+    register_session_search(
+        builder,
+        services.session_search,
+        Arc::clone(&services.workspaces),
+    )?;
     register_context_subscribe(
         builder,
         Arc::clone(&services.context_readings),

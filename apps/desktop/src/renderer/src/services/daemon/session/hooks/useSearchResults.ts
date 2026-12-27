@@ -19,11 +19,12 @@ export function useSearchResults<Method extends "session.search" | "session.file
   method: Method,
   request: DaemonParams<Method> | undefined,
   workspace?: SessionStore,
+  draftFolderKey?: string,
 ): SearchResults<DaemonResult<Method>> {
   const clock = useBridgeClock();
   const [attempt, retry] = useState(0);
   const subject = useMemo(() => ({ bridge, workspace }), [bridge, workspace]);
-  const index = request && (workspace?.sessionId ?? method);
+  const index = request && (workspace?.sessionId ?? draftFolderKey ?? method);
   const { value, publish } = useSubjectScopedState<
     | {
         readonly request: DaemonParams<Method>;

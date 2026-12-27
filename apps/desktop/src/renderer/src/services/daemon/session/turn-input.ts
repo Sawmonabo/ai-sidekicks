@@ -13,6 +13,7 @@ export function queueMessageExtras(messages: readonly Message[]): SessionDraftEx
     (item) => item.attachments?.map((file) => file.artifactId) ?? [],
   );
   const skills = messages.flatMap((item) => item.skills ?? []);
+  const fileMentions = [...new Set(messages.flatMap((item) => item.fileMentions ?? []))];
   const workspaceId = messages.find((item) => item.workspaceId !== undefined)?.workspaceId;
   const outputSpeedForTurn = messages.find(
     (item) => item.outputSpeedForTurn !== undefined,
@@ -20,6 +21,7 @@ export function queueMessageExtras(messages: readonly Message[]): SessionDraftEx
   return {
     ...(attachments.length === 0 ? {} : { attachments }),
     ...(skills.length === 0 ? {} : { skills }),
+    ...(fileMentions.length === 0 ? {} : { fileMentions }),
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
   };

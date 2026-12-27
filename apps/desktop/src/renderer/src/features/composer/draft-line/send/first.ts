@@ -64,7 +64,7 @@ export function promoteDraft(
   const session = sessionComposition(bridge, sessionStore, draftStore, clock);
   if (newer !== undefined) {
     returnWordsToDraft(draftStore, composerDraftKey(sessionStore.sessionId), newer);
-    composition.heldDraft.transferSkillPicksTo(session.heldDraft, newer);
+    composition.heldDraft.transferPicksTo(session.heldDraft, newer);
   }
   if (session.staging !== undefined) {
     composition.staging.transferTo(session.staging);
@@ -121,7 +121,13 @@ export async function sendFirstMessage(
   const copies = staging.takePending();
   draftStore.clear(draftId);
   const taken = heldDraft.clearSent(extras);
-  const row = { key, content, sentAt: instantOf(clock), files: sentFiles(taken.files, copies) };
+  const row = {
+    key,
+    content,
+    fileMentions: prepared.request.fileMentions,
+    sentAt: instantOf(clock),
+    files: sentFiles(taken.files, copies),
+  };
   messages.press(row);
   let delivery: Promise<void> | undefined;
   const ready: ReturnType<typeof start> = start((sessionStore, agentId, provider) => {

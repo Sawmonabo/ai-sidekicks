@@ -1,5 +1,5 @@
 import { addressMessage } from "../../mentions.js";
-import { sessionMentions } from "#renderer/store/session/mentions.js";
+import { opensWithFile, sessionMentions } from "#renderer/store/session/mentions.js";
 // The send router: every send resolves through it to `agent.queueItem.create`, whether a turn is
 // running or not. A message sent mid-turn waits on the session's queue until the agent takes it
 // at its next step, so a run-addressed composer sends the same call as a session-addressed one.
@@ -104,7 +104,12 @@ export class ComposerSendRouter {
     | ComposerRefusedResolution
     | { outcome: "queue"; request: Omit<AgentQueueItemCreateRequest, "sessionId"> } {
     const directory = body.includes("@") ? this.#calls.directory?.() : undefined;
-    if (body.startsWith("@") && directory !== undefined && directory.status !== "served") {
+    if (
+      body.startsWith("@") &&
+      !opensWithFile(body) &&
+      directory !== undefined &&
+      directory.status !== "served"
+    ) {
       return {
         outcome: "refused",
         refusal: composerRefusal(

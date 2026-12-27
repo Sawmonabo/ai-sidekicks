@@ -26,6 +26,11 @@ export function CommandListRow(props: {
         ? (entry.scope ?? providerNameOf(sections, entry.providerName))
         : undefined;
   const prefix = entry.source === "console" || entry.source === "provider" ? "/" : "";
+  const name = (
+    <span className="meridian-command-discovery__name" data-prefix={prefix}>
+      <WireFigure value={entry.name} />
+    </span>
+  );
   return (
     <li
       className="meridian-command-discovery__row"
@@ -41,9 +46,16 @@ export function CommandListRow(props: {
         <AgentIdentity definition={entry.agent} origin={catalogOrigin(entry.agent, sections)} />
       ) : (
         <>
-          <span className="meridian-command-discovery__name" data-prefix={prefix}>
-            <WireFigure value={entry.name} />
-          </span>
+          {entry.source === "argument" && entry.path !== undefined ? (
+            <HoverLabel
+              text={entry.path}
+              textRole={entry.path === entry.name ? "visible-text" : "description"}
+            >
+              {name}
+            </HoverLabel>
+          ) : (
+            name
+          )}
           {origin === undefined ? null : (
             <span className="meridian-command-discovery__origin">{origin}</span>
           )}

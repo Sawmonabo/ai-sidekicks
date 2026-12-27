@@ -26,7 +26,7 @@ import { MarkdownFirstDrawContext } from "./bodies/markdown-first-draw.js";
 import { MessageContent } from "./bodies/MessageContent.js";
 import { PreparedMarkdown } from "./bodies/PreparedMarkdown.js";
 import { UserMessageBubble } from "./UserMessageBubble.js";
-import { userMessageTextOf } from "./user-message.js";
+import { messageFileLabels, userMessageTextOf } from "./user-message.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { replyClipboardContent } from "../copy/clipboard-flavors.js";
 import { COPY_FLAVOR_ATTRIBUTE } from "../copy/conversation-selection.js";
@@ -91,6 +91,10 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
   // string, a stored reply through its packed holder, and the whole text is built only when Copy is
   // pressed.
   const userMessage = isUser ? userMessageTextOf(props.row) : undefined;
+  const fileMentions = useMemo(
+    () => (isUser ? messageFileLabels(props.row) : undefined),
+    [isUser, props.row],
+  );
   const userMessageText = useMemo(
     () => (userMessage === undefined ? undefined : publishedTextOf(userMessage)),
     [userMessage],
@@ -171,6 +175,7 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
         <p className="meridian-message-card__editing">Editing…</p>
       ) : isUser ? (
         <UserMessageBody
+          fileMentions={fileMentions}
           sourceId={props.row.id}
           footnotes={props.footnotes}
           opening={props.outputOpening}
@@ -241,6 +246,7 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
 const NO_REPLY_ROWS: readonly string[] = [];
 
 function UserMessageBody(props: {
+  readonly fileMentions: ReturnType<typeof messageFileLabels>;
   readonly sourceId: string;
   readonly footnotes: MessageRowProps["footnotes"];
   readonly opening: OutputOpening | undefined;
@@ -259,6 +265,7 @@ function UserMessageBody(props: {
       >
         <div ref={contentRef}>
           <PreparedMarkdown
+            fileMentions={props.fileMentions}
             sourceId={props.sourceId}
             footnotes={props.footnotes}
             offersBlockCopy={false}

@@ -364,7 +364,13 @@ export class SentMessagePlacement {
         this.#madeEvent(
           madeEvents,
           send.key,
-          waitingMessageEvent(this.#sessionId, send.key, send.content, send.sentAt),
+          waitingMessageEvent(
+            this.#sessionId,
+            send.key,
+            send.content,
+            send.sentAt,
+            send.fileMentions,
+          ),
         );
       const edited = send.editOf === undefined ? undefined : itemById.get(send.editOf);
       tail.push({
@@ -394,7 +400,13 @@ export class SentMessagePlacement {
           this.#madeEvent(
             madeEvents,
             rowKey,
-            waitingMessageEvent(this.#sessionId, rowKey, waitingRowWordsOf(item), item.createdAt),
+            waitingMessageEvent(
+              this.#sessionId,
+              rowKey,
+              waitingRowWordsOf(item),
+              item.createdAt,
+              item.kind === "message" ? item.fileMentions : undefined,
+            ),
           );
         tail.push({
           event,
@@ -721,6 +733,7 @@ function saysTheSame(held: ProjectedSessionEvent, made: ProjectedSessionEvent): 
     held.sequence === made.sequence &&
     held.cursor === made.cursor &&
     held.payload?.["message"] === made.payload?.["message"] &&
+    held.payload?.["fileMentions"] === made.payload?.["fileMentions"] &&
     held.payload?.["label"] === made.payload?.["label"] &&
     held.payload?.["folder"] === made.payload?.["folder"]
   );
@@ -816,6 +829,7 @@ function waitingMessageEvent(
   key: string,
   content: string,
   sentAt: string,
+  fileMentions: SentMessage["fileMentions"],
 ): ProjectedSessionEvent {
   return {
     id: key,
@@ -824,7 +838,7 @@ function waitingMessageEvent(
     cursor: WAITING_ROW_CURSOR,
     kind: USER_MESSAGE_EVENT_TYPE,
     occurredAt: sentAt,
-    payload: { message: content },
+    payload: { message: content, ...(fileMentions === undefined ? {} : { fileMentions }) },
   };
 }
 

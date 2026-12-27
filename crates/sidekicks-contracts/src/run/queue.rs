@@ -301,6 +301,9 @@ pub struct AgentQueueItemCreateRequest {
     /// Sessions mentioned in the words, apart from the addressee.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<SessionMention>,
+    /// Relative paths picked in the text, for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<FilesystemPath>,
     /// Binds the run a send starts to its repository.
     #[serde(
         default,
@@ -493,6 +496,9 @@ pub struct UserMessageSentPayload {
     /// The session names that resolved when the person sent these words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<SessionMention>,
+    /// Relative paths picked in the text, for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<FilesystemPath>,
     /// The queued message, where the send went through the queue.
     #[serde(
         default,

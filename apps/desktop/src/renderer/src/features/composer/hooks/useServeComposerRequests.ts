@@ -127,13 +127,14 @@ function editComposition(
   return held.valueOf(EDIT, () => {
     const draftStore = new DraftStore({ maximumDraftCount: 1 });
     const heldDraft = new ComposerHeldDraft({ draftKey, draftStore });
-    const { skills, outputSpeedForTurn } = edit.original;
+    const { skills, outputSpeedForTurn, fileMentions } = edit.original;
     const workspaceId = edit.queueItemId === undefined ? undefined : edit.original.workspaceId;
     const attachments = edit.attachments.map((file) => file.artifactId);
     const extras: SessionDraftExtras = {
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(skills === undefined ? {} : { skills }),
+      ...(fileMentions === undefined ? {} : { fileMentions }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     };
     draftStore.write(draftKey, edit.content);

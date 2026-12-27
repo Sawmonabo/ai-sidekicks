@@ -154,7 +154,10 @@ export type MessageEdit = {
       readonly queueItemId: string;
       readonly callFormByPick?: ReadonlyMap<string, string> | undefined;
       readonly resend?: never;
-      readonly original: Pick<SessionDraftExtras, "skills" | "outputSpeedForTurn" | "workspaceId">;
+      readonly original: Pick<
+        SessionDraftExtras,
+        "skills" | "outputSpeedForTurn" | "workspaceId" | "fileMentions"
+      >;
       readonly leave?: never;
     }
   | {

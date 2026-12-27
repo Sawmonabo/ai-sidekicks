@@ -154,6 +154,7 @@ pub fn return_staged_resend_statements(
         attachments: resend.attachments.clone(),
         skills: None,
         skill_picks: resend.skills.clone(),
+        file_mentions: resend.file_mentions.clone(),
         answers_question_id: None,
         output_speed_for_turn: resend.output_speed_for_turn.clone(),
         workspace_id: None,

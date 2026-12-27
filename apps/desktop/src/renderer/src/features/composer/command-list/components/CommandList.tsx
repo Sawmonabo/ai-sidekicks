@@ -5,7 +5,7 @@ import type {
   SessionCommandChoice,
   SessionServerPrompt,
 } from "@ai-sidekicks/contracts/session/controls/methods";
-import { useCallback, useContext, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import {
@@ -138,6 +138,9 @@ function CommandPicker(
     props.choices === undefined ? undefined : props.dismissAnswer,
   );
   const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
+  useLayoutEffect(() => {
+    heldDraft.updateFileMentions(text);
+  }, [heldDraft, text]);
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
   const reading = useProviderCommandEnumeration({
@@ -164,7 +167,7 @@ function CommandPicker(
   const drafts = useSharedFeedsState(
     projectLists,
     projectListFeedFor(bridge),
-    isOpen && target === undefined && props.projectId !== undefined,
+    (isOpen || mention !== undefined) && target === undefined && props.projectId !== undefined,
   );
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
@@ -175,14 +178,17 @@ function CommandPicker(
     directory,
     props.sessionStore,
     props.choices === undefined ? mention?.query : undefined,
+    target === undefined ? props.projectId : undefined,
+    drafts,
   );
   const insert = useCallback(
     (value: string) => {
-      if (draftStore.read(draftKey)?.text !== text) return;
+      if (draftStore.read(draftKey)?.text !== text) return false;
       draftStore.write(draftKey, value);
       setSelected(undefined);
       dismiss();
       if (region.current !== null) draftLineIn(region.current)?.focus();
+      return true;
     },
     [draftStore, draftKey, dismiss, region, text],
   );
@@ -223,7 +229,8 @@ function CommandPicker(
           if (entry.source !== "argument") return;
           const before = text.slice(0, mention.start) + entry.text + " ";
           const value = before + text.slice(mention.end);
-          insert(value);
+          if (!insert(value)) return;
+          if (entry.path !== undefined) heldDraft.updateFileMentions(value, entry.path);
           queueMicrotask(() => {
             const line = region.current === null ? null : draftLineIn(region.current);
             if (line?.value === value) line.setSelectionRange(before.length, before.length);

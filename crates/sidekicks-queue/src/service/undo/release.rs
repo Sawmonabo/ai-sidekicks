@@ -102,6 +102,7 @@ impl RunQueue {
                 workspace_id: None,
                 client_idempotency_key: undo_key.clone(),
                 content: resend.content,
+                file_mentions: resend.file_mentions,
                 attachments: resend.attachments,
                 skills: resend.skills,
                 replaces_queue_item_id: None,

@@ -850,6 +850,10 @@ fn sent_message_draft(
     let sent = UserMessageSentPayload {
         attachments,
         mentions,
+        file_mentions: match &item.body {
+            QueueItemBody::Message(body) => body.file_mentions.clone(),
+            _ => Vec::new(),
+        },
         session_id: item.session_id,
         queue_item_id: Some(item.id),
         client_idempotency_key: item

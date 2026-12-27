@@ -14,6 +14,7 @@ import { useContext } from "react";
 import { type MarkdownTableOffer } from "#renderer/components/Markdown/table-offer.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
 import { Footnotes } from "../markdown/footnotes/Footnotes.js";
+import type { MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
 import { type FootnoteRegistry } from "../markdown/footnotes/registry.js";
 import { type MarkdownBodyBlocks } from "../markdown/body-blocks/reader.js";
 import { type MarkdownBodyBlocksSnapshot } from "../markdown/body-blocks/snapshot.js";
@@ -63,6 +64,7 @@ export interface StreamingMarkdownProps {
   readonly offersBlockCopy: boolean;
   readonly isReasoning?: boolean;
   readonly isUserMessage?: boolean;
+  readonly fileMentions?: MarkdownRenderContext["fileMentions"];
   /** The body's blocks as its row's preparation reads them, read here with the same text. */
   readonly bodyBlocks: MarkdownBodyBlocks;
 }
@@ -91,6 +93,7 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
     viewport === undefined ? undefined : renderWindowedTable,
     props.isReasoning === true,
     props.isUserMessage === true,
+    props.fileMentions,
   );
   useFirstDrawReport(blocks.settledCount > 0 || (blocks.tailNodes?.length ?? 0) > 0);
 

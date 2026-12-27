@@ -1,11 +1,19 @@
+import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import { useMemo } from "react";
+import { structuralKey } from "#renderer/lib/structural-key.js";
+import type { ProjectListState } from "#renderer/store/projects/list.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useSearchResults } from "#renderer/services/daemon/session/hooks/useSearchResults.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { FILE_PREFIX, fileMention, sessionMentions } from "#renderer/store/session/mentions.js";
+import {
+  FILE_PREFIX,
+  fileLabels,
+  fileMention,
+  sessionMentions,
+} from "#renderer/store/session/mentions.js";
 import type { CommandListEntry } from "../entries.js";
 
 /** Read the folder at the current prefix only. Sessions stay available during a slow file read. */
@@ -14,18 +22,27 @@ export function useMentionEntries(
   directory: SessionDirectoryState,
   store: SessionStore | undefined,
   query: string | undefined,
+  projectId: string | undefined,
+  drafts: ProjectListState,
 ): MentionEntries | undefined {
   const sender = store?.sessionId;
   const session = sender === undefined ? undefined : readSessionId(sender);
   const filesOnly = query?.startsWith(FILE_PREFIX);
-  const request = useMemo(
-    () =>
-      session === undefined || query === undefined
-        ? undefined
-        : { sessionId: session, query: filesOnly ? query.slice(FILE_PREFIX.length) : query },
-    [session, query, filesOnly],
+  const draft = sender === undefined && query !== undefined ? projectId : undefined;
+  const request = useMemo(() => {
+    if (query === undefined) return undefined;
+    const text = filesOnly ? query.slice(FILE_PREFIX.length) : query;
+    if (session !== undefined) return { sessionId: session, query: text };
+    if (draft !== undefined) return { projectId: heldIdAsWireId<ProjectId>(draft), query: text };
+    return undefined;
+  }, [session, draft, query, filesOnly]);
+  const search = useSearchResults(
+    bridge,
+    "session.file.search",
+    request,
+    store,
+    draft === undefined ? undefined : draftFolderKey(draft, drafts),
   );
-  const search = useSearchResults(bridge, "session.file.search", request, store);
   if (query === undefined) return undefined;
   const sessions = filesOnly ? [] : sessionMentions(directory, sender);
   const entries: CommandListEntry[] = sessions
@@ -40,13 +57,15 @@ export function useMentionEntries(
     }));
   const files: CommandListEntry[] = [];
   if (search.results) {
+    const labels = fileLabels(search.results.entries.map(({ path }) => path));
     for (const entry of search.results.entries) {
       files.push({
         source: "argument",
         group: "Files",
         key: "file:" + entry.path,
         text: fileMention(entry.path),
-        name: entry.path,
+        path: entry.path,
+        name: labels.get(entry.path) ?? entry.path,
         description: entry.kind,
       });
     }
@@ -65,6 +84,24 @@ export function useMentionEntries(
           : "No matching files"
         : undefined,
   };
+}
+
+// A clone can attach or a folder move without changing the project ID. These fields only
+// invalidate the previous rows. The daemon alone resolves the folder for a search.
+function draftFolderKey(projectId: string, drafts: ProjectListState): string {
+  const project =
+    drafts.status === "served"
+      ? drafts.projects.find((entry) => entry.projectId === projectId)
+      : undefined;
+  return structuralKey([
+    projectId,
+    drafts.status,
+    project?.repoMountId ?? "",
+    project?.folderPath ?? "",
+    project?.state ?? "",
+    project?.isFolderGone ? "gone" : "",
+    project?.isDistributionRemoved ? "removed" : "",
+  ]);
 }
 
 interface MentionEntries {

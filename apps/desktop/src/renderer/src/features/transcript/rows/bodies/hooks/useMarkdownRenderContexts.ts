@@ -26,6 +26,7 @@ export function useMarkdownRenderContexts(
   renderTable: ((offer: MarkdownTableOffer) => React.ReactNode) | undefined,
   isReasoning = false,
   isUserMessage = false,
+  fileMentions?: MarkdownRenderContext["fileMentions"],
 ): MarkdownRenderContexts {
   const codeSpanReader = useCodeSpanReader();
   const renderCopy = offersBlockCopy ? renderBlockCopy : undefined;
@@ -33,6 +34,7 @@ export function useMarkdownRenderContexts(
     () => ({
       isReasoning,
       isLinkLabel: isUserMessage,
+      fileMentions,
       picture: ProsePicture,
       isSettled: true,
       definedFootnoteIdentifiers,
@@ -44,6 +46,7 @@ export function useMarkdownRenderContexts(
     [
       isReasoning,
       isUserMessage,
+      fileMentions,
       definedFootnoteIdentifiers,
       linkAddresses,
       codeSpanReader,
@@ -55,6 +58,7 @@ export function useMarkdownRenderContexts(
     () => ({
       isReasoning,
       isLinkLabel: isUserMessage,
+      fileMentions,
       picture: ProsePicture,
       isSettled: isComplete,
       definedFootnoteIdentifiers,
@@ -67,6 +71,7 @@ export function useMarkdownRenderContexts(
       isComplete,
       isReasoning,
       isUserMessage,
+      fileMentions,
       definedFootnoteIdentifiers,
       linkAddresses,
       codeSpanReader,

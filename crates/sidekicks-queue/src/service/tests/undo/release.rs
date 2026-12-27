@@ -517,6 +517,7 @@ fn resend_of(text: &str) -> SessionRestoreResend {
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
         skills: None,
+        file_mentions: Vec::new(),
         output_speed_for_turn: None,
     }
 }

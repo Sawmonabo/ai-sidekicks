@@ -3,6 +3,7 @@
 // row is listed, from the blocks its row waited on.
 
 import { useContext, useSyncExternalStore } from "react";
+import type { MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
 
 import { PreparedBodiesContext } from "../prepared-bodies.js";
 import { type FootnoteRegistry } from "../markdown/footnotes/registry.js";
@@ -16,6 +17,7 @@ export interface PreparedMarkdownProps {
   /** Whether each block offers its own copy control: a reply's do, a person's message's do not. */
   readonly offersBlockCopy: boolean;
   readonly isReasoning?: boolean;
+  readonly fileMentions?: MarkdownRenderContext["fileMentions"];
 }
 
 /**
@@ -46,6 +48,7 @@ export function PreparedMarkdown(props: PreparedMarkdownProps): React.JSX.Elemen
       offersBlockCopy={props.offersBlockCopy}
       isReasoning={props.isReasoning === true}
       isUserMessage={!props.offersBlockCopy && !props.isReasoning}
+      fileMentions={props.fileMentions}
     />
   );
 }

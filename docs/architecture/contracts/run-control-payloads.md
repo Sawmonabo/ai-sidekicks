@@ -15,9 +15,11 @@ interface AgentQueueItemCreateRequest {
   sessionId: SessionId;
   // addresses another session instead: the message arrives there as that session's own row
   to?: SessionId;
-  // The sessions the message names with `@name`: each writes a `mentioned` link, as `to` writes
-  // `messaged`; an id the daemon does not hold refuses the send with `session.notFound`.
-  mentions?: SessionId[];
+  // Each named session writes a `mentioned` link. An unknown id refuses with `session.notFound`.
+  mentions?: { sessionId: SessionId; text: string }[];
+  // The picked paths name labels on the queue item and on `user.message.sent`. They give no
+  // file access. The provider sees the person's original words.
+  fileMentions?: string[];
   // Binds the run a send starts to its repository; it never reorders what the person sees, which is
   // the daemon's order (`agent.queueItem.reorder`).
   workspaceId?: WorkspaceId;
@@ -161,6 +163,7 @@ type QueueItemSummary =
 type QueueMessageSummary = QueueItemByState<{
   content: string;
   // A retry or edit keeps these choices with the message, even across a restart.
+  fileMentions?: string[];
   skills?: QueuedSkillPick[];
   outputSpeedForTurn?: string;
   workspaceId?: WorkspaceId;
@@ -383,9 +386,8 @@ interface SessionRestoreRequest {
   // (linked below the block). When more runs after the point now, nothing moves and the undo
   // answers `stopsChanged` with the new set, for the person to agree to again.
   stops: SessionRestoreStops;
-  // The edited message an edit and resend sends once the undo has applied, with its files; its
-  // presence makes edit and resend one call.
-  resend?: { content: string; attachments?: ArtifactId[] };
+  // The same call sends the edited message once the undo has applied.
+  resend?: { content: string } & Omit<SessionDraftExtras, "workspaceId">;
 }
 type SessionRestoreOutcome =
   | {

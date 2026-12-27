@@ -34,7 +34,7 @@ export type CommandListEntry = Row &
         readonly callForm: string;
       }
     | { readonly source: "prompt"; readonly prompt: SessionServerPrompt }
-    | { readonly source: "argument"; readonly text: string }
+    | { readonly source: "argument"; readonly text: string; readonly path?: string }
   );
 
 /** The command list's inputs at the instant of a read. */

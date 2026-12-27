@@ -39,6 +39,9 @@ use crate::wire::text::{BoundedText, NonEmptyText};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionDraftExtras {
+    /// Relative paths picked in the text, for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<FilesystemPath>,
     /// The files, in staging order, by artifact id. A returned message's files stay here as the
     /// artifacts they are and go out as the next send's `attachments`.
     #[serde(
@@ -78,6 +81,7 @@ impl SessionDraftExtras {
     /// Whether nothing rides with the words: every member absent or an empty list.
     pub fn is_empty(&self) -> bool {
         let Self {
+            file_mentions,
             attachments,
             skills,
             output_speed_for_turn,
@@ -87,6 +91,7 @@ impl SessionDraftExtras {
             .as_ref()
             .is_none_or(|attachments| attachments.0.is_empty())
             && skills.as_ref().is_none_or(Vec::is_empty)
+            && file_mentions.is_empty()
             && output_speed_for_turn.is_none()
             && workspace_id.is_none()
     }
