@@ -118,7 +118,7 @@ impl RunWalk {
             return;
         };
         let lineage = lineage.clone();
-        let step = self.take_step(place);
+        let step = self.take_ready_step(place);
         let run_index = self.rounds[place].next_run_index;
         self.rounds[place].next_run_index += 1;
         self.ready(place, step, run_index, vec![None], lineage, turn);

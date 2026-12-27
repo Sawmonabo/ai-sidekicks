@@ -25,6 +25,7 @@ use sidekicks_contracts::workflow::run::step::record::{
 use self::first_to_arrive::{DecidedWin, FirstToArriveWin};
 use self::graph::SlotTarget;
 use self::lineage::StepLineage;
+use self::reuse::RoundStep;
 use self::round::{NodeRounds, Round, RoundSlot, SlotOpenings};
 use crate::expressions::lineage::StepOutputs;
 use crate::kinds::flow::loop_items::LoopPass;
@@ -206,7 +207,7 @@ impl RunWalk {
     pub(crate) fn start(&mut self) -> WalkTurn {
         let trigger = self.graph.trigger();
         self.rounds[trigger].next_run_index = 1;
-        let step = self.take_step(trigger);
+        let step = self.take_ready_step(trigger);
         let mut turn = WalkTurn::default();
         self.ready(
             trigger,
@@ -601,11 +602,11 @@ impl RunWalk {
             self.cancel_round(place, run_index, round, turn);
             return;
         }
-        let step = self.take_step(place);
         let sources = round.sources();
         let graph = Arc::clone(&self.graph);
         let node = graph.node(place);
         if !node.is_disabled {
+            let step = self.take_ready_step(place);
             let lineage = round.lineage.clone();
             self.ready(place, step, run_index, sources, lineage, turn);
             return;
@@ -618,11 +619,12 @@ impl RunWalk {
         }
         let carries_items = output_lengths.iter().any(|&count| count > 0);
         let first_source = sources.first().cloned().flatten();
-        let execution_index = if carries_items && let Some(kept) = self.take_kept(place, &step) {
+        let execution_index = if carries_items && let Some(kept) = self.take_kept(place) {
             // Restore the original feed without publishing another skip. An empty round
             // never consumes a later pass's retained execution.
             kept.step.execution_index
         } else {
+            let step = self.take_step(place);
             let execution_index = step.execution_index;
             turn.skipped.push(WalkSkip {
                 step,
@@ -671,9 +673,8 @@ impl RunWalk {
             .expect("a round taken is open")
     }
 
-    /// Readies `step` of the node at `place`, of `lineage`, making it live, or, where the place
-    /// keeps a step of the run's own, settles that step again in its stead, writing nothing, or,
-    /// where it has an earlier step left to replay, settles it at once as that step. A loop node's
+    /// Readies the selected step at `place`. A kept step settles under its original key without
+    /// another write. A step reusing an earlier run's data settles as a new skip. A loop node's
     /// step belongs to the passes around its loop, not its own; it starts a new pass of what it
     /// leads to, so it closes the rounds of earlier passes nothing can fill, and no win at a node
     /// its body holds reaches it: such a win's pass is over, and the new pass's feeds open new
@@ -681,7 +682,10 @@ impl RunWalk {
     fn ready(
         &mut self,
         place: usize,
-        step: WorkflowStepKey,
+        RoundStep {
+            key: step,
+            kept_lengths,
+        }: RoundStep,
         run_index: u64,
         sources: Vec<Option<WorkflowStepSource>>,
         mut lineage: StepLineage,
@@ -695,18 +699,18 @@ impl RunWalk {
                 .retain(|&win| !graph.is_in_loop_body(wins[win].place, place));
             self.close_passed_rounds(place, turn);
         }
-        if let Some(kept) = self.take_kept(place, &step) {
+        if let Some(lengths) = kept_lengths {
             self.live.insert(
-                kept.step.execution_index.get(),
+                step.execution_index.get(),
                 LiveStep {
-                    step: kept.step.clone(),
+                    step: step.clone(),
                     place,
                     run_index,
                     sources,
                     lineage,
                 },
             );
-            self.settle_into(&kept.step, &kept.output_lengths, turn);
+            self.settle_into(&step, &lengths, turn);
             return;
         }
         self.live.insert(
@@ -720,7 +724,6 @@ impl RunWalk {
             },
         );
         if !self.replay_reused(place, &step, run_index, &sources, turn) {
-            let step = self.carry_attempt(place, step);
             turn.ready.push(WalkReady {
                 step,
                 run_index,

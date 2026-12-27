@@ -173,9 +173,9 @@ impl RunWalk {
         if self.is_spent(place, &self.rounds[place].open[&run_index]) {
             self.take_round(place, run_index);
         }
-        let step = self.take_step(place);
+        let step = self.take_ready_step(place);
         turn.wins.push(FirstToArriveWin {
-            deciding: step.clone(),
+            deciding: step.key.clone(),
             losers,
         });
         self.ready(place, step, run_index, sources, lineage, turn);

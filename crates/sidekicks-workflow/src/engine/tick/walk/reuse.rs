@@ -34,6 +34,15 @@ pub(crate) struct KeptStep {
     pub(crate) output_lengths: Vec<usize>,
 }
 
+/// A round's key is final before the walk closes any previous rounds. A kept execution
+/// already has output lengths and settles immediately under its original key.
+pub(super) struct RoundStep {
+    /// The execution and attempt shared by the step and any win it decides.
+    pub(super) key: WorkflowStepKey,
+    /// The original output counts in port order, absent for a new execution.
+    pub(super) kept_lengths: Option<Vec<usize>>,
+}
+
 impl RunWalk {
     /// The walk of `run_id` over `graph` that readies no place outside `covered`, by place (`None`
     /// covers every place), feeds nothing from `sealed`, a node run's target's place, and replays
@@ -109,36 +118,32 @@ impl RunWalk {
         walk
     }
 
-    /// The place's next kept step, where it keeps one, which `step`, just taken at `place` with
-    /// the last execution index, gives way to: that index goes back, since no step takes it.
-    pub(super) fn take_kept(&mut self, place: usize, step: &WorkflowStepKey) -> Option<KeptStep> {
-        let kept = self.kept.get_mut(&place).and_then(VecDeque::pop_front)?;
-        debug_assert_eq!(
-            step.execution_index.get() + 1,
-            self.next_execution_index,
-            "a step gives way to a kept step just as it is taken"
-        );
-        self.next_execution_index = step.execution_index.get();
-        Some(kept)
+    /// Takes the next retained execution of this node without advancing the allocator.
+    pub(super) fn take_kept(&mut self, place: usize) -> Option<KeptStep> {
+        self.kept.get_mut(&place).and_then(VecDeque::pop_front)
     }
 
-    /// `step`, just readied at `place` to run, at the next attempt `place` carries, where it
-    /// carries one, its live entry renumbered with it.
-    pub(super) fn carry_attempt(&mut self, place: usize, step: WorkflowStepKey) -> WorkflowStepKey {
-        let Some(attempt) = self
+    /// Only a new execution takes an index and any attempt carried from the park. Closing a
+    /// previous loop pass can allocate other keys before this round settles.
+    pub(super) fn take_ready_step(&mut self, place: usize) -> RoundStep {
+        if let Some(kept) = self.take_kept(place) {
+            return RoundStep {
+                key: kept.step,
+                kept_lengths: Some(kept.output_lengths),
+            };
+        }
+        let mut key = self.take_step(place);
+        if let Some(attempt) = self
             .carried_attempts
             .get_mut(&place)
             .and_then(VecDeque::pop_front)
-        else {
-            return step;
-        };
-        let step = WorkflowStepKey { attempt, ..step };
-        self.live
-            .get_mut(&step.execution_index.get())
-            .expect("a readied step is live")
-            .step
-            .attempt = attempt;
-        step
+        {
+            key.attempt = attempt;
+        }
+        RoundStep {
+            key,
+            kept_lengths: None,
+        }
     }
 
     /// Settles `step`, just readied at `place` on `run_index` from `sources`, as the place's next
