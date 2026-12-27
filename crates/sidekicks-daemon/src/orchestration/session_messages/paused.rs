@@ -304,10 +304,10 @@ impl SessionMessageService {
     }
 
     // The same conversation must own both the receipt lookup and the next handoff.
-    fn recipient<'a>(
+    pub(super) fn recipient<'a>(
         listing: &'a SessionDirectoryListing,
         context: &SendContext,
-        delivery: &SessionMessageDelivery,
+        kind: &SessionMessageKind,
     ) -> Option<&'a SessionDirectoryEntry> {
         let target = context.target_session_id;
         listing.entries.iter().find(|entry| {
@@ -324,7 +324,7 @@ impl SessionMessageService {
                 && context
                     .selected_conversation
                     .is_none_or(|reference| entry.reference() == Some(reference))
-                && (!matches!(&delivery.kind, SessionMessageKind::Message { .. })
+                && (!matches!(kind, SessionMessageKind::Message { .. })
                     || !entry.identifies(&context.sender_session_id))
         })
     }
@@ -348,7 +348,7 @@ impl SessionMessageService {
                 return Ok(SessionMessageSent::Queued);
             }
         }
-        let Some(entry) = Self::recipient(&listing, context, &delivery) else {
+        let Some(entry) = Self::recipient(&listing, context, &delivery.kind) else {
             return Ok(SessionMessageSent::Refused {
                 words: "The receiving conversation changed or its owner could not be verified."
                     .into(),
@@ -398,7 +398,9 @@ impl SessionMessageService {
             if !self.can_drain(target).await? {
                 break;
             }
-            let context = SendContext::restored(held.source_session_id, &held.send);
+            let context = self
+                .restore_sender(held.source_session_id, &held.send)
+                .await?;
             let delivery = SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(target),
                 message_id: QueueItemId::new(&held.send.message_id)
@@ -415,7 +417,7 @@ impl SessionMessageService {
                 // A restart can lose a provider answer even before the handoff
                 // event commits. Never treat a failed lookup as an absent id.
                 let listing = self.directory.read_entries().await?;
-                let Some(entry) = Self::recipient(&listing, &context, &delivery) else {
+                let Some(entry) = Self::recipient(&listing, &context, &delivery.kind) else {
                     if !self.can_drain(target).await? {
                         break;
                     }

@@ -154,6 +154,19 @@ pub struct AwaitedSession {
     pub since: jiff::Timestamp,
 }
 
+/// The receiver's own record, looked up by delivery id in its original conversation.
+pub enum SessionMessageReceipt {
+    /// The message arrived. Only an opening carries a turn to follow.
+    Delivered {
+        /// Opaque terminal turn or the exact hosted run.
+        turn_record: Option<String>,
+    },
+    /// Complete idle history omits this message.
+    Absent,
+    /// The receiver cannot yet prove either result.
+    Unconfirmed,
+}
+
 /// A terminal answer can outlive its listing. Preserve the native thread alongside
 /// its turn, and verify both against the original target before reading after restart.
 #[derive(Serialize, Deserialize)]
@@ -250,6 +263,13 @@ pub trait TerminalSessionQueries {
         question: String,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>>;
 
+    /// Inspect an existing send without opening or writing to a new conversation.
+    fn terminal_message_receipt(
+        &self,
+        reference: SessionId,
+        message: QueueItemId,
+    ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>>;
+
     /// Reads the given terminal turn or the current one, waiting for its end. A daemon stop
     /// leaves the wait open with no result. A failed provider read fails the call.
     fn wait_for_terminal_turn(
@@ -271,6 +291,14 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
         _question: String,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         unreachable!("terminal questions need a terminal session")
+    }
+
+    fn terminal_message_receipt(
+        &self,
+        _reference: SessionId,
+        _message: QueueItemId,
+    ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
+        unreachable!("terminal receipts need a terminal session")
     }
 
     fn wait_for_terminal_turn(

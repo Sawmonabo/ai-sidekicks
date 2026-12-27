@@ -6,7 +6,7 @@
 //! files Claude Code keeps for the conversation under the same config folder and the daemon's
 //! scratch folder, a batch of conversations of one home listing each folder it searches once.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -272,8 +272,10 @@ fn outline_messages(messages: &[ClaudeSessionMessage]) -> ClaudeConversationOutl
 }
 
 /// Confirmed prompts, merged members and commands taken mid-turn.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct ClaudeReceipts {
+    /// Each peer prompt or merged member maps to the actual root of its turn.
+    pub(crate) openings: HashMap<String, String>,
     /// Matching physical UUIDs only.
     pub(crate) taken: HashSet<String>,
     /// Every byte of an unchanged record was accounted for.
@@ -284,6 +286,8 @@ pub(crate) struct ClaudeReceipts {
 // absence of a single member could authorize sending the message again.
 #[derive(Deserialize)]
 struct ReceiptEntry {
+    #[serde(rename = "isSidechain")]
+    sidechain: Option<bool>,
     #[serde(rename = "type")]
     kind: String,
     uuid: Option<String>,
@@ -312,9 +316,15 @@ pub(crate) async fn find_claude_taken_messages(
         let entry = line.entry;
         complete &= line.is_terminated && !entry.kind.is_empty();
         valid_bytes += line.text.len() as u64 + 1;
-        let mut take = |id: &str| {
+        if entry.sidechain == Some(true) {
+            return ControlFlow::Continue(());
+        }
+        let mut take = |id: &str, opening: Option<&str>| {
             if unfound.remove(id) {
                 receipts.taken.insert(id.to_owned());
+                if let Some(root) = opening.filter(|root| !root.is_empty()) {
+                    receipts.openings.insert(id.to_owned(), root.to_owned());
+                }
             }
         };
         let command = entry
@@ -322,11 +332,12 @@ pub(crate) async fn find_claude_taken_messages(
             .as_ref()
             .and_then(ConversationAttachment::queued_command_id);
         if entry.kind == "user" {
+            let root = entry.uuid.as_deref().filter(|_| command.is_none());
             if let Some(id) = command
                 .or(entry.uuid.as_deref())
                 .filter(|id| !id.is_empty())
             {
-                take(id);
+                take(id, root);
                 saw_input = true;
             } else {
                 complete = false;
@@ -334,11 +345,11 @@ pub(crate) async fn find_claude_taken_messages(
             if let Some(merged) = entry.merged {
                 for member in merged {
                     complete &= !member.is_empty();
-                    take(&member);
+                    take(&member, root);
                 }
             }
         } else if let Some(id) = command {
-            take(id);
+            take(id, None);
             saw_input = true;
         } else if entry.kind == "attachment" {
             let kind = entry

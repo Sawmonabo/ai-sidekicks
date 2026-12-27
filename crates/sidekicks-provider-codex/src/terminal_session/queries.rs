@@ -7,12 +7,14 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionWaitEnd, TerminalSessionQueries, TerminalTurn,
+    SessionMessageReceipt, SessionWaitEnd, TerminalSessionQueries, TerminalTurn,
 };
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
@@ -42,7 +44,7 @@ use crate::session::detached_conversation::{
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
 use crate::session::establishment::settings::read_terminal_denies;
-use crate::session::history::read_codex_newest_turn;
+use crate::session::history::{read_codex_newest_turn, terminal_receipt};
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
@@ -116,6 +118,19 @@ impl TerminalSessionQueries for CodexDriver {
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))?
                 .map_err(DriverError::from)
+        }
+        .boxed()
+    }
+
+    fn terminal_message_receipt(
+        &self,
+        reference: SessionId,
+        message: QueueItemId,
+    ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
+        async move {
+            let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
+            let connection = service.connection()?;
+            Ok(terminal_receipt(&connection, &thread, reference, &message.to_string()).await?)
         }
         .boxed()
     }

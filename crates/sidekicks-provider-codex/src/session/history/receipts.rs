@@ -1,14 +1,14 @@
 //! Check a set of actual client ids in one pass. A matching item is evidence
 //! on its own. Absence needs a complete, settled and stable provider record.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sidekicks_provider::driver::ports::MessageDispatch;
 use sidekicks_provider::driver::run_control::TakenMessages;
 
 use super::{
-    CODEX_TURNS_PAGE_LIMIT, ListedItemEntry, ListedTurnId, ListedUserMessage, read_newest_items,
-    read_turns_page,
+    CODEX_TURNS_PAGE_LIMIT, ItemReading, ListedItemEntry, ListedTurnId, ListedUserMessage,
+    read_items_page, read_newest_items, read_turns_page,
 };
 use crate::app_server_protocol::{
     THREAD_ITEMS_LIST_METHOD, THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
@@ -28,37 +28,88 @@ pub(crate) async fn find_codex_receipts(
     thread: &str,
     writes: &[MessageDispatch],
 ) -> Result<TakenMessages, CodexError> {
-    let mut missing: HashSet<_> = writes
+    let mut sought: HashMap<_, _> = writes
         .iter()
-        .map(|write| write.provider_id.to_string())
+        .map(|write| (write.provider_id.to_string(), None))
         .collect();
-    let asked = missing.len();
+    let complete = read_record(connection, thread, &mut sought).await?;
+    Ok(TakenMessages::from_record(
+        writes,
+        |id| sought.get(id).is_some_and(Option::is_some),
+        complete,
+    ))
+}
+
+/// A terminal reply belongs only to the opening user item. A steer has a receipt,
+/// too, but no claim on that turn's answer.
+pub(crate) async fn terminal_receipt(
+    connection: &CodexAppServerConnection,
+    thread: &str,
+    reference: sidekicks_contracts::session::id::SessionId,
+    message: &str,
+) -> Result<sidekicks_provider::driver::session_messages::SessionMessageReceipt, CodexError> {
+    use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
+    let mut sought = HashMap::from([(message.to_owned(), None)]);
+    let complete = read_record(connection, thread, &mut sought).await?;
+    let Some(turn) = sought.remove(message).flatten() else {
+        return Ok(if complete {
+            SessionMessageReceipt::Absent
+        } else {
+            SessionMessageReceipt::Unconfirmed
+        });
+    };
+    let page = read_items_page(connection, thread, &turn, None, ItemReading::Full).await;
+    let opened = page
+        .inspect_err(|error| {
+            tracing::warn!(%error, "Codex could not verify the opening of a delivered turn");
+        })
+        .ok()
+        .and_then(|page| {
+            let first = page.data.first()?;
+            let entry = read_codex_object::<ListedItemEntry>(first.get())?;
+            if entry.turn_id.as_deref() != Some(turn.as_str()) {
+                return None;
+            }
+            let item = read_codex_object::<ListedUserMessage>(entry.item?.get())?;
+            (item.item_type.as_deref() == Some(USER_MESSAGE_ITEM_TYPE)
+                && item.client_id.as_deref() == Some(message))
+            .then_some(turn)
+        });
+    Ok(SessionMessageReceipt::Delivered {
+        turn_record: opened.map(|turn| {
+            TerminalTurn::record(crate::DESCRIPTOR.provider_id(), reference, thread, &turn)
+        }),
+    })
+}
+
+async fn read_record(
+    connection: &CodexAppServerConnection,
+    thread: &str,
+    sought: &mut HashMap<String, Option<String>>,
+) -> Result<bool, CodexError> {
     let read = tokio::time::timeout(
         CODEX_REQUEST_TIMEOUT,
-        check_record(connection, thread, &mut missing),
+        check_record(connection, thread, sought),
     )
     .await;
     let complete = match read {
         Ok(Ok(complete)) => complete,
-        Ok(Err(error)) if missing.len() == asked => return Err(error),
+        Ok(Err(error)) if sought.values().all(Option::is_none) => return Err(error),
         Ok(Err(error)) => {
             tracing::warn!(%error, "Codex could not finish reading message receipts");
             false
         }
         Err(_) => false,
     };
-    Ok(TakenMessages::from_record(
-        writes,
-        |id| !missing.contains(id),
-        complete,
-    ))
+    Ok(complete)
 }
 
 async fn check_record(
     connection: &CodexAppServerConnection,
     thread: &str,
-    missing: &mut HashSet<String>,
+    sought: &mut HashMap<String, Option<String>>,
 ) -> Result<bool, CodexError> {
+    let mut remaining = sought.len();
     let mut complete = true;
     let mut revision = None;
     let mut turns = HashSet::new();
@@ -128,7 +179,7 @@ async fn check_record(
                 complete = false;
                 continue;
             };
-            visited.insert(turn);
+            visited.insert(turn.clone());
             let Some(item) = entry
                 .item
                 .and_then(|item| read_codex_object::<ListedUserMessage>(item.get()))
@@ -141,7 +192,12 @@ async fn check_record(
                 Some(USER_MESSAGE_ITEM_TYPE) => {
                     if let Some(id) = item.client_id.filter(|id| !id.is_empty()) {
                         saw_user = true;
-                        missing.remove(&id);
+                        if let Some(found) = sought.get_mut(&id)
+                            && found.is_none()
+                        {
+                            *found = Some(turn);
+                            remaining -= 1;
+                        }
                     } else {
                         complete = false;
                     }
@@ -149,7 +205,7 @@ async fn check_record(
                 Some("") | None => complete = false,
                 Some(_) => {}
             }
-            if missing.is_empty() {
+            if remaining == 0 {
                 return Ok(true);
             }
         }

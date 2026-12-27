@@ -258,7 +258,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
         let Some(service) = self.own.upgrade() else {
             return;
         };
-        let change = self.states.read(&reading);
+        let change = self.states.read(&reading, None);
         if change.is_none() {
             let SessionMessageReading::Arrived(arrival) = &reading else {
                 return;

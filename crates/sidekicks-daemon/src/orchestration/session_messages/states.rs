@@ -346,19 +346,23 @@ impl SendStates {
         context: SendContext,
         run_id: Option<RunId>,
         turn_record: Option<String>,
-    ) {
-        self.lock()
-            .entry(send.message_id.clone())
-            .or_insert(OpenSend {
-                context,
-                terminal: None,
-                message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
-                run_id,
-                peer_turn_number: send.receiver_turn_number,
-                turn_record,
-                state: Some(send.state),
-                previous: None,
-            });
+    ) -> bool {
+        let mut open = self.lock();
+        let std::collections::hash_map::Entry::Vacant(entry) = open.entry(send.message_id.clone())
+        else {
+            return false;
+        };
+        entry.insert(OpenSend {
+            context,
+            terminal: None,
+            message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
+            run_id,
+            peer_turn_number: send.receiver_turn_number,
+            turn_record,
+            state: Some(send.state),
+            previous: None,
+        });
+        true
     }
 
     /// Close a failed handoff.
@@ -367,7 +371,11 @@ impl SendStates {
     }
 
     /// Advance once per change, retaining only messages that can still have an outcome.
-    pub(super) fn read(&self, reading: &SessionMessageReading) -> Option<SendMove> {
+    pub(super) fn read(
+        &self,
+        reading: &SessionMessageReading,
+        recovered: Option<&SessionMessageUpdatedPayload>,
+    ) -> Option<SendMove> {
         use SessionMessageReading as Reading;
         use SessionMessageState as State;
         let mut reason = None;
@@ -428,7 +436,7 @@ impl SendStates {
         let mut open = self.lock();
         let Some(entry) = open.get_mut(message_id) else {
             drop(open);
-            if state != State::Held {
+            if recovered.is_none() && state != State::Held {
                 let mut inbox = lock(&self.inbox);
                 if let Reading::Arrived(arrival) = reading
                     && inbox.get(message_id)?.target != arrival.session_id
@@ -441,13 +449,33 @@ impl SendStates {
             }
             return None;
         };
+        if let Some(expected) = recovered
+            && (expected.message_id != *message_id
+                || entry.state != Some(expected.state)
+                || expected.target_session_id != entry.context.target_session_id
+                || expected.source_session_id != entry.context.sender_session_id.text().as_str()
+                || expected.receiver_conversation != entry.context.selected_conversation
+                || expected.is_terminal_caller != entry.context.is_terminal_caller
+                || expected.is_terminal_target != entry.context.is_terminal_target
+                || expected.by_person != entry.context.composer_mentions.is_some())
+        {
+            return None;
+        }
         if let Reading::Arrived(arrival) = reading
             && arrival.session_id != entry.context.target_session_id
         {
             return None;
         }
-        if entry.state == Some(State::Delivered) && matches!(reading, Reading::Failed { .. }) {
+        if end.is_some() {
+            if entry.state != Some(State::Delivered) || entry.turn_record != turn {
+                return None;
+            }
             state = State::Replied;
+        } else if entry.state == Some(State::Delivered)
+            && !matches!(reading, Reading::NotReachable { .. })
+        {
+            // A late echo, idle notification or refusal cannot undo a receipt.
+            return None;
         }
         if entry.state == Some(state) {
             return None;
@@ -461,6 +489,9 @@ impl SendStates {
             } else {
                 joins_turn = true;
             }
+        }
+        if !entry.context.is_terminal_target && matches!(reading, Reading::Delivered { .. }) {
+            entry.run_id = turn.as_deref().and_then(|id| RunId::new(id).ok());
         }
         let starts_turn = if entry.context.is_terminal_target {
             turn.is_some()

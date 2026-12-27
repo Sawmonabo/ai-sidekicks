@@ -2,14 +2,17 @@
 
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
-    SessionMessageKind, SessionMessageState, SessionWaitEnd,
+    SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload, SessionWaitEnd,
 };
-use sidekicks_provider::driver::session_messages::TerminalTurn;
+use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
+use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
+use sidekicks_session::messaging::paused_queue::receiver_record;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -65,15 +68,11 @@ impl SessionMessageService {
 
     /// Recover the original sender and provider receipt for each in-flight message.
     pub(super) async fn recover_sends(&self) -> Result<(), SessionSendError> {
-        let sends = self.outstanding().await?;
-        if sends.is_empty() {
-            return Ok(());
-        }
-        for send in sends {
+        let mut pending = Vec::new();
+        for send in self.outstanding().await? {
             let sender = SessionId::new(&send.source_session_id)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-            let target = send.target_session_id;
-            let context = SendContext::restored(sender, &send);
+            let context = self.restore_sender(sender, &send).await?;
             if !send.is_terminal_target
                 && matches!(&send.content, Some(SessionMessageKind::TaskResult { .. }))
             {
@@ -85,72 +84,253 @@ impl SessionMessageService {
                 .turn_record
                 .clone()
                 .or_else(|| run.map(|id| id.to_string()));
-            self.states.restore(&send, context, run, turn.clone());
-            let message_id = send.message_id;
-            if let Some(run) = run
-                && let Some(SessionMessageKind::Message { hop_chain, .. }) = send.content
-            {
-                self.track_chain(target, run, hop_chain);
+            if self.states.restore(&send, context, run, turn) {
+                pending.push(send);
             }
-            let Some(turn_record) = turn else { continue };
-            if send.state != SessionMessageState::Delivered {
-                continue;
-            }
-            let terminal = if send.is_terminal_target {
-                serde_json::from_str::<TerminalTurn>(&turn_record)
-                    .ok()
-                    .filter(|turn| send.by_person || turn.reference == target)
-                    .and_then(|turn| {
-                        self.directory
-                            .providers
-                            .lookup(&turn.provider)
-                            .ok()
-                            .map(|driver| (driver, turn.reference))
-                    })
-            } else {
-                None
-            };
-            let Some(service) = self.own.upgrade() else {
-                break;
-            };
+        }
+        // Register all members of merged turns before following any replies.
+        // Provider reads are serialized off the startup path.
+        if !pending.is_empty()
+            && let Some(service) = self.own.upgrade()
+        {
             tokio::spawn(async move {
-                let end = tokio::select! {
-                    ()=service.stop.cancelled()=>return,
-                    answer=async{
-                        if let Some(run)=run{
-                            service.recovered_answer(target,run).await
-                        }else if let Some((driver, reference))=terminal{
-                            Ok(driver.wait_for_terminal_turn(reference.to_string(),Some(turn_record.clone())).await?)
-                        }else{Ok(Some(SessionWaitEnd::NotFound{}))}
-                    }=>answer,
-                };
-                let reading = match end {
-                    Ok(Some(SessionWaitEnd::Finished { answer })) => {
-                        SessionMessageReading::Answered {
-                            message_id,
-                            turn_record,
-                            answer: Some(answer),
+                let mut delivered = Vec::new();
+                for mut send in pending {
+                    if matches!(
+                        send.state,
+                        SessionMessageState::Sent | SessionMessageState::Held
+                    ) {
+                        match service
+                            .stop
+                            .run_until_cancelled(service.recheck(&mut send))
+                            .await
+                        {
+                            None => return,
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                tracing::warn!(%error, "could not confirm a session message after restart");
+                                continue;
+                            }
                         }
                     }
-                    Ok(Some(SessionWaitEnd::Failed { notice })) => SessionMessageReading::Failed {
-                        message_id,
-                        turn_record,
-                        notice,
-                    },
-                    Ok(Some(SessionWaitEnd::Deleted {} | SessionWaitEnd::NotFound {})) => {
-                        SessionMessageReading::NotDelivered { message_id }
+                    if send.state == SessionMessageState::Delivered && send.starts_turn {
+                        if let Some(run) = send.receiver_run_id
+                            && let Some(SessionMessageKind::Message { hop_chain, .. }) =
+                                &send.content
+                        {
+                            service.track_chain(send.target_session_id, run, hop_chain.clone());
+                        }
+                        delivered.push(send);
                     }
-                    Ok(None | Some(SessionWaitEnd::NeedsPerson { .. })) => return,
-                    Err(error) => SessionMessageReading::Failed {
-                        message_id,
-                        turn_record,
-                        notice: error.to_string(),
-                    },
-                };
-                service.publish(reading);
+                }
+                for send in delivered {
+                    service.follow_answer(send);
+                }
             });
         }
         Ok(())
+    }
+
+    // A normal send never goes back through dispatch here. A missing listing, a
+    // changed route or an incomplete read leaves the original receipt open.
+    async fn recheck(
+        &self,
+        send: &mut SessionMessageUpdatedPayload,
+    ) -> Result<(), SessionSendError> {
+        let message_id = send.message_id.clone();
+        let Some(context) = self.states.context(&message_id) else {
+            return Ok(());
+        };
+        let Some(kind) = send.content.as_ref() else {
+            return Ok(());
+        };
+        let target = send.target_session_id;
+        let id = QueueItemId::new(&message_id)
+            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+        let mut opening = None;
+        let mut receipt = None;
+        if !send.is_terminal_target {
+            if (self.directory.read_damaged_from_sequence)(&target).is_some() {
+                return Ok(());
+            }
+            let bound =
+                session_read_bound(&*self.directory.read_damaged_from_sequence, &target, None);
+            let original = send.clone();
+            let Some((row, run)) = self
+                .directory
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    receiver_record(reader, &original, bound).map_err(SessionSendError::from)
+                })
+                .await?
+            else {
+                return Ok(());
+            };
+            opening = run;
+            match row.state {
+                SessionMessageState::Delivered => {
+                    receipt = Some(SessionMessageReceipt::Delivered {
+                        turn_record: row
+                            .receiver_run_id
+                            .filter(|_| row.starts_turn)
+                            .map(|run| run.to_string()),
+                    });
+                }
+                SessionMessageState::NotDelivered => receipt = Some(SessionMessageReceipt::Absent),
+                SessionMessageState::Sent | SessionMessageState::Held => {}
+                SessionMessageState::Refused => {
+                    let reading = SessionMessageReading::Refused {
+                        message_id,
+                        reason: row.reason,
+                        drop_reason: None,
+                    };
+                    if let Some(change) = self.states.read(&reading, Some(send)) {
+                        self.advance(change).await?;
+                    }
+                    return Ok(());
+                }
+                SessionMessageState::Queued | SessionMessageState::Replied => return Ok(()),
+            }
+        }
+        let receipt = match receipt {
+            Some(receipt) => receipt,
+            None => self.provider_receipt(&context, kind, id, opening).await?,
+        };
+        let reading = match receipt {
+            SessionMessageReceipt::Delivered { turn_record } => SessionMessageReading::Delivered {
+                message_id,
+                turn_record: turn_record
+                    .filter(|_| matches!(kind, SessionMessageKind::Message { .. })),
+            },
+            SessionMessageReceipt::Absent => SessionMessageReading::NotDelivered { message_id },
+            SessionMessageReceipt::Unconfirmed => return Ok(()),
+        };
+        let Some(change) = self.states.read(&reading, Some(send)) else {
+            return Ok(());
+        };
+        send.state = change.state;
+        send.starts_turn = change.starts_turn;
+        if send.is_terminal_target {
+            send.turn_record.clone_from(&change.turn_record);
+        } else {
+            send.receiver_run_id = change
+                .turn_record
+                .as_deref()
+                .and_then(|id| RunId::new(id).ok());
+        }
+        self.advance(change).await
+    }
+
+    async fn provider_receipt(
+        &self,
+        context: &SendContext,
+        kind: &SessionMessageKind,
+        id: QueueItemId,
+        opening: Option<RunId>,
+    ) -> Result<SessionMessageReceipt, SessionSendError> {
+        let listing = self.directory.read_entries().await?;
+        let Some(entry) = Self::recipient(&listing, context, kind) else {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        };
+        let driver = self.directory.providers.lookup(&entry.provider)?;
+        if context.is_terminal_target {
+            let Some(reference) = context.selected_conversation else {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            };
+            return Ok(driver.terminal_message_receipt(reference, id).await?);
+        }
+        // A first prompt may have had no conversation yet. Its own
+        // checkpoint must then identify it before we can trust a match.
+        if context.selected_conversation.is_none() && opening.is_none() {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        }
+        let found = driver
+            .find_taken_messages(FindTakenMessagesParams {
+                session_id: context.target_session_id,
+                run_id: opening,
+                message_ids: vec![id],
+            })
+            .await?;
+        let current = self.directory.read_entries().await?;
+        let Some(owner) = Self::recipient(&current, context, kind) else {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        };
+        if owner.reference() != entry.reference() || owner.provider != entry.provider {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        }
+        Ok(if found.taken == [id] {
+            SessionMessageReceipt::Delivered {
+                turn_record: opening.map(|run| run.to_string()),
+            }
+        } else if found.unreadable.is_empty()
+            && found.taken.is_empty()
+            && context.selected_conversation.is_some()
+        {
+            SessionMessageReceipt::Absent
+        } else {
+            SessionMessageReceipt::Unconfirmed
+        })
+    }
+
+    fn follow_answer(&self, send: SessionMessageUpdatedPayload) {
+        let Some(service) = self.own.upgrade() else {
+            return;
+        };
+        let target = send.target_session_id;
+        let run = send.receiver_run_id.filter(|_| !send.is_terminal_target);
+        let Some(turn_record) = run.map(|id| id.to_string()).or(send.turn_record) else {
+            return;
+        };
+        let message_id = send.message_id;
+        tokio::spawn(async move {
+            let answer = async {
+                if let Some(run) = run {
+                    return service.recovered_answer(target, run).await;
+                }
+                if send.is_terminal_target
+                    && let Ok(turn) = serde_json::from_str::<TerminalTurn>(&turn_record)
+                    && Some(turn.reference) == send.receiver_conversation
+                    && (send.by_person || turn.reference == target)
+                {
+                    let driver = service.directory.providers.lookup(&turn.provider)?;
+                    return Ok(driver
+                        .wait_for_terminal_turn(
+                            turn.reference.to_string(),
+                            Some(turn_record.clone()),
+                        )
+                        .await?);
+                }
+                Ok(None)
+            };
+            let Some(end) = service.stop.run_until_cancelled(answer).await else {
+                return;
+            };
+            let reading = match end {
+                Ok(Some(SessionWaitEnd::Finished { answer })) => SessionMessageReading::Answered {
+                    message_id,
+                    turn_record,
+                    answer: Some(answer),
+                },
+                Ok(Some(SessionWaitEnd::Failed { notice })) => SessionMessageReading::Failed {
+                    message_id,
+                    turn_record,
+                    notice,
+                },
+                Ok(
+                    None
+                    | Some(
+                        SessionWaitEnd::NeedsPerson { .. }
+                        | SessionWaitEnd::Deleted {}
+                        | SessionWaitEnd::NotFound {},
+                    ),
+                ) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a session reply after restart");
+                    return;
+                }
+            };
+            service.publish(reading);
+        });
     }
 
     async fn recovered_answer(

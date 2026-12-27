@@ -2,10 +2,12 @@
 //! so attachments and message text stay out of it.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload,
@@ -17,9 +19,10 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
+use sidekicks_store::events::session::read::readable_event_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 9;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 10;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -224,6 +227,52 @@ pub fn has_message_body(
             ],
             |row| row.get(0),
         )
+}
+
+/// Check the receiver's local copy before asking the provider. A turn-start
+/// checkpoint can identify the exact run even when its arrival event never
+/// committed. It does not prove that the provider accepted the message.
+pub fn receiver_record(
+    reader: &Connection,
+    send: &SessionMessageUpdatedPayload,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(SessionMessageUpdatedPayload, Option<RunId>)>> {
+    let target = send.target_session_id;
+    let Some((_, arrival)) = read_message_receipt(reader, target, &send.message_id)? else {
+        return Ok(None);
+    };
+    check_route(send, &arrival)?;
+    // An automatic answer cannot come from a reopened, rolled back or later
+    // turn. A held queue item has no user.message.sent sequence, so its
+    // checkpoint points to the actual turn-start event.
+    static OPENING: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT event.run_id
+          FROM session_checkpoints AS point
+          JOIN session_events AS event ON event.session_id = point.session_id
+             AND event.sequence = point.message_sequence AND event.run_id = point.run_id
+         WHERE point.session_id = @target AND point.turn_opening_id = @id
+           AND event.type = @start AND {}
+           AND NOT EXISTS (SELECT 1 FROM session_events AS later
+             WHERE later.session_id = event.session_id AND later.run_id = event.run_id
+               AND later.sequence > event.sequence AND later.type IN (@start, @rollback))
+         LIMIT 2",
+            readable_event_sql("event")
+        )
+    });
+    let mut query = reader.prepare_cached(&OPENING)?;
+    let mut rows = query.query(rusqlite::named_params! {
+        "@target": target.text().as_str(), "@id": send.message_id,
+        "@start": SessionEventType::AgentTurnStarted.as_str(),
+        "@rollback": SessionEventType::AgentRunRolledBack.as_str(),
+        "@read_bound": read_bound,
+    })?;
+    let run = match rows.next()? {
+        Some(row) => Some(text_column(row, 0, |text| RunId::new(&text))?),
+        None => return Ok(Some((arrival, None))),
+    };
+    let unique = if rows.next()?.is_none() { run } else { None };
+    Ok(Some((arrival, unique)))
 }
 
 /// A late reply must not wake a session after the exchange was interrupted.

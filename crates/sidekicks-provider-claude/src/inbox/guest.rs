@@ -27,7 +27,7 @@ use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
 use crate::live_sessions::{conversation_writer, terminal_session};
 use crate::session::conversation_file::{
-    find_claude_conversation_file, peer_replies, terminal_page,
+    find_claude_conversation_file, find_claude_taken_messages, peer_replies, terminal_page,
 };
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
@@ -79,6 +79,15 @@ pub(crate) enum TerminalOperation {
         address: PathBuf,
         /// Process identity including start and boot.
         expected: ProcessRecord,
+    },
+    /// Look for the original message in this distribution's record.
+    Receipt {
+        /// The terminal's selected configuration home.
+        folder: PathBuf,
+        /// The provider's conversation id.
+        session: String,
+        /// The message id carried into the conversation.
+        message: String,
     },
     /// Read the specific turn requested, or the latest when not specified.
     Turn {
@@ -178,6 +187,17 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                         connection.write_all(&line).await?;
                         connection.shutdown().await?;
                         stream.reply(&()).await
+                    }
+                    TerminalOperation::Receipt {
+                        folder,
+                        session,
+                        message,
+                    } => {
+                        let file = find_claude_conversation_file(&folder, &session)
+                            .await?
+                            .ok_or(io::ErrorKind::NotFound)?;
+                        let receipt = find_claude_taken_messages(&file, &[message]).await?;
+                        stream.reply(&receipt).await
                     }
                     TerminalOperation::Turn {
                         folder,

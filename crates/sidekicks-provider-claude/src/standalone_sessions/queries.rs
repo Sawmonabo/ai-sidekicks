@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
@@ -22,7 +23,8 @@ use sidekicks_provider::driver::import::terminal::{
     READ_PAGE_MAX_BYTES, TerminalPage, TerminalRead,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionWaitEnd, TerminalSessionQueries, TerminalTurn, WriterRead, conversation_reference,
+    SessionMessageReceipt, SessionWaitEnd, TerminalSessionQueries, TerminalTurn, WriterRead,
+    conversation_reference,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
@@ -37,7 +39,9 @@ use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::live_sessions::{ClaudeRegistryHome, TerminalSession, terminal_session};
 use crate::session::conversation_file::peer_replies::{distribution::measure, read_terminal_turn};
-use crate::session::conversation_file::{find_claude_conversation_file, terminal_page};
+use crate::session::conversation_file::{
+    ClaudeReceipts, find_claude_conversation_file, find_claude_taken_messages, terminal_page,
+};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::distribution::Request;
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
@@ -179,6 +183,60 @@ impl TerminalSessionQueries for ClaudeDriver {
                 )));
             }
             Ok(FreeFormText::new(reply.text).ok())
+        }
+        .boxed()
+    }
+
+    fn terminal_message_receipt(
+        &self,
+        reference: SessionId,
+        message: QueueItemId,
+    ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
+        async move {
+            let Some(target) = self.terminal_entry(&reference.to_string(), None).await? else {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            };
+            let id = message.to_string();
+            let folder = target.home.config_folder();
+            let found: ClaudeReceipts = if let Some(guest) = &target.guest {
+                guest
+                    .request(TerminalOperation::Receipt {
+                        folder: folder.to_owned(),
+                        session: target.native.clone(),
+                        message: id.clone(),
+                    })
+                    .await
+                    .map_err(internal)?
+            } else {
+                let file = find_claude_conversation_file(folder, &target.native)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(gone)?;
+                find_claude_taken_messages(&file, std::slice::from_ref(&id))
+                    .await
+                    .map_err(internal)?
+            };
+            if found.taken.contains(&id) {
+                return Ok(SessionMessageReceipt::Delivered {
+                    turn_record: found.openings.get(&id).map(|root| {
+                        TerminalTurn::record(
+                            crate::DESCRIPTOR.provider_id(),
+                            reference,
+                            &target.native,
+                            root,
+                        )
+                    }),
+                });
+            }
+            if found.complete
+                && matches!(
+                    target.listed.as_ref().map(|entry| &entry.activity),
+                    Some(StandaloneTerminalActivity::Idle)
+                )
+            {
+                return Ok(SessionMessageReceipt::Absent);
+            }
+            Ok(SessionMessageReceipt::Unconfirmed)
         }
         .boxed()
     }

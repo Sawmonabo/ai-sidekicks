@@ -13,17 +13,18 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageKind, SessionWaitEnd, SessionWaitWording,
+    SessionMessageKind, SessionWaitEnd, SessionWaitWording, TerminalTurn,
 };
 use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::directory::lookups::session_exists_statement;
+use sidekicks_session::messaging::paused_queue::read_message_receipt;
 use sidekicks_session::messaging::waits::{SessionWait, SessionWaitStore, WaitTarget};
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::read::RunStateReader;
@@ -59,6 +60,19 @@ pub(super) fn wait_receipt(
         message_id,
         turn,
     ))
+}
+
+fn delivery_failure(state: SessionMessageState, reason: Option<&str>) -> Option<SessionWaitEnd> {
+    let fallback = match state {
+        SessionMessageState::Held => "Messages need the person's approval.",
+        SessionMessageState::Refused | SessionMessageState::NotDelivered => {
+            "The message was not delivered."
+        }
+        _ => return None,
+    };
+    Some(SessionWaitEnd::Failed {
+        notice: reason.unwrap_or(fallback).to_owned(),
+    })
 }
 
 /// A single winner closes all observations of the same tool call.
@@ -272,9 +286,50 @@ impl SessionMessageService {
     ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
         let session = target.session_id;
         let waiting_for_delivery = target.message_id.is_some() && !received;
+        // A refusal can commit just before a crash, removing the open send
+        // before this wait had time to consume its result.
+        if !received && let Some(message) = target.message_id {
+            let sender = key.0;
+            let caller = key.2;
+            let call = key.1.clone();
+            let log = if caller.is_some() { sender } else { session };
+            let recorded = self
+                .directory
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    read_message_receipt(reader, log, &message.to_string())
+                        .map_err(SessionSendError::from)
+                })
+                .await?;
+            if let Some((_, send)) = recorded
+                && send.waiting
+                && send.source_session_id == sender.text().as_str()
+                && send.target_session_id == session
+                && send.is_terminal_caller == caller.is_none()
+                && send.is_terminal_target == target.terminal_provider.is_some()
+                && (send.is_terminal_caller
+                    || (send.run_id == caller && send.tool_call_id == Some(call)))
+                && let Some(end) = delivery_failure(send.state, send.reason.as_deref())
+            {
+                return Ok(Some(end));
+            }
+        }
+        // Delivery without an identified turn is final. It cannot authorize
+        // reading whatever happens to be the newest turn on the next launch.
+        if target.message_id.is_some() && received && turn.is_none() {
+            return Ok(Some(SessionWaitEnd::Finished {
+                answer: String::new(),
+            }));
+        }
         if let Some(provider) = &target.terminal_provider {
             if waiting_for_delivery {
                 // The provider will supply the new turn's record when it accepts the send.
+                return Ok(None);
+            }
+            if let Some(record) = &turn
+                && !serde_json::from_str::<TerminalTurn>(record)
+                    .is_ok_and(|stored| stored.reference == session && &stored.provider == provider)
+            {
                 return Ok(None);
             }
             return Ok(self
@@ -326,6 +381,23 @@ impl SessionMessageService {
         }
     }
 
+    /// A terminal caller has no sender log. Only its durable wait owns its
+    /// call id, never the receiving run that stored the arrival.
+    pub(super) async fn restore_sender(
+        &self,
+        source: SessionId,
+        send: &SessionMessageUpdatedPayload,
+    ) -> Result<SendContext, SessionSendError> {
+        let mut context = SendContext::restored(source, send);
+        if context.is_terminal_caller && context.waiting {
+            context.tool_call_id = self
+                .waits_for(&send.message_id, &context)
+                .await?
+                .map(|row| row.tool_call_id);
+        }
+        Ok(context)
+    }
+
     async fn waits_for(
         &self,
         message_id: &str,
@@ -341,7 +413,8 @@ impl SessionMessageService {
             .into_iter()
             .find(|row| {
                 row.target.caller_run == context.run_id
-                    && context.tool_call_id.as_ref() == Some(&row.tool_call_id)
+                    && (context.tool_call_id.as_ref() == Some(&row.tool_call_id)
+                        || (context.is_terminal_caller && context.tool_call_id.is_none()))
                     && row.target.session_id == context.target_session_id
                     && row
                         .target
@@ -421,24 +494,11 @@ impl SessionMessageService {
 
     /// A receipt with an immediate outcome ends the original wait.
     pub(super) async fn finish_wait(&self, change: &SendMove) -> Result<bool, SessionSendError> {
-        let end = if let Some(end) = &change.end {
-            end.clone()
-        } else if matches!(
-            change.state,
-            SessionMessageState::Held
-                | SessionMessageState::Refused
-                | SessionMessageState::NotDelivered
-        ) {
-            SessionWaitEnd::Failed {
-                notice: change.reason.clone().unwrap_or_else(|| {
-                    if change.state == SessionMessageState::Held {
-                        "Messages need the person's approval.".to_owned()
-                    } else {
-                        "The message was not delivered.".to_owned()
-                    }
-                }),
-            }
-        } else {
+        let Some(end) = change
+            .end
+            .clone()
+            .or_else(|| delivery_failure(change.state, change.reason.as_deref()))
+        else {
             return Ok(false);
         };
         let Some(row) = self.waits_for(&change.message_id, &change.context).await? else {

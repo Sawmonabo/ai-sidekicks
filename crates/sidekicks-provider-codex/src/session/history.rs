@@ -4,7 +4,7 @@
 mod import;
 mod receipts;
 
-pub(crate) use receipts::find_codex_receipts;
+pub(crate) use receipts::{find_codex_receipts, terminal_receipt};
 
 use std::collections::HashSet;
 
