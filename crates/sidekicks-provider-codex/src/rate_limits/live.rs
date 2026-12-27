@@ -35,7 +35,9 @@ pub(crate) struct LiveUsage {
     pub(super) account: ProviderUsageAccount,
     pub(super) catalog: CatalogLogin,
     pub(super) connection: Arc<CodexAppServerConnection>,
-    ticket: u64,
+    // Only an explicit response to an earlier suggestion can proceed without
+    // the automatic switch ticket. It rechecks its own allowance at the send.
+    ticket: Option<u64>,
 }
 
 impl LiveUsage {
@@ -50,7 +52,40 @@ impl LiveUsage {
         {
             return None;
         }
-        service.live_limits(self.ticket, &self.account.account_id)
+        match self.ticket {
+            Some(ticket) => service.live_limits(ticket, &self.account.account_id),
+            None => Some(service.rate_limit_reading().observation),
+        }
+    }
+
+    /// Capture the service login for a whole read or an explicit offer response.
+    pub(super) async fn capture(
+        service: &CodexService,
+        deadline: Instant,
+    ) -> Result<Option<Self>, DriverError> {
+        let Some(account_id) = service.provider_account_id() else {
+            return Ok(None);
+        };
+        if service.account_timeline().uses_plan(&account_id) == Some(false) {
+            return Ok(None);
+        }
+        let connection = service.connection()?;
+        let catalog = CatalogLogin::capture(service, &connection)?;
+        let credential_generation = timeout_at(
+            deadline,
+            catalog.verified_generation(service, &account_id, None),
+        )
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))??;
+        Ok(Some(Self {
+            account: ProviderUsageAccount {
+                account_id,
+                credential_generation,
+            },
+            catalog,
+            connection,
+            ticket: None,
+        }))
     }
 
     async fn read(
@@ -58,23 +93,13 @@ impl LiveUsage {
         service: &CodexService,
         thread: &str,
     ) -> Result<Option<Arc<Self>>, DriverError> {
-        let Some(account_id) = service.provider_account_id() else {
+        let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
+        let Some(mut selected) = Self::capture(service, deadline).await? else {
             return Ok(None);
         };
-        let plan = service.account_timeline().uses_plan(&account_id);
-        if plan == Some(false) || !uses_openai_quota(service, thread) {
-            return Ok(None);
-        }
-        let connection = service.connection()?;
-        let catalog = CatalogLogin::capture(service, &connection)?;
-        let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
-        let credential_generation = timeout_at(
-            deadline,
-            catalog.verified_generation(service, &account_id, None),
-        )
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))??;
-        let ticket = catalog.read_selected(service, &connection, deadline, async |requests| {
+        let account_id = &selected.account.account_id;
+        let plan = service.account_timeline().uses_plan(account_id);
+        let ticket = selected.catalog.read_selected(service, &selected.connection, deadline, async |requests| {
             // A handed login identifies its own kind. On a pinned home ask Codex before
             // opting in. The thread can use OpenAI even with a different default provider.
             if plan.is_none() {
@@ -106,15 +131,8 @@ impl LiveUsage {
             return Ok(None);
         };
         parts.rate_limits.file(service).await;
-        Ok(Some(Arc::new(Self {
-            account: ProviderUsageAccount {
-                account_id,
-                credential_generation,
-            },
-            catalog,
-            connection,
-            ticket,
-        })))
+        selected.ticket = Some(ticket);
+        Ok(Some(Arc::new(selected)))
     }
 }
 
@@ -225,17 +243,14 @@ impl CodexDriverParts {
                     }
                 }
             };
-            let Some(observation) = leads
+            if leads
                 .first()
                 .and_then(|lead| read.current(&service, &lead.thread))
-            else {
+                .is_none()
+            {
                 waiting.clear();
                 continue;
             };
-            if observation.notice().is_none() && !observation.recovered() {
-                waiting.clear();
-                continue;
-            }
             for lead in leads {
                 if !self.views.open_turn_ids(lead.session).is_empty() {
                     waiting.insert(lead.session);

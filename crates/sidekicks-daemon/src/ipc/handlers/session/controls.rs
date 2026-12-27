@@ -11,9 +11,11 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
+use sidekicks_contracts::machine::settings::MachineSettingsChange;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandEntry, ProviderCommandListResponse,
 };
+use sidekicks_contracts::session::controls::events::usage::LowerCreditChoice;
 use sidekicks_contracts::session::controls::methods::{
     SessionAcknowledgment, SessionAddressedRequest, SessionAutoCompactUpdate,
     SessionAutoCompactUpdateRequest, SessionCodeReviewStart, SessionCodeReviewStartRequest,
@@ -22,8 +24,8 @@ use sidekicks_contracts::session::controls::methods::{
     SessionPermissionLevelUpdateRequest, SessionPermissionLevelUpdateResponse,
     SessionProviderCommandAnswer, SessionProviderCommandList, SessionProviderCommandRequest,
     SessionProviderCommandSubscribe, SessionServerPrompt, SessionSideQuestionAsk,
-    SessionSideQuestionAskRequest, SessionSideQuestionAskResponse, SessionUsageAnswerRequest,
-    SessionUsageRespond, SideQuestionId,
+    SessionSideQuestionAskRequest, SessionSideQuestionAskResponse, SessionUsageAnswer,
+    SessionUsageAnswerRequest, SessionUsageRespond, SideQuestionId,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -121,6 +123,7 @@ pub(crate) fn register_session_controls(
             async move { ask_side_question(&methods, request).await }.boxed()
         },
     )?;
+    let usage_settings = Arc::clone(&file);
     let changing = Arc::clone(&methods);
     registry.register::<SessionAutoCompactUpdate, _>(
         move |request: SessionAutoCompactUpdateRequest, _context: HandlerContext| {
@@ -160,7 +163,15 @@ pub(crate) fn register_session_controls(
     registry.register::<SessionUsageRespond, _>(
         move |request: SessionUsageAnswerRequest, _context: HandlerContext| {
             let methods = Arc::clone(&usage);
+            let settings = Arc::clone(&usage_settings);
             async move {
+                let dismiss = matches!(
+                    &request.answer,
+                    SessionUsageAnswer::LowerCredit {
+                        choice: LowerCreditChoice::Never,
+                        ..
+                    }
+                );
                 let session_id = request.session_id;
                 let refused = || {
                     DomainError::new(
@@ -179,6 +190,11 @@ pub(crate) fn register_session_controls(
                     .await?
                 {
                     return Err(refused().into());
+                }
+                if dismiss {
+                    settings
+                        .update(MachineSettingsChange::LowerCreditModelDismissed(true))
+                        .await?;
                 }
                 Ok(SessionAcknowledgment { session_id })
             }

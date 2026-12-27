@@ -10,6 +10,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::events::usage::{LowerCreditChoice, UsagePhase};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -39,6 +40,7 @@ impl RunEngine {
         change: Option<UsageWrite>,
     ) -> Result<Option<UsageReading>, RunHostError> {
         let session = source.session_id;
+        let offer = source.offer.clone();
         let hold = if change.is_some() {
             Some(SESSION_APPEND_LOCK.acquire(session).await)
         } else {
@@ -61,46 +63,88 @@ impl RunEngine {
         else {
             return Ok(None);
         };
-        let Some(change) = change else {
-            return Ok(Some(state));
-        };
-        if state.lead_revision != change.lead_revision
-            || state.notice_revision != change.notice_revision
-            || account != change.notice.account
-        {
+        if offer.is_some() && self.live_settings.borrow().lower_credit_model_dismissed {
             return Ok(None);
         }
         let mut preceding = Vec::new();
-        if let Some((target, receipt)) = change.switched {
-            if target.provider_name != lead.binding.provider_name {
-                return Ok(None);
+        let updates_notice = matches!(&change, Some(UsageWrite::Notice { .. }));
+        let mut moved = false;
+        let draft = match change {
+            None => return Ok(Some(state)),
+            Some(UsageWrite::Keep { never_again }) => {
+                let Some(source_digest) = offer else {
+                    return Ok(None);
+                };
+                state.offer = None;
+                notice_draft(
+                    session,
+                    SessionNotice::LowerCreditModelAnswered {
+                        session_id: session,
+                        source_digest,
+                        choice: if never_again {
+                            LowerCreditChoice::Never
+                        } else {
+                            LowerCreditChoice::Keep
+                        },
+                    },
+                )?
             }
-            let event = lead.provider_selection_change(
-                session,
-                account.account_id,
-                self.machine_device_id.clone(),
-                &target,
-            );
-            preceding.push(notice_draft(
-                session,
-                SessionNotice::UsageModelSwitched {
-                    session_id: session,
-                    switched: receipt,
-                },
-            )?);
-            preceding.push(SessionEventDraft::of_session(session, &event)?);
-            state.selected = target;
-        }
-        let draft = notice_draft(
-            session,
-            SessionNotice::UsageNoticeChanged {
-                session_id: session,
-                notice: Box::new(change.notice.clone()),
-                inherited_from_parent: None,
-            },
-        )?;
+            Some(UsageWrite::Notice {
+                lead_revision,
+                notice_revision,
+                notice,
+                switched,
+            }) => {
+                if state.lead_revision != lead_revision
+                    || state.notice_revision != notice_revision
+                    || account != notice.account
+                {
+                    return Ok(None);
+                }
+                if let Some((target, receipt)) = switched {
+                    if target.provider_name != lead.binding.provider_name {
+                        return Ok(None);
+                    }
+                    let event = lead.provider_selection_change(
+                        session,
+                        account.account_id,
+                        self.machine_device_id.clone(),
+                        &target,
+                    );
+                    let settled = if state
+                        .notice
+                        .as_ref()
+                        .and_then(|prior| prior.route.as_ref())
+                        .is_some_and(|route| route.phase == UsagePhase::Accepting)
+                    {
+                        SessionNotice::LowerCreditModelAnswered {
+                            session_id: session,
+                            source_digest: notice.occurrence.clone(),
+                            choice: LowerCreditChoice::Switch,
+                        }
+                    } else {
+                        SessionNotice::UsageModelSwitched {
+                            session_id: session,
+                            switched: receipt,
+                        }
+                    };
+                    preceding.push(notice_draft(session, settled)?);
+                    preceding.push(SessionEventDraft::of_session(session, &event)?);
+                    state.selected = target;
+                    moved = true;
+                }
+                state.notice = Some(*notice.clone());
+                notice_draft(
+                    session,
+                    SessionNotice::UsageNoticeChanged {
+                        session_id: session,
+                        notice,
+                        inherited_from_parent: None,
+                    },
+                )?
+            }
+        };
         let guard_count = guards.len();
-        let moved = !preceding.is_empty();
         let receipt = match self.append(draft, guards, preceding, hold.as_ref()).await {
             Ok(receipt) => receipt,
             Err(error)
@@ -116,8 +160,9 @@ impl RunEngine {
         if moved {
             state.lead_revision = sequence - 1;
         }
-        state.notice = Some(change.notice);
-        state.notice_revision = Some(sequence);
+        if updates_notice {
+            state.notice_revision = Some(sequence);
+        }
         Ok(Some(state))
     }
 }
@@ -181,6 +226,7 @@ impl Current {
             lead_revision: sequence,
             notice: None,
             notice_revision: None,
+            offer: None,
         };
         if let Some((revision, payload)) = row {
             let SessionNotice::UsageNoticeChanged {
@@ -196,19 +242,28 @@ impl Current {
                 // route on this same login and selected model can keep its return target.
                 notice.card = None;
                 notice.route = notice.route.take().filter(|route| {
-                    route.phase == sidekicks_contracts::session::controls::events::usage::UsagePhase::Temporary
-                        && notice.account == *account && route.temporary.model_id == state.selected.model_id
+                    route.phase == UsagePhase::Temporary
+                        && notice.account == *account
+                        && route.temporary.model_id == state.selected.model_id
                 });
-                if notice.route.is_none() {
-                    return Ok(Some(Self {
-                        lead,
-                        state,
-                        guards,
-                    }));
-                }
             }
-            state.notice = Some(*notice);
-            state.notice_revision = Some(revision);
+            if inherited_from_parent.is_none() || notice.route.is_some() {
+                state.notice = Some(*notice);
+                state.notice_revision = Some(revision);
+            }
+        }
+        if source.offer.is_some() {
+            if state.notice.as_ref().is_some_and(|notice| {
+                notice.account == *account && (notice.card.is_some() || notice.route.is_some())
+            }) {
+                return Ok(None);
+            }
+            let Some(offer) =
+                super::lower_credit::unanswered(reader, source, &lead, sequence, bound)?
+            else {
+                return Ok(None);
+            };
+            state.offer = Some(offer);
         }
         Ok(Some(Self {
             lead,
@@ -218,7 +273,7 @@ impl Current {
     }
 }
 
-fn latest(
+pub(super) fn latest(
     reader: &Connection,
     session: &SessionId,
     bound: i64,

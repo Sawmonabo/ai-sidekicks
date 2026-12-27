@@ -140,9 +140,15 @@ impl CodexRateLimitObservation {
         self.ordinary_usage_recovered
     }
 
-    /// Whether the ordinary allowance warrants checking for a lower-credit model. Only Codex's
-    /// own bucket can trigger the suggestion. A backend notice takes precedence.
-    pub(crate) fn approaching_limit(&self, selected_model: &str) -> bool {
+    /// A live notice takes priority until the session settles this occurrence.
+    pub(crate) fn applicable_notice(&self, selected: &str) -> Option<&Arc<banner::UsageBanner>> {
+        self.notice().filter(|notice| {
+            notice.applies_to(selected) || notice.blocked.as_deref() == Some(selected)
+        })
+    }
+
+    /// Only Codex's ordinary allowance can warrant checking for a lower-credit model.
+    pub(crate) fn approaching_limit(&self) -> bool {
         let Some(windows) = self.windows_by_limit_id.get(CODEX_DEFAULT_LIMIT_ID) else {
             return false;
         };
@@ -151,11 +157,7 @@ impl CodexRateLimitObservation {
                 .reached
                 .as_ref()
                 .is_some_and(|mark| mark.reached_type.as_str().is_some_and(is_workspace_stop));
-        !self
-            .banner
-            .as_ref()
-            .is_some_and(|banner| banner.suppresses_offer(selected_model))
-            && (blocked || windows.has_credits != Some(true))
+        (blocked || windows.has_credits != Some(true))
             && windows
                 .primary
                 .iter()

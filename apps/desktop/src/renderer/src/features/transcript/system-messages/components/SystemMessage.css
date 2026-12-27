@@ -44,6 +44,7 @@
 
 .meridian-system-message__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: var(--meridian-space-2);
 }

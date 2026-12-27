@@ -166,11 +166,6 @@ impl CodexBanner {
             card,
         })))
     }
-
-    pub(super) fn suppresses_offer(&self, selected: &str) -> bool {
-        matches!(self, Self::Presented(banner) if banner.applies_to(selected)
-            || banner.blocked.as_deref() == Some(selected))
-    }
 }
 
 impl UsageBanner {

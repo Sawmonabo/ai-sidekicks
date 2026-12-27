@@ -69,6 +69,13 @@ pub struct SessionUsageAnswerRequest {
     deny_unknown_fields
 )]
 pub enum SessionUsageAnswer {
+    /// Answer the suggestion shown after this lead's turn.
+    LowerCredit {
+        /// The original lead revision and login, as recorded in the offer.
+        source_digest: Sha256Hex,
+        /// Which action the person pressed.
+        choice: super::events::usage::LowerCreditChoice,
+    },
     /// Settle the active card on the temporary model.
     Continue {
         /// The login on which the notice appeared.

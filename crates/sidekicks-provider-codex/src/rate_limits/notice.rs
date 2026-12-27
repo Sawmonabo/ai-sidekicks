@@ -28,6 +28,101 @@ use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
 use crate::usage_limit_signal::banner::UsageBanner;
 
 impl LiveUsage {
+    /// An intentional move uses the visible offer's exact source and the model's current
+    /// default. Retain it across a lost reply, without creating an automatic return.
+    pub(super) async fn accept_offer(
+        &self,
+        record: &mut CodexSessionRecord,
+        parts: &CodexDriverParts,
+        source: UsageLead,
+        deadline: Instant,
+    ) -> Result<bool, CodexError> {
+        let Some(state) = parts
+            .engine
+            .usage_notice(source.clone(), None)
+            .await
+            .map_err(|err| CodexError::Driver(DriverError::Internal(err)))?
+        else {
+            return Ok(false);
+        };
+        let (Some(offer), Some(occurrence)) = (&state.offer, source.offer.clone()) else {
+            return Ok(false);
+        };
+        if state.selected.provider_name != DESCRIPTOR.provider_id()
+            || state.selected.model_id.as_str() != record.thread_settings.model
+            || record.needs_turn_repair()
+        {
+            return Ok(false);
+        }
+        let previous = state.notice.clone();
+        let current = || self.offer_available(record, previous.as_ref());
+        let Some((model, effort)) = self
+            .catalog
+            .read_selected(
+                &record.service,
+                &self.connection,
+                deadline,
+                async |requests| super::current_lower_credit_model(requests, &current).await,
+            )
+            .await
+            .map_err(CodexError::Driver)?
+        else {
+            return Ok(false);
+        };
+        if model.id != offer.model_id || model.name != offer.display_name || !current() {
+            return Ok(false);
+        }
+        let refused = UsageNotice {
+            account: self.account.clone(),
+            occurrence,
+            card: None,
+            route: None,
+        };
+        let mut pending = refused.clone();
+        pending.route = Some(UsageRoute {
+            ordinary: state.selected.clone(),
+            temporary: LastLeadModel {
+                provider_name: DESCRIPTOR.provider_id(),
+                model_id: model.id,
+                effort: Some(effort),
+                larger_window: None,
+            },
+            display_name: model.name,
+            phase: UsagePhase::Accepting,
+        });
+        let mut change = Decision {
+            read: self,
+            parts,
+            record,
+            source,
+            state,
+        };
+        change.save(pending.clone(), None).await?;
+        // The saved intent now owns reconciliation. A global dismissal or a quota
+        // change after a successful send must not erase the confirmed result.
+        change.source.offer = None;
+        if !self.offer_available(change.record, previous.as_ref()) {
+            change.save(refused, None).await?;
+            return Ok(false);
+        }
+        change.send(pending, refused).await?;
+        Ok(true)
+    }
+
+    fn offer_available(&self, record: &CodexSessionRecord, previous: Option<&UsageNotice>) -> bool {
+        record
+            .service
+            .lower_credit_login(&self.account.account_id, &record.thread_settings.model)
+            .is_some_and(|(_, banner)| {
+                sidekicks_provider::port::run_host::allows_lower_credit(
+                    previous,
+                    &self.account,
+                    banner.as_ref(),
+                )
+            })
+            && self.current(&record.service, &record.thread_id).is_some()
+    }
+
     /// Hold the exact payer and listener through admission, provider delivery and settlement.
     /// A superseded reading or an unbound thread cannot move the session.
     pub(crate) async fn apply(
@@ -56,6 +151,7 @@ impl LiveUsage {
             session_id: record.session_id,
             binding_id: binding_id.clone(),
             account: self.account.clone(),
+            offer: None,
         };
         let _payer = record
             .service
@@ -131,8 +227,8 @@ impl Decision<'_> {
             return Ok(());
         }
         self.check()?;
-        let write = UsageWrite {
-            notice,
+        let write = UsageWrite::Notice {
+            notice: Box::new(notice),
             switched,
             lead_revision: self.state.lead_revision,
             notice_revision: self.state.notice_revision,
@@ -397,7 +493,7 @@ impl Decision<'_> {
             display_name: route.display_name.clone(),
             restored,
         };
-        if !restored {
+        if route.phase == UsagePhase::Leaving {
             route.phase = UsagePhase::Temporary;
             notice.route = Some(route);
             let reading = self
@@ -420,7 +516,7 @@ impl Decision<'_> {
 fn destination(route: &UsageRoute) -> &LastLeadModel {
     match route.phase {
         UsagePhase::Returning => &route.ordinary,
-        UsagePhase::Leaving | UsagePhase::Temporary => &route.temporary,
+        UsagePhase::Accepting | UsagePhase::Leaving | UsagePhase::Temporary => &route.temporary,
     }
 }
 

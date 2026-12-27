@@ -12,8 +12,10 @@ use serde_json::Value;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::methods::{ProviderUsageReset, ProviderUsageResets};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::run_host::{
     LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
 };
@@ -68,7 +70,8 @@ pub(crate) fn offer_lower_credit_model(
     {
         return;
     }
-    let Some(login) = service.lower_credit_login(account, &record.thread_settings.model) else {
+    let Some((login, banner)) = service.lower_credit_login(account, &record.thread_settings.model)
+    else {
         return;
     };
     if !uses_openai_quota(service, &record.thread_id)
@@ -96,6 +99,7 @@ pub(crate) fn offer_lower_credit_model(
         account: account.clone(),
         thread_id: record.thread_id.clone(),
         selection,
+        banner: banner.clone(),
         login,
         catalog,
     });
@@ -107,6 +111,7 @@ pub(crate) fn offer_lower_credit_model(
         binding_id: ended.binding_id.clone(),
         provider_account_id: account.clone(),
         current_model,
+        banner,
         is_current: Arc::new(move || guard.is_current()),
         lookup: Box::pin(async move { lookup.read(inbound).await }),
     };
@@ -128,6 +133,26 @@ fn uses_openai_quota(service: &CodexService, thread_id: &str) -> bool {
         && service.thread_model_provider(thread_id).as_deref() == Some(OPENAI_PROVIDER_ID)
 }
 
+// A model change needs the same first-party subscription and visible catalog row as
+// the original suggestion. A payer change during account/read cancels the lookup.
+async fn current_lower_credit_model(
+    requests: CodexRequests<'_>,
+    current: impl Fn() -> bool,
+) -> Result<Option<(ProviderModel, ProviderToken)>, DriverError> {
+    if !current() {
+        return Ok(None);
+    }
+    let (CodexAccountReading::SignedIn { kind, .. }, Some(true)) =
+        read_codex_account_state(requests, CODEX_ACCOUNT_READ_TIMEOUT).await?
+    else {
+        return Ok(None);
+    };
+    if read_codex_auth_mode(&kind) != ProviderAuthMode::OauthSubscription || !current() {
+        return Ok(None);
+    }
+    read_lower_credit_model(requests).await
+}
+
 // Everything needed to rule out a stale answer, even after another turn on this same service.
 struct LowerCreditLookup {
     service: Arc<CodexService>,
@@ -136,6 +161,7 @@ struct LowerCreditLookup {
     thread_id: String,
     selection: SettledTurnSelection,
     login: Arc<CancellationToken>,
+    banner: Option<sidekicks_contracts::release_manifest::Sha256Hex>,
     catalog: CatalogLogin,
 }
 
@@ -150,7 +176,9 @@ impl LowerCreditLookup {
             && self
                 .service
                 .lower_credit_login(&self.account, &self.selection.model)
-                .is_some_and(|current| Arc::ptr_eq(&current, &self.login))
+                .is_some_and(|(current, banner)| {
+                    Arc::ptr_eq(&current, &self.login) && banner == self.banner
+                })
     }
 
     async fn read(
@@ -173,20 +201,7 @@ impl LowerCreditLookup {
         let target = self
             .catalog
             .read_selected(service, &self.connection, deadline, async |requests| {
-                if !self.is_current() {
-                    return Ok(None);
-                }
-                let (CodexAccountReading::SignedIn { kind, .. }, Some(true)) =
-                    read_codex_account_state(requests, CODEX_ACCOUNT_READ_TIMEOUT).await?
-                else {
-                    return Ok(None);
-                };
-                if read_codex_auth_mode(&kind) != ProviderAuthMode::OauthSubscription
-                    || !self.is_current()
-                {
-                    return Ok(None);
-                }
-                read_lower_credit_model(requests).await
+                current_lower_credit_model(requests, || self.is_current()).await
             })
             .await?;
         let Some((model, default_effort)) = target else {

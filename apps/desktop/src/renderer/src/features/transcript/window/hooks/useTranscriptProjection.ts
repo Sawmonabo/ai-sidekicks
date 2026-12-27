@@ -9,6 +9,7 @@ import {
 import { historicalProviderName } from "#renderer/store/providers/name.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { readLeadAgentId, leadProviderAt } from "#renderer/services/daemon/session/event/agents.js";
+import { useMachineSettingsStore } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -156,6 +157,46 @@ export function useTranscriptProjection(
     });
     return superseded ? undefined : latest.id;
   }, [agentId, child, standingEvents]);
+  const offer = standingEvents.find(
+    (event) => payloadOf(event, "session.notice.posted")?.kind === "lowerCreditModelOffered",
+  );
+  const preferences = useMachineSettingsStore(bridge, offer !== undefined);
+  const readDismissal = () =>
+    preferences.value?.snapshot().reading?.settings.lowerCreditModelDismissed;
+  const dismissed = useSyncExternalStore(preferences.subscribe, readDismissal, readDismissal);
+  const lowerCredit = useMemo<SystemMessageContext["lowerCredit"]>(() => {
+    if (!offer || child !== undefined) return undefined;
+    const reply = standingEvents.find(
+      (event) => payloadOf(event, "session.notice.posted")?.kind === "lowerCreditModelAnswered",
+    );
+    const answer = reply && payloadOf(reply, "session.notice.posted");
+    const pending = standingEvents.some((event) => {
+      const usage = payloadOf(event, "session.notice.posted");
+      return (
+        event.sequence > offer.sequence &&
+        usage?.kind === "usageNoticeChanged" &&
+        usage.notice.route?.phase === "accepting"
+      );
+    });
+    const changed = standingEvents.some((event) => {
+      if (event.sequence <= offer.sequence) return false;
+      const change = payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
+      if (change && change.agentId === agentId && !change.inheritedFromParent) return true;
+      const usage = payloadOf(event, "session.notice.posted");
+      return (
+        usage?.kind === "usageNoticeChanged" &&
+        usage.notice.route !== undefined &&
+        usage.notice.route.phase !== "accepting"
+      );
+    });
+    return {
+      row: offer.id,
+      answer: answer?.kind === "lowerCreditModelAnswered" ? answer : undefined,
+      dismissed,
+      active: !changed && usageRow === undefined,
+      pending,
+    };
+  }, [offer, child, standingEvents, agentId, dismissed, usageRow]);
   const needsAccounts = useMemo(
     () => usageRow !== undefined || transcript.some(namesSwitchedAccount),
     [usageRow, transcript],
@@ -176,6 +217,7 @@ export function useTranscriptProjection(
   const messageContext = useMemo<SystemMessageContext>(
     () => ({
       providers,
+      lowerCredit,
       usageRow,
       agentId,
       childRunId,
@@ -187,6 +229,7 @@ export function useTranscriptProjection(
     }),
     [
       providers,
+      lowerCredit,
       usageRow,
       agentId,
       childRunId,

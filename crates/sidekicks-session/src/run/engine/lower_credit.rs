@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use rusqlite::Connection;
+use crate::run::agent::SessionLead;
+use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::account::record::CredentialGeneration;
+use sidekicks_contracts::provider::account::methods::ProviderUsageAccount;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
@@ -18,11 +20,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::credential_guard;
-use sidekicks_provider::port::run_host::{LowerCreditModelOffer, RunHostError};
+use sidekicks_provider::port::run_host::{
+    LowerCreditModel, LowerCreditModelOffer, RunHostError, UsageLead,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, run_statement, text_binding,
 };
+use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
@@ -63,6 +68,8 @@ impl RunEngine {
         let LowerCreditModelOffer {
             session_id,
             run_id,
+            provider_account_id,
+            banner,
             is_current,
             lookup,
             ..
@@ -90,7 +97,22 @@ impl RunEngine {
             &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(notice)),
         )?;
         let hold = SESSION_APPEND_LOCK.acquire(session_id).await;
-        if self.live_settings.borrow().lower_credit_model_dismissed || !is_current() {
+        let visible = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                can_show(
+                    reader,
+                    &session_id,
+                    &ProviderUsageAccount {
+                        account_id: provider_account_id,
+                        credential_generation: generation,
+                    },
+                    banner.as_ref(),
+                    bound,
+                )
+            })
+            .await?;
+        if !visible || self.live_settings.borrow().lower_credit_model_dismissed || !is_current() {
             return Ok(());
         }
         let guard_count = guards.len();
@@ -172,20 +194,31 @@ impl OfferSource {
             return Ok(None);
         }
         let generation = account.credential_generation;
+        if !can_show(
+            snapshot,
+            session_id,
+            &ProviderUsageAccount {
+                account_id: provider_account_id.clone(),
+                credential_generation: generation,
+            },
+            offer.banner.as_ref(),
+            bound,
+        )? {
+            return Ok(None);
+        }
         guards.push(lead_binding_guard(session_id, sequence, bound));
         // The provider verifies the live sign-in during lookup. Its cached health can lag.
         guards.push(credential_guard(provider_account_id, generation, false));
         // The runtime may be replaced on resume. Keep the durable source of this offer
         // comparable without putting the account or its login generation in the transcript.
-        let source_digest = digest_canonical_json(&serde_json::json!({
-            "sessionId": session_id,
-            "runId": run_id,
-            "agentId": lead.agent_id,
-            "leadSequence": sequence,
-            "modelId": current_model,
-            "accountId": provider_account_id,
-            "credentialGeneration": generation,
-        }))?;
+        let source_digest = source_digest(
+            session_id,
+            run_id,
+            &lead,
+            sequence,
+            provider_account_id,
+            generation,
+        )?;
         Ok(Some(Self {
             offer,
             guards,
@@ -193,6 +226,115 @@ impl OfferSource {
             source_digest,
         }))
     }
+}
+
+fn can_show(
+    reader: &Connection,
+    session: &SessionId,
+    account: &ProviderUsageAccount,
+    banner: Option<&Sha256Hex>,
+    bound: i64,
+) -> rusqlite::Result<bool> {
+    let current = match super::usage_notice::latest(reader, session, bound)? {
+        Some((
+            _,
+            SessionNotice::UsageNoticeChanged {
+                notice,
+                inherited_from_parent: None,
+                ..
+            },
+        )) => Some(notice),
+        _ => None,
+    };
+    Ok(sidekicks_provider::port::run_host::allows_lower_credit(
+        current.as_deref(),
+        account,
+        banner,
+    ))
+}
+
+fn source_digest(
+    session_id: &SessionId,
+    run_id: &RunId,
+    lead: &SessionLead,
+    sequence: i64,
+    provider_account_id: &ProviderAccountId,
+    generation: CredentialGeneration,
+) -> Result<Sha256Hex, RunHostError> {
+    Ok(digest_canonical_json(&serde_json::json!({
+        "sessionId": session_id,
+        "runId": run_id,
+        "agentId": lead.agent_id,
+        "leadSequence": sequence,
+        "modelId": lead.binding.model_id,
+        "accountId": provider_account_id,
+        "credentialGeneration": generation,
+    }))?)
+}
+
+/// Recover the exact unanswered suggestion, including after a resume has replaced its
+/// runtime handle. A new lead, payer or credential can never authorize an older offer.
+pub(super) fn unanswered(
+    reader: &Connection,
+    source: &UsageLead,
+    lead: &SessionLead,
+    sequence: i64,
+    bound: i64,
+) -> Result<Option<LowerCreditModel>, RunHostError> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+        "SELECT notice.payload FROM session_events AS notice
+         WHERE notice.session_id = @session AND notice.type = '{posted}' AND {readable}
+           AND CASE WHEN json_valid(notice.payload) THEN
+             json_extract(notice.payload, '$.kind') IN ('lowerCreditModelOffered','lowerCreditModelAnswered')
+             AND json_extract(notice.payload, '$.inheritedFromParent') IS NULL END
+           AND NOT EXISTS (SELECT 1 FROM session_events AS undone
+             WHERE undone.session_id = notice.session_id AND undone.type = '{rolled_back}'
+               AND undone.run_id = notice.run_id AND undone.sequence > notice.sequence
+               AND {readable_rollback})
+         ORDER BY notice.sequence DESC LIMIT 1",
+         rolled_back=SessionEventType::AgentRunRolledBack.as_str(),readable_rollback=readable_event_sql("undone"),
+         posted=SessionEventType::SessionNoticePosted.as_str(),readable=readable_event_sql("notice"))
+    });
+    let notice: Option<SessionNotice> = reader
+        .prepare_cached(&SQL)?
+        .query_row(
+            named_params! {"@session":source.session_id.text().as_str(),"@read_bound":bound},
+            |row| text_column(row, 0, |text| serde_json::from_str(text)),
+        )
+        .optional()?;
+    let Some(SessionNotice::LowerCreditModelOffered {
+        session_id,
+        run_id,
+        model_id,
+        display_name,
+        default_effort,
+        source_digest: original,
+        ..
+    }) = notice
+    else {
+        return Ok(None);
+    };
+    let generation = source.account.credential_generation;
+    if session_id != source.session_id
+        || source.offer.as_ref() != Some(&original)
+        || source_digest(
+            &session_id,
+            &run_id,
+            lead,
+            sequence,
+            &source.account.account_id,
+            generation,
+        )? != original
+    {
+        return Ok(None);
+    }
+    Ok(Some(LowerCreditModel {
+        credential_generation: generation,
+        model_id,
+        display_name,
+        default_effort,
+    }))
 }
 
 // The latest turn must have a real provider end on this lead revision. A rollback, a move

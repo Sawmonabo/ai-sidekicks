@@ -1,10 +1,14 @@
 //! Recheck an explicit response on the same lead and login as the offered action.
 
+use super::live::LiveUsage;
+use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
+use sidekicks_contracts::session::controls::events::usage::LowerCreditChoice;
 use sidekicks_contracts::session::controls::methods::{
     SessionUsageAnswer, SessionUsageAnswerRequest,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::run_host::{UsageLead, UsageWrite};
+use tokio::time::Instant;
 
 use crate::capabilities::RESERVE_MODEL;
 use crate::lifecycle::{CodexDriver, CodexDriverParts};
@@ -53,6 +57,41 @@ impl CodexSessionRecord {
             .service
             .hold_payer(&self.provider_account_id, &connection)?;
         match answer {
+            SessionUsageAnswer::LowerCredit {
+                source_digest,
+                choice,
+            } => {
+                let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
+                let Some(read) = LiveUsage::capture(&self.service, deadline)
+                    .await
+                    .map_err(CodexError::Driver)?
+                else {
+                    return Ok(false);
+                };
+                if read.account.account_id != self.provider_account_id
+                    || !std::sync::Arc::ptr_eq(&read.connection, &connection)
+                {
+                    return Ok(false);
+                }
+                let source = UsageLead {
+                    session_id: self.session_id,
+                    binding_id,
+                    account: read.account.clone(),
+                    offer: Some(source_digest.clone()),
+                };
+                if *choice == LowerCreditChoice::Switch {
+                    return read.accept_offer(self, parts, source, deadline).await;
+                }
+                let write = UsageWrite::Keep {
+                    never_again: *choice == LowerCreditChoice::Never,
+                };
+                parts
+                    .engine
+                    .usage_notice(source, Some(write))
+                    .await
+                    .map(|answer| answer.is_some())
+                    .map_err(|error| CodexError::Driver(DriverError::Internal(error)))
+            }
             SessionUsageAnswer::Continue {
                 account,
                 occurrence,
@@ -66,6 +105,7 @@ impl CodexSessionRecord {
                     session_id: self.session_id,
                     binding_id,
                     account: account.clone(),
+                    offer: None,
                 };
                 let Some(state) = parts
                     .engine
@@ -86,10 +126,10 @@ impl CodexSessionRecord {
                     return Ok(false);
                 }
                 notice.card = None;
-                let write = UsageWrite {
+                let write = UsageWrite::Notice {
                     lead_revision: state.lead_revision,
                     notice_revision: state.notice_revision,
-                    notice,
+                    notice: Box::new(notice),
                     switched: None,
                 };
                 parts

@@ -147,9 +147,10 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     SELECT MAX(sequence)
       FROM session_events AS usage
      WHERE session_id = @session_id AND type = '{notice_posted}'
-       AND json_extract(payload, '$.kind') = 'usageNoticeChanged'
+       AND json_extract(payload, '$.kind') IN ('usageNoticeChanged', 'lowerCreditModelOffered', 'lowerCreditModelAnswered')
        AND json_extract(payload, '$.inheritedFromParent') IS NULL
        AND {readable_usage}
+     GROUP BY json_extract(payload, '$.kind')
     UNION ALL
     SELECT MAX(sequence)
       FROM session_events AS updated

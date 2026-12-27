@@ -115,6 +115,15 @@ export interface SystemMessageContext extends BindingMessageContext {
   /** An override may reach the live tail while its block is on a detached page. */
   readonly approvals?: Readonly<Record<string, StoredEntity>>;
   readonly interruptedTurns?: ReadonlyMap<string, number>;
+  readonly lowerCredit?:
+    | {
+        readonly answer?: Notice<"lowerCreditModelAnswered"> | undefined;
+        readonly row: string;
+        readonly active: boolean;
+        readonly pending: boolean;
+        readonly dismissed: boolean | undefined;
+      }
+    | undefined;
   readonly usageRow?: string | undefined;
   readonly places: SettingsFilePlaces | undefined;
 }
@@ -152,6 +161,7 @@ export type SystemMessageKind =
   | "reviewer-flagged"
   | "reviewer-denied"
   | "model-switched"
+  | "lower-credit"
   | "usage-model-switched"
   | "usage-notice"
   | "output-speed-unavailable"
@@ -456,6 +466,39 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       return {
         label: `${MODEL_SWITCHED_LABEL} · ${sentence}`,
         detail: move.explanation ?? rerouteReason(move),
+      };
+    },
+  },
+  "lower-credit": {
+    noticeKind: "lowerCreditModelOffered",
+    read: (row, context) => {
+      const event = row.payload as unknown as Notice<"lowerCreditModelOffered">;
+      const status = context.lowerCredit;
+      const label = `Approaching rate limits · Switch to ${event.displayName} for lower credit usage?`;
+      if (event.inheritedFromParent || status?.row !== row.id) return { label };
+      const choice =
+        status.answer?.sourceDigest === event.sourceDigest ? status.answer.choice : undefined;
+      if (choice !== undefined) {
+        const detail =
+          choice === "switch"
+            ? `Switched to ${event.displayName}`
+            : choice === "never" && status.dismissed
+              ? "Kept current model · Suggestions turned off"
+              : "Kept current model";
+        return {
+          label,
+          detail,
+          ...(choice === "never" && status.dismissed === false
+            ? { lowerCredit: { ...event, retryDismissal: true, applying: false } }
+            : {}),
+        };
+      }
+      if (status.dismissed !== false) return undefined;
+      return {
+        label,
+        ...(status.active
+          ? { lowerCredit: { ...event, retryDismissal: false, applying: status.pending } }
+          : {}),
       };
     },
   },

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -214,14 +215,22 @@ impl CodexService {
         &self,
         account: &ProviderAccountId,
         selected_model: &str,
-    ) -> Option<Arc<CancellationToken>> {
+    ) -> Option<(Arc<CancellationToken>, Option<Sha256Hex>)> {
         let routing = self.lock_routing();
         let readings = &routing.rate_limits;
         let login = readings.credential.as_ref()?;
         (self.provider_account_id().as_ref() == Some(account)
             && login.available(self, account)
-            && readings.observation.approaching_limit(selected_model))
-        .then(|| Arc::clone(&login.active))
+            && readings.observation.approaching_limit())
+        .then(|| {
+            (
+                Arc::clone(&login.active),
+                readings
+                    .observation
+                    .applicable_notice(selected_model)
+                    .map(|notice| notice.occurrence.clone()),
+            )
+        })
     }
 
     /// The readings with the account they are read under and their arrival, taken together, so a

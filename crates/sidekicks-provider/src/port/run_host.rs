@@ -15,6 +15,7 @@ use sidekicks_contracts::provider::account::record::{CredentialGeneration, Provi
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::events::usage::{UsageModelSwitch, UsageNotice};
@@ -42,6 +43,8 @@ pub struct UsageLead {
     pub binding_id: RuntimeBindingId,
     /// The login on which the provider reported the allowance.
     pub account: ProviderUsageAccount,
+    /// Match a lower-credit suggestion before looking up or applying its target.
+    pub offer: Option<Sha256Hex>,
 }
 
 /// The latest provider notice and lead selection in one session snapshot.
@@ -54,18 +57,28 @@ pub struct UsageReading {
     pub notice: Option<UsageNotice>,
     /// The identity a later settlement must match.
     pub notice_revision: Option<i64>,
+    /// The unanswered suggestion on this lead and login, when requested.
+    pub offer: Option<LowerCreditModel>,
 }
 
 /// One conditional notice write. A confirmed model change travels in the same transaction.
-pub struct UsageWrite {
-    /// The selection revision used for this decision.
-    pub lead_revision: i64,
-    /// The notice revision used for this decision.
-    pub notice_revision: Option<i64>,
-    /// The intended or confirmed state.
-    pub notice: UsageNotice,
-    /// A confirmed settings update, when one occurred.
-    pub switched: Option<(LastLeadModel, UsageModelSwitch)>,
+pub enum UsageWrite {
+    /// Keep the current model and settle this suggestion.
+    Keep {
+        /// Whether the person also requested app-wide dismissal.
+        never_again: bool,
+    },
+    /// Publish the next state of a model switch or card.
+    Notice {
+        /// The selection revision used for this decision.
+        lead_revision: i64,
+        /// The notice revision used for this decision.
+        notice_revision: Option<i64>,
+        /// The intended or confirmed state.
+        notice: Box<UsageNotice>,
+        /// A confirmed settings update, when one occurred.
+        switched: Option<(LastLeadModel, UsageModelSwitch)>,
+    },
 }
 
 /// A provider's suggestion for an idle lead. Check the session and dismissals before looking up
@@ -81,10 +94,27 @@ pub struct LowerCreditModelOffer {
     pub provider_account_id: ProviderAccountId,
     /// The model in use when the turn ended.
     pub current_model: ProviderToken,
+    /// The applicable higher-priority notice, if any.
+    pub banner: Option<Sha256Hex>,
     /// Recheck the original provider, login and allowance after waiting to append the row.
     pub is_current: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Reads the eligible target on the same login, returning none if it is no longer applicable.
     pub lookup: BoxFuture<'static, Result<Option<LowerCreditModel>, RunHostError>>,
+}
+
+/// A higher-priority card wins until this session has settled the same occurrence.
+/// A sparse update cannot retire a visible card or authorize an unfinished switch.
+pub fn allows_lower_credit(
+    prior: Option<&UsageNotice>,
+    account: &ProviderUsageAccount,
+    banner: Option<&Sha256Hex>,
+) -> bool {
+    let Some(prior) = prior.filter(|prior| &prior.account == account) else {
+        return banner.is_none();
+    };
+    prior.card.is_none()
+        && prior.route.is_none()
+        && banner.is_none_or(|occurrence| occurrence == &prior.occurrence)
 }
 
 /// A visible model suggested by the provider for lower credit usage on the original login.

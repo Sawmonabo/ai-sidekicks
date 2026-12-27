@@ -481,6 +481,15 @@ pub enum SessionNotice {
         #[schemars(with = "True")]
         inherited_from_parent: Option<True>,
     },
+    /// The person's answer settles one suggestion, independently of later usage notices.
+    LowerCreditModelAnswered {
+        /// The session in which the person answered.
+        session_id: SessionId,
+        /// The offer this answer belongs to.
+        source_digest: Sha256Hex,
+        /// The accepted choice. A switch requires a provider confirmation.
+        choice: usage::LowerCreditChoice,
+    },
     /// A lower-cost model the provider offered after the lead's turn ended.
     LowerCreditModelOffered {
         /// The session receiving the suggestion.
@@ -674,6 +683,7 @@ impl SessionNotice {
             | Self::ProviderRestarted { .. }
             | Self::UsageModelSwitched { .. }
             | Self::UsageNoticeChanged { .. }
+            | Self::LowerCreditModelAnswered { .. }
             | Self::LowerCreditModelOffered { .. }
             | Self::OutputSpeedUnavailable { .. }
             | Self::SteeredWordsBlocked { .. }
@@ -824,6 +834,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RunSafetyBufferingUpdatedPayload>(),
         Definition::read::<ProviderWarningSource>(),
         Definition::read::<MainCheckoutOperation>(),
+        Definition::read::<usage::LowerCreditChoice>(),
         Definition::read::<usage::UsageLimitTarget>(),
         Definition::read::<usage::UsageLimitAction>(),
         Definition::read::<usage::UsageNotice>(),

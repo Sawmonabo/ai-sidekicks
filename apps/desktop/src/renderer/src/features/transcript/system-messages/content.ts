@@ -18,6 +18,10 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  readonly lowerCredit?: Extract<
+    SessionNoticePostedPayload,
+    { kind: "lowerCreditModelOffered" }
+  > & { readonly retryDismissal: boolean; readonly applying: boolean };
   readonly usage?: Extract<SessionNoticePostedPayload, { kind: "usageNoticeChanged" }>;
   readonly retry?: {
     readonly turn: LeadTurnRetry;

@@ -108,6 +108,8 @@ pub struct UsageRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum UsagePhase {
+    /// The person accepted a lower-credit offer. An interrupted request needs confirmation.
+    Accepting,
     /// The ordinary choice was saved before sending the move.
     Leaving,
     /// The temporary choice is in use.
@@ -124,4 +126,16 @@ pub struct UsageModelSwitch {
     pub display_name: ProviderToken,
     /// True when ordinary usage returned.
     pub restored: bool,
+}
+
+/// The answer to the specific lower-credit suggestion shown after a lead turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum LowerCreditChoice {
+    /// Use the offered model at its default effort.
+    Switch,
+    /// Keep this session's model.
+    Keep,
+    /// Keep this model and dismiss future suggestions across sign-ins.
+    Never,
 }
