@@ -335,7 +335,6 @@ impl ProviderSessions {
             Relaunch::Restart(read) => read,
             Relaunch::Resume | Relaunch::Continue(_) => WriterRead::Current,
         };
-        self.require_leg_writer(session_id, &leg, read).await?;
         if matches!(relaunch, Relaunch::Restart(_))
             && let Err(refusal) = self
                 .deps
@@ -346,6 +345,15 @@ impl ProviderSessions {
                 .answer_failed_start(session_id, &leg.provider_name, refusal.into())
                 .await);
         }
+        let driver = match self.deps.providers.lookup(&leg.provider_name) {
+            Ok(driver) => driver,
+            Err(refusal) => {
+                return Err(self
+                    .answer_failed_start(session_id, &leg.provider_name, refusal.into())
+                    .await);
+            }
+        };
+        driver.require_leg_writer(session_id, &leg, read).await?;
         self.check_reviewed(
             session_id,
             Some((&lead, &leg.spawn_config.provider_account_id)),
@@ -360,14 +368,6 @@ impl ProviderSessions {
         } = self
             .compose_resume(session_id, &leg, minted_id.clone(), lead)
             .await?;
-        let driver = match self.deps.providers.lookup(&leg.provider_name) {
-            Ok(driver) => driver,
-            Err(refusal) => {
-                return Err(self
-                    .answer_failed_start(session_id, &leg.provider_name, refusal.into())
-                    .await);
-            }
-        };
         let continued_words = match relaunch {
             Relaunch::Continue(words) => Some(words),
             Relaunch::Resume | Relaunch::Restart(_) => None,
@@ -779,9 +779,10 @@ impl ProviderSessions {
                 continue;
             }
             if self.is_opened(session_id) {
-                self.require_leg_writer(session_id, &leg, WriterRead::Current)
-                    .await?;
                 let driver = self.deps.providers.lookup(&leg.provider_name)?;
+                driver
+                    .require_leg_writer(session_id, &leg, WriterRead::Current)
+                    .await?;
                 return Ok(driver.wake_session(session_id).await?);
             }
             let resumed = self

@@ -1,8 +1,6 @@
-//! The session controls that act on a session's provider process: its level and mode moves, the
-//! follow of a level or mode its provider reported moving to. A move reads the driver under the
-//! session's transition lock: a process that runs, or that the driver brings back itself, takes the
-//! move first; a session with none takes it from the store when its next process opens. Each move
-//! is stored with the `LevelMoved` notice every client reads the session's level and mode from.
+//! Level and mode changes share the session transition lock. A running or
+//! restarting process moves first. Cold sessions use the stored changes on
+//! open. Clients follow both choices through their LevelMoved notice.
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -16,6 +14,7 @@ use sidekicks_contracts::session::controls::methods::{
     SessionAutoCompactUpdateResponse, SessionMode,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -26,6 +25,7 @@ use sidekicks_provider::driver::contract::params_and_results::SessionProcessStat
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture, resolve_posture};
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 use sidekicks_session::directory::lookups::session_exists_statement;
@@ -127,6 +127,15 @@ impl ProviderSessions {
             .await?;
         let next = SessionPermission::at(Some(stored.requested), effective);
         if next != stored {
+            // Keep restrictions in force while an external process owns the conversation.
+            if effective == PermissionLevel::Reviewed
+                && self
+                    .conversation_writer(session_id, WriterRead::Current)
+                    .await?
+                    != ConversationWriter::Available
+            {
+                return Ok(None);
+            }
             match self
                 .apply_level(session_id, stored, next, mode, target.as_ref(), first_send)
                 .await
@@ -143,20 +152,13 @@ impl ProviderSessions {
         Ok(target)
     }
 
-    /// Chooses `level` and records the move, including an explicit choice of Ask while
-    /// Reviewed is suspended. Resolves the posture over the session's git folder where
-    /// it names one, so a level whose folder is gone or not yet set is refused before anything
-    /// moves. A process that runs, or that its driver brings back, is moved next, so the record
-    /// never names a level the provider refused. A failed store rolls back a grant but
-    /// retains a restriction on the process and its admitted runs. A session with no
-    /// process stores the level, which its
-    /// next process opens at and its runs gate at. Fails with
-    /// [`ProviderSessionError::PostureRefused`] for a level whose posture does not resolve or whose
-    /// folder is unavailable, and as the driver's move fails, both with nothing changed, with
-    /// [`ProviderSessionError::GitFolder`] where the folder's read fails, with
-    /// [`ProviderSessionError::Closed`] or [`ProviderSessionError::BeingDeleted`] for a closed
-    /// session, and with [`ProviderSessionError::LevelNotStored`] carrying `session.notFound` for
-    /// one gone meanwhile.
+    /// Resolves the level over the session's git folder. Choosing Ask while
+    /// Reviewed is suspended clears the preference. A live or restarting process
+    /// applies the level before publication. A failed write rolls back a grant
+    /// but keeps a restriction on the process and its admitted runs. A cold
+    /// session uses its stored level when it opens.
+    /// Fails if the session cannot change, the posture or provider refuses the
+    /// level or the move cannot be stored.
     pub async fn change_level(
         &self,
         session_id: SessionId,
@@ -166,6 +168,7 @@ impl ProviderSessions {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
         self.check_draft_edit(session_id, first_send).await?;
+        self.require_writer(session_id, WriterRead::Current).await?;
         let (stored, session_mode) = self.read_controls(session_id).await?;
         let target = if level == PermissionLevel::Reviewed
             || (level == PermissionLevel::Ask && stored.effective == PermissionLevel::Readonly)
@@ -182,6 +185,7 @@ impl ProviderSessions {
         if stored == chosen {
             return Ok(());
         }
+        self.require_writer(session_id, WriterRead::Current).await?;
         self.apply_level(
             session_id,
             stored,
@@ -399,6 +403,7 @@ impl ProviderSessions {
             AutoCompactPercent::new(bound.bound_percent.get()).ok_or_else(unavailable)?;
         let selected = request.percent.filter(|percent| *percent != provider_bound);
         let setting = CompactionSetting::for_session(default, selected);
+        self.require_writer(session_id, WriterRead::Current).await?;
         let driver = if let Some(OpenedProcess {
             state: SessionProcessState::Live | SessionProcessState::Restarting,
             driver,
@@ -444,6 +449,7 @@ impl ProviderSessions {
         first_send: Option<&FirstSendDestination>,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
+        self.require_writer(session_id, WriterRead::Current).await?;
         self.change_mode_held(session_id, mode, first_send).await
     }
 

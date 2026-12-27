@@ -15,16 +15,17 @@ use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest, session_dis
 use crate::DESCRIPTOR;
 use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
-use crate::lifecycle::{ClaudeDriver, internal};
+use crate::lifecycle::internal;
 use crate::live_sessions::conversation_writer;
 use crate::session::conversation_home::read_claude_conversation_home;
+use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 
-impl ClaudeDriver {
+impl ClaudeSessionEstablishment {
     /// Resolve the original home, including a retained home after a sign-in change.
-    pub(super) async fn saved_writer(
+    pub(crate) async fn saved_writer(
         &self,
         session_id: SessionId,
         binding: &RuntimeBinding,
@@ -60,7 +61,7 @@ impl ClaudeDriver {
         sources
             .check_conversation_home(&home, guest.as_deref())
             .await?;
-        let app = self.slots().live_session(session_id);
+        let app = self.slots.live_session(session_id);
         if let Some(live) = &app {
             let legs = &live.spawn_bound_legs;
             if live.provider_session_id != *native

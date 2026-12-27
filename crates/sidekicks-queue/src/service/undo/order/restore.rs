@@ -31,13 +31,14 @@ use sidekicks_store::events::session::read::{
 };
 use tokio::time::timeout;
 
-use super::outcome::reason_of;
+use super::outcome::{queue_refusal, reason_of};
 use super::{UndoError, UndoFiles, UndoRequest, UndoScope, UndoService, UndoSteps, live_turn};
 use crate::error::QueueError;
 use crate::service::undo::reach::{QueuedOpeningKind, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
 
 struct RestoreFiles<'request> {
+    queue: &'request crate::service::RunQueue,
     files: &'request CheckpointFiles,
     include_also_changed: Vec<SessionRestoreAlsoChanged>,
     compared_files: Vec<Sha256Hex>,
@@ -63,14 +64,23 @@ impl UndoFiles for RestoreFiles<'_> {
     }
 
     fn put_back<'a>(&'a self, point: &'a Checkpoint) -> BoxFuture<'a, FilesPutBack> {
-        self.files
-            .put_back(
-                point,
-                None,
-                &self.include_also_changed,
-                &self.compared_files,
-            )
-            .boxed()
+        async move {
+            if let Err(error) = self.queue.admission.require_writer(point.session_id).await {
+                return FilesPutBack::Failed(SessionRestoreFailure {
+                    code: queue_refusal(&error),
+                    reason: reason_of(&error),
+                });
+            }
+            self.files
+                .put_back(
+                    point,
+                    None,
+                    &self.include_also_changed,
+                    &self.compared_files,
+                )
+                .await
+        }
+        .boxed()
     }
 }
 
@@ -165,6 +175,7 @@ impl UndoService {
             .releases
             .spawn(async move {
                 let files = RestoreFiles {
+                    queue: &service.queue,
                     files: &files,
                     include_also_changed: request.include_also_changed,
                     compared_files: request.compared_files,

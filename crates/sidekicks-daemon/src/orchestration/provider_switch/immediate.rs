@@ -13,6 +13,7 @@ use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_session::agents::projection::{InterruptDispatch, write_pending_switch};
@@ -83,6 +84,8 @@ impl ProviderSwitches {
             if self.read_row(agent_id).await?.pending_switch.as_ref() != Some(&hand_over.pending) {
                 return Ok(SwitchSettlement::Abandoned);
             }
+            self.switch_landing(&hand_over.row, &hand_over.target.lead.binding)
+                .await?;
             let sent = queue
                 .send_hand_over(
                     hand_over.row.session_id,
@@ -147,6 +150,8 @@ impl ProviderSwitches {
                     )
                     .await;
             }
+            let destination = target_binding(&row.binding, &pending.switch.pending_axes, None);
+            self.switch_landing(&row, &destination).await?;
             let actor = InterventionDeviceActor::new(pending.actor.clone())
                 .ok_or(ProviderSwitchError::MissingDevice)?;
             let request =

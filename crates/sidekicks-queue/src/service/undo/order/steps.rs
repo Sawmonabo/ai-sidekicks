@@ -61,12 +61,20 @@ impl UndoSteps for UndoService {
         session_id: SessionId,
         undo_key: ClientUuid,
     ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
-        self.queue
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(read_restore(reader, session_id, &undo_key)?)
-            })
-            .boxed()
+        async move {
+            let saved = self
+                .queue
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(read_restore(reader, session_id, &undo_key)?)
+                })
+                .await?;
+            if saved.is_none() {
+                self.queue.admission.require_writer(session_id).await?;
+            }
+            Ok(saved)
+        }
+        .boxed()
     }
 
     fn finish<'a>(
@@ -277,6 +285,18 @@ impl UndoSteps for UndoService {
         consented: Option<SessionRestoreStops>,
     ) -> BoxFuture<'_, Result<(), UndoStopError>> {
         async move {
+            // A pause or the cut preview may have waited for a different writer.
+            if let Err(failure) = self.queue.admission.require_writer(session_id).await {
+                let refusal = match failure {
+                    QueueError::Refused(refusal) => refusal,
+                    other => DomainError::new(
+                        "The conversation couldn’t be checked before undo.",
+                        RefusalCode::SessionChangeRefused,
+                    )
+                    .with_source(other),
+                };
+                return Err(UndoStopError::Refused(refusal));
+            }
             self.stops
                 .stop_started_after(session_id, after_sequence, consented.as_ref())
                 .await?;

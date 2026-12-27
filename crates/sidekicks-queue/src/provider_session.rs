@@ -353,7 +353,10 @@ impl ProviderSessions {
                 continue;
             }
             if let Some(target) = &leg {
-                self.require_leg_writer(session_id, target, WriterRead::Current)
+                self.deps
+                    .providers
+                    .lookup(&target.provider_name)?
+                    .require_leg_writer(session_id, target, WriterRead::Current)
                     .await?;
             }
             if let Some(opened_provider) = opened_provider {

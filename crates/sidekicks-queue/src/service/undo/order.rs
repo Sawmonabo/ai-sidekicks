@@ -671,6 +671,9 @@ async fn run_held<Steps: UndoSteps>(
                 resend: None,
             });
         }
+        Err(UndoStopError::Refused(error)) if error.code == RefusalCode::SessionChangeRefused => {
+            return Err(QueueError::from(error).into());
+        }
         // Each failed before a stop was sent; one after them is marked `AfterStops`.
         Err(
             error @ (UndoStopError::Pool(_)

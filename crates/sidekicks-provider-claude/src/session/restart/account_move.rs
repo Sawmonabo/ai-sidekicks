@@ -13,9 +13,11 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::AccountFoldersError;
+use sidekicks_provider::driver::contract::account::SessionToMove;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{failed_resume_error, session_process_unavailable};
 use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
@@ -312,6 +314,28 @@ impl ClaudeSessionRestarts {
         }
     }
 
+    /// A cold or crash-held conversation has no live process to verify. Require
+    /// the original leg, with its own home, before changing the stored payer.
+    pub(crate) async fn check_stored_move(
+        &self,
+        session: &SessionToMove,
+    ) -> Result<(), DriverError> {
+        let id = session.session_id;
+        let missing = || session_process_unavailable(id);
+        let establishment = self.establishment.upgrade().ok_or_else(missing)?;
+        let leg = self
+            .engine
+            .read_session_leg(id, crate::DESCRIPTOR.provider_id(), None)
+            .await
+            .map_err(DriverError::Internal)?
+            .filter(|leg| leg.id == session.binding_id)
+            .ok_or_else(missing)?;
+        let owner = establishment
+            .saved_writer(id, &leg, WriterRead::Current)
+            .await?;
+        Ok(require_desktop_writer(id, owner)?)
+    }
+
     /// Wait for a hand-back or token restart. A superseded or retired request returns false.
     /// A binding write or relaunch failure belongs only to the request that attempted it.
     pub(crate) async fn relaunch_on_account(
@@ -392,12 +416,7 @@ impl ClaudeSessionRestarts {
     pub(super) fn spawn_account_relaunches(self: &Arc<Self>, session_id: SessionId) {
         let restarts = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(next) = restarts
-                .after_settlement(session_id, |table, standing| {
-                    restarts.reserve_account_move(table, session_id, standing)
-                })
-                .await
-            {
+            while let Some(next) = restarts.next_account_move(session_id).await {
                 let asked = next.asked;
                 let landed = restarts
                     .relaunch_now_on_account(
@@ -411,6 +430,44 @@ impl ClaudeSessionRestarts {
                 answer_account_landing(asked.landed, asked.joined, landed);
             }
         });
+    }
+
+    // Inspect the live writer outside the restart table. Only reserve the very
+    // process checked. A build restart or a newer launch has to be read again.
+    async fn next_account_move(&self, session_id: SessionId) -> Option<ClaudeAccountRelaunch<'_>> {
+        loop {
+            let checked = self
+                .after_settlement(session_id, |table, standing| {
+                    if table.pending_account_moves.get(&session_id)?.next.is_none() {
+                        table.pending_account_moves.remove(&session_id);
+                        return None;
+                    }
+                    Some(standing)
+                })
+                .await?;
+            let permit = match &checked {
+                ClaudeSessionStanding::Live(live) => self.check_live_writer(live).await,
+                _ => Ok(()),
+            };
+            let mut table = lock(&self.table);
+            let standing = self.standing_in(&table, session_id);
+            match (&standing, &checked) {
+                (ClaudeSessionStanding::Live(now), ClaudeSessionStanding::Live(before))
+                    if Arc::ptr_eq(now, before) =>
+                {
+                    if let Err(error) = permit {
+                        let asked = table.pending_account_moves.remove(&session_id)?.next?;
+                        answer_account_landing(asked.landed, asked.joined, Err(error));
+                        return None;
+                    }
+                }
+                (ClaudeSessionStanding::Live(_) | ClaudeSessionStanding::Settling(_), _) => {
+                    continue;
+                }
+                _ => {}
+            }
+            return self.reserve_account_move(&mut table, session_id, standing);
+        }
     }
 
     // Validate ownership under the same lock as maintenance, token replacement and turn release.

@@ -106,6 +106,11 @@ async fn ask_claude_move(
             // Its restart composes its start from the moved account, as does its next open. The
             // binding moves first, so a failure leaves the restart on its original payer.
             ClaudeSessionStanding::Held { ended, .. } => {
+                restarts.check_stored_move(&session).await?;
+                if !matches!(restarts.standing(session.session_id), ClaudeSessionStanding::Held { ended: ref now, .. } if Arc::ptr_eq(now, &ended))
+                {
+                    continue;
+                }
                 let previous = ended.admitted_provider_account_id();
                 let is_moved = move_held_binding(&*legs.bindings, &session, &previous, &to, || {
                     restarts.move_held_account(&ended, to.clone())
@@ -123,6 +128,13 @@ async fn ask_claude_move(
                 settled.wait().await;
             }
             ClaudeSessionStanding::Down => {
+                restarts.check_stored_move(&session).await?;
+                if !matches!(
+                    restarts.standing(session.session_id),
+                    ClaudeSessionStanding::Down
+                ) {
+                    continue;
+                }
                 let previous = move_binding(&*legs.bindings, &session, &to).await?;
                 return Ok(ClaudeMoveAsked::Landed(SessionAccountMove::unobserved(
                     session.session_id,

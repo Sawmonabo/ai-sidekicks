@@ -25,6 +25,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_provider::driver::error_causes::{ProviderAxis, ProviderAxisInvalid};
 use sidekicks_provider::driver::session_control::{PermissionCheck, conversation_key};
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, write_output_speed};
 use sidekicks_queue::agent_switch::RunTarget;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, clear_pending_switch};
@@ -70,6 +71,30 @@ pub(super) struct SwitchLanding {
 }
 
 impl ProviderSwitches {
+    // A provider move may leave one native conversation to resume another.
+    // Check the actual leg of this agent on each side of the switch.
+    pub(super) async fn check_source_writer(
+        &self,
+        row: &AgentRow,
+    ) -> Result<(), ProviderSwitchError> {
+        if row.ancestry.is_empty()
+            && let Some(source) = read_agent_leg(
+                &self.pool,
+                &*self.read_damaged_from_sequence,
+                row.session_id,
+                row.agent_id,
+                row.binding.provider_name.clone(),
+            )
+            .await?
+        {
+            self.providers
+                .lookup(&source.provider_name)?
+                .require_leg_writer(row.session_id, &source, WriterRead::Current)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Resolves the payer before reading the destination catalog.
     pub(super) async fn switch_landing(
         &self,
@@ -87,6 +112,17 @@ impl ProviderSwitches {
                 error
             }
         })?;
+        if row.binding.provider_name != to.provider_name {
+            self.check_source_writer(row).await?;
+        }
+        if row.ancestry.is_empty()
+            && let Some(destination) = &leg
+        {
+            self.providers
+                .lookup(&destination.provider_name)?
+                .require_leg_writer(row.session_id, destination, WriterRead::Current)
+                .await?;
+        }
         Ok(SwitchLanding {
             conversation: leg
                 .as_ref()

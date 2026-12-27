@@ -214,6 +214,7 @@ impl ProviderSwitches {
                     },
                 });
             };
+            self.check_source_writer(&row).await?;
             self.writer
                 .write(vec![clear_pending_switch(&agent_id, &canceled)])
                 .await?;

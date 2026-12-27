@@ -13,6 +13,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, BuildAuthority, PlanVerdict, PlanVerdictAnswer,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::permission_level::SessionPermission;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -89,6 +90,12 @@ impl BuildPermission<'_> {
         holds_request: bool,
     ) -> Result<PlanVerdictAnswer, ProviderSessionError> {
         let session_id = *self.hold.key();
+        // A reply to an active provider request belongs to the existing turn.
+        if !holds_request {
+            self.sessions
+                .require_writer(session_id, WriterRead::Current)
+                .await?;
+        }
         self.sessions
             .verify_scope(session_id, self.target.as_ref())
             .await?;
@@ -147,6 +154,9 @@ impl BuildPermission<'_> {
             return Ok(None);
         }
         let session_id = *self.hold.key();
+        self.sessions
+            .require_writer(session_id, WriterRead::Current)
+            .await?;
         // A retry at Ask still belongs to the same attempted transition.
         let target = self.target.as_ref();
         let sequence = self

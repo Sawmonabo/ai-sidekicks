@@ -13,7 +13,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
 use sidekicks_provider::driver::session_control::SessionAccountPin;
-use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::driver_resolution::{
@@ -128,7 +128,8 @@ impl QueueAdmission {
         } = route;
         if let Some(target) = &leg {
             self.deps
-                .provider_sessions
+                .providers
+                .lookup(&target.provider_name)?
                 .require_leg_writer(session_id, target, WriterRead::Current)
                 .await?;
         }
@@ -159,11 +160,12 @@ impl QueueAdmission {
     /// Check the committed session under the queue hold as well as the route
     /// selected earlier. No mutation or driver launch is performed.
     pub(crate) async fn require_writer(&self, session_id: SessionId) -> Result<(), QueueError> {
-        Ok(self
+        let writer = self
             .deps
             .provider_sessions
-            .require_writer(session_id, WriterRead::Current)
-            .await?)
+            .conversation_writer(session_id, WriterRead::Current)
+            .await?;
+        Ok(require_desktop_writer(session_id, writer)?)
     }
 
     /// No queue hold crosses a launch check or wait. A dispatched recovery

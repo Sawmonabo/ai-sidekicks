@@ -20,6 +20,7 @@ use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, AutoMemoryStore, InspectedSession, UpdateAutoMemoryParams,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use sidekicks_session::console_state::{auto_memory_change_statement, read_session_auto_memory};
 use sidekicks_session::conversations::read_session_conversations;
@@ -125,6 +126,9 @@ impl SessionInspector {
         let deps = &self.sessions.deps;
         self.require_press(session_id, &cancel)?;
         self.sessions.refuse_ended(session_id).await?;
+        self.sessions
+            .require_writer(session_id, WriterRead::Current)
+            .await?;
         let Inspection {
             provider,
             driver,
@@ -141,6 +145,9 @@ impl SessionInspector {
                         .map_or_else(Vec::new, |(_, conversations)| conversations),
                 )
             })
+            .await?;
+        self.sessions
+            .require_writer(session_id, WriterRead::Current)
             .await?;
         self.require_press(session_id, &cancel)?;
         let applied = driver

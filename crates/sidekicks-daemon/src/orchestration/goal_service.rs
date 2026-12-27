@@ -30,6 +30,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
 use sidekicks_queue::error::{QueueError, driver_failure_answer};
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -242,6 +243,12 @@ impl SessionGoals {
         {
             return Err(settings_changed());
         }
+        let current_leg = self.agent_leg(row).await?;
+        if is_lead && let Some(leg) = &current_leg {
+            driver
+                .require_leg_writer(row.session_id, leg, WriterRead::Current)
+                .await?;
+        }
         if let SessionGoalAction::PauseSelected { selected, .. } = &params.action {
             let original = match selected {
                 GoalConversation::Missing => None,
@@ -249,7 +256,7 @@ impl SessionGoals {
                 | GoalConversation::Stored(leg)
                 | GoalConversation::Independent(leg) => Some(leg.as_ref()),
             };
-            if self.agent_leg(row).await?.as_ref() != original
+            if current_leg.as_ref() != original
                 || original.is_some_and(|leg| {
                     row.binding
                         .provider_account_id
@@ -259,9 +266,7 @@ impl SessionGoals {
             {
                 return Err(settings_changed());
             }
-        } else if matches!(params.action, SessionGoalAction::Clear)
-            && self.agent_leg(row).await?.is_none()
-        {
+        } else if matches!(params.action, SessionGoalAction::Clear) && current_leg.is_none() {
             return Ok(DriverGoalResult::Applied {});
         }
         Ok(driver.run_session_goal(params).await?)

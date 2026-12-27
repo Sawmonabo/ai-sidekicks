@@ -231,6 +231,18 @@ pub trait TerminalSessionQueries {
         Box::pin(async { ConversationWriter::Available })
     }
 
+    /// Refuse a competing operation on this exact runtime binding. Only an
+    /// explicit launch may open the conversation's original execution place.
+    fn require_leg_writer<'read>(
+        &'read self,
+        session_id: SessionId,
+        binding: &'read RuntimeBinding,
+        read: WriterRead,
+    ) -> BoxFuture<'read, Result<(), DomainError>> {
+        let owner = self.conversation_writer(session_id, binding, read);
+        Box::pin(async move { require_desktop_writer(session_id, owner.await) })
+    }
+
     /// Asks once on a read-only copy. A failure to open the copy or run its turn fails the call.
     fn ask_terminal_session(
         &self,

@@ -370,6 +370,7 @@ impl RunQueue {
             .await?;
         let (driver, target) = reach.provider();
         let driver = Arc::clone(driver);
+        self.admission.require_writer(session_id).await?;
         let (fence, restart) = watch::channel(false);
         let rewind = target.rewind_params(
             session_id,
@@ -414,6 +415,7 @@ impl RunQueue {
         }
         // A cut the provider already made was made in place on the binding the session runs on.
         if provider_cut == ProviderCut::AlreadyMade {
+            self.admission.require_writer(session_id).await?;
             driver
                 .adopt_conversation_rewind(rewind)
                 .await

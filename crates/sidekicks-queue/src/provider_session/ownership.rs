@@ -4,7 +4,6 @@
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
-use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
@@ -36,19 +35,6 @@ impl ProviderSessions {
         read: WriterRead,
     ) -> Result<(), ProviderSessionError> {
         let writer = self.conversation_writer(session_id, read).await?;
-        Ok(require_desktop_writer(session_id, writer)?)
-    }
-
-    /// Verify the selected destination too when a move or wake uses a saved
-    /// conversation that may differ from the currently committed provider.
-    pub(crate) async fn require_leg_writer(
-        &self,
-        session_id: SessionId,
-        leg: &RuntimeBinding,
-        read: WriterRead,
-    ) -> Result<(), ProviderSessionError> {
-        let driver = self.deps.providers.lookup(&leg.provider_name)?;
-        let writer = driver.conversation_writer(session_id, leg, read).await;
         Ok(require_desktop_writer(session_id, writer)?)
     }
 }

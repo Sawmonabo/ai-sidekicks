@@ -68,7 +68,11 @@ impl TerminalSessionQueries for ClaudeDriver {
         read: WriterRead,
     ) -> BoxFuture<'read, ConversationWriter> {
         Box::pin(async move {
-            match self.saved_writer(session_id, binding, read).await {
+            match self
+                .establishment
+                .saved_writer(session_id, binding, read)
+                .await
+            {
                 Ok(writer) => writer,
                 Err(error) => {
                     tracing::warn!(%session_id, %error, "could not verify the conversation writer");
