@@ -43,7 +43,6 @@ use sidekicks_provider::mcp::elicitation_form::{
     compose_elicitation_result, is_supported_elicitation,
 };
 use sidekicks_provider::port::question::QuestionReply;
-use sidekicks_provider::spawn_environment::SpawnEnvironmentError;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -88,9 +87,6 @@ pub(crate) enum McpConnectionError {
         /// The header's name.
         name: String,
     },
-    /// The server's process environment could not be built.
-    #[error("the tool server's environment could not be built")]
-    Environment(#[from] SpawnEnvironmentError),
     /// The server did not complete the lifecycle's start.
     #[error("the tool server did not complete its start")]
     Initialize(#[source] Box<ClientInitializeError>),

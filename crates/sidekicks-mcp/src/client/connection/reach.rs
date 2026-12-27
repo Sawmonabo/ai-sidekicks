@@ -20,7 +20,7 @@ use sidekicks_std::output_tail::NO_OUTPUT;
 
 use super::{McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection};
 use crate::client::http::{McpRequestAuthorizer, NoAuthorization};
-use crate::client::stdio::{McpServerBaseEnvironment, McpStdioServer, process_output};
+use crate::client::stdio::{McpStdioServer, process_output};
 use crate::sign_in::service::SignInService;
 
 impl McpServerConnection {
@@ -59,7 +59,7 @@ impl McpServerConnection {
                     let connection = Self::start_stdio(
                         spawner,
                         server,
-                        McpServerBaseEnvironment::ProviderProcess(&process_environment),
+                        process_environment,
                         scope,
                         sandbox_profiles,
                     )

@@ -1,11 +1,9 @@
 //! A tool server the daemon starts as a child and talks to over its standard input and output.
 //!
-//! - It starts on the daemon's spawner thread, leading a process group of its own so a stop
-//!   reaches what it started too, prepared as every child of the daemon is, in the environment a
-//!   conversation's commands get, or a provider process's own, with the server's own values laid
-//!   over it, its program joined
-//!   onto its folder when it is a relative path and found along that environment's `PATH` when it
-//!   is a bare name.
+//! - The driver supplies the process environment. The server's own values override it.
+//!   Relative paths resolve against the server's folder and bare names use the resulting
+//!   `PATH`. The daemon starts the server in its own process group so a stop reaches
+//!   the server's children too.
 //! - Its error output goes to the service log line by line and into the bounded tail its exit
 //!   carries, so a server that dies during startup or later says why.
 //! - It closes as the protocol asks: its input closed, 2 s, `SIGTERM` to its group, 2 s, then a
@@ -38,10 +36,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
 use sidekicks_provider::driver::mcp_server::resources::{McpProgramSandbox, McpServerOpening};
 use sidekicks_provider::process_exit::compose_process_exit;
-use sidekicks_provider::spawn_environment::{
-    ProviderEnvironmentRequest, SpawnEnvironmentError, build_conversation_command_environment,
-    remove_environment_names,
-};
+use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_provider::wsl::{self, GuestCommand};
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use sidekicks_std::standard_error::write_error_line;
@@ -265,19 +260,6 @@ fn read_server_command() -> io::Result<std::process::Command> {
     Ok(command)
 }
 
-/// The environment a stdio server's own values are laid over.
-#[derive(Clone, Copy)]
-pub(crate) enum McpServerBaseEnvironment<'a> {
-    /// A conversation command's, built for the session.
-    #[expect(
-        dead_code,
-        reason = "the session's tool-server connection opener starts its servers in it"
-    )]
-    Conversation(&'a ProviderEnvironmentRequest<'a>),
-    /// A provider process's whole environment, which that provider starts its own servers in.
-    ProviderProcess(&'a [(String, String)]),
-}
-
 /// A running stdio server's process, waited on by a task of its own that takes each end asked of
 /// it and publishes how it ended. Dropped, the process is killed.
 pub(crate) struct StdioProcess {
@@ -286,15 +268,13 @@ pub(crate) struct StdioProcess {
 }
 
 impl McpServerConnection {
-    /// Starts `server` on `spawner`'s thread in `base` with the server's own values over it, and
-    /// opens a connection over its standard streams, its output teed into the raw copy. Fails when
-    /// the environment cannot be built, the process cannot start (`NotFound` for a program no
-    /// search finds), or the server does not complete its start in time or its first tools read;
-    /// past the spawn, the error carries the process's exit if it arrived before the deadline.
+    /// Starts the server with its own values over the provider's environment and opens
+    /// its standard streams. Fails if the process cannot start or misses the startup
+    /// or initial tools deadline. Includes the process exit when available.
     pub(crate) async fn start_stdio(
         spawner: &Spawner,
         server: McpStdioServer,
-        base: McpServerBaseEnvironment<'_>,
+        process_environment: Vec<(String, String)>,
         mut scope: McpConnectionScope,
         sandbox_profiles: Vec<serde_json::Value>,
     ) -> Result<Self, McpConnectionError> {
@@ -304,7 +284,6 @@ impl McpServerConnection {
         } else {
             PathRules::NATIVE
         };
-        let environment = compose_server_environment(base, &server.environment, rules)?;
         // A server can echo its entry's values in a failure, split over several writes.
         let redaction = RunRedaction::new(
             &server
@@ -324,7 +303,7 @@ impl McpServerConnection {
             )));
         }
         let server = McpStdioServer {
-            environment,
+            environment: compose_server_environment(process_environment, server.environment, rules),
             ..server
         };
         let opening = scope.opening.take();
@@ -536,28 +515,20 @@ fn find_server_program(server: &McpStdioServer) -> io::Result<PathBuf> {
         })
 }
 
-/// The server's environment: `base`, with every value starting with `()` left out, as a shell
-/// exports a function, then the server's own values over it.
+/// Drop exported shell functions before applying the server's own values.
 fn compose_server_environment(
-    base: McpServerBaseEnvironment<'_>,
-    server_environment: &[(String, String)],
+    mut environment: Vec<(String, String)>,
+    server_environment: Vec<(String, String)>,
     rules: PathRules,
-) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
-    let (mut environment, rules) = match base {
-        McpServerBaseEnvironment::Conversation(request) => (
-            build_conversation_command_environment(request)?,
-            request.session.rules,
-        ),
-        McpServerBaseEnvironment::ProviderProcess(environment) => (environment.to_vec(), rules),
-    };
+) -> Vec<(String, String)> {
     environment.retain(|(_, value)| !value.starts_with("()"));
     let server_names: Vec<&str> = server_environment
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
     remove_environment_names(&mut environment, &server_names, rules);
-    environment.extend(server_environment.iter().cloned());
-    Ok(environment)
+    environment.extend(server_environment);
+    environment
 }
 
 /// Waits on `child` until it ends, sending each end `asked` brings and killing it when `asked`

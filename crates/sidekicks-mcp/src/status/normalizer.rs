@@ -1,11 +1,7 @@
-//! The daemon's status producer of one session leg: each server name a driver reports is
-//! attributed to the binding the session's own set of tool servers sent under that name, else,
-//! through the attribution table, to the binding a session at the session's project root serves
-//! it from, or a session in no root from the provider's root-free bindings, then applied to the
-//! leg's status; a report whose name resolves to none is held, the newest per name,
-//! and applied when a replacement of the table resolves it; the leg's end retires that leg alone.
-//! Beside it, the daemon's own MCP sign-in state, which reads a server whose sign-in the daemon
-//! holds and lacks as `needsAuth`.
+//! Attribute server reports to the bindings on one session leg. A driver's reported
+//! bindings are authoritative. Until then, use the set sent to the session followed
+//! by the attribution table for its project or provider. Retain the newest unresolved
+//! report per name until the table changes or the leg ends.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,17 +36,6 @@ pub struct McpSessionAttribution {
     table: Arc<McpAttributionTable>,
     provider: ProviderId,
     root: Option<PlacedPath>,
-}
-
-/// The daemon's own sign-in state of the MCP servers it signs in to: a provider reports the sign-in
-/// of a server the daemon signed in for it as unknown, so the daemon's state decides `needsAuth`.
-#[expect(
-    dead_code,
-    reason = "the fronted route reads servers under the daemon's sign-ins"
-)]
-pub(crate) trait McpSignInStateReader: Send + Sync {
-    /// Whether the daemon holds `binding`'s sign-in and has none it can use.
-    fn lacks_sign_in(&self, binding: &McpServerBindingRef) -> bool;
 }
 
 // One leg's producer: its sink on the tracker, where its names are attributed, whether its leg
@@ -160,26 +145,6 @@ pub fn open_mcp_leg_status_producer(
     })
 }
 
-/// `reading` of the server `binding` serves as the daemon's sign-in state reads it: an observed
-/// status reads `needsAuth` where the daemon holds the server's sign-in and lacks it; a switch-off
-/// stands.
-#[expect(
-    dead_code,
-    reason = "the fronted route reads servers under the daemon's sign-ins"
-)]
-pub(crate) fn read_under_sign_in_state(
-    reading: McpServerReading,
-    binding: &McpServerBindingRef,
-    sign_ins: &dyn McpSignInStateReader,
-) -> McpServerReading {
-    match reading {
-        McpServerReading::Observed(_) if sign_ins.lacks_sign_in(binding) => {
-            McpServerReading::Observed(McpServerStatus::NeedsAuth)
-        }
-        McpServerReading::Observed(_) | McpServerReading::SwitchedOff => reading,
-    }
-}
-
 impl McpLegStatusProducer {
     fn switched_off(&self, binding: &McpServerBindingRef) {
         self.sink.observe(
@@ -206,8 +171,7 @@ impl McpLegStatusProducer {
         }
     }
 
-    // The binding `server_name` resolves to: the one the session sent under that name, else the
-    // table's at the session's root.
+    // Once the driver identifies its loaded servers, a missing name stays unresolved.
     fn resolve(&self, server_name: &McpServerName) -> Option<McpServerBindingRef> {
         let McpSessionAttribution {
             sent,
