@@ -1,5 +1,6 @@
 import { workflowExpressionBindings } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useEffect, useMemo, useState } from "react";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useWorkflowQuery } from "../../hooks/useWorkflowQuery.js";
@@ -95,7 +96,13 @@ export function ExpressionPreview({
           <small>{state.value.reason}</small>
         ))}
       {state.kind === "failed" && (
-        <small role="alert">{refusedActWords("preview the expression", state.refusal)}</small>
+        <small className="meridian-workflow-field-failure">
+          <AnnouncedLine
+            element="span"
+            words={refusedActWords("preview the expression", state.refusal)}
+            politeness="assertive"
+          />
+        </small>
       )}
     </div>
   );

@@ -1,5 +1,6 @@
 import { Activity, lazy, Suspense, useCallback, useContext, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
@@ -181,8 +182,12 @@ function AnsweredWorkflowsScreen(props: {
         definitionCount={screen.definitions?.length}
         runCount={runCountState.kind === "loaded" ? runCountState.value : undefined}
       >
-        {route === missingRoute && <p role="status">That workflow is not here.</p>}
-        {files.failure !== undefined && <p role="alert">{files.failure}</p>}
+        {route === missingRoute && (
+          <AnnouncedLine element="p" words="That workflow is not here" politeness="polite" />
+        )}
+        {files.failure !== undefined && (
+          <AnnouncedLine element="p" words={files.failure} politeness="assertive" />
+        )}
         {heldFailure !== undefined && (
           <div className="meridian-workflow-line">
             <strong>{heldFailure.name}</strong>

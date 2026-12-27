@@ -1,5 +1,6 @@
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
@@ -48,6 +49,7 @@ export function KeptValues({
     return (
       <CatalogFailure
         words={refusedActWords("load kept values", state.refusal)}
+        attempt={state.refusal}
         retry={state.retryStanding === "spent" ? list.retry : undefined}
       />
     );
@@ -80,16 +82,25 @@ export function KeptValues({
             label="Clear kept values"
             title="Clear these values for every version?"
             open={confirming}
-            onOpenChange={confirm}
+            onOpenChange={(open) => {
+              if (clear.state.kind === "sending") return;
+              if (!open) clear.reset();
+              confirm(open);
+            }}
           >
             <p>{values.map((row) => row.name).join(", ")}</p>
             {clear.state.kind === "refused" && (
-              <small role="alert">
-                {refusedActWords("clear kept values", clear.state.refusal)}
+              <small className="meridian-workflow-field-failure">
+                <AnnouncedLine
+                  element="span"
+                  words={refusedActWords("clear kept values", clear.state.refusal)}
+                  politeness="assertive"
+                  attempt={clear.state.refusal}
+                />
               </small>
             )}
             <div className="meridian-workflow-line">
-              <Popover.Close>Cancel</Popover.Close>
+              <Popover.Close disabled={clear.state.kind === "sending"}>Cancel</Popover.Close>
               <ActionButton
                 disabled={clear.state.kind === "sending"}
                 onClick={() => {

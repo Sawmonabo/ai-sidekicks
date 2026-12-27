@@ -235,6 +235,7 @@ export function AgentField(props: {
       {registry.state.status === "failed" && (
         <CatalogFailure
           words={refusedActWords("load sidekicks", registry.state.refusal)}
+          attempt={registry.state.refusal}
           retry={registry.state.retryStanding === "spent" ? registry.readAgain : undefined}
         />
       )}

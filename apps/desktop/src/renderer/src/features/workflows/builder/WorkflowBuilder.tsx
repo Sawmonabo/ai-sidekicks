@@ -97,6 +97,7 @@ export function WorkflowBuilder(
       return (
         <CatalogFailure
           words={refusedActWords("open workflow", query.state.refusal)}
+          attempt={query.state.refusal}
           retry={query.retry}
         />
       );
@@ -105,6 +106,7 @@ export function WorkflowBuilder(
     return (
       <CatalogFailure
         words={refusedActWords("open this version", pinned.read.refusal)}
+        attempt={pinned.read.refusal}
         retry={pinned.readAgain}
       />
     );

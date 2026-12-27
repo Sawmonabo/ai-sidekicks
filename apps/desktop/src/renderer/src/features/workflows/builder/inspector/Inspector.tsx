@@ -1,4 +1,6 @@
 import { useMemo, useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import type {
   WorkflowNodeOnError,
   WorkflowTriggerNode,
@@ -130,7 +132,14 @@ export function Inspector(props: Inspection): React.JSX.Element {
         />
       </>
     ) : (
-      <p role="alert">This node is unavailable.</p>
+      <StandingContent>
+        <AnnouncedLine
+          element="p"
+          className="meridian-workflow-field-failure"
+          words="This node is unavailable"
+          politeness="assertive"
+        />
+      </StandingContent>
     );
   const showExecution = run !== undefined && tab !== "Parameters" && tab !== "Settings";
   const nowMs = useRunTimesNow({

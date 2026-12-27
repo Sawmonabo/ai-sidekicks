@@ -1,5 +1,5 @@
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { useId, useState } from "react";
 import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { useKindList } from "../hooks/useKindList.js";
@@ -12,7 +12,6 @@ import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/defi
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import { PackageWarnings } from "../components/PackageWarnings.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -80,10 +79,11 @@ export function RunNow(props: StartProps): React.JSX.Element {
           start={start}
         />
       ) : query.state.kind === "failed" ? (
-        <div role="alert">
-          {refusedActWords("load workflow", query.state.refusal)}
-          <TryAgainButton onPress={query.retry} />
-        </div>
+        <WorkflowRefusal
+          action="load workflow"
+          refusal={query.state.refusal}
+          onTryAgain={query.retry}
+        />
       ) : (
         <LoadingNotice title="Loading…" clock={clock} />
       )}
@@ -135,11 +135,7 @@ function LibraryRunForm(
       />
     );
   if (checks.state === "failed")
-    return (
-      <span role="alert">
-        Couldn’t load workflow checks <TryAgainButton onPress={checks.loadAgain} />
-      </span>
-    );
+    return <CatalogFailure words="Couldn’t load workflow checks" retry={checks.loadAgain} />;
   if (catalog.state.kind !== "loaded" || checks.state !== "ready")
     return <LoadingNotice title="Loading…" clock={clock} />;
   const { trigger } = props.definition.document;

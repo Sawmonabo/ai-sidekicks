@@ -1,4 +1,6 @@
 import { useId, useRef, useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { visibleParameter, type VisibleParameter } from "../parameters.js";
 import type {
@@ -154,6 +156,7 @@ function Parameter({
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
   const controlId = useId();
+  const failureId = useId();
   const [fixed, setFixed] = useState<unknown>();
   const focusExpression = useRef(false);
   const [source, setSource] = useState<{ raw: string; parsed: unknown }>();
@@ -261,6 +264,8 @@ function Parameter({
       return (
         <textarea
           aria-label={label}
+          aria-invalid={invalid !== undefined}
+          aria-describedby={invalid !== undefined ? failureId : undefined}
           className="meridian-workflow-code"
           placeholder={field.help}
           value={
@@ -371,7 +376,18 @@ function Parameter({
       </div>
       {control()}
       {field.help !== undefined && <small>{field.help}</small>}
-      {invalid !== undefined && <small role="alert">Enter valid JSON.</small>}
+      <StandingContent>
+        {invalid !== undefined && (
+          <small className="meridian-workflow-field-failure">
+            <AnnouncedLine
+              id={failureId}
+              element="span"
+              words="Enter valid JSON"
+              politeness="assertive"
+            />
+          </small>
+        )}
+      </StandingContent>
     </div>
   );
 }

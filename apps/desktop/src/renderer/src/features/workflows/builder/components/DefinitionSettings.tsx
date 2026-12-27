@@ -1,4 +1,5 @@
 import { EnabledSwitch } from "../../definitions/components/EnabledSwitch.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useId, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
@@ -190,8 +191,13 @@ export function DefinitionSettings(props: {
       />
       {[level, browser, provider, changeTags].map(({ state }, index) =>
         state.kind === "refused" ? (
-          <small role="alert" key={index}>
-            {refusedActWords("save this setting", state.refusal)}
+          <small key={index}>
+            <AnnouncedLine
+              element="span"
+              words={refusedActWords("save this setting", state.refusal)}
+              attempt={state.refusal}
+              politeness="assertive"
+            />
           </small>
         ) : null,
       )}

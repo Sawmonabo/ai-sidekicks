@@ -1,10 +1,10 @@
-import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useEffect, useMemo, useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { WorkflowItem } from "@ai-sidekicks/contracts/workflow/definition/item";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { WorkflowRefusal } from "../../components/WorkflowRefusal.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { itemCountWords } from "../../words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -72,7 +72,8 @@ function PinEditor({
   source,
 }: DataProps & { readonly source: string }): React.JSX.Element {
   const { editing, node } = inspection;
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{ words: string }>();
+  const failureId = useId();
   const path = pinDraftPath(node.id);
   function save(): void {
     try {
@@ -81,11 +82,12 @@ function PinEditor({
         if (applied) editing.holdInput(path, undefined, source);
       });
     } catch (error: unknown) {
-      setFailure(
-        error instanceof Error && !(error instanceof SyntaxError)
-          ? error.message
-          : "Enter valid JSON.",
-      );
+      setFailure({
+        words:
+          error instanceof Error && !(error instanceof SyntaxError)
+            ? error.message
+            : "Enter valid JSON",
+      });
     }
   }
   return (
@@ -93,13 +95,25 @@ function PinEditor({
       <textarea
         className="meridian-workflow-code"
         aria-label="Edit test data"
+        aria-invalid={failure !== undefined}
+        aria-describedby={failure !== undefined ? failureId : undefined}
         value={source}
         onChange={(event) => {
           editing.holdInput(path, event.target.value);
           setFailure(undefined);
         }}
       />
-      {failure !== undefined && <small role="alert">{failure}</small>}
+      {failure !== undefined && (
+        <small className="meridian-workflow-field-failure">
+          <AnnouncedLine
+            id={failureId}
+            element="span"
+            words={failure.words}
+            attempt={failure}
+            politeness="assertive"
+          />
+        </small>
+      )}
       {!canPin && <small>This node can’t use pinned data.</small>}
       <div className="meridian-workflow-line">
         <ActionButton disabled={editing.saving} onClick={() => editing.holdInput(path, undefined)}>
@@ -134,10 +148,7 @@ function Recorded(props: DataProps & { readonly step: WorkflowStep }): React.JSX
   if (read.kind === "reading") return <LoadingNotice title="Loading…" clock={clock} />;
   if (read.kind === "failed")
     return (
-      <div role="alert">
-        {refusedActWords("read step data", read.refusal)}
-        <TryAgainButton onPress={readAgain} />
-      </div>
+      <WorkflowRefusal action="read step data" refusal={read.refusal} onTryAgain={readAgain} />
     );
   return <Items {...props} items={read.items} pinned={false} />;
 }

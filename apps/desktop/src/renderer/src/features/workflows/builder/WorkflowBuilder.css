@@ -483,6 +483,6 @@
 }
 .meridian-workflow-validation strong,
 .meridian-workflow-webhook .meridian-workflow-webhook__failure,
-.meridian-workflow-fields [role="alert"] {
+.meridian-workflow-fields .meridian-workflow-field-failure {
   color: var(--meridian-red-text);
 }
