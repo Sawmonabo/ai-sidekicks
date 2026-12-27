@@ -16,6 +16,7 @@ import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenu
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { accountIdentity } from "#renderer/lib/provider-accounts/listing.js";
+import { nativeModelId } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
@@ -67,7 +68,7 @@ export function FreshSessionButton(props: FreshSessionButtonProps): React.JSX.El
           binding?.providerName,
           binding?.modelId,
           binding?.largerWindow,
-          model?.id,
+          model && nativeModelId(model),
         ]),
       },
     ];
@@ -258,7 +259,9 @@ function DestinationChoice({
     );
   }
   const label =
-    resolved && resolved.modelId !== model?.id ? resolved.modelId : (model?.name ?? "…");
+    resolved && (!model || resolved.modelId !== nativeModelId(model))
+      ? resolved.modelId
+      : (model?.name ?? "…");
   return (
     <Menu.Item
       className="meridian-lead-controls__choice"

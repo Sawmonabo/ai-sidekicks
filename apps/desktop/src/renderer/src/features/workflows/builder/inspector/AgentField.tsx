@@ -22,6 +22,7 @@ import {
   modelKeyOf,
   modelLabel,
   modelsFor,
+  nativeModelId,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
@@ -115,7 +116,7 @@ export function AgentField(props: {
     ? modelForBinding(
         catalog,
         provider,
-        typeof modelId === "string" ? modelId : inherited?.id,
+        typeof modelId === "string" ? modelId : inherited && nativeModelId(inherited),
         typeof windowSize === "number" ? windowSize : undefined,
       )
     : inherited;
@@ -296,7 +297,7 @@ export function AgentField(props: {
                   if (row === undefined || row === model) return;
                   const larger = row.largerWindow ? row.contextWindow : undefined;
                   bind({
-                    modelId: row === inherited ? undefined : row.id,
+                    modelId: row === inherited ? undefined : nativeModelId(row),
                     largerWindow:
                       row === inherited
                         ? undefined
@@ -368,7 +369,7 @@ export function AgentField(props: {
                 request={{
                   provider,
                   providerAccountId: payer.accountId,
-                  modelId: model.id,
+                  modelId: nativeModelId(model),
                   ...(model.largerWindow && model.contextWindow !== undefined
                     ? { largerWindow: model.contextWindow }
                     : {}),

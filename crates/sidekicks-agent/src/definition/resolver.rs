@@ -97,9 +97,9 @@ pub(super) async fn resolve_binding(
     // A new agent must explicitly select a known larger window. A model with
     // its own larger ID but no reported token count can only be selected by ID.
     let larger = larger_window.is_some();
-    if model_for_binding(&models, model_id.as_str(), larger)
-        .is_none_or(|row| row.larger_window && !larger && row.context_window.is_some())
-    {
+    let Some(model) = model_for_binding(&models, model_id.as_str(), larger)
+        .filter(|row| !row.larger_window || larger || row.context_window.is_none())
+    else {
         return Err(AgentResolutionError::Refused(
             WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
                 definition_id,
@@ -107,7 +107,8 @@ pub(super) async fn resolve_binding(
                 model_id: Some(model_id),
             },
         ));
-    }
+    };
+    let model_id = model.native_id().clone();
     // Only a run can choose speed or session options. Check those choices against
     // the same provider and model as the rest of this binding.
     if let Some(Some(speed)) = &request.output_speed {

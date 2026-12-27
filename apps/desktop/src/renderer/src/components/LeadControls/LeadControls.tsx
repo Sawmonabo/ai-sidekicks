@@ -50,6 +50,7 @@ import {
   modelForBinding,
   modelKeyOf,
   modelLabel,
+  nativeModelId,
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -544,7 +545,7 @@ function modelChoice(props: LeadControlsProps, providerName: ProviderId, row: Pr
     row.contextWindow ?? (isCurrent && row.largerWindow ? props.largerWindow : undefined);
   const target = {
     providerName,
-    modelId: row.effortToggle?.model ?? row.id,
+    modelId: nativeModelId(row),
     ...(row.largerWindow && contextWindow !== undefined ? { largerWindow: contextWindow } : {}),
   };
   return {

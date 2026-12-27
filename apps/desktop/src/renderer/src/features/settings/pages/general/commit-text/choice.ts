@@ -5,7 +5,11 @@ import type {
   PreferenceChoiceEntry,
   PreferenceChoiceOption,
 } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
-import { modelKeyOf, modelLabel } from "#renderer/lib/provider-binding/driver-catalog.js";
+import {
+  modelKeyOf,
+  modelLabel,
+  nativeModelId,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { ProviderModelList } from "../hooks/useProviderModelList.js";
 
 /** `Automatic`, the first entry, which `null` stands for. */
@@ -32,7 +36,11 @@ export function commitTextModelChoiceOf(
   const value =
     chosen === null
       ? AUTOMATIC_OPTION.value
-      : modelKeyOf(chosen.provider, chosen.modelId, chosen.largerWindow);
+      : modelKeyOf(
+          chosen.provider,
+          modelList.selectedPickerId ?? chosen.modelId,
+          chosen.largerWindow,
+        );
   const entries: PreferenceChoiceEntry[] = [AUTOMATIC_OPTION];
   for (const report of modelList.reading?.models.providers ?? []) {
     if (!report.models?.length) {
@@ -40,9 +48,12 @@ export function commitTextModelChoiceOf(
     }
     const provider = report.providerName;
     const options = report.models.map((model) => {
-      const { id: modelId, largerWindow } = model;
-      const optionValue = modelKeyOf(provider, modelId, largerWindow);
-      choiceByValue.set(optionValue, { provider, modelId, largerWindow });
+      const optionValue = modelKeyOf(provider, model.id, model.largerWindow);
+      choiceByValue.set(optionValue, {
+        provider,
+        modelId: nativeModelId(model),
+        largerWindow: model.largerWindow,
+      });
       return { value: optionValue, label: modelLabel(model) };
     });
     entries.push({ label: providerNameOf(provider), options });

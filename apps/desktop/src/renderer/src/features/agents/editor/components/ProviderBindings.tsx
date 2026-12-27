@@ -12,6 +12,7 @@ import {
   modelKeyOf,
   modelLabel,
   modelsFor,
+  nativeModelId,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -266,7 +267,7 @@ export function BindingAxes({
             if (model === undefined || (!inherited && model === current)) return;
             change({
               ...rest,
-              modelId: model.id,
+              modelId: nativeModelId(model),
               ...(model.largerWindow && model.contextWindow !== undefined
                 ? { largerWindow: model.contextWindow }
                 : {}),

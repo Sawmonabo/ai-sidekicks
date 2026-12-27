@@ -80,6 +80,11 @@ export function modelForBinding(
   return findProviderModelRow(rows, modelId, true);
 }
 
+/** The provider accepts the native model name even when the picker uses a different id. */
+export function nativeModelId(row: ProviderModel): string {
+  return row.effortToggle?.model ?? row.id;
+}
+
 /** A key stable across reordered reports and distinct for both windows of the same model. */
 export function modelKeyOf(provider: ProviderId, modelId: string, largerWindow: boolean): string {
   return JSON.stringify([provider, modelId, largerWindow]);

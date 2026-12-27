@@ -17,6 +17,8 @@ export interface ProviderModelList {
   readonly reading: DriverCatalogReading | undefined;
   readonly hasSettled: boolean;
   readonly heldLabel: string | undefined;
+  /** The row selected by the saved model name, when it is still listed. */
+  readonly selectedPickerId?: string;
 }
 
 /** Read every installed provider's models while General is mounted. Retain only the chosen label. */
@@ -42,5 +44,6 @@ export function useProviderModelList(
     reading,
     hasSettled: state.kind !== "not-loaded",
     heldLabel: useModelLabel(key, label),
+    ...(row === undefined ? {} : { selectedPickerId: row.id }),
   };
 }
