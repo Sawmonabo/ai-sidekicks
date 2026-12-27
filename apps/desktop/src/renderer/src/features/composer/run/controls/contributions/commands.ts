@@ -19,7 +19,7 @@ import type {
   RunControlDispatchState,
 } from "../hooks/useRunControlDispatch.js";
 
-/** The owner these rows are contributed under. One live at a time. */
+/** The lead's command owner. The selected child contributes its rows separately. */
 export const RUN_CONTROL_COMMAND_OWNER = "run-controls";
 
 /** What a contributed row says: the control's own words, for the run it was offered by. */
@@ -45,6 +45,8 @@ export interface RunControlCommandInput {
   readonly locked?: boolean;
   /** The one dispatcher and its in-flight latch. */
   readonly dispatchState: RunControlDispatchState;
+  /** The child view supplies the exact helper handle or independent run it controls. */
+  readonly admitChild?: (act: PaletteRunControl) => RunControlAdmission;
   /** Inline buttons own a local line. The palette takes its refusal through the command sink. */
   readonly beginFeedback?: () => (failure: string) => void;
 }
@@ -74,7 +76,7 @@ export async function dispatchRunControlCommand(
   row: RunControlCommandRow,
   input: RunControlCommandInput,
 ): Promise<void> {
-  const { run, dispatchState } = input;
+  const { run, dispatchState, admitChild } = input;
   if (
     run === undefined ||
     run.runId !== row.runId ||
@@ -82,33 +84,19 @@ export async function dispatchRunControlCommand(
   ) {
     return;
   }
-  // Bound to a `const` because a property access re-widens to the whole union across a
-  // function boundary, which would break the exhaustive tail.
   const control = row.control;
-  const target = {
-    runId: run.runId,
-    expectedRunVersion: dispatchState.dispatcher.comparandFor(run.runId, run.runVersion),
-  };
-  const admission = dispatchState.dispatch({ runId: run.runId }, control, (dispatcher) => {
-    switch (control) {
-      case "pause":
-        return dispatcher.pause(target);
-      case "resume":
-        return dispatcher.resume(target);
-      case "interrupt":
-        return dispatcher.interrupt(target);
-      default: {
-        const unreachable: never = control;
-        throw new Error(`unhandled run control ${String(unreachable)}`);
-      }
-    }
-  });
+  const admission = admitChild ? admitChild(control) : admitRunControl(dispatchState, run, control);
   const report = admission.admitted ? input.beginFeedback?.() : undefined;
   try {
     await settleRunControl(admission, control);
   } catch (error) {
     if (!report) throw error;
-    report(refusedActWords(control, coerceToRefusal(error, "run-control")));
+    report(
+      refusedActWords(
+        control,
+        coerceToRefusal(error, admitChild ? "child-control" : "run-control"),
+      ),
+    );
   }
 }
 
@@ -128,4 +116,31 @@ export async function settleRunControl(
     if (control === "interrupt" && deliverFirst === undefined && isMissingRun(error)) return;
     throw error;
   }
+}
+
+/** A lead and an independent child each dispatch against their own run and version. */
+export function admitRunControl(
+  dispatchState: RunControlDispatchState,
+  run: RunControlCommandRun,
+  control: PaletteRunControl,
+  deliverFirst?: string,
+): RunControlAdmission {
+  const target = {
+    runId: run.runId,
+    expectedRunVersion: dispatchState.dispatcher.comparandFor(run.runId, run.runVersion),
+  };
+  return dispatchState.dispatch({ runId: run.runId }, control, (dispatcher) => {
+    switch (control) {
+      case "pause":
+        return dispatcher.pause(target);
+      case "resume":
+        return dispatcher.resume(target);
+      case "interrupt":
+        return dispatcher.interrupt(target, deliverFirst === undefined ? {} : { deliverFirst });
+      default: {
+        const unreachable: never = control;
+        throw new Error(`unhandled run control ${String(unreachable)}`);
+      }
+    }
+  });
 }

@@ -5,6 +5,7 @@
 // comparand most of all, is read at invoke time through a ref.
 
 import { captureCommandResult } from "#renderer/registries/commands/refusal.js";
+import { readCommandSource } from "#renderer/registries/commands/command-window.js";
 import { INTERRUPT_BINDING_ID } from "#renderer/registries/keybindings/local.js";
 import { useMemo } from "react";
 
@@ -42,7 +43,8 @@ export function useRunControlCommands(input: RunControlCommandInput): (() => voi
     [signature, inputRef],
   );
 
-  useRegisterCommands(RUN_CONTROL_COMMAND_OWNER, commands);
+  const owner = input.admitChild ? "child-run-controls" : RUN_CONTROL_COMMAND_OWNER;
+  useRegisterCommands(owner, commands);
   const interrupt = commands[rows.findIndex((row) => row.control === "interrupt")];
   if (!interrupt) return undefined;
   return () => {
@@ -68,6 +70,11 @@ function buildRunControlCommand(
     // Nothing narrower: a fact that changes with every event does not belong in a vocabulary
     // recomputed per route.
     when: WHEN_SESSION_ACTIVE,
+    get isUnavailable() {
+      const child =
+        readCommandSource()?.closest<HTMLElement>("[data-child-run-id]")?.dataset.childRunId;
+      return inputRef.current.admitChild ? child !== row.runId : child !== undefined;
+    },
     keywords: [RUN_CONTROL_PRESENTATION[row.control].label],
     run: async () => {
       await dispatchRunControlCommand(row, inputRef.current);

@@ -118,6 +118,7 @@ export function ChildRunView(props: {
     <div
       ref={root}
       className="meridian-child-view"
+      data-child-run-id={childRunId}
       tabIndex={-1}
       onFocusCapture={() => setFocused(true)}
       onBlurCapture={(event) => {

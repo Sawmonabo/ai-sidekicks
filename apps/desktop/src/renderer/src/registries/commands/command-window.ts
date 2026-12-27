@@ -23,9 +23,26 @@ export function readCommandWindow(): Document | undefined {
   return commandWindows.current?.readDocument();
 }
 
+/** Resolve and invoke commands from the same element across a palette focus transfer. */
+export function withCommandSource<T>(element: Element | null, action: () => T): T {
+  const release = commandSources.publish(element);
+  try {
+    return action();
+  } finally {
+    release();
+  }
+}
+
+/** The palette opener, or the focused control when invoked directly. */
+export function readCommandSource(): Element | null | undefined {
+  const opener = commandSources.current;
+  return opener === undefined ? readCommandWindow()?.activeElement : opener;
+}
+
 interface CommandWindow {
   readonly readDocument: () => Document | undefined;
   readonly subscribe: ((listener: () => void) => Unsubscribe) | undefined;
 }
 
 const commandWindows = new PublishedValue<CommandWindow>();
+const commandSources = new PublishedValue<Element | null>();

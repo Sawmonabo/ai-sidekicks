@@ -5,6 +5,7 @@ import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import {
   followCommandWindow,
   readCommandWindow,
+  withCommandSource,
 } from "#renderer/registries/commands/command-window.js";
 import { terminalTargets } from "#renderer/registries/commands/terminal.js";
 import type { CommandDefinition, CommandFolder } from "#renderer/registries/commands/definition.js";
@@ -52,7 +53,9 @@ export function capturePaletteScope(
     hadModal: frameStore?.getState().isModalDialogOpen,
   };
   const element = opener.isCurrent() ? opener.element : null;
-  const withSource = element ? opener.withSource : terminalTargets.capture(null);
+  const withTerminal = element ? opener.withSource : terminalTargets.capture(null);
+  const withSource = <T>(action: () => T): T =>
+    withCommandSource(element, () => withTerminal(action));
   const commands = withSource(() => registry.commandsFor(context));
   const search = registry.paletteSearch(commands);
   const targets = new Map<NonNullable<CommandDefinition["target"]>, string | undefined>();

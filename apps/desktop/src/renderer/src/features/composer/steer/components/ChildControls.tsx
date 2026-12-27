@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo } from "react";
+import { useContext, useLayoutEffect, useMemo } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -10,8 +10,6 @@ import { readWireString } from "#renderer/lib/wire/strings.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
-import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ChildConversationProps } from "#renderer/registries/transcript/child.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -24,12 +22,23 @@ import { useCanMoveHelpers } from "../../hooks/useMoveToBackground.js";
 import { steerDraftKey } from "../../draft-line/draft-key.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
-import { offeredRunControls, type PaletteRunControl } from "../../run/controls/gating.js";
+import type { PaletteRunControl } from "../../run/controls/gating.js";
+import { inFlightKeyFor } from "../../run/controls/keys.js";
 import { runControlCallsOver } from "../../run/controls/hooks/useLeadRunControls.js";
 import { useInterruptKeybinding } from "../../run/controls/hooks/useInterruptKeybinding.js";
-import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
+import { useRunControlCommands } from "../../run/controls/hooks/useRunControlCommands.js";
+import {
+  useRunControlDispatch,
+  type RunControlAdmission,
+} from "../../run/controls/hooks/useRunControlDispatch.js";
 import { useRunControlFeedback } from "../../run/controls/hooks/useRunControlFeedback.js";
-import { settleRunControl } from "../../run/controls/contributions/commands.js";
+import {
+  admitRunControl,
+  dispatchRunControlCommand,
+  runControlCommandRows,
+  settleRunControl,
+  type RunControlCommandRow,
+} from "../../run/controls/contributions/commands.js";
 import { checkPauseOutcome } from "../../run/controls/services/dispatch.js";
 import { SteerBox } from "./SteerBox.js";
 
@@ -41,8 +50,10 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const body = useSessionPartition(sessionStore, "run")[child.childRunId]?.body;
   const clock = useClock();
   const calls = useMemo(() => runControlCallsOver(bridge), [bridge]);
-  const { dispatcher, dispatch } = useRunControlDispatch(bridge, calls);
-  const controls = offeredRunControls(child.state);
+  const dispatchState = useRunControlDispatch(bridge, calls);
+  const { dispatcher, dispatch } = dispatchState;
+  const run = { runId: child.childRunId, state: child.state, runVersion: child.runVersion };
+  const controls = runControlCommandRows(run);
   const { failure, beginFeedback } = useRunControlFeedback(
     sessionStore,
     controls.length > 0 ? child.childRunId : undefined,
@@ -62,61 +73,43 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
       moveHelper?.(child.childRunId, target);
     });
   }, [child, moveHelper, isFocused, isCommandTarget, isWindowFocused, canMoveHelpers]);
-  const control = useCallback(
-    async (act: PaletteRunControl, deliverFirst?: string): Promise<void> => {
-      const runId = child.kind === "run" ? child.childRunId : child.runId;
-      const expectedRunVersion = dispatcher.comparandFor(runId, child.runVersion);
-      const admitted = dispatch({ runId: child.childRunId }, act, async (current) => {
-        if (child.kind === "run") {
-          const target = { runId, expectedRunVersion };
-          if (act === "interrupt") {
-            return await current.interrupt(
-              target,
-              deliverFirst === undefined ? {} : { deliverFirst },
-            );
-          }
-          return await current[act](target);
+  const admitChild = (act: PaletteRunControl, deliverFirst?: string): RunControlAdmission => {
+    if (child.kind === "run") return admitRunControl(dispatchState, run, act, deliverFirst);
+    const expectedRunVersion = dispatcher.comparandFor(child.runId, child.runVersion);
+    return dispatch(run, act, async () => {
+      const subject = {
+        targetRunId: child.runId,
+        childRunId: child.childRunId,
+        childHandle: child.childHandle,
+        expectedRunVersion,
+      };
+      if (act === "interrupt") {
+        const result = unwrapDaemonReply(
+          await callDaemon(bridge, "agent.childRun.interrupt", {
+            ...subject,
+            clientIdempotencyKey: crypto.randomUUID(),
+            ...(deliverFirst === undefined
+              ? {}
+              : { deliverFirst: heldIdAsWireId<QueueItemId>(deliverFirst) }),
+          }),
+        );
+        if (deliverFirst !== undefined && result.alreadyEnded) {
+          throw new Error("The turn ended before the message could be sent ahead");
         }
-        const subject = {
-          targetRunId: runId,
-          childRunId: child.childRunId,
-          childHandle: child.childHandle,
-          expectedRunVersion,
-        };
-        if (act === "interrupt") {
-          const result = unwrapDaemonReply(
-            await callDaemon(bridge, "agent.childRun.interrupt", {
-              ...subject,
-              clientIdempotencyKey: crypto.randomUUID(),
-              ...(deliverFirst === undefined
-                ? {}
-                : { deliverFirst: heldIdAsWireId<QueueItemId>(deliverFirst) }),
-            }),
-          );
-          if (deliverFirst !== undefined && result.alreadyEnded) {
-            throw new Error("The turn ended before the message could be sent ahead");
-          }
-        } else {
-          const result = unwrapDaemonReply(
-            await callDaemon(bridge, "agent.childRun.paused.update", {
-              ...subject,
-              paused: act === "pause",
-            }),
-          );
-          checkPauseOutcome(act, result.paused, result.holdLost === true);
-        }
-        return undefined;
-      });
-      const report = admitted.admitted && deliverFirst === undefined ? beginFeedback() : undefined;
-      try {
-        await settleRunControl(admitted, act, deliverFirst);
-      } catch (error) {
-        if (!report) throw error;
-        report(refusedActWords(act, coerceToRefusal(error, "child-control")));
+      } else {
+        const result = unwrapDaemonReply(
+          await callDaemon(bridge, "agent.childRun.paused.update", {
+            ...subject,
+            paused: act === "pause",
+          }),
+        );
+        checkPauseOutcome(act, result.paused, result.holdLost === true);
       }
-    },
-    [child, dispatch, bridge, dispatcher, beginFeedback],
-  );
+      return undefined;
+    });
+  };
+  const input = { run, dispatchState, admitChild };
+  useRunControlCommands(input);
   const draftKey = steerDraftKey(sessionId, child.childHandle);
   const heldDraft = useMemo(
     () => new ComposerHeldDraft({ draftKey, draftStore }),
@@ -126,18 +119,20 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     sessionStore,
     draftStore,
     heldDraft,
-    (queueItemId) => control("interrupt", queueItemId),
+    (queueItemId) =>
+      settleRunControl(admitChild("interrupt", queueItemId), "interrupt", queueItemId),
     undefined,
     undefined,
     draftKey,
   );
-  const press = (act: PaletteRunControl) => {
-    void control(act);
+  const press = (row: RunControlCommandRow) => {
+    void dispatchRunControlCommand(row, { ...input, beginFeedback });
   };
+  const interrupt = controls.find((row) => row.control === "interrupt");
   useInterruptKeybinding(
     "child",
     sessionStore,
-    isFocused && controls.includes("interrupt") ? () => press("interrupt") : undefined,
+    isFocused && interrupt ? () => press(interrupt) : undefined,
   );
   const cause = runFailureWords(child.head.failureReason?.failureCause, useClockLocale());
   const status =
@@ -159,9 +154,10 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         activity={status}
         startedAt={child.head.startedAt}
         stoppedAt={child.head.endedAt ?? readWireString(body?.["stateChangedAt"])}
-        controls={controls.map((act) => ({
-          control: act,
-          press: () => press(act),
+        controls={controls.map((row) => ({
+          control: row.control,
+          disabled: dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control)),
+          press: () => press(row),
         }))}
       />
       {failure === undefined ? null : (
