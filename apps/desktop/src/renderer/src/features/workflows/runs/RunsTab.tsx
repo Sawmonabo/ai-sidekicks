@@ -2,9 +2,8 @@ import "./questions.css";
 // The Runs tab's list: the four filters, the note that the list is live while the workflow stream
 // is open and `Delete runs older than…`, then under them the attention section and the runs table,
 // which appear together once both have been read, one `Loading…` standing for both until then.
-// A filter set matching nothing is not an empty list: the table gives way to a note in the
-// filters' own words, with `Clear filters` where the filters differ from the ones the tab opens
-// on, and `No runs yet` stands only when there is no run at all. The table reads a page at a time,
+// A filter matching nothing gives way to a note in its own words with `Clear filters`.
+// `No runs yet` stands only when there is no run at all. The table reads a page at a time,
 // `Load older runs` at its foot reading the next, and a change of filters keeps the rows drawn
 // until the new answer replaces them. A page `Load older runs` could not read keeps the rows above
 // it, with its error and `Try again` below them.
@@ -215,7 +214,7 @@ function renderAnsweredRuns(
       </div>
     );
   }
-  if (isWithoutRuns(props.runCountState)) {
+  if (isWithoutRuns(ask, props.runCountState)) {
     return (
       <Nothing
         kind="empty"
@@ -237,22 +236,22 @@ function renderAnsweredRuns(
       isBusy={isReplacing}
     >
       <p>{noMatchSentence}</p>
-      {hasRunFilters(ask.filters) ? (
-        <ActionButton
-          onClick={() => {
-            filters.setFilters(NO_RUN_FILTERS);
-          }}
-        >
-          Clear filters
-        </ActionButton>
-      ) : null}
+      <ActionButton
+        onClick={() => {
+          filters.setFilters(NO_RUN_FILTERS);
+        }}
+      >
+        Clear filters
+      </ActionButton>
     </AnnouncedLine>
   );
 }
 
-/** Whether the daemon holds no run at all, as the count of every run reads it. */
-function isWithoutRuns(runCountState: PushDrivenReadState<number>): boolean {
-  return runCountState.kind === "loaded" && runCountState.value === 0;
+// An empty unfiltered list answers this even before the separate count arrives.
+function isWithoutRuns(ask: RunListAsk, runCountState: PushDrivenReadState<number>): boolean {
+  return (
+    !hasRunFilters(ask.filters) || (runCountState.kind === "loaded" && runCountState.value === 0)
+  );
 }
 
 /**
@@ -271,14 +270,14 @@ function runsSettlementSentence(
     case "failed":
       return null;
     case "loaded": {
-      const { response } = listState.value;
+      const { response, ask } = listState.value;
       if (response.runs.length > 0) {
         return `${joinFigureSentence(runCountWords(response.totalCount, "wire"))} listed.`;
       }
-      if (runCountState.kind === "not-loaded") {
-        return undefined;
+      if (isWithoutRuns(ask, runCountState)) {
+        return "No runs yet";
       }
-      return isWithoutRuns(runCountState) ? "No runs yet" : null;
+      return runCountState.kind === "not-loaded" ? undefined : null;
     }
   }
 }

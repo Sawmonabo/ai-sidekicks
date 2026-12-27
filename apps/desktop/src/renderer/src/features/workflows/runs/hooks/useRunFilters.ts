@@ -5,7 +5,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import {
-  NO_RUN_FILTERS,
+  DEFAULT_RUN_FILTERS,
   RUN_FILTERS_KEY,
   narrowRunFilters,
   persistedRunFilters,
@@ -36,7 +36,7 @@ export function useRunFilters(
         store: uiStateStore,
         key: RUN_FILTERS_KEY,
         valueClass: "selection",
-        initial: persistedRunFilters(NO_RUN_FILTERS),
+        initial: persistedRunFilters(DEFAULT_RUN_FILTERS),
         narrow: (raw) => {
           const narrowed = narrowRunFilters(raw);
           return narrowed === undefined ? undefined : persistedRunFilters(narrowed);
@@ -57,7 +57,7 @@ export function useRunFilters(
     let isCurrent = true;
     void hydration.current?.then(() => {
       if (!isCurrent) return;
-      const saved = narrowRunFilters(state.value) ?? NO_RUN_FILTERS;
+      const saved = narrowRunFilters(state.value) ?? DEFAULT_RUN_FILTERS;
       if (saved.definitionId !== definitionId) {
         void state.commit(persistedRunFilters({ ...saved, definitionId }));
       }
@@ -76,7 +76,7 @@ export function useRunFilters(
   const readRefusal = useCallback(() => state.lastRefusal, [state]);
   const lastRefusal = useSyncExternalStore(subscribe, readRefusal, readRefusal);
   const filters = useMemo(() => {
-    const saved = narrowRunFilters(stored) ?? NO_RUN_FILTERS;
+    const saved = narrowRunFilters(stored) ?? DEFAULT_RUN_FILTERS;
     if (definitionId !== undefined) return { ...saved, definitionId };
     return versionFilter === undefined
       ? saved
