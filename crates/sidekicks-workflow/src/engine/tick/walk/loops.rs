@@ -66,6 +66,13 @@ impl RunWalk {
         }
     }
 
+    /// A node run reaches a target inside a loop on its first batch. Neither an actual
+    /// return from a sibling nor an empty return at flush may start a second batch.
+    pub(super) fn stops_after_first_batch(&self, place: usize) -> bool {
+        self.sealed
+            .is_some_and(|target| target == place || self.graph.is_in_loop_body(target, place))
+    }
+
     /// Saves the cursor of an ongoing loop and drops it on completion.
     pub(super) fn advance_loop(&mut self, step: &LiveStep, lengths: &[usize]) {
         let place = step.place;
@@ -73,7 +80,7 @@ impl RunWalk {
         let Some(output) = node.loop_output else {
             return;
         };
-        if !node.keeps_batches || self.sealed == Some(place) {
+        if !node.keeps_batches || self.stops_after_first_batch(place) {
             return;
         }
         let count = lengths.get(output).copied().unwrap_or_default();

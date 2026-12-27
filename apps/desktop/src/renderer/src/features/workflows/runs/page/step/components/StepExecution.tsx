@@ -10,15 +10,16 @@ import {
   type NodePass,
 } from "#renderer/features/workflows/runs/steps.js";
 
-/** The inspected execution's state and a choice of passes and attempts when the node ran again. */
+/** Keep replaced attempts available even when this node has no current execution. */
 export function StepExecution(props: {
   readonly attached: boolean;
   readonly picked: NodePass | undefined;
   readonly passes: readonly NodePass[];
-  readonly onSelectExecution: (index: number) => void;
+  readonly onSelectExecution: (index: number | undefined) => void;
 }): React.JSX.Element {
   const { picked, passes } = props;
   const step = picked?.step;
+  const historyOnly = passes.length > 0 && passes.every((entry) => !entry.step.isActive);
   return (
     <>
       {step === undefined ? (
@@ -26,18 +27,21 @@ export function StepExecution(props: {
       ) : (
         <StepStateChip step={step} />
       )}
-      {passes.length > 1 && picked !== undefined ? (
+      {passes.length > 1 || historyOnly ? (
         <select
           className="meridian-workflow-step__execution"
           aria-label="Execution"
-          value={picked.step.executionIndex}
+          value={step?.executionIndex ?? ""}
           onChange={(event) => {
-            props.onSelectExecution(Number(event.currentTarget.value));
+            const value = event.currentTarget.value;
+            props.onSelectExecution(value === "" ? undefined : Number(value));
           }}
         >
+          {historyOnly && <option value="">Current</option>}
           {passes.map((entry) => (
             <option key={entry.step.executionIndex} value={entry.step.executionIndex}>
               {executionWords(entry, passes)}
+              {entry.step.isActive ? "" : " · Replaced"}
             </option>
           ))}
         </select>

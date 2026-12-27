@@ -20,7 +20,7 @@ use super::{
 };
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::partial_run::{
-    PartialRunPlan, ReplayedStep, plan_partial_run, read_settled_steps,
+    PartialRunPlan, ReplayTarget, ReplayedStep, plan_partial_run, read_settled_steps,
 };
 use crate::engine::payload_reservations::ReservedPayloadError;
 use crate::engine::ports::StepPayloadArtifacts;
@@ -200,7 +200,7 @@ impl StartedNodeRun {
         plan: PartialRunPlan,
         payloads: &dyn StepPayloadArtifacts,
     ) -> Result<Self, StepPayloadReadError> {
-        let (covered, replayed) = plan.replayed(graph);
+        let (covered, replayed) = plan.replayed(graph, ReplayTarget::NewRun);
         let mut reused = Vec::with_capacity(replayed.len());
         for ReplayedStep {
             node_id,

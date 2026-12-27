@@ -73,7 +73,7 @@ export interface StepPanelProps {
   readonly kinds: readonly WorkflowNodeKindSpec[] | undefined;
   readonly nodeId: string;
   readonly selectedExecution: number | undefined;
-  readonly onSelectExecution: (index: number) => void;
+  readonly onSelectExecution: (index: number | undefined) => void;
   readonly nodeName: (nodeId: string) => string;
   readonly payerOf: (providerAccountId: string) => PayerReading;
   readonly bridge: PlatformBridge;

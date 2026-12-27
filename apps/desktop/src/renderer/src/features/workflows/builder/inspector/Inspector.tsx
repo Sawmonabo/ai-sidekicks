@@ -58,12 +58,11 @@ export function Inspector(props: Inspection): React.JSX.Element {
   const tabs = toolOnly ? EDITOR_TABS : TABS;
   const [execution, setExecution] = useState<{ runId: string; index: number }>();
   const index = execution?.runId === run?.workflowRunId ? execution?.index : undefined;
-  const { passes, picked, attached } = useMemo(
+  const { passes, picked, latest, attached } = useMemo(
     () => nodeExecution(run?.steps ?? [], node.id, index, props.runDocument),
     [run?.steps, node.id, index, props.runDocument],
   );
   const step = picked?.step;
-  const latest = passes.at(-1)?.step;
   const [schemaOpen, setSchemaOpen] = useState(false);
   const [selectedTab, setTab] = useState<(typeof TABS)[number] | undefined>(() =>
     editing.unfinished.has(pinDraftPath(node.id)) ? "Output" : undefined,
@@ -207,7 +206,9 @@ export function Inspector(props: Inspection): React.JSX.Element {
                 passes={passes}
                 onSelectExecution={(index) => {
                   setChosen(undefined);
-                  setExecution({ runId: run.workflowRunId, index });
+                  setExecution(
+                    index === undefined ? undefined : { runId: run.workflowRunId, index },
+                  );
                 }}
               />
               {step?.pinHash !== undefined && <small>Ran with pinned data</small>}

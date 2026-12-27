@@ -20,7 +20,7 @@ use crate::definitions::errors::DefinitionRefusal;
 use crate::definitions::store::read_latest_version;
 use crate::definitions::stored_document::{StoredDocumentError, parse_stored_workflow_body};
 use crate::definitions::versions::history::{WorkflowVersions, WorkflowVersionsError};
-use crate::engine::partial_run::{PartialRunPlanError, plan_repin};
+use crate::engine::partial_run::{PartialRunPlanError, ReplayTarget, plan_repin};
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::start::reload::{RunReloadError, read_run_events};
 use crate::engine::start::{ReplayedEvent, check_run_graph, package_refusal};
@@ -187,7 +187,7 @@ impl EngineTick {
             .pool
             .read(ReadLength::Long, move |connection| {
                 let plan = plan_repin(connection, &version, &planned, run_id, sealed)?;
-                let (covered, replayed) = plan.replayed(&planned);
+                let (covered, replayed) = plan.replayed(&planned, ReplayTarget::Repair);
                 let events = if replayed
                     .iter()
                     .any(|step| step.settled.run_variables_ref.is_some())

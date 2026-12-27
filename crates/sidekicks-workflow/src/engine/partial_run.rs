@@ -105,6 +105,15 @@ pub(crate) struct PartialRunPlan {
     pub(crate) inputs: Vec<(WorkflowNodeId, Vec<SettledStep>)>,
 }
 
+/// A new run writes its own disabled skips. A repair keeps the existing pass-through links.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplayTarget {
+    /// Reuse another run's outputs for a node run or a retry.
+    NewRun,
+    /// Keep the same run's settled executions with their original indices.
+    Repair,
+}
+
 impl PartialRunPlan {
     /// Makes every node a partial run on `target` covers over `graph` execute, in execution order,
     /// as a run whose trigger executes must: every covered node descends from the trigger.
@@ -118,11 +127,14 @@ impl PartialRunPlan {
     }
 
     /// The places of `graph`, the graph the plan was made on, that the plan covers, by place, and
-    /// each settled step a walk on it replays: every settled step of the nodes it reuses or reads
-    /// as prior input, but those the walk skips or cancels on its own and so never readies to
-    /// replay, every step of a node `graph` disables, a skip of its own that passed no items on,
-    /// and a branch a first-to-arrive merge canceled.
-    pub(crate) fn replayed(self, graph: &RunGraph) -> (Arc<[bool]>, Vec<ReplayedStep>) {
+    /// each settled step the walk replays. Both walks handle empty skips and canceled branches
+    /// themselves. A repair also needs the disabled skips that passed items to kept steps, since
+    /// the sources on those steps name the original skip's execution index.
+    pub(crate) fn replayed(
+        self,
+        graph: &RunGraph,
+        target: ReplayTarget,
+    ) -> (Arc<[bool]>, Vec<ReplayedStep>) {
         let mut covered = vec![false; graph.node_count()];
         for node_id in &self.executed {
             covered[graph.place(node_id)] = true;
@@ -131,7 +143,7 @@ impl PartialRunPlan {
         for (node_id, steps) in self.reused.into_iter().chain(self.inputs) {
             let place = graph.place(&node_id);
             covered[place] = true;
-            if graph.node(place).is_disabled {
+            if graph.node(place).is_disabled && matches!(target, ReplayTarget::NewRun) {
                 continue;
             }
             for settled in steps {

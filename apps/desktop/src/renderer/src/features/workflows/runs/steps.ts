@@ -77,7 +77,7 @@ export function nodePasses(steps: readonly WorkflowStep[], nodeId: string): read
   });
 }
 
-/** Follow the latest pass until the person chooses a particular execution in this run. */
+/** Follow the latest active pass. A replaced execution is available only by explicit selection. */
 export function nodeExecution(
   steps: readonly WorkflowStep[],
   nodeId: string,
@@ -86,15 +86,17 @@ export function nodeExecution(
 ): {
   readonly passes: readonly NodePass[];
   readonly picked: NodePass | undefined;
+  readonly latest: WorkflowStep | undefined;
   readonly attached: boolean;
 } {
   const passes = nodePasses(steps, nodeId);
-  const picked = passes.find((entry) => entry.step.executionIndex === index) ?? passes.at(-1);
+  const active = passes.findLast((entry) => entry.step.isActive);
+  const picked = passes.find((entry) => entry.step.executionIndex === index) ?? active;
   const attached =
     picked === undefined &&
     document !== undefined &&
     attachedToolIds(document.trigger.id, document.edges).has(nodeId);
-  return { passes, picked, attached };
+  return { passes, picked, latest: active?.step, attached };
 }
 
 /** A pass or attempt as the execution picker names it: `Run 2 · attempt 3`. */

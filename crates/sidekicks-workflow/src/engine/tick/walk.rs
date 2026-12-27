@@ -411,7 +411,9 @@ impl RunWalk {
             let count = output_lengths.get(output_index).copied().unwrap_or(0);
             if node.keeps_batches
                 && count == 0
-                && (node.loop_output == Some(output_index) || self.loops.contains_key(&place))
+                && (node.loop_output == Some(output_index)
+                    || self.loops.contains_key(&place)
+                    || self.stops_after_first_batch(place))
             {
                 continue;
             }
@@ -431,10 +433,10 @@ impl RunWalk {
 
     /// Puts one feed of `count` items from `source`, the step at `source_place`, of `lineage`, into
     /// `target`'s slot and answers the run index of the round it entered, or `None` for a feed
-    /// dropped: one into a place the run does not cover, one out of a node run's target, an empty
-    /// one while the node has an open round, one a win of the node overtook that no round of that
-    /// win takes, or one from a place in the body of a loop node whose body holds the node of a win
-    /// that overtook it, so an overtaken step never restarts its own loop. A step outside that body
+    /// dropped. A node run cannot feed outside its coverage, out of its target or back to an
+    /// enclosing loop. Drop an empty feed while the node has an open round and an overtaken feed
+    /// that no round of the win takes. A step overtaken by a win in the same loop body cannot
+    /// restart that loop. A step outside that body
     /// keeps its feed into the loop node, even when the win reached it through its direct edge into
     /// the won node: its feed into that node enters the won round, and its feed into the loop node
     /// starts the next pass. Items enter the lowest open round of the feed's loop passes admitting
@@ -459,10 +461,11 @@ impl RunWalk {
         }
         let graph = &self.graph;
         if graph.is_in_loop_body(source_place, target.node)
-            && lineage
-                .overtaken_by
-                .iter()
-                .any(|&win| graph.is_in_loop_body(self.wins[win].place, target.node))
+            && (self.stops_after_first_batch(target.node)
+                || lineage
+                    .overtaken_by
+                    .iter()
+                    .any(|&win| graph.is_in_loop_body(self.wins[win].place, target.node)))
         {
             return None;
         }
@@ -613,20 +616,25 @@ impl RunWalk {
         {
             *first_output = *count;
         }
-        let execution_index = step.execution_index;
         let carries_items = output_lengths.iter().any(|&count| count > 0);
+        let first_source = sources.first().cloned().flatten();
+        let execution_index = if carries_items && let Some(kept) = self.take_kept(place, &step) {
+            // Restore the original feed without publishing another skip. An empty round
+            // never consumes a later pass's retained execution.
+            kept.step.execution_index
+        } else {
+            let execution_index = step.execution_index;
+            turn.skipped.push(WalkSkip {
+                step,
+                run_index,
+                reason: WalkSkipReason::Disabled,
+                sources,
+                output_lengths: output_lengths.clone(),
+            });
+            execution_index
+        };
         if carries_items {
-            let first_source = sources.first().cloned().flatten();
             self.passed_on.insert(execution_index.get(), first_source);
-        }
-        turn.skipped.push(WalkSkip {
-            step,
-            run_index,
-            reason: WalkSkipReason::Disabled,
-            sources,
-            output_lengths: output_lengths.clone(),
-        });
-        if carries_items {
             let fed = self.feed(
                 place,
                 execution_index,
