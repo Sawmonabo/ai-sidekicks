@@ -453,17 +453,26 @@ impl CodexFrameDelivery {
             body,
             method,
         } = row;
-        let event_id = self
+        let posted = self
             .send(
                 record,
                 row.into_inbound(binding_id, operation.as_ref(), body),
                 method,
             )
-            .await
-            .and_then(|outcome| outcome.event_id().cloned());
+            .await;
         if let Some((task, call)) = held {
-            self.follow_task(record, task, call);
+            if posted.is_some() {
+                self.follow_task(record, task, call);
+            } else {
+                // Without the handoff, a closing row cannot identify its opening on replay.
+                // Keep a durable task's claim in flight for receipt recovery.
+                self.dependencies
+                    .run_routes
+                    .background_tasks
+                    .finish_reporting(&task.id, false);
+            }
         }
+        let event_id = posted.and_then(|outcome| outcome.event_id().cloned());
         if let Some((id, run_id, binding_id, activity)) = opening
             && let Some(event_id) = &event_id
             && let Some(call) = record.delivery.tool_opening(&id, run_id, &binding_id)
