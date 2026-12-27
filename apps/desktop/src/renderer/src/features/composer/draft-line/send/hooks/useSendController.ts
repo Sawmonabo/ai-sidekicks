@@ -127,8 +127,9 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const sendMessage = useCallback(
     async (
       body: string,
-      resolved: AgentQueueItemCreateRequest,
+      request: AgentQueueItemCreateRequest,
       draftExtras: SessionDraftExtras,
+      retryRowKey?: string,
     ): Promise<void> => {
       const identity = issueSettlementIdentity("send");
       const caret = lineCaret.read();
@@ -137,11 +138,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       const edit = editing?.queueItemId === undefined ? undefined : editing;
       const sentAt = instantOf(clock);
       const copies = staging?.takePending() ?? [];
-      const retry =
-        copies.length === 0 && edit === undefined ? heldDraft.unansweredRetry() : undefined;
-      const request = retry?.request ?? resolved;
-      const key = edit?.rowKey ?? retry?.rowKey ?? request.clientIdempotencyKey;
-      if (retry !== undefined) {
+      const key = edit?.rowKey ?? retryRowKey ?? request.clientIdempotencyKey;
+      if (retryRowKey !== undefined) {
         sentMessages.dismiss(request.clientIdempotencyKey);
       }
       const undoEdit =
@@ -176,6 +174,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       await deliverMessage({
         sessionStore,
         request,
+        draftWords: body,
         key,
         copies,
         taken,
@@ -286,13 +285,17 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
             ) {
               return;
             }
-            const content = settled.status === "compose" ? settled.content : body;
-            const message = router.resolveAsTyped(content, target, extras);
+            // An @mention inside a command is never the address of the typed line.
+            const message = router.resolveAsTyped(body, target, extras);
             if (message.outcome === "refused") {
               settle(identity, message.refusal);
               return;
             }
-            await sendMessage(content, message.request, extras);
+            const request =
+              settled.status === "compose"
+                ? { ...message.request, content: settled.content }
+                : message.request;
+            await sendMessage(body, request, extras);
             return;
           }
         }
@@ -435,6 +438,14 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       return;
     }
     const draftExtras = heldDraft.extrasFor(body);
+    // A returned message already has a destination and an effect, even if its slash
+    // word now names a command. Ask for that receipt before resolving a new press.
+    const retry =
+      copies.length === 0 && edit === undefined ? heldDraft.unansweredRetry() : undefined;
+    if (retry !== undefined) {
+      await sendMessage(body, retry.request, draftExtras, retry.rowKey);
+      return;
+    }
     const extras = extrasWithEdit(draftExtras, edit);
     // Where the composer is addressed at the press is where this message goes.
     const target = readTarget();

@@ -43,6 +43,8 @@ export interface MessageDelivery {
   readonly key: string;
   readonly router: ComposerSendRouter;
   readonly request: AgentQueueItemCreateRequest;
+  /** Keep the typed command for a hand-back if it composed a different message. */
+  readonly draftWords?: string;
   readonly taken: SentDraftExtras;
   readonly copies: readonly PendingCopy[];
   readonly staging: ComposerStaging | undefined;
@@ -68,6 +70,7 @@ export function sentFiles(
 export async function deliverMessage(message: MessageDelivery): Promise<void> {
   const { sessionStore, key, taken, request, staging, clock, undoEdit, caret } = message;
   const { sentMessages, composerRequests } = sessionStore;
+  const words = message.draftWords ?? request.content;
   let content = request.content;
   const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
   const groups = message.copies.flatMap((pick) => (pick.siblings ? [pick.siblings] : []));
@@ -92,7 +95,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
             const applied = command.status === "applied";
             if (!applied || Object.keys(taken.extras).length > 0) {
               void composerRequests.returnToDraft({
-                words: applied ? "" : request.content,
+                words: applied ? "" : words,
                 sent: taken,
                 ...(command.status === "refused" && command.unansweredWorkflow
                   ? { unansweredWorkflow: command.unansweredWorkflow }
@@ -183,7 +186,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
               }
               staging?.restore(failures.map((part) => part.retry));
               void composerRequests.returnToDraft({
-                words: request.content,
+                words,
                 sent: restored,
                 ...(caret === undefined ? {} : { caret }),
               });
@@ -267,7 +270,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         staging?.restore(files.filter((file): file is PendingCopy => "source" in file));
       }
       const handBack = composerRequests.returnToDraft({
-        words: request.content,
+        words,
         sent: restored,
         saveFailureOwner,
         ...(unanswered === undefined ? {} : { unanswered }),

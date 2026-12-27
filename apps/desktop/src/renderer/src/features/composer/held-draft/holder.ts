@@ -407,13 +407,13 @@ export class ComposerHeldDraft {
 
   /** Only an untouched return of one unanswered press can replay that press's exact request. */
   public unansweredRetry(): UnansweredSend | undefined {
-    const retry = this.#returned[0]?.unanswered;
-    return retry !== undefined &&
+    const part = this.#returned[0];
+    return part?.unanswered !== undefined &&
       this.#returned.length === 1 &&
       this.#draftStore.read(this.#draftKey) === this.#returnedEntry &&
       this.#reading.extras === this.#returnedExtras &&
-      this.matches(retry.request)
-      ? retry
+      sameDraft(this.#current(), { text: part.words, extras: part.unanswered.request })
+      ? part.unanswered
       : undefined;
   }
 
