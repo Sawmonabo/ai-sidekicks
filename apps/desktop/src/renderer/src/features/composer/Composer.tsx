@@ -51,6 +51,7 @@ import { workflowStartOperationsOver } from "./command-list/workflow/start-from-
 import { draftLineIn } from "./draft-line/caret.js";
 import { composerDraftKey } from "./draft-line/draft-key.js";
 import { useCarryComposerChromeHeight } from "./hooks/useCarryComposerChromeHeight.js";
+import { useControlCommands } from "./hooks/useControlCommands.js";
 import { useFollowedSessionContext } from "./hooks/useFollowedSessionContext.js";
 import { useHeldDraft } from "./hooks/useHeldDraft.js";
 import { useMoveToBackground } from "./hooks/useMoveToBackground.js";
@@ -199,6 +200,7 @@ function ComposerBody({
     [props.bridge],
   );
   const controls = useComposerControls();
+  useControlCommands(controls, draftKey);
   const { commandLineHandlers, answer, dismissAnswer } = useComposerCommandLineHandlers({
     ...props,
     controls,
@@ -454,6 +456,7 @@ function FirstMessage(
   const { messages } = composition;
   const enumeration = useMemo(openEnumeration, []);
   const controls = useComposerControls();
+  useControlCommands(controls, draftId);
   const entries = useSyncExternalStore(messages.subscribe, messages.snapshot);
   const sending = entries.some((entry) => entry.kind === "sent");
   const staging = useComposerStaging(props.bridge, composition.staging, region);

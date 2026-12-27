@@ -7,6 +7,7 @@ import {
   COMPOSER_FOCUS_COMMAND_ID,
   MOVE_TO_BACKGROUND_COMMAND_ID,
   INTERRUPT_EVERYTHING_COMMAND_ID,
+  WHEN_MOVE_TO_BACKGROUND,
 } from "./commands.js";
 
 /** The shipped key for focusing the message box. */
@@ -32,7 +33,7 @@ export const COMPOSER_FOCUS_KEYBINDING: Keybinding = {
 const MOVE_TO_BACKGROUND_KEYBINDING: Keybinding = {
   chord: "Control+b",
   commandId: MOVE_TO_BACKGROUND_COMMAND_ID,
-  when: "sessionActive && commandCanMoveToBackground",
+  when: WHEN_MOVE_TO_BACKGROUND,
   allowInTextInput: true,
   answersInTerminal: false,
 };

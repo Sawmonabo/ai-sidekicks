@@ -1,13 +1,15 @@
 import { availableLevels, LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
 import { usePersistent, type AlternativeMenu } from "./usePersistent.js";
+import { useLeadMenus, type LeadMenuBinding } from "./useLeadMenus.js";
 import {
+  LEAD_CONTROL_NAMES,
   useBindComposerControls,
   type ComposerControl,
   type ControlChoice,
   type ControlShortcut,
 } from "#renderer/hooks/useComposerControls.js";
 import { Menu } from "@base-ui/react/menu";
-import type { ReactNode } from "react";
+import { useContext, type ReactNode } from "react";
 
 import type {
   AgentBindingSwitchPending,
@@ -32,6 +34,7 @@ import type {
 } from "@ai-sidekicks/contracts/provider/declaration";
 
 import { ComposerChip } from "../ComposerChip/ComposerChip.js";
+import { FoldedChipAnchor } from "../ComposerChip/context.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { Nothing } from "../Nothing/Nothing.js";
@@ -74,7 +77,7 @@ export interface LeadControlsProps {
     readonly choose: (setting: ProviderOptionSetting) => SelectionResult;
   };
   readonly isDraft: boolean;
-  readonly modelMenu?: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void };
+  readonly modelMenu?: LeadMenuBinding;
   readonly isLevelWaiting?: boolean | undefined;
   readonly provider: ProviderId | undefined;
   readonly model: ProviderModel | undefined;
@@ -118,16 +121,30 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
     props,
     (provider, row) => modelChoice(props, provider, row).target,
   );
+  const speedList = clearSpeed === undefined && speeds?.some(({ kind }) => kind === "other");
+  const canOpen = {
+    model: !(props.hasFailed && props.catalog === undefined),
+    effort: onEffort !== undefined && (!!model?.effortLevels?.length || available.length > 0),
+    fast:
+      clearSpeed !== undefined || (onSpeed !== undefined && (speedList || nextSpeed !== undefined)),
+    plan: sessionMode !== undefined,
+    level: resolved !== undefined,
+  };
+  const { menu, openMenu } = useLeadMenus(props.modelMenu, canOpen, disabled || !!persistent.menu);
+  const speedMenu = menu("fast");
+  const modeMenu = menu("plan");
   useBindComposerControls(
     disabled
       ? {}
       : {
           persistent: persistent.control,
           model: {
+            open: openMenu("model"),
             empty: "No models",
             choices: () => modelCompletions(props),
           },
           effort: {
+            open: openMenu("effort"),
             ...(onEffort === undefined ? {} : { unlisted: onEffort }),
             choices: () => {
               if (onEffort === undefined) return [];
@@ -161,6 +178,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
             },
           },
           level: {
+            open: openMenu("level"),
             choices: () =>
               availableLevels(resolved).map((level) => ({
                 name: LEVEL_WORDS[level],
@@ -169,12 +187,13 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
               })),
           },
           plan: {
+            open: openMenu("plan"),
             press: (argument) => {
               if (argument !== "" || sessionMode === undefined) return false;
               return props.onMode(isPlan ? "build" : "plan") ?? true;
             },
           },
-          fast: speedControl,
+          fast: { ...speedControl, open: openMenu("fast") },
         },
   );
   const nextEffort = props.pending?.pendingAxes.effort;
@@ -192,10 +211,11 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   ].join(" · ");
   return (
     <>
-      <ModelControl {...props} alternative={persistent.menu} />
-      {onEffort !== undefined && (model?.effortLevels?.length || available.length > 0) ? (
+      <ModelControl {...props} modelMenu={menu("model")} alternative={persistent.menu} />
+      {onEffort !== undefined && canOpen.effort ? (
         <ChoiceMenu
-          name="Effort"
+          name={LEAD_CONTROL_NAMES.effort}
+          menu={menu("effort")}
           icon="gauge"
           word={effortLabel}
           disabled={disabled}
@@ -226,16 +246,31 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           ))}
         </ChoiceMenu>
       ) : null}
-      {clearSpeed === undefined && speeds?.some(({ kind }) => kind === "other") ? (
+      {speedList || speedMenu.open ? (
         <ChoiceMenu
-          name="Speed"
+          name={LEAD_CONTROL_NAMES.fast}
+          menu={speedMenu}
+          isToggle={!speedList}
           icon="bolt"
           word={speedWord}
           value={speed}
-          disabled={disabled || onSpeed === undefined}
+          disabled={disabled || !canOpen.fast}
+          after={
+            clearSpeed === undefined ? null : (
+              <Menu.Item className="meridian-lead-controls__choice" onClick={clearSpeed}>
+                Clear this output speed
+              </Menu.Item>
+            )
+          }
         >
-          {speeds.map(({ id, name }) => (
-            <Choice key={id} value={id} word={name} choose={() => onSpeed?.(id)} />
+          {speeds?.map(({ id, name }) => (
+            <Choice
+              key={id}
+              value={id}
+              word={name}
+              disabled={onSpeed === undefined}
+              choose={() => onSpeed?.(id)}
+            />
           ))}
         </ChoiceMenu>
       ) : (
@@ -249,9 +284,22 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           reset={clearSpeed !== undefined}
         />
       )}
-      {sessionMode === undefined ? null : (
+      {sessionMode === undefined ? null : modeMenu.open ? (
+        <ChoiceMenu
+          name={LEAD_CONTROL_NAMES.plan}
+          menu={modeMenu}
+          isToggle
+          icon={isPlan ? "checklist" : "hammer"}
+          word={isPlan ? "Plan" : "Build"}
+          value={sessionMode}
+          disabled={disabled}
+        >
+          <Choice value="build" word="Build" choose={() => void props.onMode("build")} />
+          <Choice value="plan" word="Plan" choose={() => void props.onMode("plan")} />
+        </ChoiceMenu>
+      ) : (
         <ComposerChip
-          name="Mode"
+          name={LEAD_CONTROL_NAMES.plan}
           icon={isPlan ? "checklist" : "hammer"}
           value={isPlan ? "Plan" : "Build"}
         >
@@ -269,7 +317,8 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
       )}
       {resolved === undefined ? null : (
         <ChoiceMenu
-          name="Permission level"
+          name={LEAD_CONTROL_NAMES.level}
+          menu={menu("level")}
           icon="lock"
           word={permissionLevel === undefined ? "Choose level" : LEVEL_WORDS[permissionLevel]}
           value={permissionLevel}
@@ -524,7 +573,7 @@ function ModelControl(
     return (
       <ChoiceMenu
         key="persistent"
-        name="Model"
+        name={LEAD_CONTROL_NAMES.model}
         menu={{
           open: true,
           onOpenChange: (open) => {
@@ -554,7 +603,7 @@ function ModelControl(
   }
   return (
     <ChoiceMenu
-      name="Model"
+      name={LEAD_CONTROL_NAMES.model}
       menu={props.modelMenu}
       icon="star"
       word={[word, ...pendingWords(props.pending, nextName)].join(" · ")}
@@ -642,6 +691,7 @@ function ModelReadFailure(props: {
 
 function ChoiceMenu(props: {
   readonly name: string;
+  readonly isToggle?: boolean;
   readonly menu?: LeadControlsProps["modelMenu"];
   readonly icon: GlyphName;
   readonly word: string;
@@ -650,9 +700,15 @@ function ChoiceMenu(props: {
   readonly children: ReactNode;
   readonly after?: ReactNode;
 }): React.JSX.Element {
+  const anchor = useContext(FoldedChipAnchor);
   return (
     <Menu.Root {...props.menu}>
-      <ComposerChip name={props.name} value={props.word} icon={props.icon} hasMenu>
+      <ComposerChip
+        name={props.name}
+        value={props.word}
+        icon={props.icon}
+        hasMenu={!props.isToggle}
+      >
         {(content) => (
           <Menu.Trigger
             className="meridian-composer-chip"
@@ -663,7 +719,7 @@ function ChoiceMenu(props: {
           </Menu.Trigger>
         )}
       </ComposerChip>
-      <OverlayMenuPopup className="meridian-lead-controls__menu" side="top">
+      <OverlayMenuPopup className="meridian-lead-controls__menu" side="top" anchor={anchor}>
         <Menu.RadioGroup value={props.value ?? null} aria-label={props.name}>
           {props.children}
         </Menu.RadioGroup>

@@ -7,7 +7,7 @@ import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/v
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
-import { requestMoveToBackground } from "../background-requests.js";
+import { readCanMoveToBackground, requestMoveToBackground } from "../background-requests.js";
 import { requestComposerFocus } from "../focus-requests.js";
 
 /**
@@ -18,6 +18,9 @@ export const COMPOSER_FOCUS_COMMAND_ID = "frame.focusComposer";
 
 /** Id of the move-to-background command, shared by the command and its keybinding. */
 export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveToBackground";
+
+/** The palette and the keyboard share the current session's foreground target. */
+export const WHEN_MOVE_TO_BACKGROUND = "sessionActive && commandCanMoveToBackground";
 
 /** Interrupt the lead, the sessions exchanging messages with it and all its children. */
 export const INTERRUPT_EVERYTHING_COMMAND_ID = "composer.interruptEverything";
@@ -89,7 +92,11 @@ const MOVE_TO_BACKGROUND_COMMAND: CommandDefinition = {
   id: MOVE_TO_BACKGROUND_COMMAND_ID,
   title: "Move to background",
   group: SESSIONS_COMMAND_GROUP,
-  description: "Moves the running command or sidekick to the background, in a Claude Code session.",
+  description: "Moves the running command or sidekick to the background.",
+  when: WHEN_MOVE_TO_BACKGROUND,
+  get isUnavailable() {
+    return !readCanMoveToBackground();
+  },
   actPhrase: "moves to the background",
   keywords: ["command", "helper", "background", "running"],
   run: () => {

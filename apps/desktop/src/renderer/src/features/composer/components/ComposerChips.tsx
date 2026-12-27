@@ -1,7 +1,10 @@
 import { Popover } from "@base-ui/react/popover";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 
-import { ComposerChipOverflow } from "#renderer/components/ComposerChip/context.js";
+import {
+  ComposerChipOverflow,
+  FoldedChipAnchor,
+} from "#renderer/components/ComposerChip/context.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayFinalFocusContext } from "#renderer/components/OverlayPopups/final-focus.js";
@@ -13,6 +16,7 @@ import { useChipOverflow } from "../hooks/useChipOverflow.js";
 export function ComposerChips(props: { readonly children: ReactNode }): React.JSX.Element {
   const { space, row, isFolded, isOpen, setOpen } = useChipOverflow();
   const [overflow, setOverflow] = useState<HTMLDivElement | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const returnToDraft = useCallback((): HTMLTextAreaElement | false | null => {
     const region = space.current?.closest<HTMLElement>(".meridian-composer");
     return region && isCaretFreeFor(region) ? draftLineIn(region) : false;
@@ -23,13 +27,15 @@ export function ComposerChips(props: { readonly children: ReactNode }): React.JS
         <div className="meridian-composer__chip-space" ref={space}>
           <div className="meridian-composer__chips" ref={row} inert={isFolded}>
             <ComposerChipOverflow.Provider value={isFolded ? overflow : null}>
-              {props.children}
+              <FoldedChipAnchor value={isFolded && !isOpen ? trigger : undefined}>
+                {props.children}
+              </FoldedChipAnchor>
             </ComposerChipOverflow.Provider>
           </div>
           {isFolded ? (
             <>
               <HoverLabel text="Composer controls" textRole="name">
-                <Popover.Trigger className="meridian-composer-chip">
+                <Popover.Trigger ref={trigger} className="meridian-composer-chip">
                   <Glyph name="more" />
                 </Popover.Trigger>
               </HoverLabel>

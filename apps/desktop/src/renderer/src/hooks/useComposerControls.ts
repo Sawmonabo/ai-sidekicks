@@ -15,6 +15,8 @@ export interface ControlShortcut extends ControlChoice {
 
 /** A control exposes only the values and actions its current rendering accepts. */
 export interface ComposerControl {
+  /** Open the same chooser from the palette without changing the current value. */
+  readonly open?: (() => void) | undefined;
   readonly description?: string;
   readonly choices?: () => readonly ControlChoice[];
   /** Standalone words offered by this control, including any explicit-only requests. */
@@ -96,6 +98,15 @@ export class ComposerControls {
     for (const listener of this.#listeners) listener();
   }
 }
+
+/** Lead menus use the same names on the chips and in the command palette. */
+export const LEAD_CONTROL_NAMES = {
+  model: "Model",
+  effort: "Effort",
+  fast: "Speed",
+  plan: "Mode",
+  level: "Permission level",
+} as const;
 
 /** The enclosing composer's currently mounted actions. */
 export const ComposerControlsContext: React.Context<ComposerControls | undefined> = createContext<
