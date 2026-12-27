@@ -5,13 +5,13 @@
 //! seals back as one line and exits 0, and exits 1 printing nothing for an empty answer, the end of
 //! input, as a closed prompt window does, so git or ssh reads the prompt as canceled.
 
-use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use sidekicks_platforms::PathRules;
 use sidekicks_std::standard_error::write_error_line;
 
 use crate::command::channel::party::{ChannelParty, PartyLaunch, PartyStart};
@@ -50,7 +50,7 @@ pub fn run_command_askpass() -> ExitCode {
 
 /// The command askpass's link in `program_link_folder`, the folder of the daemon's mode links.
 pub fn command_askpass_program_path(program_link_folder: &Path) -> PathBuf {
-    program_link_folder.join(format!("{COMMAND_ASKPASS_PROGRAM_NAME}{EXE_SUFFIX}"))
+    program_link_folder.join(PathRules::NATIVE.executable_name(COMMAND_ASKPASS_PROGRAM_NAME))
 }
 
 /// The variables that send a command's git and ssh prompts to the askpass at

@@ -1,7 +1,6 @@
 //! Starting and restarting the built daemon, and ending a child that never answers, on an
 //! isolated home.
 
-use std::env::consts::EXE_SUFFIX;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use sidekicks_contracts::process_identity::ProcessIdentity;
-use sidekicks_platforms::{find_executables, pin_identified_process, process_identity};
+use sidekicks_platforms::{PathRules, find_executables, pin_identified_process, process_identity};
 
 use crate::helpers::{
     DaemonEnding, PrivateFolders, built_daemon_program, isolated_command, path_text,
@@ -75,7 +74,9 @@ fn start_waits_for_an_answer_a_second_start_spawns_nothing_and_restart_replaces_
     assert_eq!(started.status.code(), Some(0), "{}", text(&started.stderr));
     let first = read_process_identity(&folders).expect("the started daemon answers");
 
-    let absent_program = folders.home().join(format!("missing-daemon{EXE_SUFFIX}"));
+    let absent_program = folders
+        .home()
+        .join(PathRules::NATIVE.executable_name("missing-daemon"));
     let second = folders.run_sidekicks(&[
         "daemon",
         "start",
@@ -145,7 +146,7 @@ impl StartStandIn {
             std::env::var("PATH").expect("the test runner has a search path"),
         )];
         let working_folder = std::env::current_dir().expect("the test has a working folder");
-        let native_node = format!("node{EXE_SUFFIX}");
+        let native_node = PathRules::NATIVE.executable_name("node");
         let executable = find_executables(&native_node, &environment, &working_folder, &[])
             .find(|candidate| {
                 candidate

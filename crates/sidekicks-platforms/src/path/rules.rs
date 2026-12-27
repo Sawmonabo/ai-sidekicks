@@ -42,6 +42,14 @@ impl PathRules {
         Self::Posix
     };
 
+    /// Filename of an installed executable on this target, given its unsuffixed name.
+    pub fn executable_name(self, stem: &str) -> String {
+        match self {
+            Self::Posix => stem.to_owned(),
+            Self::Windows => format!("{stem}.exe"),
+        }
+    }
+
     /// Ends a console line with Ctrl+Z and Enter, or a POSIX terminal read with Ctrl+D.
     pub const fn terminal_end_of_input(self) -> &'static str {
         match self {

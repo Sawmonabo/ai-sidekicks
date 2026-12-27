@@ -2,12 +2,11 @@
 //! installed beside this program; whether two paths name the same program; and this program's own
 //! file.
 
-use std::env::consts::EXE_SUFFIX;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use sidekicks_platforms::{RunningProgramPath, read_running_program_path, real_path};
+use sidekicks_platforms::{PathRules, RunningProgramPath, read_running_program_path, real_path};
 
 /// The daemon program's file name, without the system's program suffix.
 const DAEMON_PROGRAM_NAME: &str = "sidekicks-daemon";
@@ -29,7 +28,7 @@ pub(crate) fn daemon_program(named: Option<&Path>) -> anyhow::Result<PathBuf> {
     let folder = running
         .parent()
         .context("this program's path names no folder")?;
-    Ok(folder.join(format!("{DAEMON_PROGRAM_NAME}{EXE_SUFFIX}")))
+    Ok(folder.join(PathRules::NATIVE.executable_name(DAEMON_PROGRAM_NAME)))
 }
 
 /// Whether `left` and `right` name the same program, compared with every link and `..` resolved;

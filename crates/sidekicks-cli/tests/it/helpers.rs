@@ -1,7 +1,6 @@
 //! The built CLI and daemon, a private home for an isolated service, and the ending of the
 //! service a test starts there.
 
-use std::env::consts::EXE_SUFFIX;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -132,7 +131,8 @@ pub(crate) fn cli_program() -> PathBuf {
 
 /// The built daemon executable beside the built CLI. Panics when it is missing.
 pub(crate) fn built_daemon_program() -> PathBuf {
-    let program = cli_program().with_file_name(format!("sidekicks-daemon{EXE_SUFFIX}"));
+    let program =
+        cli_program().with_file_name(PathRules::NATIVE.executable_name("sidekicks-daemon"));
     assert!(
         program.is_file(),
         "{} is missing: run `mbx test-cli-daemon` to build both programs",

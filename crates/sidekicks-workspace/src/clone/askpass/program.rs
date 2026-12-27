@@ -4,12 +4,12 @@
 //! prints the answer the daemon sends back as one line and exits 0; it exits 1, printing nothing,
 //! when the daemon refuses or is gone, so git gives up on the question.
 
-use std::env::{self, consts::EXE_SUFFIX};
+use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sidekicks_platforms::connect_socket;
+use sidekicks_platforms::{PathRules, connect_socket};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::broker::AskpassRequest;
@@ -26,7 +26,7 @@ pub(crate) const ASKPASS_OWNER_VARIABLE: &str = "SIDEKICKS_ASKPASS_OWNER";
 /// The askpass mode's link in `program_link_folder`, the folder of the daemon's mode links, with
 /// the system's program suffix.
 pub fn git_askpass_program_path(program_link_folder: &Path) -> PathBuf {
-    program_link_folder.join(format!("{GIT_ASKPASS_PROGRAM_NAME}{EXE_SUFFIX}"))
+    program_link_folder.join(PathRules::NATIVE.executable_name(GIT_ASKPASS_PROGRAM_NAME))
 }
 
 /// Runs the askpass mode: the question is git's or ssh's first argument, the socket and owner come

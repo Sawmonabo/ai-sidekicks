@@ -9,7 +9,6 @@
 //! thread per copy; what it could not do goes to the daemon as a record, and on standard error
 //! where it changes how the command runs.
 
-use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -107,7 +106,7 @@ enum GoWait {
 
 /// The command wrapper's link in `program_link_folder`, the folder of the daemon's mode links.
 pub fn command_wrapper_program_path(program_link_folder: &Path) -> PathBuf {
-    program_link_folder.join(format!("{COMMAND_WRAPPER_PROGRAM_NAME}{EXE_SUFFIX}"))
+    program_link_folder.join(PathRules::NATIVE.executable_name(COMMAND_WRAPPER_PROGRAM_NAME))
 }
 
 /// Runs the wrapper with this process's own arguments, reading a line's provider through

@@ -1,7 +1,6 @@
 //! Only a provider command paired to a run receives Git settings, in its own environment.
 //! The hook checks the repository before editing Git's message. No personal config changes.
 
-use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -151,12 +150,7 @@ pub fn command_environment(
             return Vec::new();
         }
     }
-    let suffix = if rules == PathRules::Posix {
-        ""
-    } else {
-        EXE_SUFFIX
-    };
-    let program = rules.join(folder, &format!("{PROGRAM}{suffix}"));
+    let program = rules.join(folder, &rules.executable_name(PROGRAM));
     let program = rules.posix_form(Path::new(&program));
     let mut pairs = vec![
         (RUN.to_owned(), run.to_string()),
@@ -190,7 +184,7 @@ pub fn command_environment(
 
 /// The daemon's ordinary name beside the wrapper, including in a guest installation.
 pub fn hook_program_path(folder: &Path) -> PathBuf {
-    folder.join(format!("{PROGRAM}{EXE_SUFFIX}"))
+    folder.join(PathRules::NATIVE.executable_name(PROGRAM))
 }
 
 /// Install the hooks for older Git in the daemon's private program folder. Fail on an

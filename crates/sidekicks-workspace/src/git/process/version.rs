@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::{FileFacts, file_facts, path_from_program_output};
+use sidekicks_platforms::{FileFacts, PathRules, file_facts, path_from_program_output};
 
 use super::{
     BUILT_IN_FILE_WATCH_BUILD_LINE, GitError, GitLaunch, GitRunner, PreparedCall, strip_line_end,
@@ -200,7 +200,7 @@ impl GitRunner {
             .any(|line| line.trim_ascii() == BUILT_IN_FILE_WATCH_BUILD_LINE);
         let exec_folder = path_from_program_output(strip_line_end(exec_folder.stdout))
             .map_err(GitError::PathText)?;
-        let installed_program = exec_folder.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        let installed_program = exec_folder.join(PathRules::NATIVE.executable_name("git"));
         let (program_facts, installed_program_facts) =
             read_program_facts(&executable.path, &installed_program).await;
         Ok(GitBuild {
