@@ -26,7 +26,7 @@ pub(super) fn params() -> Value {
             {"value":"chooseBranch","label":"Choose branch"},
             {"value":"firstToArrive","label":"First to arrive"}
         ]},
-        {"id":"field","type":"string","label":"Field","showWhen":{"mode":["combineByField"]},
+        {"id":"field","type":"string","label":"Field","required":true,"showWhen":{"mode":["combineByField"]},
          "help":format!("Keep all matches, up to {MAX_FIELD_MATCHES} items.")},
         {"id":"input","type":"number","label":"Input","default":1,"showWhen":{"mode":["chooseBranch"]}}
     ])

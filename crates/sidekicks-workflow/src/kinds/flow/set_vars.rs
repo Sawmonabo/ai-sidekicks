@@ -8,7 +8,7 @@ use super::{StepContext, StepFailure, fail, required, text};
 /// Repeating assignments and their scope switches.
 pub(super) fn params() -> Value {
     json!([
-        {"id":"assignments","label":"Assignments","type":"collection","multiple":true,"fields":[
+        {"id":"assignments","label":"Assignments","type":"collection","required":true,"multiple":true,"fields":[
             {"id":"name","label":"Name","type":"string","required":true},
             {"id":"value","label":"Value","type":"expression","required":true}
         ]},

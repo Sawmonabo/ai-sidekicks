@@ -20,7 +20,7 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
@@ -54,9 +54,8 @@ pub(super) struct Watch {
     reader: AbortHandle,
     root: PathBuf,
     patterns: Vec<String>,
-    events: Vec<Kind>,
     deadline: Option<Instant>,
-    pending: BTreeMap<PathBuf, (Kind, FileObservation)>,
+    pending: BTreeMap<PathBuf, Observation>,
     batch: Batch,
 }
 
@@ -71,7 +70,15 @@ enum Batch {
 pub(super) struct Change {
     id: WorkflowDefinitionId,
     reader: Id,
-    event: notify::Event,
+    path: PathBuf,
+    observation: Observation,
+}
+
+struct Observation {
+    kind: Kind,
+    writer: FileObservation,
+    // Each path occupies one place until coalesced or taken for comparison.
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Watch {
@@ -130,13 +137,31 @@ impl Watch {
             .await
             .map_err(|error| unavailable(error.to_string()))?;
         let root = watch.root.clone();
+        let engine = Arc::clone(&services.engine);
         let reader = tokio::spawn(async move {
+            // Only this watch waits when its batch fills. Keep draining the
+            // shared worker so it can dispatch the comparison and other watches.
+            let capacity = Arc::new(Semaphore::new(BATCH));
             let reader = tokio::task::id();
             loop {
                 match watch.next_event().await {
                     Ok(event) => {
-                        if changes.send(Change { id, reader, event }).await.is_err() {
-                            break;
+                        for (index, path) in event.paths.into_iter().enumerate() {
+                            let Some(kind) = change_kind(event.kind, index) else {
+                                continue;
+                            };
+                            if !events.contains(&kind) || !path.starts_with(&watch.root) {
+                                continue;
+                            }
+                            let writer = engine.observe_path(&path);
+                            let Ok(slot) = Arc::clone(&capacity).acquire_owned().await else {
+                                return;
+                            };
+                            let observation = Observation { kind, writer, _slot: slot };
+                            let change = Change { id, reader, path, observation };
+                            if changes.send(change).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(error) => {
@@ -162,53 +187,43 @@ impl Watch {
             reader,
             root,
             patterns,
-            events,
             deadline: None,
             pending: BTreeMap::new(),
             batch: Batch::Idle,
         })
     }
 
-    fn observe(&mut self, event: notify::Event, engine: &WorkflowEngine) {
-        for (index, path) in event.paths.into_iter().enumerate() {
-            let kind = match event.kind {
-                EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                    Kind::Add
-                }
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                    Kind::Unlink
-                }
-                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-                    if index == 0 {
-                        Kind::Unlink
-                    } else {
-                        Kind::Add
-                    }
-                }
-                EventKind::Modify(_) => Kind::Change,
-                EventKind::Any | EventKind::Access(_) | EventKind::Other => continue,
-            };
-            if self.events.contains(&kind) && path.starts_with(&self.root) {
-                if self.pending.len() >= BATCH && !self.pending.contains_key(&path) {
-                    tracing::error!(root=%self.root.display(), "the workflow file watch filled its pending batch");
-                    continue;
-                }
-                let observed = engine.observe_path(&path);
-                let kind = if kind == Kind::Change
-                    && matches!(self.pending.get(&path), Some((Kind::Add, _)))
-                {
-                    Kind::Add
-                } else {
-                    kind
-                };
-                self.pending.insert(path, (kind, observed));
-                self.deadline = Some(if self.pending.len() >= BATCH {
-                    Instant::now()
-                } else {
-                    Instant::now() + QUIET
-                });
-            }
+    fn observe(&mut self, path: PathBuf, mut change: Observation) {
+        if change.kind == Kind::Change
+            && self
+                .pending
+                .get(&path)
+                .is_some_and(|event| event.kind == Kind::Add)
+        {
+            change.kind = Kind::Add;
         }
+        self.pending.insert(path, change);
+        self.deadline = Some(if self.pending.len() >= BATCH {
+            Instant::now()
+        } else {
+            Instant::now() + QUIET
+        });
+    }
+}
+
+fn change_kind(event: EventKind, index: usize) -> Option<Kind> {
+    match event {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+            Some(Kind::Add)
+        }
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            Some(Kind::Unlink)
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            Some(if index == 0 { Kind::Unlink } else { Kind::Add })
+        }
+        EventKind::Modify(_) => Some(Kind::Change),
+        EventKind::Any | EventKind::Access(_) | EventKind::Other => None,
     }
 }
 
@@ -226,31 +241,55 @@ pub(super) type Comparison = Result<Option<Occurrence>, PortError>;
 
 async fn compare(
     engine: Arc<WorkflowEngine>,
-    pending: BTreeMap<PathBuf, (Kind, FileObservation)>,
+    pending: BTreeMap<PathBuf, Observation>,
     root: PathBuf,
     patterns: Vec<String>,
 ) -> Comparison {
     let at = WireInstant::now();
-    let selected = tokio::task::spawn_blocking(move || {
-        let paths = pending
-            .keys()
-            .map(|path| {
-                glob_path(
-                    path.strip_prefix(&root)
-                        .expect("only paths under the watched root enter a batch"),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mask = matches(&patterns, &paths)?;
-        Ok::<_, String>(
-            pending
-                .into_iter()
-                .zip(mask)
-                .filter_map(|(entry, keep)| keep.then_some(entry))
-                .collect::<Vec<_>>(),
-        )
-    })
-    .await??;
+    // Release the reader's slots before comparing. Keep the exact writer
+    // observations and the original burst time across matcher retries.
+    let entries = pending
+        .into_iter()
+        .map(|(path, change)| (path, (change.kind, change.writer)))
+        .collect::<Vec<_>>();
+    let mut mask = Vec::with_capacity(entries.len());
+    let mut size = entries.len();
+    let mut batch = (entries, patterns, root);
+    while mask.len() < batch.0.len() {
+        let start = mask.len();
+        let end = (start + size).min(batch.0.len());
+        let outcome;
+        (batch, outcome) = tokio::task::spawn_blocking(move || {
+            let (entries, patterns, root) = &batch;
+            let paths = entries[start..end]
+                .iter()
+                .map(|(path, _)| {
+                    glob_path(
+                        path.strip_prefix(root)
+                            .expect("only paths under the watched root enter a batch"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let result = matches(patterns, &paths);
+            (batch, result)
+        })
+        .await?;
+        match outcome {
+            Ok(matched) => mask.extend(matched),
+            Err(reason) => {
+                tracing::warn!(%reason, "retrying a workflow file comparison");
+                // A large group can exceed one matcher invocation's budget.
+                size = (end - start).div_ceil(2);
+                tokio::time::sleep(RETRY_AFTER).await;
+            }
+        }
+    }
+    let (entries, _, _) = batch;
+    let selected = entries
+        .into_iter()
+        .zip(mask)
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect::<Vec<_>>();
     if selected.is_empty() {
         return Ok(None);
     }
@@ -338,7 +377,7 @@ impl Worker {
             && let Source::Files(watch) = &mut armed.source
             && change.reader == watch.reader.id()
         {
-            watch.observe(change.event, &self.services.engine);
+            watch.observe(change.path, change.observation);
         }
     }
 
