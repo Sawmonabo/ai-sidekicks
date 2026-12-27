@@ -11,7 +11,7 @@ use chromiumoxide_cdp::cdp::browser_protocol::browser::GetVersionReturns;
 use serde_json::json;
 use sidekicks_contracts::browser::{
     BrowserChromiumCannotStart, BrowserChromiumReadResponse, BrowserFetchedChromiumSource,
-    BrowserInstalledChromiumSource, FetchedChromiumReading, InstalledChromiumReading, SiteOrigin,
+    BrowserInstalledChromiumSource, FetchedChromiumReading, InstalledChromiumReading,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::MachineSettings;
@@ -31,6 +31,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{Connection, Result};
+use crate::site_data::{SignInCarry, SignInOrigins};
 
 const IDLE: Duration = Duration::from_secs(600);
 const LAUNCH: Duration = Duration::from_secs(180);
@@ -52,11 +53,21 @@ static SWITCHES: LazyLock<Vec<String>> = LazyLock::new(|| {
             *switch = format!("--disable-features={features}");
         }
     }
-    switches.extend([
-    "--enable-unsafe-swiftshader","--headless","--hide-scrollbars","--mute-audio",
-    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
-    "--site-per-process","--remote-debugging-pipe","--no-startup-window",
-    ].into_iter().map(ToOwned::to_owned));
+    switches.extend(
+        [
+            "--enable-unsafe-swiftshader",
+            "--headless",
+            "--hide-scrollbars",
+            "--mute-audio",
+            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,\
+        primaryPointerType=4,availablePointerTypes=4",
+            "--site-per-process",
+            "--remote-debugging-pipe",
+            "--no-startup-window",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned),
+    );
     switches
 });
 
@@ -176,7 +187,13 @@ impl Browsers {
             tokio::select! {
                 ()=self.launch.stop.cancelled()=>{},
                 ()=self.changed.notified()=>continue,
-                ()=async {if let Some(next)=next {tokio::time::sleep_until(next).await;}else{std::future::pending().await}}=>{}
+                () = async {
+                    if let Some(next) = next {
+                        tokio::time::sleep_until(next).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {}
             }
             let stopping = self.launch.stop.is_cancelled();
             let mut active = self.active.lock().await;
@@ -315,7 +332,7 @@ impl Browsers {
     }
 
     /// Use the shared profile unless the current sandbox requirement excludes it.
-    pub(crate) async fn sign_in(&self, origin: &SiteOrigin) -> Result<Arc<Connection>> {
+    pub(crate) async fn sign_in(&self, site: &str) -> Result<Arc<Connection>> {
         let mut active = self.active.lock().await;
         let shared = self
             .primary_locked(&mut active, true)
@@ -330,7 +347,13 @@ impl Browsers {
             .is_some_and(|browser| !browser.connection.closed());
         let target = self.connection_locked(&mut active, true, None).await?;
         if reused {
-            crate::site_data::carry(&shared, &target, &self.pages, Some(origin)).await?;
+            crate::site_data::carry(
+                &shared,
+                &target,
+                &self.pages,
+                Some(SignInCarry::Begin(site)),
+            )
+            .await?;
         }
         Ok(target)
     }
@@ -339,7 +362,7 @@ impl Browsers {
     pub(crate) async fn finish_sign_in(
         &self,
         source: &Arc<Connection>,
-        origin: &SiteOrigin,
+        origins: &SignInOrigins,
     ) -> Result<()> {
         let mut active = self.active.lock().await;
         let browser = active
@@ -352,7 +375,13 @@ impl Browsers {
                 .primary_locked(&mut active, true)
                 .await?
                 .expect("created profile");
-            crate::site_data::carry(source, &shared, &self.pages, Some(origin)).await?;
+            crate::site_data::carry(
+                source,
+                &shared,
+                &self.pages,
+                Some(SignInCarry::Finish(origins)),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -618,7 +647,8 @@ fn diagnosis(issue: sidekicks_platforms::BrowserLaunchIssue) -> Option<BrowserCh
             let packages = packages.into_iter().collect::<Vec<_>>().join(" ");
             Some(BrowserChromiumCannotStart::MissingSystemLibraries {
                 install_step: NonEmptyText::new(format!(
-                    "sudo apt-get update && sudo apt-get install -y --no-install-recommends {packages}"
+                    "sudo apt-get update && sudo apt-get install -y \
+                     --no-install-recommends {packages}"
                 ))?,
             })
         }

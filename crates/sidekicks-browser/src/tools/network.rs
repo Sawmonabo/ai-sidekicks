@@ -114,19 +114,36 @@ impl Route {
 }
 
 impl Settings {
-    pub(super) async fn initialize(&self, connection: &Connection, session: &str) -> Result<()> {
+    pub(super) async fn initialize(
+        &self,
+        connection: &Connection,
+        session: &str,
+        child: bool,
+    ) -> Result<()> {
         let mut applied = self.applied.lock().await;
-        let dirty = std::mem::replace(&mut applied.dirty, true);
-        connection
-            .call(Some(session), "Network.enable", json!({}))
-            .await?;
-        let intercept = !lock(&self.routes).is_empty();
-        Changes {
-            offline: applied.offline.then_some(true),
-            intercept: intercept.then_some(true),
+        if child {
+            connection.mark_waiting_for_policy(session)?;
         }
-        .apply(connection, session, &mut None)
-        .await?;
+        let dirty = std::mem::replace(&mut applied.dirty, true);
+        let intercept = !lock(&self.routes).is_empty();
+        let changes = Changes {
+            offline: (dirty || applied.offline).then_some(applied.offline),
+            intercept: (dirty || intercept).then_some(intercept),
+        };
+        if let Err(error) = changes.initialize(connection, session).await {
+            if !child {
+                return Err(error);
+            }
+            // A previous command can have applied despite a lost reply.
+            // Repair the whole policy once before releasing a paused target.
+            // Further failures stay dirty for the next reconciliation.
+            Changes {
+                offline: Some(applied.offline),
+                intercept: Some(intercept),
+            }
+            .initialize(connection, session)
+            .await?;
+        }
         applied.dirty = dirty;
         Ok(())
     }
@@ -152,15 +169,8 @@ impl Settings {
             if !page.events().available() {
                 continue;
             }
-            for session in page.snapshots().sessions(&page.session) {
-                let connection = &page.connection;
-                let repair = async {
-                    connection
-                        .call(Some(&session), "Network.enable", json!({}))
-                        .await?;
-                    prior.apply(connection, &session, &mut None).await
-                }
-                .await;
+            for session in page.sessions() {
+                let repair = prior.initialize(&page.connection, &session).await;
                 result = result.and(repair);
             }
         }
@@ -235,7 +245,7 @@ impl Settings {
             let mut pending = Some(admission);
             for view in live.values() {
                 let page = &view.page;
-                for session in page.snapshots().sessions(&page.session) {
+                for session in page.sessions() {
                     if let Err(error) = changes
                         .apply(&page.connection, &session, &mut pending)
                         .await
@@ -270,6 +280,14 @@ struct Changes {
 }
 
 impl Changes {
+    async fn initialize(&self, connection: &Connection, session: &str) -> Result<()> {
+        connection
+            .call(Some(session), "Network.enable", json!({}))
+            .await?;
+        self.apply(connection, session, &mut None).await?;
+        connection.resume_child(session).await
+    }
+
     async fn apply(
         &self,
         connection: &Connection,

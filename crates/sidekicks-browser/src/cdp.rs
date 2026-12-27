@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::screencast::DeviceInput;
 use crate::tools::{Admission, Expired};
 
+mod children;
+
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
 const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
@@ -85,7 +87,7 @@ impl<'a> Dispatch<'a> {
 struct Routing {
     downloads: OnceLock<(Weak<Connection>, Arc<crate::saves::Downloads>)>,
     replies: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
-    loads: Mutex<HashMap<String, Weak<Signals>>>,
+    loads: Mutex<HashMap<String, Attachment>>,
     closed: CancellationToken,
 }
 
@@ -121,6 +123,11 @@ struct Signals {
     events: Arc<crate::tools::events::Events>,
     loads: watch::Sender<VecDeque<Load>>,
     changed: watch::Sender<u64>,
+}
+
+struct Attachment {
+    load: Weak<Signals>,
+    awaiting_policy: bool,
 }
 
 #[derive(Default)]
@@ -163,7 +170,7 @@ impl Routing {
                 let frame = field(&event, "frameId")?;
                 lock(&self.loads)
                     .values()
-                    .filter_map(Weak::upgrade)
+                    .filter_map(|entry| entry.load.upgrade())
                     .find(|load| load.snapshots.contains(frame))
                     .map(|load| Arc::clone(&load.input))
             } else {
@@ -178,7 +185,7 @@ impl Routing {
             let params: Value = serde_json::from_str(params.get())?;
             if let Some(load) = lock(&self.loads)
                 .remove(field(&params, "sessionId")?)
-                .and_then(|entry| entry.upgrade())
+                .and_then(|entry| entry.load.upgrade())
             {
                 load.events.cast.end();
                 if self.downloads.get().is_none() {
@@ -201,7 +208,7 @@ impl Routing {
             && let (Some(session), Some(params)) = (frame.session_id, frame.params)
             && let Some(load) = {
                 let loads = lock(&self.loads);
-                loads.get(session).and_then(Weak::upgrade)
+                loads.get(session).and_then(|entry| entry.load.upgrade())
             }
         {
             let params: Value = serde_json::from_str(params.get())?;
@@ -215,7 +222,7 @@ impl Routing {
                 );
             if child_attached {
                 let child = field(&params, "sessionId")?;
-                lock(&self.loads).insert(child.to_owned(), Arc::downgrade(&load));
+                self.attach(child, &load);
             } else if method == "Target.detachedFromTarget"
                 && let Some(child) = params["sessionId"].as_str()
             {
@@ -246,7 +253,7 @@ impl Routing {
                 let child = field(&params, "sessionId")?.to_owned();
                 let signals = Arc::clone(&load);
                 tokio::spawn(async move {
-                    let installed = if worker {
+                    let prepared = if worker {
                         crate::choosers::picker::install(
                             &connection,
                             &child,
@@ -256,21 +263,25 @@ impl Routing {
                         )
                         .await
                     } else {
-                        let prepared = signals
+                        signals
                             .snapshots
                             .prepare_session(&connection, &child, None, &signals.input)
-                            .await;
-                        prepared.and(signals.events.initialize(&connection, &child).await)
+                            .await
                     };
-                    // A failed or racing setup must never strand a frame at startup.
-                    let resumed = connection
-                        .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
-                        .await;
-                    if let Err(error) = installed.and(resumed) {
+                    // A failed utility script cannot skip the network gate.
+                    if let Err(error) = prepared {
                         tracing::debug!(
                             error = error.as_ref(),
-                            "The child frame left during setup"
+                            "Could not prepare the child debugger"
                         );
+                    }
+                    let initialized = if worker {
+                        signals.events.install_network(&connection, &child).await
+                    } else {
+                        signals.events.initialize(&connection, &child).await
+                    };
+                    if let Err(error) = initialized {
+                        tracing::debug!(error = error.as_ref(), "Child setup did not complete");
                     }
                 });
             }
@@ -397,9 +408,14 @@ impl Connection {
                 Ok::<_, std::io::Error>(())
             };
             tokio::select! {
-                ()=routing.closed.cancelled()=>{},
-                result=write=>if let Err(error)=result{tracing::warn!(error=&error as &dyn std::error::Error,"Browser pipe write failed");},
-                result=read_pipe(reader,&routing)=>if let Err(error)=result{tracing::warn!(error=error.as_ref(),"Browser pipe read failed");}
+                () = routing.closed.cancelled() => {},
+                result = write => if let Err(error) = result {
+                    tracing::warn!(error = &error as &dyn std::error::Error,
+                        "Browser pipe write failed");
+                },
+                result = read_pipe(reader, &routing) => if let Err(error) = result {
+                    tracing::warn!(error = error.as_ref(), "Browser pipe read failed");
+                }
             }
             routing.closed.cancel();
             if let Some((_, downloads)) = routing.downloads.get() {
@@ -424,7 +440,7 @@ impl Connection {
     pub(crate) fn streaming(&self) -> bool {
         lock(&self.routing.loads)
             .values()
-            .filter_map(Weak::upgrade)
+            .filter_map(|entry| entry.load.upgrade())
             .any(|signals| signals.events.cast.active())
             || self
                 .routing
@@ -547,7 +563,7 @@ impl Connection {
                         && session.is_some_and(|id| {
                             lock(&self.routing.loads)
                                 .get(id)
-                                .and_then(Weak::upgrade)
+                                .and_then(|entry| entry.load.upgrade())
                                 .is_some_and(|load| load.input.acting())
                         }))
                     || params["userGesture"] == true)
@@ -569,7 +585,7 @@ impl Connection {
                         && let Some(session) = session
                         && let Some(load) = lock(&self.routing.loads)
                             .get(session)
-                            .and_then(Weak::upgrade)
+                            .and_then(|entry| entry.load.upgrade())
                     {
                         load.input.sent(input, device);
                     }
@@ -617,7 +633,7 @@ impl Connection {
             loads: watch::channel(VecDeque::new()).0,
             changed: watch::channel(0).0,
         });
-        lock(&self.routing.loads).insert(session.clone(), Arc::downgrade(&load));
+        self.routing.attach(&session, &load);
         let page = Page {
             headless: None,
             server_ports: Mutex::default(),
@@ -694,7 +710,7 @@ impl Drop for Page {
         self.load.events.cast.end();
         self.input_owner().files.closed();
         let owner = Arc::downgrade(&self.load);
-        lock(&self.connection.routing.loads).retain(|_, entry| !entry.ptr_eq(&owner));
+        lock(&self.connection.routing.loads).retain(|_, entry| !entry.load.ptr_eq(&owner));
     }
 }
 

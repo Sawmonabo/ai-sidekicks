@@ -3,7 +3,7 @@
 mod storage;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::pages::Refusal;
@@ -27,6 +27,7 @@ use sidekicks_contracts::wire::BoolLiteral;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use tokio::sync::Mutex;
@@ -47,11 +48,52 @@ pub(crate) struct SiteData {
 }
 
 struct SignIn {
-    origin: SiteOrigin,
+    origins: Arc<SignInOrigins>,
     viewer: Option<Viewer>,
     owner: Option<u64>,
     page: Arc<Mutex<Option<Page>>>,
     closed: CancellationToken,
+}
+
+// Keep a bounded set even when a site never stops navigating. The extra
+// origin records overflow so a partial handoff never reports success.
+const SIGN_IN_ORIGIN_LIMIT: usize = 500;
+
+/// Only committed top-level origins from this sign-in may return storage.
+/// Never retain the paths, credentials or queries in redirect URLs.
+pub(crate) struct SignInOrigins {
+    site: String,
+    visited: std::sync::Mutex<HashSet<SiteOrigin>>,
+}
+
+impl SignInOrigins {
+    /// The browser's reader records an origin synchronously before the next navigation.
+    pub(crate) fn observe(&self, address: &str) {
+        if let Ok(url) = Url::parse(address)
+            && matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| domain(host) == self.site)
+            && let Some(origin) = SiteOrigin::new(url.origin().ascii_serialization())
+        {
+            let mut visited = lock(&self.visited);
+            if visited.len() <= SIGN_IN_ORIGIN_LIMIT {
+                visited.insert(origin);
+            }
+        }
+    }
+
+    fn addresses(&self) -> Vec<String> {
+        lock(&self.visited)
+            .iter()
+            .map(|origin| origin.as_str().to_owned())
+            .collect()
+    }
+}
+
+/// At sign-in start reuse saved origins on this site. On return accept only
+/// the origins involved in this particular sign-in.
+pub(crate) enum SignInCarry<'a> {
+    Begin(&'a str),
+    Finish(&'a SignInOrigins),
 }
 
 impl SiteData {
@@ -145,13 +187,22 @@ pub(crate) async fn carry(
     source: &Arc<Connection>,
     target: &Arc<Connection>,
     store: &Store,
-    origin: Option<&SiteOrigin>,
+    sign_in: Option<SignInCarry<'_>>,
 ) -> Result<()> {
     let mut visits = store.visits().await?;
     let mut saved = cookies(source).await?;
-    if let Some(origin) = origin {
-        let host = site(origin)?;
-        visits.retain(|(visited, _)| visited == origin);
+    if let Some(sign_in) = sign_in {
+        let host = match sign_in {
+            SignInCarry::Begin(host) => {
+                visits.retain(|(origin, _)| site(origin).is_ok_and(|visited| visited == host));
+                host
+            }
+            SignInCarry::Finish(origins) => {
+                let visited = lock(&origins.visited);
+                visits.retain(|(origin, _)| visited.contains(origin));
+                origins.site.as_str()
+            }
+        };
         saved.retain(|cookie| {
             cookie["domain"]
                 .as_str()
@@ -385,6 +436,15 @@ impl<L: PageLink + 'static> Browser<L> {
                 origins.push(visited.as_str().to_owned());
             }
         }
+        // A redirect may have committed since the sign-in page opened. Clear it
+        // before its local storage can return from a secondary profile.
+        for entry in self.inner.data.sign_ins.lock().await.values() {
+            if domain.is_none() || domain.as_ref() == Some(&entry.origins.site) {
+                origins.extend(entry.origins.addresses());
+            }
+        }
+        origins.sort_unstable();
+        origins.dedup();
         if let Some(origin) = origin
             && !origins.iter().any(|value| value == origin.as_str())
         {
@@ -444,11 +504,21 @@ impl<L: PageLink + 'static> Browser<L> {
             })
             .await?;
         if !cookies_only {
-            self.inner.pages.writer.write(vec![WriteStatement{
-                sql:Cow::Borrowed("DELETE FROM preview_origins WHERE origin IN (SELECT value FROM json_each(@origins))"),
-                bindings:StatementBindings::Named(vec![text_binding("@origins",&serde_json::to_string(&origins)?)]),
-                expected_row_count:None,
-            }]).await?;
+            self.inner
+                .pages
+                .writer
+                .write(vec![WriteStatement {
+                    sql: Cow::Borrowed(
+                        "DELETE FROM preview_origins WHERE origin IN \
+                    (SELECT value FROM json_each(@origins))",
+                    ),
+                    bindings: StatementBindings::Named(vec![text_binding(
+                        "@origins",
+                        &serde_json::to_string(&origins)?,
+                    )]),
+                    expected_row_count: None,
+                }])
+                .await?;
         }
         Ok(())
     }
@@ -550,6 +620,10 @@ impl<L: PageLink + 'static> Browser<L> {
         caller: CancellationToken,
     ) -> Result<BrowserSiteSignInResponse> {
         let page_id = crate::pages::new_id();
+        let origins = Arc::new(SignInOrigins {
+            site: site(&request.origin)?,
+            visited: std::sync::Mutex::new(HashSet::from([request.origin.clone()])),
+        });
         self.inner
             .pages
             .visit(vec![request.origin.as_str().to_owned()])
@@ -587,7 +661,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
             }
         } else {
-            let connection = self.inner.browsers.sign_in(&request.origin).await?;
+            let connection = self.inner.browsers.sign_in(&origins.site).await?;
             let target = connection
                 .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
@@ -604,6 +678,10 @@ impl<L: PageLink + 'static> Browser<L> {
             page.headless = Some(crate::host::viewport::Headless::default());
             page
         };
+        page.events()
+            .sign_in
+            .set(Arc::clone(&origins))
+            .map_err(|_| Refusal::NoPage)?;
         page.input_owner()
             .files
             .attach(self.staging(), None, &page_id);
@@ -614,7 +692,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.data.sign_ins.lock().await.insert(
             page_id.clone(),
             SignIn {
-                origin: request.origin.clone(),
+                origins,
                 viewer: viewer.clone(),
                 owner,
                 page: Arc::clone(&entry),
@@ -659,6 +737,7 @@ impl<L: PageLink + 'static> Browser<L> {
         viewer: Option<&Viewer>,
         id: &PreviewPageId,
     ) -> Result<PreviewPageCloseResponse> {
+        let _held = self.inner.data.owner.lock().await;
         let entry = {
             let mut pages = self.inner.data.sign_ins.lock().await;
             if pages
@@ -683,10 +762,16 @@ impl<L: PageLink + 'static> Browser<L> {
                     page.connection
                         .call(None, "Target.closeTarget", json!({"targetId":page.target}))
                         .await?;
-                    let _held = self.inner.data.owner.lock().await;
+                }
+                let origins = entry.origins.addresses();
+                if origins.len() > SIGN_IN_ORIGIN_LIMIT {
+                    return Err("The sign-in page visited too many origins.".into());
+                }
+                self.inner.pages.visit(origins).await?;
+                if entry.owner.is_none() && !page.connection.closed() {
                     self.inner
                         .browsers
-                        .finish_sign_in(&page.connection, &entry.origin)
+                        .finish_sign_in(&page.connection, &entry.origins)
                         .await?;
                 }
                 cleanup?;

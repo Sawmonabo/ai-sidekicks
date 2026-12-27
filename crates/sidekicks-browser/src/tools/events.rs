@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rmcp::model::Tool;
 use serde_json::{Value, json};
@@ -253,6 +253,8 @@ pub(crate) struct Events {
     closed: CancellationToken,
     session: String,
     observers: Option<Observers>,
+    /// Present only on a sign-in target, before the first navigation.
+    pub(crate) sign_in: OnceLock<Arc<crate::site_data::SignInOrigins>>,
     paused: Arc<Semaphore>,
     tools: Mutex<BTreeMap<String, Vec<watch::Sender<Registration>>>>,
     document: watch::Sender<MainFrame>,
@@ -298,6 +300,7 @@ impl Events {
             closed: connection.lifetime(),
             session,
             observers,
+            sign_in: OnceLock::new(),
             paused: Arc::new(Semaphore::new(128)),
             tools: Mutex::default(),
             document: watch::channel(MainFrame {
@@ -319,17 +322,36 @@ impl Events {
 
     /// Configure each flattened debugger before releasing its scripts.
     pub(crate) async fn initialize(&self, connection: &Connection, session: &str) -> Result<()> {
-        if let Some(observers) = &self.observers {
-            if let Err(error) = connection
+        if self.observers.is_some()
+            && let Err(error) = connection
                 .call(Some(session), "WebMCP.enable", json!({}))
                 .await
-            {
-                tracing::debug!(
-                    error = error.as_ref(),
-                    "This Chromium does not report page tools"
-                );
-            }
-            observers.settings.initialize(connection, session).await?;
+        {
+            tracing::debug!(
+                error = error.as_ref(),
+                "This Chromium does not report page tools"
+            );
+        }
+        self.install_network(connection, session).await
+    }
+
+    /// Workers share the page's network policy without registering page tools.
+    /// Only unbound utility targets have no policy to install.
+    pub(crate) async fn install_network(
+        &self,
+        connection: &Connection,
+        session: &str,
+    ) -> Result<()> {
+        let child = self.session != session;
+        if let Some(observers) = &self.observers {
+            return observers
+                .settings
+                .initialize(connection, session, child)
+                .await;
+        }
+        if child {
+            connection.mark_waiting_for_policy(session)?;
+            connection.resume_child(session).await?;
         }
         Ok(())
     }
@@ -474,6 +496,12 @@ impl Events {
             {
                 lock(&self.console).clear();
                 let frame = &params["frame"];
+                if let Some(sign_in) = self.sign_in.get()
+                    && frame.get("unreachableUrl").is_none()
+                    && let Some(address) = frame["url"].as_str()
+                {
+                    sign_in.observe(address);
+                }
                 self.forget_document(field(frame, "id")?, Some(frame));
             }
             "Page.navigatedWithinDocument" => {

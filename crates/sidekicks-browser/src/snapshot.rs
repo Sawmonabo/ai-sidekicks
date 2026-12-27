@@ -270,26 +270,29 @@ impl Snapshots {
         connection
             .call(Some(session), "Runtime.enable", json!({}))
             .await?;
-        connection.call(Some(session), "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": crate::screencast::menu::LISTENER, "worldName":WORLD,"runImmediately":true})).await?;
+        connection
+            .call(
+                Some(session),
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::screencast::menu::LISTENER,
+                    "worldName":WORLD, "runImmediately":true
+                }),
+            )
+            .await?;
         crate::choosers::picker::install(connection, session, false, connection.headless(), owner)
             .await?;
-        connection.call(Some(session),"Target.setAutoAttach",json!({
-            "autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]
-        })).await?;
+        connection
+            .call(
+                Some(session),
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach":true, "waitForDebuggerOnStart":true, "flatten":true,
+                    "filter":[{"type":"iframe"},{"type":"worker"}]
+                }),
+            )
+            .await?;
         Ok(())
-    }
-
-    /// Frames in the same process share one debugger and its network policy.
-    pub(crate) fn sessions(&self, root: &str) -> std::collections::BTreeSet<String> {
-        let mut sessions = std::collections::BTreeSet::from([root.to_owned()]);
-        sessions.extend(
-            lock(&self.frames)
-                .frames
-                .values()
-                .map(|frame| frame.session.clone()),
-        );
-        sessions
     }
 
     /// Each context belongs to its frame and its own flattened session.
@@ -556,9 +559,16 @@ impl Commands<'_> {
         let node = owner["backendNodeId"]
             .as_u64()
             .ok_or("The frame has no enclosing element.")?;
-        let result = self.call(Some(&parent.session), "DOM.resolveNode", json!({
-            "backendNodeId":node, "executionContextId":parent.context, "objectGroup":"sidekicks-action"
-        })).await?;
+        let result = self
+            .call(
+                Some(&parent.session),
+                "DOM.resolveNode",
+                json!({
+                    "backendNodeId":node, "executionContextId":parent.context,
+                    "objectGroup":"sidekicks-action"
+                }),
+            )
+            .await?;
         Ok(parent.reference(field(&result["object"], "objectId")?))
     }
 
@@ -588,10 +598,17 @@ impl Commands<'_> {
         argument: Value,
         by_value: bool,
     ) -> Result<Value> {
-        let mut result=self.call(Some(&script.session),"Runtime.callFunctionOn",json!({
-            "objectId":script.object_id,"objectGroup":"sidekicks-action","functionDeclaration":function,
-            "arguments":[{"value":argument}],"returnByValue":by_value
-        })).await?;
+        let mut result = self
+            .call(
+                Some(&script.session),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":script.object_id, "objectGroup":"sidekicks-action",
+                    "functionDeclaration":function,
+                    "arguments":[{"value":argument}],"returnByValue":by_value
+                }),
+            )
+            .await?;
         if let Some(exception) = result.get("exceptionDetails") {
             return Err(exception["exception"]["description"]
                 .as_str()
