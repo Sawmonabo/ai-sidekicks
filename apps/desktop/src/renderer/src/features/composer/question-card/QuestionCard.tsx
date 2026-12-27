@@ -121,7 +121,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const { questions, delivery, onClose } = props;
   const isTool = onClose !== undefined;
   const [page, setPage] = useState(0);
-  const [hasAttempted, setAttempted] = useState(false);
+  const [attempts, setAttempts] = useState(0);
   const form = useRef<HTMLFormElement>(null);
   const drafts = useQuestionDrafts(questions, delivery.status);
   const requested = props.onDismiss !== undefined;
@@ -160,28 +160,30 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const canSkip = !isTool && current.required !== true;
   const canContinue = isTool || drafts.answers[page] !== undefined;
   const advance = (skip: boolean): void => {
-    if (disabled || (!skip && !canContinue)) return;
+    if (disabled) return;
     const invalid = form.current?.querySelector<HTMLInputElement>("input[data-number-issue]");
     if (!skip && invalid) {
-      setAttempted(true);
       invalid.focus();
+      setAttempts((count) => count + 1);
       return;
     }
+    if (!skip && !canContinue) return;
     if (!isTool && !isLast) {
       if (skip) drafts.skip(page);
+      setAttempts(0);
       setPage(page + 1);
       return;
     }
     const answers = drafts.complete(skip ? page : undefined);
     if (answers !== undefined) props.onAnswer(answers);
     else if (isTool) {
-      setAttempted(true);
       const index = drafts.answers.findIndex((answer) => answer === undefined);
       form.current
         ?.querySelectorAll("section")
         .item(index)
         ?.querySelector<HTMLElement>("input,button,textarea")
         ?.focus();
+      setAttempts((count) => count + 1);
     }
   };
   const keyDown = (event: React.KeyboardEvent<HTMLFormElement>): void => {
@@ -270,9 +272,9 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
                 draft={draft}
                 questionIndex={index}
                 questionDrafts={drafts}
-                attempted={hasAttempted}
+                attempts={attempts}
               />
-              {hasAttempted &&
+              {attempts > 0 &&
               prompt.kind !== "integer" &&
               prompt.kind !== "number" &&
               draft.typedText === "" &&
@@ -292,7 +294,10 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
             <button
               type="button"
               className="meridian-clickable-word"
-              onClick={() => setPage(page - 1)}
+              onClick={() => {
+                setAttempts(0);
+                setPage(page - 1);
+              }}
             >
               Back
             </button>
@@ -334,7 +339,7 @@ function AnswerFields(props: {
   readonly draft: QuestionDraft;
   readonly questionIndex: number;
   readonly questionDrafts: QuestionDraftsHandle;
-  readonly attempted: boolean;
+  readonly attempts: number;
 }): React.JSX.Element {
   const { prompt, draft, questionIndex, questionDrafts } = props;
   const typeAnswer = (text: string): void => questionDrafts.typeAnswer(questionIndex, text);
@@ -356,7 +361,7 @@ function AnswerFields(props: {
           prompt={prompt}
           draft={draft.typedText}
           onDraftChange={typeAnswer}
-          attempted={props.attempted}
+          attempts={props.attempts}
         />
       );
     case "flag":

@@ -10,7 +10,7 @@ import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
 /** What the card hands one number question's field. */
 export interface NumberAnswerFieldProps {
   readonly prompt: QuestionPrompt;
-  readonly attempted: boolean;
+  readonly attempts: number;
   /** The number the card holds for this question, empty while the field holds none it reads. */
   readonly draft: string;
   readonly onDraftChange: (draft: string) => void;
@@ -25,17 +25,20 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
   // The platform's field gives an empty value for text it cannot read and says so on each input,
   // which a change of value alone would miss.
   const [isUnreadable, setIsUnreadable] = useState(false);
-  const [hasBlurred, setBlurred] = useState(false);
+  // Only an edit of this field masks its warning. Blur ends the edit, and another
+  // submit shows every invalid field again, including the one that kept focus.
+  const [editingSince, setEditingSince] = useState<number | undefined>(props.attempts);
   const integer = prompt.kind === "integer";
   const issue = isUnreadable
     ? "That is not a number."
     : integer && !Number.isInteger(Number(props.draft))
       ? "That is not a whole number"
-      : prompt.required === true && props.draft === "" && props.attempted
+      : prompt.required === true && props.draft === "" && props.attempts > 0
         ? "Fill in this field"
         : undefined;
   // Bad input leaves the answer empty, so there may be no enabled submit button to press.
-  const showIssue = issue !== undefined && (isUnreadable || props.attempted || hasBlurred);
+  const showIssue =
+    issue !== undefined && ((!integer && isUnreadable) || editingSince !== props.attempts);
   return (
     <div className="meridian-input-ask__number meridian-form__field">
       <label htmlFor={fieldId} className="meridian-visually-hidden">
@@ -53,12 +56,15 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
           data-number-issue={issue}
           aria-invalid={showIssue ? true : undefined}
           aria-describedby={showIssue ? issueId : undefined}
-          onBlur={() => setBlurred(true)}
-          onFocus={() => setBlurred(false)}
+          onBlur={() => setEditingSince(undefined)}
+          onFocus={() => setEditingSince(props.attempts)}
           onInput={(event) => {
-            setIsUnreadable(event.currentTarget.validity.badInput);
+            const unreadable = event.currentTarget.validity.badInput;
+            if (unreadable) setEditingSince(props.attempts);
+            setIsUnreadable(unreadable);
           }}
           onChange={(event) => {
+            setEditingSince(props.attempts);
             props.onDraftChange(event.currentTarget.value);
           }}
         />
