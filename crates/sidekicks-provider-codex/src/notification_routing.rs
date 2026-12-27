@@ -59,6 +59,9 @@ mod servers;
 #[derive(Default)]
 pub(crate) struct CodexMcpServerStartups {
     round: HashSet<(McpServerName, ServerScope)>,
+    // List-only readings are replaceable by a complete snapshot. A startup
+    // supersedes just its own registration and carries the provider's error.
+    listed: HashSet<(McpServerName, ServerScope)>,
     // Keep each registration's newest notice in arrival order to break severity ties.
     readings: StartupReadings,
 }
@@ -153,9 +156,9 @@ impl CodexSessionRouting {
         // A resumed connection can attach after the servers have already settled.
         record.mcp_server_startups = CodexMcpServerStartups::default();
         if matches!(establishment, ThreadBaseEstablishment::Resume { .. })
-            && let Some(producer) = &record.on_mcp_server_status
+            && let Some(producer) = record.on_mcp_server_status.clone()
         {
-            servers::list_mcp_servers(record, producer).await;
+            servers::list_mcp_servers(record, &producer).await;
         }
         let released = self.router.register_session_thread(thread_id);
         let mut routed = CodexRoutedFrames::default();
@@ -734,7 +737,7 @@ impl CodexSessionRouting {
 }
 
 impl CodexMcpServerStartups {
-    /// The servers a startup was heard for since the conversation was bound.
+    /// Servers listed or reported since the conversation was bound.
     pub(crate) fn server_names(&self) -> impl Iterator<Item = &McpServerName> {
         self.readings.keys()
     }

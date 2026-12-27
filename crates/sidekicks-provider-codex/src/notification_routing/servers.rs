@@ -70,6 +70,7 @@ pub(super) async fn report_mcp_server_startup(
             continue;
         }
         let key = (emission.server_name.clone(), scope.clone());
+        startups.listed.remove(&key);
         if emission.reading == McpServerReading::Observed(McpServerStatus::Starting) {
             startups.round.insert(key);
         } else {
@@ -110,7 +111,7 @@ pub(super) async fn report_mcp_server_startup(
 /// Refresh the bound thread's tools, preserving status and text from any startup
 /// notices for the same registrations. A failed read clears unverified hints.
 pub(super) async fn list_mcp_servers(
-    record: &CodexSessionRecord,
+    record: &mut CodexSessionRecord,
     producer: &McpServerStatusProducer,
 ) {
     let listed = match record.service.connection() {
@@ -134,7 +135,36 @@ pub(super) async fn list_mcp_servers(
             .retain_mut(|(_, emission)| proxy.restore_status(emission));
         proxy.remember_statuses(&listed);
     }
-    for row in statuses_by_name(listed.rows, &record.mcp_server_startups.readings).into_values() {
+    let startups = &mut record.mcp_server_startups;
+    if listed.complete {
+        // Keep each environment's status even if the next update only names
+        // a sibling. Never carry tools or permission hints into the next list.
+        startups.readings.retain(|name, rows| {
+            rows.retain(|(scope, _)| !startups.listed.contains(&(name.clone(), scope.clone())));
+            !rows.is_empty()
+        });
+        startups.listed.clear();
+        for (scope, row) in &listed.rows {
+            let key = (row.server_name.clone(), scope.clone());
+            let rows = startups.readings.entry(key.0.clone()).or_default();
+            if !rows.iter().any(|(held, _)| held == scope) {
+                rows.insert(
+                    0,
+                    (
+                        scope.clone(),
+                        McpServerStatusEmission {
+                            server_name: row.server_name.clone(),
+                            reading: row.reading,
+                            failure_text: row.failure_text.clone(),
+                            tools: None,
+                        },
+                    ),
+                );
+                startups.listed.insert(key);
+            }
+        }
+    }
+    for row in statuses_by_name(listed.rows, &startups.readings).into_values() {
         report_reading(record.daemon_tool_servers.as_ref(), producer, row);
     }
 }

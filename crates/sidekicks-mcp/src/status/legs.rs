@@ -171,7 +171,8 @@ impl McpLegs {
     }
 
     /// Applies one server's reading from a leg, `binding` being the effective binding the leg
-    /// serves it from. A notice goes out when the leg's status or failure text changes.
+    /// serves it from. A notice goes out when the leg's status, failure text or
+    /// the binding's current tool list changes.
     /// A switch-off takes the leg out of the aggregate with a `sessionEnded`, keeping its last
     /// status. A leg serving another binding leaves the old one the same way. A switched-off leg
     /// that reports again counts as new on the binding. A reading that lists the server's tools
@@ -188,6 +189,7 @@ impl McpLegs {
             binding_id: update.binding_id,
         };
         let key = McpBindingKey::of(binding);
+        let previous_tools = update.tools.as_ref().map(|_| self.current_tools(&key));
         let mut outcome = ObservationOutcome {
             changes: Vec::new(),
             observed_binding: None,
@@ -287,7 +289,9 @@ impl McpLegs {
             );
         }
         if let McpServerReading::Observed(status) = update.reading
-            && (previous != Some(status) || failure_changed)
+            && (previous != Some(status)
+                || failure_changed
+                || previous_tools.is_some_and(|previous| previous != self.current_tools(&key)))
         {
             outcome.changes.push(StatusChange {
                 binding_key: key,
@@ -336,7 +340,7 @@ impl McpLegs {
 
     /// Stores the machine probe's newest reading of `binding` with its server's tools; its status
     /// stands for the binding only while no live leg holds one, and a change answers when the
-    /// probe's own status moved.
+    /// probe's own status or the binding's current tool list moved.
     pub(super) fn record_probe(
         &mut self,
         binding: &McpServerBindingRef,
@@ -346,6 +350,7 @@ impl McpLegs {
         observed_at: WireInstant,
     ) -> ObservationOutcome {
         let key = McpBindingKey::of(binding);
+        let previous_tools = self.current_tools(&key);
         let binding_status = self
             .bindings
             .entry(key.clone())
@@ -361,7 +366,7 @@ impl McpLegs {
             observed_at,
         });
         self.refold(&key);
-        let changes = (previous_status != status)
+        let changes = (previous_status != status || previous_tools != self.current_tools(&key))
             .then_some(StatusChange {
                 binding_key: key,
                 origin: ChangeOrigin::MachineProbe,
@@ -404,6 +409,21 @@ impl McpLegs {
         }
     }
 
+    // A later report from a different leg can change the inventory even if
+    // that particular leg's own list is unchanged.
+    fn current_tools(&self, key: &McpBindingKey) -> Arc<[McpListedTool]> {
+        let Some(binding) = self.bindings.get(key) else {
+            return Arc::default();
+        };
+        // The stored instant is fixed-width UTC text, so its text order is its time order.
+        live_servers(&self.legs, key, binding)
+            .filter_map(|(_, server, _)| server.tools.as_ref())
+            .max_by(|one, other| one.observed_at.as_str().cmp(other.observed_at.as_str()))
+            .map(|reading| Arc::clone(&reading.tools))
+            .or_else(|| binding.probe.as_ref().map(|probe| Arc::clone(&probe.tools)))
+            .unwrap_or_default()
+    }
+
     /// `key`'s status, the legs in its aggregate, its server's newest tools (the newest list a
     /// live leg in the aggregate reported, else the probe's) and the failure text of the deciding
     /// reading for a `failed` status; `unknown` with no leg and no tools for a binding
@@ -419,11 +439,6 @@ impl McpLegs {
             };
         };
         let fold = fold(&self.legs, key, binding_status);
-        // The stored instant is fixed-width UTC text, so its text order is its time order.
-        let leg_tools = live_servers(&self.legs, key, binding_status)
-            .filter_map(|(_, server, _)| server.tools.as_ref())
-            .max_by(|one, other| one.observed_at.as_str().cmp(other.observed_at.as_str()))
-            .map(|reading| Arc::clone(&reading.tools));
         let legs: Vec<McpServerLegStatus> = live_servers(&self.legs, key, binding_status)
             .map(|(leg_id, server, status)| leg_status(leg_id, server, status))
             .collect();
@@ -435,14 +450,7 @@ impl McpLegs {
             failure_text,
             legs,
             observed_at: fold.observed_at,
-            tools: leg_tools
-                .or_else(|| {
-                    binding_status
-                        .probe
-                        .as_ref()
-                        .map(|probe| Arc::clone(&probe.tools))
-                })
-                .unwrap_or_default(),
+            tools: self.current_tools(key),
         }
     }
 

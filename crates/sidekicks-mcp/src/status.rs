@@ -154,7 +154,8 @@ impl McpServerStatusTracker {
     }
 
     /// Applies one server's reading from a leg, `binding` being the effective binding the leg
-    /// serves the server from. A reading for a retired leg changes nothing.
+    /// serves the server from. A changed tool list invalidates the inventory
+    /// through the same notice. A reading for a retired leg changes nothing.
     fn observe(&self, binding: &McpServerBindingRef, update: McpServerStatusUpdate) {
         let observed_at = WireInstant::now();
         let mut legs = lock(&self.legs);
@@ -178,7 +179,7 @@ impl McpServerStatusTracker {
 
     /// Stores the machine probe's newest reading of `binding` with its server's `tools`; its
     /// status stands for the binding while no live leg holds one, a `machineProbe` notice goes
-    /// out when the probe's own status changed, and the binding goes to the drain as a leg's
+    /// out when the probe's status or the current list changed, and the binding goes to the drain as a leg's
     /// reading does.
     pub(crate) fn record_probe(
         &self,

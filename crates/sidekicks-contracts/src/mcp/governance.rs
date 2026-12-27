@@ -87,20 +87,21 @@ macro_rules! status_notice {
 }
 
 status_notice! {
-    /// `mcp.server.status.changed`, the live notice of a status change on `mcp.subscribe`,
+    /// `mcp.server.status.changed`, the live notice of a server update on `mcp.subscribe`,
     /// written to no log, tagged on `origin`, placed on its row by `serverBindingId`: a
-    /// `sessionFeed` notice names the session and the live leg whose own status changed, its two
+    /// `sessionFeed` notice names the session and the live leg that reported, its two
     /// statuses that leg's, so a page updates that leg's line; a `sessionEnded` notice names the
     /// session whose leg left, its `status` the aggregate over the legs that remain; a
     /// `machineProbe` notice carries the probe's own readings and names neither.
+    /// Equal statuses can mark a change to the current tool list or failure text.
     pub enum McpServerStatusChangedNotice {
-        /// A session's live leg's own status changed.
+        /// A session's live leg reported a change.
         SessionFeed {
             /// The session.
             session_id: SessionId,
             /// The live leg.
             binding_id: RuntimeBindingId,
-            /// When the leg's reading that changed its status was observed.
+            /// When the leg's reading was observed.
             observed_at: WireInstant,
         },
         /// A session's leg left the aggregate: the session closed, its driver exited, the leg
