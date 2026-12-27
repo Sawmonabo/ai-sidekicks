@@ -6,7 +6,7 @@
 //! files Claude Code keeps for the conversation under the same config folder and the daemon's
 //! scratch folder, a batch of conversations of one home listing each folder it searches once.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -23,7 +23,6 @@ use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::missing_entry::MissingEntry;
 
 use crate::session::conversation_file::lines::read_conversation_lines;
-use crate::session::conversation_file::plans::ClaudeConversationPlans;
 use crate::session::frame_observation::ClaudeToolUseMetadata;
 use crate::session::plan_files::find_claude_plan_files;
 use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_folder};
@@ -395,13 +394,12 @@ pub(crate) async fn list_claude_conversation_files(
 /// Claude Code keeps beside its conversation file. Under the config
 /// folder its file history, session environment, task list, debug log, uploads, dev mods and
 /// image cache; under the home's scratch folder, the daemon's `CLAUDE_CODE_TMPDIR`, its folder in
-/// each project; and the plan files `plans` names, in the default plans folder and the folder of
-/// each plan path. Each scratch and plans folder is listed once. Fails with the first read or
-/// removal failure.
+/// each project, and the proven plans in each specific directory. Each scratch and plans
+/// folder is listed once. Fails with the first read or removal failure.
 pub(crate) async fn delete_claude_side_files(
     folders: &ClaudeConversationFolders<'_>,
     session_ids: &[&str],
-    plans: &ClaudeConversationPlans,
+    plans: &BTreeMap<PathBuf, BTreeSet<String>>,
 ) -> io::Result<()> {
     let config_folder = folders.config_folder;
     let scratch_projects = list_scratch_projects(&compose_claude_scratch_folder(
@@ -428,14 +426,6 @@ pub(crate) async fn delete_claude_side_files(
                 .map(|scratch_project| scratch_project.join(session_id)),
         );
     }
-    let plan_folders: BTreeSet<PathBuf> = std::iter::once(config_folder.join("plans"))
-        .chain(
-            plans
-                .plan_file_paths
-                .iter()
-                .filter_map(|path| path.parent().map(Path::to_path_buf)),
-        )
-        .collect();
     for path in removed {
         let root = if path.starts_with(config_folder) {
             config_folder
@@ -444,7 +434,7 @@ pub(crate) async fn delete_claude_side_files(
         };
         super::purge::remove_side_file(root, path, true).await?;
     }
-    for path in find_claude_plan_files(&plan_folders, &plans.plan_slugs).await? {
+    for path in find_claude_plan_files(plans).await? {
         let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let root = if root.starts_with(config_folder) {
             config_folder

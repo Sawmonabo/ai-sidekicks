@@ -396,6 +396,7 @@ impl SessionForks {
             })
             .await?;
         let conversation = SessionConversation {
+            plan_file_paths: Vec::new(),
             resume_handle: handle.resume_handle.clone(),
             provider_account_id: source.binding.spawn_config.provider_account_id.clone(),
             runtime_metadata: handle.runtime_metadata.clone(),
@@ -460,7 +461,6 @@ impl SessionForks {
                         place: source.session.place.clone(),
                         session_id,
                         conversations: vec![conversation],
-                        plan_file_paths: Vec::new(),
                     })
                     .await
             }

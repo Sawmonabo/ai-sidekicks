@@ -1,26 +1,20 @@
 //! The plan files Claude Code keeps for a conversation: `<slug>.md` and each helper's
-//! `<slug>-agent-<agent id>.md`, beside it, for every slug the conversation carries, in the default
-//! `<config folder>/plans` and in the folder of each plan path Claude Code reported.
+//! `<slug>-agent-<agent id>.md`, beside it in that plan’s own directory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::session::settings_file::is_unreadable_path;
 
-/// The plan files of the conversations whose plan names `plan_slugs` hold, among the entries of
-/// each of `plan_folders`, each folder listed once. Only a listed entry whose name is one of
+/// List each plan directory once. Only a listed entry whose name is one of
 /// those plan names is answered, so a reported path never names any other file. A folder that is
 /// missing or unreadable holds none; fails with any other read failure.
 pub(crate) async fn find_claude_plan_files(
-    plan_folders: &BTreeSet<PathBuf>,
-    plan_slugs: &BTreeSet<String>,
+    plan_folders: &BTreeMap<PathBuf, BTreeSet<String>>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    if plan_slugs.is_empty() {
-        return Ok(found);
-    }
-    for folder in plan_folders {
+    for (folder, plan_slugs) in plan_folders {
         let mut entries = match tokio::fs::read_dir(folder).await {
             Ok(entries) => entries,
             Err(error) if is_unreadable_path(&error) => continue,

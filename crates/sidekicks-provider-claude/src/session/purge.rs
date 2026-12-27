@@ -2,7 +2,7 @@
 //! kept in: the conversations of one home are deleted together, every home is tried, and the homes
 //! that failed are returned together. Held transcripts are removed last.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,7 @@ struct ClaudeHomeConversations<'a> {
     home: PathBuf,
     provider_account_id: ProviderAccountId,
     handles: Vec<&'a str>,
+    recorded: HashMap<&'a str, &'a [PathBuf]>,
 }
 
 impl ClaudeSpawnSources {
@@ -132,10 +133,6 @@ impl ClaudeSpawnSources {
                 Ok(()) => params.conversations.push(conversation),
                 Err(error) => outcomes.push(Err(error)),
             }
-        }
-        if !outcomes.is_empty() {
-            // An unverified home cannot authorize deletion of shared plan paths.
-            params.plan_file_paths.clear();
         }
         if !params.conversations.is_empty() {
             outcomes.push(self.delete_checked_homes(params, guest.as_deref()).await);
@@ -199,10 +196,11 @@ pub(crate) async fn purge_claude_conversations(
         {
             if !kept.handles.contains(&handle) {
                 kept.handles.push(handle);
+                kept.recorded.insert(handle, &conversation.plan_file_paths);
             }
             continue;
         }
-        // A missing home can still have a recorded plan or a scratch directory to clear.
+        // Even a missing home can leave a scratch directory.
         if let Err(source) = check_local_home(place.data_folder, &home).await {
             outcomes.push(Err(ClaudePurgeError::HomeUnresolved {
                 provider_account_id: account.clone(),
@@ -214,10 +212,11 @@ pub(crate) async fn purge_claude_conversations(
             home,
             provider_account_id: account.clone(),
             handles: vec![handle],
+            recorded: HashMap::from([(handle, conversation.plan_file_paths.as_slice())]),
         });
     }
     for home in homes {
-        let deleted = delete_home_conversations(params, place, &home).await;
+        let deleted = delete_home_conversations(place, &home).await;
         outcomes.push(deleted);
     }
     settle_all(outcomes, "deleting the session's Claude Code conversations")?;
@@ -226,7 +225,6 @@ pub(crate) async fn purge_claude_conversations(
 
 // Read through the exact selected files before removing any side files.
 async fn delete_home_conversations(
-    params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
     home: &ClaudeHomeConversations<'_>,
 ) -> Result<(), ClaudePurgeError> {
@@ -238,10 +236,7 @@ async fn delete_home_conversations(
     let files = list_claude_conversation_files(&home.home, &home.handles)
         .await
         .map_err(delete_failed)?;
-    let mut plans = ClaudeConversationPlans::default();
-    for plan_file_path in &params.plan_file_paths {
-        plans.add_recorded_plan_file_path(plan_file_path);
-    }
+    let mut transcripts = HashMap::<String, ClaudeConversationPlans>::new();
     let mut originals = Vec::new();
     for (native, transcript) in files.transcripts {
         let selected = Transcript::open(home.home.clone(), transcript)
@@ -251,13 +246,18 @@ async fn delete_home_conversations(
             selected.reader().map_err(delete_failed)?,
             &selected.path,
             &native,
-            &mut plans,
+            transcripts.entry(native.clone()).or_default(),
         )
         .await
         .map_err(delete_failed)?;
         originals.push(selected);
     }
-    plans.exclude_inherited();
+    // Finish side files before any transcript goes away. On a retry, an already
+    // removed transcript cannot disprove that a recorded path came from a fork.
+    let mut plans = BTreeMap::new();
+    for (native, transcript) in transcripts {
+        transcript.collect(&home.home, home.recorded[native.as_str()], &mut plans);
+    }
     for native in &home.handles {
         crate::session::conversation_file::copy::require_idle(&home.home, native)
             .await
@@ -513,7 +513,6 @@ mod tests {
         let deleted = [
             recorded_plan.clone(),
             work.join("plans").join("calm-heron-agent-b2.md"),
-            work.join("plans").join("brave-otter-agent-a1.md"),
             home.join("plans").join("brave-otter.md"),
             projects
                 .join("-work")
@@ -540,6 +539,7 @@ mod tests {
             home.join("tasks").join(EMPTY_CONVERSATION).join("t"),
         ];
         let kept = [
+            work.join("plans").join("brave-otter-agent-a1.md"),
             home.join("plans").join("-agent-a1.md"),
             elsewhere.join("notes.md"),
             work.join("plans").join("other.md"),
@@ -565,12 +565,15 @@ mod tests {
                 .iter()
                 .map(|handle| SessionConversation {
                     resume_handle: (*handle).to_owned(),
+                    plan_file_paths: (*handle == CONVERSATION)
+                        .then(|| recorded_plan.clone())
+                        .into_iter()
+                        .collect(),
                     provider_account_id: ProviderAccountId::new("account-b".to_owned())
                         .expect("an account id fits"),
                     runtime_metadata: claude_conversation_home_metadata(&home),
                 })
                 .collect(),
-            plan_file_paths: vec![recorded_plan.clone()],
         };
         let purge = |params: PurgeSessionParams| {
             let place = &place;

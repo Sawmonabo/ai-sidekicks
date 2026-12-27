@@ -13,6 +13,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::SessionConversation;
 use sidekicks_provider::left_conversations::{ConversationStore, read_left_conversations};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 
 use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
 use crate::run::stored_leg::read_session_bindings;
@@ -24,10 +25,8 @@ pub mod purge;
 /// left and its plan files.
 pub const SESSION_CONVERSATIONS_STATEMENT_CAPACITY: usize = 4;
 
-// Each plan file path the session's proposed plans name, with the provider the proposing run runs
-// on, read as `read_run_provider` reads it: the run's own nearest binding, or a provider
-// subagent's parent's whose process it runs in. Through the index of a session's events by type
-// and the bindings' run index; a plan whose run has no binding up its lineage is left out.
+// A native helper's plan belongs to its nearest process-owning run. A run
+// can have multiple bindings, so qualify the conversation in the same snapshot.
 static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH RECURSIVE proposed AS (
@@ -38,15 +37,15 @@ static PLAN_FILE_PATHS_SQL: LazyLock<String> = LazyLock::new(|| {
       AND json_type(payload, '$.planFilePath') = 'text'
   ),
   {lineage}
-  SELECT DISTINCT provider_name, plan_file_path FROM (
+  SELECT DISTINCT owner_run_id, plan_file_path FROM (
     SELECT proposed.plan_file_path,
-      (SELECT binding.provider_name FROM lineage
+      (SELECT binding.run_id FROM lineage
         JOIN runtime_bindings AS binding ON binding.run_id = lineage.run_id
         WHERE lineage.origin_run_id = proposed.run_id
-        {NEAREST_LINEAGE_BINDING_ORDER_SQL}) AS provider_name
+        {NEAREST_LINEAGE_BINDING_ORDER_SQL}) AS owner_run_id
     FROM proposed
   )
-  WHERE provider_name IS NOT NULL",
+  WHERE owner_run_id IS NOT NULL",
         plan_proposed = SessionEventType::PlanProposed.as_str(),
         lineage = provider_lineage_sql("SELECT DISTINCT proposed.run_id AS run_id FROM proposed"),
     )
@@ -71,7 +70,14 @@ pub fn read_session_conversations(
     purpose: ConversationRead<'_>,
 ) -> rusqlite::Result<Vec<(ProviderId, Vec<SessionConversation>)>> {
     let snapshot = reader.unchecked_transaction()?;
-    let mut bound: Vec<_> = read_session_bindings(&snapshot, session_id)?
+    let bindings = read_session_bindings(&snapshot, session_id)?;
+    let mut plans = match purpose {
+        ConversationRead::Memory => HashMap::new(),
+        ConversationRead::Purge(_) => {
+            read_session_plan_file_paths(&snapshot, session_id, &bindings)?
+        }
+    };
+    let mut bound: Vec<_> = bindings
         .into_iter()
         .filter_map(|binding| {
             let resume_handle = binding.resume_handle.filter(|handle| !handle.is_empty())?;
@@ -106,7 +112,9 @@ pub fn read_session_conversations(
         .chain(left);
     for (provider, resume_handle, provider_account_id, runtime_metadata) in conversations {
         let store = ConversationStore::read(&provider_account_id, &runtime_metadata)?;
-        if !listed.insert((provider.clone(), store.clone(), resume_handle.clone())) {
+        let key = (provider.clone(), store.clone(), resume_handle.clone());
+        let plan_file_paths = plans.remove(&key).unwrap_or_default();
+        if !listed.insert(key) {
             continue;
         }
         // Keep the provider even if its only thread is shared. It may have private role
@@ -130,6 +138,7 @@ pub fn read_session_conversations(
             continue;
         }
         by_provider[index].1.push(SessionConversation {
+            plan_file_paths,
             resume_handle,
             provider_account_id,
             runtime_metadata,
@@ -138,25 +147,50 @@ pub fn read_session_conversations(
     Ok(by_provider)
 }
 
-/// The plan files each provider of `session_id` reported writing, keyed by the provider the run
-/// whose `plan.proposed` event recorded it runs on, a provider subagent's through its parent, each
-/// once per provider.
-/// Fails when the read fails.
-pub(crate) fn read_session_plan_file_paths(
+type Conversation = (ProviderId, ConversationStore, String);
+
+// A later fork, restore or change of home must not inherit a plan from another
+// conversation. An ambiguous run leaves only the transcripts as evidence.
+fn read_session_plan_file_paths(
     reader: &Connection,
     session_id: SessionId,
-) -> rusqlite::Result<HashMap<String, Vec<PathBuf>>> {
-    let mut by_provider: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    bindings: &[RuntimeBinding],
+) -> rusqlite::Result<HashMap<Conversation, Vec<PathBuf>>> {
+    let mut paths = HashMap::<String, Vec<PathBuf>>::new();
     let mut statement = reader.prepare_cached(&PLAN_FILE_PATHS_SQL)?;
     let rows = statement.query_map([session_id.text().as_str()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     for row in rows {
-        let (provider, plan_file_path) = row?;
-        by_provider
-            .entry(provider)
-            .or_default()
-            .push(PathBuf::from(plan_file_path));
+        let (run, path) = row?;
+        paths.entry(run).or_default().push(PathBuf::from(path));
     }
-    Ok(by_provider)
+    let mut owners = HashMap::new();
+    for binding in bindings {
+        let run = binding.run_id.text();
+        if !paths.contains_key(run.as_str()) {
+            continue;
+        }
+        let store = ConversationStore::read(
+            &binding.spawn_config.provider_account_id,
+            &binding.runtime_metadata,
+        )?;
+        let key = binding
+            .resume_handle
+            .as_ref()
+            .map(|native| (binding.provider_name.clone(), store, native.clone()));
+        let owner = owners
+            .entry(run.as_str().to_owned())
+            .or_insert_with(|| key.clone());
+        if *owner != key {
+            *owner = None;
+        }
+    }
+    let mut qualified = HashMap::<Conversation, Vec<PathBuf>>::new();
+    for (run, files) in paths {
+        if let Some(Some(owner)) = owners.remove(&run) {
+            qualified.entry(owner).or_default().extend(files);
+        }
+    }
+    Ok(qualified)
 }

@@ -75,11 +75,11 @@ async fn a_purge_deletes_an_unpinned_conversation_from_the_switching_home_alone(
         place: None,
         session_id: new_session_id(),
         conversations: vec![SessionConversation {
+            plan_file_paths: Vec::new(),
             resume_handle: SWITCHING_THREAD.to_owned(),
             provider_account_id: test_provider_account_id(),
             runtime_metadata,
         }],
-        plan_file_paths: Vec::new(),
     };
 
     let purged = purge_codex_conversations(

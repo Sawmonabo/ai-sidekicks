@@ -510,6 +510,8 @@ pub struct SessionGoalParams {
 /// with it, which names the home holding it where the provider keeps that apart from the account's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConversation {
+    /// Plan paths recorded for this exact conversation and home during purge.
+    pub plan_file_paths: Vec<PathBuf>,
     /// The handle the conversation was resumed from.
     pub resume_handle: String,
     /// The account it ran on.
@@ -530,9 +532,6 @@ pub struct PurgeSessionParams {
     pub session_id: SessionId,
     /// Its conversations, newest first.
     pub conversations: Vec<SessionConversation>,
-    /// Each plan file this driver's provider reported writing in the session, as the daemon
-    /// recorded it.
-    pub plan_file_paths: Vec<PathBuf>,
 }
 
 /// Params of `update_session_mode`: Build or Plan, applied by the provider from the next turn.

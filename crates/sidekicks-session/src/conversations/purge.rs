@@ -55,7 +55,7 @@ impl ConversationPurge {
         &self,
         session_id: SessionId,
     ) -> Result<(), ConversationPurgeError> {
-        let (place, conversations, mut plan_file_paths) = self
+        let (place, conversations) = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 let place = sidekicks_store::database::session_place::read_session_place(
@@ -67,11 +67,7 @@ impl ConversationPurge {
                     session_id,
                     super::ConversationRead::Purge(place.as_ref()),
                 )?;
-                Ok::<_, ConversationPurgeError>((
-                    place,
-                    conversations,
-                    super::read_session_plan_file_paths(reader, session_id)?,
-                ))
+                Ok::<_, ConversationPurgeError>((place, conversations))
             })
             .await?;
         let mut purges = Vec::with_capacity(conversations.len());
@@ -86,9 +82,6 @@ impl ConversationPurge {
                     place: place.clone(),
                     session_id,
                     conversations,
-                    plan_file_paths: plan_file_paths
-                        .remove(provider.as_str())
-                        .unwrap_or_default(),
                 },
             ));
         }

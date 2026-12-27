@@ -2,7 +2,7 @@
 //! conversation's plan files, the `slug` of its rows, and every plan path it reported, on a plan
 //! mode attachment, on the `ExitPlanMode` call and on that call's result.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::ops::ControlFlow;
@@ -25,15 +25,13 @@ const PLAN_ATTACHMENT_TYPES: [&str; 4] = [
 // The tool Claude Code leaves plan mode through, whose input and result carry the plan's path.
 const EXIT_PLAN_MODE_TOOL: &str = "ExitPlanMode";
 
-/// The plan names and plan paths of a session's conversations, gathered across their files.
+/// One native conversation, including its transcript copies in this home.
 #[derive(Default)]
 pub(crate) struct ClaudeConversationPlans {
-    /// Every non-empty `slug`, and the stem of every plan path the daemon recorded, each naming a
-    /// conversation's plan files.
-    pub(crate) plan_slugs: BTreeSet<String>,
+    plan_slugs: BTreeSet<String>,
     /// Every absolute plan path reported; a path that is not absolute, or a claude.ai address a
     /// session with no disk reports, is left out.
-    pub(crate) plan_file_paths: BTreeSet<PathBuf>,
+    plan_file_paths: BTreeSet<PathBuf>,
     inherited: BTreeSet<String>,
 }
 
@@ -172,29 +170,42 @@ pub(crate) async fn read_claude_conversation_plans(
 }
 
 impl ClaudeConversationPlans {
-    /// Copied plan references and the same paths in the session's event history
-    /// belong to the original, even if a resumed fork reports them again.
-    pub(crate) fn exclude_inherited(&mut self) {
+    /// Group proven slugs by directory. Only a recorded proposal can supply
+    /// a new slug. An attachment can name any file, so its name must already
+    /// belong to this transcript. Never reassign a copied plan to the fork.
+    pub(crate) fn collect(
+        mut self,
+        home: &Path,
+        recorded: &[PathBuf],
+        folders: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+    ) {
         self.plan_slugs
             .retain(|slug| !self.inherited.contains(slug));
-        self.plan_file_paths.retain(|path| {
-            path.file_stem()
-                .and_then(OsStr::to_str)
-                .is_some_and(|stem| !self.inherited.contains(stem))
-        });
-    }
-
-    /// Keeps `plan_file_path`, a plan path the daemon recorded from Claude Code's own report, where
-    /// it is absolute, with its file stem as one of the conversation's plan names, so the plan and
-    /// its helpers' plans go though no file gave that name.
-    pub(crate) fn add_recorded_plan_file_path(&mut self, plan_file_path: &Path) {
-        if !plan_file_path.is_absolute() {
-            return;
+        let mut located = BTreeSet::new();
+        for path in recorded.iter().chain(
+            self.plan_file_paths
+                .iter()
+                .filter(|path| plan_stem(path).is_some_and(|name| self.plan_slugs.contains(name))),
+        ) {
+            if path.is_absolute()
+                && let Some(stem) = plan_stem(path)
+                && !self.inherited.contains(stem)
+                && let Some(parent) = path.parent()
+            {
+                located.insert(stem.to_owned());
+                folders
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(stem.to_owned());
+            }
         }
-        if let Some(plan_slug) = plan_file_path.file_stem().and_then(OsStr::to_str) {
-            self.plan_slugs.insert(plan_slug.to_owned());
+        // Claude can write a plan without ever exiting plan mode.
+        for slug in self.plan_slugs.difference(&located) {
+            folders
+                .entry(home.join("plans"))
+                .or_default()
+                .insert(slug.clone());
         }
-        self.plan_file_paths.insert(plan_file_path.to_path_buf());
     }
 
     // Keeps a path a row reported where it is absolute; its stem names no plan, since a row's
@@ -206,6 +217,19 @@ impl ClaudeConversationPlans {
             self.plan_file_paths.insert(path.to_path_buf());
         }
     }
+}
+
+fn plan_stem(path: &Path) -> Option<&str> {
+    if path
+        .components()
+        .any(|item| matches!(item, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".md")
+        .filter(|name| !name.is_empty())
 }
 
 lenient_object!(
