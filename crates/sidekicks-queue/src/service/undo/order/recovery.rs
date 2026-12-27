@@ -20,6 +20,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::checkpoints::put_back::{
     CheckpointFiles, FileProgress, PreparedFiles, PutBackError,
 };
@@ -180,7 +181,7 @@ impl UndoService {
                             if !storage_interrupted(&error) {
                                 tracing::warn!(
                                     %session,
-                                    error = &error as &(dyn Error + 'static),
+                                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                                     "could not return the interrupted edit"
                                 );
                             }
@@ -188,7 +189,7 @@ impl UndoService {
                     }
                     Err(error) => {
                         tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
                             "could not read interrupted edits"
                         );
                     }
@@ -388,7 +389,7 @@ impl UndoService {
                 if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
                     tracing::warn!(
                         %session,
-                        error = &error as &(dyn Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "saving the file result with the final receipt"
                     );
                     confirmed = false;

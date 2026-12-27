@@ -17,6 +17,7 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::provider_session::hand_over::RecoveryHandOver;
 use sidekicks_queue::service::undo::order::helper::HelperRestore;
@@ -63,7 +64,7 @@ impl RunRecovery {
             Err(error) => {
                 if !self.undo.defer_interrupted(&error) || startup {
                     tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "could not read interrupted restores"
                     );
                 }
@@ -81,7 +82,7 @@ impl RunRecovery {
                 if !self.undo.defer_interrupted(&error) || startup {
                     tracing::warn!(
                         %session,
-                        error = &error as &(dyn Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "could not confirm the Sidekick’s interrupted undo"
                     );
                 }
@@ -109,7 +110,7 @@ impl RunRecovery {
                         if !self.undo.defer_interrupted(cause) || startup {
                             tracing::warn!(
                                 %session,
-                                error = &error as &(dyn Error + 'static),
+                                error = &RedactedError::new(&error) as &(dyn Error + 'static),
                                 "could not verify the recovery answer"
                             );
                         }
@@ -124,7 +125,7 @@ impl RunRecovery {
             {
                 tracing::warn!(
                     %session,
-                    error = &error as &(dyn Error + 'static),
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "could not finish the interrupted restore"
                 );
             }
@@ -275,7 +276,7 @@ impl RunRecovery {
                                 return Err(failed(error));
                             }
                             tracing::warn!(
-                                error = &*error as &(dyn Error + 'static),
+                                error = &RedactedError::new(&*error) as &(dyn Error + 'static),
                                 "the provider received the brief but its run could not start"
                             );
                         }
