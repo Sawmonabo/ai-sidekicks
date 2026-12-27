@@ -5,7 +5,7 @@
 //! session's own conversation reported to its status sink, and every frame the router keeps
 //! handed to the frame delivery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use futures::future::join_all;
 use serde::Deserialize;
@@ -18,7 +18,6 @@ use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::terminal_emission_gate::TerminalEmissionGate;
 use sidekicks_provider::thread_frame_router::{
     ChildRegistrationResult, ChildSpendAttribution, ChildThreadAnnouncement, RoutableProviderFrame,
@@ -38,6 +37,7 @@ use crate::compaction::item::hold_codex_compaction_reading;
 use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
 use crate::event_normalizer::classify_codex_frame_family_for_routing;
+use crate::mcp::status_list::{ServerScope, StartupReadings};
 use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
@@ -54,15 +54,13 @@ use crate::web_search::CodexWebSearch;
 
 mod servers;
 
-/// What the tool servers' startups on a session's conversation said: the round that is starting,
-/// armed by its first `starting` and listed once every server it saw start has settled, and each
-/// server's newest startup reading, which a list leaves as it is.
+/// Startups on this conversation. Identically named servers can start and finish
+/// independently in different environments.
 #[derive(Default)]
 pub(crate) struct CodexMcpServerStartups {
-    // The servers of the open round still starting; `None` between rounds.
-    round: Option<HashSet<McpServerName>>,
-    // Each server's newest startup reading and its text.
-    readings: HashMap<McpServerName, (McpServerReading, Option<String>)>,
+    round: HashSet<(McpServerName, ServerScope)>,
+    // Keep each registration's newest notice in arrival order to break severity ties.
+    readings: StartupReadings,
 }
 
 /// One notification as the frame router sees it, kept whole so a held frame can be delivered once

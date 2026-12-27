@@ -27,16 +27,17 @@ use crate::mcp::config::plugins::{CodexPluginServer, prepare_plugin_data};
 use crate::mcp::config::server_name_at;
 use crate::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
 use crate::mcp::inspection::ListedServer;
-use crate::mcp::status_list::{list_codex_mcp_server_status_pages, list_codex_mcp_server_statuses};
+use crate::mcp::status_list::{
+    ServerScope, StartupReadings, list_codex_mcp_server_status_pages,
+    list_codex_mcp_server_statuses, status_page, statuses_by_name,
+};
 use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{CodexDetachedFrames, CodexDetachedReceiver};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::thread::view::read_thread;
-use crate::tools::{
-    normalize_codex_mcp_server_status_list, normalize_codex_mcp_server_status_notification,
-};
+use crate::tools::normalize_codex_mcp_server_status_notification;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// The servers one throwaway conversation starts, and the folder it starts in.
@@ -406,7 +407,7 @@ async fn probe_site(
     let readings = site
         .servers
         .iter()
-        .map(|server| read_server(server, statuses.remove(server.wire_name.as_str())))
+        .map(|server| read_server(server, statuses.remove(&server.wire_name)))
         .collect();
     Ok(readings)
 }
@@ -474,17 +475,17 @@ async fn wait_for_startups(
     frames: &mut CodexDetachedReceiver,
     thread_id: &str,
     site: &CodexMcpProbeSite,
-) -> Result<HashMap<String, McpServerStatusEmission>, CodexError> {
+) -> Result<HashMap<McpServerName, McpServerStatusEmission>, CodexError> {
     let wanted: HashSet<_> = site
         .servers
         .iter()
         .filter(|server| !server.is_kept_out)
         .map(|server| server.wire_name.as_str())
         .collect();
-    let mut statuses = HashMap::new();
     if wanted.is_empty() {
-        return Ok(statuses);
+        return Ok(HashMap::new());
     }
+    let mut statuses = Vec::new();
     let mut pending = HashSet::new();
     list_codex_mcp_server_status_pages(
         connection,
@@ -492,18 +493,21 @@ async fn wait_for_startups(
         None,
         McpServerStatusDetail::ToolsAndAuthOnly,
         |rows| {
-            for row in rows.as_array().into_iter().flatten() {
-                if row.get("runtimeStatus").and_then(Value::as_str) == Some("starting")
-                    && let Some(name) = row.get("name").and_then(Value::as_str)
-                    && wanted.contains(name)
-                {
-                    pending.insert(name.to_owned());
+            let (_, entries) = status_page(rows);
+            for (scope, row, emission) in entries {
+                if !wanted.contains(emission.server_name.as_str()) {
+                    continue;
                 }
-            }
-            let listed = normalize_codex_mcp_server_status_list(rows);
-            log_rejections(&listed);
-            for emission in listed.emissions {
-                statuses.insert(emission.server_name.as_str().to_owned(), emission);
+                let key = (emission.server_name.clone(), scope);
+                if key.1 != ServerScope::Unknown
+                    && row
+                        .and_then(|row| row.get("runtimeStatus"))
+                        .and_then(Value::as_str)
+                        == Some("starting")
+                {
+                    pending.insert(key.clone());
+                }
+                statuses.push((key, emission));
             }
         },
     )
@@ -529,30 +533,34 @@ async fn wait_for_startups(
         let result = normalize_codex_mcp_server_status_notification(&notice);
         log_rejections(&result);
         for emission in result.emissions {
-            let name = emission.server_name.as_str();
-            if emission.reading == McpServerReading::Observed(McpServerStatus::Starting)
-                || !pending.remove(name)
+            let key = (emission.server_name.clone(), ServerScope::read(&notice));
+            if emission.reading != McpServerReading::Observed(McpServerStatus::Starting)
+                && pending.remove(&key)
             {
-                continue;
+                settled.insert(key, emission);
             }
-            settled.insert(name.to_owned(), emission);
         }
     }
     if !settled.is_empty() {
         let listed = list_codex_mcp_server_statuses(connection, thread_id, &[]).await?;
-        for (_, mut row) in listed.rows {
-            let name = row.server_name.as_str();
-            if let Some(notice) = settled.remove(name) {
-                row.failure_text = notice.failure_text;
+        for (scope, mut row) in listed.rows {
+            let key = (row.server_name.clone(), scope);
+            if let Some(notice) = settled.get_mut(&key) {
                 if row.reading == McpServerReading::Observed(McpServerStatus::Starting) {
                     row.reading = notice.reading;
                 }
-                statuses.insert(name.to_owned(), row);
+                if row.reading == notice.reading {
+                    row.failure_text = notice.failure_text.take();
+                }
+                *notice = row;
             }
         }
-        statuses.extend(settled);
     }
-    Ok(statuses)
+    let rows = statuses.into_iter().map(|(key, row)| {
+        let updated = settled.remove(&key).unwrap_or(row);
+        (key.1, updated)
+    });
+    Ok(statuses_by_name(rows, &StartupReadings::new()))
 }
 
 fn read_server(

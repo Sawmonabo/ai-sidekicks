@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerReading, McpServerStatusEmission, McpToolAnnotations,
+};
 
 use super::server_name::APPS_SERVER;
 
@@ -47,7 +49,7 @@ pub(crate) enum ServerScope {
 
 impl ServerScope {
     /// Read the same scope on a server listing and on its tool call.
-    pub(super) fn read(row: &Value) -> Self {
+    pub(crate) fn read(row: &Value) -> Self {
         match row.get("environmentId") {
             None | Some(Value::Null) => Self::Thread,
             Some(Value::String(id)) => {
@@ -67,6 +69,107 @@ pub(crate) struct ServerStatuses {
     pub(crate) complete: bool,
 }
 
+/// Read each accepted row together with its own raw registration. Rejections do
+/// not shift later rows onto an earlier environment.
+pub(super) fn status_page(
+    rows: &Value,
+) -> (
+    bool,
+    impl Iterator<Item = (ServerScope, Option<&Value>, McpServerStatusEmission)>,
+) {
+    let listed = normalize_codex_mcp_server_status_list(rows);
+    for rejection in &listed.rejections {
+        tracing::warn!(reason = %rejection.reason, "a codex mcp server status was refused");
+    }
+    let mut raw = rows.as_array().into_iter().flatten();
+    let entries = listed.emissions.into_iter().map(move |emission| {
+        let row = raw.find(|row| {
+            row.get("name").and_then(Value::as_str) == Some(emission.server_name.as_str())
+        });
+        (
+            row.map_or(ServerScope::Unknown, ServerScope::read),
+            row,
+            emission,
+        )
+    });
+    (listed.rejections.is_empty(), entries)
+}
+
+/// The status leg and machine inventory show one row per name. Keep the most severe
+/// registration's own error, preferring the latest report on ties. A disabled sibling
+/// contributes no status while another registration is active.
+pub(crate) fn combine_registrations(
+    mut held: McpServerStatusEmission,
+    next: McpServerStatusEmission,
+) -> McpServerStatusEmission {
+    let rank = |reading| match reading {
+        McpServerReading::Observed(status) => status.severity_rank(),
+        McpServerReading::SwitchedOff => usize::MAX,
+    };
+    if rank(next.reading) <= rank(held.reading) {
+        held.reading = next.reading;
+        held.failure_text = next.failure_text;
+    }
+    if let Some(tools) = next.tools {
+        let Some(listed) = held.tools.as_mut() else {
+            held.tools = Some(tools);
+            return held;
+        };
+        // This list is for display only. Approval hints stay with the exact registration.
+        listed.extend(tools);
+        listed.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+        listed.dedup_by(|next, first| {
+            if first.name != next.name {
+                return false;
+            }
+            if first.title != next.title {
+                first.title = None;
+            }
+            if first.description != next.description {
+                first.description = None;
+            }
+            if first.annotations != next.annotations {
+                first.annotations = McpToolAnnotations::default();
+            }
+            true
+        });
+    }
+    held
+}
+
+/// Startup notices by name and registration, oldest first.
+pub(crate) type StartupReadings =
+    HashMap<McpServerName, Vec<(ServerScope, McpServerStatusEmission)>>;
+
+/// Pair tools with the exact registration before reducing the list to one row per
+/// name. Retain notices for failed siblings omitted from the tools list.
+pub(crate) fn statuses_by_name(
+    rows: impl IntoIterator<Item = (ServerScope, McpServerStatusEmission)>,
+    startups: &StartupReadings,
+) -> HashMap<McpServerName, McpServerStatusEmission> {
+    let mut grouped = StartupReadings::new();
+    for (scope, row) in rows {
+        let server = grouped
+            .entry(row.server_name.clone())
+            .or_insert_with(|| startups.get(&row.server_name).cloned().unwrap_or_default());
+        if let Some((_, notice)) = server.iter_mut().find(|(held, _)| *held == scope) {
+            notice.tools = row.tools;
+        } else {
+            server.push((scope, row));
+        }
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(name, rows)| {
+            let summary = rows
+                .into_iter()
+                .map(|(_, row)| row)
+                .reduce(combine_registrations)?;
+            Some((name, summary))
+        })
+        .collect()
+}
+
 /// Reads the conversation's status and tools. Each selected app gets just its own tools
 /// under its connector id. Fails as the list request fails.
 pub(crate) async fn list_codex_mcp_server_statuses(
@@ -82,19 +185,9 @@ pub(crate) async fn list_codex_mcp_server_statuses(
         None,
         McpServerStatusDetail::ToolsAndAuthOnly,
         |rows| {
-            let listed = normalize_codex_mcp_server_status_list(rows);
-            readable &= listed.rejections.is_empty();
-            for rejection in &listed.rejections {
-                tracing::warn!(reason = %rejection.reason, "a codex mcp server status was refused");
-            }
-            // The normalizer skips rejected rows but preserves provider order. Consume
-            // each matching row once, including repeated names in different environments.
-            let mut raw = rows.as_array().into_iter().flatten();
-            for emission in listed.emissions {
-                let row = raw.find(|row| {
-                    row.get("name").and_then(Value::as_str) == Some(emission.server_name.as_str())
-                });
-                let scope = row.map_or(ServerScope::Unknown, ServerScope::read);
+            let (valid, entries) = status_page(rows);
+            readable &= valid;
+            for (scope, row, emission) in entries {
                 readable &= scope != ServerScope::Unknown;
                 if emission.server_name.as_str() != APPS_SERVER {
                     statuses.push((scope, emission));

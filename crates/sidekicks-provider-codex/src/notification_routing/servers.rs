@@ -1,9 +1,6 @@
 //! Each conversation has its own server names. Once a startup round settles, pair the
 //! latest readings with tools on the same task before later events can pass them.
 
-use std::collections::HashSet;
-
-use crate::mcp::server_name::APPS_SERVER;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
@@ -11,7 +8,10 @@ use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServer
 
 use super::{CodexRoutableFrame, report};
 use crate::app_server_protocol::MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
-use crate::mcp::status_list::list_codex_mcp_server_statuses;
+use crate::mcp::server_name::APPS_SERVER;
+use crate::mcp::status_list::{
+    ServerScope, combine_registrations, list_codex_mcp_server_statuses, statuses_by_name,
+};
 use crate::session::state::CodexSessionRecord;
 use crate::tools::normalize_codex_mcp_server_status_notification;
 
@@ -32,6 +32,17 @@ pub(super) async fn report_mcp_server_startup(
     let notification: Value =
         serde_json::from_str(frame.notification.params.get()).unwrap_or_default();
     let read = normalize_codex_mcp_server_status_notification(&notification);
+    let scope = ServerScope::read(&notification);
+    if scope == ServerScope::Unknown {
+        report(
+            record,
+            DriverDiagnosticKind::McpServerStatusRejected,
+            Some(MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD),
+            "The startup's environment identifier is invalid.",
+            [],
+        );
+        return;
+    }
     let proxy = record.mcp_proxy().cloned();
     let apps = active_apps(record);
     let startups = &mut record.mcp_server_startups;
@@ -55,22 +66,25 @@ pub(super) async fn report_mcp_server_startup(
         {
             continue;
         }
-        let name = &emission.server_name;
+        let key = (emission.server_name.clone(), scope.clone());
         if emission.reading == McpServerReading::Observed(McpServerStatus::Starting) {
-            startups
-                .round
-                .get_or_insert_with(HashSet::new)
-                .insert(name.clone());
-        } else if let Some(round) = &mut startups.round
-            && round.remove(name)
-        {
-            has_round_settled = round.is_empty();
+            startups.round.insert(key);
+        } else if startups.round.remove(&key) {
+            has_round_settled = startups.round.is_empty();
         }
-        startups.readings.insert(
-            name.clone(),
-            (emission.reading, emission.failure_text.clone()),
-        );
-        producer.report_status(emission);
+        let readings = startups
+            .readings
+            .entry(emission.server_name.clone())
+            .or_default();
+        readings.retain(|(held, _)| *held != scope);
+        readings.push((scope.clone(), emission));
+        if let Some(summary) = readings
+            .iter()
+            .map(|(_, row)| row.clone())
+            .reduce(combine_registrations)
+        {
+            producer.report_status(summary);
+        }
     }
     for rejection in read.rejections {
         report(
@@ -81,7 +95,7 @@ pub(super) async fn report_mcp_server_startup(
             [],
         );
     }
-    if has_round_settled && record.mcp_server_startups.round.take().is_some() {
+    if has_round_settled {
         list_settled_mcp_servers(record, &producer).await;
     }
 }
@@ -111,16 +125,8 @@ async fn list_settled_mcp_servers(record: &CodexSessionRecord, producer: &McpSer
             .retain_mut(|(_, emission)| proxy.restore_status(emission));
         proxy.remember_statuses(&listed);
     }
-    for (_, mut emission) in listed.rows {
-        if let Some((reading, failure_text)) = record
-            .mcp_server_startups
-            .readings
-            .get(&emission.server_name)
-        {
-            emission.reading = *reading;
-            emission.failure_text.clone_from(failure_text);
-        }
-        producer.report_status(emission);
+    for row in statuses_by_name(listed.rows, &record.mcp_server_startups.readings).into_values() {
+        producer.report_status(row);
     }
 }
 
