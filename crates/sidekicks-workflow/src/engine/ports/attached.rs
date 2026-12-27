@@ -11,6 +11,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
+use super::tool_call::AttachedReceipt;
 use super::{AgentStepRequest, PortError};
 use crate::agent_tools::expired;
 use crate::runs::step_action::StepActionVerdict;
@@ -20,14 +21,28 @@ use crate::secrets::redaction::RunRedaction;
 /// The first effect resolves it. Step failures can be converted to output items,
 /// so the caller also needs the original refusal outside the step result.
 pub struct AttachedCall {
+    /// The authenticated agent run, including for a nested call.
+    pub(crate) run: RunId,
+    /// Only a native id can address the same action on reconnect.
+    pub(crate) receipt: Option<AttachedReceipt>,
+    /// A retained operation may only resume, never repeat an uncertain effect.
+    pub(crate) recovering: bool,
     before: AppendCancellation,
     admitted: OnceLock<bool>,
 }
 
 impl AttachedCall {
     /// Retain the original workflow callback for this one step.
-    pub(crate) fn new(before: AppendCancellation) -> Self {
+    pub fn new(
+        before: AppendCancellation,
+        run: RunId,
+        receipt: Option<AttachedReceipt>,
+        recovering: bool,
+    ) -> Self {
         Self {
+            run,
+            receipt,
+            recovering,
             before,
             admitted: OnceLock::new(),
         }
@@ -138,7 +153,7 @@ pub trait AgentStepTools: Send + Sync {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
-        before: AppendCancellation,
+        call: AttachedCall,
     ) -> BoxFuture<'_, Result<AttachedToolResult, PortError>>;
 }
 

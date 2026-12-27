@@ -19,7 +19,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_workflow::engine::ports::tool_call::has_unfinished_step;
+use sidekicks_workflow::engine::ports::tool_call::{StepReceiptOwner, step_receipt_owner};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +37,8 @@ pub const MCP_RESTART_SWEEP_STATEMENT_CAPACITY: usize = 4;
 pub enum McpReceiptSession {
     /// The run's session goes on, so its receipt is resumed live.
     Continues(SessionId),
+    /// The session continues after this run. Ordinary background work still belongs to it.
+    Ended(SessionId),
     /// The stop named the run's session, so its receipt is resumed with its stop asked for.
     Stopped(SessionId),
     /// The session's history is damaged, so its receipt is left in flight, nothing sent.
@@ -151,11 +153,11 @@ fn receipt_to_sweep(
             return None;
         }
     };
-    // A workflow run is not an agent run. Its step resumes this same dispatch with the
-    // workflow session, its cancellation token and the run's redaction set.
-    match has_unfinished_step(connection, &receipt.command_id) {
-        Ok(true) => return None,
-        Ok(false) => {}
+    // Only main items have no calling agent. An attached call must honor the stop
+    // of the actual session before leaving a pending command for its original owner.
+    let owner = match step_receipt_owner(connection, &receipt.command_id) {
+        Ok(Some(StepReceiptOwner::Step)) => return None,
+        Ok(owner) => owner,
         Err(error) => {
             tracing::warn!(
                 run_id = %receipt.run_id,
@@ -164,9 +166,22 @@ fn receipt_to_sweep(
             );
             return None;
         }
-    }
+    };
     let (session_id, is_stopped) = match session(connection, &receipt.run_id) {
-        Ok(McpReceiptSession::Continues(session_id)) => (Some(session_id), false),
+        Ok(state @ (McpReceiptSession::Continues(_) | McpReceiptSession::Ended(_)))
+            if owner.is_some() && !receipt.session_stopped && !receipt.cancel_requested =>
+        {
+            if owner == Some(StepReceiptOwner::Caller)
+                && matches!(state, McpReceiptSession::Continues(_))
+            {
+                return None;
+            }
+            // The command has no remaining callback authority. Settle unknown.
+            (None, false)
+        }
+        Ok(McpReceiptSession::Continues(session_id) | McpReceiptSession::Ended(session_id)) => {
+            (Some(session_id), false)
+        }
         Ok(McpReceiptSession::Stopped(session_id)) => (Some(session_id), true),
         Ok(McpReceiptSession::Missing) => (None, false),
         Ok(McpReceiptSession::Damaged) => return None,

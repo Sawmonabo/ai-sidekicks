@@ -137,7 +137,7 @@ async fn finish(
         Err(McpToolDispatchError::ClientStopping) => return Ok(StepToolCallEnd::Stopping),
         Err(error) => return Err(error.into()),
     };
-    if let ToolCommandId::Item { .. } = command
+    if !matches!(command, ToolCommandId::Independent(_))
         && let Some(redaction) = redaction
         && let Ok(end) = &dispatched.end
     {
@@ -464,6 +464,14 @@ impl StepToolCaller for WorkflowTools {
                 (None, Some((_, true))) => return Ok(Some(StepToolCallEnd::Unknown)),
                 (None, Some((receipt, false))) => receipt,
             };
+            if receipt.run_id != call.run_id {
+                return Err("This tool call belongs to a different workflow agent.".into());
+            }
+            // The restart sweep owns a connected command with a durable cancellation.
+            // Its authority survives the caller, and a replay cannot start a second poll.
+            if target.caller.is_some() && (receipt.cancel_requested || receipt.session_stopped) {
+                return Ok(Some(StepToolCallEnd::Unknown));
+            }
             let client = &self.caller.client;
             let mut standing = McpStandingConnection::already_closed(client.stopping.clone());
             if let Some(task) = &receipt.task
@@ -485,6 +493,9 @@ impl StepToolCaller for WorkflowTools {
                     Continue(_) if feed.live(&task.endpoint).is_ok() => standing = feed,
                     Continue(_) => {}
                 }
+            }
+            if let Some(caller) = target.caller {
+                caller.admit()?;
             }
             let contact = watch::Sender::new(McpTaskContact::Reached);
             let answer = self

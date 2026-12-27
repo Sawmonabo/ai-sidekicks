@@ -94,11 +94,15 @@ impl AgentRun {
     ) -> Result<serde_json::Map<String, Value>, StepFailure> {
         let missing =
             |words: &str| StepFailure::Failed(Box::new(uncoded_step_error(words.to_owned())));
+        // Only the configured team can supply helpers. A top-level binding must
+        // never override a member whose row leaves that setting at its default.
+        params.remove("helpers");
         let prompt = match self.kind {
             TEAM => {
                 let Some(Value::Array(mut members)) = params.remove("agents") else {
                     return Err(missing("Choose a team of sidekicks."));
                 };
+                params.remove("binding");
                 if members.is_empty() {
                     return Err(missing("Choose a lead sidekick."));
                 }
@@ -107,6 +111,7 @@ impl AgentRun {
                 };
                 let definition = lead
                     .remove("definition")
+                    .filter(Value::is_string)
                     .ok_or_else(|| missing("Choose a lead sidekick."))?;
                 params.insert("definition".into(), definition);
                 if let Some(binding) = lead.remove("binding") {
@@ -116,7 +121,7 @@ impl AgentRun {
                 "goal"
             }
             QUESTION => {
-                if !params.contains_key("definition") {
+                if !params.get("definition").is_some_and(Value::is_string) {
                     return Err(missing("Choose a sidekick to ask."));
                 }
                 "question"

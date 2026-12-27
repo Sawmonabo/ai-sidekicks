@@ -11,7 +11,6 @@ use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
-use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
 use super::run::execute;
@@ -140,9 +139,9 @@ impl AgentStepTools for AttachedNodes {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
-        before: AppendCancellation,
+        call: AttachedCall,
     ) -> BoxFuture<'_, Result<AttachedToolResult, PortError>> {
-        Box::pin(self.execute_target(level, target, input, cancel, before))
+        Box::pin(self.execute_target(level, target, input, cancel, call))
     }
 }
 
@@ -153,7 +152,7 @@ impl AttachedNodes {
         target: WorkflowNodeId,
         input: Map<String, Value>,
         cancel: CancellationToken,
-        before: AppendCancellation,
+        call: AttachedCall,
     ) -> Result<AttachedToolResult, PortError> {
         if !self.scope.tools[&self.step.node_id].contains(&target) {
             return Err("This tool is not attached to the calling sidekick.".into());
@@ -211,12 +210,15 @@ impl AttachedNodes {
             run_variables: Arc::clone(&self.variables),
             permission_level: level,
         };
+        if call.recovering && task.is_none() && node.kind.0.as_str() != mcp_tool::KIND {
+            return Err("The interrupted tool call’s outcome is unknown.".into());
+        }
         let mut context = self
             .dispatch
             .launch(&self.scope, &snapshot, &ready, kind, cancel.clone())
             .await
             .map_err(failed_call)?;
-        let call = Arc::new(AttachedCall::new(before));
+        let call = Arc::new(call);
         call.check()?;
         context.tool_call = Some(Arc::clone(&call));
         if cancel.is_cancelled() {
@@ -323,7 +325,7 @@ mod tests {
 
     use super::super::tests::test_node;
     use super::super::{test_dispatch, test_ready_step, test_run_snapshot};
-    use super::AttachedToolResult;
+    use super::{AttachedCall, AttachedToolResult};
     use crate::engine::tick::test_run_scope;
     use crate::engine::tick::walk::RunGraph;
     use crate::kinds::agent;
@@ -370,6 +372,17 @@ mod tests {
             .expect("the lead has a peer");
         let task = || serde_json::from_value(json!({"task":"Read the tests."})).expect("a task");
         let level = PermissionLevel::Ask;
+        let call = || {
+            AttachedCall::new(
+                CancellationToken::new().into(),
+                sidekicks_contracts::run::id::RunId::new(
+                    ready.step.workflow_run_id.text().as_str(),
+                )
+                .expect("a workflow UUID"),
+                None,
+                false,
+            )
+        };
         assert!(
             tools
                 .call(
@@ -377,7 +390,7 @@ mod tests {
                     nested.id.clone(),
                     task(),
                     CancellationToken::new(),
-                    CancellationToken::new().into()
+                    call()
                 )
                 .await
                 .is_err()
@@ -391,7 +404,7 @@ mod tests {
                 peer.id.clone(),
                 task(),
                 CancellationToken::new(),
-                CancellationToken::new().into(),
+                call(),
             )
             .await
             .expect("an attached peer")
@@ -404,13 +417,7 @@ mod tests {
         );
         assert!(
             peers_tools
-                .call(
-                    level,
-                    lead.id,
-                    task(),
-                    CancellationToken::new(),
-                    CancellationToken::new().into()
-                )
+                .call(level, lead.id, task(), CancellationToken::new(), call())
                 .await
                 .is_err()
         );
@@ -420,7 +427,7 @@ mod tests {
                 nested.id.clone(),
                 task(),
                 CancellationToken::new(),
-                CancellationToken::new().into(),
+                call(),
             )
             .await
             .expect("the peer can delegate")

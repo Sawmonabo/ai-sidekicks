@@ -8,9 +8,11 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use tokio_util::sync::CancellationToken;
@@ -75,30 +77,168 @@ pub trait StepToolCaller: Send + Sync {
 /// The receipt namespace recovered with the workflow's session and redaction context.
 const WORKFLOW_COMMAND_PREFIX: &str = "workflow/";
 
-/// Leaves an unfinished step's receipts for its own restart, with the run's redaction set.
-pub fn has_unfinished_step(connection: &Connection, command_id: &str) -> rusqlite::Result<bool> {
+const CALL_PREFIX: &str = "call/";
+
+/// Which part of a workflow can still rejoin this server command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StepReceiptOwner {
+    /// The unfinished main step recovers it with its own redaction and cancellation.
+    Step,
+    /// The original agent may rejoin it while the step and calling run are live.
+    Caller,
+    /// A connected call outlived the step that granted it.
+    Detached,
+}
+
+/// Identify a pending workflow command without taking over an agent's live callback.
+pub fn step_receipt_owner(
+    connection: &Connection,
+    command_id: &str,
+) -> rusqlite::Result<Option<StepReceiptOwner>> {
     let Some((run_id, tail)) = command_id
         .strip_prefix(WORKFLOW_COMMAND_PREFIX)
         .and_then(|rest| rest.split_once('/'))
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some((execution_index, _)) = tail.split_once('/') else {
-        return Ok(false);
+    let Some((execution_index, slot)) = tail.split_once('/') else {
+        return Ok(None);
     };
-    connection
+    let active: bool = connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM workflow_steps
            WHERE workflow_run_id=? AND execution_index=? AND finished_at IS NULL)",
         )?
-        .query_row([run_id, execution_index], |row| row.get(0))
+        .query_row([run_id, execution_index], |row| row.get(0))?;
+    Ok(match (slot.starts_with(CALL_PREFIX), active) {
+        (true, true) => Some(StepReceiptOwner::Caller),
+        (true, false) => Some(StepReceiptOwner::Detached),
+        (false, true) => Some(StepReceiptOwner::Step),
+        (false, false) => None,
+    })
 }
 
-/// Commands issued by an agent or hook are independent. A main step can recover each item.
+/// The original provider invocation on one authenticated workflow agent.
+/// The key includes the session, calling run and provider-supplied call id.
+#[derive(Clone, Debug)]
+pub struct AttachedReceipt {
+    /// The workflow owning this conversation.
+    pub workflow: WorkflowRunId,
+    /// Its outer step execution, shared by all connected nodes.
+    pub execution: u64,
+    /// A verified native idempotency key. Transport ids cannot supply one.
+    pub key: ClientUuid,
+    /// Binds this receipt to the exact request, including the selected edge.
+    pub digest: Sha256Hex,
+}
+
+/// A connected call can return a prior answer or join the original action.
+#[derive(Serialize, Deserialize)]
+pub enum ToolAnswer {
+    /// Result before decoding a server's media and error blocks.
+    Mcp(StepToolCallEnd),
+    /// The scrubbed JSON returned by a Code node or an agent.
+    Output(Value),
+    /// A definitive failure of a connected node.
+    Failed(String),
+}
+
+/// A request that has never passed this boundary can be admitted once.
+pub enum AttachedProgress {
+    /// Record the reservation before any effect.
+    New(WriteStatement),
+    /// An interrupted operation needs its original command or child receipt.
+    Pending,
+    /// The terminal result, including a refusal or failure.
+    Answer(ToolAnswer),
+}
+
+// Main items and connected calls occupy distinct slots on the same step.
+fn read_slot(
+    connection: &Connection,
+    workflow: &WorkflowRunId,
+    execution: i64,
+    slot: &str,
+) -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
+    connection
+        .prepare_cached(
+            "SELECT request_digest, result_json FROM workflow_tool_results
+          WHERE workflow_run_id = ? AND execution_index = ? AND slot = ?",
+        )?
+        .query_row(
+            rusqlite::params![workflow.text().as_str(), execution, slot],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+}
+
+impl AttachedReceipt {
+    fn slot(&self) -> String {
+        format!("{CALL_PREFIX}{}", self.key.as_str())
+    }
+
+    /// Refuses a changed payload even when it points to another kind of tool.
+    pub fn read(&self, connection: &Connection) -> Result<AttachedProgress, PortError> {
+        let execution = i64::try_from(self.execution)?;
+        let run = self.workflow.text();
+        let slot = self.slot();
+        if let Some((digest, result)) = read_slot(connection, &self.workflow, execution, &slot)? {
+            if digest.as_deref() != Some(self.digest.as_str()) {
+                return Err("This workflow tool call already has different input.".into());
+            }
+            return match result {
+                Some(json) => Ok(AttachedProgress::Answer(serde_json::from_str(&json)?)),
+                None => Ok(AttachedProgress::Pending),
+            };
+        }
+        Ok(AttachedProgress::New(WriteStatement {
+            sql: Cow::Borrowed(
+                "INSERT INTO workflow_tool_results
+                 (workflow_run_id, execution_index, slot, request_digest)
+                 SELECT workflow_run_id, execution_index, ?, ? FROM workflow_steps
+                  WHERE workflow_run_id = ? AND execution_index = ? AND finished_at IS NULL",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                slot.into(),
+                self.digest.as_str().to_owned().into(),
+                run.as_str().to_owned().into(),
+                execution.into(),
+            ]),
+            expected_row_count: Some(1),
+        }))
+    }
+
+    /// Record a scrubbed answer without resurrecting an already settled step.
+    pub fn finish(&self, answer: ToolAnswer) -> WriteStatement {
+        WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE workflow_tool_results SET result_json = ?
+                  WHERE workflow_run_id = ? AND execution_index = ? AND slot = ?
+                    AND request_digest = ? AND result_json IS NULL",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                serde_json::to_string(&answer)
+                    .expect("a tool answer holds JSON")
+                    .into(),
+                self.workflow.text().as_str().to_owned().into(),
+                i64::try_from(self.execution)
+                    .expect("an execution index is a safe integer")
+                    .into(),
+                self.slot().into(),
+                self.digest.as_str().to_owned().into(),
+            ]),
+            expected_row_count: None,
+        }
+    }
+}
+
+/// Main steps and connected calls with stable native identity can recover their answers.
 #[derive(Clone, Debug)]
 pub enum ToolCommandId {
     /// An independent call's unique command id.
     Independent(String),
+    /// A provider call within a workflow agent's own run.
+    Attached(AttachedReceipt),
     /// A main step's durable identity, stable across daemon restarts.
     Item {
         /// The workflow run.
@@ -114,6 +254,13 @@ impl std::fmt::Display for ToolCommandId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Independent(id) => formatter.write_str(id),
+            Self::Attached(call) => write!(
+                formatter,
+                "{WORKFLOW_COMMAND_PREFIX}{}/{}/{}",
+                call.workflow,
+                call.execution,
+                call.slot()
+            ),
             Self::Item {
                 run_id,
                 execution_index,
@@ -133,14 +280,6 @@ impl ToolCommandId {
         mut end: StepToolCallEnd,
         redaction: &RunRedaction,
     ) -> Option<WriteStatement> {
-        let Self::Item {
-            run_id,
-            execution_index,
-            item_index,
-        } = self
-        else {
-            return None;
-        };
         // Only the server's data is untrusted. Preserve the receipt's discriminant and keys.
         if let StepToolCallEnd::Answered { result: body }
         | StepToolCallEnd::Failed { error: body } = &mut end
@@ -152,20 +291,27 @@ impl ToolCommandId {
             };
             *body = members;
         }
+        let (run_id, execution_index, item_index) = match self {
+            Self::Attached(call) => return Some(call.finish(ToolAnswer::Mcp(end))),
+            Self::Item {
+                run_id,
+                execution_index,
+                item_index,
+            } => (run_id, execution_index, item_index),
+            Self::Independent(_) => return None,
+        };
         let encoded = serde_json::to_string(&end).expect("a tool answer holds JSON");
         Some(WriteStatement {
             sql: Cow::Borrowed(
                 "INSERT INTO workflow_tool_results
-              (workflow_run_id,execution_index,item_index,result_json) VALUES (?,?,?,?)",
+              (workflow_run_id,execution_index,slot,result_json) VALUES (?,?,?,?)",
             ),
             bindings: StatementBindings::Positional(vec![
                 run_id.text().as_str().to_owned().into(),
                 i64::try_from(*execution_index)
                     .expect("a safe integer")
                     .into(),
-                i64::try_from(*item_index)
-                    .expect("an item array length fits a signed integer")
-                    .into(),
+                item_index.to_string().into(),
                 encoded.into(),
             ]),
             expected_row_count: Some(1),
@@ -177,20 +323,33 @@ impl ToolCommandId {
         &self,
         connection: &Connection,
     ) -> Result<Option<StepToolCallEnd>, PortError> {
-        let Self::Item {
+        let (run_id, execution_index, item_index) = match self {
+            Self::Independent(_) => return Ok(None),
+            Self::Attached(call) => {
+                return match call.read(connection)? {
+                    AttachedProgress::Answer(ToolAnswer::Mcp(end)) => Ok(Some(end)),
+                    AttachedProgress::Pending => Ok(None),
+                    AttachedProgress::New(_) | AttachedProgress::Answer(_) => {
+                        Err("The workflow tool receipt no longer matches this call.".into())
+                    }
+                };
+            }
+            Self::Item {
+                run_id,
+                execution_index,
+                item_index,
+            } => (run_id, execution_index, item_index),
+        };
+        let Some((_, Some(text))) = read_slot(
+            connection,
             run_id,
-            execution_index,
-            item_index,
-        } = self
+            i64::try_from(*execution_index)?,
+            &item_index.to_string(),
+        )?
         else {
             return Ok(None);
         };
-        let text:Option<String>=connection.prepare_cached(
-            "SELECT result_json FROM workflow_tool_results WHERE workflow_run_id=? AND execution_index=? AND item_index=?")?
-            .query_row(rusqlite::params![run_id.text().as_str(),
- i64::try_from(*execution_index).expect("an execution index is a safe integer"),
- i64::try_from(*item_index).expect("an item array length fits a signed integer")],|row|row.get(0)).optional()?;
-        Ok(text.as_deref().map(serde_json::from_str).transpose()?)
+        Ok(Some(serde_json::from_str(&text)?))
     }
 }
 

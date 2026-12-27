@@ -16,7 +16,7 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
-use sidekicks_session::queue_store::QueueItemReader;
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
@@ -44,7 +44,7 @@ static READ_OPENING: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static READ_TERMINAL: LazyLock<String> = LazyLock::new(|| {
+static READ_RUN_EVENT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT terminal.payload FROM session_events AS terminal
          WHERE terminal.session_id = @session_id AND terminal.run_id = @run
@@ -59,7 +59,9 @@ pub(super) async fn read_turn(
     admission: Arc<QueueAdmission>,
     step: WorkflowStepKey,
     scope: AgentStepScope,
+    peer: Option<QueueItemRecord>,
 ) -> Result<Option<(WorkflowTurn, RunState)>, PortError> {
+    let caller = scope.caller;
     let damaged = Arc::clone(&admission.deps.read_damaged_from_sequence);
     let read = admission
         .deps
@@ -71,28 +73,62 @@ pub(super) async fn read_turn(
                 .query_row([workflow.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
-            let read_bound = session_read_bound(damaged.as_ref(), &SessionId::new(&session)?, None);
-            let Some(payload) = reader
-                .prepare_cached(&READ_OPENING)?
-                .query_row(
+            let session_id = SessionId::new(&session)?;
+            let read_bound = session_read_bound(damaged.as_ref(), &session_id, None);
+            let parent = match caller {
+                Some(caller) => caller,
+                None => sidekicks_contracts::run::id::RunId::new(workflow.as_str())?,
+            };
+            let payload = if let Some(item) = &peer {
+                // A connected agent can have the same step key as its lead. Only the
+                // original item identifies the child, including its admitted payer.
+                let child = item
+                    .target_run_id
+                    .ok_or("The original workflow agent is unavailable.")?;
+                reader.prepare_cached(&READ_RUN_EVENT)?.query_row(
                     named_params! {
-                        "@workflow": workflow.as_str(),
                         "@session_id": session,
+                        "@run": child.text().as_str(),
                         "@read_bound": read_bound,
-                        "@node": step.node_id.as_str(),
-                        "@attempt": i64::from(step.attempt),
-                        "@execution": i64::from(step.execution_index),
+                        "@type": SessionEventType::AgentRunQueued.as_str(),
                     },
                     |row| row.get::<_, String>(0),
-                )
-                .optional()?
-            else {
-                return Ok::<_, PortError>(None);
+                )?
+            } else {
+                let Some(payload) = reader
+                    .prepare_cached(&READ_OPENING)?
+                    .query_row(
+                        named_params! {
+                            "@workflow": workflow.as_str(),
+                            "@session_id": session,
+                            "@read_bound": read_bound,
+                            "@node": step.node_id.as_str(),
+                            "@attempt": i64::from(step.attempt),
+                            "@execution": i64::from(step.execution_index),
+                        },
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                else {
+                    return Ok::<_, PortError>(None);
+                };
+                payload
             };
             let queued: RunQueuedResolvedAgentPayload = serde_json::from_str(&payload)?;
             let node_key =
                 WorkflowNodeKey::new(WorkflowDefinitionId::new(&definition)?, &step.node_id);
             let opening = queued.workflow.ok_or("the workflow run lost its step")?;
+            if queued.session_id != session_id
+                || queued.parent_run_id != Some(parent)
+                || opening.step != step
+                || peer.is_some_and(|item| {
+                    item.session_id != session_id
+                        || item.id != opening.message_id
+                        || item.target_run_id != Some(queued.run_id)
+                })
+            {
+                return Err("The workflow agent no longer matches this call.".into());
+            }
             let message = QueueItemReader::new(reader)
                 .get(&opening.message_id)?
                 .ok_or("the workflow run lost its opening")?;
@@ -102,6 +138,7 @@ pub(super) async fn read_turn(
                 .state;
             Ok(Some((
                 queued.session_id,
+                parent,
                 queued.run_id,
                 queued.resolved_agent,
                 queued.admitted_provider_account_id,
@@ -112,7 +149,9 @@ pub(super) async fn read_turn(
             )))
         })
         .await?;
-    let Some((session_id, run_id, agent, account, opening, message, node_key, state)) = read else {
+    let Some((session_id, parent, run_id, agent, account, opening, message, node_key, state)) =
+        read
+    else {
         return Ok(None);
     };
     let driver = admission
@@ -127,9 +166,8 @@ pub(super) async fn read_turn(
             run_id,
             agent,
             account,
-            parent: sidekicks_contracts::run::id::RunId::new(
-                opening.step.workflow_run_id.text().as_str(),
-            )?,
+            parent,
+            calls: Default::default(),
             scope,
             opening,
             message,
@@ -161,7 +199,7 @@ impl WorkflowTurn {
         deps.pool
             .read(ReadLength::Long, move |reader| {
                 let terminal = |kind: SessionEventType| {
-                    reader.prepare_cached(&READ_TERMINAL)?.query_row(
+                    reader.prepare_cached(&READ_RUN_EVENT)?.query_row(
                         named_params! {
                             "@session_id": session_id.text().as_str(),
                             "@run": run_id.text().as_str(),

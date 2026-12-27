@@ -77,22 +77,31 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     let mut timeout = read_step_timeout(params.get("timeoutMs"))?
         .map(|limit| (limit, Duration::from_millis(limit)));
     let cancel = context.cancel.child_token();
-    let run = context.step.workflow_run_id.text();
-    let mut call = StepToolCall {
-        session_id: context.session_id,
-        run_id: RunId::new(run.as_str()).expect("a workflow run id is a UUID"),
-        server: binding.binding.server_name().clone(),
-        tool: McpToolName::new(binding.tool_name.as_str().to_owned()).map_err(failed)?,
-        arguments,
-        command_id: if context.tool_call.is_some() {
-            ToolCommandId::Independent(mint_uuid_v7().to_string())
-        } else {
+    let (run_id, command_id) = match context.tool_call.as_deref() {
+        Some(caller) => (
+            caller.run,
+            caller.receipt.clone().map_or_else(
+                || ToolCommandId::Independent(mint_uuid_v7().to_string()),
+                ToolCommandId::Attached,
+            ),
+        ),
+        None => (
+            RunId::new(context.step.workflow_run_id.text().as_str())
+                .expect("a workflow run id is a UUID"),
             ToolCommandId::Item {
                 run_id: context.step.workflow_run_id,
                 execution_index: context.step.execution_index.get(),
                 item_index: context.item_index(),
-            }
-        },
+            },
+        ),
+    };
+    let mut call = StepToolCall {
+        session_id: context.session_id,
+        run_id,
+        server: binding.binding.server_name().clone(),
+        tool: McpToolName::new(binding.tool_name.as_str().to_owned()).map_err(failed)?,
+        arguments,
+        command_id,
         cancel: cancel.clone(),
     };
     let target = StepToolTarget {
@@ -105,8 +114,9 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         environment_rows: &context.environment_rows,
         redaction: &context.redaction,
     };
-    if context.tool_call.is_none()
-        && context.is_continuing
+    if target
+        .caller
+        .map_or(context.is_continuing, |caller| caller.recovering)
         && let Some(end) = timed(
             context.tool_calls.reattach(&call, target),
             &mut timeout,

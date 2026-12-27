@@ -213,8 +213,9 @@ CREATE TABLE workflow_runs (
   -- The step that started this child, including the attempt and execution.
   parent_step_json          TEXT
                             CHECK(parent_step_json IS NULL OR json_valid(parent_step_json)),
-  -- The run a retry retries, which its trigger kind and whether it posts its results are read
-  -- from; NULL on every run that is not a retry. Run ids are event-sourced, so no foreign key.
+  -- A retry's predecessor. The start event's retriedMode preserves the original trigger
+  -- and posting behavior. If absent, follow retained predecessors in the same session.
+  -- NULL on other runs. Run ids are event-sourced, so no foreign key.
   retried_run_id            TEXT
                             CHECK((mode = '{retry_mode}') = (retried_run_id IS NOT NULL)),
   -- JSON: who or what started the run.
@@ -521,14 +522,18 @@ CREATE UNIQUE INDEX idx_workflow_steps_wait_id ON workflow_steps(wait_id)
 -- A partial run's plan reads each node's newest settled step, newest end first.
 CREATE INDEX idx_workflow_steps_node_finished ON workflow_steps(node_id, finished_at);
 
--- A tool call commits its answer with its command receipt. Keep it only until the step
+-- Main items have numeric slots. A connected call reserves a distinct slot with
+-- its request digest. A missing answer never proves that nothing ran.
+-- An MCP call commits its answer with its command receipt. Keep it only until the step
 -- commits an output or failure, so a restart can recover every earlier item in order.
 CREATE TABLE workflow_tool_results (
   workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
   execution_index INTEGER NOT NULL,
-  item_index      INTEGER NOT NULL,
-  result_json     TEXT NOT NULL CHECK(json_valid(result_json)),
-  PRIMARY KEY(workflow_run_id, execution_index, item_index)
+  slot            TEXT NOT NULL,
+  request_digest  TEXT,
+  result_json     TEXT CHECK(result_json IS NULL OR json_valid(result_json)),
+  PRIMARY KEY(workflow_run_id, execution_index, slot),
+  CHECK(request_digest IS NOT NULL OR result_json IS NOT NULL)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TRIGGER clear_workflow_tool_results AFTER UPDATE OF finished_at ON workflow_steps

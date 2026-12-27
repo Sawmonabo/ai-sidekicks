@@ -24,7 +24,7 @@ use sidekicks_contracts::run::queued::{
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
@@ -46,12 +46,14 @@ use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 use sidekicks_session::run::stored_state_change::StoredRunStateChange;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
+use sidekicks_workflow::engine::ports::tool_call::AttachedReceipt;
 use sidekicks_workflow::engine::ports::{
     AdmissionOutcome, AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRun,
     AgentStepRunner, AgentStepStart, PortError, WorkflowNodeKey, step_timeout_error,
@@ -74,6 +76,8 @@ mod tools;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentParams {
+    // General omits the selection. A broken saved reference cannot select General.
+    #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
     definition: Option<AgentDefinitionId>,
     binding: Option<AgentBindingOverrides>,
     prompt: MessageContent,
@@ -111,6 +115,8 @@ pub(super) struct WorkflowTurn {
     node_key: WorkflowNodeKey,
     signals: WorkflowSignals,
     prepared: OnceCell<Arc<SessionProviderOpening>>,
+    // Serialize only redeliveries of the very same native request.
+    calls: KeyedLock<ClientUuid>,
 }
 
 struct AgentRun {
@@ -124,12 +130,14 @@ impl RunQueue {
         request: AgentStepRequest,
         scope: AgentStepScope,
         cancel: Option<AppendCancellation>,
+        receipt: Option<&AttachedReceipt>,
     ) -> Result<Box<dyn AgentStepRun>, PortError> {
         let admission = self.admission();
+        let session_id = request.session_id;
+        let caller = scope.caller;
         let prepare = async {
             let params: AgentParams = serde_json::from_value(Value::Object(request.params))?;
             let deps = &admission.deps;
-            let session_id = request.session_id;
             let mut agent = resolve_agent(
                 &deps.pool,
                 &deps.providers,
@@ -239,8 +247,8 @@ impl RunQueue {
                 target_run_id: run_id,
                 body: QueueItemBody::Message(QueueMessageBody::words(params.prompt)),
                 device_id: None,
-                request_digest: None,
-                client_idempotency_key: None,
+                request_digest: receipt.map(|receipt| receipt.digest.clone()),
+                client_idempotency_key: receipt.map(|receipt| receipt.key.clone()),
                 replaces_queue_item_id: None,
                 now: WireInstant::now(),
             };
@@ -273,12 +281,31 @@ impl RunQueue {
                 scope,
                 signals: WorkflowSignals::default(),
                 prepared: OnceCell::new_with(Some(Arc::new(prepared))),
+                calls: KeyedLock::new(),
             };
             Ok::<_, PortError>((send, attach))
         };
         let (send, attach) = match &cancel {
             Some(guard) => guard.prepare(prepare).await.ok_or(QueueError::Canceled)??,
             None => prepare.await?,
+        };
+        // Count attached agents under the same hold as native and bridge starts.
+        // Main steps have their own tree. Never hold the session lock at the memory gate.
+        let hold = if let Some(parent) = caller {
+            let guard = cancel.as_ref().ok_or("The workflow tool has no caller.")?;
+            Some(
+                guard
+                    .prepare(async {
+                        let hold = admission.deps.session_lock.hold_checked(session_id).await?;
+                        admission.workflow_caller(session_id, parent)?;
+                        admission.check_child_start(&hold, parent, None).await?;
+                        Ok::<_, PortError>(hold)
+                    })
+                    .await
+                    .ok_or(QueueError::Canceled)??,
+            )
+        } else {
+            None
         };
         // A queued opening belongs to the workflow, even if the caller has since left.
         let message =
@@ -295,6 +322,7 @@ impl RunQueue {
                         error.into()
                     }
                 })?;
+        drop(hold);
         attach(admission, message).attach(RunState::Queued).await
     }
 }
@@ -305,7 +333,7 @@ impl AgentStepRunner for RunQueue {
         request: AgentStepRequest,
         scope: AgentStepScope,
     ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
-        Box::pin(self.run_workflow_agent(request, scope, None))
+        Box::pin(self.run_workflow_agent(request, scope, None, None))
     }
 
     fn reattach<'call>(
@@ -315,7 +343,7 @@ impl AgentStepRunner for RunQueue {
     ) -> BoxFuture<'call, Result<Option<Box<dyn AgentStepRun>>, PortError>> {
         Box::pin(async move {
             let Some((turn, state)) =
-                stored::read_turn(self.admission(), step.clone(), scope).await?
+                stored::read_turn(self.admission(), step.clone(), scope, None).await?
             else {
                 return Ok(None);
             };

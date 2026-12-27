@@ -20,19 +20,21 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::callback_tool::{
     CallbackToolInvocation, CallbackToolResult, CallbackWrite,
 };
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_workflow::engine::ports::attached::{
-    AgentStepScope, AgentStepTools, AttachedTool, AttachedToolResult,
+    AgentStepScope, AgentStepTools, AttachedCall, AttachedTool, AttachedToolResult,
 };
+use sidekicks_workflow::engine::ports::tool_call::{AttachedProgress, AttachedReceipt, ToolAnswer};
 use sidekicks_workflow::engine::ports::{
     AgentStepOutcome, AgentStepRefusal, AgentStepRequest, PortError,
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{QueueAdmission, WorkflowTurn};
+use super::{QueueAdmission, WorkflowTurn, stored};
 use crate::error::QueueError;
 use crate::service::RunQueue;
+use crate::service::receipts::SendKey;
 
 const NODE: &str = "node/";
 const HELPER: &str = "helper/";
@@ -149,14 +151,31 @@ impl RunQueue {
                 };
             }
         };
-        let (Some(level), Some(standing)) = (invocation.acting_level(), invocation.standing) else {
+        let (Some(level), Some(standing)) =
+            (invocation.acting_level(), invocation.standing.as_ref())
+        else {
             return CallbackToolResult::expired();
         };
+        let receipt = standing
+            .native_request_key
+            .clone()
+            .map(|key| {
+                invocation
+                    .bridge_digest(None)
+                    .map(|digest| AttachedReceipt {
+                        key,
+                        digest,
+                        workflow: turn.opening.step.workflow_run_id,
+                        execution: turn.opening.step.execution_index.get(),
+                    })
+            })
+            .transpose();
         let redaction = Arc::clone(&turn.scope.redaction);
         let abandoned = CancellationToken::new();
         let _guard = abandoned.clone().drop_guard();
         let original = Arc::downgrade(&turn);
         let standing = standing
+            .clone()
             .until(abandoned.clone().cancelled_owned())
             .until(turn.signals.canceled.clone().cancelled_owned())
             .requiring(move || {
@@ -169,13 +188,15 @@ impl RunQueue {
             });
         let queue = Arc::clone(self);
         let task = admission.tasks.spawn(async move {
+            let receipt = receipt?;
             let arguments = serde_json::from_value(Value::Object(invocation.arguments))?;
             CallbackWrite::Action
                 .submit(Some(&standing), |guard| {
-                    queue.run_tool(
+                    queue.invoke(
                         &turn,
                         arguments,
                         level,
+                        receipt,
                         guard.expect("a hosted workflow call"),
                     )
                 })
@@ -208,12 +229,89 @@ impl RunQueue {
         }
     }
 
+    async fn invoke(
+        &self,
+        turn: &WorkflowTurn,
+        arguments: WorkflowToolArguments,
+        level: PermissionLevel,
+        receipt: Option<AttachedReceipt>,
+        guard: AppendCancellation,
+    ) -> Result<CallbackToolResult, PortError> {
+        let Some(receipt) = receipt else {
+            return self
+                .run_tool(turn, arguments, level, guard, None, false)
+                .await;
+        };
+        let _call = guard
+            .prepare(turn.calls.acquire(receipt.key.clone()))
+            .await
+            .ok_or(QueueError::Canceled)?;
+        let deps = &turn.admission.deps;
+        let lookup = receipt.clone();
+        let progress = deps
+            .pool
+            .read(ReadLength::Short, move |db| lookup.read(db))
+            .await?;
+        QueueError::check_admission(Some(&guard))?;
+        let recovering = match progress {
+            AttachedProgress::New(write) => {
+                deps.recorder.record_dispatch(vec![write]).await?;
+                false
+            }
+            AttachedProgress::Answer(ToolAnswer::Output(output)) => {
+                return Ok(turn.completed(output));
+            }
+            AttachedProgress::Answer(ToolAnswer::Failed(error)) => {
+                return Ok(CallbackToolResult::Failed { error: Some(error) });
+            }
+            // The MCP port reads its answer from the same row and restores native media.
+            AttachedProgress::Answer(ToolAnswer::Mcp(_)) | AttachedProgress::Pending => true,
+        };
+        let result = self
+            .run_tool(
+                turn,
+                arguments,
+                level,
+                guard.clone(),
+                Some(&receipt),
+                recovering,
+            )
+            .await;
+        let answer = match &result {
+            Ok(CallbackToolResult::Completed {
+                output: Some(output),
+                ..
+            }) => Some(ToolAnswer::Output(output.clone())),
+            // A failed rejoin cannot settle a still-pending child or server command.
+            Err(error)
+                if !recovering && !guard.is_canceled() && !*turn.admission.stopping.borrow() =>
+            {
+                let words = match error.downcast_ref::<AgentStepRefusal>() {
+                    Some(refused) => failure_message(refused.0.clone()),
+                    None => error.to_string(),
+                };
+                Some(ToolAnswer::Failed(
+                    turn.scope.redaction.scrub(&words).into_owned(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            deps.recorder
+                .record_dispatch(vec![receipt.finish(answer)])
+                .await?;
+        }
+        result
+    }
+
     async fn run_tool(
         &self,
         turn: &WorkflowTurn,
         arguments: WorkflowToolArguments,
         level: PermissionLevel,
         guard: AppendCancellation,
+        receipt: Option<&AttachedReceipt>,
+        recovering: bool,
     ) -> Result<CallbackToolResult, PortError> {
         QueueError::check_admission(Some(&guard))?;
         let cancel = turn.signals.canceled.child_token();
@@ -234,7 +332,13 @@ impl RunQueue {
                 .then(wait_for_tool)
                 .flatten();
             match edges
-                .call(level, node_id, input, cancel.clone(), guard.clone())
+                .call(
+                    level,
+                    node_id,
+                    input,
+                    cancel.clone(),
+                    AttachedCall::new(guard.clone(), turn.run_id, receipt.cloned(), recovering),
+                )
                 .await?
             {
                 AttachedToolResult::Output(output) => return Ok(turn.completed(output)),
@@ -245,7 +349,11 @@ impl RunQueue {
                 AttachedToolResult::Peer { request, tools } => (request, tools, waiting),
             }
         } else if let Some(index) = target.strip_prefix(HELPER) {
-            let request = turn.member_task(index.parse()?, input, level)?;
+            let position = index.parse::<usize>()?;
+            if index != position.to_string() {
+                return Err("Choose one of this team's sidekicks.".into());
+            }
+            let request = turn.member_task(position, input, level)?;
             (request, None, wait_for_tool())
         } else {
             return Err("Choose one of the attached tools.".into());
@@ -253,18 +361,34 @@ impl RunQueue {
         if cancel.is_cancelled() {
             return Err("The tool call was canceled.".into());
         }
-        let peer = self
-            .run_workflow_agent(
-                request,
-                AgentStepScope {
-                    processes: Arc::clone(&turn.scope.processes),
-                    redaction: Arc::clone(&turn.scope.redaction),
-                    caller: Some(turn.run_id),
-                    tools,
-                },
-                Some(guard),
-            )
-            .await?;
+        let scope = AgentStepScope {
+            processes: Arc::clone(&turn.scope.processes),
+            redaction: Arc::clone(&turn.scope.redaction),
+            caller: Some(turn.run_id),
+            tools,
+        };
+        let previous = match receipt.filter(|_| recovering) {
+            Some(receipt) => {
+                SendKey {
+                    id: receipt.key.clone(),
+                    digest: Some(receipt.digest.clone()),
+                }
+                .read(&turn.admission.deps.pool, turn.session_id)
+                .await?
+            }
+            None => None,
+        };
+        QueueError::check_admission(Some(&guard))?;
+        let peer = if let Some(item) = previous {
+            let (prior, state) =
+                stored::read_turn(self.admission(), request.step, scope, Some(item))
+                    .await?
+                    .ok_or("The original workflow agent is unavailable.")?;
+            prior.attach(state).await?
+        } else {
+            self.run_workflow_agent(request, scope, Some(guard), receipt)
+                .await?
+        };
         let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => {

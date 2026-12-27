@@ -11,7 +11,7 @@ use crate::stop_intent::StopIntent;
 
 /// Where the session of a receipt's `run` stands: missing with no row, damaged when it is among
 /// `damaged`, stopped when `snapshot`, the intent the pass read at its start, names it, and
-/// otherwise going on.
+/// otherwise continuing, possibly beyond the end of the particular calling run.
 pub(super) fn receipt_session(
     run: Option<&RunRead>,
     snapshot: Option<&StopIntent>,
@@ -23,6 +23,7 @@ pub(super) fn receipt_session(
         Some(run) if snapshot.is_some_and(|intent| intent.names(&run.session_id)) => {
             McpReceiptSession::Stopped(run.session_id)
         }
+        Some(run) if run.state.is_terminal() => McpReceiptSession::Ended(run.session_id),
         Some(run) => McpReceiptSession::Continues(run.session_id),
     }
 }
