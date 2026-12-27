@@ -24,9 +24,10 @@ import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead } from "#renderer/store/agents/list.js";
-import type { SessionStore } from "#renderer/store/session/store.js";
+import type { SettingsPageContext } from "#renderer/features/settings/types.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
@@ -53,9 +54,9 @@ export function ProviderCommands({
   section,
   accounts,
   readiness,
-  retainedSessionStore,
+  openSessions,
 }: {
-  readonly retainedSessionStore: SessionStore | undefined;
+  readonly openSessions: SettingsPageContext["openSessions"] | undefined;
   readonly section: ProviderSection;
   readonly accounts: readonly ProviderAccount[];
   readonly readiness: ProviderReadiness | undefined;
@@ -72,7 +73,7 @@ export function ProviderCommands({
   const voice = voiceSettingsTarget(route && settingsSelection(route), section);
   const scoped = voice?.kind === "call";
   const session = settingsOpen && scoped ? readSessionId(voice.sessionId) : undefined;
-  const store = retainedSessionStore?.sessionId === session ? retainedSessionStore : undefined;
+  const store = useOpenSessionStore(openSessions, session);
   const agents = useSessionAgentList(agentListFeedFor(bridge), session);
   const lead = findSessionLead(agents);
   const account = accounts.find((row) => row.isDefault)?.accountId;

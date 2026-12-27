@@ -3,6 +3,7 @@ import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.j
 
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SettingsPageId } from "#renderer/routing/settings-page-ids.js";
+import type { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { UpdateReadingBinding } from "#renderer/store/update/hooks/useUpdateReading.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
@@ -27,9 +28,7 @@ export interface SettingsControl {
 /**
  * Everything a settings page is handed.
  *
- * Deliberately narrower than `ScreenContext`: a page reads its own wire and
- * navigates the page list, and handing it the session stores would invite a page to hold
- * session state the settings screen has no session for.
+ * Pages can observe sessions already open in the app. They cannot open or retain a session.
  */
 export interface SettingsPageContext {
   readonly bridge: PlatformBridge;
@@ -72,6 +71,8 @@ export interface SettingsPageContext {
    * failure.
    */
   readonly retainedSessionStore: SessionStore | undefined;
+  /** A routed control can name a session opened in a different window. */
+  readonly openSessions: Pick<SessionStoreRegistry, "peek" | "subscribe">;
   /**
    * What this window has been told about the main process it is running against.
    *

@@ -33,15 +33,16 @@ import type { SessionStore } from "../store.js";
  * component with no poll. `undefined` is a real answer, never a reason to open a session.
  */
 export function useOpenSessionStore(
-  registry: SessionStoreRegistry,
+  registry: Pick<SessionStoreRegistry, "peek" | "subscribe"> | undefined,
   sessionId: string | undefined,
 ): SessionStore | undefined {
   const subscribe = useCallback(
-    (onStoreChange: () => void) => registry.subscribe(onStoreChange),
-    [registry],
+    (onStoreChange: () => void) =>
+      registry && sessionId !== undefined ? registry.subscribe(onStoreChange) : () => undefined,
+    [registry, sessionId],
   );
   const read = useCallback(
-    () => (sessionId === undefined ? undefined : registry.peek(sessionId)),
+    () => (sessionId === undefined ? undefined : registry?.peek(sessionId)),
     [registry, sessionId],
   );
   return useSyncExternalStore(subscribe, read, read);

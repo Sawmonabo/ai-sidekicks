@@ -3,7 +3,7 @@
 
 import { useCallback, useMemo, type ReactNode } from "react";
 
-import type { SessionStore } from "#renderer/store/session/store.js";
+import type { SettingsPageContext } from "#renderer/features/settings/types.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
@@ -22,10 +22,10 @@ import { ProvidersPage, type AccountOperations } from "./ProvidersPage.js";
 /** The Providers page, its reads and verbs answered by the daemon this window reaches. */
 export function ProvidersMount({
   selection,
-  retainedSessionStore,
+  openSessions,
 }: {
   readonly selection?: string | undefined;
-  readonly retainedSessionStore?: SessionStore | undefined;
+  readonly openSessions?: SettingsPageContext["openSessions"] | undefined;
 }): ReactNode {
   const bridge = usePlatformBridge();
   const { read, state, failure } = useProviderAccountRead(bridge, useBridgeClock());
@@ -76,7 +76,7 @@ export function ProvidersMount({
       )}
       <ProvidersPage
         selection={selection}
-        retainedSessionStore={retainedSessionStore}
+        openSessions={openSessions}
         registry={registry}
         requestRegistryRead={requestRegistryRead}
         operations={operations}

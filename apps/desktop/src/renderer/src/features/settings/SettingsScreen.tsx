@@ -163,6 +163,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     selection: settingsSelection(pageRoute),
     retainedSessionId,
     retainedSessionStore,
+    openSessions: context.sessionStoreRegistry,
     mainProcessState,
     appearance: context.appearance,
     updateReading: context.updateReading,
