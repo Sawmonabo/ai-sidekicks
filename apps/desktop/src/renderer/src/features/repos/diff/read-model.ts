@@ -48,6 +48,8 @@ export interface IndexedComparison extends Omit<
   readonly commits?: ReviewComparison["commits"];
 }
 
+export type ComparisonRestore = DaemonReply<DiffModel> | { readonly status: "changed" };
+
 /** Keep the displayed selection alive until a replacement has been indexed successfully. */
 export class ComparisonPages {
   #shown: FileCatalog | undefined;
@@ -59,6 +61,38 @@ export class ComparisonPages {
   public release(): void {
     this.#shown?.release();
     this.#shown = undefined;
+  }
+
+  /** A reconnect may renew page grants only for the comparison already on screen. */
+  public async restore(
+    bridge: PlatformBridge,
+    request: GitDiffReadRequest,
+    signal: AbortSignal,
+    previous: DiffModel,
+  ): Promise<ComparisonRestore> {
+    const reply = await readComparison(bridge, request, signal);
+    if (reply.status === "refused") return reply;
+    const shown = previous.catalog?.comparison;
+    const next = reply.value;
+    // Note and gap grants expire with the service. The ordered digest covers the full patch,
+    // including working files outside the visible window that can change without moving HEAD.
+    if (
+      !shown?.checkout ||
+      !next.checkout ||
+      !sameCheckout(shown.checkout, next.checkout) ||
+      shown.contentDigest === undefined ||
+      shown.contentDigest !== next.contentDigest ||
+      shown.head !== next.head ||
+      shown.base !== next.base ||
+      shown.headCommitId !== next.headCommitId ||
+      shown.baseCommitId !== next.baseCommitId ||
+      shown.requestUrl !== next.requestUrl ||
+      shown.requestBaseCommitId !== next.requestBaseCommitId
+    ) {
+      next.release();
+      return { status: "changed" };
+    }
+    return this.load(bridge, request, signal, reply, previous, previous.catalog?.opening);
   }
 
   public async load(

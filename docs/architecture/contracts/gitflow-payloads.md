@@ -107,6 +107,7 @@ type GitDiffReadRequest =
       to: WorkflowRunSnapshotPoint;
     };
 interface GitDiffFrame {
+  contentDigest?: Sha256Hex; // ordered checkout files, patches and commits, absent on workflow runs
   comparisonTag?: ReviewComparisonTag; // proof for a note in this exact comparison, absent on workflow runs
   checkout?: ReviewCheckout; // supplied for session comparisons, omitted on workflow runs
   head: string;

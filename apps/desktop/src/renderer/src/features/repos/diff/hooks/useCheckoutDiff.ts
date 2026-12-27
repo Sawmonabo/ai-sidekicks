@@ -15,13 +15,12 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { comparisonRequestKey } from "#renderer/services/daemon/session/comparison.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { ReviewComparison, ReviewCommit } from "#renderer/store/session/composer-requests.js";
 import type { ReviewFileVisit } from "../catalog.js";
 import type { DiffModel } from "../model.js";
-import { ComparisonPages } from "../read-model.js";
+import { ComparisonPages, type ComparisonRestore } from "../read-model.js";
 import {
   selectAllCommits,
   type CheckoutComparison,
@@ -137,18 +136,21 @@ export function useCheckoutDiff(
   const { value: pages } = useSubjectScopedResource(session, key, () => new ComparisonPages(), {
     release: (owner) => owner.release(),
   });
-  const { value } = useSubjectRead<DaemonReply<DiffModel>, Reading>(
+  const { value } = useSubjectRead<ComparisonRestore, Reading>(
     session,
     key,
     (_key, signal) => {
       if (!selection) return undefined;
+      const previous = value.state.kind === "loaded" ? value.state.value : undefined;
+      if (selection.restore && previous) {
+        return pages.restore(bridge, selection.comparison, signal, previous);
+      }
       const supplied =
         selection.supplied === pending.current?.id ? pending.current?.reply : undefined;
       if (supplied) pending.current = undefined;
       const saved = !superseded
         ? restoredReview?.takeGit?.(bridge.transportReconnect.connection, selection.comparison)
         : undefined;
-      const previous = value.state.kind === "loaded" ? value.state.value : undefined;
       const displayed = previous?.catalog?.displayed;
       return pages.load(
         bridge,
@@ -166,6 +168,7 @@ export function useCheckoutDiff(
     {
       unsettled: () => ({ state: { kind: "not-loaded" } }),
       settled: (reply): Reading => {
+        if (reply.status === "changed") return { ...value, stale: true, refreshFailed: undefined };
         if (reply.status === "refused") {
           return value.state.kind === "loaded"
             ? { ...value, refreshFailed: reply.refusal }
@@ -178,6 +181,7 @@ export function useCheckoutDiff(
             kind: "loaded",
             value: selection?.file?.changeOnly === false ? { ...model } : model,
           },
+          request: selection?.comparison,
           // The checkout may have switched to the requested base while the picker
           // was open. Persist and narrow the branch the service actually compared.
           comparison:
@@ -187,7 +191,7 @@ export function useCheckoutDiff(
           picked: selection?.picked,
           lost: pages.lost,
           revision: selection?.revision,
-          change,
+          change: selection?.restore ? value.change : change,
         };
       },
     },
@@ -210,17 +214,6 @@ export function useCheckoutDiff(
   const reread = useCallback(() => {
     setSelection((current) => current && { ...current, revision: current.revision + 1 });
   }, []);
-  useEffect(() => {
-    const connection = bridge.transportReconnect.connection;
-    return bridge.transportReconnect.subscribe(() => {
-      if (
-        value.state.kind === "failed" ||
-        lost?.aborted ||
-        (lost && bridge.transportReconnect.connection !== connection)
-      )
-        reread();
-    });
-  }, [bridge, lost, value.state.kind, reread]);
   const isCurrent = value.state.kind === "loaded" && value.revision === selection?.revision;
   // Pin navigation after every committed selection, including a link on a
   // comparison already on screen. A pending reload still draws that visit.
@@ -230,15 +223,44 @@ export function useCheckoutDiff(
   useLayoutEffect(() => {
     if (catalog && isCurrent) catalog.displayed = { file, target };
   }, [catalog, isCurrent, file, target]);
+  const restore = useCallback(() => {
+    // Retain the original request key even if Git resolved a different branch base.
+    const comparison = value.request;
+    if (!comparison) return;
+    setSelection((current) =>
+      current !== selection
+        ? current
+        : {
+            comparison,
+            restore: true,
+            revision: (current?.revision ?? 0) + 1,
+            ...(value.picked && { picked: value.picked }),
+            ...(file && { file }),
+            ...(target && { target }),
+          },
+    );
+  }, [selection, value.request, value.picked, file, target]);
+  useEffect(() => {
+    const connection = bridge.transportReconnect.connection;
+    return bridge.transportReconnect.subscribe(() => {
+      if (value.state.kind === "failed") reread();
+      else if (
+        !value.stale &&
+        (lost?.aborted || (lost && bridge.transportReconnect.connection !== connection))
+      )
+        restore();
+    });
+  }, [bridge, lost, value.state.kind, value.stale, reread, restore]);
   function retry(): void {
     cancelPendingOpen();
-    reread();
+    if (disconnected && !value.refreshFailed) restore();
+    else reread();
   }
   return {
     ...value,
-    refreshFailed: value.refreshFailed ?? lostRefusal,
+    refreshFailed: value.refreshFailed ?? (value.stale ? undefined : lostRefusal),
     comparison: value.comparison ?? selection?.comparison,
-    isCurrent: isCurrent && !disconnected,
+    isCurrent: isCurrent && !disconnected && !value.stale,
     // A removed patch must never turn a deleted path into a working-file read.
     filePath: file?.changeOnly ? catalog?.opening : file?.path,
     fileVisit: file?.visit,
@@ -263,20 +285,7 @@ export function useCheckoutDiff(
       setShowNotes(true);
     },
     retry,
-    retryLost: disconnected
-      ? () => {
-          const comparison = value.comparison;
-          if (!comparison) return;
-          cancelPendingOpen();
-          setSelection((current) => ({
-            comparison,
-            revision: (current?.revision ?? 0) + 1,
-            ...(value.picked && { picked: value.picked }),
-            ...(file && { file }),
-            ...(target && { target }),
-          }));
-        }
-      : undefined,
+    retryLost: disconnected && !value.stale ? retry : undefined,
     reload: (requestNumber) => {
       cancelPendingOpen();
       setShowNotes(false);
@@ -325,6 +334,7 @@ type Supplied = ServedDaemonCall<ReviewComparison>;
 
 interface Selection {
   readonly comparison: CheckoutComparison;
+  readonly restore?: boolean;
   readonly picked?: ReviewCommit;
   readonly file?: ReviewFileVisit;
   readonly supplied?: symbol;
@@ -334,8 +344,10 @@ interface Selection {
 
 interface Reading {
   readonly state: PushDrivenReadState<DiffModel>;
+  readonly stale?: boolean;
   readonly picked?: ReviewCommit | undefined;
   readonly lost?: AbortSignal | undefined;
+  readonly request?: CheckoutComparison | undefined;
   readonly comparison?: CheckoutComparison | undefined;
   readonly revision?: number | undefined;
   readonly change?: ReviewChange | undefined;

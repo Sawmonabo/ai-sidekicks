@@ -1,12 +1,15 @@
 //! File counts and whole patches. Git names both ends in its NUL-delimited raw records and
 //! prints patches in that order. Paths need no unquoting and a patch remains usable as bytes.
 
+use std::io;
 use std::path::Path;
 
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{GitObjectId, ProjectFileGap, ProjectFileSide};
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
@@ -124,6 +127,25 @@ pub struct FilePatch {
 }
 
 impl FilePatch {
+    /// Stable file identity across subscriptions, including binary patches and paths Git
+    /// could not read. Fail if the file facts cannot be canonicalized.
+    pub fn content_digest(&self, newest_turn: Option<SafeInt<1>>) -> Result<Sha256Hex, DiffError> {
+        digest_canonical_json(&serde_json::json!([
+            self.path,
+            self.old_path,
+            self.status,
+            self.regular,
+            self.mode_changed,
+            self.binary,
+            self.unreadable,
+            self.old_blob_id,
+            self.new_blob_id,
+            self.patch.digest,
+            newest_turn,
+        ]))
+        .map_err(|error| DiffError::Read(io::Error::other(error)))
+    }
+
     /// Only an actual deletion matches a note with an absent post-image.
     pub fn matches_working_blob(&self, blob: Option<&GitObjectId>) -> bool {
         match blob {

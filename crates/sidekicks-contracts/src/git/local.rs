@@ -457,6 +457,15 @@ diff_file! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitDiffFrame {
+    /// Ordered file, patch and commit identity for reconnecting a checkout comparison. Workflow
+    /// snapshots have immutable endpoints and omit this digest.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub content_digest: Option<Sha256Hex>,
     /// Proof for a note in this exact comparison. Workflow snapshots do not offer notes.
     #[serde(
         default,

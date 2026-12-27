@@ -535,7 +535,7 @@ impl Review {
             commits.as_ref().map(|history| &history.post_image),
             request_url.as_ref(),
         )?;
-        let catalog = self
+        let (catalog, content_digest) = self
             .project_catalog(
                 &project,
                 session_id,
@@ -551,6 +551,7 @@ impl Review {
             Owner::Project(origin.clone()),
             GitDiffFrame {
                 checkout: Some(origin.checkout),
+                content_digest: Some(content_digest),
                 comparison_tag: Some(comparison_tag),
                 head: label(head)?,
                 head_commit_id,
@@ -652,6 +653,7 @@ impl Review {
             Owner::Workflow(run, owner),
             GitDiffFrame {
                 checkout: None,
+                content_digest: None,
                 comparison_tag: None,
                 head: point_name(to),
                 head_commit_id: None,

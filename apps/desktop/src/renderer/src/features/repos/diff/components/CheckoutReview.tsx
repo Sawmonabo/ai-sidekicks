@@ -225,14 +225,15 @@ export function CheckoutReview({
   // Hosted thread lines refer to the request's full current diff. A single
   // commit or saved range can have a different parent even at the same tip.
   const canPlaceThreads = Boolean(
-    sameRequest && patch && !moved && !comparison.commitId && !comparison.range,
+    sameRequest && patch && !moved && !checkout.stale && !comparison.commitId && !comparison.range,
   );
   const ready = sameRequest ? checkout.isCurrent : showNotes;
-  const reason = moved
-    ? `${words.name} changed · Reload`
-    : !showNotes && branch.change && branch.change !== checkout.change
-      ? "Tree changed · Reload"
-      : undefined;
+  const reason =
+    moved || (!showNotes && showingRequest && checkout.stale)
+      ? `${words.name} moved on — reload`
+      : !showNotes && (checkout.stale || (branch.change && branch.change !== checkout.change))
+        ? "Tree changed — reload"
+        : undefined;
   const reloadTitle =
     branch.mode === "slowTick"
       ? [reason, "Checked every few minutes on this repo"].filter(Boolean).join(" · ")

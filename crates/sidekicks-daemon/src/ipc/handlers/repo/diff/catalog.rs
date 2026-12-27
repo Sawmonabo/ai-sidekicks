@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
+use sha2::{Digest as _, Sha256};
 use sidekicks_artifact::picture_size::picture_name;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::pages::{DiffBand, DiffBlock, DiffCatalogFile};
@@ -12,6 +13,7 @@ use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
 use sidekicks_contracts::git::local::{DiffCommit, DiffCommitAgent, DiffFile};
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{ProjectFileSide, ReviewCheckout, ReviewFileOffer};
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
@@ -227,8 +229,9 @@ impl Review {
         gaps: &GapAuthority,
         mut patches: FileStream,
         history: Option<History>,
-    ) -> Result<Catalog, ReviewError> {
+    ) -> Result<(Catalog, Sha256Hex), ReviewError> {
         let mut writer = FileWriter::new(&self.git).await?;
+        let mut content = Sha256::new();
         let place = project.place.as_ref();
         let root = &project.root;
         let post_image = history.as_ref().map(|history| &history.post_image);
@@ -274,6 +277,8 @@ impl Review {
                 })
                 .await?;
             for (file, turn) in batch.into_iter().zip(turns) {
+                // Fold fixed-width digests in catalog order before issuing session-specific grants.
+                content.update(file.content_digest(turn)?.as_str().as_bytes());
                 let side = file.gap_side(post_image);
                 writer
                     .push(file.into_file(turn, None, |path, blob| {
@@ -302,6 +307,9 @@ impl Review {
                     batch.into_iter().map(|(entry, _)| entry).collect()
                 };
                 for entry in entries {
+                    // A zero byte separates commit ids from file hashes and each other.
+                    content.update([0]);
+                    content.update(entry.commit.commit_id.as_str().as_bytes());
                     let link = if entry.continuation().is_some() {
                         CatalogLink::Continued
                     } else {
@@ -318,7 +326,9 @@ impl Review {
         {
             catalog.editor = None;
         }
-        Ok(catalog)
+        let digest = Sha256Hex::new(base16ct::lower::encode_string(&content.finalize()))
+            .expect("a SHA-256 digest in lowercase hex");
+        Ok((catalog, digest))
     }
 
     pub(super) async fn workflow_catalog(
