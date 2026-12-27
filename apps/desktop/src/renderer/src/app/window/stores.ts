@@ -57,6 +57,7 @@ export class WindowStores {
   readonly #detach = new Map<WindowStore, () => void>();
   #drag: DraggedView | undefined;
   readonly #closing = new Set<string>();
+  readonly #suspended = new Map<HTMLElement, boolean>();
 
   public constructor(windows: OpenWindows) {
     this.#windows = windows;
@@ -329,17 +330,8 @@ export class WindowStores {
       try {
         const approved = await this.approveLeaving(current);
         if (!approved?.()) return;
-        const body = current.openWindow.window.document.body;
-        const inert = body.inert;
-        // Start the blur writes before suspending input on this window.
-        const saving = pendingSaves.flush("flush", since);
-        body.inert = true;
-        try {
-          await saving;
-          if (approved()) this.#windows.close(id);
-        } finally {
-          body.inert = inert;
-        }
+        await this.flushBeforeLeaving(since, current);
+        if (approved()) this.#windows.close(id);
       } catch (failure) {
         recordRejectedRequest("app/window", "window-save-failed", failure);
         store.showFailure("Couldn’t save changes · Try closing again");
@@ -347,6 +339,24 @@ export class WindowStores {
         this.#closing.delete(id);
       }
     })();
+  }
+
+  /** Commit focused fields before preventing new edits during a close or machine switch. */
+  public async flushBeforeLeaving(since: number, only?: OpenWindowStore): Promise<void> {
+    const affected = only ? [only] : this.list();
+    const bodies = affected.map(({ openWindow }) => openWindow.window.document.body);
+    if (bodies.some((body) => this.#suspended.has(body)))
+      throw new Error("A window is already saving changes.");
+    const saving = pendingSaves.flush("flush", since);
+    for (const body of bodies) {
+      this.#suspended.set(body, body.inert);
+      body.inert = true;
+    }
+    try {
+      await saving;
+    } finally {
+      for (const body of bodies) this.#resumeInput(body);
+    }
   }
 
   /** Ask each active editor once. Recheck those exact edits after deferred writes and dialogs. */
@@ -495,6 +505,8 @@ export class WindowStores {
     return () => {
       stopForwarding();
       stopFollowing();
+      // Authority can be revoked while a save is still waiting for a reply.
+      for (const body of this.#suspended.keys()) this.#resumeInput(body);
     };
   }
 
@@ -534,6 +546,13 @@ export class WindowStores {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  #resumeInput(body: HTMLElement): void {
+    const inert = this.#suspended.get(body);
+    if (inert === undefined) return;
+    this.#suspended.delete(body);
+    body.inert = inert;
   }
 
   #discardFloating(id: string, before: WindowStoreState | undefined, view: SessionView): void {

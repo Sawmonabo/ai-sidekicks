@@ -59,8 +59,9 @@ export function useMachineSwitch(
         }
         move?.();
       };
-      const saved = (): void => {
+      const saved = (frozen: ReadonlySet<WindowStore>): void => {
         if (!active()) return;
+        if (windows.list().some(({ store }) => !frozen.has(store))) return refused();
         if (isSending(drafts, sessions) || !hasTemporaryInput(drafts, sessions)) {
           finish();
           return;
@@ -87,10 +88,15 @@ export function useMachineSwitch(
         }
         approved = check;
         // A failed draft stays with its composer. Recheck the live state after the flush.
-        void pendingSaves.flush("flush", since).then(saved, (failure: unknown) => {
-          if (failure instanceof UnsavedDraft && hasTemporaryInput(drafts, sessions)) saved();
-          else refused();
-        });
+        const frozen = new Set(windows.list().map(({ store }) => store));
+        void windows.flushBeforeLeaving(since).then(
+          () => saved(frozen),
+          (failure: unknown) => {
+            if (failure instanceof UnsavedDraft && hasTemporaryInput(drafts, sessions))
+              saved(frozen);
+            else refused();
+          },
+        );
       }, cancel);
     };
     const release = selection?.bind(windows, guard) ?? bridge.web?.guardSwitch(guard);

@@ -1,4 +1,5 @@
 import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { FieldSample } from "../fields.js";
 import { clearMissingAgents } from "../agents.js";
@@ -257,26 +258,38 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       writer.schedule(draftRequest(start.saved, initial), false);
     }
   }, [initial, start.keepDraft, start.saved, writer]);
-  useEffect(
-    () => () => {
-      void writer.flush();
-    },
-    [writer],
-  );
+  useEffect(() => {
+    const unregister = pendingSaves.register(
+      async () => {
+        if (!(await writer.flush())) throw new Error("The workflow draft could not be saved.");
+      },
+      () => writer.isSaved,
+    );
+    return () => {
+      unregister();
+      if (!writer.isSaved) void pendingSaves.setting(writer.flush(), Boolean);
+    };
+  }, [writer]);
   useEffect(
     () =>
       frameStore.leaveGuard.register({
         edit: () => status.current.edit,
         isStayingOn: (next) =>
-          (!status.current.saving &&
-            status.current.unsaved === undefined &&
-            status.current.draftFailure === undefined) ||
+          (!status.current.saving && status.current.unsaved === undefined && writer.isSaved) ||
           (next.kind === "workflows" &&
             next.tab === "builder" &&
             (next.definitionId === definitionId ||
               (promoted.current !== undefined && next.definitionId === promoted.current))),
         ask: () => {
           if (status.current.saving) return Promise.resolve(false);
+          // A layout-only change needs a durable write but no version decision.
+          if (status.current.unsaved === undefined && status.current.draftFailure === undefined) {
+            return writer
+              .flush()
+              .then(
+                (kept) => kept && !status.current.saving && status.current.unsaved === undefined,
+              );
+          }
           return new Promise<LeaveDecision>((resolve) => {
             setLeave(
               (): ResolveLeave => (choice, promote) => {
@@ -289,9 +302,12 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
                 if (draftFailure !== undefined) {
                   writer.schedule(draftRequest(saved, revision), true);
                 }
+                setSaving(true);
                 void writer.flush().then((kept) => {
+                  setSaving(false);
+                  if (!kept) return;
                   setLeave(undefined);
-                  resolve(kept);
+                  resolve(true);
                 });
               },
             );

@@ -23,6 +23,10 @@ export class WorkflowDraftWriter {
     this.#clock = clock;
     this.#report = report;
   }
+  /** Layout edits can be waiting on the timer even when the version has no changes. */
+  public get isSaved(): boolean {
+    return this.#draft === undefined && this.#pending === undefined && this.#failure === undefined;
+  }
   public schedule(draft: WorkflowDraftUpdateRequest, saveLayout: boolean): void {
     this.#draft = draft;
     const {
@@ -52,6 +56,7 @@ export class WorkflowDraftWriter {
   }
   public saved(): void {
     this.#failure = undefined;
+    this.#layout = undefined;
   }
   async #write(): Promise<void> {
     const request = this.#draft;
@@ -64,6 +69,8 @@ export class WorkflowDraftWriter {
       layout === undefined
         ? undefined
         : await callDaemon(this.#bridge, "workflow.layout.update", layout);
+    // A later draft-only edit must also retry a refused layout, unless a newer one is waiting.
+    if (moved?.status === "refused") this.#layout ??= layout;
     this.#failure =
       draft.status === "refused"
         ? refusedActWords("keep this draft", draft.refusal)
