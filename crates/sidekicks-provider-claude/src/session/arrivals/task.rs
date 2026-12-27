@@ -281,14 +281,12 @@ impl ClaudeSessionTask {
             let is_run_held_at_read = routed.turn_at_read.lead.is_some();
             services
                 .self_started
-                .open_for_frame(live, &self.stream, frame_kind, text, is_run_held_at_read)
+                .open_for_frame(live, &self.stream, &routed.frame, is_run_held_at_read)
                 .await;
-            services
-                .goals
-                .observe_lead_frame(session_id, frame_kind, text);
+            services.goals.observe_lead_frame(session_id, &routed.frame);
             services
                 .controls
-                .observe_lead_frame(session_id, frame_kind, text)
+                .observe_lead_frame(session_id, observation)
                 .await;
             if let Some(handshake) = &observation.handshake {
                 services

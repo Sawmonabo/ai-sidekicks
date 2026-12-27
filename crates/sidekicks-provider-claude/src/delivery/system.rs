@@ -1,7 +1,6 @@
 //! What Claude Code's `system` frames say about a run, in the daemon's words: a model switch, the
 //! refusal no other model took, a retried request, a warning, the coarse status, the worker's
-//! shutdown reason, a helper's end and the cap on a turn's unmet goal checks; with them, what the
-//! `command_lifecycle` frame says became of a message the session was sent. The frames are
+//! shutdown reason, a helper's end and the cap on a turn's unmet goal checks. The frames are
 //! untrusted, so each member is narrowed, and a frame that reads as nothing known reads as `None`.
 
 use serde_json::{Map, Value};
@@ -31,43 +30,6 @@ const CLAUDE_MODEL_BLOCKED_TRIGGER: &str = "model_blocked";
 
 /// Text as long as a provider's words may run.
 pub(crate) type ClaudeProviderWords = FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
-
-/// How Claude Code dropped a message it was sent without starting it: `discarded` for one still
-/// queued as the session ends, `refused` on the same drop path's other arm and for a peer message
-/// the receiver's policy declined, and `cancelled` for one an interrupt sent with `cancel_queued`
-/// took back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandDrop {
-    /// Still queued as the session ended.
-    Discarded,
-    /// Refused, by the drop path or the receiver's policy.
-    Refused,
-    /// Taken back by an interrupt.
-    Cancelled,
-}
-
-/// What a `command_lifecycle` frame says became of a message, named by the uuid it was sent
-/// under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandLifecycle<'frame> {
-    /// Claude Code took the message off its input and started it.
-    Started {
-        /// The message's uuid.
-        command_uuid: &'frame str,
-    },
-    /// Claude Code finished the message's command, after its turn's `result`.
-    Completed {
-        /// The message's uuid.
-        command_uuid: &'frame str,
-    },
-    /// Claude Code dropped the message.
-    Dropped {
-        /// The message's uuid.
-        command_uuid: &'frame str,
-        /// How it was dropped.
-        state: ClaudeCommandDrop,
-    },
-}
 
 /// The model switch one of Claude Code's three switch frames reports on `run_id`: a safety
 /// fallback keeps its own scope (absent reads `session`), a failed primary holds for the turn and
@@ -206,26 +168,6 @@ pub(crate) fn read_claude_worker_shutdown_reason(
     frame: &Map<String, Value>,
 ) -> Option<ClaudeProviderWords> {
     read_words(frame, "reason")
-}
-
-/// Reads a `command_lifecycle` frame; `None` for one that names no message, or a state that is
-/// neither a start, a completion nor a drop.
-pub(crate) fn read_claude_command_lifecycle(
-    frame: &Map<String, Value>,
-) -> Option<ClaudeCommandLifecycle<'_>> {
-    let command_uuid = read_non_empty_string(frame, "command_uuid")?;
-    let state = match read_non_empty_string(frame, "state")? {
-        "started" => return Some(ClaudeCommandLifecycle::Started { command_uuid }),
-        "completed" => return Some(ClaudeCommandLifecycle::Completed { command_uuid }),
-        "discarded" => ClaudeCommandDrop::Discarded,
-        "refused" => ClaudeCommandDrop::Refused,
-        "cancelled" => ClaudeCommandDrop::Cancelled,
-        _ => return None,
-    };
-    Some(ClaudeCommandLifecycle::Dropped {
-        command_uuid,
-        state,
-    })
 }
 
 /// Evidence for ending one helper invocation.

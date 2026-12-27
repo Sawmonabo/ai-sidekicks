@@ -14,7 +14,6 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::goal::SessionGoalControl;
 use sidekicks_contracts::session::id::SessionId;
@@ -40,13 +39,14 @@ use self::endings::{
 };
 use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
-use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::run::controls::{ClaudeRunControls, cancel_written_message};
 use crate::run::start::ClaudeDaemonTurnOpening;
 use crate::session::errors::{ClaudeSessionUnavailableReason::CommandAbsent, is_unavailable_for};
+use crate::session::process::ClaudeStreamFrame;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
+use crate::session::transport::declarations::{ClaudeCommandLifecycle, ClaudeCommandState};
 
 pub(crate) mod endings;
 pub(crate) mod file;
@@ -405,14 +405,32 @@ impl ClaudeGoalCommands {
     /// own `command_lifecycle` starts or drops it, and only a started command takes the command
     /// output, goal line or `result` that follows as its answer, so the lead turn's own end
     /// answers none.
-    pub(crate) fn observe_lead_frame(&self, session_id: SessionId, frame_kind: &str, text: &str) {
-        let Some(kind) = ClaudeWireFrameKind::read(frame_kind) else {
-            return;
-        };
-        if kind == ClaudeWireFrameKind::CommandLifecycle {
-            self.observe_command_lifecycle(session_id, text);
+    pub(crate) fn observe_lead_frame(&self, session_id: SessionId, frame: &ClaudeStreamFrame) {
+        if let Some(command) = &frame.observation.command {
+            self.observe_command_lifecycle(session_id, command);
             return;
         }
+        let Some(kind) = ClaudeWireFrameKind::read(&frame.observation.frame_kind) else {
+            return;
+        };
+        if !matches!(
+            kind,
+            ClaudeWireFrameKind::SystemLocalCommandOutput | ClaudeWireFrameKind::Assistant
+        ) && !kind.is_result()
+        {
+            return;
+        }
+        // A goal is usually not in flight. Avoid decoding every assistant message
+        // again, and never hand a delayed answer to a replacement command.
+        let Some(expected) = self
+            .lock()
+            .get(&session_id)
+            .filter(|waiting| waiting.started.is_none())
+            .map(|waiting| waiting.message_uuid.clone())
+        else {
+            return;
+        };
+        let text = frame.text.as_str();
         let reply = if kind == ClaudeWireFrameKind::SystemLocalCommandOutput {
             let frame = serde_json::from_str::<LocalCommandOutputFrame>(text).unwrap_or_default();
             ClaudeGoalReply::Answered {
@@ -431,7 +449,7 @@ impl ClaudeGoalCommands {
             ClaudeGoalReply::Answered {
                 output: Some(line.to_owned()),
             }
-        } else if kind.is_result() {
+        } else {
             let frame = serde_json::from_str::<ResultFrame>(text).unwrap_or_default();
             if frame.is_error == Some(true) {
                 ClaudeGoalReply::Refused
@@ -440,13 +458,11 @@ impl ClaudeGoalCommands {
                     output: frame.result,
                 }
             }
-        } else {
-            return;
         };
         let mut waiting_by_session = self.lock();
         if waiting_by_session
             .get(&session_id)
-            .is_some_and(|waiting| waiting.started.is_none())
+            .is_some_and(|waiting| waiting.message_uuid == expected)
             && let Some(waiting) = waiting_by_session.remove(&session_id)
         {
             // A command that stopped waiting needs no answer.
@@ -456,17 +472,16 @@ impl ClaudeGoalCommands {
 
     // Claude Code's `started` for the waiting command lets its answer come; a terminal drop
     // answers it refused, since the goal was never set.
-    fn observe_command_lifecycle(&self, session_id: SessionId, text: &str) {
-        let frame = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
-        let (command_uuid, is_started) = match read_claude_command_lifecycle(&frame) {
-            Some(ClaudeCommandLifecycle::Started { command_uuid }) => (command_uuid, true),
-            Some(ClaudeCommandLifecycle::Dropped { command_uuid, .. }) => (command_uuid, false),
-            Some(ClaudeCommandLifecycle::Completed { .. }) | None => return,
+    fn observe_command_lifecycle(&self, session_id: SessionId, command: &ClaudeCommandLifecycle) {
+        let is_started = match command.state {
+            ClaudeCommandState::Started => true,
+            ClaudeCommandState::Dropped(_) => false,
+            ClaudeCommandState::Completed => return,
         };
         let mut waiting_by_session = self.lock();
         let Some(waiting) = waiting_by_session
             .get_mut(&session_id)
-            .filter(|waiting| waiting.message_uuid == command_uuid)
+            .filter(|waiting| waiting.message_uuid == command.command_uuid)
         else {
             return;
         };

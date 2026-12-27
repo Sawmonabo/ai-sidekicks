@@ -183,11 +183,47 @@ pub(crate) enum ClaudeHelperTaskRuns {
     Listed(Vec<(String, Option<String>)>),
 }
 
+/// How Claude Code dropped a message it was sent without starting it: `discarded` for one still
+/// queued as the session ends, `refused` on the same drop path's other arm and for a peer message
+/// the receiver's policy declined, and `cancelled` for one an interrupt sent with `cancel_queued`
+/// took back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandDrop {
+    /// Still queued as the session ended.
+    Discarded,
+    /// Refused, by the drop path or the receiver's policy.
+    Refused,
+    /// Taken back by an interrupt.
+    Cancelled,
+}
+
+/// What happened to a submitted message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandState {
+    /// Claude Code started the command.
+    Started,
+    /// Claude Code completed the command after its turn's result.
+    Completed,
+    /// Claude Code dropped the message.
+    Dropped(ClaudeCommandDrop),
+}
+
+/// A recognized command transition with the original provider message id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeCommandLifecycle {
+    /// The exact, nonempty uuid as sent.
+    pub(crate) command_uuid: String,
+    /// The provider's transition.
+    pub(crate) state: ClaudeCommandState,
+}
+
 /// The routing facts of one inbound stream frame, not the frame itself.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeInboundFrameObservation {
     /// The `type/subtype` wire kind, as sent and untrusted.
     pub(crate) frame_kind: String,
+    /// Shared by turn admission, controls, goals, compaction and message receipts.
+    pub(crate) command: Option<ClaudeCommandLifecycle>,
     /// The helper's id, or the parent call while waiting to resolve a parent-only frame.
     pub(crate) subagent_id: Option<String>,
     /// The frame supplied only a parent call and no helper registration has identified it yet.

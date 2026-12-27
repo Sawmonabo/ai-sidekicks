@@ -17,6 +17,7 @@ use crate::delivery::stream::resumed_conversation::ClaudeConversationReading;
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::self_started_turns;
 use crate::session::arrivals::{ClaudeOwnDelivery, ClaudeRoutedFrame};
+use crate::session::process::ClaudeStreamFrame;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 
 // How many arrivals a resumed process may queue before it names the session it runs; past it the
@@ -89,7 +90,7 @@ impl ClaudeSessionTask {
                 self.take_held_arrivals().await;
                 let frame_kind = routed.frame.observation.frame_kind.as_str();
                 let lead = routed.turn_at_read.lead.clone();
-                let opening = Some(routed.frame.text.as_str());
+                let opening = Some(&routed.frame);
                 let cause = format!("resumed {resumed}, named {named}");
                 self.stop_other_conversation(lead, frame_kind, opening, &cause)
                     .await;
@@ -149,17 +150,17 @@ impl ClaudeSessionTask {
         &self,
         lead: Option<ClaudeBoundRun>,
         frame_kind: &str,
-        opening: Option<&str>,
+        opening: Option<&ClaudeStreamFrame>,
         cause: &str,
     ) {
         let services = &self.services;
         let live = &self.live;
         if lead.is_none()
-            && let Some(text) = opening
+            && let Some(frame) = opening
         {
             services
                 .self_started
-                .open_for_frame(live, &self.stream, frame_kind, text, false)
+                .open_for_frame(live, &self.stream, frame, false)
                 .await;
         }
         // Claim the slot before the failure frees the turn, so a waiting start cannot write to

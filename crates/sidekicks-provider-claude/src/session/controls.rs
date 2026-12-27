@@ -9,7 +9,6 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
-use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
@@ -44,8 +43,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::{ClaudeCommandChannel, ClaudeCommandChannels};
-use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
-use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
+use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::pricing::{ClaudeOneTurnCharge, ClaudeOneTurnPricing};
 use crate::run::start::ClaudeRunStart;
@@ -65,6 +63,7 @@ use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSettingsReply,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
+use crate::session::transport::declarations::{ClaudeCommandState, ClaudeInboundFrameObservation};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::launch::bring_up::{
@@ -391,22 +390,18 @@ impl ClaudeSessionControls {
     pub(crate) async fn observe_lead_frame(
         &self,
         session_id: SessionId,
-        frame_kind: &str,
-        text: &str,
+        observation: &ClaudeInboundFrameObservation,
     ) {
+        let frame_kind = observation.frame_kind.as_str();
         if matches!(frame_kind, "system/init" | "system/commands_changed") {
             self.send_live_list(session_id);
             return;
         }
-        if ClaudeWireFrameKind::read(frame_kind) == Some(ClaudeWireFrameKind::CommandLifecycle) {
-            let frame = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
-            let Some(ClaudeCommandLifecycle::Started { command_uuid }) =
-                read_claude_command_lifecycle(&frame)
-            else {
-                return;
-            };
-            let started =
-                lock(&self.run_start.prompts).take_started_review(session_id, command_uuid);
+        if let Some(command) = &observation.command
+            && command.state == ClaudeCommandState::Started
+        {
+            let started = lock(&self.run_start.prompts)
+                .take_started_review(session_id, &command.command_uuid);
             if let Some(target) = started {
                 self.start_claimed_review(session_id, target).await;
             }

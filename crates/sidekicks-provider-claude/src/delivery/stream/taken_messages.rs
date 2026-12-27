@@ -5,7 +5,6 @@
 //! that turn, naming where its group begins when it is a member of the command the turn took,
 //! else kept for that run's next turn.
 
-use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::id::RunId;
@@ -17,8 +16,8 @@ use sidekicks_provider::run::delivery::InboundDelivery;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::delivery::run_readings::ClaudeTakenMessage;
-use crate::delivery::system::{
-    ClaudeCommandDrop, ClaudeCommandLifecycle, read_claude_command_lifecycle,
+use crate::session::transport::declarations::{
+    ClaudeCommandDrop, ClaudeCommandLifecycle, ClaudeCommandState,
 };
 
 impl ClaudeDeliveryStream {
@@ -28,16 +27,14 @@ impl ClaudeDeliveryStream {
     pub(super) async fn read_command_lifecycle(
         &self,
         session: &ClaudeSessionStream,
-        members: &Map<String, Value>,
+        command: &ClaudeCommandLifecycle,
     ) {
-        match read_claude_command_lifecycle(members) {
-            Some(ClaudeCommandLifecycle::Started { command_uuid }) => {
+        let command_uuid = command.command_uuid.as_str();
+        match command.state {
+            ClaudeCommandState::Started => {
                 self.report_taken(session, command_uuid).await;
             }
-            Some(ClaudeCommandLifecycle::Dropped {
-                command_uuid,
-                state,
-            }) => {
+            ClaudeCommandState::Dropped(state) => {
                 if self
                     .dependencies
                     .hosted
@@ -82,7 +79,7 @@ impl ClaudeDeliveryStream {
                     self.release_carried_turn(session, run_id).await;
                 }
             }
-            Some(ClaudeCommandLifecycle::Completed { .. }) | None => {}
+            ClaudeCommandState::Completed => {}
         }
     }
 

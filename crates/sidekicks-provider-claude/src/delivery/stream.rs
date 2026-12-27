@@ -214,8 +214,8 @@ impl ClaudeDeliveryStream {
             }
             return after;
         }
-        // Each frame is parsed once: a message into the members its rows read, a streamed piece
-        // by its own reader, and any other frame, all small, into its top-level members.
+        // Streamed pieces have a dedicated reader. Command transitions were already
+        // read on arrival, before opening any turn.
         let body = if matches!(
             kind,
             ClaudeWireFrameKind::Assistant | ClaudeWireFrameKind::User
@@ -224,8 +224,11 @@ impl ClaudeDeliveryStream {
                 Ok(message) => ClaudeFrameBody::Message(message),
                 Err(_) => return after,
             }
-        } else if kind == ClaudeWireFrameKind::StreamEvent {
-            ClaudeFrameBody::StreamEvent
+        } else if matches!(
+            kind,
+            ClaudeWireFrameKind::StreamEvent | ClaudeWireFrameKind::CommandLifecycle
+        ) {
+            ClaudeFrameBody::NoMembers
         } else {
             match read_frame_members(&frame.text) {
                 Some(members) => ClaudeFrameBody::Members(members),
@@ -243,7 +246,7 @@ impl ClaudeDeliveryStream {
         let (members, message) = match body {
             ClaudeFrameBody::Members(members) => (members, None),
             ClaudeFrameBody::Message(message) => (Map::new(), Some(message)),
-            ClaudeFrameBody::StreamEvent => (Map::new(), None),
+            ClaudeFrameBody::NoMembers => (Map::new(), None),
         };
         // Plugin installs can finish outside a turn. Their error text may contain private data.
         if kind == ClaudeWireFrameKind::SystemPluginInstall {
@@ -267,9 +270,11 @@ impl ClaudeDeliveryStream {
         let released = session.lock().buffer.flush_expired(Instant::now());
         self.send_rows(session, released, None).await;
         if kind == ClaudeWireFrameKind::CommandLifecycle {
-            after.is_command_hold_released =
-                self.read_compaction_command_lifecycle(session, &members);
-            self.read_command_lifecycle(session, &members).await;
+            if let Some(command) = &frame.observation.command {
+                after.is_command_hold_released =
+                    self.read_compaction_command_lifecycle(session, command);
+                self.read_command_lifecycle(session, command).await;
+            }
             return after;
         }
         // The account's quota, whichever turn it came on.

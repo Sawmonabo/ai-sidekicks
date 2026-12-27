@@ -17,40 +17,24 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::lenient_json::read_lenient;
-use sidekicks_provider::lenient_object;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::delivery::stream::ClaudeSessionStream;
-use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::send_claude_interrupt;
 use crate::run::routes::{ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::{ClaudeDaemonTurnOpening, ClaudeRunStart};
+use crate::session::process::ClaudeStreamFrame;
 use crate::session::state::LiveClaudeSession;
-
-// The frame that starts each turn.
-const CLAUDE_TURN_START_FRAME_KIND: &str = "system/init";
-
-// The frame that says Claude Code started a command, before that command's turn starts.
-const CLAUDE_COMMAND_LIFECYCLE_FRAME_KIND: &str = "command_lifecycle";
-
-#[derive(Default, Deserialize)]
-struct TurnStartFrame {
-    #[serde(default, deserialize_with = "read_lenient")]
-    parent_tool_use_id: Option<String>,
-}
-
-lenient_object!(TurnStartFrame);
+use crate::session::transport::declarations::ClaudeCommandState;
 
 /// Opens the session's own run for each turn Claude Code starts by itself.
 pub(crate) struct ClaudeSelfStartedTurns {
@@ -78,18 +62,18 @@ impl ClaudeSelfStartedTurns {
         &self,
         live: &Arc<LiveClaudeSession>,
         stream: &ClaudeSessionStream,
-        frame_kind: &str,
-        text: &str,
+        frame: &ClaudeStreamFrame,
         is_run_held_at_read: bool,
     ) {
         let session_id = live.session_id;
         let routes = &self.start.routes;
+        let frame_kind = frame.observation.frame_kind.as_str();
         if is_claude_result_frame_kind(frame_kind) {
             live.is_self_started_turn_interrupted
                 .store(false, Ordering::Relaxed);
             return;
         }
-        if !self.is_turn_start(live, stream, frame_kind, text)
+        if !self.is_turn_start(live, stream, frame)
             || live
                 .is_self_started_turn_interrupted
                 .load(Ordering::Relaxed)
@@ -167,40 +151,28 @@ impl ClaudeSelfStartedTurns {
         &self,
         live: &LiveClaudeSession,
         stream: &ClaudeSessionStream,
-        frame_kind: &str,
-        text: &str,
+        frame: &ClaudeStreamFrame,
     ) -> bool {
-        match frame_kind {
-            CLAUDE_COMMAND_LIFECYCLE_FRAME_KIND => {
-                let members = serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
-                match read_claude_command_lifecycle(&members) {
-                    Some(ClaudeCommandLifecycle::Started { command_uuid }) => {
-                        let session_id = live.session_id;
-                        let mut prompts = lock(&self.start.prompts);
-                        // Whichever run takes the turn starting now, a review opens it.
-                        prompts.note_review_turn_start(session_id, command_uuid);
-                        !prompts.was_written(session_id, command_uuid)
-                            || prompts.opens_turn_of_its_own(session_id, command_uuid)
-                    }
-                    Some(
-                        ClaudeCommandLifecycle::Completed { .. }
-                        | ClaudeCommandLifecycle::Dropped { .. },
-                    ) => {
-                        live.is_self_started_turn_interrupted
-                            .store(false, Ordering::Relaxed);
-                        false
-                    }
-                    None => false,
-                }
+        let Some(command) = &frame.observation.command else {
+            return frame.observation.handshake.is_some()
+                && frame.observation.subagent_id.is_none()
+                && !stream.is_compaction_command_init(&frame.text);
+        };
+        match command.state {
+            ClaudeCommandState::Started => {
+                let command_uuid = command.command_uuid.as_str();
+                let session_id = live.session_id;
+                let mut prompts = lock(&self.start.prompts);
+                // Whichever run takes the turn starting now, a review opens it.
+                prompts.note_review_turn_start(session_id, command_uuid);
+                !prompts.was_written(session_id, command_uuid)
+                    || prompts.opens_turn_of_its_own(session_id, command_uuid)
             }
-            CLAUDE_TURN_START_FRAME_KIND => {
-                let frame = serde_json::from_str::<TurnStartFrame>(text).unwrap_or_default();
-                frame
-                    .parent_tool_use_id
-                    .is_none_or(|parent| parent.is_empty())
-                    && !stream.is_compaction_command_init(text)
+            ClaudeCommandState::Completed | ClaudeCommandState::Dropped(_) => {
+                live.is_self_started_turn_interrupted
+                    .store(false, Ordering::Relaxed);
+                false
             }
-            _ => false,
         }
     }
 }

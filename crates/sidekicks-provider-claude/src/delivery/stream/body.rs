@@ -1,5 +1,5 @@
 //! A routed frame as the stream reads it, parsed once: a message into the members its rows read, a
-//! streamed piece left to its own reader, and any other frame, each small, into its top-level
+//! streamed piece or command left to its own reader, and any other frame into its top-level
 //! members. Those are walked once without building their values, then each becomes a value; one
 //! nested deeper than a value can be built is left out, so no frame the reader passed is refused
 //! and no reader takes its raw text for a value.
@@ -15,8 +15,8 @@ use crate::delivery::messages::ClaudeMessageFrame;
 pub(super) enum ClaudeFrameBody {
     /// An `assistant` or `user` frame.
     Message(ClaudeMessageFrame),
-    /// A `stream_event` frame, which its reader parses itself.
-    StreamEvent,
+    /// A streamed piece has its own reader. The frame observation already holds commands.
+    NoMembers,
     /// Any other frame's top-level members.
     Members(Map<String, Value>),
 }

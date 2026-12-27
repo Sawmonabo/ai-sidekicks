@@ -23,11 +23,11 @@ use crate::DESCRIPTOR;
 use crate::compaction::summary::{read_compaction_summary, strip_claude_framing};
 use crate::compaction::{CLAUDE_COMPACTION_COMMAND_NAME, names_compaction_command};
 use crate::delivery::messages::ClaudeMessageFrame;
-use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::{
-    ClaudeCompactionBoundaryObservation, ClaudeInboundFrameObservation,
+    ClaudeCommandLifecycle, ClaudeCommandState, ClaudeCompactionBoundaryObservation,
+    ClaudeInboundFrameObservation,
 };
 
 /// The `status` Claude Code reports while it compacts.
@@ -233,31 +233,18 @@ impl ClaudeDeliveryStream {
     pub(super) fn read_compaction_command_lifecycle(
         &self,
         session: &ClaudeSessionStream,
-        members: &Map<String, Value>,
+        command: &ClaudeCommandLifecycle,
     ) -> bool {
-        let Some(lifecycle) = read_claude_command_lifecycle(members) else {
-            return false;
-        };
-        let (ClaudeCommandLifecycle::Started {
-            command_uuid: named,
-        }
-        | ClaudeCommandLifecycle::Completed {
-            command_uuid: named,
-        }
-        | ClaudeCommandLifecycle::Dropped {
-            command_uuid: named,
-            ..
-        }) = lifecycle;
         let command_uuid = {
             let mut reading = lock(&session.compaction);
             let Some(command_uuid) = reading.command_uuid else {
                 return false;
             };
-            if !names_compaction_command(named, command_uuid) {
+            if !names_compaction_command(&command.command_uuid, command_uuid) {
                 return false;
             }
-            match lifecycle {
-                ClaudeCommandLifecycle::Started { .. } => {
+            match command.state {
+                ClaudeCommandState::Started => {
                     if !reading.is_command_turn {
                         reading.compact_error = None;
                         reading.command_answer = None;
@@ -266,10 +253,9 @@ impl ClaudeDeliveryStream {
                     return false;
                 }
                 // No turn of it ran, so it has no words of its own.
-                ClaudeCommandLifecycle::Dropped { .. } if !reading.is_command_turn => {}
+                ClaudeCommandState::Dropped(_) if !reading.is_command_turn => {}
                 // Settled here, since no `result` that ended the turn named the command.
-                ClaudeCommandLifecycle::Completed { .. }
-                | ClaudeCommandLifecycle::Dropped { .. } => {
+                ClaudeCommandState::Completed | ClaudeCommandState::Dropped(_) => {
                     reading.is_command_turn = false;
                     reading.has_command_turn_ended = true;
                 }

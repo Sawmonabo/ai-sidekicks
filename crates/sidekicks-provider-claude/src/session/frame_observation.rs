@@ -2,8 +2,8 @@
 //! came from, a helper's start, move to the background and end, the tool calls a `user` frame's
 //! results answer, the `SendMessage` calls and MCP tool calls an assistant frame
 //! makes, an assistant message's usage with what prices its request, a result's own usage and cost
-//! per model and the message whose turn it ends, the `system/init` declaration with its MCP
-//! servers' readings and memory stores and a later whole `/` list, the compaction boundary, and a
+//! per model, the message whose turn it ends, command transitions, the `system/init` declaration
+//! with its MCP servers and memory stores, a later whole `/` list, the compaction boundary, and a
 //! start-up hook's start or end. The frame is untrusted, so it is read once into a struct naming
 //! only these members, each leniently: an absent or malformed one reads as absent, and every other
 //! member is skipped unread. A `result`'s cost per model is its `model_usage_since_last_result`,
@@ -38,6 +38,7 @@ use crate::event_normalizer::{
 use crate::hooks::registration::CLAUDE_MESSAGE_TOOL_NAME;
 use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::declarations::{
+    ClaudeCommandDrop, ClaudeCommandLifecycle, ClaudeCommandState,
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
     ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperTaskRuns,
     ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts,
@@ -78,6 +79,10 @@ pub(crate) struct ClaudeStreamFrameRead {
     parent_tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     user_message_uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    command_uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -331,6 +336,26 @@ impl Lenient for ClaudeModelUsage {
     }
 }
 
+// A queued or unrecognized status does not authorize any transition.
+fn read_command_lifecycle(
+    command_uuid: Option<String>,
+    state: Option<&str>,
+) -> Option<ClaudeCommandLifecycle> {
+    let command_uuid = filter_non_empty(command_uuid)?;
+    let state = match state? {
+        "started" => ClaudeCommandState::Started,
+        "completed" => ClaudeCommandState::Completed,
+        "discarded" => ClaudeCommandState::Dropped(ClaudeCommandDrop::Discarded),
+        "refused" => ClaudeCommandState::Dropped(ClaudeCommandDrop::Refused),
+        "cancelled" => ClaudeCommandState::Dropped(ClaudeCommandDrop::Cancelled),
+        _ => return None,
+    };
+    Some(ClaudeCommandLifecycle {
+        command_uuid,
+        state,
+    })
+}
+
 impl ClaudeStreamFrameRead {
     /// Only the explicit, structured startup refusal disables the sandbox.
     pub(crate) fn sandbox_refusal(&self) -> Option<SandboxRefusal> {
@@ -517,7 +542,13 @@ impl ClaudeStreamFrameRead {
         let result_input_uuid = is_claude_result_frame_kind(&frame_kind)
             .then(|| Uuid::parse_str(self.user_message_uuid.as_deref()?).ok())
             .flatten();
+        let command = if frame_kind == "command_lifecycle" {
+            read_command_lifecycle(self.command_uuid, self.state.as_deref())
+        } else {
+            None
+        };
         ClaudeInboundFrameObservation {
+            command,
             unresolved_parent: self.agent_id.is_none() && self.parent_tool_use_id.is_some(),
             subagent_id: self.agent_id.or(self.parent_tool_use_id),
             frame_kind,
