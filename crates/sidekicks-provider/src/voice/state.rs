@@ -61,20 +61,20 @@ impl VoiceOwner {
 /// Last committed voice notice and its live readers.
 #[derive(Default)]
 pub struct VoiceSession {
-    session: Option<SessionId>,
+    state: VoiceState,
     outlets: LatestValueOutlets<VoiceState>,
 }
 
 impl VoiceSession {
-    /// The session whose message box currently accepts speech.
-    pub fn current(&self) -> Option<SessionId> {
-        self.session
+    /// The current selection, independent of the microphone's state.
+    pub fn current(&self) -> VoiceState {
+        self.state
     }
 
     /// Publishes a completed move, start or stop.
-    pub fn set(&mut self, session_id: Option<SessionId>) {
-        self.session = session_id;
-        self.outlets.send(&VoiceState { session_id });
+    pub fn set(&mut self, state: VoiceState) {
+        self.state = state;
+        self.outlets.send(&state);
     }
 
     /// Begins with the current state and follows its replacements.
@@ -84,9 +84,7 @@ impl VoiceSession {
         LatestValueFeed::open(move |outlet| async move {
             let id = {
                 let mut held = lock(&state);
-                outlet.send(VoiceState {
-                    session_id: held.session,
-                });
+                outlet.send(held.state);
                 held.outlets.attach(outlet)
             };
             Ok(move || lock(&state).outlets.detach(id))
@@ -117,28 +115,23 @@ pub struct VoiceWork {
 }
 
 impl VoiceActivity {
-    /// Refuses starts outside the session the person selected.
-    pub fn is_on(&self, session: SessionId) -> bool {
-        lock(&self.session).current() == Some(session)
-    }
-
     /// A closing session or daemon drops its activity before the provider goes away.
     pub async fn close(&self, session: Option<SessionId>) -> Result<(), DriverError> {
         let mut work = self.lifecycle.lock().await;
-        if session.is_some_and(|session| !self.is_on(session)) {
+        if session.is_some() && session != lock(&self.session).current().session_id() {
             return Ok(());
         }
         work.finish(self).await?;
-        lock(&self.session).set(None);
+        lock(&self.session).set(VoiceState::Off {});
         Ok(())
     }
 }
 
 impl VoiceWork {
-    /// Waits for the previous recording's final words even if its requester disconnected.
+    /// Cleanup is not the person's authorization to finish a recording.
     async fn finish_recording(&mut self, activity: &VoiceActivity) -> Result<(), DriverError> {
         if let Some(recording) = lock(&activity.recording).as_mut() {
-            recording.stop(false);
+            recording.stop(true);
         }
         if let Some(task) = &mut self.recording {
             let result = task.await;
@@ -166,7 +159,7 @@ impl VoiceWork {
         Ok(())
     }
 
-    /// Keeps the recording's last words and ends the call before changing sessions.
+    /// Cancels pending recording and ends the call before changing sessions.
     pub async fn finish(&mut self, activity: &VoiceActivity) -> Result<(), DriverError> {
         self.finish_recording(activity).await?;
         self.finish_call().await?;

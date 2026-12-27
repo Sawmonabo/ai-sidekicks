@@ -4,7 +4,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Voice Method Registry (Plan-003)
 
-Talking instead of typing, on Claude Code and on Codex, with the same keys: `/voice` turns voice on in the session it is typed in, and holding Space (or, after `/voice tap`, tapping it) talks. Voice is on in one session at a time on this computer; the daemon holds which, so every window and device showing that session shows the same, and it is off after the daemon restarts. Which of the two ways below a session uses is its provider driver's own fact, carried in the session's provider state as `dictation` or `call`, so a client calls the matching methods without naming a provider. What each provider does with the words differs:
+`/voice` opens a list of the actions declared by the session’s provider. `/voice dictate` prepares Dictate and `/voice call` prepares Live call. Each action starts with the microphone off. The daemon keeps one selection for this machine, shared by its windows and devices and cleared on restart. `/voice off` clears the matching selection in the addressed session. `/voice hold` and `/voice tap` change only how speech starts.
 
 - **Claude Code: dictation into the draft.** The window captures the microphone, cuts it to 16 kHz 16-bit mono and hands the frames to the daemon, which runs its own socket to Anthropic's speech service, one per recording, signed in with the session's account, and relays the words back. Dictation never passes through Claude Code, so no other Claude Code session hears it.
 - **Codex: Codex's own spoken call.** The window is the call's WebRTC peer. The daemon passes the window's offer in `thread/realtime/start` on the account's Codex service and returns Codex's answer from `thread/realtime/sdp`, routes Codex's `thread/realtime/*` notifications to the call by `threadId`, and, when a turn that answers a spoken message ends, sends its final answer to `thread/realtime/appendSpeech`, cut at 990 tokens, so the voice speaks it. A call belongs to the one conversation it is started on.
@@ -15,13 +15,13 @@ The mode, the call voice and the dictation language are keys in the machine's se
 - `voice.callVoice` holds the app-wide speaking voice preference across sign-ins. Preserve it and any session override while Codex lacks independent selection. Never apply either by writing account settings or sending an unsupported field. Once independent selection works, resolve the session override or global choice at call start.
 - `voice.dictationLanguage`: the language dictation sends, picked on the `Dictation language` row of Settings › Providers › Claude Code, under the line `Also the language Claude Code replies in. Applies to sessions started later.`. Missing, it follows Claude Code's own `language` as the person's Claude Code settings give it; a pick is passed to the app's Claude Code sessions as `language` in `--settings`, so it also sets the language Claude Code replies in there.
 
-`/voice settings` in a session opens Settings › Providers at that session's provider, on its voice row. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
+`/voice settings` in a session opens Settings › Providers at the selected action’s row, using the session’s sign-in. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
 
 The window mints a private UUID for each start. Only the issuing connection and that operation id can write audio, subscribe or stop. A reconnecting recorder on the same device may resume with its id after its old connection closes. A disconnected call ends with its peer. Late writes and stops are harmless, and subscribing to an operation the caller no longer owns returns `voice.notOn`. The shared state and transcript never contain this id.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
-| `voice.state.update` | `mutation` | `VoiceState` | `VoiceState` |
+| `voice.state.update` | `mutation` | `VoiceStateUpdateRequest` | `VoiceState` |
 | `voice.state.subscribe` | `subscription` | `EmptyPayload` | `VoiceState` (stream) |
 | `voice.dictation.start` | `mutation` | `VoiceDictationStartRequest` | `EmptyPayload` |
 | `voice.dictation.write` | `mutation` | `VoiceDictationWriteRequest` | `EmptyPayload` |
@@ -32,23 +32,26 @@ The window mints a private UUID for each start. Only the issuing connection and 
 | `voice.call.subscribe` | `subscription` | `VoiceOperation` | `VoiceCallFrame` (stream) |
 | `voice.list` | `query` | `VoiceListRequest` | `VoiceListResponse` |
 
-A dictation-only account without entitlement refuses `voice.state.update` and `voice.dictation.start` with `voice.accountNotEntitled` (403) and `{reason: signInKindNotEntitled, provider}`. The strip reads `Voice isn't available on <account>.` A call has its own checks. Starting either operation or turning voice on can report a missing session, provider or current account (`session.notFound`, `provider.notFound`, `provider.account.notRegistered`). A start without the requested leg refuses `provider.capability.unsupported` with `{providerId, leg}`, where `leg` is `dictation` or `voiceCall`. A start outside the active session refuses `voice.notOn` (409). Starting again ends the previous operation and keeps its words.
+Preparing or starting dictation on an ineligible account refuses `voice.accountNotEntitled` (403) with `{reason: signInKindNotEntitled, provider}`. Calls have independent checks. Preparing or starting either action can report a missing session, provider or current account (`session.notFound`, `provider.notFound`, `provider.account.notRegistered`). A missing action refuses `provider.capability.unsupported` with `{providerId, leg}`, where `leg` is `dictation` or `voiceCall`. A clear or start outside the prepared session and kind refuses `voice.notOn` (409). Replacing a recording discards unfinished audio. Dictated words stay in the draft until Send or Enter.
 
 A call requires the admitted account and a ready session. An unavailable service or connection refuses `provider.unavailable`. A signed-out account refuses `provider.account.notAuthenticated`. A confirmed spent allowance refuses `provider.account.allowanceExhausted` (429). An unanswered request can return `provider.timeout`. A failed start, including an unreadable sign-in, returns `voice.call.startFailed` (503). No voice display read is required.
 
 `voice.list` reads the [speaking voice](../../reference/provider-wire/codex.md#threadrealtime--realtime-voice-gated) for the selected account on an existing connection. An unknown provider refuses `provider.notFound`, and a provider without a call leg refuses `provider.capability.unsupported` with `leg` set to `voiceCall`. A failed lookup, stale target, missing connection or unmatched selection yields `selectedName: null`. On opening or changing sign-in, clear the old name and discard stale replies. Show the next-call name read-only with `Follows Codex` beneath it. When unknown, show just `Follows Codex`. Never infer the voice of an ongoing call.
 
 ```ts
-// Which session voice is on in, or null when it is off: the request of `voice.state.update`, its
-// result, and each delivery of `voice.state.subscribe`, the first of which is the current state.
-// Moving it ends the other session's call, and `Voice ended` lands there. Turning voice on or off
-// stores a `session.notice.posted` notice in the session, `voiceStarted {sessionId, mode}` or
-// `voiceEnded {sessionId}`, so every device and a reload show it; `Voice is already off` is never
-// stored. On an account its provider gives no voice the update is refused with
-// `voice.accountNotEntitled`: nothing turns on and no notice lands.
-interface VoiceState {
-  sessionId: SessionId | null;
+type VoiceAction = "prepare" | "clear";
+type VoiceKind = "dictation" | "call";
+
+interface VoiceStateUpdateRequest {
+  action: VoiceAction;
+  sessionId: SessionId;
+  kind: VoiceKind;
 }
+
+// A successful update returns the same shape as the first and subsequent subscription frames.
+// Changing the selection records voiceEnded for its old session before recording voiceStarted
+// with sessionId, voiceKind and mode for its new session. A refusal or repeat records nothing.
+type VoiceState = { state: "off" } | { state: "prepared"; sessionId: SessionId; kind: VoiceKind };
 
 interface VoiceOperation {
   operationId: string; // UUID

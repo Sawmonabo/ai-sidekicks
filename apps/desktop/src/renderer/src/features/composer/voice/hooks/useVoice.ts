@@ -33,16 +33,16 @@ export function useVoice(
   const agents = useSessionAgentList(agentListFeedFor(bridge), sessionId);
   const lead = findSessionLead(agents)?.binding;
   const provider = useProviderSections().find((section) => section.provider === lead?.providerName);
-  const kind = provider?.voiceKinds[0];
+  const kind = value?.kindFor(sessionId);
   return {
     state,
     value,
     ready: snapshot.reading !== undefined,
     mode: settings.voice.mode,
-    kind,
+    kind: kind && provider?.voiceKinds.includes(kind) ? kind : undefined,
     provider,
     accountId: lead?.providerAccountId ?? undefined,
-    active: state?.sessionId === sessionId,
+    active: kind !== undefined,
   };
 }
 

@@ -81,17 +81,68 @@ pub struct VoiceAccountNotEntitledDetails {
     pub provider: ProviderId,
 }
 
-/// The session voice is on in, or `null` when it is off: the request and result of
-/// `voice.state.update`, and each delivery of `voice.state.subscribe`, the first of which is the
-/// current state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+/// How to change the selection. Neither action opens the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceAction {
+    /// Prepare a session for the specified kind of speech.
+    Prepare,
+    /// Turn off only this session's matching selection.
+    Clear,
+}
+
+/// The target of a selection or clear. A delayed clear cannot stop a different selection.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct VoiceState {
-    /// The session, or `null`.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<SessionId>")]
-    pub session_id: Option<SessionId>,
+pub struct VoiceStateUpdateRequest {
+    /// Whether to prepare or clear.
+    pub action: VoiceAction,
+    /// The addressed conversation.
+    pub session_id: SessionId,
+    /// The action selected by the person.
+    pub kind: VoiceKind,
+}
+
+/// The committed state, returned by an update and sent first to every subscriber.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum VoiceState {
+    /// No session owns voice.
+    Off {},
+    /// One session is prepared. This says nothing about an open microphone or a connected call.
+    Prepared {
+        /// The addressed conversation.
+        session_id: SessionId,
+        /// The only operation that can start here.
+        kind: VoiceKind,
+    },
+}
+
+impl VoiceState {
+    /// The session currently prepared for speech, if one exists.
+    pub fn session_id(self) -> Option<SessionId> {
+        match self {
+            Self::Off {} => None,
+            Self::Prepared { session_id, .. } => Some(session_id),
+        }
+    }
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self::Off {}
+    }
 }
 
 /// The private address of one recording or call, never published on the state stream.
@@ -383,14 +434,14 @@ pub struct VoiceListResponse {
 methods! {
     /// The `voice.*` methods.
     pub const VOICE_METHOD_DESCRIPTORS = [
-        /// Turns voice on in a session, or off.
+        /// Prepares a named action or clears this session's selection.
         VoiceStateUpdate = mutation "voice.state.update" {
             mutating: true,
-            params: VoiceState,
+            params: VoiceStateUpdateRequest,
             result: VoiceState,
             refusals: [
                 SessionNotFound, ProviderNotFound, ProviderAccountNotRegistered,
-                VoiceAccountNotEntitled,
+                VoiceAccountNotEntitled, VoiceNotOn, ProviderCapabilityUnsupported,
             ],
         },
         /// Follows which session voice is on in.
@@ -490,6 +541,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceKind>(),
         Definition::read::<VoiceAccountNotEntitledReason>(),
         Definition::read::<VoiceAccountNotEntitledDetails>(),
+        Definition::read::<VoiceAction>(),
+        Definition::read::<VoiceStateUpdateRequest>(),
         Definition::read::<VoiceState>(),
         Definition::read::<VoiceOperation>(),
         Definition::read::<VoiceDictationStartRequest>(),

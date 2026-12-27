@@ -14,11 +14,11 @@ use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::voice::{
-    VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceCallFrame, VoiceCallStart,
-    VoiceCallStartRequest, VoiceCallStartResponse, VoiceCallStop, VoiceCallSubscribe,
-    VoiceDictationFrame, VoiceDictationStart, VoiceDictationStartRequest, VoiceDictationStop,
-    VoiceDictationSubscribe, VoiceDictationWrite, VoiceList, VoiceListResponse, VoiceState,
-    VoiceStateSubscribe, VoiceStateUpdate,
+    VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceAction, VoiceCallFrame,
+    VoiceCallStart, VoiceCallStartRequest, VoiceCallStartResponse, VoiceCallStop,
+    VoiceCallSubscribe, VoiceDictationFrame, VoiceDictationStart, VoiceDictationStartRequest,
+    VoiceDictationStop, VoiceDictationSubscribe, VoiceDictationWrite, VoiceKind, VoiceList,
+    VoiceListResponse, VoiceState, VoiceStateSubscribe, VoiceStateUpdate, VoiceStateUpdateRequest,
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -92,7 +92,20 @@ fn operation_ended() -> HandlerError {
 }
 
 impl VoiceMethods {
-    async fn selected(&self, session: SessionId) -> Result<Selection, HandlerError> {
+    async fn selected(
+        &self,
+        session: SessionId,
+        kind: VoiceKind,
+    ) -> Result<Selection, HandlerError> {
+        let state =
+            read_session_state_through::<DriverMethodReadError>(&self.sources.pool, session)
+                .await?;
+        if matches!(
+            state,
+            None | Some(SessionState::Closed | SessionState::PurgeRequested)
+        ) {
+            return Err(session_not_found(&session).into());
+        }
         let (provider, bound, driver) = read_session_driver::<DriverMethodReadError>(
             &self.sources.pool,
             &self.sources.providers,
@@ -100,7 +113,37 @@ impl VoiceMethods {
             session,
         )
         .await?;
+        let offered = self
+            .sources
+            .providers
+            .descriptor(&provider)?
+            .voice_kinds
+            .contains(&kind);
         let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
+        match kind {
+            VoiceKind::Dictation => {
+                let leg = driver
+                    .dictation()
+                    .filter(|_| offered)
+                    .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::Dictation))?;
+                if !leg.entitled(account.clone()).await? {
+                    return Err(DomainError::new(
+                        "This account does not offer dictation.",
+                        RefusalCode::VoiceAccountNotEntitled,
+                    )
+                    .with_detail(VoiceAccountNotEntitledDetails {
+                        reason: VoiceAccountNotEntitledReason::SignInKindNotEntitled,
+                        provider,
+                    })
+                    .into());
+                }
+            }
+            VoiceKind::Call => {
+                if !offered || driver.voice_call().is_none() {
+                    return Err(provider_leg_unsupported(&provider, ProviderLeg::VoiceCall).into());
+                }
+            }
+        }
         Ok(Selection {
             provider,
             account,
@@ -108,61 +151,44 @@ impl VoiceMethods {
         })
     }
 
-    async fn require_dictation_entitlement(selection: &Selection) -> Result<(), HandlerError> {
-        if let Some(leg) = selection.driver.dictation()
-            && !leg.entitled(selection.account.clone()).await?
-        {
-            return Err(DomainError::new(
-                "This account does not offer voice.",
-                RefusalCode::VoiceAccountNotEntitled,
-            )
-            .with_detail(VoiceAccountNotEntitledDetails {
-                reason: VoiceAccountNotEntitledReason::SignInKindNotEntitled,
-                provider: selection.provider.clone(),
-            })
-            .into());
+    fn require_on(&self, session_id: SessionId, kind: VoiceKind) -> Result<(), HandlerError> {
+        let expected = VoiceState::Prepared { session_id, kind };
+        if lock(&self.activity.session).current() != expected {
+            return Err(operation_ended());
         }
         Ok(())
     }
 
-    fn require_on(&self, session: SessionId) -> Result<(), HandlerError> {
-        if self.activity.is_on(session) {
-            return Ok(());
-        }
-        Err(DomainError::new("Voice is not on in this session.", RefusalCode::VoiceNotOn).into())
-    }
-
-    async fn update(&self, state: VoiceState) -> Result<VoiceState, HandlerError> {
-        let _transition = match state.session_id {
-            Some(session) => Some(self.transitions.acquire(session).await),
-            None => None,
-        };
+    async fn update(&self, request: VoiceStateUpdateRequest) -> Result<VoiceState, HandlerError> {
+        let VoiceStateUpdateRequest {
+            session_id,
+            kind,
+            action,
+        } = request;
+        let _transition = self.transitions.acquire(session_id).await;
         let mut work = self.activity.lifecycle.lock().await;
         let previous = lock(&self.activity.session).current();
-        if previous == state.session_id {
+        let state = match action {
+            VoiceAction::Clear => {
+                self.require_on(session_id, kind)?;
+                VoiceState::Off {}
+            }
+            VoiceAction::Prepare => {
+                self.selected(session_id, kind).await?;
+                VoiceState::Prepared { session_id, kind }
+            }
+        };
+        if previous == state {
             return Ok(state);
         }
         let mut notices = Vec::with_capacity(2);
-        if let Some(session_id) = previous {
+        if let Some(session_id) = previous.session_id() {
             notices.push(notice(
                 session_id,
                 SessionNotice::VoiceEnded { session_id },
             )?);
         }
-        if let Some(session_id) = state.session_id {
-            let session =
-                read_session_state_through::<DriverMethodReadError>(&self.sources.pool, session_id)
-                    .await?;
-            if matches!(
-                session,
-                None | Some(SessionState::Closed | SessionState::PurgeRequested)
-            ) {
-                return Err(session_not_found(&session_id).into());
-            }
-            let selection = self.selected(session_id).await?;
-            if selection.driver.voice_call().is_none() {
-                Self::require_dictation_entitlement(&selection).await?;
-            }
+        if let VoiceState::Prepared { session_id, kind } = state {
             let mode = self
                 .settings
                 .read()
@@ -173,7 +199,11 @@ impl VoiceMethods {
                 .mode;
             notices.push(notice(
                 session_id,
-                SessionNotice::VoiceStarted { session_id, mode },
+                SessionNotice::VoiceStarted {
+                    session_id,
+                    voice_kind: kind,
+                    mode,
+                },
             )?);
         }
         work.finish(&self.activity).await?;
@@ -181,8 +211,31 @@ impl VoiceMethods {
             .append_together(notices)
             .await
             .map_err(internal)?;
-        lock(&self.activity.session).set(state.session_id);
+        lock(&self.activity.session).set(state);
         Ok(state)
+    }
+
+    // Sleep and lifecycle waits can outlive a change of account or action. Never redirect a
+    // pending gesture to the new payer, even when that driver supports the same kind.
+    async fn recheck(
+        &self,
+        session: SessionId,
+        kind: VoiceKind,
+        expected: &Selection,
+        context: &HandlerContext,
+    ) -> Result<(), HandlerError> {
+        self.require_on(session, kind)?;
+        let current = self.selected(session, kind).await?;
+        if current.account != expected.account
+            || current.provider != expected.provider
+            || !Arc::ptr_eq(&expected.driver, &current.driver)
+        {
+            return Err(operation_ended());
+        }
+        if context.cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        Ok(())
     }
 
     async fn record(
@@ -191,17 +244,9 @@ impl VoiceMethods {
         context: HandlerContext,
     ) -> Result<EmptyPayload, HandlerError> {
         let session = request.session_id;
-        self.require_on(session)?;
-        let selection = self.selected(session).await?;
-        Self::require_dictation_entitlement(&selection).await?;
-        let Selection {
-            provider,
-            account,
-            driver,
-        } = selection;
-        driver
-            .dictation()
-            .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::Dictation))?;
+        let kind = VoiceKind::Dictation;
+        self.require_on(session, kind)?;
+        let selection = self.selected(session, kind).await?;
         let language = self
             .settings
             .read()
@@ -213,12 +258,16 @@ impl VoiceMethods {
             .map(FreeFormText::into_string);
         // Waking can take the session transition lock, which a purge holds while closing voice.
         let hold = self.sleep.hold(session).await.map_err(internal)?;
+        let _transition = self.transitions.acquire(session).await;
         let mut work = self.activity.lifecycle.lock().await;
-        self.require_on(session)?;
+        self.recheck(session, kind, &selection, &context).await?;
+        work.finish(&self.activity).await?;
         if context.cancellation.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        work.finish(&self.activity).await?;
+        let Selection {
+            driver, account, ..
+        } = selection;
         let (recording, request) = Recording::open(
             VoiceOwner::new(&context, request.operation_id),
             session,
@@ -249,27 +298,26 @@ impl VoiceMethods {
     ) -> Result<VoiceCallStartResponse, HandlerError> {
         let device = context.calling_device("voice.call.start")?;
         let session = request.session_id;
-        self.require_on(session)?;
+        let kind = VoiceKind::Call;
+        self.require_on(session, kind)?;
+        let selection = self.selected(session, kind).await?;
+        let hold = self.sleep.hold(session).await.map_err(internal)?;
+        let _transition = self.transitions.acquire(session).await;
+        let mut work = self.activity.lifecycle.lock().await;
+        self.recheck(session, kind, &selection, &context).await?;
+        work.finish(&self.activity).await?;
+        let initial = self.initial_items(session).await?;
+        if context.cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
         let Selection {
             provider,
             account,
             driver,
-        } = self.selected(session).await?;
+        } = selection;
         let leg = driver
             .voice_call()
-            .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::VoiceCall))?;
-        let hold = self.sleep.hold(session).await.map_err(internal)?;
-        let mut work = self.activity.lifecycle.lock().await;
-        self.require_on(session)?;
-        if context.cancellation.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        work.finish(&self.activity).await?;
-        let initial = self.initial_items(session).await?;
-        let current = self.selected(session).await?;
-        if current.account != account || !Arc::ptr_eq(&driver, &current.driver) {
-            return Err(operation_ended());
-        }
+            .expect("the call checked the driver's leg");
         let log = SpokenLog {
             session,
             provider,

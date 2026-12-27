@@ -260,6 +260,29 @@ export function voiceControlId(kind: VoiceKind): string {
   return kind === "call" ? "call-voice" : "dictation-language";
 }
 
+/** Carry the conversation to Settings so it can follow that lead’s current sign-in. */
+export function sessionVoiceRoute(
+  kind: VoiceKind,
+  provider: ProviderId,
+  sessionId: string,
+): AppRoute {
+  return settingsRoute("providers", `${voiceControlId(kind)}:${provider}:${sessionId}`);
+}
+
+/** Read only a voice control declared by the addressed provider. */
+export function voiceSettingsTarget(
+  selection: string | undefined,
+  section: ProviderSection,
+): { kind: VoiceKind; sessionId: string; id: string } | undefined {
+  if (!selection) return undefined;
+  for (const kind of section.voiceKinds) {
+    const prefix = `${voiceControlId(kind)}:${section.provider}:`;
+    if (selection.startsWith(prefix))
+      return { kind, sessionId: selection.slice(prefix.length), id: selection };
+  }
+  return undefined;
+}
+
 /** The address the app opens for a link or a notification. */
 export function navigationRoute(target: AppLinkTarget): AppRoute {
   return target.kind === "session"

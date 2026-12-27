@@ -734,8 +734,8 @@ refusal_codes! {
     /// The provider could not start the call `voice.call.start` asked for, for a passing reason:
     /// its realtime service or the network failed, or the call closed before its answer.
     VoiceCallStartFailed = "voice.call.startFailed" (Unavailable, 503);
-    /// `voice.dictation.start` or `voice.call.start` named a session voice is not on in; nothing
-    /// starts.
+    /// A start or clear did not match the prepared session and kind, or a subscriber no longer
+    /// owns the requested operation.
     VoiceNotOn = "voice.notOn" (FailedPrecondition, 409);
     /// A full-tier Code step whose package install did not finish.
     WorkflowCodeInstallFailed = "workflow.code.installFailed" (Internal, 500);

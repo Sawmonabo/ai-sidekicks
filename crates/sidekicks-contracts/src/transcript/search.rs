@@ -162,8 +162,14 @@ ts_constants! {
     pub const SPEND_INTERRUPTION_LABEL: &str = "Stopped at the spend limit";
     /// The token limit line shared by the transcript and its search index.
     pub const TOKEN_LIMIT_LABEL: &str = "Token limit reached";
-    /// The voice started line shared by the transcript and its search index.
-    pub const VOICE_STARTED_LABEL: &str = "Voice started";
+    /// The named voice actions and gestures shared by the composer, transcript and index.
+    pub const VOICE_DICTATE_LABEL: &str = "Dictate";
+    /// A spoken exchange.
+    pub const VOICE_CALL_LABEL: &str = "Live call";
+    /// Hold to speak.
+    pub const VOICE_HOLD_HINT: &str = "Hold Space to talk";
+    /// Tap to speak in an empty draft.
+    pub const VOICE_TAP_HINT: &str = "Tap Space to talk";
     /// The voice ended line shared by the transcript and its search index.
     pub const VOICE_ENDED_LABEL: &str = "Voice ended";
     /// The side question line shared by the transcript and its search index.

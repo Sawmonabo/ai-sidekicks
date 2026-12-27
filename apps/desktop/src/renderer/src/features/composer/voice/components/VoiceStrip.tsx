@@ -5,6 +5,7 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { providerSentences } from "#renderer/lib/code-words.js";
 import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { voiceHint } from "#renderer/lib/voice.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { signInRequests } from "#renderer/registries/screens/provider-settings.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -21,7 +22,7 @@ export function VoiceStrip({
 }: Pick<ComposerProps, "bridge" | "frameStore"> & {
   readonly sessionId: SessionId;
 }): React.JSX.Element | null {
-  const { value, state, active, provider, accountId } = useVoice(bridge, sessionId);
+  const { value, state, active, provider, accountId, kind, mode } = useVoice(bridge, sessionId);
   const clock = useClock();
   const issue = state?.notice?.sessionId === sessionId ? state.notice.value : undefined;
   const needsAccount = issue?.reason === "notEntitled" || issue?.reason === "signInRefused";
@@ -39,7 +40,9 @@ export function VoiceStrip({
     ? describeNotice(issue, name ?? provider?.name ?? "this account")
     : listening
       ? "Listening…"
-      : "Voice on";
+      : kind
+        ? voiceHint(kind, mode)
+        : "Voice isn’t available in this session";
   return (
     <AnnouncedLine
       element="span"

@@ -43,14 +43,14 @@ export function sessionActions({
   const actions = new Map<string, CommandExecutor>();
   actions.set("background", async () => AS_TYPED);
   actions.set("voice", async (line) => {
-    const argument = splitFirstWord(line.text).rest.trim();
-    const applied =
-      argument === "settings"
-        ? await controls?.apply("voice", argument)
-        : voices.acquire(bridge).command(sessionId, argument);
-    return applied
-      ? APPLIED
-      : commandUnavailable(line.commandName, "This voice action isn’t available");
+    const argument = splitFirstWord(line.text).rest.trim().toLowerCase();
+    if (argument === "" || argument === "settings") {
+      if (await controls?.apply("voice", argument)) return APPLIED;
+    } else {
+      const result = voices.acquire(bridge).command(sessionId, argument);
+      if (result) return (await result) ? APPLIED : { status: "not-run" };
+    }
+    return commandUnavailable(line.commandName, "This voice action isn’t available");
   });
   actions.set("goal", async (line) =>
     settled(await runGoalCommand(bridge, sessionId, lead(), line.text)),

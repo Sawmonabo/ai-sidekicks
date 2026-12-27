@@ -263,9 +263,17 @@ fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str)
             format!("{cause} the {amount} memory cap · {}", text("command")?)
         }
         "voiceStarted" => format!(
-            "{} · {} Space to talk",
-            words::VOICE_STARTED_LABEL,
-            text("mode")?
+            "{} · {}",
+            match text("voiceKind")? {
+                "dictation" => words::VOICE_DICTATE_LABEL,
+                "call" => words::VOICE_CALL_LABEL,
+                _ => return None,
+            },
+            match text("mode")? {
+                "hold" => words::VOICE_HOLD_HINT,
+                "tap" => words::VOICE_TAP_HINT,
+                _ => return None,
+            }
         ),
         "voiceEnded" => words::VOICE_ENDED_LABEL.into(),
         "goalRead" if for_lead => text("output")?.into(),

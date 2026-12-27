@@ -114,7 +114,7 @@ export function useVoiceControls(
     };
     const keyDown = (event: KeyboardEvent): void => {
       const reading = value.snapshot();
-      if (reading.sessionId !== sessionId || event.isComposing || !event.isTrusted) return;
+      if (value.kindFor(sessionId) !== kind || event.isComposing || !event.isTrusted) return;
       const press = reading.press;
       if (event.key === "Escape" && (press?.composer === composer || (escaped && event.repeat))) {
         consume(event);

@@ -36,7 +36,7 @@ export const CONSOLE_WORDS = [
   ["review", "Ask for a code review"],
   ["reload", "Reload sidekicks and skills", "reload-skills", "reload-plugins"],
   ["btw", "Ask a side question", "side"],
-  ["voice", "Talk instead of typing in this session"],
+  ["voice", "Choose a voice action for this session"],
   ["daybreak", "Toggle Daybreak"],
 ] as const;
 

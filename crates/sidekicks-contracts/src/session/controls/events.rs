@@ -31,6 +31,7 @@ use crate::session::cost::{TokensPerRun, UsdMicros};
 use crate::session::id::SessionId;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::voice::VoiceKind;
 use crate::web_address::HttpsAddress;
 use crate::wire::True;
 use crate::wire::instant::WireInstant;
@@ -302,10 +303,12 @@ pub enum SessionNotice {
         /// The session.
         session_id: SessionId,
     },
-    /// Voice was turned on in the session.
+    /// The session was prepared for voice, without opening a microphone.
     VoiceStarted {
         /// The session.
         session_id: SessionId,
+        /// The operation this session is ready for.
+        voice_kind: VoiceKind,
         /// How the person speaks: held while talking, or tapped to start and stop.
         mode: VoiceMode,
     },

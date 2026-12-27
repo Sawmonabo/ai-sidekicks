@@ -1,5 +1,6 @@
 import { useMentionEntries } from "../hooks/useMentionEntries.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import { VOICE_HOLD_HINT, VOICE_TAP_HINT } from "@ai-sidekicks/contracts/transcript/search";
 import type {
   SessionCommandChoice,
   SessionServerPrompt,
@@ -12,7 +13,9 @@ import {
   useBindComposerControls,
   useControlChoices,
 } from "#renderer/hooks/useComposerControls.js";
-import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
+import { VOICE_ACTIONS } from "#renderer/lib/voice.js";
+import { sessionVoiceRoute } from "#renderer/routing/readers.js";
+import { voices } from "#renderer/services/voice/controller.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { commandScope, resolveCommand } from "../console/recognizer.js";
 import { REVIEW_TARGETS } from "../console/session.js";
@@ -84,9 +87,14 @@ export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
     review: show("/review "),
     voice: {
       press: (argument) => {
-        if (argument !== "settings") return false;
-        const kind = section?.voiceKinds[0];
-        props.frameStore.navigate(settingsRoute("providers", kind && voiceControlId(kind)));
+        if (argument === "") return show("/voice ").press("");
+        if (argument !== "settings" || !props.target || !section?.voiceKinds.length) return false;
+        const { sessionId } = props.target;
+        const active = voices.valueIfCurrent(props.bridge)?.kindFor(sessionId);
+        if (!active && section.voiceKinds.length > 1) return show("/voice settings ").press("");
+        const kind = section.voiceKinds.find((entry) => !active || entry === active);
+        if (!kind) return false;
+        props.frameStore.navigate(sessionVoiceRoute(kind, section.provider, sessionId));
         return true;
       },
     },
@@ -311,6 +319,7 @@ function CommandPicker(
             "account",
             "worktree",
             "review",
+            "voice",
           ].includes(entry.name)
         ) {
           draftStore.write(draftKey, "/" + entry.name + " ");
@@ -323,6 +332,53 @@ function CommandPicker(
     }
   };
   const navigation = { region, lineChoice, text, onPick: pick };
+  if (argumentWord === "voice") {
+    const { section } = props;
+    const typed = rest.trimStart().toLowerCase();
+    const settings = typed === "settings " && section && section.voiceKinds.length > 1;
+    const choices = (section?.voiceKinds ?? []).map((kind) => VOICE_ACTIONS[kind]);
+    const rows = settings
+      ? choices
+      : [
+          ...choices,
+          { word: "hold", label: VOICE_HOLD_HINT },
+          { word: "tap", label: VOICE_TAP_HINT },
+          ...(choices.length ? [{ word: "settings", label: "Voice settings" }] : []),
+          { word: "off", label: "Turn off voice" },
+        ];
+    const entries = rows
+      .filter(({ word }) => settings || word.startsWith(typed.trim()))
+      .map(({ word, label }) => ({
+        source: "argument" as const,
+        key: word,
+        name: label,
+        description: settings ? undefined : "/voice " + word,
+        text: "/voice " + word,
+      }));
+    return (
+      <CommandListPopover
+        {...navigation}
+        label={settings ? "Voice settings" : "Voice"}
+        entries={entries}
+        onPick={(entry, completeOnly) => {
+          if (entry.source !== "argument" || draftStore.read(draftKey)?.text !== text) return;
+          if (settings) {
+            const kind = section?.voiceKinds.find(
+              (choice) => VOICE_ACTIONS[choice].word === entry.key,
+            );
+            if (completeOnly || !kind || !section || !target) return;
+            insert("");
+            props.frameStore.navigate(sessionVoiceRoute(kind, section.provider, target.sessionId));
+            return;
+          }
+          insert(entry.text);
+          if (!completeOnly) void sendLine();
+        }}
+      >
+        {null}
+      </CommandListPopover>
+    );
+  }
   const workflow = readWorkflowCommandLine(text);
   if (argumentWord === "workflow" && workflow !== undefined) {
     if (workflow.rest === "") {

@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useContext, useId, useState, type ReactNode } from "react";
 import type {
   ProviderSection,
   ProviderUpdateRequest,
@@ -15,11 +15,17 @@ import { Switch } from "#renderer/components/Switch/Switch.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { settingsSelection, voiceSettingsTarget } from "#renderer/routing/readers.js";
+import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
+import { findSessionLead } from "#renderer/store/agents/list.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { SettingsRouteContext } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { ProviderDisclosure } from "../components/ProviderDisclosure.js";
 import { ReadinessRow } from "../components/ReadinessRow.js";
 import { ProviderLimits } from "../components/ProviderLimits.js";
@@ -54,7 +60,22 @@ export function ProviderCommands({
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const { name, provider, places } = section;
   const controls = sectionControls(section);
-  const current = accounts.find((account) => account.isDefault);
+  const route = useContext(SettingsRouteContext);
+  const voice = voiceSettingsTarget(route && settingsSelection(route), section);
+  const agents = useSessionAgentList(
+    agentListFeedFor(bridge),
+    settingsOpen && voice ? readSessionId(voice.sessionId) : undefined,
+  );
+  const lead = findSessionLead(agents)?.binding;
+  // Never show another account’s voice while the addressed lead is unknown or has moved.
+  const current =
+    voice && lead?.providerName !== provider
+      ? undefined
+      : accounts.find((account) =>
+          voice && lead?.providerAccountId != null
+            ? account.accountId === lead.providerAccountId
+            : account.isDefault,
+        );
   // A quota update or a change of compaction bound leaves the rule files untouched.
   const ruleSources = JSON.stringify([
     places.map(({ place, commandPath, installation, checkedAt }) => [
@@ -195,6 +216,7 @@ export function ProviderCommands({
               }
               section={section}
               kind={kind}
+              destination={voice?.kind === kind ? voice.id : undefined}
               accountId={settingsOpen ? current?.accountId : undefined}
             />
           ))}

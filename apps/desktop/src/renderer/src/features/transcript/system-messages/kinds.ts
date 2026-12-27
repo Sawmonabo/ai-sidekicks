@@ -36,10 +36,10 @@ import {
   TURN_ENDED_LABEL,
   TURN_INTERRUPTED_LABEL,
   VOICE_ENDED_LABEL,
-  VOICE_STARTED_LABEL,
   WORKTREE_REBUILT_LABEL,
   WSL_NOT_ANSWERING_LABEL,
 } from "@ai-sidekicks/contracts/transcript/search";
+import { voiceHint } from "#renderer/lib/voice.js";
 import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import {
@@ -347,8 +347,8 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "voice-started": {
     noticeKind: "voiceStarted",
     read: (row) => {
-      const { mode } = row.payload as unknown as Notice<"voiceStarted">;
-      return { label: `${VOICE_STARTED_LABEL} · ${mode} Space to talk` };
+      const { mode, voiceKind } = row.payload as unknown as Notice<"voiceStarted">;
+      return { label: voiceHint(voiceKind, mode) };
     },
   },
   "voice-ended": { noticeKind: "voiceEnded", read: () => ({ label: VOICE_ENDED_LABEL }) },

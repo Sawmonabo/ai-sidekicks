@@ -23,11 +23,17 @@ export function VoiceChoice({
   kind,
   section,
   accountId,
-}: VoiceSettings & { readonly kind: VoiceKind }): React.JSX.Element {
+  destination,
+}: VoiceSettings & {
+  readonly kind: VoiceKind;
+  readonly destination: string | undefined;
+}): React.JSX.Element {
+  const row = voiceControl(section, kind);
+  const control = destination === undefined ? row : { ...row, id: destination };
   return kind === "call" ? (
-    <SpeakingVoice section={section} accountId={accountId} />
+    <SpeakingVoice section={section} accountId={accountId} control={control} />
   ) : (
-    <DictationLanguage section={section} />
+    <DictationLanguage section={section} control={control} />
   );
 }
 
@@ -36,7 +42,11 @@ interface VoiceSettings {
   readonly accountId: ProviderAccountId | undefined;
 }
 
-function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element {
+function SpeakingVoice({
+  section,
+  accountId,
+  control,
+}: VoiceSettings & { readonly control: ReturnType<typeof voiceControl> }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const id = useId();
   const read = useMemo(
@@ -48,7 +58,6 @@ function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element
     [accountId, bridge, section.provider],
   );
   const { reply } = useDaemonRead(read);
-  const control = voiceControl(section, "call");
   const name = reply?.status === "served" ? reply.value.selectedName : null;
   return (
     <PreferenceRow
@@ -71,14 +80,19 @@ function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element
   );
 }
 
-function DictationLanguage({ section }: { readonly section: ProviderSection }): React.JSX.Element {
+function DictationLanguage({
+  section,
+  control,
+}: {
+  readonly section: ProviderSection;
+  readonly control: ReturnType<typeof voiceControl>;
+}): React.JSX.Element {
   const bridge = usePlatformBridge();
   const preferences = useMachineSettings(bridge);
   const delayed = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
   const voice = preferences.settings.voice;
   const value = voice.dictationLanguage ?? "";
   const defaultOption = { value: "", label: `Follow ${section.name}` };
-  const control = voiceControl(section, "dictation");
   const descriptionLines = [control.hint];
   return (
     <MachineSettingRow
