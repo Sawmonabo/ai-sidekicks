@@ -85,6 +85,7 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
     (started) => {
       props.onOpenRun(started.workflowRunId);
     },
+    props.onOpenRun,
   );
   const { chainRoot } = run;
   const isChained = chainRoot !== undefined && chainRoot.runId !== workflowRunId;

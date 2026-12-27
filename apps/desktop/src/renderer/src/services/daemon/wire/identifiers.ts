@@ -14,6 +14,9 @@ import { validateRunState, type RunState } from "@ai-sidekicks/contracts/run/sta
 import { validateSessionId, type SessionId } from "@ai-sidekicks/contracts/session/id";
 import { validateWorkspaceId, type WorkspaceId } from "@ai-sidekicks/contracts/repo/mount";
 
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { readConflictRunId } from "#renderer/lib/refusal/extensions.js";
+
 /** The session identifier the wire admits, or `undefined` where it admits none. */
 export function readSessionId(value: string): SessionId | undefined {
   return validateSessionId(value) ? value : undefined;
@@ -22,6 +25,12 @@ export function readSessionId(value: string): SessionId | undefined {
 /** The workflow run a typed verb can address directly. */
 export function readWorkflowRunId(value: string): WorkflowRunId | undefined {
   return validateWorkflowRunId(value) ? value : undefined;
+}
+
+/** The original run on a refused start, only where the daemon named a valid run. */
+export function readConflictingWorkflowRun(refusal: Refusal): WorkflowRunId | undefined {
+  const id = readConflictRunId(refusal, refusal.code);
+  return id === undefined ? undefined : readWorkflowRunId(id);
 }
 
 /** The run identifier the wire admits, or `undefined` where it admits none. */

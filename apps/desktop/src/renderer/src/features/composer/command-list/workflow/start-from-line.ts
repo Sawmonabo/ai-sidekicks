@@ -4,8 +4,7 @@
 // guessed: `workflow.run.start` needs a `workflowVersionId` a person cannot type, and the start
 // uses that entry's own `latestWorkflowVersionId`. Each line is one start under its own fresh
 // idempotency key, in the chat mode a run started from a conversation takes. Whether a start is
-// permitted is the daemon's answer, not preempted here. The two calls are arguments; a call that
-// rejects rejects the whole line.
+// permitted is the daemon's answer. A conflicting start opens the original run in this window.
 
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
@@ -20,7 +19,12 @@ import type { WorkflowDefinitionListCursor } from "@ai-sidekicks/contracts/workf
 import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
-import { heldIdAsWireId, readWorkflowRunId } from "#renderer/services/daemon/wire/identifiers.js";
+import { workflowRunsRoute } from "#renderer/routing/readers.js";
+import {
+  heldIdAsWireId,
+  readConflictingWorkflowRun,
+  readWorkflowRunId,
+} from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandOutcome, ComposerCommandLine } from "../../types.js";
 import {
@@ -47,8 +51,7 @@ export interface WorkflowStartInput {
 }
 
 /**
- * The two calls over the daemon: the definition list, page by page, and the product's one
- * `workflow.run.start` sender. A refused call rejects with the daemon's own refusal.
+ * The definition list and a chat start. A refused call rejects with the daemon's own refusal.
  */
 export function workflowStartOperationsOver(bridge: PlatformBridge): WorkflowStartOperations {
   return {
@@ -209,8 +212,18 @@ async function run(
     mode: "chat",
     ...(entries.length === 0 ? {} : { input: [{ json: Object.fromEntries(entries) }] }),
   };
+  async function start(attempt: WorkflowRunStartRequest): Promise<void> {
+    try {
+      await input.operations.startRun(attempt);
+    } catch (failure) {
+      if (!(failure instanceof RefusalError) || input.target === undefined) throw failure;
+      const existing = readConflictingWorkflowRun(failure.refusal);
+      if (existing === undefined) throw failure;
+      input.target.frameStore.navigate(workflowRunsRoute(existing));
+    }
+  }
   try {
-    await input.operations.startRun(request);
+    await start(request);
   } catch (failure) {
     if (
       !(failure instanceof RefusalError) ||
@@ -220,7 +233,7 @@ async function run(
       throw failure;
     const projectId = await repositoryChoiceFor(input.target.sessionStore).choose();
     if (projectId === undefined) return { status: "not-run" };
-    await input.operations.startRun({
+    await start({
       ...request,
       projectId,
       clientIdempotencyKey: crypto.randomUUID(),

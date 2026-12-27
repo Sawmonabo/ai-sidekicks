@@ -10,10 +10,8 @@ import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { RunReadFailure } from "../../components/RunReadFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { isTextEntryTarget, isUnclaimedEscape } from "#renderer/lib/editable-target.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useRunTimesNow } from "../../hooks/useRunTimesNow.js";
@@ -74,8 +72,8 @@ export interface RunPageProps {
 
 /**
  * A run's page. While it is being read it reads `Loading…`; a read that fails reads
- * `Couldn't load run` with `Try again`. Outside a text field Escape closes the active
- * artifact, then the step panel, then returns to the runs list.
+ * `Couldn't load run` and offers `Try again` after retries. Outside a text field Escape
+ * closes the active artifact, then the step panel, then returns to the runs list.
  */
 export function RunPage(props: RunPageProps): React.JSX.Element {
   const artifacts = useRunArtifacts(props.sources.bridge);
@@ -107,19 +105,11 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
     namesDays: runState.kind === "loaded",
     isPartOfDayShown: false,
   });
-  if (runState.kind === "not-loaded") {
+  if (runState.kind === "not-loaded" || page.isRunMissing) {
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
   }
   if (runState.kind === "failed") {
-    return (
-      <Nothing
-        kind="error"
-        placement="block"
-        title={refusedActWords("load run", runState.refusal)}
-        action={<TryAgainButton onPress={page.readRunAgain} />}
-        attempt={runState.refusal}
-      />
-    );
+    return <RunReadFailure state={runState} retry={page.readRunAgain} />;
   }
   const run = runState.value;
   const documentRead = page.document.read;

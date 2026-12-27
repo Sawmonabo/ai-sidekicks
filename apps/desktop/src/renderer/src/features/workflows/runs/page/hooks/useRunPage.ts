@@ -6,11 +6,12 @@ import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/ru
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useRunRead } from "#renderer/features/workflows/hooks/useRunRead.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
-import { createRunRead, type WorkflowReadSources } from "#renderer/features/workflows/reading.js";
+import type { WorkflowReadSources } from "#renderer/features/workflows/reading.js";
 import { currentStep, isPersonWaitCause, latestStepWith } from "../../steps.js";
 import { stepKeyText, type StepAddress } from "../step/address.js";
 import type { HeldStepAnswer } from "../step/held-answer.js";
@@ -54,11 +55,9 @@ export function useRunPage(options: {
   readonly onAnswered: () => void;
 }): RunPageHold {
   const { sources, workflowRunId, onRunMissing, onAnswered } = options;
-  const { read: runRead, state: runState } = useWindowTriggeredRead(
-    sources.bridge.transportReconnect,
+  const { retry: readRunAgain, state: runState } = useRunRead(
     sources,
-    workflowRunId,
-    () => createRunRead(sources, workflowRunId as WorkflowRunId),
+    heldIdAsWireId<WorkflowRunId>(workflowRunId),
   );
   const run = runState.kind === "loaded" ? runState.value : undefined;
   const document = useRunDocument(
@@ -143,9 +142,7 @@ export function useRunPage(options: {
   return {
     runState,
     isRunMissing: isMissing,
-    readRunAgain: () => {
-      runRead.refresh("user-request");
-    },
+    readRunAgain,
     document,
     selectedNodeId: (picked ?? opened ?? { nodeId: openingNode(run) }).nodeId,
     selectedExecution: picked?.executionIndex,

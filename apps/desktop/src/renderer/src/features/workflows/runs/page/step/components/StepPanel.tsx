@@ -306,6 +306,7 @@ function StepActs(
     (retried) => {
       props.onOpenRun(retried.workflowRunId);
     },
+    props.onOpenRun,
   );
   const fix = useWorkflowCall(
     (failed: WorkflowStep) =>

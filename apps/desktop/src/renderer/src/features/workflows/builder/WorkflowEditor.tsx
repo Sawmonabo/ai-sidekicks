@@ -19,12 +19,12 @@ import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhen
 import { RunProgressControl } from "../components/RunControl.js";
 import { builderRunControl } from "../runs/controls.js";
 import { currentStep } from "../runs/steps.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { RunReadFailure } from "../components/RunReadFailure.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { WorkflowPopover } from "../components/WorkflowPopover.js";
 import { RunStatusChip } from "../components/RunStatusChip.js";
 import { layoutCanvas } from "../canvas/node-box.js";
-import { createRunRead } from "../reading.js";
+import { useRunRead } from "../hooks/useRunRead.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
 import { PackageWarnings } from "../components/PackageWarnings.js";
 import { NodeLink } from "../components/NodeLink.js";
@@ -61,12 +61,7 @@ export function WorkflowEditor(props: {
   // Another trigger may fire while this window is controlling the run it started.
   const [selectedRun, setSelectedRun] = useState(location.copy?.workflowRunId);
   const runId = selectedRun ?? latest;
-  const { state: read, read: live } = useWindowTriggeredRead(
-    sources.bridge.transportReconnect,
-    sources,
-    runId,
-    () => (runId === undefined ? undefined : createRunRead(sources, runId)),
-  );
+  const { state: read, retry: readRunAgain } = useRunRead(sources, runId);
   const run = read.kind === "loaded" ? read.value : undefined;
   const deleted = read.kind === "failed" && read.refusal.code === WORKFLOW_RUN_NOT_FOUND_CODE;
   const { read: pinned, readAgain } = useRunDocument(
@@ -104,7 +99,7 @@ export function WorkflowEditor(props: {
   const hasCanvasContent =
     trigger !== undefined || document.nodes.length > 0 || (document.layout?.notes?.length ?? 0) > 0;
   const repositoryParam = trigger && editing.graph.nodeHandles[trigger.id]?.repositoryParam;
-  const launchRun = useWorkflowStart(sources.bridge, afterStart);
+  const launchRun = useWorkflowStart(sources.bridge, afterStart, openRun);
   const { panel, setPanel } = launchRun;
   const starting = launchRun.state.kind === "sending";
   const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
@@ -376,15 +371,7 @@ export function WorkflowEditor(props: {
         {deleted ? (
           <span role="status">The previous run has been deleted.</span>
         ) : (
-          read.kind === "failed" && (
-            <ActionButton
-              onClick={() => {
-                live?.refresh("user-request");
-              }}
-            >
-              {refusedActWords("load this run", read.refusal)} · Try again
-            </ActionButton>
-          )
+          read.kind === "failed" && <RunReadFailure state={read} retry={readRunAgain} />
         )}
         {pinned.kind === "failed" && (
           <ActionButton onClick={readAgain}>

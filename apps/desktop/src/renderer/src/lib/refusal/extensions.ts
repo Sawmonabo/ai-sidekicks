@@ -91,6 +91,8 @@ export interface RefusalExtensions {
   readonly workflowFindings?: readonly WorkflowDefinitionFinding[];
   /** The steps a start refusal named, resolved against the version the person is starting. */
   readonly workflowNodes?: readonly string[];
+  /** The original run a reused start key points to, checked by the service reader before use. */
+  readonly workflowRunId?: string;
   /** Trigger fields the service could not fill for a workflow start. */
   readonly workflowInputs?: readonly string[];
   /** Registered by `wire/rejection.ts`: when a retry is allowed. */
@@ -155,6 +157,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     code === WORKFLOW_DEFINITION_REFUSED_CODE,
   );
   const workflowNodes = readWorkflowList<string>(source, "nodeIds", namesWorkflowNodes(code));
+  const workflowRunId = readConflictRunId(source, code);
   const workflowInputs = readWorkflowList<string>(
     source,
     "inputNames",
@@ -192,6 +195,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(skillPath === undefined ? {} : { skillPath }),
     ...(workflowFindings === undefined ? {} : { workflowFindings }),
     ...(workflowNodes === undefined ? {} : { workflowNodes }),
+    ...(workflowRunId === undefined ? {} : { workflowRunId }),
     ...(workflowInputs === undefined ? {} : { workflowInputs }),
   };
 }
@@ -436,6 +440,7 @@ const REFUSAL_EXTENSION_READERS: {
     ),
   workflowNodes: (candidate, code) =>
     readWorkflowList<string>(candidate, "workflowNodes", namesWorkflowNodes(code)),
+  workflowRunId: readConflictRunId,
   workflowInputs: (candidate, code) =>
     readWorkflowList<string>(
       candidate,
@@ -454,6 +459,13 @@ const REFUSAL_EXTENSION_READERS: {
   provider: (candidate, code) => readProvider(code, candidate),
   skillPath: (candidate, code) => readSkillPath(code, candidate, "skillPath"),
 };
+
+/** Only a start-key conflict identifies a run to follow. Its source run is a different id. */
+export function readConflictRunId(source: unknown, code: unknown): string | undefined {
+  if (code !== "workflow.run.idempotencyConflict") return undefined;
+  const runId = readGuardedProperty(source, "workflowRunId");
+  return isNonEmptyString(runId) ? runId : undefined;
+}
 
 /**
  * Reads every registered extension a candidate carries, and nothing else. Total, like

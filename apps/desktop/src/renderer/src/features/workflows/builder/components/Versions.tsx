@@ -65,8 +65,7 @@ export function Versions(props: {
       props.close();
     },
   );
-  if (list.state.kind === "not-loaded")
-    return <LoadingNotice title="Loading versions…" clock={clock} />;
+  if (list.state.kind === "not-loaded") return <LoadingNotice title="Loading…" clock={clock} />;
   if (list.state.kind === "failed")
     return (
       <div role="alert">

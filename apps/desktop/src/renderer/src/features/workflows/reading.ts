@@ -25,10 +25,15 @@ import { runListRequestFor } from "./runs/filters.js";
 import { RUNS_PAGE_SIZE, type RunListAnswer, type RunListAsk } from "./runs/list-pages.js";
 import type { WorkflowNoticeFeed } from "./notice-feed.js";
 
-/** What every workflows read is built over: the daemon, the clock and the notice feed. */
-export interface WorkflowReadSources {
+/** Session rows already follow their runs through the session's events. */
+export interface RunReadSources {
   readonly bridge: PlatformBridge;
   readonly clock: Clock;
+  readonly feed?: WorkflowNoticeFeed;
+}
+
+/** Workflows screens keep the notice feed open for all their reads. */
+export interface WorkflowReadSources extends RunReadSources {
   readonly feed: WorkflowNoticeFeed;
 }
 
@@ -156,28 +161,29 @@ export function createDefinitionListRead(
   });
 }
 
-/** One run's record, read again on the frames that name this run. */
+/** A run follows the workflow feed on its page and the session's own frames in a chat. */
 export function createRunRead(
-  sources: WorkflowReadSources,
+  sources: RunReadSources,
   workflowRunId: WorkflowRunId,
 ): PushDrivenRead<WorkflowRunReadResponse> {
   const { bridge, clock, feed } = sources;
   return new PushDrivenRead({
     clock,
     origin: "workflow-run",
+    shouldRetryFailedReads: true,
     read: async (signal) =>
       unwrapDaemonReply(
         await callDaemon(bridge, "workflow.run.read", { workflowRunId }, { signal }),
       ),
     subscribe: (onChange) =>
-      feed.onRunSignal(
+      feed?.onRunSignal(
         (runSignal) => {
           if (runSignal.scope === "all" || runSignal.workflowRunId === workflowRunId) {
             onChange();
           }
         },
         { includesCost: true },
-      ),
+      ) ?? (() => undefined),
   });
 }
 

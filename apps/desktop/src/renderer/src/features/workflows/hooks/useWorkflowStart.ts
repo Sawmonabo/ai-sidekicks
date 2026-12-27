@@ -30,6 +30,7 @@ export interface WorkflowStart extends WorkflowCall<
 export function useWorkflowStart(
   bridge: PlatformBridge,
   onStarted: (id: WorkflowRunId) => void,
+  openExisting = onStarted,
 ): WorkflowStart {
   const [panel, show] = useState<"manual" | PartialExecution>();
   const followHeldStart = useContext(HeldStartContext);
@@ -52,6 +53,8 @@ export function useWorkflowStart(
       show(undefined);
       onStarted(workflowRunId);
     },
+    // A held start leaves this form. Its answer belongs to the Runs tab instead.
+    followHeldStart === undefined ? openExisting : undefined,
   );
   return {
     ...call,

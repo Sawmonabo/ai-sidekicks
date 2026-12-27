@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
+import { readConflictingWorkflowRun } from "#renderer/services/daemon/wire/identifiers.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -23,16 +25,18 @@ export interface WorkflowCall<TRequest, TResult> {
 /**
  * Hold one daemon call a person's press sends on the workflows screen, and how it settled. A
  * settlement after the view is gone sets nothing. `onDone` runs once per served answer, after the
- * state is set.
+ * state is set. A start may instead follow the run named by a key conflict, without
+ * reporting that this request succeeded.
  */
 export function useWorkflowCall<TRequest, TResult>(
   send: (request: TRequest) => Promise<DaemonReply<TResult>>,
   onDone?: (result: TResult, request: TRequest) => void,
+  onExistingRun?: (id: WorkflowRunId) => void,
 ): WorkflowCall<TRequest, TResult> {
   const [state, setState] = useState<WorkflowCallState<TResult>>({ kind: "idle" });
   const isMounted = useRef(true);
   const isSending = useRef(false);
-  const latestSend = useLatestRef(send);
+  const latestSend = useLatestRef({ send, onExistingRun });
   const latestOnDone = useLatestRef(onDone);
   useEffect(() => {
     isMounted.current = true;
@@ -47,12 +51,21 @@ export function useWorkflowCall<TRequest, TResult>(
       }
       isSending.current = true;
       setState({ kind: "sending" });
-      void latestSend.current(request).then((reply) => {
+      const call = latestSend.current;
+      void call.send(request).then((reply) => {
         isSending.current = false;
         if (!isMounted.current) {
           return;
         }
         if (reply.status === "refused") {
+          if (call.onExistingRun !== undefined) {
+            const run = readConflictingWorkflowRun(reply.refusal);
+            if (run !== undefined) {
+              setState({ kind: "idle" });
+              call.onExistingRun(run);
+              return;
+            }
+          }
           setState({ kind: "refused", refusal: reply.refusal });
           return;
         }

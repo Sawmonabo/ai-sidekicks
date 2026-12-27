@@ -3,7 +3,7 @@ import "./questions.css";
 import { ChainQuestion } from "./page/components/ChainQuestion.js";
 import { StepForm } from "./page/step/components/StepForm.js";
 
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/list";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
@@ -17,7 +17,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
+import { useRunRead } from "../hooks/useRunRead.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import {
@@ -30,7 +30,7 @@ import { workflowRunsRoute } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { RunReadFailure } from "../components/RunReadFailure.js";
 import { RunStatusChip } from "../components/RunStatusChip.js";
 import { ArtifactViewer } from "../components/ArtifactViewer/ArtifactViewer.js";
 import { useWorkflowNoticeFeed } from "../hooks/useWorkflowNoticeFeed.js";
@@ -95,29 +95,12 @@ function WorkflowQuestion(
   const bridge = usePlatformBridge();
   const clock = useClock();
   const runId = question.kind === "chain" ? question.workflowRunId : undefined;
-  const load = useMemo(
-    () =>
-      runId === undefined
-        ? undefined
-        : (signal: AbortSignal) =>
-            callDaemon(bridge, "workflow.run.read", { workflowRunId: runId }, { signal }),
-    [bridge, runId],
-  );
-  const { reply, retry } = useDaemonRead(load);
+  const { state: reply, retry } = useRunRead({ bridge, clock }, runId);
   if (question.kind === "form")
     return <StepForm bridge={bridge} stepKey={question.step} onAnswered={question.onAnswered} />;
-  if (reply === undefined)
+  if (reply.kind === "not-loaded")
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
-  if (reply.status === "refused")
-    return (
-      <Nothing
-        placement="block"
-        kind="error"
-        title={refusedActWords("load run", reply.refusal)}
-        action={<TryAgainButton onPress={retry} />}
-        attempt={reply.refusal}
-      />
-    );
+  if (reply.kind === "failed") return <RunReadFailure state={reply} retry={retry} />;
   const { chainQuestion, chainRoot } = reply.value;
   if (chainQuestion === undefined || chainRoot === undefined) return null;
   return (
@@ -139,13 +122,8 @@ function RunProgress({
 }: Extract<WorkflowMessage, { kind: "progress" }>): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const load = useCallback(
-    (signal: AbortSignal) =>
-      callDaemon(bridge, "workflow.run.read", { workflowRunId: start.workflowRunId }, { signal }),
-    [bridge, start.workflowRunId],
-  );
-  const { reply: read, retry } = useDaemonRead(load, sequence);
-  const run = read?.status === "served" ? read.value : undefined;
+  const { state: read, retry } = useRunRead({ bridge, clock }, start.workflowRunId, sequence);
+  const run = read.kind === "loaded" ? read.value : undefined;
   const document = useRunDocument(
     bridge,
     start.definitionId,
@@ -164,16 +142,7 @@ function RunProgress({
     namesDays: false,
     isPartOfDayShown: false,
   });
-  if (read?.status === "refused")
-    return (
-      <Nothing
-        placement="block"
-        kind="error"
-        title={refusedActWords("load run", read.refusal)}
-        action={<TryAgainButton onPress={retry} />}
-        attempt={read.refusal}
-      />
-    );
+  if (read.kind === "failed") return <RunReadFailure state={read} retry={retry} />;
   if (document.read.kind === "failed")
     return (
       <Nothing

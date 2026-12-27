@@ -7,6 +7,7 @@ import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { readConflictingWorkflowRun } from "#renderer/services/daemon/wire/identifiers.js";
 import { HeldStartContext, type FollowHeldStart } from "./start/held.js";
 import { ActionButton } from "./components/ActionButton.js";
 import { WorkflowRefusal } from "./components/WorkflowRefusal.js";
@@ -97,17 +98,22 @@ function AnsweredWorkflowsScreen(props: {
     readonly name: string;
     readonly refusal: ExtendedRefusal;
   }>();
-  const { backToList } = screen;
+  const { backToList, openRun } = screen;
   const followHeldStart = useCallback<FollowHeldStart>(
     (name, reply) => {
       backToList();
+      const owner = frameStore.getState().route;
       void reply.then((answer) => {
-        if (answer.status === "refused") {
+        if (answer.status !== "refused") return;
+        const existing = readConflictingWorkflowRun(answer.refusal);
+        if (existing === undefined) {
           setHeldFailure({ name, refusal: answer.refusal });
+        } else if (frameStore.getState().route === owner) {
+          openRun(existing);
         }
       });
     },
-    [backToList],
+    [backToList, frameStore, openRun],
   );
   const isPaused = screen.feedState.kind === "open" && screen.feedState.pause.held;
   function edit(
