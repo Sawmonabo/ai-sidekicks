@@ -65,8 +65,32 @@ struct Command {
     changed: watch::Receiver<Option<Comparison>>,
 }
 
+/// An edit's disk identity while the distribution is still running. A successful
+/// lookup can also establish that this guest path has no Windows alias.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct GuestEdit {
+    windows: Option<PathBuf>,
+}
+
+impl GuestEdit {
+    /// Resolve just this destination, retaining no other distribution paths.
+    pub(crate) fn resolve(mounts: &DriveMounts, path: &Path) -> Self {
+        Self {
+            windows: mounts
+                .windows_path(path)
+                .filter(|alias| alias.to_str().is_some()),
+        }
+    }
+}
+
+/// Keep the spelling used by Review together with the optional guest observation.
+pub(crate) struct EditTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) guest: Option<GuestEdit>,
+}
+
 enum Source {
-    Edit(PathBuf),
+    Edit(EditTarget),
     Process { checkout: Option<PathBuf> },
 }
 
@@ -87,8 +111,20 @@ pub struct CommandWrites {
 
 impl WorkflowFileWrites {
     /// Keep the exact path in flight through capture and the tool's receipt.
-    pub fn agent_edit(&self, run_id: RunId, place: Option<Place>, path: PathBuf) -> CommandWrites {
-        self.begin(run_id.to_string(), None, place, Source::Edit(path))
+    pub fn agent_edit(
+        &self,
+        run_id: RunId,
+        place: Option<Place>,
+        path: PathBuf,
+        mounts: Option<&DriveMounts>,
+    ) -> CommandWrites {
+        let guest = mounts.map(|mounts| GuestEdit::resolve(mounts, &path));
+        self.begin(
+            run_id.to_string(),
+            None,
+            place,
+            Source::Edit(EditTarget { path, guest }),
+        )
     }
 
     /// Links the checkpointers to the workflow tables when the engine opens.
@@ -131,14 +167,15 @@ impl WorkflowFileWrites {
         session: SessionId,
         run_id: WorkflowRunId,
         place: Option<Place>,
-        path: PathBuf,
+        target: EditTarget,
         confirmed: &'step Mutex<Vec<PathBuf>>,
     ) -> impl FnOnce(bool) + 'step {
+        let path = target.path.clone();
         let write = self.begin(
             run_id.to_string(),
             Some(session),
             place,
-            Source::Edit(path.clone()),
+            Source::Edit(target),
         );
         move |written| {
             if written {
@@ -231,10 +268,8 @@ impl WorkflowFileWrites {
             .chain(&writes.running)
             .filter(|command| {
                 let guest = distribution_place(command.place.as_ref());
-                // A Windows watcher may see a guest write through a mounted drive.
-                // Keep the receipt now and resolve mounts off the watcher thread.
                 if guest.is_some() && matches!(place, Some(Place::Windows(_))) {
-                    return true;
+                    return command.matches_drive(path, None) != Some(false);
                 }
                 guest == distribution_place(place) && command.matches(path, None) != Some(false)
             })
@@ -258,7 +293,7 @@ impl CommandWrites {
 
     /// Saves a confirmed provider edit for Review. Fails if its mark cannot be stored.
     pub async fn finish_edit(self) -> Result<(), PortError> {
-        let Source::Edit(path) = &self.command.source else {
+        let Source::Edit(EditTarget { path, .. }) = &self.command.source else {
             return Err("The edit's destination is unavailable.".into());
         };
         self.written();
@@ -315,6 +350,33 @@ impl Drop for CommandWrites {
 }
 
 impl Command {
+    fn guest_edit(&self) -> Option<&GuestEdit> {
+        match &self.source {
+            Source::Edit(target) => target.guest.as_ref(),
+            Source::Process { .. } => None,
+        }
+    }
+
+    // Use the alias admitted before the write even if a guest stopped or its
+    // mounts changed. Only processes and unresolved edits need a later lookup.
+    fn matches_drive(&self, path: &Path, mounts: Option<&DriveMounts>) -> Option<bool> {
+        if let Some(guest) = self.guest_edit() {
+            if !guest
+                .windows
+                .as_ref()
+                .is_some_and(|alias| same_location(None, alias, path))
+            {
+                return Some(false);
+            }
+            return self
+                .changed
+                .borrow()
+                .as_ref()
+                .map(|change| !matches!(change, Comparison::Unrun));
+        }
+        self.matches(path, Some(mounts?))
+    }
+
     fn matches(&self, path: &Path, drives: Option<&DriveMounts>) -> Option<bool> {
         let changed = self.changed.borrow();
         if matches!(changed.as_ref(), Some(Comparison::Unrun)) {
@@ -327,7 +389,7 @@ impl Command {
             None => same_location(self.place.as_ref(), target, path),
         };
         match &self.source {
-            Source::Edit(target) if !same_target(target) => return Some(false),
+            Source::Edit(target) if !same_target(&target.path) => return Some(false),
             Source::Process { checkout } => {
                 if drives.is_some_and(|mounts| !mounts.reaches(path)) {
                     return Some(false);
@@ -371,7 +433,7 @@ impl FileObservation {
         if self.windows
             && let Some(guest) = distribution_place(command.place.as_ref())
         {
-            return command.matches(&self.path, drives.get(guest));
+            return command.matches_drive(&self.path, drives.get(guest));
         }
         command.matches(&self.path, None)
     }
@@ -458,6 +520,7 @@ impl WorkflowEngine {
             };
             for (index, command) in &matching {
                 if paths[*index].windows
+                    && command.guest_edit().is_none()
                     && let Some(guest) = distribution_place(command.place.as_ref())
                     && !drives.contains_key(guest)
                 {

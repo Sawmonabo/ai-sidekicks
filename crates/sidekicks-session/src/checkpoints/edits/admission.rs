@@ -8,12 +8,16 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
-use sidekicks_provider::port::edit_checkpoint::{EditCaller, EditCheckpointRequest};
+use sidekicks_platforms::wsl::DriveMounts;
+use sidekicks_provider::port::edit_checkpoint::{
+    EditCaller, EditCheckpointRequest, WRITE_COPY_BOUND,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_workflow::runs::ownership::command_placement;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
-use sidekicks_workspace::wsl::distribution_place;
+use sidekicks_workspace::wsl::{distribution_place, drive_mounts};
 use tokio::sync::OnceCell;
 
 use super::{EditCheckpointReadError, EditCheckpoints};
@@ -25,6 +29,7 @@ pub(super) struct Selection {
     pub(super) request: EditCheckpointRequest,
     pub(super) point: SnapshotId,
     pub(super) caller: Option<RunId>,
+    pub(super) mounts: Option<DriveMounts>,
     original: Option<RunCheckout>,
     verified: OnceCell<Option<RunCheckout>>,
     // A timeout can interrupt the original target between workflow attribution
@@ -41,6 +46,7 @@ impl EditCheckpoints {
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let session_id = request.session_id;
         let identity = request.caller;
+        let guest = request.distribution.is_some();
         let found = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -50,6 +56,14 @@ impl EditCheckpoints {
                 };
                 let bound = session_read_bound(&*damaged, &session_id, None);
                 let caller = live_caller(reader, session_id, identity, bound)?;
+                let workflow_guest = guest
+                    && caller.is_some_and(|run| {
+                        command_placement(reader, session_id, run.into())
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, "could not identify the edit's workflow")
+                        })
+                        .is_ok_and(|owner| owner.is_some())
+                    });
                 let checkout = caller.and_then(|run| {
                     execution_checkout(reader, session_id, run)
                         .inspect_err(|error| {
@@ -63,20 +77,44 @@ impl EditCheckpoints {
                         .flatten()
                 });
                 snapshot.commit()?;
-                Ok(Some((newest.checkpoint.checkpoint_id, caller, checkout)))
+                Ok(Some((
+                    newest.checkpoint.checkpoint_id,
+                    caller,
+                    checkout,
+                    workflow_guest,
+                )))
             })
             .await?;
-        let Some((point, caller, checkout)) = found else {
+        let Some((point, caller, checkout, workflow_guest)) = found else {
             tracing::warn!(%session_id, "the edit has no checkpoint");
             return Ok(None);
         };
         let original = checkout.filter(|checkout| {
             distribution_place(checkout.place.as_ref()) == request.distribution.as_ref()
         });
+        // One snapshot covers every path of a tree edit, including a later uncovered
+        // report. Reserve most of the driver's copy deadline for the actual capture.
+        let mounts = if let Some(place) = request.distribution.as_ref().filter(|_| workflow_guest) {
+            let lookup = drive_mounts(self.git.spawner(), place);
+            match tokio::time::timeout(WRITE_COPY_BOUND / 10, lookup).await {
+                Ok(Ok(mounts)) => mounts,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not read the edit's mounted drives");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("the edit's mounted drives did not answer in time");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Some(Selection {
             request,
             point,
             caller,
+            mounts,
             original,
             verified: OnceCell::new(),
             root_noted: OnceLock::new(),

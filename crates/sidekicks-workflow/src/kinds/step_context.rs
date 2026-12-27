@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::records::{StepRecords, StepRunVariable};
 use super::{StepFailure, coded_step_error, uncoded_step_error};
+use crate::engine::files::EditTarget;
 use crate::engine::ports::attached::AttachedCall;
 use crate::engine::ports::{
     ApprovedProgram, PortError, StepAdmissionTicket, StepCommand, StepDeclined, StepLaunch,
@@ -391,12 +392,12 @@ pub(crate) struct StepContextParts {
 
 impl StepContext {
     /// A lost result keeps trigger evidence. Only a confirmed write earns a Review mark.
-    pub(crate) fn begin_file_write(&self, path: PathBuf) -> impl FnOnce(bool) + '_ {
+    pub(crate) fn begin_file_write(&self, target: EditTarget) -> impl FnOnce(bool) + '_ {
         self.file_writes.step_edit(
             self.session_id,
             self.step.workflow_run_id,
             self.place.clone(),
-            path,
+            target,
             &self.written_paths,
         )
     }

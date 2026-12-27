@@ -150,6 +150,7 @@ impl EditCheckpoints {
                     run_id,
                     request.distribution.clone().map(Place::Wsl),
                     path.clone(),
+                    selected.mounts.as_ref(),
                 )
             });
         let mut pending = None;

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::workflow::definition::item::{WorkflowBinaryRef, WorkflowItem};
 use sidekicks_contracts::workflow::kind::WorkflowNodeSideEffects;
-use sidekicks_platforms::wsl::WslStream;
+use sidekicks_platforms::wsl::{DriveMounts, WslStream};
 use sidekicks_platforms::{
     RegularFileChange, ReplacementMode, real_path, replace_regular_file_while,
 };
@@ -20,6 +20,7 @@ use super::{
     Items, NodeKind, Parameters, StepContext, StepFailure, check_running, failed, item_kind, path,
     read_source, rendered,
 };
+use crate::engine::files::{EditTarget, GuestEdit};
 use crate::engine::ports::artifacts::ArtifactStream;
 use crate::runs::step_action::StepAction;
 use crate::wsl::{self, Request};
@@ -51,16 +52,17 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
         return Err(failed("Choose a file to write."));
     }
     let mut guest = wsl::open(context, Request::Write).await.map_err(failed)?;
-    let destination = if let Some(stream) = &mut guest {
+    let (destination, guest_edit) = if let Some(stream) = &mut guest {
         stream
             .reply(&(&context.working_folder, requested))
             .await
             .map_err(failed)?;
         stream.read_reply().await.map_err(failed)?
     } else {
-        Destination::resolve(&context.working_folder, requested)
+        let destination = Destination::resolve(&context.working_folder, requested)
             .await
-            .map_err(failed)?
+            .map_err(failed)?;
+        (destination, None)
     };
     context
         .approve(StepAction::FileWrite {
@@ -89,6 +91,10 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
         Contents::Text(rendered(body))
     };
     let target = destination.target.clone();
+    let edit = EditTarget {
+        path: target.clone(),
+        guest: guest_edit,
+    };
     let finish;
     let result = if let Some(mut stream) = guest.take() {
         tokio::select! {
@@ -97,7 +103,7 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
         }
         check_running(context)?;
         // EOF commits this transfer. A lost reply may follow a successful replacement.
-        finish = context.begin_file_write(target.clone());
+        finish = context.begin_file_write(edit);
         stream.shutdown().await.map_err(failed)?;
         stream
             .read_reply::<Result<(), String>>()
@@ -105,7 +111,7 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
             .map_err(failed)?
             .map_err(failed)
     } else {
-        finish = context.begin_file_write(target.clone());
+        finish = context.begin_file_write(edit);
         destination
             .write(contents, context.cancel.clone())
             .await
@@ -189,7 +195,16 @@ async fn send(stream: &mut WslStream, contents: Contents) -> io::Result<()> {
 pub(crate) async fn serve(mut stream: WslStream) -> io::Result<()> {
     let (folder, requested): (PathBuf, PathBuf) = stream.read_reply().await?;
     let destination = Destination::resolve(&folder, &requested).await?;
-    stream.reply(&destination).await?;
+    // Include only this file's alias in the existing admission reply. A missing
+    // mount table must not prevent the approved write.
+    let guest_edit = tokio::task::spawn_blocking(DriveMounts::read)
+        .await
+        .map_err(io::Error::other)
+        .and_then(|mounts| mounts)
+        .inspect_err(|error| tracing::warn!(%error, "could not read the edit's mounted drives"))
+        .ok()
+        .map(|mounts| GuestEdit::resolve(&mounts, &destination.target));
+    stream.reply(&(&destination, guest_edit)).await?;
     let size = stream.read_reply().await?;
     let (reader, mut writer) = stream.split();
     let source = ArtifactStream {

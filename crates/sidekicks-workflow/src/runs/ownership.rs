@@ -15,17 +15,22 @@ static COMMAND_PLACEMENT: LazyLock<String> = LazyLock::new(|| {
     let owners = workflow_owners_sql("SELECT 1, ?1, ?2");
     format!(
         "WITH RECURSIVE {owners}
-         SELECT run.chat_mount_id, session.place
+         SELECT run.chat_mount_id,
+                CASE WHEN mount.id IS NULL THEN session.place ELSE mount.place END
            FROM owners JOIN workflow_runs AS run ON run.id = owners.id
-           JOIN sessions AS session ON session.id = run.session_id"
+           JOIN sessions AS session ON session.id = run.session_id
+           LEFT JOIN run_execution_contexts AS context
+             ON context.run_id = run.id AND context.released_at IS NULL
+           LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
+           LEFT JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id"
     )
 });
 
-/// The execution place retained by a workflow without its own checkout binding.
+/// Where the owning workflow runs, even before its agent has a checkpoint.
 pub struct WorkflowCommandPlacement {
     /// A managed chat can become a project while the run still holds the original mount.
     pub chat_mount_id: Option<RepoMountId>,
-    /// A private run has no checkout, but its processes still run in the session's place.
+    /// A bound run uses the mount's place. An unbound run uses the session's place.
     pub place: Option<Place>,
 }
 
