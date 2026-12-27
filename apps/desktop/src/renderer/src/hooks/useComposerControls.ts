@@ -23,7 +23,7 @@ export interface ControlShortcut extends ControlChoice {
 
 /** A control exposes only the values and actions its current rendering accepts. */
 export interface ComposerControl {
-  /** Open the same chooser from the palette without changing the current value. */
+  /** The palette and bare commands can open this chooser without choosing a value. */
   readonly open?: (() => void) | undefined;
   readonly description?: string;
   readonly choices?: () => readonly ControlChoice[];
@@ -103,7 +103,11 @@ export class ComposerControls {
     const control = this.read(name);
     const pressed = control?.press?.(argument);
     if (pressed !== undefined && pressed !== false) return pressed;
-    if (argument === "") return false;
+    if (argument === "") {
+      if (!control?.open || control.press) return false;
+      control.open();
+      return true;
+    }
     const wanted = argument.toLowerCase();
     const choice = control
       ?.choices?.()
