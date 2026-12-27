@@ -39,7 +39,10 @@ export function PluginPanel({
       callDaemon(bridge, "plugin.options.read", { provider, id, revision: reviewed }, { signal }),
     [bridge, provider, id, reviewed],
   );
-  const settings = useDaemonRead(change === "options" ? readOptions : undefined, revision);
+  const settings = useDaemonRead(
+    change === "options" && !submission.checking ? readOptions : undefined,
+    revision,
+  );
   const fields = change === "install" ? details : change === "options" ? settings : undefined;
   const contents = details.reply?.status === "served" ? details.reply.value : undefined;
   return (
@@ -61,6 +64,7 @@ export function PluginPanel({
           onSaved={onSaved}
         >
           {fields &&
+            !submission.checking &&
             (fields.reply === undefined ? (
               <LoadingNotice title="Loading…" clock={clock} />
             ) : fields.reply.status === "refused" ? (
@@ -69,6 +73,7 @@ export function PluginPanel({
         </PluginQuestion>
       )}
       {expanded &&
+        !submission.checking &&
         (contents ? (
           <PluginDetails plugin={plugin} details={contents} />
         ) : (

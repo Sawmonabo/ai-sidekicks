@@ -7,6 +7,7 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { type Listing, readPluginCatalog } from "../services/catalog.js";
 
 /** Refresh a page in place on focus. Search and page changes abandon the previous read. */
@@ -21,6 +22,7 @@ export function useCatalogPage(
   readonly retry: (() => void) | undefined;
 } {
   const bridge = usePlatformBridge();
+  const paused = useDraftProviderRetry() !== undefined;
   const key = structuralKey([provider, search, String(offset), listing?.first?.terminal ?? ""]);
   const { value, publish } = useSubjectScopedState<PluginCatalogListResponse | undefined>(
     bridge,
@@ -28,7 +30,7 @@ export function useCatalogPage(
     () => undefined,
   );
   const { reply, retry } = useDaemonRead<PluginCatalogListResponse>(
-    listing?.first
+    !paused && listing?.first
       ? (signal) => readPluginCatalog(bridge, provider, search, offset, signal, listing)
       : undefined,
     undefined,

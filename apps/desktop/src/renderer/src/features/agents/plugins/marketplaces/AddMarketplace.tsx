@@ -8,7 +8,10 @@ import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker
 import { folderPathInput, type FolderSelection } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  useDraftProviderRetry,
+  useProviderSections,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PluginRefusal } from "../components/PluginRefusal.js";
 
 /** A repository address and a folder chosen on the machine are separate choices. */
@@ -24,6 +27,7 @@ export function AddMarketplace({
   const bridge = usePlatformBridge();
   const picker = useFolderPicker(bridge);
   const sections = useProviderSections();
+  const paused = useDraftProviderRetry() !== undefined;
   const [provider, setProvider] = useState(sections[0]?.provider);
   const address = useRef<HTMLInputElement>(null);
   const [hasAddress, setHasAddress] = useState(false);
@@ -31,7 +35,10 @@ export function AddMarketplace({
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const [reviewed, setReviewed] = useState<string>();
-  const terminal = provider && terminals.get(provider);
+  const terminal =
+    !paused && provider && sections.some((section) => section.provider === provider)
+      ? terminals.get(provider)
+      : undefined;
   const changed = reviewed !== undefined && terminal !== undefined && reviewed !== terminal;
   const canAdd =
     provider !== undefined &&
@@ -93,7 +100,7 @@ export function AddMarketplace({
             aria-label="Provider"
             className="meridian-form__input"
             value={provider}
-            disabled={pending}
+            disabled={pending || paused}
             onChange={(event) => {
               setFailure(undefined);
               const selected = sections.find(

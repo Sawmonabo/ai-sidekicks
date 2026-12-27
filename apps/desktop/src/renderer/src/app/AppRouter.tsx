@@ -57,6 +57,7 @@ export function AppRouter(props: AppRouterProps): React.JSX.Element {
   // ordinary refusal boundary. Keep the same tree when moving into and out of a draft.
   const editing =
     (route.kind === "sidekicks" && route.definition !== undefined) ||
+    route.kind === "sidekicks-plugins" ||
     (route.kind === "skills" && route.folder !== undefined) ||
     (route.kind === "workflows" && route.tab === "builder");
   return (

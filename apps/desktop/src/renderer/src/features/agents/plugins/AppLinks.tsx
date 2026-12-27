@@ -11,7 +11,7 @@ import { PluginRefusal } from "./components/PluginRefusal.js";
 import { usePluginList } from "./hooks/usePluginList.js";
 
 /** Account links belong to the hosted app. Coming back from its page forces a fresh read. */
-export function AppLinks({ plugin }: { readonly plugin: PluginRef }): React.JSX.Element {
+export function AppLinks({ plugin }: { readonly plugin: PluginRef }): React.JSX.Element | null {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const { provider, id, revision } = plugin;
@@ -25,6 +25,7 @@ export function AppLinks({ plugin }: { readonly plugin: PluginRef }): React.JSX.
         { signal },
       ),
   );
+  if (!read) return null;
   if (state.kind === "not-loaded") return <LoadingNotice clock={clock} title="Loading apps…" />;
   if (state.kind === "failed")
     return (

@@ -6,11 +6,15 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  useDraftProviderRetry,
+  useProviderSections,
+} from "#renderer/store/providers/hooks/useProviderSections.js";
 import { ProviderCatalog } from "./ProviderCatalog.js";
 import { AddMarketplace } from "./marketplaces/AddMarketplace.js";
 
@@ -19,6 +23,7 @@ import "./PluginsScreen.css";
 /** One search across each provider's catalogs, installations and marketplaces. */
 export function PluginsScreen(props: { readonly navigation: WindowStore }): React.JSX.Element {
   const sections = useProviderSections();
+  const providerRetry = useDraftProviderRetry();
   const folded = useWindowStore(props.navigation, (state) => state.isFrameFolded);
   const scroll = useRef<HTMLDivElement>(null);
   const scrollbar = useDrawOverlayScrollbar(scroll);
@@ -89,7 +94,8 @@ export function PluginsScreen(props: { readonly navigation: WindowStore }): Reac
           className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
           type="button"
           aria-expanded={adding}
-          aria-disabled={adding}
+          disabled={providerRetry !== undefined}
+          aria-disabled={adding || providerRetry !== undefined}
           onClick={() => {
             if (adding) return;
             showStart();
@@ -100,6 +106,7 @@ export function PluginsScreen(props: { readonly navigation: WindowStore }): Reac
           <Glyph name="plus" /> Add a marketplace
         </button>
       </div>
+      {providerRetry && <CatalogFailure words="Couldn't load providers" retry={providerRetry} />}
       <div className="meridian-plugins__scroll" ref={scrollbar}>
         <div className="meridian-plugins__content">
           {adding && (

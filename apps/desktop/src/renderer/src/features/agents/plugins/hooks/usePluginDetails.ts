@@ -22,6 +22,7 @@ export function usePluginDetails(
   plugin: ListedPlugin,
   revision: number,
   opened: boolean,
+  checking: boolean,
 ): {
   readonly observe: React.RefCallback<HTMLLIElement> | undefined;
   readonly counts: string;
@@ -43,7 +44,10 @@ export function usePluginDetails(
     [bridge, provider, id, reviewed],
   );
   const needsCounts = carries === undefined && !plugin.loadError;
-  const details = useDaemonRead(opened || (needsCounts && visible) ? read : undefined, revision);
+  const details = useDaemonRead(
+    !checking && (opened || (needsCounts && visible)) ? read : undefined,
+    revision,
+  );
   const items = details.reply?.status === "served" ? details.reply.value.items : undefined;
   const counts = carriedCounts(
     carries ??

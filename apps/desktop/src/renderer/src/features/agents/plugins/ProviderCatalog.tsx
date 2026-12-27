@@ -71,10 +71,12 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       if (!holding) setListing(state.value);
     }
     const terminal = listing?.first?.terminal;
+    const currentTerminal =
+      state.kind === "loaded" && state.value === listing ? terminal : undefined;
     useEffect(() => {
-      onTerminal(provider, terminal);
+      onTerminal(provider, currentTerminal);
       return () => onTerminal(provider, undefined);
-    }, [onTerminal, provider, terminal]);
+    }, [onTerminal, provider, currentTerminal]);
     const { reply, retry, page } = useCatalogPage(
       provider,
       search,
@@ -82,7 +84,9 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       search ? listing : undefined,
     );
     const first = search ? page : listing?.first;
-    const refreshing = state.kind === "not-loaded" || Boolean(search && listing?.first && !reply);
+    const refreshing =
+      read !== undefined &&
+      (state.kind === "not-loaded" || Boolean(search && listing?.first && !reply));
     const known =
       state.kind === "loaded" && state.value === listing && !state.value.installedFailure;
     // A failed refresh cannot undo a confirmed installation or removal.
@@ -104,7 +108,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     >(() => new Map());
     const total = first?.total ?? 0;
     const retrying = state.kind !== "not-loaded" && state.retryStanding === "retrying";
-    const refreshInstalled = retrying ? undefined : (): void => read.refresh("user-request");
+    const refreshInstalled =
+      retrying || !read ? undefined : (): void => read.refresh("user-request");
     function dismiss(id: string): void {
       setAttempts((previous) => {
         if (!previous.has(id)) return previous;
@@ -182,7 +187,7 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             type="button"
             className="meridian-clickable-word"
             aria-label={`Refresh ${name} catalog`}
-            disabled={refreshing || retrying}
+            disabled={!read || refreshing || retrying}
             onClick={() => onRefresh(provider)}
           >
             Refresh catalog

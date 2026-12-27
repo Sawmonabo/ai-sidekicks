@@ -43,6 +43,7 @@ export function PluginRow({
     plugin,
     revision,
     expanded || change === "install",
+    checking,
   );
   const ask = (action: PluginChange): void => {
     onDismiss();
