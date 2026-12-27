@@ -9,8 +9,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use serde_json::json;
-use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::preview::page::{
     PreviewActiveIndex, PreviewAddress, PreviewAddressRefusedReason, PreviewPage, PreviewPageId,
     PreviewPageListFrame, PreviewPageLoadState, PreviewUnparsedAddress, PreviewZoomFactor,
@@ -29,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp::{Commands, Page, Result, field};
-use crate::site_data::Visit;
 
 /// Mints the identifier shared by a new tab and its debugger.
 pub(crate) fn new_id() -> PreviewPageId {
@@ -366,43 +363,6 @@ pub(crate) fn replace(tab: &mut PreviewPage, mut opening: PreviewPage) {
         opening.favicon = tab.favicon.take();
     }
     *tab = opening;
-}
-
-impl Page {
-    /// Read the browser's current keys, including out-of-process frames. A frame's URL
-    /// alone cannot tell whether its data belongs to this origin or a partition.
-    pub(crate) async fn origins(&self) -> Result<Vec<Visit>> {
-        let mut origins = Vec::new();
-        for frame in self.snapshots().pending_frames() {
-            let response = self
-                .send("Storage.getStorageKeyForFrame", json!({"frameId":frame}))
-                .await;
-            let reply = match response {
-                Ok(reply) => reply,
-                Err(error) => {
-                    // Opaque frames have no serializable key and a child can disappear mid-read.
-                    tracing::debug!(error = error.as_ref(), "No storage key for this frame");
-                    continue;
-                }
-            };
-            let key = field(&reply, "storageKey")?;
-            let (origin, partition) = if let Some((origin, _)) = key.split_once("/^") {
-                (origin, Some(key.to_owned()))
-            } else if let Some(origin) = key.strip_suffix('/') {
-                (origin, None)
-            } else {
-                continue;
-            };
-            if let Some(origin) = SiteOrigin::new(origin.to_owned()) {
-                origins.push(Visit {
-                    origin,
-                    first_party: partition.is_none(),
-                    partition,
-                });
-            }
-        }
-        Ok(origins)
-    }
 }
 
 impl Commands<'_> {

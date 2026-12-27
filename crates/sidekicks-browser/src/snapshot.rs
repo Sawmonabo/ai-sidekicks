@@ -1,6 +1,8 @@
 //! The browser tools and a frozen picture share one isolated world per frame.
 
-use std::collections::HashMap;
+mod origins;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use tokio::sync::Notify;
 
 use crate::cdp::{Commands, Result, field};
 use crate::marks::FrozenPage;
+use crate::site_data::Visit;
 
 const INJECTED: &str = include_str!("../../sidekicks-daemon/js/dist/playwright/injectedScript.js");
 const WORLD: &str = "sidekicks-utility";
@@ -55,6 +58,8 @@ pub(crate) struct Snapshots {
 
 #[derive(Default)]
 struct FrameTree {
+    root: Option<String>,
+    committed: HashSet<Visit>,
     frames: HashMap<String, Frame>,
     next: u64,
     main_loaded: bool,
@@ -63,6 +68,8 @@ struct FrameTree {
 #[derive(Default)]
 struct Frame {
     storage_pending: bool,
+    storage_retry: bool,
+    storage: Option<Visit>,
     parent: Option<String>,
     seq: u64,
     session: String,
@@ -134,9 +141,20 @@ impl FrameTree {
         if main && self.main_loaded {
             self.frames.remove(id);
         }
+        // Capture the committed security principal synchronously. A subsequent redirect
+        // or detach can remove this document before a debugger command returns.
+        let principal = self
+            .root
+            .as_ref()
+            .and_then(|root| Visit::committed(page, main && root == session));
+        if let Some(visit) = &principal {
+            self.committed.insert(visit.clone());
+        }
         let frame = self.frame(id, session, main);
         frame.reset(session, None);
-        frame.storage_pending = true;
+        frame.storage_pending = page.get("unreachableUrl").is_none();
+        frame.storage_retry = false;
+        frame.storage = principal;
         if let Some(parent) = page["parentId"].as_str() {
             frame.parent = Some(parent.to_owned());
         }
@@ -152,7 +170,18 @@ impl FrameTree {
         let Some(id) = page["id"].as_str() else {
             return;
         };
-        if !self.frames.contains_key(id) {
+        if let Some(frame) = self.frames.get_mut(id) {
+            // An out-of-process page can attach before its initial frame tree arrives.
+            if frame.storage.is_none()
+                && let Some(root) = &self.root
+                && let Some(principal) =
+                    Visit::committed(page, root == session && page["parentId"].is_null())
+            {
+                self.committed.insert(principal.clone());
+                frame.storage = Some(principal);
+                frame.storage_pending = true;
+            }
+        } else {
             self.navigation(session, page);
         }
         if let Some(children) = node["childFrames"].as_array() {
@@ -164,15 +193,15 @@ impl FrameTree {
 }
 
 impl Snapshots {
-    /// Only newly committed documents need keys. A title or favicon change is not a visit.
-    pub(crate) fn pending_frames(&self) -> Vec<String> {
-        let mut pending = Vec::new();
-        for (id, frame) in &mut lock(&self.frames).frames {
-            if std::mem::take(&mut frame.storage_pending) {
-                pending.push(id.clone());
-            }
+    /// The main debugger distinguishes a page from a child on a separate target.
+    pub(crate) fn new(root: Option<&str>) -> Self {
+        Self {
+            frames: Mutex::new(FrameTree {
+                root: root.map(str::to_owned),
+                ..FrameTree::default()
+            }),
+            ..Self::default()
         }
-        pending
     }
 
     /// Browser-wide download events carry a frame id, including for cross-site frames.

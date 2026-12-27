@@ -38,6 +38,7 @@ use crate::screencast::Viewer;
 
 mod cookies;
 mod desktop;
+mod frames;
 mod secondary;
 mod storage;
 mod visits;
@@ -372,6 +373,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.relay.link.page_lifetime(Some(owner))?;
         // Main asks even when Preview has never used this partition.
         if held.active == Some(owner) {
+            self.reconcile_frames(&held).await?;
             let mut visits = Vec::new();
             for entry in self.inner.data.sign_ins.lock().await.values() {
                 if entry.owner == Some(owner) && !entry.closed.is_cancelled() {
@@ -390,7 +392,10 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     async fn clear_sites(&self, origin: Option<&SiteOrigin>, cookies_only: bool) -> Result<()> {
-        let _held = self.inner.data.owner.lock().await;
+        let host = self.inner.data.owner.lock().await;
+        if !cookies_only {
+            self.reconcile_frames(&host).await?;
+        }
         let domain = origin.map(site).transpose()?;
         let mut origins = Vec::new();
         for (visited, _) in self.inner.pages.visits(None).await? {
@@ -519,6 +524,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     expected_row_count: None,
                 }])
                 .await?;
+            self.retain_open(&host, &cleared).await?;
             let mut entries = self.inner.data.sign_ins.lock().await;
             for (id, entry) in sign_ins {
                 if entry.closed.is_cancelled() {

@@ -15,9 +15,7 @@ use sidekicks_store::database::statement::{
 
 use super::secondary::Baseline;
 use crate::cdp::Result;
-use crate::host::Browser;
-use crate::page_link::PageLink;
-use crate::pages::{LivePage, Store};
+use crate::pages::Store;
 
 pub(super) type Visits = Vec<(SiteOrigin, WireInstant)>;
 
@@ -63,7 +61,7 @@ impl Profile {
 }
 
 /// One committed web origin. A third-party frame cannot authorize a top-level overwrite.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct Visit {
     /// No URL paths, credentials or queries are retained.
     pub(crate) origin: SiteOrigin,
@@ -71,28 +69,6 @@ pub(crate) struct Visit {
     pub(crate) first_party: bool,
     /// Keep partitioned keys for removal only, never for exporting unpartitioned data.
     pub(crate) partition: Option<String>,
-}
-
-impl<L: PageLink + 'static> Browser<L> {
-    /// Only the registered host can publish visits. Ignore changes from dormant pages.
-    pub(crate) async fn record_origins(&self, view: &LivePage) -> Result<()> {
-        let held = self.inner.data.owner.lock().await;
-        if self.inner.relay.link.transport_id() != view.owner || !view.page.events().available() {
-            return Ok(());
-        }
-        let visits = view.page.origins().await?;
-        if let Some(owner) = view.owner {
-            if held.active == Some(owner) {
-                self.inner.pages.visit(&Profile::Desktop, visits).await?;
-            }
-        } else {
-            self.inner
-                .browsers
-                .visit(&view.page.connection, visits)
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 impl Store {

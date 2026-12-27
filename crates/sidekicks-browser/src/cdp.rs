@@ -125,7 +125,6 @@ impl Drop for Connection {
 struct Signals {
     connection: Weak<Connection>,
     input: Arc<crate::input_owner::Owner>,
-    snapshots: crate::snapshot::Snapshots,
     events: Arc<crate::tools::events::Events>,
     loads: watch::Sender<VecDeque<Load>>,
     changed: watch::Sender<u64>,
@@ -178,7 +177,7 @@ impl Routing {
                 lock(&self.loads)
                     .values()
                     .filter_map(|entry| entry.load.upgrade())
-                    .find(|load| load.snapshots.contains(frame))
+                    .find(|load| load.events.snapshots.contains(frame))
                     .map(|load| Arc::clone(&load.input))
             } else {
                 None
@@ -244,7 +243,7 @@ impl Routing {
                     | "Runtime.executionContextDestroyed"
                     | "Runtime.executionContextsCleared"
             ) {
-                load.snapshots.observe(session, method, &params);
+                load.events.snapshots.observe(session, method, &params);
             }
             if let Some(connection) = load.connection.upgrade()
                 && crate::choosers::observe(&connection, session, method, &params, &load.input)?
@@ -267,6 +266,7 @@ impl Routing {
                         .await
                     } else {
                         signals
+                            .events
                             .snapshots
                             .prepare_session(&connection, &child, None, &signals.input)
                             .await
@@ -615,7 +615,6 @@ impl Connection {
         let load = Arc::new(Signals {
             connection: Arc::downgrade(self),
             input: Arc::default(),
-            snapshots: crate::snapshot::Snapshots::default(),
             events: Arc::new(crate::tools::events::Events::new(
                 self,
                 session.clone(),
@@ -694,7 +693,7 @@ impl Page {
 
     /// The current frame and element reference readings.
     pub(crate) fn snapshots(&self) -> &crate::snapshot::Snapshots {
-        &self.load.snapshots
+        &self.load.events.snapshots
     }
 
     /// A bounded history of agent-visible events for this page.

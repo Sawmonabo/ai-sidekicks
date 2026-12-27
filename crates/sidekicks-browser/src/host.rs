@@ -715,12 +715,6 @@ impl<L: PageLink + 'static> Browser<L> {
                         );
                     }
                 }
-                let browser = Browser {
-                    inner: Arc::clone(&runtime),
-                };
-                if let Err(error) = browser.record_origins(view).await {
-                    tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
-                }
                 let previous = frame.pages[at].load_state;
                 if matches!(previous, PreviewPageLoadState::Failed {}) {
                     continue;

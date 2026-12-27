@@ -247,6 +247,8 @@ impl Modal {
 
 /// One page's bounded record of console, dialog, network and dynamic tool events.
 pub(crate) struct Events {
+    /// Frame and origin evidence lives with the document, independently of the UI observer.
+    pub(crate) snapshots: crate::snapshot::Snapshots,
     /// The same service debugger owns one picture for all current viewers.
     pub(crate) cast: Arc<crate::screencast::Cast>,
     connection: Weak<Connection>,
@@ -293,6 +295,9 @@ impl Events {
         observers: Option<Observers>,
     ) -> Self {
         Self {
+            snapshots: crate::snapshot::Snapshots::new(
+                observers.as_ref().map(|_| session.as_str()),
+            ),
             cast: Arc::new(crate::screencast::Cast::new(connection, session.clone())),
             connection: Arc::downgrade(connection),
             closed: connection.lifetime(),
@@ -373,6 +378,14 @@ impl Events {
                 .observers
                 .as_ref()
                 .is_some_and(|bound| !bound.host.is_cancelled())
+    }
+
+    /// Resolve the root debugger only while its original host lifetime is current.
+    pub(crate) fn debugger(&self) -> Option<(Arc<Connection>, &str)> {
+        if !self.available() {
+            return None;
+        }
+        Some((self.connection.upgrade()?, &self.session))
     }
 
     /// Only a complete, bounded image in the current main document can supply an icon.

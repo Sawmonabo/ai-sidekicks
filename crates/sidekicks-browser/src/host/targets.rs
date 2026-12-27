@@ -128,8 +128,11 @@ impl<L: PageLink + 'static> Browser<L> {
             page.headless = Some(super::viewport::Headless::default());
             (page, false)
         };
+        // Observe commits before navigation. Publication can wait for a complete page load.
+        let changes = page.changes();
+        self.watch_origins(page.events(), changes.clone());
         let prepared = Prepared {
-            changes: page.changes(),
+            changes,
             view: LivePage {
                 page,
                 owner,
