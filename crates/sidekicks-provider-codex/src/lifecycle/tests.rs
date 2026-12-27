@@ -234,6 +234,23 @@ impl LiveCodexSession {
             }
         }
         if is_retriable {
+            record.delivery.safety_hold_run_by_turn_id.insert(
+                TEST_TURN.to_owned(),
+                (
+                    crate::delivery::rows::CodexRowRun {
+                        session_id,
+                        run_id,
+                        agent_id,
+                        binding_id: binding_id.clone(),
+                    },
+                    Some(
+                        sidekicks_contracts::agent::definition::binding::ProviderToken::new(
+                            "gpt-5-fast".to_owned(),
+                        )
+                        .expect("a model token"),
+                    ),
+                ),
+            );
             // As the turn's start keeps what it sent and its place in the conversation.
             record.turn_boundaries.push(TEST_TURN.to_owned());
             record.turn_input_by_turn_id.insert(

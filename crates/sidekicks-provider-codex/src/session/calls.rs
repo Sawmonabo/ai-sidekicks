@@ -422,9 +422,16 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::StopTurnForRetry {
             run_id,
             turn_id,
+            model,
             reply,
         } => {
-            let stop = stop_codex_turn_for_retry(task.record, &dependencies.runs, run_id, &turn_id);
+            let stop = stop_codex_turn_for_retry(
+                task.record,
+                &dependencies.runs,
+                run_id,
+                &turn_id,
+                model.as_str(),
+            );
             let _unheard = reply.send(stop);
         }
         CodexSessionCall::RestoreRetriedTurn {

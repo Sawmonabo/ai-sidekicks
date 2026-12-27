@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -331,6 +332,8 @@ pub(crate) enum CodexSessionCall {
         run_id: RunId,
         /// The held turn.
         turn_id: String,
+        /// The faster model the person confirmed.
+        model: ProviderToken,
         /// Where what the retry sends again goes, or why it is refused.
         reply: oneshot::Sender<CodexRetryStopAnswer>,
     },

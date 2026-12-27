@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::declared_variants::ToolActivityPayload;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
@@ -297,9 +298,9 @@ pub(crate) struct CodexDeliveryMemory {
     /// Every turn Codex started by itself, until its terminal: a turn sent while one whose run
     /// opened still runs would fold into it.
     pub(crate) self_started_turn_ids: HashSet<String>,
-    /// The turns Codex holds for a safety check, by turn id, with the run each hold shows on;
-    /// each leaves as its hold is lifted.
-    pub(crate) safety_hold_run_by_turn_id: HashMap<String, CodexRowRun>,
+    /// Each live safety hold and the model Codex offered, if any. Clearing the hold also
+    /// withdraws the offer, even while the turn itself is still live.
+    pub(crate) safety_hold_run_by_turn_id: HashMap<String, (CodexRowRun, Option<ProviderToken>)>,
     /// Each turn's output tokens and task list.
     pub(crate) turn_readings: CodexTurnReadings,
     /// Turns whose safety hold was released, never held again.

@@ -2,8 +2,8 @@
 //! for its conversation cut before the run receives its failure.
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::{CutGroupStart, TurnEndCause};
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
@@ -64,9 +64,8 @@ impl CodexFrameDelivery {
     /// Ends the live safety hold Codex kept on each of the session's turns, which a process exit
     /// leaves with no release, so the run's stream stops showing it.
     pub(crate) async fn end_safety_holds(&self, record: &mut CodexSessionRecord) {
-        let holds: Vec<(String, CodexRowRun)> =
-            record.delivery.safety_hold_run_by_turn_id.drain().collect();
-        for (turn_id, run) in holds {
+        let holds: Vec<_> = record.delivery.safety_hold_run_by_turn_id.drain().collect();
+        for (turn_id, (run, _)) in holds {
             self.send_safety_hold(record, &run, &turn_id, false, None)
                 .await;
         }
@@ -379,11 +378,12 @@ impl CodexFrameDelivery {
         {
             return;
         }
+        let faster_model = read_non_empty_string(members, "fasterModel")
+            .and_then(|model| ProviderToken::new(model.to_owned()).ok());
         record
             .delivery
             .safety_hold_run_by_turn_id
-            .insert(run.turn_id.clone(), run.row.clone());
-        let faster_model = read_non_empty_string(members, "fasterModel");
+            .insert(run.turn_id.clone(), (run.row.clone(), faster_model.clone()));
         self.send_safety_hold(record, &run.row, &run.turn_id, true, faster_model)
             .await;
     }
@@ -405,7 +405,7 @@ impl CodexFrameDelivery {
                 .spent_safety_hold_turn_ids
                 .insert(turn_id.to_owned());
         }
-        if let Some(run) = record.delivery.safety_hold_run_by_turn_id.remove(turn_id) {
+        if let Some((run, _)) = record.delivery.safety_hold_run_by_turn_id.remove(turn_id) {
             self.send_safety_hold(record, &run, turn_id, false, None)
                 .await;
         }
@@ -688,7 +688,7 @@ impl CodexFrameDelivery {
         run: &CodexRowRun,
         turn_id: &str,
         is_active: bool,
-        faster_model: Option<&str>,
+        faster_model: Option<ProviderToken>,
     ) {
         let Ok(turn_id) = ProviderTurnId::new(turn_id.to_owned()) else {
             return;
@@ -698,9 +698,7 @@ impl CodexFrameDelivery {
             run_id: run.run_id,
             turn_id,
             active: is_active,
-            faster_model: faster_model.and_then(|model| {
-                FreeFormText::<PROVIDER_WIRE_TOKEN_MAX_LEN>::new(model.to_owned()).ok()
-            }),
+            faster_model,
         };
         let delivery = InboundDelivery::LiveRunState {
             binding: DeliveryBinding {

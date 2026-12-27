@@ -152,6 +152,7 @@ impl CodexFasterModelRetries {
             CodexSessionCall::StopTurnForRetry {
                 run_id: params.run_id,
                 turn_id: params.expected_turn_id.clone(),
+                model: params.model.clone(),
                 reply,
             }
         })
@@ -345,6 +346,7 @@ pub(crate) fn stop_codex_turn_for_retry(
     dependencies: &CodexRunCallDependencies,
     run_id: RunId,
     turn_id: &str,
+    model: &str,
 ) -> CodexRetryStopAnswer {
     let input = record
         .turn_input_by_turn_id
@@ -356,6 +358,19 @@ pub(crate) fn stop_codex_turn_for_retry(
     };
     if record.delivery.reply_started_turn_ids.contains(turn_id) {
         return CodexRetryStopAnswer::Rejected(REPLY_STARTED_REJECTION);
+    }
+    if !record
+        .delivery
+        .safety_hold_run_by_turn_id
+        .get(turn_id)
+        .is_some_and(|(run, offered)| {
+            run.run_id == run_id
+                && offered
+                    .as_ref()
+                    .is_some_and(|token| token.as_str() == model)
+        })
+    {
+        return CodexRetryStopAnswer::Rejected("That model is no longer offered for this turn.");
     }
     let connection = match record.service.connection() {
         Ok(connection) => connection,
@@ -456,6 +471,19 @@ mod tests {
             record.binding_id = Some(binding_id.clone());
             record.turn_boundaries.push("turn-1".to_owned());
             record.add_active_turn("turn-1".to_owned(), run_id);
+            let model = ProviderToken::new("gpt-5-fast".to_owned()).expect("a model token");
+            record.delivery.safety_hold_run_by_turn_id.insert(
+                "turn-1".to_owned(),
+                (
+                    crate::delivery::rows::CodexRowRun {
+                        session_id,
+                        run_id,
+                        agent_id: session.daemon_turn_bindings.agent_id,
+                        binding_id: binding_id.clone(),
+                    },
+                    Some(model.clone()),
+                ),
+            );
             record.turn_input_by_turn_id.insert(
                 "turn-1".to_owned(),
                 CodexTurnInput {
@@ -491,7 +519,7 @@ mod tests {
                 session_id,
                 run_id,
                 expected_turn_id: "turn-1".to_owned(),
-                model: ProviderToken::new("gpt-5-fast".to_owned()).expect("a model token"),
+                model,
             });
             let task = &mut session.task;
             let script = &mut session.scripted.script;
