@@ -223,7 +223,7 @@ pub(crate) enum ClaudeWireFrameKind {
     #[strum(serialize = "result/error_max_structured_output_retries")]
     ResultErrorMaxStructuredOutputRetries,
     /// A `result` whose subtype the census does not list, or that carries none: it still ends its
-    /// turn, as a failure.
+    /// turn. A named extension can explicitly confirm success.
     #[strum(disabled)]
     ResultUnlisted {
         /// The subtype as Claude Code sent it, if any.

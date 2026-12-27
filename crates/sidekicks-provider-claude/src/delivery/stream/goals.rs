@@ -3,12 +3,14 @@
 //! as the goal row or the notice, about the session as a whole.
 
 use serde_json::Value;
+use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::session::controls::events::SessionNoticePostedPayload;
 use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
-use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_provider::run::turn_end::TurnOutcome;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
-use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::delivery::turn_end::ClaudeTurnEnd;
 use crate::goals::endings::{GOAL_STATUS_RECORD_KIND, GoalEnding, GoalEndingInput, GoalTurnEnd};
 
 impl ClaudeDeliveryStream {
@@ -43,26 +45,24 @@ impl ClaudeDeliveryStream {
         read.has_record
     }
 
-    /// What a turn's end, composed as `change` from its lead `result` `frame` of `kind`, draws
+    /// What a turn's end, composed as `end` from its lead `result` `frame`, draws
     /// for the goal; `has_record` says the conversation file held a record this turn.
     pub(super) fn classify_goal_turn_end(
         &self,
         session: &ClaudeSessionStream,
         frame: &Value,
-        kind: &ClaudeWireFrameKind,
-        change: Option<&RunStateReport>,
+        end: &ClaudeTurnEnd,
         has_record: bool,
     ) -> GoalEnding {
         // Claude Code answers a local command such as bare /goal with zero model turns.
         // No stop hook could have run. Keep real errors and capped checks visible.
         if frame.get("num_turns").and_then(Value::as_u64) == Some(0)
-            && *kind == ClaudeWireFrameKind::ResultSuccess
-            && frame.get("is_error").and_then(Value::as_bool) != Some(true)
+            && end.outcome == TurnOutcome::Completed
             && !session.lock().is_goal_check_capped
         {
             return GoalEnding::Nothing;
         }
-        let is_step_bound = *kind == ClaudeWireFrameKind::ResultErrorMaxTurns;
+        let is_step_bound = end.outcome == TurnOutcome::Interrupted(Some(TurnEndCause::StepLimit));
         let has_child_run = self
             .dependencies
             .routes
@@ -71,7 +71,7 @@ impl ClaudeDeliveryStream {
             let readings = session.lock();
             GoalTurnEnd {
                 is_step_bound,
-                is_interrupted: change.is_some_and(|change| {
+                is_interrupted: end.change.as_ref().is_some_and(|change| {
                     matches!(change.entry, RunStateEntry::Interrupted { .. })
                 }),
                 is_check_capped: readings.is_goal_check_capped,

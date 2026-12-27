@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ProviderBlock;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -15,7 +14,6 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_provider::port::agent_hook::HookDispatch;
@@ -27,11 +25,13 @@ use crate::compaction::summary::read_compaction_summary;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::requests::answers::compose_claude_ask_deny;
+use crate::delivery::stream::read_frame_members;
 use crate::delivery::streamed_blocks::{
     ClaudeFrameBlocks, ClaudeStreamedResponses, read_stream_event,
 };
 use crate::delivery::system::read_claude_refusal_without_fallback;
-use crate::event_normalizer::is_claude_result_frame_kind;
+use crate::delivery::turn_end::{ClaudeTerminalReason, result_failure_detail, result_succeeded};
+use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::callbacks::{
     CopyHelpers, answer_claude_request, answer_copy_hook, write_claude_answer,
@@ -146,17 +146,6 @@ pub(crate) struct ClaudeOneTurnOutcome {
     pub(crate) reply: Result<ClaudeOneTurnReply, ClaudeLaunchError>,
     /// What the process spent, however the turn ended.
     pub(crate) spend: Option<ClaudeOneTurnSpend>,
-}
-
-// The members of a lead `result` frame the reply reads.
-#[derive(Deserialize)]
-struct ResultFrame {
-    #[serde(default, deserialize_with = "read_lenient")]
-    result: Option<String>,
-    #[serde(default)]
-    structured_output: Option<Value>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    is_error: Option<bool>,
 }
 
 /// Runs one unkept turn on `executable`: brings the process up, sends the message, and reads the
@@ -482,8 +471,10 @@ impl OneTurnReading {
         if frame.observation.subagent_id.is_some() {
             return None;
         }
-        if is_claude_result_frame_kind(&frame.observation.frame_kind) {
-            return Some(read_reply(frame, std::mem::take(self)));
+        if let Some(kind) = ClaudeWireFrameKind::read(&frame.observation.frame_kind)
+            && kind.is_result()
+        {
+            return Some(read_reply(frame, &kind, std::mem::take(self)));
         }
         read_lead_frame(frame, self);
         None
@@ -553,20 +544,28 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
 
 fn read_reply(
     frame: &ClaudeStreamFrame,
+    kind: &ClaudeWireFrameKind,
     reading: OneTurnReading,
 ) -> Result<ClaudeOneTurnReply, ClaudeLaunchError> {
-    let result = serde_json::from_str::<ResultFrame>(&frame.text).ok();
-    let is_error = result.as_ref().and_then(|result| result.is_error) == Some(true);
-    let text = result
-        .and_then(|result| {
-            if let Some(answer) = result.structured_output
-                && !is_error
-            {
-                return Some(answer.to_string());
-            }
-            result.result
-        })
-        .unwrap_or_default();
+    let members = read_frame_members(&frame.text).unwrap_or_default();
+    let reason = ClaudeTerminalReason::read(&members);
+    let result = Value::Object(members);
+    let is_error = !result_succeeded(&result, kind, reason);
+    let text = if is_error {
+        result_failure_detail(result.as_object(), kind)
+            .map_or_default(|text| text.as_str().to_owned())
+    } else if let Some(answer) = result
+        .get("structured_output")
+        .filter(|answer| !answer.is_null())
+    {
+        answer.to_string()
+    } else {
+        result
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     if is_error && reading.refusal.is_none() {
         return Err(ClaudeLaunchError::TurnErrored {
             text,

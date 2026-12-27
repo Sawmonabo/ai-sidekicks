@@ -20,7 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::wire::{BoolLiteral, True};
-use sidekicks_provider::driver::contract::error::{bound_provider_words, read_provider_words};
+use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -66,10 +66,14 @@ pub(crate) enum ClaudeTerminalReason {
     MaxTurns,
     /// The work moved to the background.
     BackgroundRequested,
+    /// The session ended on request.
+    ConversationEnded,
     /// The turn completed.
     Completed,
     /// The spend budget ran out.
     BudgetExhausted,
+    /// The provider's five-hour allowance ran out.
+    FiveHourLineReached,
     /// Structured output was retried until spent.
     StructuredOutputRetryExhausted,
     /// A deferred tool was unavailable.
@@ -175,9 +179,7 @@ pub(crate) fn compose_claude_turn_end(
 ) -> ClaudeTurnEnd {
     let members = frame.as_object();
     let subtype = members.and_then(|frame| read_non_empty_string(frame, "subtype"));
-    let terminal_reason = members
-        .and_then(|frame| read_non_empty_string(frame, "terminal_reason"))
-        .and_then(|reason| ClaudeTerminalReason::from_str(reason).ok());
+    let terminal_reason = members.and_then(ClaudeTerminalReason::read);
     let intended_close = marks.is_intended_close.then_some(BoolLiteral);
     let interrupted = |trigger, outcome, is_daemon_interrupt_end| ClaudeTurnEnd {
         change: Some(RunStateReport::new(
@@ -193,29 +195,23 @@ pub(crate) fn compose_claude_turn_end(
     if marks.is_interrupted {
         return interrupted(None, TurnOutcome::Interrupted(None), true);
     }
-    if subtype == Some("error_max_turns") {
+    let unlisted = matches!(kind, ClaudeWireFrameKind::ResultUnlisted { .. });
+    if subtype == Some("error_max_turns")
+        || (unlisted && terminal_reason == Some(ClaudeTerminalReason::MaxTurns))
+    {
         return interrupted(
             Some(InterruptReason::StepLimit),
             TurnOutcome::Interrupted(Some(TurnEndCause::StepLimit)),
             false,
         );
     }
-    if subtype == Some("error_during_execution")
+    if (subtype == Some("error_during_execution") || unlisted)
         && marks.is_held_for_interrupt
         && terminal_reason.is_some_and(ClaudeTerminalReason::is_interrupt)
     {
         return interrupted(None, TurnOutcome::Interrupted(None), true);
     }
-    // A `result` of a subtype the census does not list, or of none, still ends its turn, as a
-    // failure with Claude Code's own words, so a turn's end never vanishes; the stream records
-    // the unlisted or missing subtype.
-    let unlisted_subtype = if let ClaudeWireFrameKind::ResultUnlisted { subtype } = kind {
-        Some(subtype.as_deref())
-    } else {
-        None
-    };
     let is_too_long = terminal_reason.is_some_and(ClaudeTerminalReason::is_too_long);
-    let has_declared_failure = is_declared_failure(frame);
     let (mut change, outcome, is_failed) = match marks.refusal {
         Some(refusal) => (
             RunStateReport {
@@ -225,7 +221,7 @@ pub(crate) fn compose_claude_turn_end(
             TurnOutcome::Failed(None),
             true,
         ),
-        None if unlisted_subtype.is_some() || has_declared_failure => {
+        None if !result_succeeded(frame, kind, terminal_reason) => {
             let cause = if is_too_long {
                 let returned_message_id = <ResultNaming as Lenient>::read(frame)
                     .ok()
@@ -244,18 +240,16 @@ pub(crate) fn compose_claude_turn_end(
             } else {
                 // Older builds can omit the reason. An explicit different reason or
                 // a turn-level budget or structured-output failure always takes precedence.
-                let has_request_failure = has_declared_failure
-                    && matches!(
-                        kind,
-                        ClaudeWireFrameKind::ResultSuccess
-                            | ClaudeWireFrameKind::ResultErrorDuringExecution
-                            | ClaudeWireFrameKind::ResultUnlisted { .. }
-                    )
-                    && (matches!(
-                        terminal_reason,
-                        Some(ClaudeTerminalReason::ApiError | ClaudeTerminalReason::ModelError)
-                    ) || (frame.get("terminal_reason").is_none()
-                        && unlisted_subtype.is_none()));
+                let has_request_failure = matches!(
+                    kind,
+                    ClaudeWireFrameKind::ResultSuccess
+                        | ClaudeWireFrameKind::ResultErrorDuringExecution
+                        | ClaudeWireFrameKind::ResultUnlisted { .. }
+                ) && (matches!(
+                    terminal_reason,
+                    Some(ClaudeTerminalReason::ApiError | ClaudeTerminalReason::ModelError)
+                ) || (frame.get("terminal_reason").is_none()
+                    && !unlisted));
                 (marks.has_final_retry && has_request_failure).then_some(
                     RunFailureCause::RetriesExhausted {
                         provider: crate::DESCRIPTOR.provider_id(),
@@ -263,14 +257,7 @@ pub(crate) fn compose_claude_turn_end(
                     },
                 )
             };
-            let words = describe_turn_failure(members);
-            let detail = bound_provider_words(&match unlisted_subtype.flatten() {
-                Some(named) if !words.is_empty() && words != named => {
-                    format!("{named}: {words}")
-                }
-                Some(named) => named.to_owned(),
-                None => words,
-            });
+            let detail = result_failure_detail(members, kind);
             (
                 RunStateReport {
                     failure_category: Some(RunFailureCategory::ProviderFailure),
@@ -381,6 +368,32 @@ impl ResultNaming {
 }
 
 impl ClaudeTerminalReason {
+    /// Read the reason from a result, ignoring additions to the provider vocabulary.
+    pub(crate) fn read(frame: &Map<String, Value>) -> Option<Self> {
+        Self::from_str(read_non_empty_string(frame, "terminal_reason")?).ok()
+    }
+
+    const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::ApiError
+                | Self::ModelError
+                | Self::ImageError
+                | Self::PromptTooLong
+                | Self::BlockingLimit
+                | Self::RapidRefillBreaker
+                | Self::MalformedToolUseExhausted
+                | Self::StructuredOutputRetryExhausted
+                | Self::ToolDeferredUnavailable
+                | Self::TurnSetupFailed
+                | Self::BudgetExhausted
+                | Self::FiveHourLineReached
+                | Self::MaxTurns
+                | Self::AbortedStreaming
+                | Self::AbortedTools
+        )
+    }
+
     /// A turn too long to fit even after compaction, which Claude Code keeps until it is cut.
     pub(crate) const fn is_too_long(self) -> bool {
         matches!(self, Self::PromptTooLong | Self::BlockingLimit)
@@ -400,13 +413,47 @@ fn read_result_naming(text: &str) -> Option<ResultNaming> {
         .flatten()
 }
 
-// The turn evidence's declared failure, or `is_error`: the refill breaker's `result` reads
-// `success` with `is_error`.
-fn is_declared_failure(frame: &Value) -> bool {
-    classify_claude_turn_evidence(frame)
-        .observations
-        .contains(&TurnEvidenceClass::DeclaredTurnFailure)
-        || frame.get("is_error").and_then(Value::as_bool) == Some(true)
+/// A known success can carry a refusal. A new result must explicitly report
+/// success, and neither can override a native error for this same turn.
+pub(crate) fn result_succeeded(
+    frame: &Value,
+    kind: &ClaudeWireFrameKind,
+    reason: Option<ClaudeTerminalReason>,
+) -> bool {
+    let error = frame.get("is_error").and_then(Value::as_bool);
+    let success = match kind {
+        ClaudeWireFrameKind::ResultSuccess => error != Some(true),
+        ClaudeWireFrameKind::ResultUnlisted {
+            subtype: Some(name),
+        } => {
+            !name.is_empty()
+                && name.trim() == name
+                && frame.get("type").and_then(Value::as_str) == Some("result")
+                && frame.get("subtype").and_then(Value::as_str) == Some(name.as_str())
+                && error == Some(false)
+        }
+        _ => false,
+    };
+    if !success
+        || classify_claude_turn_evidence(frame)
+            .observations
+            .contains(&TurnEvidenceClass::DeclaredTurnFailure)
+        || frame
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| {
+                errors
+                    .iter()
+                    .any(|entry| entry.as_str().is_some_and(|line| !line.trim().is_empty()))
+            })
+        || frame
+            .get("api_error_status")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| status >= 400)
+    {
+        return false;
+    }
+    !reason.is_some_and(ClaudeTerminalReason::is_failure)
 }
 
 fn failed_entry(
@@ -434,6 +481,24 @@ fn set_intended_close(entry: &mut RunStateEntry, intended: Option<True>) {
         | RunStateEntry::Pausing
         | RunStateEntry::Paused => {}
     }
+}
+
+/// Keep an unfamiliar error subtype alongside the provider's bounded failure text.
+pub(crate) fn result_failure_detail(
+    members: Option<&Map<String, Value>>,
+    kind: &ClaudeWireFrameKind,
+) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+    let words = describe_turn_failure(members);
+    if let ClaudeWireFrameKind::ResultUnlisted {
+        subtype: Some(name),
+    } = kind
+        && !name.trim().is_empty()
+        && !words.is_empty()
+        && words != *name
+    {
+        return read_provider_words(&format!("{name}: {words}"));
+    }
+    read_provider_words(&words)
 }
 
 /// Claude Code's own words for a failed turn, falling back to its reason or subtype.

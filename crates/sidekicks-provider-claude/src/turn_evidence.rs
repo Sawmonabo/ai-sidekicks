@@ -1,14 +1,10 @@
 //! What a Claude Code turn's settling `result` frame proves about how the turn ended.
 
-use std::str::FromStr;
-
 use serde_json::Value;
 use sidekicks_provider::turn_evidence::{
     TurnEvidenceClass, TurnEvidenceClassification, UNRECOGNIZED_TURN_EVIDENCE,
     observed_turn_evidence,
 };
-
-use crate::event_normalizer::{ClaudeWireFrameKind, compose_claude_wire_frame_kind};
 
 // The members that move together on a real turn and are all zero on an intercepted one.
 const CLAUDE_TURN_ACCOUNTING_MEMBERS: [&str; 3] =
@@ -21,17 +17,9 @@ pub(crate) fn classify_claude_turn_evidence(terminal_frame: &Value) -> TurnEvide
     let Some(frame) = terminal_frame.as_object() else {
         return UNRECOGNIZED_TURN_EVIDENCE;
     };
-    let frame_type = frame
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let Some(subtype) = frame.get("subtype").and_then(Value::as_str) else {
-        return UNRECOGNIZED_TURN_EVIDENCE;
-    };
-    // Only a `result` the census lists is read; one of an unlisted subtype proves nothing.
-    if !ClaudeWireFrameKind::from_str(&compose_claude_wire_frame_kind(frame_type, Some(subtype)))
-        .is_ok_and(|kind| kind.is_result())
-    {
+    // Accounting and native error subtypes still prove a turn when a newer
+    // provider adds another result. An intercepted command can have is_error.
+    if frame.get("type").and_then(Value::as_str) != Some("result") {
         return UNRECOGNIZED_TURN_EVIDENCE;
     }
 
@@ -53,7 +41,11 @@ pub(crate) fn classify_claude_turn_evidence(terminal_frame: &Value) -> TurnEvide
         observations.push(TurnEvidenceClass::ModelOutput);
     }
     // `success` is no declared failure: a zero-turn command reply wears it too.
-    if subtype.starts_with("error_") {
+    if frame
+        .get("subtype")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.starts_with("error_"))
+    {
         observations.push(TurnEvidenceClass::DeclaredTurnFailure);
     }
     observed_turn_evidence(&observations)

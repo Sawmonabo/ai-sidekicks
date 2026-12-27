@@ -429,8 +429,7 @@ impl ClaudeDeliveryStream {
                 None,
             )));
         }
-        let goal_ending =
-            self.classify_goal_turn_end(session, frame, kind, end.change.as_ref(), has_goal_record);
+        let goal_ending = self.classify_goal_turn_end(session, frame, &end, has_goal_record);
         self.deliver_goal_ending(session, goal_ending, "result")
             .await;
         let delivery = ClaudeTurnEndDelivery {

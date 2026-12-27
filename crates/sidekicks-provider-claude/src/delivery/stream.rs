@@ -10,7 +10,6 @@
 //! message published first.
 
 use std::error::Error;
-use std::str::FromStr;
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
@@ -34,7 +33,8 @@ use sidekicks_provider::thread_frame_router::ThreadFrameRoute;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
-use self::body::{ClaudeFrameBody, read_frame_members};
+use self::body::ClaudeFrameBody;
+pub(crate) use self::body::read_frame_members;
 use self::compaction::ClaudeCompactionFrame;
 use self::dependencies::ClaudeStreamDependencies;
 pub(crate) use self::session::CLAUDE_LOGIN_REFUSAL;
@@ -398,8 +398,7 @@ impl ClaudeDeliveryStream {
                 session,
                 &session.unlisted_result_reports,
                 frame_kind,
-                "a `result` of a subtype the census does not list, or of none, ends its turn as \
-                 a failure with Claude Code's own words",
+                "an unfamiliar result requires a subtype, is_error false and no native failure",
             );
         }
         if is_result
@@ -884,9 +883,7 @@ fn report_engine_failure(
 
 // Whether a `result` ended its turn because the conversation no longer fits the window.
 pub(super) fn is_too_long_for_window(members: &Map<String, Value>) -> bool {
-    read_non_empty_string(members, "terminal_reason")
-        .and_then(|reason| ClaudeTerminalReason::from_str(reason).ok())
-        .is_some_and(ClaudeTerminalReason::is_too_long)
+    ClaudeTerminalReason::read(members).is_some_and(ClaudeTerminalReason::is_too_long)
 }
 
 #[cfg(test)]

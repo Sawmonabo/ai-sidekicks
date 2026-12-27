@@ -22,7 +22,7 @@ pub(super) enum ClaudeFrameBody {
 }
 
 /// The members of the frame `text`; `None` when it is no JSON object.
-pub(super) fn read_frame_members(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn read_frame_members(text: &str) -> Option<Map<String, Value>> {
     let members: BTreeMap<String, Box<RawValue>> = serde_json::from_str(text).ok()?;
     Some(
         members
