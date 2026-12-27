@@ -111,6 +111,7 @@ export class Lanes {
   readonly #grants = new Map<number, number>();
   readonly #control: Bytes[] = [];
   #credit: number = INITIAL_LANE_CREDIT;
+  #partial = false;
   #highest = 0;
   #admitted = 0;
   #wake: PromiseWithResolvers<void> | undefined;
@@ -127,6 +128,15 @@ export class Lanes {
   public queue(body: Bytes): void {
     this.#control.push(body);
     this.#wake?.resolve();
+  }
+
+  /** Lane zero cannot switch requests in the middle of a framed message. */
+  public discardUnsent(): boolean {
+    if (this.#partial) return false;
+    this.#control.length = 0;
+    // A prior answer may still need control credit before the final reply.
+    for (const lane of this.#grants.keys()) if (lane !== 0) this.#grants.delete(lane);
+    return true;
   }
 
   public close(): void {
@@ -153,6 +163,7 @@ export class Lanes {
         const count = Math.min(this.#credit, MAX_CHUNK_BYTES, message.length);
         this.#credit -= count;
         const isEnd = count === message.length;
+        this.#partial = !isEnd;
         if (isEnd) this.#control.shift();
         else this.#control[0] = message.subarray(count);
         return {

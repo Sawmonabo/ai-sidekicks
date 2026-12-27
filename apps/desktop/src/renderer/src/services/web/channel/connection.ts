@@ -1,5 +1,9 @@
 import { ChannelError, type DeviceConnection, type LaneFrame } from "@ai-sidekicks/channel";
 import {
+  DEVICE_METHOD_DESCRIPTORS,
+  type DeviceStatementApplyRequest,
+} from "@ai-sidekicks/contracts/device";
+import {
   JSONRPC_VERSION,
   CANCEL_REQUEST_METHOD,
   MAX_CALLS_IN_FLIGHT,
@@ -23,7 +27,7 @@ import {
   validateSubscriptionEndParams,
   type SubscriptionId,
 } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
+import type { DeviceId, DeviceRevokedStatement } from "@ai-sidekicks/contracts/trust-statement";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
@@ -58,6 +62,7 @@ export class Connection implements DeviceConnection {
   readonly #initialId: number;
   #slots = 0;
   #forwarded = 0;
+  #revoking = false;
   public readonly subscribeDirect: DeviceConnection["subscribeDirect"];
   public readonly addCandidate: DeviceConnection["addCandidate"];
 
@@ -82,16 +87,8 @@ export class Connection implements DeviceConnection {
         onDisconnected();
         this.#lanes.close();
         this.#initialized.reject(new ChannelError());
-        for (const request of [...this.#waiting, ...this.#calls.values()]) {
-          request.release();
-          request.reject(new LostCall(request.sentAt));
-        }
-        this.#waiting.clear();
-        this.#calls.clear();
-        for (const stream of this.#streams.values())
-          stream.end({ reason: "failed", message: NOT_ANSWERING_MESSAGE });
-        this.#streams.clear();
-        this.#byLane.clear();
+        this.#failCalls();
+        this.#endStreams();
       },
       { once: true },
     );
@@ -125,6 +122,7 @@ export class Connection implements DeviceConnection {
 
   public receive(frame: LaneFrame, signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.#signal.aborted) throw new ChannelError();
+    if (this.#revoking && frame.lane !== 0) return Promise.resolve();
     const delivery = this.#lanes.receive(frame);
     if (delivery) {
       if (delivery.lane === 0) this.#answer(delivery);
@@ -134,6 +132,19 @@ export class Connection implements DeviceConnection {
       if (id) this.#finish(id, { reason: "failed", message: NOT_ANSWERING_MESSAGE });
     }
     return Promise.resolve();
+  }
+
+  /** Fence the application immediately. Only the final apply and its reply
+   * can use this writer until the owner closes the carrier. */
+  public revoke(statement: DeviceRevokedStatement): Promise<ServedDaemonCall<unknown>> | undefined {
+    if (!this.#lanes.discardUnsent()) return;
+    this.#failCalls();
+    const reply = this.call(DEVICE_METHOD_DESCRIPTORS["device.statement.apply"], {
+      statements: [statement],
+    } satisfies DeviceStatementApplyRequest);
+    this.#revoking = true;
+    this.#endStreams();
+    return reply;
   }
 
   public call<Value>(
@@ -201,6 +212,24 @@ export class Connection implements DeviceConnection {
     };
   }
 
+  #failCalls(): void {
+    for (const request of [...this.#waiting, ...this.#calls.values()]) {
+      request.release();
+      request.reject(new LostCall(request.sentAt));
+    }
+    this.#waiting.clear();
+    this.#calls.clear();
+    this.#forwarded = 0;
+    this.#slots = 0;
+  }
+
+  #endStreams(): void {
+    for (const stream of this.#streams.values())
+      stream.end({ reason: "failed", message: NOT_ANSWERING_MESSAGE });
+    this.#streams.clear();
+    this.#byLane.clear();
+  }
+
   #issue(
     descriptor: Pick<WindowMethodDescriptor, "method" | "takesCallSlot">,
     params: unknown,
@@ -209,7 +238,7 @@ export class Connection implements DeviceConnection {
     deadline?: number,
   ): Promise<ServedDaemonCall<unknown>> {
     return new Promise((resolve, reject) => {
-      if (this.#signal.aborted || !this.#protocol) throw new LostCall(undefined);
+      if (this.#signal.aborted || this.#revoking || !this.#protocol) throw new LostCall(undefined);
       signal?.throwIfAborted();
       const cancel = (): void => {
         // An opening already sent may be acknowledged while closing. Consume
@@ -307,6 +336,7 @@ export class Connection implements DeviceConnection {
       return;
     }
     const request = this.#calls.get(message.id);
+    if (!request && this.#revoking) return;
     if (!request) throw new ChannelError();
     const stream = request.stream;
     if (stream && "result" in message) {

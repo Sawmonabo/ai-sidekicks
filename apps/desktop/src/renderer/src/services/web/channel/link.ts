@@ -36,6 +36,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { ReopenBackoff } from "../../transport/reopen-backoff.js";
 import type { WebAccount } from "../account.js";
 import { relayDisplaced } from "../account/identity.js";
+import { SelfRevoked } from "../account/trust.js";
 import { digest, hex, utf8 } from "../encoding.js";
 import { Connection, LostCall } from "./connection.js";
 import { subscribeNetworkChange } from "./network.js";
@@ -123,7 +124,24 @@ export class MachineLink {
     if (this.#closed) return;
     this.#closed = true;
     this.#release();
-    this.#attempt?.abort();
+    const current = this.#current;
+    this.#current = undefined;
+    const attempt = this.#attempt;
+    const reason: unknown = this.#account.signal.reason;
+    const reply =
+      attempt && this.#state.remote?.state === "connected" && reason instanceof SelfRevoked
+        ? current?.revoke(reason.statement)
+        : undefined;
+    if (attempt && reply) {
+      // Closing the carrier cancels an outstanding apply at the machine.
+      // Give the existing writer one bounded attempt, independent of sign-out.
+      const deadline = this.#clock.scheduleTimeout(() => attempt.abort(), 1_000);
+      const stop = (): void => {
+        this.#clock.cancel(deadline);
+        attempt.abort();
+      };
+      void reply.then(stop, stop);
+    } else attempt?.abort();
     this.#publish("offline");
     this.#changes.clear();
   }
@@ -255,14 +273,16 @@ export class MachineLink {
     const { signal } = attempt;
     while (!signal.aborted) {
       const opening = new AbortController();
-      let authenticated = false;
+      let authenticated: ChannelLinks | undefined;
       const lifetime = AbortSignal.any([signal, opening.signal]);
       const endpoint: DeviceEndpoint = {
         links,
         key: this.#account.key,
-        current: (pin) => !signal.aborted && this.#account.current(pin),
+        current: (pin) =>
+          !signal.aborted && (this.#closed ? pin === authenticated : this.#account.current(pin)),
         open: (pin, linkSignal) => {
-          authenticated = true;
+          if (this.#closed) throw new ChannelError();
+          authenticated = pin;
           return this.#open(pin, linkSignal, attempt, opening);
         },
         reconnectRelay: (failure, backupSignal) => this.#restore(failure, backupSignal),
@@ -273,7 +293,7 @@ export class MachineLink {
         const socket = await this.#dial(lifetime);
         await runDeviceChannel(socket, endpoint, lifetime);
       } catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || this.#closed) return;
         if (
           terminal(error) &&
           !(
@@ -290,7 +310,7 @@ export class MachineLink {
       } finally {
         opening.abort();
       }
-      if (signal.aborted) return;
+      if (signal.aborted || this.#closed) return;
       this.#publish(navigator.onLine ? "unreachable" : "offline", true);
       this.#backoff.noteEnded(opened);
       await this.#wait(signal);
@@ -332,8 +352,10 @@ export class MachineLink {
   }
 
   async #dial(signal: AbortSignal): Promise<RelaySocket> {
+    if (this.#closed) throw new RelayError("closed");
     const requestedAt = performance.now();
     const answer = await this.#account.negotiate(this.#machineId, signal);
+    if (this.#closed) throw new RelayError("closed");
     const socket = await openRelay(this.#account.issuer, answer, requestedAt, signal);
     const zone = socket.webPortZone;
     if (zone !== undefined) {
@@ -372,7 +394,7 @@ export class MachineLink {
   /** The retained direct pipe still owns all work. Only the backup reconnects. */
   async #restore(failure: ChannelError, signal: AbortSignal): Promise<RelaySocket> {
     let error: unknown = failure;
-    while (!signal.aborted && !terminal(error)) {
+    while (!this.#closed && !signal.aborted && !terminal(error)) {
       await this.#wait(signal);
       signal.throwIfAborted();
       try {
@@ -486,7 +508,7 @@ export class MachineLink {
     const release = account.subscribe(() => {
       if (!applying && !signal.aborted)
         void advance().catch((error: unknown) => {
-          if (!signal.aborted) this.#park(error, attempt);
+          if (!this.#closed && !signal.aborted) this.#park(error, attempt);
         });
     });
     signal.addEventListener("abort", release, { once: true });

@@ -10,6 +10,7 @@ import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type {
   DeviceId,
   DeviceLinkedStatement,
+  DeviceRevokedStatement,
   IdentityPublicKey,
   MachineAddedStatement,
   PasskeyPublicKey,
@@ -35,6 +36,13 @@ export type Revocation = Extract<
 >;
 
 export class Unverified extends Error {}
+
+/** The sole statement a live channel may send while this sign-in ends. */
+export class SelfRevoked extends SignedOut {
+  constructor(readonly statement: DeviceRevokedStatement) {
+    super(true);
+  }
+}
 
 export class Trust {
   readonly machines: Map<MachineId, MachineAddedStatement>;
@@ -80,6 +88,17 @@ export class Trust {
     return start === undefined ? undefined : structuredClone(this.#statements.slice(start));
   }
 
+  /** Check the single final statement against this already pinned history.
+   * The live account never adopts the resulting revoked identity. */
+  async selfRevocation(statement: DeviceRevokedStatement, keys: BrowserKeys): Promise<SelfRevoked> {
+    try {
+      await this.extend([statement], keys, statement.previousHash);
+    } catch (error) {
+      if (error instanceof SelfRevoked) return error;
+    }
+    throw new Unverified();
+  }
+
   // Never publish a prefix of a rejected update. Verify the whole continuation,
   // including statements that landed after the stream's snapshot.
   async extend(
@@ -98,8 +117,22 @@ export class Trust {
       !own ||
       !sameKey(keys.identityKey, own.identityKey) ||
       keys.channelKey.publicKey !== own.channelKey.publicKey
-    )
-      throw new SignedOut(next.#revoked.has(keys.identityKey.publicKey));
+    ) {
+      const revoked = next.#revoked.has(keys.identityKey.publicKey);
+      // Only a removal signed by this active installation, directly extending
+      // its verified head. An issuer update can arrive before the POST reply.
+      const [first] = statements;
+      if (
+        revoked &&
+        first?.kind === "device.revoked" &&
+        first.deviceId === keys.deviceId &&
+        first.signatures.length === 1 &&
+        first.signatures[0].signer === "device" &&
+        first.signatures[0].deviceId === keys.deviceId
+      )
+        throw new SelfRevoked(first);
+      throw new SignedOut(revoked);
+    }
     return next;
   }
 

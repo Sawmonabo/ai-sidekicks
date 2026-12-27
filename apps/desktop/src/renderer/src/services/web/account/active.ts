@@ -8,6 +8,7 @@ import {
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { validateDevicePushKeyReadResponse } from "@ai-sidekicks/contracts/push";
 import { validateRelayNegotiationResponse } from "@ai-sidekicks/contracts/relay/negotiation";
+import type { TrustStatement } from "@ai-sidekicks/contracts/trust-statement";
 
 import { issuedAt } from "./keys.js";
 import { BrowserSettings } from "./settings.js";
@@ -17,7 +18,7 @@ import type { Identity } from "#renderer/store/persistence/web-account.js";
 import { Access, forget, remember, watchIdentity } from "./identity.js";
 import type { Link } from "./link.js";
 import { empty, Refused, SignedOut } from "./request.js";
-import { type Revocation, Trust, Unverified } from "./trust.js";
+import { type Revocation, SelfRevoked, Trust, Unverified } from "./trust.js";
 
 export interface SessionEvents {
   ready(account: WebAccount): void;
@@ -55,6 +56,7 @@ export function connect(
 
   let asOf = "";
   let updating = Promise.resolve();
+  let revoking: Promise<void> | undefined;
   let first = true;
 
   const account: WebAccount = {
@@ -76,11 +78,12 @@ export function connect(
           throw new Unverified();
         return trust;
       },
-      async (statement) => {
+      async (removal) => {
         // The tab holding a machine's channel may not be the one showing Devices.
+        if (removal instanceof SelfRevoked) return end(removal);
         bound.throwIfAborted();
-        removals.postMessage({ statements: [statement] });
-        await accept(statement);
+        removals.postMessage({ statements: [removal] });
+        await accept(removal);
       },
       () => account.snapshot().userHandle,
       bound,
@@ -183,10 +186,12 @@ export function connect(
     for (const listener of listeners) listener();
   }
 
-  async function end(reason: SignedOut) {
+  async function end(reason: SignedOut, announce = true) {
     if (ended.signal.aborted) return;
+    if (announce && reason instanceof SelfRevoked && !bound.aborted)
+      removals.postMessage({ statements: [reason.statement] });
     session.abort();
-    ended.abort();
+    ended.abort(reason);
     publish();
     let failed = false;
     try {
@@ -308,7 +313,11 @@ export function connect(
     }
     publish();
   }
-  const close = watchIdentity(deviceId, (reason) => void end(reason));
+  const close = watchIdentity(deviceId, (reason) => {
+    // The other tab can forget the identity while Web Crypto checks its signature.
+    if (revoking) void revoking.catch(() => end(reason));
+    else void end(reason);
+  });
   removals.onmessage = ({ data }: MessageEvent<unknown>) => {
     if (!validateDeviceStatementListResponse(data) || data.statements.length !== 1) return;
     const [statement] = data.statements;
@@ -326,6 +335,15 @@ export function connect(
       signer.deviceId !== deviceId
     )
       return;
+    if (statement.kind === "device.revoked" && statement.deviceId === deviceId) {
+      // Verify locally without waiting behind an issuer read or requesting
+      // a missing prefix using revoked credentials.
+      revoking ??= trust.selfRevocation(statement, keys).then((reason) => end(reason, false));
+      void revoking.catch(() => {
+        revoking = undefined;
+      });
+      return;
+    }
     void accept(statement).catch(() => {
       if (!bound.aborted) retry();
     });

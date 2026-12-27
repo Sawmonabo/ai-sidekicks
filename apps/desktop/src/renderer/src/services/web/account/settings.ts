@@ -17,7 +17,7 @@ import { sign, issuedAt } from "./keys.js";
 import { Invitation } from "./invitation.js";
 import { register } from "./passkey.js";
 import { empty, Expired, Refused } from "./request.js";
-import { type Revocation, type Trust, Unverified } from "./trust.js";
+import { type Revocation, type SelfRevoked, type Trust, Unverified } from "./trust.js";
 
 export type Selection = Exclude<
   ControlPlaneCallRequest,
@@ -30,7 +30,7 @@ export type SignStatement = <T extends Unsigned>(
 export class BrowserSettings {
   readonly #access: Access;
   readonly #current: () => Trust;
-  readonly #accepted: (statement: Revocation) => Promise<void>;
+  readonly #accepted: (removal: Revocation | SelfRevoked) => Promise<void>;
   readonly #keys: BrowserKeys;
   readonly #user: () => string;
   readonly #sign: SignStatement;
@@ -41,7 +41,7 @@ export class BrowserSettings {
     access: Access,
     keys: BrowserKeys,
     current: () => Trust,
-    accepted: (statement: Revocation) => Promise<void>,
+    accepted: (removal: Revocation | SelfRevoked) => Promise<void>,
     user: () => string,
     signal: AbortSignal,
   ) {
@@ -135,8 +135,13 @@ export class BrowserSettings {
           kind: "device.revoked",
           deviceId: choice.input.deviceId,
         });
+        // Prepare the last write before the issuer withdraws this sign-in.
+        const removal =
+          statement.deviceId === this.#keys.deviceId
+            ? await trust.selfRevocation(statement, this.#keys)
+            : statement;
         const result = await this.#access.call(choice.procedure, { statement }, empty);
-        await this.#accepted(statement);
+        await this.#accepted(removal);
         return result;
       }
       case "device.forget":
