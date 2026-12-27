@@ -75,6 +75,8 @@ struct SharedPort {
 }
 
 struct SharedPortList {
+    /// Invalidates queued edits when this registration is removed, even with no ports.
+    removed: CancellationToken,
     /// The shared ports, in the order they were added.
     ports: Vec<Arc<SharedPort>>,
     /// What the listening source last read, cleared when a new follow starts.
@@ -115,6 +117,7 @@ impl SharedPorts {
             listening_source,
             changes: tokio::sync::Mutex::new(()),
             list: Mutex::new(SharedPortList {
+                removed: CancellationToken::new(),
                 ports,
                 listening: PortListeningReadings::new(),
                 listed,
@@ -184,17 +187,18 @@ impl SharedPorts {
         Ok(())
     }
 
-    // A grant can end while an edit waits behind a removal. Check the connection's
-    // token inside the same lock without acquiring the account lock in reverse order.
+    // A local connection can outlive a registration. Check both lifetimes inside
+    // the change lock without acquiring the account lock in reverse order.
     async fn admit_change(
         &self,
         cancel: &CancellationToken,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, SharedPortChangeError> {
+        let removed = lock(&self.list).removed.clone();
         let held = cancel
             .run_until_cancelled(self.changes.lock())
             .await
             .ok_or(SharedPortChangeError::Canceled)?;
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || removed.is_cancelled() {
             return Err(SharedPortChangeError::Canceled);
         }
         Ok(held)
@@ -211,6 +215,8 @@ impl SharedPorts {
         self.writer.write(removal).await?;
         {
             let mut list = lock(&self.list);
+            list.removed.cancel();
+            list.removed = CancellationToken::new();
             if list.ports.is_empty() {
                 return Ok(());
             }
