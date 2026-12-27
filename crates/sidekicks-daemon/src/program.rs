@@ -126,6 +126,9 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
             daemon_pid,
         ] => run_shell_mode(mode, daemon_pid),
         [STDIO_SERVER_MODE] => run_stdio_server(),
+        [sidekicks_provider::driver::command_sandbox::stdio::PREFIX_TARGET] => {
+            sidekicks_provider::command::wrapper::run_protected_target()
+        }
         [sidekicks_provider::driver::command_sandbox::stdio::TERMINAL_MODE] => {
             sidekicks_shell::sandbox::run_sandbox_terminal()
         }

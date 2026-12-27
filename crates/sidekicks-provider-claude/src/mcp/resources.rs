@@ -95,10 +95,19 @@ impl ClaudeDriver {
             let (_, current) = grant
                 .filter(|(_, current)| current())
                 .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
-            Some(McpResourceProgram {
-                current,
-                sandbox: sandboxed.then(|| self.resource_sandbox(&live.spawn_bound_legs)),
-            })
+            let sandbox = if sandboxed {
+                let policy = self
+                    .resource_sandbox(&live)
+                    .await
+                    .map_err(|error| DriverError::Internal(error.into()))?;
+                if !current() {
+                    return Err(not_a_session_server(&server_name).into());
+                }
+                Some(policy)
+            } else {
+                None
+            };
+            Some(McpResourceProgram { current, sandbox })
         } else {
             None
         };

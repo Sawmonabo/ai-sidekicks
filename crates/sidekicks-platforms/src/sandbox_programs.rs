@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-pub use crate::linux::command_prefix::PrefixInput;
+pub use crate::linux::command_prefix::{PrefixInput, prefix_isolation, wait_for_prefix};
 use crate::{HeldFolder, Spawner};
 
 /// Creates an isolated entry inside the channel's held requests directory on the
@@ -29,6 +29,12 @@ pub fn install_command_prefix(
     }
 }
 
+/// A server prefix cannot be started on this host.
+#[cfg(not(target_os = "linux"))]
+pub fn wait_for_prefix(_: u32, _: &crate::PinnedProcess) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(not(target_os = "linux"))]
 /// No protected launch entry on this host. WSL uses the distribution's own entry.
 pub enum PrefixInput {}
@@ -45,13 +51,18 @@ impl PrefixInput {
         match *self {}
     }
 
-    /// Put the startup frame on an isolated helper's input stream.
-    pub fn send(&self, _: &mut impl io::Write) -> io::Result<()> {
+    /// No authenticated prefix input on this host.
+    pub fn inspect<T>(&self, _: fn(&[u8]) -> Option<T>) -> Option<(u32, T)> {
         match *self {}
     }
 
+    /// Put the startup frame on an isolated helper's input stream.
+    pub fn forward(self, _: &mut std::process::Command) -> io::Result<()> {
+        match self {}
+    }
+
     /// A protected input cannot reach this host.
-    pub fn receive(_: &mut impl io::Read) -> io::Result<Self> {
+    pub fn receive() -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -59,6 +70,23 @@ impl PrefixInput {
     pub fn environment(&self) -> std::iter::Empty<(&OsStr, &OsStr)> {
         match *self {}
     }
+}
+
+/// The process relationship the owning machine actually established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixIsolation {
+    /// The command runs under distinct user, PID and mount namespaces.
+    Isolated,
+    /// The original provider launched this party directly or through the system shell.
+    ProviderChild,
+    /// The isolation or the precise launch relationship could not be established.
+    Unknown,
+}
+
+#[cfg(not(target_os = "linux"))]
+/// No positive isolation or process-lineage proof on this host.
+pub fn prefix_isolation(_: &crate::PinnedProcess, _: &crate::PinnedProcess) -> PrefixIsolation {
+    PrefixIsolation::Unknown
 }
 
 /// Programs a command sandbox can use when absent from the person's search path.

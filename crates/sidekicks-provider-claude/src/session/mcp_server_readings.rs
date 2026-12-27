@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
@@ -56,6 +57,9 @@ pub(crate) struct ClaudeMcpServerReadings {
     // A status refresh alone cannot undo a switch that requires a new process.
     blocked_until_relaunch: BTreeSet<McpServerName>,
     programs: BTreeSet<String>,
+    // Only private copies inherit this launch policy. A settings refresh leaves
+    // the reported tools and binding lifetimes untouched.
+    resource_suspended: Arc<AtomicBool>,
     fronted: HashMap<McpServerName, McpServerReach>,
     installed: BTreeSet<String>,
     overrides: Option<McpToolOverrides>,
@@ -71,6 +75,17 @@ pub(crate) struct ClaudeMcpServerReadings {
     disabled_programs: HashMap<McpServerName, McpServerBindingRef>,
     reported_servers: Option<Vec<ReportedToolServer>>,
     is_ended: bool,
+}
+
+/// Only an acknowledged change may admit fresh resource readers. Earlier
+/// acknowledgements and abandoned sends cannot reopen a later change.
+pub(crate) struct ClaudeResourceChange(Arc<AtomicBool>);
+
+impl ClaudeResourceChange {
+    /// The process confirmed the settings for this permission turn.
+    pub(crate) fn resume(self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn excluded_program(name: &McpServerName) -> McpServerStatusEmission {
@@ -175,6 +190,14 @@ impl LiveClaudeSession {
         true
     }
 
+    /// Revoke outstanding resource launches before waiting for a permission
+    /// send, including when this process has no prefix channel.
+    pub(crate) fn invalidate_resource_programs(&self) -> ClaudeResourceChange {
+        let suspended = Arc::new(AtomicBool::new(true));
+        lock(&self.mcp_server_readings).resource_suspended = Arc::clone(&suspended);
+        ClaudeResourceChange(suspended)
+    }
+
     /// A config read cannot turn a remote connection into permission to launch a program.
     /// Retain the process, payer, level and declaration that actually reported this server.
     pub(crate) fn resource_program_grant(
@@ -197,10 +220,16 @@ impl LiveClaudeSession {
         let name = name.clone();
         let binding = binding.clone();
         let live = Arc::downgrade(self);
-        let lifetime = lock(&self.mcp_server_readings)
-            .lifetimes
-            .get(&name)?
-            .clone();
+        let (lifetime, policy) = {
+            let readings = lock(&self.mcp_server_readings);
+            if readings.resource_suspended.load(Ordering::Acquire) {
+                return None;
+            }
+            (
+                readings.lifetimes.get(&name)?.clone(),
+                Arc::clone(&readings.resource_suspended),
+            )
+        };
         let current = move || {
             let Some(live) = live.upgrade() else {
                 return false;
@@ -217,6 +246,7 @@ impl LiveClaudeSession {
             }
             let readings = lock(&live.mcp_server_readings);
             !readings.is_ended
+                && Arc::ptr_eq(&readings.resource_suspended, &policy)
                 && readings.programs.contains(name.as_str())
                 && !readings.excluded(&name, &live.launch_held)
                 && readings.native_reading(name.as_str())

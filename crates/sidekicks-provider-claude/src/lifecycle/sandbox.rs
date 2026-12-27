@@ -17,22 +17,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::platform::Arch;
-use sidekicks_platforms::{ChildTree, PathRules, PerSystem, RUNNING_ARCH, Spawner, command_shell};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_platforms::{
+    ChildTree, LoginEnvironment, PathRules, PerSystem, RUNNING_ARCH, Spawner, command_shell,
+};
+use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME, spawn_recorded_child,
 };
 use sidekicks_provider::driver::command_sandbox::stdio::{
-    SandboxPipes, StdioSandbox, TerminalSandbox,
+    SandboxPipes, StdioHelper, StdioSandbox, TerminalSandbox,
 };
 use sidekicks_provider::driver::command_sandbox::{
     BrokerOverlay, GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
     TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
 };
 use sidekicks_provider::driver::mcp_server::resources::McpProgramSandbox;
+use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_provider::spawn_environment::append_sandbox_programs;
-use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::data_folder::tools_folder;
-use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -42,12 +47,18 @@ use tokio::time::timeout;
 use super::ClaudeDriver;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::descriptor::DESCRIPTOR;
-use crate::session::rules::{CLAUDE_SHARED_SETTINGS_FILE, local_settings_path, settings_path};
+use crate::session::added_folders::ClaudeSandboxSource;
+use crate::session::permissions::{ClaudePermissionSendTurn, hold_claude_permission_sends};
 use crate::session::settings_file::{
     ClaudeSettingsFiles, find_claude_setting, read_claude_managed_settings,
     read_claude_settings_file, refuse_unread_settings,
 };
-use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::control::{POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE};
+
+mod filesystem;
+
+use filesystem::Filesystem;
 
 type SandboxError = Box<dyn Error + Send + Sync>;
 
@@ -74,27 +85,50 @@ impl Network {
             Some(folder) => read_claude_managed_settings(&folder).await,
             None => ClaudeSettingsFiles::default(),
         };
-        let managed_only = managed
-            .find(
-                &["sandbox", "network", "allowManagedDomainsOnly"],
-                Value::as_bool,
-            )
-            .is_some_and(|setting| setting.value);
         refuse_unread_settings(managed.failures)?;
         let user = read_claude_settings_file(settings_file).await?;
+        let sources: Vec<_> = managed
+            .files
+            .iter()
+            .map(|(_, settings)| ClaudeSandboxSource {
+                name: POLICY_SETTINGS_SOURCE,
+                settings,
+            })
+            .chain(user.iter().map(|settings| ClaudeSandboxSource {
+                name: USER_SETTINGS_SOURCE,
+                settings,
+            }))
+            .collect();
+        Ok(Self::from_sources(&sources)?)
+    }
+
+    fn from_sources(sources: &[ClaudeSandboxSource<'_>]) -> io::Result<Self> {
+        // A managed-only policy excludes the user's network grants, never
+        // their denials. The proxy enforces denials before broader grants.
+        let managed_only = managed_only(sources, "network", "allowManagedDomainsOnly")?;
         let domains = |name: &str| {
-            let mut domains = Vec::<String>::new();
-            for settings in managed.files.iter().map(|(_, settings)| settings).chain(
-                user.iter()
-                    .filter(|_| !managed_only || name == "deniedDomains"),
-            ) {
-                if let Some(values) = find_claude_setting(settings, &["sandbox", "network", name]) {
-                    domains.extend(serde_json::from_value::<Vec<String>>(values.clone())?);
+            let mut domains = Vec::new();
+            for source in sources {
+                if managed_only && source.name != POLICY_SETTINGS_SOURCE && name == "allowedDomains"
+                {
+                    continue;
+                }
+                if let Some(values) =
+                    find_claude_setting(source.settings, &["sandbox", "network", name])
+                {
+                    let entries = values.as_array().ok_or(io::ErrorKind::InvalidData)?;
+                    for entry in entries {
+                        let host = entry
+                            .as_str()
+                            .filter(|name| !name.is_empty() && !name.contains('\0'))
+                            .ok_or(io::ErrorKind::InvalidData)?;
+                        domains.push(host.to_owned());
+                    }
                 }
             }
             domains.sort();
             domains.dedup();
-            Ok::<_, serde_json::Error>(domains)
+            Ok::<_, io::Error>(domains)
         };
         Ok(Self {
             allowed_domains: domains("allowedDomains")?,
@@ -103,23 +137,50 @@ impl Network {
     }
 }
 
+fn managed_only(sources: &[ClaudeSandboxSource<'_>], section: &str, key: &str) -> io::Result<bool> {
+    let value = sources
+        .iter()
+        .rev()
+        .filter(|source| source.name == POLICY_SETTINGS_SOURCE)
+        .find_map(|source| find_claude_setting(source.settings, &["sandbox", section, key]));
+    match value {
+        Some(value) => value.as_bool().ok_or(io::ErrorKind::InvalidData.into()),
+        None => Ok(false),
+    }
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct SandboxPolicy {
     network: Network,
-    roots: Option<(PathBuf, PathBuf)>,
+    filesystem: Option<Filesystem>,
+}
+
+enum RuntimeProgram {
+    Local(Arc<PortRegistration<Arc<dyn BunProgram>>>),
+    Guest(Arc<dyn BunProgram>),
 }
 
 /// The live proxies owned by this driver.
 pub(super) struct Sandboxes {
+    program: RuntimeProgram,
+    environment: LoginEnvironment,
+    home: PathBuf,
+    tools: PathBuf,
+    spawner: Spawner,
     records: Arc<dyn DaemonChildRecords>,
     runtimes: Mutex<HashMap<SandboxPolicy, Weak<Runtime>>>,
 }
 
 impl Sandboxes {
     /// Uses the same child records as the driver's other processes.
-    pub(super) fn new(records: Arc<dyn DaemonChildRecords>) -> Self {
+    pub(super) fn new(services: &DriverServices) -> Self {
         Self {
-            records,
+            program: RuntimeProgram::Local(Arc::clone(&services.ports.bun_program)),
+            environment: services.base_environment.clone(),
+            home: services.home_folder.clone(),
+            tools: tools_folder(&services.data_folder),
+            spawner: services.spawner.clone(),
+            records: Arc::clone(&services.child_records),
             runtimes: Mutex::default(),
         }
     }
@@ -135,14 +196,43 @@ fn selected_shell(environment: &[(String, String)]) -> io::Result<PathBuf> {
 }
 
 impl ClaudeDriver {
-    /// A second server copy inherits the same root and credential exclusions as the live leg.
-    pub(crate) fn resource_sandbox(&self, legs: &ClaudeSpawnBoundLegs) -> McpProgramSandbox {
-        McpProgramSandbox {
-            working_folder: legs.working_directory.clone(),
-            guest_command: legs.guest.as_ref().and_then(|home| home.command.clone()),
+    /// Resolve the private copy under one permission turn, with the same
+    /// settings and service rules as a provider-launched server.
+    pub(crate) async fn resource_sandbox(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> io::Result<McpProgramSandbox> {
+        let turn = hold_claude_permission_sends(live.session_id).await;
+        Ok(McpProgramSandbox {
+            command: live
+                .current_program_settings(&turn, StdioHelper::Server)
+                .await?,
             records: Arc::clone(&self.sandbox.records),
-            deny_paths: legs.credential_deny_paths.clone(),
-        }
+        })
+    }
+}
+
+impl LiveClaudeSession {
+    /// Share the permission turn's settings read across a policy change and
+    /// any other consumers of this process's current sandbox.
+    pub(crate) async fn current_program_settings(
+        &self,
+        turn: &ClaudePermissionSendTurn,
+        helper: StdioHelper,
+    ) -> io::Result<StdioSandbox> {
+        let posture = lock(&self.settings)
+            .execution_posture
+            .clone()
+            .filter(|posture| posture.permission_level() == PermissionLevel::Sandboxed)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let legs = &self.spawn_bound_legs;
+        let flags = legs
+            .live_sandbox(&posture)
+            .await
+            .map_err(io::Error::other)?;
+        let settings = turn.settings(self).await.map_err(io::Error::other)?;
+        legs.server_sandbox(helper, &flags.filesystem)
+            .resolve(settings)
     }
 }
 
@@ -190,69 +280,46 @@ impl TerminalSandbox for ClaudeDriver {
 
 impl StepCommands for ClaudeDriver {
     fn command_shell(&self) -> io::Result<PathBuf> {
-        selected_shell(&self.sources.base_environment.snapshot())
+        self.sandbox.command_shell()
     }
 
     fn sandbox_command(
         &self,
         request: SandboxRequest,
     ) -> BoxFuture<'_, Result<SandboxCommand, SandboxError>> {
-        Box::pin(async move {
-            let program = self.sources.ports.bun_program.require_port()?;
-            self.sandbox
-                .wrap(
-                    request,
-                    self.sources.person_settings_file(None).await,
-                    self.sources.base_environment.snapshot(),
-                    self.sources.spawner.clone(),
-                    tools_folder(&self.sources.data_folder),
-                    program.as_ref(),
-                )
-                .await
-        })
+        self.sandbox.sandbox_command(request)
     }
-}
-
-struct GuestSteps {
-    services: GuestStepServices,
-    sandbox: Sandboxes,
 }
 
 /// Builds the command sandbox over the distribution's own settings and runtime.
 pub fn guest_steps(services: GuestStepServices) -> Arc<dyn StepCommands> {
-    Arc::new(GuestSteps {
-        sandbox: Sandboxes::new(Arc::clone(&services.records)),
-        services,
+    Arc::new(Sandboxes {
+        program: RuntimeProgram::Guest(services.bun),
+        environment: services.environment,
+        home: services.home_folder,
+        tools: tools_folder(&services.data_folder),
+        spawner: services.spawner,
+        records: services.records,
+        runtimes: Mutex::default(),
     })
 }
 
-impl StepCommands for GuestSteps {
+impl StepCommands for Sandboxes {
     fn command_shell(&self) -> io::Result<PathBuf> {
-        selected_shell(&self.services.environment.snapshot())
+        selected_shell(&self.environment.snapshot())
     }
 
     fn sandbox_command(
         &self,
         request: SandboxRequest,
     ) -> BoxFuture<'_, Result<SandboxCommand, SandboxError>> {
-        let services = &self.services;
         Box::pin(async move {
-            let environment = services.environment.snapshot();
-            let files = crate::mcp::config::ClaudePersonConfigFiles::resolve(
-                &environment,
-                &services.home_folder,
-            )
-            .await;
-            self.sandbox
-                .wrap(
-                    request,
-                    files.user_settings,
-                    environment,
-                    services.spawner.clone(),
-                    tools_folder(&services.data_folder),
-                    services.bun.as_ref(),
-                )
-                .await
+            let program = match &self.program {
+                RuntimeProgram::Local(port) => port.require_port()?,
+                RuntimeProgram::Guest(program) => program,
+            };
+            let environment = self.environment.snapshot();
+            self.wrap(request, environment, program.as_ref()).await
         })
     }
 }
@@ -261,26 +328,30 @@ impl Sandboxes {
     async fn wrap(
         &self,
         mut request: SandboxRequest,
-        settings_file: PathBuf,
         environment: Arc<[(String, String)]>,
-        spawner: Spawner,
-        tools: PathBuf,
-        program: &dyn sidekicks_provider::port::bun_program::BunProgram,
+        program: &dyn BunProgram,
     ) -> Result<SandboxCommand, SandboxError> {
+        let spawner = &self.spawner;
         let is_server = matches!(request.input, SandboxInput::Stdio { .. });
         if is_server {
             request.environment = sandbox_environment(&environment);
         }
         let folders = spawner.sandbox_program_folders(DESCRIPTOR.command_sandbox_programs);
         append_sandbox_programs(&mut request.environment, &folders, PathRules::NATIVE);
+        let (filesystem, network) = Filesystem::prepare(&mut request, self.tools.clone()).await?;
         let policy = SandboxPolicy {
-            network: Network::read(&settings_file).await?,
-            roots: USES_BROKER.then(|| {
-                (
-                    request.working_folder.clone(),
-                    request.temporary_folder.clone(),
-                )
-            }),
+            network: match network {
+                Some(network) => network,
+                None => {
+                    let files = crate::mcp::config::ClaudePersonConfigFiles::resolve(
+                        &environment,
+                        &self.home,
+                    )
+                    .await;
+                    Network::read(&files.user_settings).await?
+                }
+            },
+            filesystem: USES_BROKER.then(|| filesystem.clone()),
         };
         let mut runtimes = self.runtimes.lock().await;
         runtimes.retain(|_, runtime| runtime.strong_count() != 0);
@@ -306,7 +377,11 @@ impl Sandboxes {
         drop(runtimes);
         // An interrupted write would shut down the proxy other live servers still need.
         tokio::spawn(async move {
-            timeout(WRAP_TIMEOUT, runtime.wrap(&policy.network, request, tools)).await?
+            timeout(
+                WRAP_TIMEOUT,
+                runtime.wrap(&policy.network, request, filesystem),
+            )
+            .await?
         })
         .await?
     }
@@ -355,7 +430,7 @@ impl Runtime {
         self: Arc<Self>,
         network: &Network,
         request: SandboxRequest,
-        tools: PathBuf,
+        filesystem: Filesystem,
     ) -> Result<SandboxCommand, SandboxError> {
         let argv = request
             .argv
@@ -371,27 +446,10 @@ impl Runtime {
                 .collect::<Result<Vec<_>, _>>()?;
             Some(format!("exec {}", words.join(" ")))
         };
-        let mut deny_write = vec![tools];
-        let mut deny_read = Vec::new();
-        if let SandboxInput::Stdio { deny_paths, .. } = &request.input {
-            deny_read.extend(deny_paths.iter().map(|deny| &deny.path));
-            let root = &request.working_folder;
-            let git = root.join(GIT_ENTRY_NAME);
-            match tokio::fs::symlink_metadata(&git).await {
-                Ok(entry) if !entry.is_dir() => deny_write.push(git),
-                Ok(_) => deny_write.extend([git.join("hooks"), git.join("config")]),
-                Err(error) if is_missing_entry(&error) => {}
-                Err(error) => return Err(error.into()),
-            }
-            deny_write.extend([
-                settings_path(root, CLAUDE_SHARED_SETTINGS_FILE),
-                local_settings_path(root),
-            ]);
-        }
         let wrapped = self
             .ask(json!({
                 "network": network, "workingFolder": request.working_folder,
-                "denyRead": deny_read, "denyWrite": deny_write,
+                "paths": filesystem,
                 "temporaryFolder": request.temporary_folder, "command": line,
                 "broker": self.broker, "filter": self.filter,
             }))

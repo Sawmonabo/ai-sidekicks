@@ -20,26 +20,22 @@ const brokerCommand = [
 
 let initialized = false;
 
-async function wrap({
-  network,
-  workingFolder,
-  temporaryFolder,
-  denyRead,
-  denyWrite,
-  command,
-  broker,
-  filter,
-}) {
+async function wrap({ network, workingFolder, temporaryFolder, paths, command, broker, filter }) {
   process.env.CLAUDE_CODE_TMPDIR = temporaryFolder;
+  // Every path the service placed is one name, even when it contains
+  // pattern characters. Credential denials survive settings-based grants.
+  const literal = (path) => ({ path, literal: true });
+  const credentials = { files: paths.credentials.map((path) => ({ path, mode: "deny" })) };
   const filesystem = {
-    denyRead,
-    allowWrite: [workingFolder, temporaryFolder],
+    denyRead: paths.denyRead.map(literal),
+    allowRead: paths.allowRead.map(literal),
+    allowWrite: paths.allowWrite.map(literal),
     denyWrite: [
       "/tmp/claude",
       "/private/tmp/claude",
       "~/.npm/_logs",
       "~/.claude/debug",
-      ...denyWrite,
+      ...paths.denyWrite.map(literal),
     ],
   };
   if (!initialized) {
@@ -48,6 +44,7 @@ async function wrap({
     }
     await SandboxManager.initialize({
       network,
+      credentials: broker ? credentials : undefined,
       filesystem: broker ? filesystem : { allowWrite: [], denyRead: [], denyWrite: [] },
       windows: broker ? { srtWin: { path: broker } } : undefined,
     });
@@ -63,7 +60,7 @@ async function wrap({
     const { argv } = await SandboxManager.wrapWithSandboxArgv(
       broker ? brokerCommand : command,
       broker ? { exe: process.execPath, args: ["--no-env-file", "--no-install", "-e"] } : undefined,
-      broker ? undefined : { filesystem },
+      broker ? undefined : { filesystem, credentials },
       undefined,
       workingFolder,
     );

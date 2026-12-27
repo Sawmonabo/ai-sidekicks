@@ -111,7 +111,8 @@ pub fn protect_command_party(_monitor: Option<&OsStr>) -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces this process with `program`, passing `arguments` including its argument zero, `secret`
+/// Replaces this process with its current image, using `program` where a pathname is
+/// required. Passes `arguments` including its argument zero, with `secret`
 /// waiting for it on a pipe whose descriptor `secret_variable` names in its environment, so the
 /// secret shows in no argument and no environment another process reads. Returns only on failure,
 /// with the pipe's or the exec's error.
@@ -123,7 +124,16 @@ pub fn restart_with_secret(
     _monitor: Option<&OsStr>,
     _report_exit_early: bool,
 ) -> io::Error {
-    let mut command = Command::new(program);
+    // A concurrent replacement of the installed executable must not redirect the
+    // party's restart to a different image after its private inputs were inherited.
+    let mut command = Command::new(
+        crate::PerSystem {
+            linux: Path::new("/proc/self/exe"),
+            macos: program,
+            windows: program,
+        }
+        .native(),
+    );
     if let Some((name, words)) = arguments.split_first() {
         command.arg0(name).args(words);
     }

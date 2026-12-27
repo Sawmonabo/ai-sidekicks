@@ -84,6 +84,7 @@ fn ask_daemon(process_arguments: &[OsString]) -> io::Result<Option<String>> {
             }
             Some(DaemonRequest::Acknowledged {}) => deadline = None,
             Some(DaemonRequest::Stop {}) => return Ok(None),
+            Some(DaemonRequest::Prefix { .. }) => return Ok(None),
             Some(DaemonRequest::Go { .. }) => {}
             None => {
                 return Err(io::Error::new(

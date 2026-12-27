@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -100,6 +101,10 @@ static char *field(char **next, char *end) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    // The kernel can attribute a write to the sender only if credentials
+    // were requested in time. The wrapper requires proof on the bytes it sees.
+    int enable = 1;
+    (void)setsockopt(STDIN_FILENO, SOL_SOCKET, SO_PASSCRED, &enable, sizeof enable);
     if (argc != 2 || prctl(PR_SET_DUMPABLE, 0L) || getuid() != geteuid() || getgid() != getegid())
         refuse();
     preserve(argc, argv, envp);

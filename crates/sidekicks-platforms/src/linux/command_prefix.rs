@@ -2,17 +2,30 @@
 //! The static entry owns the binary layout. No dynamic program inherits entry settings.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSliceMut, Read, Write};
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+use nix::sys::socket::{
+    ControlMessageOwned, MsgFlags, SockType, UnixCredentials, getsockopt, recvmsg, sockopt,
+};
+use nix::unistd::getuid;
+use rustix::io::ioctl_fionread;
 use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox};
 
+use crate::linux::caller_process::{read_parent_id, socket_peer};
 use crate::linux::sandbox_programs::command_prefix;
+use crate::linux::shell_start_confirmation::check_confirming_writer;
 use crate::posix::secret_pipe::inherited_file;
-use crate::{HeldFolder, RegularFileChange, ReplacementMode};
+use crate::posix::shell_start_confirmation::WriterCheck;
+use crate::sandbox_programs::PrefixIsolation;
+use crate::{HeldFolder, PinnedProcess, RegularFileChange, ReplacementMode, pin_running_process};
 
 const INPUT_LIMIT: usize = 2 * 1024 * 1024;
 const INPUT: i32 = 3;
@@ -106,15 +119,95 @@ impl PrefixInput {
         Self::parse(bytes)
     }
 
+    /// Inspect a bounded envelope from a single sender without consuming input. The
+    /// sender must match the socket creator here and the provider pin at admission.
+    pub fn inspect<T>(&self, parse: fn(&[u8]) -> Option<T>) -> Option<(u32, T)> {
+        let input = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+        if getsockopt(&input, sockopt::SockType).ok()? != SockType::Stream
+            || !getsockopt(&input, sockopt::PassCred).ok()?
+            || !input.local_addr().ok()?.is_unnamed()
+        {
+            return None;
+        }
+        let creator = socket_peer(&input).ok()??;
+        check_confirming_writer(&input, creator.id(), WriterCheck::Daemon).ok()?;
+        let mut poll = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the descriptor is held for the complete call and poll is writable.
+        if unsafe { libc::poll(&raw mut poll, 1, 200) } != 1 {
+            return None;
+        }
+        let mut envelope = SecretBox::new(vec![0_u8; 128 * 1024 + 1].into_boxed_slice());
+        let bytes = envelope.expose_secret_mut();
+        // Linux stops a credentialled stream read at a sender change. Require all
+        // queued bytes in that one read. Data queued before SO_PASSCRED may have
+        // no writer PID, even when the socket itself has a known creator.
+        let read = {
+            let mut messages = nix::cmsg_space!(UnixCredentials);
+            let mut buffer = [IoSliceMut::new(bytes)];
+            let peek = recvmsg::<()>(
+                input.as_raw_fd(),
+                &mut buffer,
+                Some(&mut messages),
+                MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_PEEK | MsgFlags::MSG_CMSG_CLOEXEC,
+            )
+            .ok()?;
+            let mut headers = peek.cmsgs().ok()?;
+            let ControlMessageOwned::ScmCredentials(writer) = headers.next()? else {
+                return None;
+            };
+            if headers.next().is_some()
+                || writer.uid() != getuid().as_raw()
+                || u32::try_from(writer.pid()).ok()? != creator.id()
+                || peek
+                    .flags
+                    .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
+                || peek.bytes as u64 != ioctl_fionread(&input).ok()?
+            {
+                return None;
+            }
+            peek.bytes
+        };
+        if read == 0 || read == bytes.len() || !creator.holds_id().ok()? {
+            return None;
+        }
+        Some((creator.id(), parse(&bytes[..read])?))
+    }
+
     /// Put the complete private startup frame on the isolated helper's input stream.
-    pub fn send(&self, target: &mut impl Write) -> io::Result<()> {
+    fn send(&self, target: &mut impl Write) -> io::Result<()> {
         let bytes = self.bytes.expose_secret();
         target.write_all(&(bytes.len() as u32).to_ne_bytes())?;
         target.write_all(bytes)
     }
 
-    /// Consume just the startup frame. The helper can then give stdin to its target.
-    pub fn receive(source: &mut impl Read) -> io::Result<Self> {
+    /// Keep the wrapper between the launcher and provider. Give the sandbox no inherited
+    /// entry environment. The original tool stream follows one complete startup frame.
+    pub fn forward(self, command: &mut Command) -> io::Result<()> {
+        let (input, mut writer) = io::pipe()?;
+        let parent = std::process::id();
+        command.stdin(input);
+        // SAFETY: arm_parent_death is async-signal-safe, uses no locks and allocates nothing.
+        unsafe {
+            command.pre_exec(move || crate::posix::shell_start::arm_parent_death(parent));
+        }
+        std::thread::Builder::new().spawn(move || {
+            if self.send(&mut writer).is_ok() {
+                drop(self);
+                // A closed reader or an aborted write closes the stream to the child.
+                let _ = io::copy(&mut io::stdin().lock(), &mut writer);
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Consume just the startup frame. An unbuffered duplicate ensures no protocol bytes
+    /// following it are lost when the final target replaces the helper.
+    pub fn receive() -> io::Result<Self> {
+        let mut source = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let mut header = [0; HEADER];
         source.read_exact(&mut header)?;
         let length = u32::from_ne_bytes(header) as usize;
@@ -173,4 +266,76 @@ impl PrefixInput {
             )
         })
     }
+}
+
+/// Wait for the unreaped child while the process owning its sandbox lease is
+/// alive. False means the owner died. Both events use the original descriptors,
+/// including if an idle server never reads stdin.
+pub fn wait_for_prefix(child: u32, owner: &PinnedProcess) -> io::Result<bool> {
+    let child = crate::pin_child_process(child)?;
+    let mut descriptors = [&child, owner].map(|process| libc::pollfd {
+        fd: process.descriptor.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: both process pins outlive the wait and the array is writable.
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+        if ready > 0 {
+            return Ok(descriptors[1].revents == 0 && descriptors[0].revents & libc::POLLIN != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Check the host's view of an admitted descendant. A partially observed namespace
+/// change is insufficient. Direct launch evidence also needs separate input proof.
+pub fn prefix_isolation(child: &PinnedProcess, provider: &PinnedProcess) -> PrefixIsolation {
+    inspect_lineage(child, provider).unwrap_or(PrefixIsolation::Unknown)
+}
+
+fn inspect_lineage(child: &PinnedProcess, provider: &PinnedProcess) -> io::Result<PrefixIsolation> {
+    let namespace = |process: &PinnedProcess, kind: &str| -> io::Result<_> {
+        let info = std::fs::metadata(format!("/proc/{}/ns/{kind}", process.id()))?;
+        Ok((info.dev(), info.ino()))
+    };
+    let mut changes = 0;
+    for kind in ["user", "pid", "mnt"] {
+        if namespace(provider, kind)? != namespace(child, kind)? {
+            changes += 1;
+        }
+    }
+    let origin = match changes {
+        3 => PrefixIsolation::Isolated,
+        0 if is_direct_child(child, provider)? => PrefixIsolation::ProviderChild,
+        _ => PrefixIsolation::Unknown,
+    };
+    if child.holds_id()? && provider.holds_id()? {
+        Ok(origin)
+    } else {
+        Ok(PrefixIsolation::Unknown)
+    }
+}
+
+fn is_direct_child(child: &PinnedProcess, provider: &PinnedProcess) -> io::Result<bool> {
+    let Some(parent) = read_parent_id(child)? else {
+        return Ok(false);
+    };
+    if parent == provider.id() {
+        return Ok(true);
+    }
+    let Some(shell) = pin_running_process(parent)? else {
+        return Ok(false);
+    };
+    let running = std::fs::metadata(format!("/proc/{parent}/exe"))?;
+    let system = std::fs::metadata("/bin/sh")?;
+    Ok(
+        (running.dev(), running.ino()) == (system.dev(), system.ino())
+            && read_parent_id(&shell)? == Some(provider.id())
+            && read_parent_id(child)? == Some(parent)
+            && shell.holds_id()?,
+    )
 }

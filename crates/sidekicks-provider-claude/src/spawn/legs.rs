@@ -293,10 +293,12 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         credential_deny_paths: guest.map_or(credential_policy.deny_paths, |guest| {
             guest.deny_paths.clone()
         }),
-        tools_folder: tools_folder(guest.map_or_else(
-            || Path::new(&*services.data_folder),
-            |home| home.data.as_path(),
-        )),
+        tools_folder: match guest {
+            Some(home) => PathRules::NATIVE
+                .posix_form(&tools_folder(&home.data))
+                .into(),
+            None => tools_folder(Path::new(&*services.data_folder)),
+        },
         memory_folders: compose_claude_memory_folders(
             Path::new(&context.account_folders.config_folder),
             Path::new(&*services.data_folder),

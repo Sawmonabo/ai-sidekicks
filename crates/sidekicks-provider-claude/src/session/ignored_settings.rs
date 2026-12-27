@@ -305,12 +305,13 @@ impl ClaudeIgnoredSettings {
         let read = watch
             .as_ref()
             .and_then(|_| live.inspector_reads.invalidate_memory(live));
+        let programs = Some((live.invalidate_resource_programs(), live.suspend_programs()));
         let ignored = Arc::clone(self);
         let live = Arc::clone(live);
         let start = start.clone();
         async move {
             let turn = hold_claude_permission_sends(session_id).await;
-            start.follow_settings_change(&live, &turn).await;
+            start.follow_settings_change(&live, &turn, programs).await;
             drop(turn);
             let mcp = Arc::clone(&live);
             tokio::spawn(async move { mcp.refresh_mcp_settings().await });

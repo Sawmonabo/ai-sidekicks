@@ -307,6 +307,8 @@ pub struct ShellPrefixCommand {
     /// The command an agent ran that `line` runs, as the line runs it; `None` for a line that is no
     /// agent's command, which the wrapper runs as it is at once.
     pub read_agent_command: fn(&str) -> Option<String>,
+    /// Read only a reported session and event from a complete provider hook envelope.
+    pub read_prefix_hook: fn(&[u8]) -> Option<(String, String)>,
 }
 
 /// The forms of a provider's own command that start work outside the session that runs them:

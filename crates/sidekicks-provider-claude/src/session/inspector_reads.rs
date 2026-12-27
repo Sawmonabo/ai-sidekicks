@@ -513,6 +513,12 @@ impl ClaudeInspectorReads {
                     .await
                     {
                         Some(listing) => {
+                            if let Some(channel) = &legs.command_channel
+                                && let SessionHookListResponse::ByEvent { hooks, .. } =
+                                    &listing.response
+                            {
+                                channel.note_hooks(live.channel.as_ref(), hooks);
+                            }
                             for unread in &listing.unread {
                                 record_unheard_claude_failure(
                                     DriverDiagnosticKind::ProcessReportFailed,

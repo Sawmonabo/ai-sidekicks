@@ -692,7 +692,11 @@ pub(crate) fn compose_claude_sandbox_settings(
                 .chain(write_denials.iter().map(|folder| folder_text(folder)))
                 .chain(
                     git.into_iter()
-                        .flat_map(ProtectedGitNames::protected_paths)
+                        .flat_map(|git| {
+                            let pointer =
+                                git.worktree_record.as_ref().map(|_| git.pointer.as_path());
+                            git.protected_paths().chain(pointer)
+                        })
                         .map(sidekicks_platforms::wsl::process_path),
                 )
                 .collect(),

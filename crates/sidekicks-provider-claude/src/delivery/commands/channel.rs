@@ -7,17 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::SessionProviderEventHook;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{PinnedProcess, Spawner};
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
+use sidekicks_provider::command::channel::prefix::{
+    Decision, GuestLaunch, Origin, PrefixPolicy, ProgramChange, Programs,
+};
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
 use sidekicks_provider::command::channel::{CommandChannel, command_channel_root};
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::command::wrapper::COMMAND_PROVIDER_VARIABLE;
+use sidekicks_provider::driver::command_sandbox::StepCommands;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -28,6 +33,8 @@ use crate::DESCRIPTOR;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::run::routes::ClaudeBoundRun;
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::control::{ClaudeFlagSettings, ClaudeSandboxSend};
 
 type Distribution<'a> = Option<(&'a Spawner, &'a GuestHome)>;
 
@@ -53,6 +60,7 @@ pub(crate) struct ClaudeCommandChannels {
     /// The running commands every channel's records reach, which find a command's wrapper.
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
     line_capture: LineCapture,
+    sandbox: Option<Arc<dyn StepCommands>>,
     sessions: Mutex<HashMap<SessionId, Arc<ClaudeCommandChannel>>>,
     // Each session's channels apart from its own, while their callers hold them.
     apart: Mutex<HashMap<SessionId, Vec<Weak<ClaudeCommandChannel>>>>,
@@ -85,6 +93,7 @@ impl ClaudeCommandChannels {
             caller_processes: Arc::clone(&self.caller_processes),
             input_waits: Arc::clone(&self.input_waits),
             command_output: Arc::clone(&self.command_output),
+            sandbox: self.sandbox.clone(),
             line_capture,
             sessions: Mutex::default(),
             apart: Mutex::default(),
@@ -99,6 +108,7 @@ impl ClaudeCommandChannels {
         caller_processes: Arc<dyn CallerProcessReader>,
         input_waits: Arc<dyn InputWaitReader>,
         command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
+        sandbox: Option<Arc<dyn StepCommands>>,
         line_capture: LineCapture,
     ) -> Self {
         Self {
@@ -107,6 +117,7 @@ impl ClaudeCommandChannels {
             caller_processes,
             input_waits,
             command_output,
+            sandbox,
             line_capture,
             sessions: Mutex::default(),
             apart: Mutex::default(),
@@ -219,7 +230,14 @@ impl ClaudeCommandChannels {
         };
         let name = mint_uuid_v7();
         let (channel, watch) = if let Some((spawner, guest)) = distribution {
-            CommandEndpoint::open_guest(spawner, &guest.place, session_id, name, None).await?
+            CommandEndpoint::open_guest(
+                spawner,
+                &guest.place,
+                session_id,
+                name,
+                GuestLaunch::Prefix(DESCRIPTOR.provider_id()),
+            )
+            .await?
         } else {
             let folder = self
                 .root
@@ -231,7 +249,13 @@ impl ClaudeCommandChannels {
             // The open makes its folders, a blocking call.
             let channel = Arc::new(
                 tokio::task::spawn_blocking(move || {
-                    CommandChannel::open(folder, caller_processes, &wrapper, &askpass)
+                    CommandChannel::open_prefix(
+                        folder,
+                        caller_processes,
+                        &wrapper,
+                        &askpass,
+                        &DESCRIPTOR.provider_id(),
+                    )
                 })
                 .await
                 .map_err(io::Error::other)??,
@@ -299,6 +323,7 @@ impl ClaudeCommandChannels {
         Ok(Arc::new(ClaudeCommandChannel {
             session_id,
             channel: channel.clone(),
+            sandbox: self.sandbox.clone(),
             environment,
             apart_run,
             sets,
@@ -328,6 +353,7 @@ impl ClaudeCommandChannels {
 pub(crate) struct ClaudeCommandChannel {
     session_id: SessionId,
     channel: CommandEndpoint,
+    sandbox: Option<Arc<dyn StepCommands>>,
     environment: Vec<(&'static str, String)>,
     apart_run: Option<ClaudeApartRunCommands>,
     sets: Arc<RunningCommandSets>,
@@ -366,6 +392,75 @@ impl ClaudeCommandChannel {
     /// The folder of the daemon's requests to its parties, which the sandbox keeps read-only.
     pub(crate) fn requests_folder(&self) -> PathBuf {
         self.channel.requests_folder()
+    }
+
+    /// The exact static program this owner installed, in its own spelling.
+    pub(crate) fn protected_program(&self) -> Option<&str> {
+        self.channel.protected_program()?.to_str()
+    }
+
+    /// Only the settings actually sent at launch may arm a protected prefix.
+    pub(crate) fn prefix_policy(
+        &self,
+        selected: Option<&str>,
+        session: &str,
+        permissions: &ClaudeFlagSettings,
+    ) -> io::Result<Option<Arc<dyn PrefixPolicy>>> {
+        if self
+            .protected_program()
+            .is_none_or(|path| selected != Some(path))
+        {
+            return Ok(None);
+        }
+        let Some(ClaudeSandboxSend::On(_)) = &permissions.sandbox else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
+        let driver = self.sandbox.clone().ok_or(io::ErrorKind::NotConnected)?;
+        Ok(Some(Arc::new(LaunchPolicy {
+            session: session.to_owned(),
+            driver,
+            programs: Programs::default(),
+            hooks: OnceLock::new(),
+        })))
+    }
+
+    /// Bind only prefix decisions during a fork. Until adoption, ordinary command
+    /// traffic continues to belong to the predecessor.
+    pub(crate) async fn prepare_prefix(
+        &self,
+        process: &dyn ClaudeProcessChannel,
+        policy: Arc<dyn PrefixPolicy>,
+    ) -> io::Result<()> {
+        if let Some(pin) = process.pinned_process() {
+            self.channel.prepare_prefix(pin, policy);
+        } else if let Some(key) = process.guest_key() {
+            self.channel.prepare_guest_prefix(key, policy).await?;
+        } else {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.start_following();
+        Ok(())
+    }
+
+    /// Withdraw only this process's outstanding server grants before a settings change.
+    pub(crate) fn suspend_programs(
+        &self,
+        process: &dyn ClaudeProcessChannel,
+    ) -> Option<ProgramChange> {
+        self.channel
+            .suspend_programs(process.pinned_process(), process.guest_key())
+    }
+
+    /// Match the existing hook read to its launch pin without sending a second control.
+    pub(crate) fn note_hooks(
+        &self,
+        process: &dyn ClaudeProcessChannel,
+        hooks: &[SessionProviderEventHook],
+    ) {
+        if self.protected_program().is_some() {
+            self.channel
+                .note_prefix_hooks(process.pinned_process(), process.guest_key(), hooks);
+        }
     }
 
     /// Binds the channel to the pinned provider process and follows its records into
@@ -452,4 +547,54 @@ fn environment_text(value: OsString) -> io::Result<String> {
             format!("the path {} is no text", value.to_string_lossy()),
         )
     })
+}
+
+struct LaunchPolicy {
+    session: String,
+    driver: Arc<dyn StepCommands>,
+    programs: Programs,
+    hooks: OnceLock<Vec<(String, [u8; 32])>>,
+}
+
+impl PrefixPolicy for LaunchPolicy {
+    fn decide(&self, origin: Origin) -> Decision {
+        match origin {
+            Origin::Isolated => return Decision::Native,
+            Origin::ProviderInput(input) => {
+                if input.session == self.session
+                    && self.hooks.get().is_none_or(|hooks| {
+                        hooks
+                            .iter()
+                            .any(|(event, line)| event == &input.event && line == &input.line)
+                    })
+                {
+                    return Decision::Hook;
+                }
+            }
+            Origin::Other => {}
+        }
+        Decision::Protect {
+            provider: DESCRIPTOR.provider_id(),
+            driver: Arc::clone(&self.driver),
+        }
+    }
+
+    fn programs(&self) -> &Programs {
+        &self.programs
+    }
+
+    fn note_hooks(&self, hooks: &[SessionProviderEventHook]) {
+        self.hooks.get_or_init(|| {
+            hooks
+                .iter()
+                .filter(|row| !row.disabled && row.hook_type.as_str() == "command")
+                .map(|row| {
+                    (
+                        row.event.as_str().to_owned(),
+                        *blake3::hash(row.command_text.as_str().as_bytes()).as_bytes(),
+                    )
+                })
+                .collect()
+        });
+    }
 }

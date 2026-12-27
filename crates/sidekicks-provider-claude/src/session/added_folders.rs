@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::controls::events::{
     SessionAddedFolder, SessionAddedFolderReach, SessionAddedFoldersChangedPayload,
@@ -73,8 +73,8 @@ pub(crate) enum ClaudeAddedFoldersError {
 pub(crate) struct ClaudeAddedFolder {
     /// The folder as written, with its list's reach.
     pub(crate) folder: SessionAddedFolder,
-    // The place it names; `None` where the daemon cannot place it.
-    place: Option<PathBuf>,
+    /// The place it names, absent where the daemon cannot place it.
+    pub(crate) place: Option<PathBuf>,
     // The settings source that lists it.
     source: &'static str,
 }
@@ -105,22 +105,26 @@ pub(crate) struct ClaudeAddedFolderReports {
     shown: Mutex<HashMap<SessionId, Vec<SessionAddedFolder>>>,
 }
 
-/// Reads the folders `reply` says the person's own settings add beyond the working folders of
-/// `places`, each as written: once for each place a placed entry names and once for each spelling
-/// of an unplaced one, never a placed and an unplaced entry as one, at the wider reach where both
-/// lists name it. Fails as the reply's sources,
-/// or a list in the person's or the administrator's, are not in the shape Claude Code writes.
-pub(crate) fn read_claude_added_folders(
+/// One of the two sources that can extend a command's sandbox independently
+/// of the repository. The provider reports each source in its own spelling.
+pub(crate) struct ClaudeSandboxSource<'a> {
+    /// The user's or administrator's source.
+    pub(crate) name: &'static str,
+    /// Settings for this source alone.
+    pub(crate) settings: &'a Map<String, Value>,
+}
+
+/// Reads only the user's and administrator's settings from the live reply.
+pub(crate) fn claude_sandbox_sources(
     reply: &ClaudeSettingsReply,
-    places: &ClaudeAddedFolderPlaces<'_>,
-) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
+) -> Result<Vec<ClaudeSandboxSource<'_>>, ClaudeAddedFoldersError> {
     let unreadable = |what| ClaudeAddedFoldersError::Unreadable { what };
     let sources = reply
         .sources
         .as_ref()
         .and_then(Value::as_array)
         .ok_or(unreadable("its sources"))?;
-    let mut folders: Vec<ClaudeAddedFolder> = Vec::new();
+    let mut trusted = Vec::new();
     for source in sources {
         let name = source
             .get("source")
@@ -135,6 +139,35 @@ pub(crate) fn read_claude_added_folders(
             .get("settings")
             .and_then(Value::as_object)
             .ok_or(unreadable("a source's settings"))?;
+        trusted.push(ClaudeSandboxSource {
+            name: source_name,
+            settings,
+        });
+    }
+    Ok(trusted)
+}
+
+/// Reads the folders `reply` says the person's own settings add beyond the working folders of
+/// `places`, each as written: once for each place a placed entry names and once for each spelling
+/// of an unplaced one, never a placed and an unplaced entry as one, at the wider reach where both
+/// lists name it. Fails as the reply's sources,
+/// or a list in the person's or the administrator's, are not in the shape Claude Code writes.
+pub(crate) fn read_claude_added_folders(
+    reply: &ClaudeSettingsReply,
+    places: &ClaudeAddedFolderPlaces<'_>,
+) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
+    placed_claude_folders(claude_sandbox_sources(reply)?, places)
+}
+
+/// Applies the same placement rules when a command needs both the folders and
+/// the remaining sandbox settings from a single provider reading.
+pub(crate) fn placed_claude_folders(
+    sources: Vec<ClaudeSandboxSource<'_>>,
+    places: &ClaudeAddedFolderPlaces<'_>,
+) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
+    let unreadable = |what| ClaudeAddedFoldersError::Unreadable { what };
+    let mut folders: Vec<ClaudeAddedFolder> = Vec::new();
+    for ClaudeSandboxSource { name, settings } in sources {
         for (key_path, reach) in ADDED_FOLDER_LISTS {
             let Some(list) = find_claude_setting(settings, key_path) else {
                 continue;
@@ -160,7 +193,7 @@ pub(crate) fn read_claude_added_folders(
                         reach,
                     },
                     place,
-                    source: source_name,
+                    source: name,
                 };
                 let known = folders
                     .iter_mut()
@@ -203,10 +236,10 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
         }
     }
 
-    // The place `entry` names in the list of `reach` in the settings of `source`, where the
-    // placement is plain; `None` for any other entry, or where the home or config folder it is
-    // read in is unknown.
-    fn resolve(
+    /// The place `entry` names in the list of `reach` in the settings of `source`, where the
+    /// placement is plain, absent for other entries or when the home or config folder
+    /// is unknown.
+    pub(crate) fn resolve(
         &self,
         entry: &str,
         source: &str,
@@ -224,6 +257,9 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
             return Some(path.to_path_buf());
         }
         if let Some(in_home) = entry.strip_prefix("~/") {
+            if self.rules.is_absolute(in_home) {
+                return None;
+            }
             return self
                 .home
                 .as_ref()
@@ -237,6 +273,9 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
             reach == SessionAddedFolderReach::CommandsOnly && source == USER_SETTINGS_SOURCE;
         if is_user_sandbox_entry {
             let in_config = entry.strip_prefix("./").unwrap_or(entry);
+            if self.rules.is_absolute(in_config) {
+                return None;
+            }
             return self
                 .config_folder
                 .as_ref()

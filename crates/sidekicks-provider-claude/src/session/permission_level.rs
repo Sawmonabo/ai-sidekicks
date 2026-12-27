@@ -18,7 +18,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, StartingLevel, UpdatePermissionLevelParams, permission_level_not_offered,
 };
-use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_std::mutex_lock::lock;
 use strum::VariantArray;
 
@@ -28,7 +27,6 @@ use crate::session::permission_mode::settle_partial_move;
 use crate::session::permissions::{
     ClaudePermissionSendTurn, ClaudePermissionsError, compose_live_claude_permissions,
 };
-use crate::session::rules::ClaudeRulesError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSandboxSend,
@@ -38,7 +36,6 @@ use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
-use crate::spawn::settings::compose_claude_sandbox_settings;
 use crate::spawn::settings::launch_held::{ClaudeHeldPrograms, ClaudeRulesChange};
 
 /// The level and mode a new session starts at.
@@ -312,21 +309,12 @@ pub(crate) async fn move_claude_permission_level(
     )
     .await?;
     let sandbox = if level == PermissionLevel::Sandboxed {
-        let legs = &live.spawn_bound_legs;
-        let git = ProtectedGitNames::read(
-            &legs.working_directory,
-            legs.git_common_folder.as_deref(),
-            legs.guest.as_deref(),
+        ClaudeSandboxSend::On(
+            live.spawn_bound_legs
+                .live_sandbox(posture)
+                .await
+                .map_err(ClaudePermissionsError::Compose)?,
         )
-        .await
-        .map_err(ClaudeRulesError::GitPaths)
-        .map_err(ClaudePermissionsError::Compose)?;
-        ClaudeSandboxSend::On(compose_claude_sandbox_settings(
-            posture.writable_roots(),
-            legs.command_channel.as_deref(),
-            &legs.sandbox_write_denials(),
-            git.as_ref(),
-        ))
     } else if launch_held.holds_sandbox() {
         // A sandbox given at launch outlasts a removed one, so it alone is turned off.
         ClaudeSandboxSend::Off
@@ -344,6 +332,18 @@ pub(crate) async fn move_claude_permission_level(
         ));
     }
     live.verify_permission(params.check.as_ref()).await?;
+    let scope_changed = lock(&live.settings).execution_posture.as_ref() != Some(posture);
+    let resources = scope_changed.then(|| live.invalidate_resource_programs());
+    if scope_changed && let Some(programs) = live.suspend_programs() {
+        // Applying flags does not disconnect existing stdio servers. A new
+        // scope requires retirement of this launch even if a later send fails.
+        launch_held.require_relaunch_before_next_turn();
+        programs
+            .retire()
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        live.verify_permission(params.check.as_ref()).await?;
+    }
     let mut mode_before = None;
     // A planning session stays in plan mode; the level's own mode returns when it builds again.
     let reported_auto = live.permission_mode.newest_report() == Some(ClaudePermissionMode::Auto);
@@ -425,6 +425,10 @@ pub(crate) async fn move_claude_permission_level(
     let mut settings = lock(&live.settings);
     settings.execution_posture = Some(posture.clone());
     settings.session_mode = session_mode;
+    drop(settings);
+    if let Some(change) = resources {
+        change.resume();
+    }
     Ok(())
 }
 

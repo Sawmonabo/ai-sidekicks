@@ -105,6 +105,7 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
             spawner: spawner.clone(),
         }),
         command_output,
+        None,
         LineCapture {
             capture: Arc::new(PortRegistration::new("command capture")),
             noted_calls: None,

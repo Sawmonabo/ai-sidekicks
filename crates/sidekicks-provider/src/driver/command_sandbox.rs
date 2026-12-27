@@ -105,7 +105,7 @@ pub struct SandboxRequest {
     pub argv: Vec<OsString>,
     /// The working folder, writable.
     pub working_folder: PathBuf,
-    /// The only writable root besides the working folder.
+    /// The private writable folder for this command alone.
     pub temporary_folder: PathBuf,
     /// The run's environment and the step's own variables.
     pub environment: Vec<(String, String)>,
@@ -121,6 +121,8 @@ pub enum SandboxInput {
     Stdio {
         /// Credential locations on the machine running this child.
         deny_paths: Vec<CredentialDenyPath>,
+        /// Session rules the provider resolved before the server could start.
+        session: Option<Box<stdio::StdioSession>>,
         /// The driver's own personal settings, without project grants.
         profiles: Vec<serde_json::Value>,
     },

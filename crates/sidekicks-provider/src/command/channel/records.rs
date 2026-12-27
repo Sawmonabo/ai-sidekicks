@@ -30,6 +30,7 @@ use sidekicks_workspace::askpass_prompt::is_masked_prompt;
 use sidekicks_workspace::git::process::attribution::CommandOwner;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::endpoint::{CommandEndpoint, CommandWatch, Watch};
 use super::guest::{Event, Operation};
@@ -68,11 +69,12 @@ enum WindowCall {
     Close(CommandWindowEnd),
 }
 
-/// What the daemon holds of one askpass while its prompt is open: the wrapper whose row shows it,
-/// where one does, and the wait for its process to end, which closes the prompt and forgets it.
-struct FollowedAskpass {
+// Both a protected prefix and an askpass hold a party until the process ends.
+// An agent prefix becomes an ordinary wrapper only on a subsequent Starting.
+struct FollowedHelper {
     wrapper: Option<PartyId>,
-    process_end: Option<JoinHandle<()>>,
+    _decision: Option<AbortOnDropHandle<()>>,
+    _process_end: Option<AbortOnDropHandle<()>>,
     following: u64,
 }
 
@@ -118,7 +120,7 @@ struct RecordFollower {
     /// How each line is paired and captured.
     line_capture: LineCapture,
     wrappers: HashMap<PartyId, FollowedWrapper>,
-    askpasses: HashMap<PartyId, FollowedAskpass>,
+    helpers: HashMap<PartyId, FollowedHelper>,
     /// Takes each followed party whose process ended, at most one entry per party followed.
     process_ended: mpsc::UnboundedSender<EndedParty>,
     /// How many parties were followed so far, which numbers each following.
@@ -150,7 +152,7 @@ pub async fn follow_channel_records(
         waits,
         line_capture,
         wrappers: HashMap::new(),
-        askpasses: HashMap::new(),
+        helpers: HashMap::new(),
         process_ended,
         followings: 0,
     };
@@ -161,8 +163,8 @@ pub async fn follow_channel_records(
                 Event::End(party) => {
                     if follower.wrappers.contains_key(&party) {
                         follower.release(party).await;
-                    } else if follower.askpasses.contains_key(&party) {
-                        follower.askpass_ended(party).await;
+                    } else if follower.helpers.contains_key(&party) {
+                        follower.helper_ended(party).await;
                     }
                 }
                 Event::Waiting(party, is_waiting, is_echo_off) => {
@@ -201,11 +203,22 @@ impl RecordFollower {
         let session_id = self.session_id;
         let party = received.party;
         match received.record {
+            PartyRecord::Prefix { proof, .. } => {
+                let Some(origin) = received.prefix else {
+                    return;
+                };
+                let channel = Arc::clone(&self.channel);
+                let answer = tokio::spawn(async move {
+                    channel.answer_prefix(party, origin, proof).await;
+                });
+                self.follow_helper(party, None, Some(AbortOnDropHandle::new(answer)));
+            }
             PartyRecord::Starting {
                 command,
                 stdout_path,
                 process,
             } => {
+                self.helpers.remove(&party);
                 send_request(&self.channel, party, &DaemonRequest::Acknowledged {}).await;
                 // Only an agent's own line pairs and is captured: a relayed command is captured by
                 // its relay, and a wrapper under another runs part of that one's command.
@@ -394,19 +407,27 @@ impl RecordFollower {
                     self.set
                         .prompt_opened(session_id, wrapper, party, prompt, is_masked, answer);
                 }
-                let (following, process_end) = self.watch_process_end(party);
-                let followed = FollowedAskpass {
-                    wrapper: received.wrapper,
-                    process_end,
-                    following,
-                };
-                if let Some(earlier) = self.askpasses.insert(party, followed)
-                    && let Some(process_end) = earlier.process_end
-                {
-                    process_end.abort();
-                }
+                self.follow_helper(party, received.wrapper, None);
             }
         }
+    }
+
+    fn follow_helper(
+        &mut self,
+        party: PartyId,
+        wrapper: Option<PartyId>,
+        decision: Option<AbortOnDropHandle<()>>,
+    ) {
+        let (following, process_end) = self.watch_process_end(party);
+        self.helpers.insert(
+            party,
+            FollowedHelper {
+                wrapper,
+                following,
+                _decision: decision,
+                _process_end: process_end.map(AbortOnDropHandle::new),
+            },
+        );
     }
 
     // Closes the wrapper `party`'s capture window, where it has one still open, as `end` says.
@@ -448,11 +469,11 @@ impl RecordFollower {
         {
             self.release(party).await;
         } else if self
-            .askpasses
+            .helpers
             .get(&party)
             .is_some_and(|askpass| askpass.following == following)
         {
-            self.askpass_ended(party).await;
+            self.helper_ended(party).await;
         }
         Ok(())
     }
@@ -483,10 +504,10 @@ impl RecordFollower {
         (following, Some(process_end))
     }
 
-    // Lets the askpass `party` go once its process ended: its prompt, which no one can answer any
+    // Lets the helper `party` go once its process ended: its prompt, which no one can answer any
     // more, closed, and its place on the channel forgotten.
-    async fn askpass_ended(&mut self, party: PartyId) {
-        if let Some(askpass) = self.askpasses.remove(&party)
+    async fn helper_ended(&mut self, party: PartyId) {
+        if let Some(askpass) = self.helpers.remove(&party)
             && let Some(wrapper) = askpass.wrapper
         {
             self.set.prompt_ended(self.session_id, wrapper, party);
@@ -530,11 +551,6 @@ impl Drop for RecordFollower {
     // Aborting a staged review or losing a channel ends its watches and releases every
     // pairing. Dropping an unfinished window reports an unknown end to its capture task.
     fn drop(&mut self) {
-        for (_, askpass) in self.askpasses.drain() {
-            if let Some(watch) = askpass.process_end {
-                watch.abort();
-            }
-        }
         for (party, wrapper) in self.wrappers.drain() {
             if let Some(watch) = wrapper.process_end {
                 watch.abort();

@@ -15,6 +15,8 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::command::channel::prefix::ProgramChange;
+use sidekicks_provider::driver::command_sandbox::stdio::StdioHelper;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::RuleFileChange;
@@ -33,6 +35,7 @@ use crate::session::added_folders::{
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_managed_memory};
 use crate::session::inspector_reads::{ClaudeMemoryAnswer, ClaudeMemoryRead};
+use crate::session::mcp_server_readings::ClaudeResourceChange;
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRulesError, edit_kept_project_rule, remove_claude_project_rule,
     resolve_claude_local_settings_file, write_claude_project_rule,
@@ -158,6 +161,14 @@ impl ClaudePermissionSendTurn {
 }
 
 impl LiveClaudeSession {
+    /// The process that reported a change loses its old grants before any read can wait.
+    pub(crate) fn suspend_programs(&self) -> Option<ProgramChange> {
+        self.spawn_bound_legs
+            .command_channel
+            .as_ref()?
+            .suspend_programs(self.channel.as_ref())
+    }
+
     /// Whether the current permissions document can include app-granted memory folders.
     pub(crate) fn uses_memory_grants(&self) -> bool {
         self.spawn_bound_legs.can_grant_memory()
@@ -175,6 +186,7 @@ impl ClaudeRunStart {
         &self,
         live: &Arc<LiveClaudeSession>,
         turn: &ClaudePermissionSendTurn,
+        programs: Option<(ClaudeResourceChange, Option<ProgramChange>)>,
     ) {
         let resent = async {
             if !self.is_live(live) {
@@ -194,12 +206,35 @@ impl ClaudeRunStart {
             .await
             .map_err(DriverError::from)
         };
-        if let Err(error) = resent.await {
-            // A failed replacement may leave a previously granted memory folder writable.
-            if live.uses_memory_grants() {
-                live.launch_held.require_relaunch_before_next_turn();
-                self.restarts.start_owed_relaunch(live);
+        let resent = resent.await;
+        let mut relaunch = resent.is_err() && live.uses_memory_grants();
+        if let Some((resources, programs)) = programs {
+            // Reuse the permissions send's read. A changed sandbox needs a
+            // fresh process. Neither type of server can reuse a failed read.
+            let mut retained = resent.is_ok() && self.is_live(live);
+            if let Some(programs) = programs {
+                retained = retained
+                    && live
+                        .current_program_settings(turn, StdioHelper::Prefix)
+                        .await
+                        .is_ok_and(|settings| programs.unchanged(&settings));
+                if !retained && let Err(error) = programs.retire().await {
+                    tracing::warn!(
+                        kind = ?error.kind(), "could not confirm protected server retirement"
+                    );
+                }
             }
+            if retained {
+                resources.resume();
+            } else {
+                relaunch = true;
+            }
+        }
+        if relaunch {
+            live.launch_held.require_relaunch_before_next_turn();
+            self.restarts.start_owed_relaunch(live);
+        }
+        if let Err(error) = resent {
             record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,
                 live.session_id,
@@ -246,7 +281,7 @@ impl ClaudeRunStart {
             return None;
         }
         if resend {
-            self.follow_settings_change(live, &turn).await;
+            self.follow_settings_change(live, &turn, None).await;
         }
         report
     }

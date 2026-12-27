@@ -33,9 +33,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::child_ending::ChildEnds;
 pub use sidekicks_provider::driver::command_sandbox::stdio::STDIO_SERVER_MODE;
-use sidekicks_provider::driver::command_sandbox::stdio::{
-    StdioHelper, StdioSandbox, apply_server_environment,
-};
+use sidekicks_provider::driver::command_sandbox::stdio::apply_server_environment;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
 use sidekicks_provider::driver::mcp_server::resources::{McpProgramSandbox, McpServerOpening};
@@ -117,13 +115,8 @@ impl McpServerSandbox {
         scrubber: StreamScrubber,
         profiles: Vec<serde_json::Value>,
     ) -> io::Result<ServerPipes> {
-        let sandbox = StdioSandbox {
-            helper: StdioHelper::Server,
-            working_folder: self.policy.working_folder,
-            guest_command: self.policy.guest_command,
-            deny_paths: self.policy.deny_paths,
-            profiles,
-        };
+        let mut sandbox = self.policy.command;
+        sandbox.profiles = profiles;
         let child = sandbox
             .connect(
                 self.provider,

@@ -22,9 +22,9 @@ use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::domain_error::DomainError;
 
 use crate::driver::child_records::DaemonChildRecords;
+use crate::driver::command_sandbox::stdio::StdioSandbox;
 use crate::driver::contract::error::DriverError;
 use crate::port::agent_hook::HookDispatch;
-use crate::run::posture::CredentialDenyPath;
 
 /// The provider process and declaration that authorize a private resource read.
 #[derive(Clone)]
@@ -49,14 +49,10 @@ pub struct McpResourceProgram {
 /// The same working root and credential policy protect workflow and resource programs.
 #[derive(Clone)]
 pub struct McpProgramSandbox {
-    /// The writable root, independent of the server's starting directory.
-    pub working_folder: PathBuf,
-    /// The configured provider command in a distribution.
-    pub guest_command: Option<String>,
+    /// The provider's complete sandbox in the server's own place.
+    pub command: StdioSandbox,
     /// Native process tracking for recovery and shutdown.
     pub records: Arc<dyn DaemonChildRecords>,
-    /// The credential paths on the machine running the program.
-    pub deny_paths: Vec<CredentialDenyPath>,
 }
 
 /// Authority to start a new transport after waiting for a worker or distribution.

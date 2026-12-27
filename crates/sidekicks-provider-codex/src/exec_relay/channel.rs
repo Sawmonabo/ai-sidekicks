@@ -373,7 +373,7 @@ impl CodexExecRelay {
                     &place,
                     session_id,
                     name,
-                    Some(key),
+                    sidekicks_provider::command::channel::prefix::GuestLaunch::Executor(key),
                 )
                 .await?;
                 if channel.folder().as_os_str() != folders.folder.as_os_str()

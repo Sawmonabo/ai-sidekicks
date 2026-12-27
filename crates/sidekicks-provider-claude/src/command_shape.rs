@@ -37,7 +37,66 @@ pub(super) const CLAUDE_SHELL_PREFIX_COMMAND: ShellPrefixCommand = ShellPrefixCo
     variable: SHELL_PREFIX_VARIABLE,
     shell_variable: LINE_SHELL_VARIABLE,
     read_agent_command: read_bash_command,
+    read_prefix_hook,
 };
+
+// These are the common fields of a Claude hook, including ones that run before
+// initialize. Only the channel owner can tie this evidence to an original launch.
+fn read_prefix_hook(bytes: &[u8]) -> Option<(String, String)> {
+    let input: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let fields = input.as_object()?;
+    if fields.contains_key("jsonrpc") || fields.contains_key("method") {
+        return None;
+    }
+    fields.get("transcript_path")?.as_str()?;
+    fields.get("cwd")?.as_str()?;
+    let session = fields.get("session_id")?.as_str()?;
+    let event = fields.get("hook_event_name")?.as_str()?;
+    if session.is_empty()
+        || session.len() > 128
+        || !matches!(
+            event,
+            "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "PostToolBatch"
+                | "Notification"
+                | "UserPromptSubmit"
+                | "UserPromptExpansion"
+                | "SessionStart"
+                | "SessionEnd"
+                | "Stop"
+                | "StopFailure"
+                | "Interrupt"
+                | "SubagentStart"
+                | "SubagentStop"
+                | "PreCompact"
+                | "PostCompact"
+                | "PreModelSwitch"
+                | "PostModelSwitch"
+                | "PermissionRequest"
+                | "PermissionDenied"
+                | "Setup"
+                | "TeammateIdle"
+                | "TaskCreated"
+                | "TaskCompleted"
+                | "Elicitation"
+                | "ElicitationResult"
+                | "ConfigChange"
+                | "WorktreeCreate"
+                | "WorktreeRemove"
+                | "InstructionsLoaded"
+                | "CwdChanged"
+                | "FileChanged"
+                | "DirectoryAdded"
+                | "MessageDisplay"
+                | "PreSkillShellCommand"
+        )
+    {
+        return None;
+    }
+    Some((session.to_owned(), event.to_owned()))
+}
 
 /// The text a wrapper reports when it starts a Bash or Monitor `command`.
 pub(super) fn bash_line_text(command: &str) -> String {

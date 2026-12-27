@@ -37,6 +37,7 @@ pub mod follower;
 pub(crate) mod guest;
 pub(super) mod memory;
 pub(crate) mod party;
+pub mod prefix;
 pub mod records;
 pub mod stop;
 #[cfg(any(test, feature = "test-support"))]
@@ -89,6 +90,13 @@ type ChannelPublicKey = <ChannelKem as hpke::Kem>::PublicKey;
     rename_all_fields = "camelCase"
 )]
 pub enum PartyRecord {
+    /// A protected entry seeks a verdict before revealing any command.
+    Prefix {
+        /// Only a known agent command can use a verified native sandbox.
+        agent_line: bool,
+        /// Optional bounded provider input facts, never a copy of stdin.
+        proof: Option<prefix::HookInput>,
+    },
     /// The wrapper is about to start `command`, whose standard output is the file at
     /// `stdout_path` where it is one; `process` is the provider's process handle where it named
     /// one.
@@ -152,6 +160,11 @@ pub enum PartyRecord {
     rename_all_fields = "camelCase"
 )]
 pub enum DaemonRequest {
+    /// A verdict for this party on this provider launch.
+    Prefix {
+        /// Deny, run an identified provider action, or use the supplied sandbox.
+        verdict: Box<prefix::Verdict>,
+    },
     /// The daemon heard the wrapper's start or the askpass's prompt. The helper can now
     /// wait without a deadline for the capture or the person's answer.
     Acknowledged {},
@@ -171,6 +184,13 @@ pub enum DaemonRequest {
     Stop {},
 }
 
+impl DaemonRequest {
+    fn starts_server(&self) -> bool {
+        matches!(self, Self::Prefix { verdict }
+            if matches!(**verdict, prefix::Verdict::Protected(_)))
+    }
+}
+
 /// Which way a record goes, bound into its seal so a record never opens as the other way's.
 #[derive(Clone, Copy)]
 enum Direction {
@@ -180,6 +200,8 @@ enum Direction {
 
 /// A party the daemon admitted: the key its arguments hold and the last sequence number opened.
 struct AdmittedParty {
+    is_server: bool,
+    prefix: Option<prefix::Provenance>,
     inspected: InspectedParty,
     claim: ProcessClaim,
     last_sequence: u64,
@@ -204,6 +226,8 @@ struct AdmittedParty {
 /// under, the record, and the party's first own argument, an askpass's prompt.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ReceivedRecord {
+    /// Bound by the owner after inspecting the pinned party, never the party itself.
+    prefix: Option<prefix::Provenance>,
     /// The party that wrote it.
     pub(crate) party: PartyId,
     /// Whether the party sits under another admitted party, so it speaks for no command.
@@ -228,7 +252,8 @@ pub struct CommandChannel {
     askpass_program: PartyProgram,
     /// The provider's process, bound once its spawn returns; `None` before, when no party is
     /// admitted.
-    provider: Mutex<Option<PinnedProcess>>,
+    provider: tokio::sync::watch::Sender<prefix::Providers>,
+    prefix: Option<prefix::Entry>,
     reader: Arc<dyn CallerProcessReader>,
     parties: Mutex<Parties>,
 }
@@ -313,7 +338,17 @@ impl CommandChannel {
         wrapper_program: &Path,
         askpass_program: &Path,
     ) -> io::Result<(Self, HeldFolder)> {
-        let wrapper_program = PartyProgram::open(wrapper_program)?;
+        Self::create(folder, reader, wrapper_program, askpass_program, None)
+    }
+
+    fn create(
+        folder: PathBuf,
+        reader: Arc<dyn CallerProcessReader>,
+        wrapper: &Path,
+        askpass_program: &Path,
+        prefix: Option<&str>,
+    ) -> io::Result<(Self, HeldFolder)> {
+        let wrapper_program = PartyProgram::open(wrapper)?;
         let askpass_program = PartyProgram::open(askpass_program)?;
         let monitor = command_party_monitor()?;
         // Never publish a second set of keys in a folder another watch may still own.
@@ -330,23 +365,28 @@ impl CommandChannel {
             Err(error) if error.kind() == ErrorKind::NotFound => create()?,
             result => result?,
         };
-        if let Err(error) = held.create_private_child(&folder, OsStr::new(REQUESTS_FOLDER)) {
-            if let Err(cleanup) = held.remove_empty(&folder) {
-                tracing::warn!(
-                    error = &cleanup as &(dyn std::error::Error + 'static),
-                    "could not remove an unopened command channel"
-                );
-            }
-            return Err(error);
-        }
+        let requests = held
+            .create_held_private_child(&folder, OsStr::new(REQUESTS_FOLDER))
+            .inspect_err(|_| {
+                if let Err(cleanup) = held.remove_empty(&folder) {
+                    tracing::warn!(
+                        error = &cleanup as &(dyn std::error::Error + 'static),
+                        "could not remove an unopened command channel"
+                    );
+                }
+            })?;
+        let keys = ChannelKem::gen_keypair();
+        let prefix =
+            prefix.and_then(|id| prefix::install(&requests, &folder, wrapper, id, &keys.1));
         let channel = Self {
             folder,
             held: Arc::new(held),
-            keys: ChannelKem::gen_keypair(),
+            keys,
+            prefix,
             monitor,
             wrapper_program,
             askpass_program,
-            provider: Mutex::new(None),
+            provider: tokio::sync::watch::Sender::new(prefix::Providers::default()),
             reader,
             parties: Mutex::default(),
         };
@@ -356,13 +396,13 @@ impl CommandChannel {
     /// Binds the channel to the provider's process once its spawn returned, so the parties under
     /// it are admitted; a later process of the same conversation binds in its place.
     pub fn bind(&self, provider: PinnedProcess) {
-        *lock(&self.provider) = Some(provider);
+        self.provider.send_modify(|pins| pins.bind(provider));
     }
 
     /// The provider's process the channel is bound to; `None` before the first bind.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bound_process_id(&self) -> Option<u32> {
-        lock(&self.provider).as_ref().map(PinnedProcess::id)
+        self.provider.borrow().current().map(PinnedProcess::id)
     }
 
     /// The channel's folder, which a provider's command sandbox lets commands write in.
@@ -463,29 +503,64 @@ impl CommandChannel {
     }
 
     /// Writes `request` to `party`, sealed to its key. Fails with `NotFound` for a party not
-    /// admitted, and with the write's error.
+    /// admitted, and with the write's error. For protected programs only the delivery
+    /// also holds the original launch through the provider's lifetime.
     pub(crate) async fn send_request(
         &self,
         party: PartyId,
         request: &DaemonRequest,
     ) -> io::Result<()> {
         let plaintext = Zeroizing::new(serde_json::to_vec(request).map_err(io::Error::other)?);
-        let (public_key, sequence) = {
+        let starts_server = request.starts_server();
+        let (public_key, sequence, authority) = {
             let mut parties = lock(&self.parties);
             let admitted = parties.by_id.get_mut(&party).ok_or_else(|| {
                 io::Error::new(ErrorKind::NotFound, "no such party on the command channel")
             })?;
+            admitted.is_server |= starts_server;
+            let authority = match request {
+                DaemonRequest::Prefix { .. } | DaemonRequest::Go { .. } => {
+                    admitted.prefix.map(|prefix| {
+                        (
+                            self.provider.clone(),
+                            prefix.launch,
+                            admitted.process.clone(),
+                        )
+                    })
+                }
+                _ => None,
+            };
             admitted.next_request += 1;
-            (admitted.inspected.public_key.clone(), admitted.next_request)
+            (
+                admitted.inspected.public_key.clone(),
+                admitted.next_request,
+                authority,
+            )
+        };
+        let server = if starts_server {
+            let (providers, launch, process) = authority.as_ref().ok_or(ErrorKind::NotConnected)?;
+            Some(prefix::Server::for_launch(providers, *launch, process)?)
+        } else {
+            None
         };
         let context = record_context(Direction::ToParty, &public_key, sequence);
         let sealed = seal(&self.keys, &public_key, &context, &plaintext)?;
         let folder = self.folder.join(REQUESTS_FOLDER);
         tokio::task::spawn_blocking(move || {
+            // The owner may have switched while the wrap or the blocking writer waited.
+            if let Some((providers, launch, party)) = authority
+                && (party.record()?.is_none() || !providers.borrow().holds(launch, starts_server))
+            {
+                return Err(ErrorKind::NotConnected.into());
+            }
             write_record(&folder, &record_name(&public_key, sequence), &sealed)
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)??;
+        if let Some(server) = server {
+            server.serve().await?;
+        }
+        Ok(())
     }
 
     // Writes `request` to `party`, a party let go meanwhile skipped. Fails with the write's error.
@@ -537,6 +612,7 @@ impl CommandChannel {
     /// Removes the channel folder after the conversation ended and the folder watch has stopped.
     /// Fails with the system's error when the folder cannot be removed.
     pub async fn close(&self) -> io::Result<()> {
+        self.provider.send_replace(prefix::Providers::default());
         let held = Arc::clone(&self.held);
         let folder = self.folder.clone();
         tokio::task::spawn_blocking(move || held.remove_tree(&folder, None))
@@ -568,7 +644,7 @@ impl CommandChannel {
             };
             if !matches!(
                 record,
-                PartyRecord::Starting { .. } | PartyRecord::Asking {}
+                PartyRecord::Prefix { .. } | PartyRecord::Starting { .. } | PartyRecord::Asking {}
             ) {
                 return Ok(None);
             }
@@ -632,6 +708,9 @@ impl AdmittedParty {
         if sequence <= self.last_sequence {
             return None;
         }
+        if matches!(record, PartyRecord::Prefix { .. }) && self.last_sequence != 0 {
+            return None;
+        }
         let is_asking = matches!(record, PartyRecord::Asking {});
         if (is_asking && !self.inspected.can_ask)
             || (!is_asking && !self.inspected.can_wrap_command)
@@ -642,7 +721,7 @@ impl AdmittedParty {
         if self.is_nested
             && !matches!(
                 record,
-                PartyRecord::Starting { .. } | PartyRecord::Asking {}
+                PartyRecord::Prefix { .. } | PartyRecord::Starting { .. } | PartyRecord::Asking {}
             )
         {
             tracing::debug!(%party, "a nested command party's record was dropped");
@@ -656,6 +735,7 @@ impl AdmittedParty {
             self.is_asking = true;
         }
         Some(ReceivedRecord {
+            prefix: self.prefix,
             party,
             is_nested: self.is_nested,
             wrapper: self.wrapper,
