@@ -12,6 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
 
 use crate::driver::contract::error::DriverError;
+use crate::driver::mcp_server::write::{McpConfigSelection, McpServerObserved};
 
 /// One server a session's process last reported, as its binding keeps it while no process runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,14 +87,24 @@ pub trait ProjectMcpServers: Send + Sync {
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
+    /// Reads this project's switch and the provider profile that owns it. The
+    /// mutation receipt uses both to settle a write whose answer did not arrive.
+    /// Fails when the provider cannot read the project configuration.
+    fn observe_config_switch(
+        &self,
+        binding: McpServerBindingRef,
+        working_folder: PathBuf,
+    ) -> BoxFuture<'_, Result<McpServerObserved, DriverError>>;
+
     /// Switches `binding`'s server on or off in the provider's own config for the project of
     /// `working_folder`, read back, which every session of the project started later takes; a
     /// running session keeps what it has. Fails with the provider's own words where the switch
-    /// did not land, and as the config cannot be read.
+    /// did not land, if the selection changed, or as the config cannot be read.
     fn switch_in_config(
         &self,
         binding: McpServerBindingRef,
         working_folder: PathBuf,
+        selection: McpConfigSelection,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 

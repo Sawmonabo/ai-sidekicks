@@ -507,8 +507,8 @@ impl McpMutationParts {
 
     // How `intent`, a `pending` receipt of `operation` whose idempotency key's lock the caller
     // holds, settles against what its provider's config holds; a switch the daemon keeps never
-    // reached the provider, so its receipt is unlanded; a switch for a project root that its
-    // provider takes itself ran before its receipt began, so it landed, with the row as read now.
+    // reached the provider, so its receipt is unlanded. A provider's project
+    // switch has a selection and settles by reading that same project again.
     async fn settlement(
         &self,
         operation: McpOperation,
@@ -522,13 +522,6 @@ impl McpMutationParts {
             }
             Some(_) if intent.tool_change.is_some() && intent.after_digest.is_none() => {
                 McpIntentSettlement::Unlanded
-            }
-            Some(driver)
-                if operation == McpOperation::SetEnabled
-                    && intent.project_root.is_some()
-                    && driver.project_mcp_servers().is_some() =>
-            {
-                McpIntentSettlement::Landed
             }
             Some(_) if operation == McpOperation::SetEnabled => {
                 match self.is_switch_kept_by_daemon(intent).await {

@@ -26,8 +26,8 @@ use sidekicks_provider::driver::mcp_server::write::McpServerWrite;
 
 use super::{
     McpMutationParts, McpMutationService, McpMutationStart, McpOperation, McpReceiptOperation,
-    ROW_UNREAD_BEFORE_WRITE_WORDS, ROW_UNREAD_WORDS, before_digest, bindings_of, observe_before,
-    response_of, response_value,
+    ROW_UNREAD_BEFORE_WRITE_WORDS, before_digest, bindings_of, observe_before, response_of,
+    response_value,
 };
 use crate::binding::store::{
     McpBindingKey, PROJECT_SWITCH_SCOPES, enabled_override_statement, project_switch_statements,
@@ -35,9 +35,10 @@ use crate::binding::store::{
 use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
-use crate::mutation::receipts::McpIntentReceipt;
+use crate::mutation::receipts::{McpIntentReceipt, McpReceiptKey};
+use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
-use crate::mutation::settle::{saved_value, store_unavailable};
+use crate::mutation::settle::{commit_refusal, saved_value, store_unavailable};
 
 /// Where a switch the daemon keeps lives: its own switch over the binding, or its switch of a
 /// provider's own server in one project.
@@ -122,7 +123,14 @@ impl McpMutationService {
             intent.project_root = Some(root.clone());
             let answer = self
                 .parts
-                .commit_provider_project_switch(&intent, &binding, wanted, &root, &*project_servers)
+                .commit_provider_project_switch(
+                    intent,
+                    &receipt_key,
+                    &binding,
+                    wanted,
+                    &root,
+                    &*project_servers,
+                )
                 .await?;
             return response_of(answer);
         }
@@ -224,51 +232,53 @@ impl McpMutationParts {
             })
     }
 
-    // Switches `binding` for the project at `root` through the provider's own switch, read back,
-    // then commits `intent` with the row as it now reads and no switch row of the daemon's, and
-    // sends the binding's config-changed notice. The provider's switch runs before the receipt
-    // begins, so a switch that did not land leaves no receipt and a retry runs it again; a receipt
-    // the store does not keep is logged and the row answered all the same, since the switch is in
-    // force.
+    // The switch belongs to the project's profile, which can differ from the
+    // file declaring the server. Record that selection before any provider write.
     async fn commit_provider_project_switch(
         &self,
-        intent: &McpIntentReceipt,
+        mut intent: McpIntentReceipt,
+        key: &McpReceiptKey,
         binding: &McpServerBindingRef,
         wanted: bool,
         root: &PlacedPath,
         project_servers: &dyn ProjectMcpServers,
     ) -> Result<Value, DomainError> {
-        project_servers
-            .switch_in_config(binding.clone(), root_folder(root), wanted)
+        let folder = root_folder(root);
+        let before = project_servers
+            .observe_config_switch(binding.clone(), folder.clone())
             .await
             .map_err(|error| project_switch_refusal(binding, error))?;
-        let server = self.read_row(binding, None, ROW_UNREAD_WORDS).await?;
-        let response = response_value(&McpServerMutationResponse {
-            server,
-            applied: McpApplicationGrade::NextRun,
-            live_results: None,
-            reload_failure: None,
-        });
-        let saved = saved_value(&McpSavedAnswer::Served {
-            response: response.clone(),
-        });
-        let kept = match self.receipts.begin(intent).await {
-            Ok(()) => {
-                self.receipts
-                    .commit(&intent.idempotency_key, &saved, Vec::new())
-                    .await
+        let selection = before
+            .selection
+            .ok_or_else(|| McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            })?;
+        intent.selection_digest = Some(intent.digest_selection(&selection));
+        self.receipts
+            .begin(&intent)
+            .await
+            .map_err(store_unavailable)?;
+        let operation = McpOperation::SetEnabled;
+        let settlement = match project_servers
+            .switch_in_config(binding.clone(), folder, selection, wanted)
+            .await
+        {
+            // The provider already read the switch back on this selection.
+            Ok(()) => McpIntentSettlement::Landed,
+            Err(DriverError::Refused(refusal)) => {
+                return commit_refusal(&self.receipts, &intent.idempotency_key, *refusal).await;
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    provider = binding.provider().as_str(),
+                    "the project switch was not confirmed, so its receipt needs a config read"
+                );
+                self.settlement(operation, &intent, key).await.0
+            }
         };
-        if let Err(error) = kept {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                provider = binding.provider().as_str(),
-                "a project switch the provider took has no receipt, so a retry switches again"
-            );
-        }
-        self.board.send_config_changed(binding);
-        Ok(response)
+        self.commit_settlement(operation, &intent, settlement, None)
+            .await
     }
 
     // Begins and commits `intent`, a switch the daemon keeps, with its switch rows and the row

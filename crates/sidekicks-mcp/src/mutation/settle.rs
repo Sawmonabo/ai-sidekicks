@@ -21,6 +21,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::task::TaskTracker;
 
+use crate::binding::root_folder;
 use crate::errors::{McpConfigWriteConflict, McpRefusal};
 use crate::mutation::receipt_key::McpReceiptKeys;
 use crate::mutation::receipts::{
@@ -429,7 +430,15 @@ pub(super) async fn observe_entry(
         );
         return None;
     };
-    match driver.observe_mcp_server(binding).await {
+    let observation = if let Some(root) = &intent.project_root {
+        driver
+            .project_mcp_servers()?
+            .observe_config_switch(binding, root_folder(root))
+            .await
+    } else {
+        driver.observe_mcp_server(binding).await
+    };
+    match observation {
         Ok(observed) => {
             let selected = observed.selection.as_ref()?;
             intent.matches_selection(selected).then_some(observed)

@@ -20,6 +20,9 @@ use sidekicks_provider::driver::mcp_server::project_servers::{
     ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
 use sidekicks_provider::driver::mcp_server::status::{McpServerReading, SessionSwitchOffs};
+use sidekicks_provider::driver::mcp_server::write::{
+    McpConfigSelection, McpServerObserved, McpServerObservedEntry,
+};
 use sidekicks_provider::wsl::{GuestHome, prepare_home};
 use sidekicks_std::keyed_lock::KeyedLock;
 
@@ -319,6 +322,7 @@ impl ClaudeProjectServers {
         &self,
         binding: McpServerBindingRef,
         working_folder: PathBuf,
+        selection: McpConfigSelection,
         enabled: bool,
     ) -> Result<(), DriverError> {
         let ProjectConfig {
@@ -326,6 +330,9 @@ impl ClaudeProjectServers {
             switches,
             guest,
         } = self.project_config(&working_folder).await?;
+        if switches.selection() != selection {
+            return Err(refuse_switch(None, None));
+        }
         let server_name = claude_reported_server_name(&binding);
         let _write = self.config_writes.acquire(switches.key.clone()).await;
         write_claude_config_switch(
@@ -414,13 +421,33 @@ impl ProjectMcpServers for ClaudeProjectServers {
         }
     }
 
+    fn observe_config_switch(
+        &self,
+        binding: McpServerBindingRef,
+        working_folder: PathBuf,
+    ) -> BoxFuture<'_, Result<McpServerObserved, DriverError>> {
+        async move {
+            let switches = self.project_config(&working_folder).await?.switches;
+            let name = claude_reported_server_name(&binding);
+            Ok(McpServerObserved {
+                entry: McpServerObservedEntry::Switch(!switches.disabled.contains(&name)),
+                selection: Some(switches.selection()),
+                unconfirmed_reload: None,
+                config_version: None,
+                config_files: Vec::new(),
+            })
+        }
+        .boxed()
+    }
+
     fn switch_in_config(
         &self,
         binding: McpServerBindingRef,
         working_folder: PathBuf,
+        selection: McpConfigSelection,
         enabled: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.switch_config_server(binding, working_folder, enabled)
+        self.switch_config_server(binding, working_folder, selection, enabled)
             .boxed()
     }
 

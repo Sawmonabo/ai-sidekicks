@@ -112,6 +112,11 @@ pub(crate) struct SwitchSource {
 }
 
 impl ProjectSwitches {
+    /// Identifies this project's switch storage even when the declaration lives elsewhere.
+    pub(crate) fn selection(&self) -> McpConfigSelection {
+        McpConfigSelection::Profile(self.selected.clone())
+    }
+
     /// Keep only the inputs needed to confirm the source of an account mirror.
     pub(super) fn into_source(self, working: &Path) -> SwitchSource {
         SwitchSource {
