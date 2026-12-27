@@ -93,22 +93,15 @@ impl CodePackages {
         tokio::fs::create_dir_all(&root).await?;
         let scratch = tempfile::tempdir_in(&root)?;
         let archive = scratch.path().join("archive");
-        let mut digest = [0; 32];
-        base16ct::lower::decode(asset.sha256, &mut digest).expect("the release pins are SHA-256");
+        let digest =
+            ExpectedDigest::sha256_hex(asset.sha256).expect("the release pins are SHA-256");
         let url = format!("{RELEASES}/{VERSION}/uv-{}", asset.target);
         let client = outbound_client_builder(1)
             .https_only(true)
             .redirect(Policy::limited(5))
             .read_timeout(Duration::from_mins(1))
             .build()?;
-        download_checked(
-            &client,
-            &url,
-            &ExpectedDigest::Sha256(digest),
-            ARCHIVE_CAP,
-            &archive,
-        )
-        .await?;
+        download_checked(&client, &url, &digest, ARCHIVE_CAP, &archive).await?;
         tokio::task::spawn_blocking(move || {
             let file = File::open(archive)?;
             let extracted = if is_zip {

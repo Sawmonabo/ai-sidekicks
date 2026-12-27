@@ -61,8 +61,7 @@ impl DesktopProgram {
         }
         let program = std::env::current_exe()?;
         let bin = program.parent().ok_or_else(unsupported)?;
-        if bin.ends_with("resources/service/bin") {
-            let root = bin.ancestors().nth(3).ok_or_else(unsupported)?;
+        if let Some(root) = crate::service::desktop_installation(&program) {
             return Ok(Self {
                 program: root.join("ai-sidekicks"),
                 app_folder: None,

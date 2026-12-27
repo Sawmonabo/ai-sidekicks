@@ -21,6 +21,28 @@ mod unit;
 #[derive(Debug)]
 pub(crate) struct UserService;
 
+/// Read the installed resources' package kind, never the current shell's environment.
+pub(crate) fn package_update(root: &Path) -> io::Result<Option<&'static str>> {
+    use std::io::Read as _;
+
+    let resources = root.join("resources");
+    let folder = crate::HeldFolder::open_stored(root, &resources)?;
+    let Some((file, _)) = folder.open_regular_file(&resources, Path::new("package-type"))? else {
+        return Ok(None);
+    };
+    let mut kind = String::new();
+    file.take(65).read_to_string(&mut kind)?;
+    if kind.len() > 64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(match kind.trim() {
+        "deb" => Some("Update with sudo apt update && sudo apt upgrade"),
+        "rpm" => Some("Update with sudo dnf upgrade"),
+        "AppImage" => None,
+        _ => Some("Update AI Sidekicks through its installer."),
+    })
+}
+
 /// Holds the registered file and directory through a read or stop. A session without a
 /// user manager can still run an unregistered daemon.
 fn registration() -> io::Result<Option<(Directory, Unit)>> {

@@ -24,7 +24,7 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks data restore <backup>` | Restores a backup with the service stopped, for a computer with no app; asks first, and `--yes` skips the question. | [Spec-013](../specs/013-persistence-and-recovery.md) |
 | `sidekicks daemon install` | Sets up and starts the background service. On Linux this enables the systemd user service and lingering so it runs after logout. Installation fails if the account cannot enable lingering. On macOS and Windows, add `--while-signed-out` to keep it running after logout. `--daemon-path <path>` registers another build of the service's program in place of the one beside the command line, and `--timeout <ms>` sets how long it waits for the service to answer (10,000 ms unless given). | [Spec-006](../specs/006-local-ipc-and-daemon-control.md) |
 | `sidekicks daemon uninstall` · `start` · `stop` · `restart` · `status` | Removes, starts, stops, restarts or reports the background service. `stop` and `restart` ask first, and `--yes` skips the question. `start` and `restart` take `--daemon-path <path>` and `--timeout <ms>` as `install` does. If the service already answers, `start` leaves it running and ignores `--daemon-path`. A registered service can refuse a different program. On Linux, run `install` to change the registered program or re-enable a disabled user service. | [Spec-006](../specs/006-local-ipc-and-daemon-control.md) |
-| `sidekicks daemon update [--check]` | Updates a standalone service or names the package manager’s update command. On a Mac where the app owns the service, stages the same app and service update as Settings › General and prints `Update 0.9.4 is ready. Restart the app to finish.` with the version found. `--check` only reports availability and exits `0` when current, `100` when available or `1` when unable to check, including a caught panic. A panic without `--check` exits `70`. | [Spec-023](../specs/023-self-host-secure-defaults.md), [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
+| `sidekicks daemon update [--check]` | Updates a standalone service after current work finishes or names the package manager’s command. Press Ctrl-C to cancel while waiting. If the new service fails to start, the command tries to restore and restart the previous service. On a Mac where the app owns the service, stages the same app and service update as Settings › General and prints `Update 0.9.4 is ready. Restart the app to finish.` with the version found. `--check` only reports availability and exits `0` when current, `100` when available or `1` when unable to check, including a caught panic. A panic without `--check` exits `70`. | [Spec-023](../specs/023-self-host-secure-defaults.md), [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
 | `sidekicks device list` | Lists the person's computers and devices. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks device link` · `rename` · `revoke` · `forget` | Links a new device with a code and six digits; renames, revokes or forgets one. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks relay repin --force` | Accepts a relay's new key after its pin was refused, with the new hash pasted. | [Spec-027](../specs/027-remote-control.md) |
@@ -42,6 +42,18 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks crash list` | Lists the crash reports this computer keeps. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks open <address>` | Hands a `sidekicks://` address to the desktop app, as following the link does. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks help [command]` | Prints the help for the command line or for one command. | [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
+
+### Standalone service updates
+
+A standalone distribution sets `SIDEKICKS_SERVICE_MANIFEST_URL` to its HTTPS release
+manifest on GitHub Releases and `SIDEKICKS_SERVICE_VERSION` to the positive release
+number shipped with the command line. Both values are fixed at build time. Without
+them the command reports that it cannot check for a release.
+
+The command checks the service beside it against the release for this computer.
+It rejects older releases and verifies the download’s SHA-256 before asking the
+service to restart. An update keeps the release numbers and checksums beside the
+program so the next check can identify the installed version even after a rollback.
 
 ### MCP servers
 

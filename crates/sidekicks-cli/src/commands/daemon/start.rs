@@ -88,6 +88,15 @@ pub(crate) enum DaemonStart {
     },
 }
 
+/// The successful handshake and, only for a direct child, the exact process
+/// whose launch this command owns. A scheduler can attach to an existing process.
+pub(super) struct FreshStart {
+    /// The connection that completed the wait.
+    pub(super) connection: DaemonConnection,
+    /// The launch pin, absent for scheduler-managed services.
+    pub(super) child: Option<PinnedProcess>,
+}
+
 /// The started daemon's exit, answered once it has exited and been reaped.
 type DaemonExit = Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send>>;
 
@@ -199,8 +208,19 @@ pub(crate) fn start_daemon(
 ) -> anyhow::Result<DaemonStart> {
     run_listening_for_ctrl_c(async |ctrl_c| {
         let endpoint = daemon_endpoint(instance, ctrl_c).await?;
-        let start = start_and_wait(instance, endpoint, daemon_path, deadline, &mut on_repairing);
-        interruptible(ctrl_c, start).await
+        let start = start_and_wait(
+            instance,
+            endpoint,
+            daemon_path,
+            None,
+            deadline,
+            &mut on_repairing,
+        );
+        let (started, connection) = interruptible(ctrl_c, start).await?;
+        if let Some(fresh) = connection {
+            fresh.connection.close().await;
+        }
+        Ok(started)
     })
 }
 
@@ -231,9 +251,23 @@ pub(super) fn scheduled_start(
 /// [`CommandFailure::TurnedOffInLoginItems`] for the command line's own agent turned off,
 /// [`CommandFailure::AppServiceTurnedOff`] for the app's, and as [`registration_failure`] turns a
 /// failed read or start.
-fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRoute> {
+fn start_registered_agent(
+    daemon_path: Option<&Path>,
+    update_owner: Option<ServiceOwner>,
+) -> anyhow::Result<StartRoute> {
     if let Some(schedule) = scheduled_service() {
-        let Some(installed) = scheduled_start(schedule, daemon_path)? else {
+        let selection = scheduled_start(schedule, daemon_path)?;
+        if let Some(owner) = update_owner {
+            if selection.as_ref().map_or(ServiceOwner::None, |s| s.owner) != owner {
+                return Err(CommandFailure::AgentRunsOtherProgram.into());
+            }
+            // Never register a login task as a side effect of updating a
+            // standalone service the person runs without one.
+            if owner == ServiceOwner::None {
+                return Ok(StartRoute::LastingChild);
+            }
+        }
+        let Some(installed) = selection else {
             return Ok(StartRoute::LastingChild);
         };
         let program = match &installed.program {
@@ -257,6 +291,11 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
     // A login agent or lasting child beside the system service would run a second service.
     if has_system_service_to_start(registration)? {
         return Err(CommandFailure::SystemServiceStartNeedsRoot.into());
+    }
+    if let Some(owner) = update_owner
+        && owner != read_owner(&registration)?
+    {
+        return Err(CommandFailure::AgentRunsOtherProgram.into());
     }
     if !can_start_login_agent(registration, daemon_path)? {
         return Ok(StartRoute::LastingChild);
@@ -478,7 +517,7 @@ async fn startup_status(instance: &DaemonInstance) -> anyhow::Result<Option<Daem
     tokio::task::spawn_blocking(move || read_cannot_start(&instance, &mut io::sink())).await?
 }
 
-/// Wait for the service manager's daemon and verify that it answered. Fails on a
+/// Return the service manager's verified connection. Fails on a
 /// handshake or ownership error, preferring the service's recorded reason on timeout.
 pub(super) async fn wait_for_registered_daemon(
     endpoint: DaemonEndpoint,
@@ -486,7 +525,7 @@ pub(super) async fn wait_for_registered_daemon(
     deadline: Duration,
     on_repairing: impl FnMut(DaemonRepairingDetails),
     timeout: impl FnOnce(ClientError) -> CommandFailure,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<DaemonConnection> {
     // The service manager owns the process, so there is no child exit to watch.
     match wait_for_handshake(endpoint, deadline, on_repairing, pending::<Infallible>()).await {
         Ok(HandshakeWaitEnd::Connected(connection)) => {
@@ -494,9 +533,11 @@ pub(super) async fn wait_for_registered_daemon(
                 Some(selected) => verify_scheduled_service(connection.client(), selected).await,
                 None => Ok(()),
             };
-            connection.close().await;
-            verified?;
-            Ok(())
+            if let Err(error) = verified {
+                connection.close().await;
+                return Err(error.into());
+            }
+            Ok(connection)
         }
         Ok(HandshakeWaitEnd::Ended(never)) => match never {},
         Err(failure) if is_not_ready_yet(&failure) => {
@@ -519,36 +560,51 @@ pub(super) async fn wait_for_registered_daemon(
     }
 }
 
-/// [`start_daemon`]'s body on its runtime.
-async fn start_and_wait(
+/// Return the connection that confirmed a fresh start. An already running
+/// service, including one under repair, has no startup connection. Fail as
+/// `start_daemon` describes.
+pub(super) async fn start_and_wait(
     instance: &DaemonInstance,
     endpoint: DaemonEndpoint,
     daemon_path: Option<&Path>,
+    update_owner: Option<ServiceOwner>,
     deadline: Duration,
     mut on_repairing: impl FnMut(DaemonRepairingDetails),
-) -> anyhow::Result<DaemonStart> {
+) -> anyhow::Result<(DaemonStart, Option<FreshStart>)> {
     if is_daemon_answering(&endpoint, &mut on_repairing).await? {
-        return Ok(DaemonStart::AlreadyRunning);
+        return Ok((DaemonStart::AlreadyRunning, None));
     }
     let route = if instance.isolated_home().is_some() {
         StartRoute::LastingChild
     } else {
         let registered_path = daemon_path.map(Path::to_owned);
-        tokio::task::spawn_blocking(move || start_registered_agent(registered_path.as_deref()))
-            .await
-            .context("the background service's start stopped before it answered")??
+        tokio::task::spawn_blocking(move || {
+            start_registered_agent(registered_path.as_deref(), update_owner)
+        })
+        .await
+        .context("the background service's start stopped before it answered")??
     };
     if let StartRoute::Agent(selected) = route {
-        wait_for_registered_daemon(endpoint, selected, deadline, on_repairing, |last_failure| {
-            CommandFailure::RegisteredNotAnswering {
+        let connection = wait_for_registered_daemon(
+            endpoint,
+            selected,
+            deadline,
+            on_repairing,
+            |last_failure| CommandFailure::RegisteredNotAnswering {
                 waited: deadline,
                 last_failure,
-            }
-        })
+            },
+        )
         .await?;
-        return Ok(DaemonStart::Started {
-            scope_refused: None,
-        });
+        return Ok((
+            DaemonStart::Started {
+                scope_refused: None,
+            },
+            Some(FreshStart {
+                connection,
+                child: None,
+            }),
+        ));
     }
     let LastingChild {
         process, mut exit, ..
@@ -561,16 +617,19 @@ async fn start_and_wait(
     let waited =
         wait_for_handshake(endpoint.clone(), deadline, &mut on_repairing, exit.as_mut()).await;
     match waited {
-        Ok(HandshakeWaitEnd::Connected(connection)) => {
-            connection.close().await;
-            Ok(DaemonStart::Started { scope_refused })
-        }
+        Ok(HandshakeWaitEnd::Connected(connection)) => Ok((
+            DaemonStart::Started { scope_refused },
+            Some(FreshStart {
+                connection,
+                child: Some(process),
+            }),
+        )),
         Ok(HandshakeWaitEnd::Ended(exited)) => {
             let status =
                 exited.context("could not read how the background service's process ended")?;
             // Another start's daemon may have taken the data folder this one exited on.
             if is_daemon_answering(&endpoint, &mut on_repairing).await? {
-                return Ok(DaemonStart::AlreadyRunning);
+                return Ok((DaemonStart::AlreadyRunning, None));
             }
             let exit = read_child_exit(&status, None);
             Err(match startup_status(instance).await {

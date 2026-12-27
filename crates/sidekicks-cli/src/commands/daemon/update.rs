@@ -1,5 +1,5 @@
-//! Keep a bundled service and the app that owns it on the same release.
-//! A check never starts the service. Only the app may stage its archive.
+//! Route updates to the installation that owns the service. Only the app may stage
+//! its complete archive. A standalone check never starts the service.
 
 use std::io::Write;
 use std::process::Stdio;
@@ -18,10 +18,12 @@ use crate::command_context::CommandContext;
 use crate::connected_command::{interruptible, run_listening_for_ctrl_c};
 use crate::exit_codes::ExitCode;
 
+mod standalone;
+
 const MAX_REPLY_BYTES: u64 = 512;
 const APP_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 
-/// Check or stage the installed app's update. Fail on an ambiguous owner,
+/// Update the service or stage the app update. Fail on an ambiguous owner,
 /// an unavailable feed or an answer inconsistent with the requested action.
 pub(super) fn update<Output: Write, ErrorOutput: Write>(
     check: bool,
@@ -45,7 +47,7 @@ pub(super) fn update<Output: Write, ErrorOutput: Write>(
             return report_app_update(&mut context.stdout, check, answer);
         }
     }
-    anyhow::bail!("This service has no bundled updater. Update it through its installer.")
+    standalone::run(check, context)
 }
 
 // A normal launch during a long download can turn the answering instance

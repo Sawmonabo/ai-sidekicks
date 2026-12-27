@@ -25,13 +25,9 @@ pub async fn launch_app_windowless(spawner: &Spawner) -> io::Result<WindowlessLa
     let child = spawner
         .run(|| {
             let daemon = real_path(&std::env::current_exe()?)?;
-            let folder = daemon
-                .parent()
-                .filter(|bin| bin.ends_with(r"resources\service\bin"))
-                .and_then(|bin| bin.ancestors().nth(3))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::Unsupported, "no desktop installation")
-                })?;
+            let folder = crate::service::desktop_installation(&daemon).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "no desktop installation")
+            })?;
             spawn_lasting_child(LastingCommand {
                 program: folder.join(format!("{APP_DISPLAY_NAME}.exe")),
                 arguments: vec![BANNER_ARGUMENT.to_owned()],

@@ -282,6 +282,37 @@ pub trait ScheduledService: std::fmt::Debug + Sync {
     fn uninstall(&self) -> io::Result<()>;
 }
 
+/// The app whose installation contains this program, if any. The two packaged
+/// launchers share the desktop's resource layout.
+pub(crate) fn desktop_installation(program: &Path) -> Option<&Path> {
+    #[cfg(target_os = "macos")]
+    let suffix = "Contents/Resources/service/bin";
+    #[cfg(not(target_os = "macos"))]
+    let suffix = "resources/service/bin";
+    program
+        .parent()
+        .filter(|bin| bin.ends_with(suffix))?
+        .ancestors()
+        .nth(Path::new(suffix).components().count())
+}
+
+/// The installer's update instructions for a packaged service. Standalone releases
+/// return none. Fail if the selected package marker cannot be read.
+pub fn packaged_service_update(program: &Path) -> io::Result<Option<&'static str>> {
+    let Some(root) = desktop_installation(program) else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(command) = crate::linux::service::package_update(root)? {
+        return Ok(Some(command));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    Ok(Some(
+        "Update the app and its background service in Settings › General.",
+    ))
+}
+
 /// This system's service scheduler, absent where the service starts another way.
 pub fn scheduled_service() -> Option<ServiceSchedule> {
     #[cfg(windows)]

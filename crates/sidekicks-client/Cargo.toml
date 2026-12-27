@@ -12,11 +12,12 @@ bytes.workspace = true
 futures.workspace = true
 garde.workspace = true
 interprocess.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-platforms.workspace = true
-sidekicks-std.workspace = true
+sidekicks-std = { workspace = true, features = ["outbound-http"] }
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

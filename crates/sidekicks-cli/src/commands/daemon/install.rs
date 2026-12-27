@@ -278,7 +278,8 @@ pub(crate) fn wait_for_installed_daemon(
                 last_failure,
             },
         );
-        interruptible(ctrl_c, waiting).await
+        interruptible(ctrl_c, waiting).await?.close().await;
+        Ok(())
     });
     repair_line.finish()?;
     waited

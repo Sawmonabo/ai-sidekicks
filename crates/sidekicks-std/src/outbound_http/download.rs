@@ -24,6 +24,26 @@ pub enum ExpectedDigest {
     Sha512([u8; 64]),
 }
 
+/// A successful response for a bounded, digest-checked download.
+pub struct Download {
+    response: Response,
+    size_cap: u64,
+}
+
+/// Progress through a response body before the digest comparison.
+#[derive(Clone, Copy, Debug)]
+pub enum DownloadProgress {
+    /// Bytes written so far and the server's declared size, when available.
+    Receiving {
+        /// Total bytes written.
+        bytes: u64,
+        /// Expected length, if the response gave one.
+        total: Option<u64>,
+    },
+    /// The last byte has been written and the digest will be compared.
+    Verifying,
+}
+
 /// Why a checked download failed, told apart by whether trying again can mend it.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckedDownloadError {
@@ -86,65 +106,96 @@ pub async fn download_checked(
     temporary_path: &Path,
 ) -> Result<(), CleanupFailures<CheckedDownloadError, io::Error>> {
     let unmade = |failure| CleanupFailures::new(failure, Vec::new(), DOWNLOADING);
-    let mut response = client
-        .get(url)
-        .send()
+    let response = request_download(client, url, size_cap)
         .await
-        .map_err(|error| unmade(CheckedDownloadError::Request(error.without_url())))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(unmade(CheckedDownloadError::Status(status)));
-    }
-    // The declared length is only a hint, so the cap is held on the bytes read too.
-    if response
-        .content_length()
-        .is_some_and(|declared| declared > size_cap)
-    {
-        return Err(unmade(CheckedDownloadError::TooLarge(size_cap)));
-    }
+        .map_err(unmade)?;
     let file = sidekicks_platforms::create_new_file(temporary_path, 0o600)
         .map_err(|error| unmade(CheckedDownloadError::Write(error)))?;
     let mut file = tokio::fs::File::from_std(file);
-    let written = write_checked(&mut response, &mut file, expected, size_cap).await;
+    let written = response
+        .write_checked(&mut file, expected, |_| Ok(()))
+        .await;
     drop(file);
     written.map_err(|failure| remove_file_after_failure(failure, temporary_path, DOWNLOADING))
 }
 
-// Writes `response`'s body to `file` while hashing it, held to `size_cap` bytes, flushes it, and
-// compares the whole digest with `expected`.
-async fn write_checked(
-    response: &mut Response,
-    file: &mut tokio::fs::File,
-    expected: &ExpectedDigest,
+/// Request a download without creating a destination. Fail on a refused status,
+/// transport error or excessive advertised size. Keep the cap for the body read.
+pub async fn request_download(
+    client: &Client,
+    url: &str,
     size_cap: u64,
-) -> Result<(), CheckedDownloadError> {
-    let mut digest = RunningDigest::for_expected(expected);
-    let mut written: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
+) -> Result<Download, CheckedDownloadError> {
+    let response = client
+        .get(url)
+        .send()
         .await
-        .map_err(|error| CheckedDownloadError::Body(error.without_url()))?
+        .map_err(|error| CheckedDownloadError::Request(error.without_url()))?;
+    if !response.status().is_success() {
+        return Err(CheckedDownloadError::Status(response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|value| value > size_cap)
     {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > size_cap {
-            return Err(CheckedDownloadError::TooLarge(size_cap));
-        }
-        digest.update(&chunk);
-        file.write_all(&chunk)
+        return Err(CheckedDownloadError::TooLarge(size_cap));
+    }
+    Ok(Download { response, size_cap })
+}
+
+impl Download {
+    /// Stream into a fresh file, report progress, flush and check the complete digest.
+    /// The caller owns the file and must discard it on any error or cancellation.
+    pub async fn write_checked(
+        mut self,
+        file: &mut tokio::fs::File,
+        expected: &ExpectedDigest,
+        mut report: impl FnMut(DownloadProgress) -> io::Result<()>,
+    ) -> Result<(), CheckedDownloadError> {
+        let response = &mut self.response;
+        let total = response.content_length();
+        let size_cap = self.size_cap;
+        let mut digest = RunningDigest::for_expected(expected);
+        let mut written: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
             .await
+            .map_err(|error| CheckedDownloadError::Body(error.without_url()))?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > size_cap {
+                return Err(CheckedDownloadError::TooLarge(size_cap));
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .map_err(CheckedDownloadError::Write)?;
+            report(DownloadProgress::Receiving {
+                bytes: written,
+                total,
+            })
             .map_err(CheckedDownloadError::Write)?;
+        }
+        file.flush().await.map_err(CheckedDownloadError::Write)?;
+        report(DownloadProgress::Verifying).map_err(CheckedDownloadError::Write)?;
+        let received = digest.finalize();
+        if received != expected.as_bytes() {
+            return Err(CheckedDownloadError::DigestMismatch {
+                received: base16ct::lower::encode_string(&received),
+            });
+        }
+        Ok(())
     }
-    file.flush().await.map_err(CheckedDownloadError::Write)?;
-    let received = digest.finalize();
-    if received != expected.as_bytes() {
-        return Err(CheckedDownloadError::DigestMismatch {
-            received: base16ct::lower::encode_string(&received),
-        });
-    }
-    Ok(())
 }
 
 impl ExpectedDigest {
+    /// Decode a release's SHA-256. Fail on any spelling other than 64 lowercase hex digits.
+    pub fn sha256_hex(value: &str) -> Option<Self> {
+        let mut bytes = [0; 32];
+        (base16ct::lower::decode(value, &mut bytes).ok()?.len() == bytes.len())
+            .then_some(Self::Sha256(bytes))
+    }
+
     // The digest's bytes.
     fn as_bytes(&self) -> &[u8] {
         match self {

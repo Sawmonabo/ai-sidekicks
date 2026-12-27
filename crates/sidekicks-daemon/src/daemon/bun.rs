@@ -233,14 +233,13 @@ impl BunPin {
             .iter()
             .find(|asset| asset.arch == RUNNING_ARCH && asset.is_musl == IS_MUSL_BUILD)
             .expect("bun's release has an asset for every build the service ships");
-        let mut digest = [0; 32];
-        base16ct::lower::decode(asset.sha256, &mut digest)
+        let digest = ExpectedDigest::sha256_hex(asset.sha256)
             .expect("each pinned SHA-256 is 64 lowercase hex digits");
         Self {
             version: BUN_VERSION,
             target: asset.target,
             program_name: system.program_name,
-            digest: ExpectedDigest::Sha256(digest),
+            digest,
         }
     }
 
