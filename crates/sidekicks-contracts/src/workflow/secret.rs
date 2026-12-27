@@ -23,6 +23,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::project::ProjectId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
+use crate::wire::instant::WireInstant;
 use crate::wire::text::{FreeFormText, pattern_text};
 
 ts_constants! {
@@ -228,7 +229,7 @@ macro_rules! workflow_secret_place {
 }
 
 workflow_secret_place! {
-    /// One secret as the chooser lists it: its place and name, and never its value.
+    /// A secret's place, name and creation time. The chooser never receives its value.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(
         tag = "scope",
@@ -242,6 +243,9 @@ workflow_secret_place! {
         secret_id: WorkflowSecretId,
         /// The secret's name.
         name: WorkflowSecretName,
+        /// When the record was created, unchanged by replacement.
+        #[garde(dive)]
+        created_at: WireInstant,
     }
 }
 

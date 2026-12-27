@@ -28,7 +28,19 @@ use sidekicks_workspace::repo::errors::RepoRefusal;
 
 use super::store::WorkflowSecretStore;
 
-const LIST: &str = "SELECT id, scope, scope_ref, name FROM workflow_secrets
+// A project can be forgotten during the keychain write. Recheck at publication,
+// but allow explicit deletion and cleanup of unpublished slots without the project.
+macro_rules! with_owner {
+    ($update:literal) => {
+        concat!(
+            $update,
+            " AND (scope_ref = '' OR EXISTS (SELECT 1 FROM projects
+                WHERE id = workflow_secrets.scope_ref))"
+        )
+    };
+}
+
+const LIST: &str = "SELECT id, scope, scope_ref, name, created_at FROM workflow_secrets
     WHERE removal_requested_at IS NULL ORDER BY name, scope, scope_ref";
 const PENDING: &str = "SELECT id FROM workflow_secrets
     WHERE removal_requested_at IS NOT NULL OR removal_slot IS NOT NULL ORDER BY id LIMIT 64";
@@ -42,16 +54,21 @@ const CREATE: &str = "INSERT INTO workflow_secrets
     SELECT @id, @id, @scope, @scope_ref, @name, @now, @now, @now
     WHERE (@scope_ref = '' OR EXISTS (SELECT 1 FROM projects WHERE id = @scope_ref))
     AND NOT EXISTS (SELECT 1 FROM workflow_secrets WHERE removal_slot = @id)";
-const PUBLISH: &str = "UPDATE workflow_secrets SET removal_requested_at = NULL
+const PUBLISH: &str = with_owner!(
+    "UPDATE workflow_secrets SET removal_requested_at = NULL
     WHERE id = @id AND value_slot = @slot AND removal_requested_at IS NOT NULL
-      AND removal_slot IS NULL
-      AND (scope_ref = '' OR EXISTS (SELECT 1 FROM projects WHERE id = workflow_secrets.scope_ref))";
-const STAGE: &str = "UPDATE workflow_secrets SET removal_slot = @slot
+      AND removal_slot IS NULL"
+);
+const STAGE: &str = with_owner!(
+    "UPDATE workflow_secrets SET removal_slot = @slot
     WHERE id = @id AND removal_requested_at IS NULL AND removal_slot IS NULL
-      AND NOT EXISTS (SELECT 1 FROM workflow_secrets WHERE value_slot = @slot)";
-const REPLACE: &str = "UPDATE workflow_secrets
+      AND NOT EXISTS (SELECT 1 FROM workflow_secrets WHERE value_slot = @slot)"
+);
+const REPLACE: &str = with_owner!(
+    "UPDATE workflow_secrets
     SET value_slot = removal_slot, removal_slot = value_slot, updated_at = @now
-    WHERE id = @id AND removal_slot = @slot AND removal_requested_at IS NULL";
+    WHERE id = @id AND removal_slot = @slot AND removal_requested_at IS NULL"
+);
 const RELEASE: &str = "UPDATE workflow_secrets SET removal_slot = NULL
     WHERE id = @id AND removal_slot = @slot AND value_slot <> @slot";
 const MARK: &str = "UPDATE workflow_secrets
@@ -259,6 +276,7 @@ impl WorkflowSecretRecords {
         }
         let secret_id =
             WorkflowSecretId::try_from(mint_uuid_v7()).expect("a minted UUID is a secret id");
+        let created_at = WireInstant::now();
         let insert = WriteStatement {
             sql: CREATE.into(),
             bindings: StatementBindings::Named(vec![
@@ -266,7 +284,7 @@ impl WorkflowSecretRecords {
                 text_binding("@scope", scope),
                 text_binding("@scope_ref", &scope_ref),
                 text_binding("@name", name.as_str()),
-                text_binding("@now", WireInstant::now().as_str()),
+                text_binding("@now", created_at.as_str()),
             ]),
             expected_row_count: Some(1),
         };
@@ -284,11 +302,13 @@ impl WorkflowSecretRecords {
             Some(scope_ref) => WorkflowSecretSummary::Project {
                 secret_id,
                 name,
+                created_at,
                 scope_ref,
             },
             None => WorkflowSecretSummary::Shared {
                 secret_id,
                 name,
+                created_at,
                 scope_ref: None,
             },
         })
@@ -416,15 +436,18 @@ fn id_column(row: &Row<'_>) -> rusqlite::Result<WorkflowSecretId> {
 fn summary(row: &Row<'_>) -> rusqlite::Result<WorkflowSecretSummary> {
     let secret_id = id_column(row)?;
     let name = text_column(row, 3, closed_word)?;
+    let created_at = text_column(row, 4, WireInstant::try_from)?;
     Ok(match text_column(row, 1, closed_word)? {
         WorkflowSecretScope::Project => WorkflowSecretSummary::Project {
             secret_id,
             name,
+            created_at,
             scope_ref: text_column(row, 2, |text| ProjectId::new(&text))?,
         },
         WorkflowSecretScope::Shared => WorkflowSecretSummary::Shared {
             secret_id,
             name,
+            created_at,
             scope_ref: None,
         },
     })

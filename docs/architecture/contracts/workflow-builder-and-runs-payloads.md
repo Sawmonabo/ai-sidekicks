@@ -837,16 +837,16 @@ interface WorkflowWebhookListenerReadResponse {
 // and neither ever falls back to a plaintext value. ----
 type WorkflowSecretScope = "project" | "shared";
 type WorkflowSecretId = string & { readonly __brand: "WorkflowSecretId" }; // a UUID the daemon mints
-// A secret's place: `project` with `scopeRef`, the project record's id, or `shared` with none. A
-// `project/` reference resolves in the project the run works in, so a run in no project resolves
-// only shared ones.
+// A run resolves project references in its own project. Outside one, it resolves only shared ones.
 type WorkflowSecretPlace = { scope: "project"; scopeRef: ProjectId } | { scope: "shared" };
-// One secret as the chooser lists it: its place and name, and never its value.
-type WorkflowSecretSummary = { secretId: WorkflowSecretId; name: string } & WorkflowSecretPlace;
+type WorkflowSecretSummary = WorkflowSecretPlace & {
+  secretId: WorkflowSecretId;
+  name: string;
+  createdAt: string;
+};
 
-// WorkflowSecretList — workflow.secret.list. The secrets a step's Credential chooser offers: every
-// secret, the shared ones and each project's, by name. Metadata only. A workflow belongs to no
-// project, so the request is the empty payload.
+// WorkflowSecretList — workflow.secret.list. No request fields. The chooser receives metadata
+// for shared and project secrets, including records kept after a project was forgotten.
 interface WorkflowSecretListResponse {
   secrets: WorkflowSecretSummary[];
 }

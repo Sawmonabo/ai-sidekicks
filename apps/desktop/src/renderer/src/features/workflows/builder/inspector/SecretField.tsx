@@ -33,9 +33,16 @@ export function SecretField(props: {
   const [recordId, chooseRecord] = useState<WorkflowSecretId>();
   const project = [...owners.keys()].find((id) => id === destination);
   const record = selected?.records.find(
-    ({ secret }) =>
-      secret.secretId === recordId && (secret.scope === "shared" || owners.has(secret.scopeRef)),
+    ({ secret, status }) =>
+      secret.secretId === recordId && (status === "active" || status === "removed"),
   );
+
+  function ownerCurrent(): boolean {
+    if (record?.secret.scope === "shared" || secrets.projectsCurrent()) return true;
+    secrets.retryProjects();
+    inspection.editing.report("Projects changed. Check the owner and try again.");
+    return false;
+  }
 
   function close(): void {
     show(undefined);
@@ -190,6 +197,7 @@ export function SecretField(props: {
           disabled={busy && editor !== "manage"}
           onOpenChange={(next) => {
             if (busy) return;
+            if (next) secrets.checkOwners(selected);
             show(next ? "manage" : undefined);
             update.reset();
             remove.reset();
@@ -215,35 +223,47 @@ export function SecretField(props: {
               <option value="" disabled>
                 Choose a project
               </option>
-              {selected.records.map(({ secret, owner }) => (
+              {selected.records.map(({ secret, owner, status }) => (
                 <option
                   key={secret.secretId}
                   value={secret.secretId}
-                  disabled={secret.scope === "project" && !owners.has(secret.scopeRef)}
+                  disabled={status === "unknown" || status === "ambiguous"}
                 >
                   {owner}
                 </option>
               ))}
             </select>
           </label>
+          {selected.records.some(({ status }) => status === "ambiguous") && (
+            <small>
+              Some removed projects have secrets with the same name and creation time. Deletion is
+              unavailable for those secrets.
+            </small>
+          )}
           {record !== undefined && (
             <>
-              {editor === "manage" && !busy && (
+              {editor === "manage" && !busy && record.status === "active" && (
                 <SecretValue
                   key={record.secret.secretId}
                   label="Replace value"
-                  submit={(secretValue) =>
-                    update.take({ secretId: record.secret.secretId, secretValue })
-                  }
+                  submit={(secretValue) => {
+                    if (ownerCurrent())
+                      update.take({ secretId: record.secret.secretId, secretValue });
+                  }}
                 />
               )}
               <WorkflowPopover
-                key={record.secret.secretId}
+                key={`${record.secret.secretId}:${record.status}:${record.owner}`}
                 label="Delete"
                 disabled={busy}
                 title={`Delete ${selected.name} · ${record.owner}?`}
               >
-                <Popover.Close disabled={busy} onClick={() => remove.take(record.secret.secretId)}>
+                <Popover.Close
+                  disabled={busy}
+                  onClick={() => {
+                    if (ownerCurrent()) remove.take(record.secret.secretId);
+                  }}
+                >
                   Delete
                 </Popover.Close>
               </WorkflowPopover>
