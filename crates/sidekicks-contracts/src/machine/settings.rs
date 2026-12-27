@@ -32,6 +32,7 @@ use crate::wire::{NullableSchema, nullable};
 mod approvals;
 mod file;
 mod provider;
+mod voice;
 
 pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
 pub use file::{MachineSettingsFileFault, StoredMachineSettings, parse_machine_settings_file};
@@ -39,6 +40,7 @@ pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
     ProviderKnobs, ProviderRowValue, ProviderRowValues, ProviderSettingValues,
 };
+pub use voice::{VoiceMode, VoiceSettings, VoiceSettingsChange};
 
 ts_constants! {
     /// Where the file sits, relative to the person's home folder.
@@ -340,34 +342,6 @@ pub struct NotificationSettings {
     pub web_address: WebAddressSettings,
 }
 
-/// Whether Space is held while talking or tapped to start and stop, on every provider.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum VoiceMode {
-    /// Held while talking.
-    Hold,
-    /// Tapped to start and stop.
-    Tap,
-}
-
-/// Voice preferences across sign-ins. The speaking voice and dictation language default to `null`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VoiceSettings {
-    /// How Space works.
-    pub mode: VoiceMode,
-    /// The app-wide preference, preserved while the provider lacks per-call voice selection.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>")]
-    pub call_voice: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
-    /// The dictation language, a language name the speech service takes.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>")]
-    pub dictation_language: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
-}
-
 /// `Back up automatically` and `Back up to`; a `folder` unset is the service's default folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -651,7 +625,7 @@ pub enum BackupSettingsChange {
     ),
 }
 
-/// Change one member. The backup controls change independently. Other groups are written whole.
+/// Change one member. The backup and voice controls change independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 #[garde(allow_unvalidated)]
@@ -720,8 +694,8 @@ pub enum MachineSettingsChange {
         #[schemars(with = "NullableSchema<PlacedPath>")]
         Option<PlacedPath>,
     ),
-    /// The voice settings, whole.
-    Voice(VoiceSettings),
+    /// One voice control.
+    Voice(VoiceSettingsChange),
 }
 
 /// Why a settings file was found broken.
@@ -871,6 +845,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<NotificationSettings>(),
         Definition::read::<VoiceMode>(),
         Definition::read::<VoiceSettings>(),
+        Definition::read::<VoiceSettingsChange>(),
         Definition::read::<BackupSettings>(),
         Definition::read::<BackupSettingsChange>(),
         Definition::read::<BranchNamePattern>(),

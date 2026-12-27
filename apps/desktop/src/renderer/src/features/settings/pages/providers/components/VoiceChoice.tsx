@@ -96,7 +96,13 @@ function DictationLanguage({
   const descriptionLines = [control.hint];
   return (
     <MachineSettingRow
-      preferences={preferences}
+      preferences={{
+        ...preferences,
+        refusalFor: (member) => {
+          const refusal = preferences.refusalFor(member);
+          return refusal?.voiceField === "dictationLanguage" ? refusal : undefined;
+        },
+      }}
       member="voice"
       control={control}
       descriptionLines={descriptionLines}
@@ -117,7 +123,6 @@ function DictationLanguage({
           ]}
           onChoose={(selected) =>
             preferences.choose("voice", {
-              ...voice,
               dictationLanguage: selected === "" ? null : selected,
             })
           }

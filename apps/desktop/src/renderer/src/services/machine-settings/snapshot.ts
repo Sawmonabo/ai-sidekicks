@@ -19,7 +19,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
  */
 export type MachineSettingsMember = keyof MachineSettingsChanges;
 
-/** The value each control sends. A backup change carries only the field being edited. */
+/** The value each control sends. Backup and voice changes carry just the edited field. */
 export type MachineSettingsChanges = {
   [Change in MachineSettingsChange as keyof Change]: Change[keyof Change];
 };
@@ -27,6 +27,7 @@ export type MachineSettingsChanges = {
 /** A refusal follows the control that sent the change even after the page reopens. */
 export interface MachineSettingsWriteRefusal extends Refusal {
   readonly backupField?: keyof MachineSettings["backup"];
+  readonly voiceField?: keyof MachineSettings["voice"];
 }
 
 /** Everything a settings row needs, rebuilt on transition and held by identity. */

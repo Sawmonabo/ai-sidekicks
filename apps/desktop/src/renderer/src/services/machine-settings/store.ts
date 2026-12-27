@@ -209,7 +209,11 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   }
 
   async #write(member: MachineSettingsMember, change: MachineSettingsChange): Promise<void> {
-    if (this.#disposed || (member === "backup" && this.#writesInFlight.has(member))) return;
+    if (
+      this.#disposed ||
+      ((member === "backup" || member === "voice") && this.#writesInFlight.has(member))
+    )
+      return;
     const answer = this.#answers.supersedeAndClaim(this, ANSWER_KEY);
     // A later successful enable in another window retires both install and cleanup retries.
     const wakeAttempt =
@@ -234,7 +238,9 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       refusal =
         "backup" in change
           ? { ...failure, backupField: "folder" in change.backup ? "folder" : "automatic" }
-          : failure;
+          : "voice" in change
+            ? { ...failure, voiceField: "mode" in change.voice ? "mode" : "dictationLanguage" }
+            : failure;
     }
     if (
       !this.#disposed &&

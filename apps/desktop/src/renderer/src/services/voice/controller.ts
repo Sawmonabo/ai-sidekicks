@@ -78,7 +78,7 @@ export class VoiceController {
   #sendOnRelease = false;
   #call: Conversation | undefined;
   #retry: (() => void) | undefined;
-  #commands = Promise.resolve();
+  #commands: Promise<VoiceState | undefined> | undefined;
   #stateFailure: string | undefined;
   #disposed = false;
 
@@ -104,77 +104,59 @@ export class VoiceController {
   start(): void {
     if (this.#release || this.#disposed) return;
     // A first-line command may arrive before a composer has subscribed to the device's state.
-    this.#commands = new Promise<void>((resolve) => {
-      this.#release = openReopeningSubscription({
-        signal: this.#bridge.transportReconnect,
-        subject: VOICE_STATE_STREAM,
-        firstOpenFailure: "refuseAndRetry",
-        open: (deliver, end) => this.#bridge.daemon.subscribe(VOICE_STATE_STREAM, {}, deliver, end),
-        onFrame: (message) => {
-          this.#stateFailure = undefined;
-          this.#move(message as VoiceState);
-          resolve();
-        },
-        onReopenRefusal: (failure) => {
-          if (!failure) return;
-          this.#stateFailure = refusedActWords("check voice", failure);
-          const { selection } = this.#reading;
-          if (selection.state === "prepared")
-            this.report(selection.sessionId, { reason: "notice", words: this.#stateFailure });
-          resolve();
-        },
-      });
-    });
+    this.#queue(
+      new Promise<VoiceState | undefined>((resolve) => {
+        const release = openReopeningSubscription({
+          signal: this.#bridge.transportReconnect,
+          subject: VOICE_STATE_STREAM,
+          firstOpenFailure: "refuseAndRetry",
+          open: (deliver, end) =>
+            this.#bridge.daemon.subscribe(VOICE_STATE_STREAM, {}, deliver, end),
+          onFrame: (message) => {
+            this.#stateFailure = undefined;
+            this.#move(message as VoiceState);
+            resolve(this.#reading.selection);
+          },
+          onReopenRefusal: (failure) => {
+            if (!failure) return;
+            this.#stateFailure = refusedActWords("check voice", failure);
+            const { selection } = this.#reading;
+            if (selection.state === "prepared")
+              this.report(selection.sessionId, { reason: "notice", words: this.#stateFailure });
+            resolve(undefined);
+          },
+        });
+        this.#release = () => {
+          release();
+          resolve(undefined);
+        };
+      }),
+    );
   }
 
   command(sessionId: SessionId, argument: string): Promise<boolean> | undefined {
+    if (argument === "tap" || argument === "hold") return this.#saveMode(sessionId, argument);
     const off = argument === "off";
-    const kind = off ? this.kindFor(sessionId) : voiceKindForWord(argument);
-    if (!off && !kind && argument !== "hold" && argument !== "tap") return undefined;
+    const requested = voiceKindForWord(argument);
+    if (!off && !requested) return undefined;
     this.start();
-    const result = this.#commands.then(async () => {
-      if (this.#disposed) return false;
+    // A clear waits for the initial reading or the preceding local prepare. Once addressed, it
+    // cannot follow a newer selection made by another window while this request was waiting.
+    const prior = this.#commands ?? Promise.resolve(this.#reading.selection);
+    const result = prior.then(async (selection) => {
+      if (this.#disposed) return undefined;
       this.dismiss(sessionId);
-      if (argument === "tap" || argument === "hold") {
-        const store = machineSettingsHolder.acquire(this.#bridge);
-        store.start();
-        let voice = store.snapshot().reading?.settings.voice;
-        if (!voice) {
-          try {
-            const reading = await this.#bridge.machineSettings.read();
-            voice = (store.snapshot().reading ?? reading).settings.voice;
-          } catch {
-            this.report(sessionId, { reason: "notice", words: "Couldn't read voice settings" });
-            return false;
-          }
-        }
-        if (this.#disposed) return false;
-        if (store.snapshot().pendingMembers.has("voice")) {
-          this.report(sessionId, { reason: "notice", words: "Waiting for voice settings" });
-          return false;
-        }
-        if (voice.mode !== argument) {
-          await store.choose("voice", { ...voice, mode: argument });
-          if (this.#disposed) return false;
-          const failure = store.snapshot().refusalByMember.get("voice");
-          if (failure) {
-            this.report(sessionId, {
-              reason: "notice",
-              words: refusedActWords("save voice settings", failure),
-            });
-            return false;
-          }
-        }
-        return true;
-      }
+      const kind =
+        requested ??
+        (selection?.state === "prepared" && selection.sessionId === sessionId
+          ? selection.kind
+          : undefined);
       if (this.#stateFailure || !kind || (off && this.kindFor(sessionId) !== kind)) {
         this.report(sessionId, {
           reason: "notice",
-          words:
-            this.#stateFailure ??
-            (kind ? "The voice action changed" : "Voice is off in this session"),
+          words: this.#stateFailure ?? (kind ? "The voice action changed" : "Voice is already off"),
         });
-        return false;
+        return undefined;
       }
       const before = this.#reading.selection;
       const answer = await callDaemon(this.#bridge, "voice.state.update", {
@@ -182,10 +164,10 @@ export class VoiceController {
         kind,
         action: off ? "clear" : "prepare",
       });
-      if (this.#disposed) return false;
+      if (this.#disposed) return undefined;
       if (answer.status === "served") {
         if (before === this.#reading.selection) this.#move(answer.value);
-        return true;
+        return answer.value;
       }
       const failure = startFailure(answer.refusal.code);
       this.report(
@@ -200,13 +182,10 @@ export class VoiceController {
             }
           : failure,
       );
-      return false;
+      return undefined;
     });
-    this.#commands = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
+    this.#queue(result);
+    return result.then((answer) => answer !== undefined);
   }
 
   report(sessionId: SessionId, value: VoiceNotice, retry?: () => void): void {
@@ -308,6 +287,36 @@ export class VoiceController {
     this.#release?.();
     this.#release = undefined;
     this.#move(IDLE.selection);
+  }
+
+  #queue(result: Promise<VoiceState | undefined>): void {
+    this.#commands = result;
+    const clear = () => {
+      if (this.#commands === result) this.#commands = undefined;
+    };
+    void result.then(clear, clear);
+  }
+
+  async #saveMode(sessionId: SessionId, mode: VoiceMode): Promise<boolean> {
+    if (this.#disposed) return false;
+    const store = machineSettingsHolder.acquire(this.#bridge);
+    store.start();
+    if (store.snapshot().pendingMembers.has("voice")) {
+      this.report(sessionId, { reason: "notice", words: "Waiting for voice settings" });
+      return false;
+    }
+    this.dismiss(sessionId);
+    await store.choose("voice", { mode });
+    if (this.#disposed) return false;
+    const failure = store.snapshot().refusalByMember.get("voice");
+    if (failure) {
+      this.report(sessionId, {
+        reason: "notice",
+        words: refusedActWords("save voice settings", failure),
+      });
+      return false;
+    }
+    return true;
   }
 
   #move(selection: VoiceState): void {

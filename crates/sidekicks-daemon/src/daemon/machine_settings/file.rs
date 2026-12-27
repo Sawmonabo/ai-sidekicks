@@ -30,7 +30,7 @@ use sidekicks_contracts::machine::settings::{
     MachineSettings, MachineSettingsChange, MachineSettingsReading,
     ProjectBranchPatternRefusedDetails, ProviderCommandPathValues, ProviderKnobValues,
     ProviderSettingValues, SettingsFileRepair, SettingsFileRepairCause, SettingsFileRepairSource,
-    StoredMachineSettings, parse_machine_settings_file,
+    StoredMachineSettings, VoiceSettingsChange, parse_machine_settings_file,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -702,7 +702,12 @@ fn apply_change(
                 .map_err(MachineSettingsFileError::BranchNamePattern)?;
         }
         MachineSettingsChange::CloneFolder(value) => settings.clone_folder = value,
-        MachineSettingsChange::Voice(value) => settings.voice = value,
+        MachineSettingsChange::Voice(change) => match change {
+            VoiceSettingsChange::Mode(mode) => settings.voice.mode = mode,
+            VoiceSettingsChange::DictationLanguage(language) => {
+                settings.voice.dictation_language = language
+            }
+        },
     }
     Ok(())
 }

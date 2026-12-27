@@ -11,7 +11,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 The mode, the call voice and the dictation language are keys in the machine's settings file, read and written through the preload bridge's `machineSettings.read()` / `machineSettings.write(change)` ([§Settings Surface Reads And Writes](./settings-payloads.md#settings-surface-reads-and-writes)):
 
-- `voice.mode`: `hold` or `tap`, one for every provider, default `hold`.
+- `voice.mode` is `hold` or `tap`, one for every provider, default `hold`. Saving a gesture or language updates only that field and preserves the other choices. Both gestures insert dictation into the draft for review. Only Send or Enter submits it.
 - `voice.callVoice` holds the app-wide speaking voice preference across sign-ins. Preserve it and any session override while Codex lacks independent selection. Never apply either by writing account settings or sending an unsupported field. Once independent selection works, resolve the session override or global choice at call start.
 - `voice.dictationLanguage`: the language dictation sends, picked on the `Dictation language` row of Settings › Providers › Claude Code, under the line `Also the language Claude Code replies in. Applies to sessions started later.`. Missing, it follows Claude Code's own `language` as the person's Claude Code settings give it; a pick is passed to the app's Claude Code sessions as `language` in `--settings`, so it also sets the language Claude Code replies in there.
 
