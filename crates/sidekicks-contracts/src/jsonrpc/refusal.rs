@@ -18,7 +18,7 @@ refusal_codes! {
     AccountAlreadySignedIn = "account.alreadySignedIn" (FailedPrecondition, 409);
     /// A signed-in machine tried to open a chain that already holds statements.
     AccountChainAlreadyOpen = "account.chain.alreadyOpen" (FailedPrecondition, 409);
-    /// The machine has no hosted account to delete.
+    /// The machine has no verified sign-in for the requested hosted account operation.
     AccountNotSignedIn = "account.notSignedIn" (FailedPrecondition, 409);
     /// The `WebAuthn` ceremony challenge presented at verification is unknown, already consumed, or
     /// expired.

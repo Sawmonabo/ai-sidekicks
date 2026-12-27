@@ -8,6 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::account::methods::{ACCOUNT_NAME_JSON_BYTES, fits_token_reply};
 use crate::account::oauth::OAuthRequestUri;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
@@ -243,6 +244,8 @@ pub struct WebAuthnAccountCreationOptionsIssueRequest {
     /// The pushed request.
     pub request_uri: OAuthRequestUri,
     /// The new account's name.
+    #[schemars(extend("maxJsonBytes" = ACCOUNT_NAME_JSON_BYTES))]
+    #[garde(custom(fits_token_reply))]
     pub display_name: FreeFormText<{ usize::MAX }>,
 }
 

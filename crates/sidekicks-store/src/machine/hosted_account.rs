@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 
 use rusqlite::OptionalExtension as _;
+use sidekicks_contracts::account::methods::AccountReadResponse;
 use sidekicks_contracts::account::sign_in::AccountSignOutCause;
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::session::id::UserId;
@@ -35,22 +36,16 @@ const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
     "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause
      WHERE singleton = 1";
 
-/// The hosted identity the token grant supplied. The local machine owner stays separate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostedUser {
-    /// The identity on the issuing relay.
-    pub user_id: UserId,
-    /// The account's name as of the last sign-in.
-    pub display_name: FreeFormText<{ usize::MAX }>,
-}
+const UPDATE_HOSTED_NAME_SQL: &str = "UPDATE hosted_account SET display_name = @displayName
+     WHERE singleton = 1 AND relay_origin = @relayOrigin AND user_id = @userId";
 
 /// This machine's hosted sign-in record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedAccount {
     /// The relay's web origin, whose host is the passkey check's relying party.
     pub relay_origin: SiteOrigin,
-    /// The account this machine is signed in as; `None` while signed out.
-    pub user: Option<HostedUser>,
+    /// The most recent verified hosted identity, separate from the local owner.
+    pub user: Option<AccountReadResponse>,
     /// Why the relay signed this machine out, kept until the next sign-in.
     pub signed_out_cause: Option<AccountSignOutCause>,
 }
@@ -111,7 +106,7 @@ pub async fn read_hosted_account(
             .filter(|origin| origin.as_str().starts_with("https://"))
             .ok_or(HostedAccountError::StoredRelayOrigin)?,
         user: match (user_id, display_name) {
-            (Some(id), Some(name)) if signed_out_cause.is_none() => Some(HostedUser {
+            (Some(id), Some(name)) if signed_out_cause.is_none() => Some(AccountReadResponse {
                 user_id: UserId::new(&id).map_err(HostedAccountError::StoredUserId)?,
                 display_name: FreeFormText::new(name)?,
             }),
@@ -130,16 +125,12 @@ pub async fn read_hosted_account(
 pub async fn record_hosted_sign_in(
     machines: &MachineRegistry,
     relay_origin: &SiteOrigin,
-    user: HostedUser,
+    user: AccountReadResponse,
 ) -> Result<HostedAccount, WriteError> {
     machines
         .register_local_owner(WriteStatement {
             sql: Cow::Borrowed(RECORD_HOSTED_SIGN_IN_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@relayOrigin", relay_origin.as_str()),
-                text_binding("@userId", user.user_id.text().as_str()),
-                text_binding("@displayName", user.display_name.as_str()),
-            ]),
+            bindings: identity_bindings(relay_origin, &user),
             expected_row_count: Some(1),
         })
         .await?;
@@ -148,6 +139,31 @@ pub async fn record_hosted_sign_in(
         user: Some(user),
         signed_out_cause: None,
     })
+}
+
+/// Cache only the verified account's new name. Fail if a different account now
+/// occupies the slot or the write fails. The local machine owner never changes.
+pub async fn record_hosted_name(
+    writer: &DatabaseWriter,
+    relay_origin: &SiteOrigin,
+    user: &AccountReadResponse,
+) -> Result<(), WriteError> {
+    writer
+        .write(vec![WriteStatement {
+            sql: Cow::Borrowed(UPDATE_HOSTED_NAME_SQL),
+            bindings: identity_bindings(relay_origin, user),
+            expected_row_count: Some(1),
+        }])
+        .await?;
+    Ok(())
+}
+
+fn identity_bindings(relay_origin: &SiteOrigin, user: &AccountReadResponse) -> StatementBindings {
+    StatementBindings::Named(vec![
+        text_binding("@relayOrigin", relay_origin.as_str()),
+        text_binding("@userId", user.user_id.text().as_str()),
+        text_binding("@displayName", user.display_name.as_str()),
+    ])
 }
 
 /// Records this machine as signed out, with the relay's `cause` kept until the next sign-in, or

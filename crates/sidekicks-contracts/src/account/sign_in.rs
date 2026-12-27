@@ -296,7 +296,7 @@ sign_in_state! {
         SignedIn {
             /// The account.
             user_id: UserId,
-            /// The name the account supplied at sign-in.
+            /// The last name verified with the signed-in account.
             display_name: FreeFormText<{ usize::MAX }>,
         },
         /// A sign-in waits.

@@ -1,8 +1,9 @@
-//! The hosted account's local methods expose only the public sign-in state.
+//! The hosted account's local methods expose the public identity and sign-in state.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountRead};
 use sidekicks_contracts::account::sign_in::{
     AccountDelete, AccountSignIn, AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse,
     AccountSignInCodeSubmit, AccountSignInCodeSubmitResponse, AccountSignInSubscribe,
@@ -15,11 +16,21 @@ use sidekicks_ipc::stream::latest_value::watch_values;
 
 use crate::hosted_account::HostedSignIn;
 
-/// Registers sign-in, its latest-state subscription, sign-out and explicit account deletion.
+/// Register account, name and sign-in operations. Refuse a duplicate method.
 pub(crate) fn register(
     registry: &mut MethodRegistryBuilder,
     account: Arc<HostedSignIn>,
 ) -> Result<(), RegistrationError> {
+    let read = Arc::clone(&account);
+    registry.register::<AccountRead, _>(move |_, context| {
+        let account = Arc::clone(&read);
+        async move { account.read_account(context.cancellation).await }.boxed()
+    })?;
+    let rename = Arc::clone(&account);
+    registry.register::<AccountNameUpdate, _>(move |request, context| {
+        let account = Arc::clone(&rename);
+        async move { account.rename(request, &context.cancellation).await }.boxed()
+    })?;
     let sign_in = Arc::clone(&account);
     registry.register::<AccountSignIn, _>(move |request, context| {
         let account = Arc::clone(&sign_in);

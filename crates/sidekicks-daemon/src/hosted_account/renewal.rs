@@ -33,13 +33,23 @@ impl InstantJob for HostedSignIn {
                         "the sign-out is still unsaved"
                     );
                 }
-            } else if session.signed_in()
-                && let Err(error) = self.trade(&mut session).await
-            {
-                tracing::warn!(
-                    error = error.as_ref() as &dyn std::error::Error,
-                    "the hosted sign-in could not be renewed"
-                );
+            } else if session.signed_in() {
+                if let Err(error) = self.trade(&mut session).await {
+                    tracing::warn!(
+                        error = error.as_ref() as &dyn std::error::Error,
+                        "the hosted sign-in could not be renewed"
+                    );
+                } else if let Ok((origin, user_id)) = self.selected_account()
+                    && let Err(error) = self
+                        .refresh_account(&mut session, &origin, user_id, &self.services.stop)
+                        .await
+                    && !self.services.stop.is_cancelled()
+                {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not refresh the hosted account name"
+                    );
+                }
             }
             Ok(())
         })

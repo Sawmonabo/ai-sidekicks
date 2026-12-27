@@ -26,6 +26,7 @@ mod callback_owner;
 mod credential_provider;
 mod oauth_client;
 mod owed_revoke;
+mod profile;
 mod renewal;
 mod retry_waits;
 mod sign_out;
@@ -41,7 +42,7 @@ pub(crate) use self::owed_revoke::revoke_before_erase;
 
 /// Services used to verify a sign-in and keep it across restarts.
 pub(crate) struct HostedSignInStart {
-    /// The writer for signed-out state.
+    /// The writer for the last verified name and signed-out state.
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The registrations and owner used for local policy.
     pub(crate) machines: Arc<MachineRegistry>,
@@ -80,6 +81,7 @@ struct Session {
     due: Option<SystemTime>,
     retry: usize,
     has_unsaved_sign_out: bool,
+    name_unsaved: bool,
 }
 
 impl Session {
@@ -135,6 +137,7 @@ impl HostedSignIn {
             due: None,
             retry: 0,
             has_unsaved_sign_out: false,
+            name_unsaved: false,
         };
         if session.signed_in() {
             session.due = Some(services.clock.now());

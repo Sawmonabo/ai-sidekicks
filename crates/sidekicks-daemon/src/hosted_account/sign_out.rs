@@ -3,13 +3,11 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::account::sign_in::{AccountDeleteRequest, AccountSignOutCause};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::machine::hosted_account::record_hosted_sign_out;
 use tokio_util::sync::CancellationToken;
 
-use super::oauth_client::RelayOAuthError;
+use super::profile::call_failure;
 use super::retry_waits::retry_wait;
 use super::token_trade::{AccountError, KEY_ITEM, stored_refresh_token};
 use super::{HostedSignIn, Session};
@@ -49,39 +47,15 @@ impl HostedSignIn {
         cancellation: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let mut session = self.session.lock().await;
-        if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        let Some((issuer, user)) = session.record.as_ref().and_then(|record| {
-            record
-                .user
-                .as_ref()
-                .map(|user| (&record.relay_origin, user))
-        }) else {
-            return Err(DomainError::new(
-                "This computer is signed out.",
-                RefusalCode::AccountNotSignedIn,
+        let (calls, _) = self
+            .verified_account(
+                &mut session,
+                &selected.expected_relay_origin,
+                selected.expected_user_id,
+                cancellation,
             )
-            .into());
-        };
-        if issuer != &selected.expected_relay_origin || user.user_id != selected.expected_user_id {
-            return Err(DomainError::new(
-                "The signed-in account changed · Check the account and try again",
-                RefusalCode::AccountNotSignedIn,
-            )
-            .into());
-        }
-        let calls = self
-            .signed_calls(&mut session)
-            .await
-            .map_err(call_failure)?;
-        if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        calls
-            .delete_account()
-            .await
-            .map_err(|error| call_failure(Box::new(error)))?;
+            .await?;
+        calls.delete_account().await.map_err(call_failure)?;
         // The issuer deleted every family. A local cleanup error cannot undo that decision.
         self.clear_sign_in(&mut session, SignOut::Deleted)
             .await
@@ -138,6 +112,7 @@ impl HostedSignIn {
             SignOut::Revoked(cause) => Some(cause),
         };
         session.retry = 0;
+        session.name_unsaved = false;
         session.has_unsaved_sign_out = true;
         self.state.send_replace(session.state(None));
         self.flush_sign_out(session).await?;
@@ -180,15 +155,5 @@ impl HostedSignIn {
             .map(|credentials| credentials.refresh_token);
         drop(session);
         self.revocations.erase(origin, token).await;
-    }
-}
-
-fn call_failure(error: AccountError) -> HandlerError {
-    match error
-        .downcast_ref::<RelayOAuthError>()
-        .and_then(RelayOAuthError::refusal)
-    {
-        Some(refusal) => refusal.into(),
-        None => HandlerError::Internal(error),
     }
 }

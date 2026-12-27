@@ -5,13 +5,15 @@ use std::io::Write;
 use anyhow::Context as _;
 use clap::Subcommand;
 use futures::StreamExt as _;
+use garde::Validate as _;
 use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
-use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::subscription::Subscription;
+use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountNameUpdateRequest};
 use sidekicks_contracts::account::sign_in::{
     AccountDelete, AccountDeleteRequest, AccountSignInState, AccountSignOut,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::GuestCli;
 
 use self::login::login;
@@ -40,7 +42,20 @@ pub(crate) enum AccountCommand {
     /// Sign this computer out of the hosted account.
     Logout,
     /// Show the hosted account's name and id or the current sign-in state.
-    Show,
+    Show {
+        /// Require a signed-in account and print the hosted id and name as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change your hosted account name without changing past activity.
+    Rename {
+        /// The new display name. Quote a name that contains spaces.
+        #[arg(value_parser = name_update)]
+        name: AccountNameUpdateRequest,
+        /// Print the service receipt as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Permanently delete the hosted account and sign out. Local data stays.
     Delete {
         #[command(flatten)]
@@ -63,7 +78,9 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
             no_browser: *no_browser,
         },
         AccountCommand::Logout => MissingGateway::Logout,
-        AccountCommand::Show | AccountCommand::Delete { .. } => MissingGateway::Start,
+        AccountCommand::Show { .. }
+        | AccountCommand::Rename { .. }
+        | AccountCommand::Delete { .. } => MissingGateway::Start,
     };
     if guest.is_none()
         && matches!(
@@ -102,21 +119,34 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
                         .await?;
                     Ok(Some("Signed out".to_owned()))
                 }
-                AccountCommand::Show | AccountCommand::Delete { .. } => {
-                    let state = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
-                        result = current_state(client) => result?,
-                    };
-                    let AccountCommand::Delete { confirmation, json } = command else {
-                        return Ok(Some(show(state)));
-                    };
+                AccountCommand::Rename { name, json } => {
                     let client = CommandClient {
                         guest,
                         client,
                         cancel,
                         json: *json,
                     };
+                    let receipt = client.call::<AccountNameUpdate>(name).await?;
+                    client
+                        .render(&receipt, |_| {
+                            Ok(format!(
+                                "Hosted account renamed · {}",
+                                one_line(name.display_name.as_str())
+                            ))
+                        })
+                        .map(Some)
+                }
+                AccountCommand::Show { json } | AccountCommand::Delete { json, .. } => {
+                    let client = CommandClient {
+                        guest,
+                        client,
+                        cancel,
+                        json: *json,
+                    };
+                    let AccountCommand::Delete { confirmation, .. } = command else {
+                        return show(&client).await.map(Some);
+                    };
+                    let state = current_state(&client).await?;
                     delete(&client, state, confirmation, stderr).await
                 }
             }
@@ -133,6 +163,16 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
     writeln!(context.stdout, "{line}")?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)
+}
+
+fn name_update(text: &str) -> Result<AccountNameUpdateRequest, String> {
+    let request = AccountNameUpdateRequest {
+        display_name: FreeFormText::new(text.to_owned()).map_err(|error| error.to_string())?,
+    };
+    request
+        .validate()
+        .map_err(|error| format!("Choose a shorter name · {error}"))?;
+    Ok(request)
 }
 
 async fn delete(

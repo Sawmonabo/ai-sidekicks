@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{MethodFilter, get, post};
-use sidekicks_contracts::account::methods::AccountChainOpen;
+use sidekicks_contracts::account::methods::{AccountChainOpen, AccountNameUpdate, AccountRead};
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::device::DeviceStatementList;
 use sidekicks_contracts::method::Method;
@@ -137,6 +137,8 @@ where
         (_, pushed_request),
         (_, token_request),
         (_, revoke_request),
+        (_, account_read),
+        (_, name_update),
         (_, account_delete),
         (_, statement_list),
         (_, authorize),
@@ -176,6 +178,8 @@ where
             &revoke_request,
             post(oauth::revoke::revoke_token::<S, V, L>).route_layer(count()),
         )
+        .route(&account_read, post(user_record::read_account::<S, V, L>))
+        .route(&name_update, post(user_record::update_name::<S, V, L>))
         .route(&account_delete, post(delete::delete_account::<S, V, L>))
         .route(
             &statement_list,
@@ -207,7 +211,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 13] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 15] {
     [
         (
             MethodFilter::POST,
@@ -229,6 +233,8 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 13] {
         (MethodFilter::POST, OAUTH_PAR_PATH.to_owned()),
         (MethodFilter::POST, OAUTH_TOKEN_PATH.to_owned()),
         (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
+        (MethodFilter::POST, route_path::<AccountRead>()),
+        (MethodFilter::POST, route_path::<AccountNameUpdate>()),
         (MethodFilter::POST, route_path::<AccountDelete>()),
         (MethodFilter::POST, route_path::<DeviceStatementList>()),
         (

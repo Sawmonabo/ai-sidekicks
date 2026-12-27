@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use oauth2::{CsrfToken, PkceCodeChallenge};
 use serde::de::DeserializeOwned;
+use sidekicks_contracts::account::methods::AccountReadResponse;
 use sidekicks_contracts::account::oauth::{
     OAuth32ByteValue, OAuthAuthorizationCodeGrant, OAuthAuthorizationCodeRequest,
     OAuthAuthorizationCodeResponse, OAuthClientId, OAuthCodeChallengeMethodS256, OAuthCodeVerifier,
@@ -32,7 +33,7 @@ use sidekicks_mcp::oauth::redirect_receiver::{
     ATTEMPT_LIFETIME, CallbackPath, REDEMPTION_BOUND, RedirectListener, RedirectReceiver,
 };
 use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
-use sidekicks_store::machine::hosted_account::{HostedUser, record_hosted_sign_in};
+use sidekicks_store::machine::hosted_account::record_hosted_sign_in;
 use sidekicks_store::machine::identity_key::IdentityKeyError;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
@@ -460,7 +461,7 @@ impl HostedSignIn {
             calls,
             expires_at: started + Duration::from_secs(u64::from(reply.expires_in)),
         };
-        let user = HostedUser {
+        let user = AccountReadResponse {
             user_id: reply.sidekicks_user_id,
             display_name: reply.sidekicks_display_name.clone(),
         };

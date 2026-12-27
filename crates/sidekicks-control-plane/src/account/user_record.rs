@@ -1,13 +1,23 @@
-//! The account's user record as the passkey routes read it: the user a signed-in caller is, or
+//! The account's user record for passkeys and account settings: the user a signed-in caller is, or
 //! the one a passkey belongs to, with the user handle their passkeys were made under. A row that
 //! does not read as these types fails the read.
 
+use axum::Json;
+use axum::extract::{Extension, State};
 use serde::Deserialize;
+use sidekicks_contracts::account::methods::{
+    AccountNameUpdateRequest, AccountNameUpdateResponse, AccountReadResponse,
+};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::webauthn::ceremony::UserHandle;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 
-use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
+use super::{AccountRoutes, RouteOutcome, settle};
+use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
+use crate::server::received_json::ReceivedJson;
+use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId, SignedInUser};
 
 /// One user: their id, the name a passkey is labeled with, and the user handle every passkey of
 /// theirs holds, kept as the base64url text of the handle's bytes.
@@ -32,4 +42,60 @@ pub(crate) fn read_user<S: AccountStore>(
             &[SqlValue::Text(user_id.to_owned())],
         )?
         .pop())
+}
+
+/// Return just the signed-in caller's id and display name. Refuse a deleted account
+/// even when deletion landed between admission and the account step.
+pub(super) async fn read_account<S: SharedAccountStore, V, L>(
+    State(routes): State<AccountRoutes<S, V, L>>,
+    request_id: Option<Extension<RequestId>>,
+    SignedInUser { user_id }: SignedInUser,
+    ReceivedJson(EmptyPayload {}): ReceivedJson<EmptyPayload>,
+) -> Result<Json<AccountReadResponse>, ControlPlaneRefusal> {
+    let outcome = routes
+        .store
+        .run_step(move |store| -> RouteOutcome<AccountReadResponse> {
+            Ok(read_user(store, &user_id)?
+                .map(|user| AccountReadResponse {
+                    user_id: user.id,
+                    display_name: user.display_name,
+                })
+                .ok_or(ControlPlaneRefusal::Unauthenticated(
+                    AuthenticationFault::TokenInvalid,
+                )))
+        })
+        .await;
+    settle(request_id.as_deref(), outcome).map(Json)
+}
+
+/// Update the caller's name in the same transaction that verifies the row still exists.
+/// Leave the account id, passkey handle and recorded actions untouched.
+pub(super) async fn update_name<S: SharedAccountStore, V, L>(
+    State(routes): State<AccountRoutes<S, V, L>>,
+    request_id: Option<Extension<RequestId>>,
+    SignedInUser { user_id }: SignedInUser,
+    ReceivedJson(request): ReceivedJson<AccountNameUpdateRequest>,
+) -> Result<Json<AccountNameUpdateResponse>, ControlPlaneRefusal> {
+    let clock = routes.clock;
+    let outcome = routes
+        .store
+        .run_step(move |store| -> RouteOutcome<AccountNameUpdateResponse> {
+            if read_user(store, &user_id)?.is_none() {
+                return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                    AuthenticationFault::TokenInvalid,
+                )));
+            }
+            let updated_at =
+                WireInstant::from_timestamp(clock()?).expect("the clock reads a four-digit year");
+            store.execute(
+                "UPDATE users SET display_name = ?1 WHERE id = ?2",
+                &[
+                    SqlValue::Text(request.display_name.into_string()),
+                    SqlValue::Text(user_id),
+                ],
+            )?;
+            Ok(Ok(AccountNameUpdateResponse { updated_at }))
+        })
+        .await;
+    settle(request_id.as_deref(), outcome).map(Json)
 }

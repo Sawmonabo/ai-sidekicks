@@ -280,12 +280,12 @@ Agent-surface codes (Plan-013 D-013-11; the provider axis, D-013-17).
 
 ### Account
 
-The hosted account's sign-in and deletion refusals ([Hosted Account Payload Contracts §Account Sign-In Method Registry](./hosted-account-payloads.md#account-sign-in-method-registry); Plan-015 T5.4). No `data.fields`. A sign-in the relay cannot be reached for is refused with [`relay.connectionFailed`](#relay) and one the relay limits with [`relay.rateLimited`](#relay); a pushed request the relay refuses, and any other failed attempt, is no refusal but an outcome `account.signIn.subscribe` reports, with one reason from its closed set. The control plane refuses expired requests on the sign-in page and checks the opening statements on `account.chain.open`.
+The hosted account's sign-in, profile and deletion refusals ([Hosted Account Payload Contracts §Account Sign-In Method Registry](./hosted-account-payloads.md#account-sign-in-method-registry); Plan-015 T5.4). No `data.fields`. A sign-in the relay cannot be reached for is refused with [`relay.connectionFailed`](#relay) and one the relay limits with [`relay.rateLimited`](#relay); a pushed request the relay refuses, and any other failed attempt, is no refusal but an outcome `account.signIn.subscribe` reports, with one reason from its closed set. The control plane refuses expired requests on the sign-in page and checks the opening statements on `account.chain.open`.
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
 | `account.alreadySignedIn` | `account.signIn` on a machine already signed in to the hosted account; nothing starts. A sign-in still waiting is no refusal: a new `account.signIn` replaces it | `failedPrecondition` | 409 |
-| `account.notSignedIn` | The service must be signed in to the selected account at the confirmed relay before calling `account.delete` | `failedPrecondition` | 409 |
+| `account.notSignedIn` | The service cannot verify the selected account at the original relay for `account.read`, `account.name.update` or `account.delete`. Sign in or check the selected account before trying again | `failedPrecondition` | 409 |
 | `account.chain.alreadyOpen` | Another sign-in already opened the chain. `account.chain.open` leaves it intact | `failedPrecondition` | 409 |
 | `device.statement.refused` | The opening statements fail verification or their keys differ from those enrolled on this account | `invalidArgument` | 422 |
 | `account.relay.notConfigured` | `account.signIn` on a machine with no relay address set and none given in the request, so there is no relay to sign in at; the same request succeeds once one is set | `failedPrecondition` | 409 |
