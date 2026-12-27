@@ -386,6 +386,7 @@ pub(crate) async fn register_method_inputs(
         spawner: resource_copy_spawner.clone(),
         settings: live_settings.clone(),
         daemon_program,
+        voice: &session.changes.voice,
         provider_sessions: Arc::clone(&session.provider_sessions),
         appender: Arc::clone(&session.appender),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
@@ -634,7 +635,7 @@ pub(crate) async fn register_method_inputs(
         Arc::clone(&review),
         Arc::clone(&driver_methods),
         Arc::clone(&settings),
-        accounts.starts,
+        Arc::clone(&accounts.starts),
     )?;
     let voice = Arc::new(crate::ipc::handlers::voice::VoiceMethods {
         limits: Arc::clone(&limits),
@@ -644,7 +645,8 @@ pub(crate) async fn register_method_inputs(
         git: git.clone(),
         sleep: Arc::clone(&session.idle_sleep),
         settings: Arc::clone(&settings),
-        accounts: Arc::clone(&providers.ports.provider_accounts),
+        starts: accounts.starts,
+        updates: Arc::clone(&accounts.methods.publisher),
         observer: Arc::clone(&accounts.methods.observer),
         appender: Arc::clone(&session.appender),
         writer: Arc::clone(&database.writer),

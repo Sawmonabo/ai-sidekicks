@@ -107,7 +107,7 @@ pub(super) fn register_provider_account_registration(
                 // The removal and its mark must finish even if the caller disconnects.
                 tokio::spawn(async move {
                     let _change = sources.sign_in.begin_account_change()?;
-                    let _in_flight = sources
+                    let in_flight = sources
                         .accounts_in_flight
                         .begin(request.account_id.clone())
                         .ok_or(ProviderSignInError::InFlight)?;
@@ -115,7 +115,7 @@ pub(super) fn register_provider_account_registration(
                     let removal = sources
                         .accounts
                         .remove_account(
-                            &request.account_id,
+                            &in_flight,
                             sources.live_turns.as_ref(),
                             &sources.token_custody,
                             &sources.providers,
@@ -306,7 +306,7 @@ async fn resupply_token(
 ) -> Result<(ProviderAccountId, ProviderId), HandlerError> {
     let method = ProviderAccountRegister::DESCRIPTOR.method;
     // Wait for a sign-out to publish its new generation before replacing the credential.
-    let _in_flight = sources
+    let in_flight = sources
         .accounts_in_flight
         .take_when_free(|| {
             sources
@@ -335,6 +335,7 @@ async fn resupply_token(
             )
             .await?;
     }
+    in_flight.before_credential_change().await?;
     let token: SecretString = resupply.non_interactive_token.into_secret();
     match sources
         .token_custody

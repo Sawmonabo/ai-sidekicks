@@ -1,8 +1,8 @@
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
-import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
-import { useSyncExternalStore } from "react";
+import type { VoiceBinding, VoiceKind } from "@ai-sidekicks/contracts/voice";
+import { useMemo, useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import { accountIdentity } from "#renderer/lib/provider-accounts/listing.js";
@@ -32,7 +32,7 @@ export function useVoice(
   provider: ProviderSection | undefined;
   accountId: ProviderAccountId | undefined;
   registry: ProviderAccountReadHold;
-  binding: string | undefined;
+  binding: VoiceBinding | undefined;
   resolving: boolean;
   active: boolean;
 } {
@@ -56,16 +56,18 @@ export function useVoice(
           (row) => row.provider === lead.providerName,
         )
       : undefined;
-  const binding =
-    identity?.credentialGeneration !== undefined && offered
-      ? JSON.stringify([
-          identity.provider,
-          lead?.providerAccountId,
-          identity.accountId,
-          identity.credentialGeneration,
-          offered,
-        ])
-      : undefined;
+  const { provider: providerId, accountId, credentialGeneration } = identity ?? {};
+  const pinned = typeof lead?.providerAccountId === "string";
+  const binding = useMemo<VoiceBinding | undefined>(
+    () =>
+      offered !== undefined &&
+      providerId !== undefined &&
+      accountId !== undefined &&
+      credentialGeneration !== undefined
+        ? { provider: providerId, accountId, credentialGeneration, pinned }
+        : undefined,
+    [offered, providerId, accountId, credentialGeneration, pinned],
+  );
   return {
     state,
     value,

@@ -30,6 +30,7 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
 use crate::account::registry::tests::{create_workflow_steps_table, register};
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount, open_test_registry};
+use crate::account::sign_in::AccountsInFlight;
 use crate::account::token_custody::ProviderTokenCustody;
 use crate::account::token_custody::tests::snapshot;
 use crate::driver::contract::MockProviderDriver;
@@ -145,9 +146,12 @@ impl Fixture {
         live_sessions: Vec<SessionId>,
         drivers: &ProviderRegistry,
     ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
+        let guard = Arc::new(AccountsInFlight::default())
+            .begin(self.account_id().clone())
+            .expect("the account is free");
         self.registry
             .remove_account(
-                self.account_id(),
+                &guard,
                 &LiveSessions(live_sessions),
                 &self.custody,
                 drivers,

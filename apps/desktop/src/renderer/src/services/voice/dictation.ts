@@ -88,6 +88,7 @@ export class Dictation {
   async #start(): Promise<void> {
     const { bridge, sessionId } = this.#target;
     const reply = await callDaemon(bridge, "voice.dictation.start", {
+      binding: this.#target.binding,
       sessionId,
       operationId: this.#operationId,
     });

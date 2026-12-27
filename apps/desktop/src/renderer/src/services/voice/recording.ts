@@ -1,6 +1,6 @@
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { VoiceDictationFailure } from "@ai-sidekicks/contracts/voice";
+import type { VoiceBinding, VoiceDictationFailure } from "@ai-sidekicks/contracts/voice";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 
@@ -12,6 +12,7 @@ export type VoiceFailure =
 /** A voice operation is tied to its originating conversation through every asynchronous step. */
 export interface RecordingTarget {
   readonly sessionId: SessionId;
+  readonly binding: VoiceBinding;
   readonly bridge: PlatformBridge;
   readonly clock: Clock;
   readonly onLevel: (level: number) => void;
@@ -29,6 +30,7 @@ export function startFailure(code: string): VoiceFailure {
       return { reason: "notOn" };
     case "provider.capability.unsupported":
       return { reason: "unavailable" };
+    case "provider.account.signInInFlight":
     case "provider.account.notAuthenticated":
       return { reason: "signInRefused" };
     default:

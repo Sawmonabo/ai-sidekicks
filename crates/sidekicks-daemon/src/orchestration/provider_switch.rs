@@ -54,6 +54,8 @@ mod rearm;
 /// The acceptance and settlement of agents' binding switches, one for the daemon; see the module
 /// doc.
 pub(crate) struct ProviderSwitches {
+    /// A lead leaving its provider must finish the old conversation's media first.
+    pub(crate) voice: Arc<sidekicks_provider::voice::state::VoiceActivity>,
     /// The first unreadable sequence, if any, of a damaged session.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The process owner composes the old conversation for a hand-over export.
@@ -509,6 +511,7 @@ mod tests {
             ));
             let providers = Arc::new(providers);
             let switches = ProviderSwitches {
+                voice: Arc::default(),
                 read_damaged_from_sequence: Arc::new(|_| None),
                 sessions: test_provider_sessions(
                     settings_folder.path(),

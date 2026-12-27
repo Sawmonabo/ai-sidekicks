@@ -82,6 +82,7 @@ export class CallPeer {
       }
       const operationId = crypto.randomUUID();
       const reply = await callDaemon(bridge, "voice.call.start", {
+        binding: this.#target.binding,
         operationId,
         sessionId,
         offerSdp,

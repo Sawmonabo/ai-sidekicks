@@ -115,9 +115,12 @@ impl ClaudeDriver {
         &self,
         request: &RecordingRequest,
     ) -> Result<Option<Connection>, Failure> {
-        let account = &request.account;
+        let account = &request.binding.account_id;
         let accounts = self.sources.ports.provider_accounts.require_port()?;
-        let generation = accounts.read_credential_generation(account.clone()).await?;
+        let generation = request.binding.credential_generation;
+        if accounts.read_credential_generation(account.clone()).await? != generation {
+            return Ok(None);
+        }
         let folders = self.sources.account_folders(account).await?;
         let environment = self
             .sources
@@ -236,7 +239,7 @@ impl ClaudeDriver {
         folders: &ProviderAccountFolders,
         environment: Vec<(String, String)>,
     ) -> Result<ClaudeSettingsReply, Failure> {
-        let account = &request.account;
+        let account = &request.binding.account_id;
         let config = guest.map_or_else(
             || claude_account_config_folder(&environment),
             |guest| {

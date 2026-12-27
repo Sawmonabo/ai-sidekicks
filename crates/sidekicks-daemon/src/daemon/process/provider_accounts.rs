@@ -115,6 +115,8 @@ pub(crate) struct ProviderAccountPlaneStart<'start> {
     pub(crate) spawner: Spawner,
     /// The daemon's program, for platforms with a bundled helper.
     pub(crate) daemon_program: &'start Path,
+    /// Media bound to a credential that a switch, sign-in or removal may retire.
+    pub(crate) voice: &'start Arc<sidekicks_provider::voice::state::VoiceActivity>,
     /// The sessions' provider processes, whose level control a switch moves a level through.
     pub(crate) provider_sessions: Arc<ProviderSessions>,
     /// Where a switch's settlements are appended.
@@ -233,6 +235,7 @@ pub(crate) async fn build_provider_account_plane(
         machine_device_id,
         spawner,
         daemon_program,
+        voice,
         provider_sessions,
         appender,
         read_damaged_from_sequence,
@@ -295,7 +298,7 @@ pub(crate) async fn build_provider_account_plane(
         }
     });
     let home_lock = Arc::new(AccountHomeLock::default());
-    let accounts_in_flight = Arc::new(AccountsInFlight::default());
+    let accounts_in_flight = Arc::new(AccountsInFlight::new(voice));
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
         settings,

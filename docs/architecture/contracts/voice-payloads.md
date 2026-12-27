@@ -32,7 +32,7 @@ The window mints a private UUID for each start. Only the issuing connection and 
 | `voice.call.subscribe` | `subscription` | `VoiceOperation` | `VoiceCallFrame` (stream) |
 | `voice.list` | `query` | `VoiceListRequest` | `VoiceListResponse` |
 
-Preparing or starting dictation on an ineligible account refuses `voice.accountNotEntitled` (403) with `{reason: signInKindNotEntitled, provider}`. Calls have independent checks. Preparing or starting either action can report a missing session, provider or current account (`session.notFound`, `provider.notFound`, `provider.account.notRegistered`). A missing action refuses `provider.capability.unsupported` with `{providerId, leg}`, where `leg` is `dictation` or `voiceCall`. A clear or start outside the prepared session and kind refuses `voice.notOn` (409). Replacing a recording discards unfinished audio. Dictated words stay in the draft until Send or Enter.
+Preparing or starting dictation on an ineligible account refuses `voice.accountNotEntitled` (403) with `{reason: signInKindNotEntitled, provider}`. Calls have independent checks. Preparing or starting either action can report a missing session, provider or current account (`session.notFound`, `provider.notFound`, `provider.account.notRegistered`). A missing action refuses `provider.capability.unsupported` with `{providerId, leg}`, where `leg` is `dictation` or `voiceCall`. A clear or start outside the prepared session and kind refuses `voice.notOn` (409). The original gesture and every retry carry the same `binding`. The daemon verifies the selection against the lead, registered account and current payer. A stale selection refuses `voice.notOn` before sending audio. A sign-in whose writer may still be active refuses both starts with `provider.account.signInInFlight`. A provider or account move ends the affected operation before transferring the conversation. Replacing a recording discards unfinished audio. Dictated words stay in the draft until Send or Enter.
 
 A call requires the admitted account and a ready session. An unavailable service or connection refuses `provider.unavailable`. A signed-out account refuses `provider.account.notAuthenticated`. A confirmed spent allowance refuses `provider.account.allowanceExhausted` (429). An unanswered request can return `provider.timeout`. A failed start, including an unreadable sign-in, returns `voice.call.startFailed` (503). No voice display read is required.
 
@@ -57,9 +57,18 @@ interface VoiceOperation {
   operationId: string; // UUID
 }
 
+// These are expected values only. The daemon selects the account. No credential travels with a start.
+interface VoiceBinding {
+  provider: ProviderId;
+  accountId: ProviderAccountId;
+  credentialGeneration: CredentialGeneration;
+  pinned: boolean;
+}
+
 // Dictation, on a Claude Code session. The request carries no mode: hold or tap is the window's,
 // read from the machine's settings file, and the socket runs the same in both.
 interface VoiceDictationStartRequest extends VoiceOperation {
+  binding: VoiceBinding;
   sessionId: SessionId;
 }
 // One frame of the recording's audio: 16 kHz 16-bit mono PCM, at most 100 ms (3,200 bytes) and whole
@@ -103,6 +112,7 @@ type VoiceDictationFailure =
 // the offer in `thread/realtime/start` on that session's existing thread, includes the earlier
 // spoken exchange and returns Codex's answer.
 interface VoiceCallStartRequest extends VoiceOperation {
+  binding: VoiceBinding;
   sessionId: SessionId;
   offerSdp: string; // non-empty
 }

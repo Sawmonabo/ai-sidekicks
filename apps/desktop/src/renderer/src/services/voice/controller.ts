@@ -1,6 +1,6 @@
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { VoiceKind, VoiceState } from "@ai-sidekicks/contracts/voice";
+import type { VoiceBinding, VoiceKind, VoiceState } from "@ai-sidekicks/contracts/voice";
 import { VOICE_STATE_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -36,7 +36,7 @@ export interface SpeechPress {
   readonly mode: VoiceMode;
   readonly clock: Clock;
   readonly composer: string;
-  readonly binding: string;
+  readonly binding: VoiceBinding;
   readonly insert: SpokenInsertion;
   readonly isCurrent: () => boolean;
   readonly commit: (words: string | undefined) => void;
@@ -75,7 +75,7 @@ export class VoiceController {
   #reading = IDLE;
   #level = 0;
   #dictation: Dictation | undefined;
-  #binding: string | undefined;
+  #binding: VoiceBinding | undefined;
   #call: Conversation | undefined;
   #retry: (() => void) | undefined;
   #commands: Promise<VoiceState | undefined> | undefined;
@@ -198,8 +198,8 @@ export class VoiceController {
     }
   }
 
-  checkBinding(sessionId: SessionId, binding: string | undefined): void {
-    if (!this.kindFor(sessionId) || !this.#binding || binding === this.#binding) return;
+  checkBinding(sessionId: SessionId, binding: VoiceBinding | undefined): void {
+    if (!this.kindFor(sessionId) || !this.#binding || sameBinding(this.#binding, binding)) return;
     // A live peer and audio retained for retry must never cross an account change.
     this.#close();
     this.#publish({ ...IDLE, selection: this.#reading.selection });
@@ -266,12 +266,12 @@ export class VoiceController {
     }
   }
 
-  retry(sessionId: SessionId, binding: string | undefined): void {
+  retry(sessionId: SessionId, binding: VoiceBinding | undefined): void {
     if (
       this.#stateFailure ||
       this.#reading.notice?.sessionId !== sessionId ||
       !binding ||
-      this.#binding !== binding
+      !sameBinding(this.#binding, binding)
     )
       return;
     const retry = this.#retry;
@@ -371,12 +371,18 @@ export class VoiceController {
   }
 
   #target(
-    { sessionId, clock, kind }: Pick<SpeechPress, "sessionId" | "clock" | "kind">,
+    {
+      sessionId,
+      clock,
+      kind,
+      binding,
+    }: Pick<SpeechPress, "sessionId" | "clock" | "kind" | "binding">,
     current: () => boolean,
   ): RecordingTarget {
     return {
       bridge: this.#bridge,
       sessionId,
+      binding,
       clock,
       onLevel: (level) => {
         if (!current() || this.#level === level) return;
@@ -400,11 +406,16 @@ export class VoiceController {
   }
 
   #conversation(
-    { sessionId, clock, kind }: Pick<SpeechPress, "sessionId" | "clock" | "kind">,
+    {
+      sessionId,
+      clock,
+      kind,
+      binding,
+    }: Pick<SpeechPress, "sessionId" | "clock" | "kind" | "binding">,
     held: HeldSpeech[] = [],
   ): Conversation {
     if (this.#call) return this.#call;
-    const press = { sessionId, clock, kind };
+    const press = { sessionId, clock, kind, binding };
     const target = this.#target(press, () => this.#call === call);
     const call: Conversation = new Conversation(
       target,
@@ -433,3 +444,14 @@ export class VoiceController {
 export const voices: KeyBoundHolder<PlatformBridge, VoiceController> = new KeyBoundHolder(
   (bridge) => new VoiceController(bridge),
 );
+
+function sameBinding(left: VoiceBinding | undefined, right: VoiceBinding | undefined): boolean {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.accountId === right.accountId &&
+    left.credentialGeneration === right.credentialGeneration &&
+    left.provider === right.provider &&
+    left.pinned === right.pinned
+  );
+}

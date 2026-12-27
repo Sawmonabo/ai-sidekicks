@@ -37,6 +37,7 @@ use crate::account::credential_home::{CredentialHome, home_path};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
+use crate::account::sign_in::InFlightGuard;
 use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
 use crate::account::usage_turns::sightings::release_account_sightings_statement;
 use crate::driver::contract::error::DriverError;
@@ -203,7 +204,7 @@ pub(in crate::account) fn require_token_owner(
 }
 
 impl ProviderAccountRegistry {
-    /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
+    /// Removes the account reserved by `in_flight`, holding its home so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
     /// marked with its provider's next account made current. Publish the removal and its
     /// successor at this point, even if cleanup later fails. The publisher keeps the choice
@@ -217,13 +218,14 @@ impl ProviderAccountRegistry {
     /// marked, when a later step fails, the marked row kept for the sweep.
     pub async fn remove_account(
         &self,
-        account_id: &ProviderAccountId,
+        in_flight: &InFlightGuard,
         live_turns: &dyn AccountLiveTurns,
         token_custody: &ProviderTokenCustody,
         drivers: &ProviderRegistry,
         home_lock: &AccountHomeLock,
         publish: impl FnOnce(&ProviderId, Option<&RegisteredAccount>, Option<Arc<DefaultChoice>>),
     ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
+        let account_id = in_flight.account_id();
         let _home = home_lock.hold(account_id.clone()).await;
         if let Some(sessions) = BoundedVec::new(live_turns.sessions_with_live_turns(account_id)) {
             return Err(ProviderAccountRemovalError::SessionsRunning(sessions));
@@ -246,6 +248,9 @@ impl ProviderAccountRegistry {
             {
                 return Err(ProviderAccountRemovalError::StepsWaiting(runs));
             }
+            // Retire media only after the removal checks. Keep the publisher free while
+            // the old call closes and records its duration against this registration.
+            in_flight.before_credential_change().await?;
             let mut publication = self.publication().await;
             // Another switch may have moved the mark during the home checks. All changes
             // to an existing default share this hold.

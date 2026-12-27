@@ -46,7 +46,7 @@ pub(super) fn register_provider_account_credential_home_reset(
                 let (unanswered, pending) = oneshot::channel();
                 let reset = tokio::spawn(async move {
                     let _change = change;
-                    let _in_flight = in_flight;
+                    in_flight.before_credential_change().await?;
                     let driver = sources
                         .providers
                         .lookup(&account.provider)

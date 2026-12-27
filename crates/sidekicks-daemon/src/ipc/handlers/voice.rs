@@ -7,46 +7,40 @@ use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderLeg;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::voice::{
-    VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceAction, VoiceCallFrame,
-    VoiceCallStart, VoiceCallStartRequest, VoiceCallStartResponse, VoiceCallStop,
-    VoiceCallSubscribe, VoiceDictationFrame, VoiceDictationStart, VoiceDictationStartRequest,
-    VoiceDictationStop, VoiceDictationSubscribe, VoiceDictationWrite, VoiceKind, VoiceList,
-    VoiceListResponse, VoiceState, VoiceStateSubscribe, VoiceStateUpdate, VoiceStateUpdateRequest,
+    VoiceAction, VoiceCallFrame, VoiceCallStart, VoiceCallStartRequest, VoiceCallStartResponse,
+    VoiceCallStop, VoiceCallSubscribe, VoiceDictationFrame, VoiceDictationStart,
+    VoiceDictationStartRequest, VoiceDictationStop, VoiceDictationSubscribe, VoiceDictationWrite,
+    VoiceKind, VoiceList, VoiceListResponse, VoiceState, VoiceStateSubscribe, VoiceStateUpdate,
+    VoiceStateUpdateRequest,
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_provider::account::observer::ProviderAccountObserver;
-use sidekicks_provider::driver::ProviderAccountReader;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::provider_leg_unsupported;
 use sidekicks_provider::voice::call::{Call, CallRequest, End};
 use sidekicks_provider::voice::recording::{Recording, Stop};
 use sidekicks_provider::voice::state::{VoiceActivity, VoiceOwner, VoiceSession};
-use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
+use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_session::idle_sleep::SessionIdleSleep;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 
-use super::driver::{DriverMethodReadError, DriverMethodSources};
+use super::driver::DriverMethodSources;
+use super::provider_account::notifications::ProviderAccountNotifications;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use history::{SpokenLog, notice};
 
+mod binding;
 mod history;
 
 /// Voice shares the existing account reader, event log and provider sessions.
@@ -63,8 +57,10 @@ pub(crate) struct VoiceMethods {
     pub(crate) settings: Arc<MachineSettingsFile>,
     /// The same git runner the session uses to locate its branch.
     pub(crate) git: sidekicks_workspace::git::process::GitRunner,
-    /// Resolves an unpinned account.
-    pub(crate) accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    /// Serializes admission with the session's sign-in and default moves.
+    pub(crate) starts: Arc<dyn SessionAccountStarts>,
+    /// Committed account changes also invalidate operations in background sessions.
+    pub(crate) updates: Arc<ProviderAccountNotifications>,
     /// Owns renewal of the selected account's sign-in.
     pub(crate) observer: Arc<ProviderAccountObserver>,
     /// Notices and the two sides of a spoken exchange.
@@ -73,12 +69,6 @@ pub(crate) struct VoiceMethods {
     pub(crate) writer: Arc<DatabaseWriter>,
     /// Publishes usage changes after the call's duration is committed.
     pub(crate) limits: Arc<crate::orchestration::budget_accountant::limits::LimitChanges>,
-}
-
-struct Selection {
-    provider: ProviderId,
-    account: ProviderAccountId,
-    driver: Arc<dyn ProviderDriver>,
 }
 
 fn internal(error: impl Into<Box<dyn Error + Send + Sync>>) -> HandlerError {
@@ -94,65 +84,6 @@ fn operation_ended() -> HandlerError {
 }
 
 impl VoiceMethods {
-    async fn selected(
-        &self,
-        session: SessionId,
-        kind: VoiceKind,
-    ) -> Result<Selection, HandlerError> {
-        let state =
-            read_session_state_through::<DriverMethodReadError>(&self.sources.pool, session)
-                .await?;
-        if matches!(
-            state,
-            None | Some(SessionState::Closed | SessionState::PurgeRequested)
-        ) {
-            return Err(session_not_found(&session).into());
-        }
-        let (provider, bound, driver) = read_session_driver::<DriverMethodReadError>(
-            &self.sources.pool,
-            &self.sources.providers,
-            self.sources.read_damaged_from_sequence.as_ref(),
-            session,
-        )
-        .await?;
-        let offered = self
-            .sources
-            .providers
-            .descriptor(&provider)?
-            .voice_kinds
-            .contains(&kind);
-        let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
-        match kind {
-            VoiceKind::Dictation => {
-                let leg = driver
-                    .dictation()
-                    .filter(|_| offered)
-                    .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::Dictation))?;
-                if !leg.entitled(account.clone()).await? {
-                    return Err(DomainError::new(
-                        "This account does not offer dictation.",
-                        RefusalCode::VoiceAccountNotEntitled,
-                    )
-                    .with_detail(VoiceAccountNotEntitledDetails {
-                        reason: VoiceAccountNotEntitledReason::SignInKindNotEntitled,
-                        provider,
-                    })
-                    .into());
-                }
-            }
-            VoiceKind::Call => {
-                if !offered || driver.voice_call().is_none() {
-                    return Err(provider_leg_unsupported(&provider, ProviderLeg::VoiceCall).into());
-                }
-            }
-        }
-        Ok(Selection {
-            provider,
-            account,
-            driver,
-        })
-    }
-
     fn require_on(&self, session_id: SessionId, kind: VoiceKind) -> Result<(), HandlerError> {
         let expected = VoiceState::Prepared { session_id, kind };
         if lock(&self.activity.session).current() != expected {
@@ -176,7 +107,7 @@ impl VoiceMethods {
                 VoiceState::Off {}
             }
             VoiceAction::Prepare => {
-                self.selected(session_id, kind).await?;
+                self.selected(session_id, kind, None).await?;
                 VoiceState::Prepared { session_id, kind }
             }
         };
@@ -217,29 +148,6 @@ impl VoiceMethods {
         Ok(state)
     }
 
-    // Sleep and lifecycle waits can outlive a change of account or action. Never redirect a
-    // pending gesture to the new payer, even when that driver supports the same kind.
-    async fn recheck(
-        &self,
-        session: SessionId,
-        kind: VoiceKind,
-        expected: &Selection,
-        context: &HandlerContext,
-    ) -> Result<(), HandlerError> {
-        self.require_on(session, kind)?;
-        let current = self.selected(session, kind).await?;
-        if current.account != expected.account
-            || current.provider != expected.provider
-            || !Arc::ptr_eq(&expected.driver, &current.driver)
-        {
-            return Err(operation_ended());
-        }
-        if context.cancellation.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        Ok(())
-    }
-
     async fn record(
         &self,
         request: VoiceDictationStartRequest,
@@ -247,8 +155,6 @@ impl VoiceMethods {
     ) -> Result<EmptyPayload, HandlerError> {
         let session = request.session_id;
         let kind = VoiceKind::Dictation;
-        self.require_on(session, kind)?;
-        let selection = self.selected(session, kind).await?;
         let language = self
             .settings
             .read()
@@ -258,37 +164,33 @@ impl VoiceMethods {
             .voice
             .dictation_language
             .map(FreeFormText::into_string);
-        // Waking can take the session transition lock, which a purge holds while closing voice.
-        let hold = self.sleep.hold(session).await.map_err(internal)?;
-        let _transition = self.transitions.acquire(session).await;
-        let mut work = self.activity.lifecycle.lock().await;
-        self.recheck(session, kind, &selection, &context).await?;
-        work.finish(&self.activity).await?;
-        if context.cancellation.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        let Selection {
-            driver, account, ..
-        } = selection;
+        let mut admission = self
+            .admit(session, kind, &request.binding, &context)
+            .await?;
+        let driver = admission.selection.driver;
+        let hold = admission.sleep;
+        let withdrawn = admission.withdrawn;
+        let owner = VoiceOwner::new(&context, request.operation_id, request.binding);
         let (recording, request) = Recording::open(
-            VoiceOwner::new(&context, request.operation_id),
+            owner,
             session,
-            account,
             Arc::clone(&self.observer),
             language,
             self.git.clone(),
         );
         *lock(&self.activity.recording) = Some(recording);
-        work.recording = Some(tokio::spawn(async move {
+        admission.work.recording = Some(tokio::spawn(async move {
             let _hold = hold;
             let signal = request.stop.clone();
             let outlet = request.outlet.clone();
-            let failure = driver
+            let leg = driver
                 .dictation()
-                .expect("the recording checked the driver's leg")
-                .record(request)
-                .await;
-            outlet.end(failure, *signal.borrow() == Stop::Cancel);
+                .expect("the recording checked the driver's leg");
+            tokio::select! {
+                biased;
+                () = withdrawn => outlet.end(None, true),
+                failure = leg.record(request) => outlet.end(failure, *signal.borrow() == Stop::Cancel),
+            }
         }));
         Ok(EmptyPayload {})
     }
@@ -301,74 +203,96 @@ impl VoiceMethods {
         let device = context.calling_device("voice.call.start")?;
         let session = request.session_id;
         let kind = VoiceKind::Call;
-        self.require_on(session, kind)?;
-        let selection = self.selected(session, kind).await?;
-        let hold = self.sleep.hold(session).await.map_err(internal)?;
-        let _transition = self.transitions.acquire(session).await;
-        let mut work = self.activity.lifecycle.lock().await;
-        self.recheck(session, kind, &selection, &context).await?;
-        work.finish(&self.activity).await?;
+        let mut admission = self
+            .admit(session, kind, &request.binding, &context)
+            .await?;
         let initial = self.initial_items(session).await?;
         if context.cancellation.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        let Selection {
-            provider,
-            account,
-            driver,
-        } = selection;
+        let driver = admission.selection.driver;
+        let conversation = admission
+            .selection
+            .conversation
+            .expect("a call requires a native conversation");
         let leg = driver
             .voice_call()
             .expect("the call checked the driver's leg");
         let log = SpokenLog {
             session,
-            provider,
-            account: account.clone(),
+            provider: request.binding.provider.clone(),
+            account: request.binding.account_id.clone(),
             device,
-            _hold: hold,
+            _hold: admission.sleep,
             appender: Arc::clone(&self.appender),
             writer: Arc::clone(&self.writer),
             limits: Arc::clone(&self.limits),
             prices: Arc::clone(&self.sources.price_list),
         };
-        let owner = VoiceOwner::new(&context, request.operation_id);
+        let owner = VoiceOwner::new(&context, request.operation_id, request.binding);
         let call = Arc::new(Call::new(owner, session, Box::new(log)));
-        let result = leg
-            .start_call(CallRequest {
+        let mut withdrawn = admission.withdrawn;
+        let result = {
+            let mut start = leg.start_call(CallRequest {
                 session,
                 offer: request.offer_sdp,
-                account,
+                conversation,
                 initial,
                 call: Arc::clone(&call),
-            })
-            .await;
-        if result.is_err() {
-            call.end(End::Stopped).await.map_err(internal)?;
-        } else {
-            work.call = Some((Arc::clone(&call), driver));
-            // The start token remains a child of this connection after the reply. If the
-            // window disappears even before it subscribes, close only its own provider call.
-            let activity = Arc::clone(&self.activity);
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = call.wait_for_end() => return,
-                    () = context.cancellation.cancelled() => {}
+            });
+            tokio::select! {
+                biased;
+                () = &mut withdrawn => {
+                    // Settle an already sent offer on the original connection.
+                    call.owner.disconnected().cancel();
+                    start.await
                 }
-                let mut work = activity.lifecycle.lock().await;
-                if work
-                    .call
-                    .as_ref()
-                    .is_some_and(|(active, _)| Arc::ptr_eq(active, &call))
-                    && let Err(error) = work.finish_call().await
-                {
-                    tracing::warn!(
-                        error = &error as &dyn Error,
-                        "could not end a disconnected call"
-                    );
-                }
+                answer = &mut start => answer,
+            }
+        };
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                call.end(End::Stopped).await.map_err(internal)?;
+                return Err(if call.owner.disconnected().is_cancelled() {
+                    operation_ended()
+                } else {
+                    error.into()
+                });
+            }
+        };
+        admission.work.call = Some((Arc::clone(&call), driver));
+        if call.owner.disconnected().is_cancelled() {
+            admission.work.finish_call().await?;
+            return Err(if context.cancellation.is_cancelled() {
+                HandlerError::Canceled
+            } else {
+                operation_ended()
             });
         }
-        Ok(result?)
+        // The start token remains a child of this connection after the reply. If the
+        // window disappears even before it subscribes, close only its own provider call.
+        let activity = Arc::clone(&self.activity);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = call.wait_for_end() => return,
+                () = call.owner.disconnected().cancelled() => {}
+                () = withdrawn => {}
+            }
+            let mut work = activity.lifecycle.lock().await;
+            if work
+                .call
+                .as_ref()
+                .is_some_and(|(active, _)| Arc::ptr_eq(active, &call))
+                && let Err(error) = work.finish_call().await
+            {
+                tracing::warn!(
+                    error = &error as &dyn Error,
+                    "could not end a disconnected call"
+                );
+            }
+        });
+        Ok(answer)
     }
 }
 

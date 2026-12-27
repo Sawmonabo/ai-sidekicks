@@ -30,6 +30,7 @@ use crate::app_server_protocol::{
 use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::rate_limits::thread_rate_limits;
+use crate::service::command::catalog::CatalogLogin;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::call_codex_session;
 use crate::session::errors::{CodexError, read_codex_failure_words};
@@ -59,6 +60,8 @@ struct Active {
     thread: String,
     service: Arc<CodexService>,
     connection: Arc<CodexAppServerConnection>,
+    login: CatalogLogin,
+    registration: tokio::sync::watch::Receiver<()>,
     model: Option<String>,
     id: String,
     answer: Mutex<Option<oneshot::Sender<Answer>>>,
@@ -85,11 +88,14 @@ impl VoiceCallLeg for CodexDriver {
     fn start_call(&self, request: CallRequest) -> BoxFuture<'_, Answer> {
         Box::pin(async move {
             let parts = self.parts()?;
+            let account = request.call.owner.binding.account_id.clone();
             let view = self
                 .sessions
                 .views
                 .conversation(request.session)
-                .filter(|view| view.provider_account_id == request.account)
+                .filter(|view| {
+                    view.provider_account_id == account && view.thread_id == request.conversation
+                })
                 .ok_or_else(|| no_live_session_refusal(request.session))?;
             // A browser reload can unsubscribe and resume the same thread on the
             // same socket. Keep its slot through dispatch and ask the actor whether
@@ -99,26 +105,46 @@ impl VoiceCallLeg for CodexDriver {
             let connection = view.service.connection()?;
             let _offer = view
                 .service
-                .hold_payer(&request.account, &connection)
+                .hold_payer(&account, &connection)
                 .map_err(|_| no_live_session_refusal(request.session))?;
             if view.service.is_coming_back()
                 || view.service.dependencies().switching.held_login().is_some()
             {
                 return Err(no_live_session_refusal(request.session).into());
             }
-            let payment = view
-                .service
-                .current_payment(&request.account, &connection)
-                .ok_or_else(|| no_live_session_refusal(request.session))?;
+            let login = CatalogLogin::capture(&view.service, &connection)?;
             let accounts = parts
                 .ports
                 .provider_accounts
                 .require_port()
                 .map_err(internal)?;
-            let generation = accounts
-                .read_credential_generation(request.account.clone())
+            // A handed browser login may still be using the previous workspace on the
+            // same service. In-memory keys are identified by their own admission guard.
+            let generation = if view.service.uses_handed_login()
+                && !view
+                    .service
+                    .dependencies()
+                    .switching
+                    .uses_key(&view.service, &account)
+            {
+                tokio::time::timeout(
+                    CODEX_REQUEST_TIMEOUT,
+                    login.verified_generation(&view.service, &account, None),
+                )
                 .await
-                .map_err(DriverError::Internal)?;
+                .map_err(|_| timeout())??
+            } else {
+                accounts
+                    .read_credential_generation(account.clone())
+                    .await
+                    .map_err(DriverError::Internal)?
+            };
+            if generation != request.call.owner.binding.credential_generation
+                || request.call.owner.disconnected().is_cancelled()
+                || view.registration.has_changed().is_err()
+            {
+                return Err(no_live_session_refusal(request.session).into());
+            }
             let folder = view
                 .cwd
                 .as_deref()
@@ -128,25 +154,25 @@ impl VoiceCallLeg for CodexDriver {
                 voices::call_model(&connection, folder),
                 thread_rate_limits(&connection, &view.thread_id),
             );
-            let current_generation = accounts
-                .read_credential_generation(request.account.clone())
-                .await
-                .map_err(DriverError::Internal)?;
             let current = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
                 thread_id: None,
                 reply,
             })
             .await?;
+            let current_generation = accounts
+                .read_credential_generation(account.clone())
+                .await
+                .map_err(DriverError::Internal)?;
             if current.needs_repair
-                || current.provider_account_id != request.account
+                || current.provider_account_id != account
                 || current.thread_id != view.thread_id
                 || !Arc::ptr_eq(&current.service, &view.service)
                 || !Arc::ptr_eq(&current.connection?, &connection)
                 || generation != current_generation
-                || payment.is_cancelled()
+                || login.verify(&view.service).is_err()
+                || view.registration.has_changed().is_err()
                 || view.service.dependencies().switching.held_login().is_some()
-                || !view.service.serves_account(&request.account)
-                || !Arc::ptr_eq(&connection, &view.service.connection()?)
+                || !view.service.serves_account_on(&account, &connection)
             {
                 return Err(start_failed(
                     "The account or conversation changed. Try again.",
@@ -213,6 +239,8 @@ impl VoiceCallLeg for CodexDriver {
                 thread: view.thread_id,
                 service: view.service,
                 connection,
+                login,
+                registration: view.registration,
                 model: model.filter(|value| current.realtime_model.as_ref() == Some(value)),
                 id,
                 answer: Mutex::new(Some(answer)),
@@ -220,6 +248,9 @@ impl VoiceCallLeg for CodexDriver {
                 stopping: CancellationToken::new(),
                 closed: CancellationToken::new(),
             });
+            if !active.live() {
+                return Err(no_live_session_refusal(request.session).into());
+            }
             {
                 let mut route = lock(&parts.voice_calls.0);
                 if route.is_some() {
@@ -227,7 +258,14 @@ impl VoiceCallLeg for CodexDriver {
                 }
                 *route = Some(Arc::clone(&active));
             }
-            let mut pending = PendingOffer(Some(Arc::clone(&active)));
+            let mut pending = PendingOffer {
+                active: Some(Arc::clone(&active)),
+                accepted: false,
+            };
+            let monitor = Arc::clone(&active);
+            parts
+                .tasks
+                .spawn(async move { monitor.watch_login().await });
             let started = async {
                 // An error frame can precede the RPC response. A successful offer needs both
                 // the response and the SDP, while either failure ends the wait immediately.
@@ -237,41 +275,32 @@ impl VoiceCallLeg for CodexDriver {
                         .request_guarded_start(
                             THREAD_REALTIME_START_METHOD,
                             &params,
-                            &[&payment, &active.stopping],
+                            &active.guards(),
                         )
                         .await
                         .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed));
                     // The actor delivers the SDP and must never wait for its own slot.
                     drop(slot);
+                    pending.accepted = accepted.is_ok();
                     accepted
                 };
                 let peer = async {
-                    waiter
-                        .await
-                        .map_err(|_closed| start_failed("The call closed before it could start."))?
+                    tokio::select! {
+                        // If the owner leaves in flight, keep the start receipt so cleanup
+                        // knows whether to wait for the queued operation to close.
+                        () = active.call.owner.disconnected().cancelled() => Ok(None),
+                        result = waiter => result
+                            .map_err(|_closed| start_failed("The call closed before it could start."))?
+                            .map(Some),
+                    }
                 };
                 let (_, answer) = tokio::try_join!(acknowledge, peer)?;
+                let answer = answer.ok_or_else(|| start_failed("The call was disconnected."))?;
                 let confirmed = accounts
-                    .read_credential_generation(request.account.clone())
+                    .read_credential_generation(account.clone())
                     .await
                     .map_err(DriverError::Internal)?;
-                if confirmed != current_generation
-                    || payment.is_cancelled()
-                    || active.stopping.is_cancelled()
-                    || active.service.is_coming_back()
-                    || !active
-                        .service
-                        .serves_account_on(&request.account, &active.connection)
-                    || !self
-                        .sessions
-                        .views
-                        .conversation(request.session)
-                        .is_some_and(|current| {
-                            current.provider_account_id == request.account
-                                && current.thread_id == active.thread
-                                && Arc::ptr_eq(&current.service, &active.service)
-                        })
-                {
+                if confirmed != current_generation || !active.live() {
                     return Err(start_failed(
                         "The account or conversation changed. Try again.",
                     ));
@@ -281,11 +310,12 @@ impl VoiceCallLeg for CodexDriver {
             let result = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, started)
                 .await
                 .unwrap_or_else(|_| Err(timeout()));
-            pending.0.take();
+            pending.active.take();
+            let accepted = pending.accepted;
             if result.is_err() {
                 let _stopped = parts
                     .tasks
-                    .spawn(async move { active.cancel_offer().await })
+                    .spawn(async move { active.cancel_offer(accepted).await })
                     .await;
             }
             result
@@ -299,54 +329,126 @@ impl VoiceCallLeg for CodexDriver {
                 .clone()
                 .filter(|active| active.call.session == session);
             let Some(active) = active else { return Ok(()) };
-            let result = active.stop(true).await;
-            calls.remove(&active);
-            result
+            // A disappearing request must not strand the route partway through a stop.
+            let tasks = active.tasks.clone();
+            tasks
+                .spawn(async move { active.stop(true).await })
+                .await
+                .map_err(internal)?
         })
     }
 }
 
 // Keep the old route installed until its stop has finished. A late stop names only the
 // thread, so it must not follow a second offer on that thread.
-struct PendingOffer(Option<Arc<Active>>);
+struct PendingOffer {
+    active: Option<Arc<Active>>,
+    // An acknowledged start is queued even when its SDP hasn't arrived yet.
+    accepted: bool,
+}
 
 impl Drop for PendingOffer {
     fn drop(&mut self) {
-        if let Some(active) = self.0.take() {
+        if let Some(active) = self.active.take() {
+            let accepted = self.accepted;
             let tasks = active.tasks.clone();
-            tasks.spawn(async move { active.cancel_offer().await });
+            tasks.spawn(async move { active.cancel_offer(accepted).await });
         }
     }
 }
 
 impl Active {
-    async fn cancel_offer(self: &Arc<Self>) {
-        if !self.stopping.is_cancelled() && !self.closed.is_cancelled() {
-            if let Err(error) = self.stop(false).await {
-                tracing::warn!(%error, "could not close a failed voice start");
-            }
-            self.finish(End::Stopped).await;
-            if let Some(route) = self.route.upgrade() {
-                route.remove(self);
-            }
+    fn live(&self) -> bool {
+        !self.stopping.is_cancelled() && self.authorized()
+    }
+
+    fn authorized(&self) -> bool {
+        !self.call.owner.disconnected().is_cancelled()
+            && self.registration.has_changed().is_ok()
+            && !self.service.is_coming_back()
+            && self.login.verify(&self.service).is_ok()
+            && self
+                .service
+                .serves_account_on(&self.call.owner.binding.account_id, &self.connection)
+    }
+
+    fn guards(&self) -> Vec<&CancellationToken> {
+        let mut guards = self.login.guards(true);
+        guards.extend([self.call.owner.disconnected(), &self.stopping]);
+        guards
+    }
+
+    // Cancel only this operation. The daemon's existing disconnect owner serializes the
+    // stop with subsequent microphone gestures and leaves the coding session running.
+    async fn watch_login(&self) {
+        let mut registration = self.registration.clone();
+        let guards = self.login.guards(true);
+        let revoked = guards.into_iter().map(|token| Box::pin(token.cancelled()));
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => return,
+            _ = futures::future::select_all(revoked) => {}
+            _ = registration.changed() => {}
         }
+        self.call.owner.disconnected().cancel();
+    }
+
+    // Exactly one local sender owns the thread-only stop, including when an answer
+    // fails concurrently. Keep its route until that sender returns.
+    fn begin_stop(self: &Arc<Self>) -> bool {
+        let Some(route) = self.route.upgrade() else {
+            return false;
+        };
+        let current = lock(&route.0);
+        if !current
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, self))
+            || self.stopping.is_cancelled()
+        {
+            return false;
+        }
+        self.stopping.cancel();
+        true
+    }
+
+    async fn cancel_offer(self: &Arc<Self>, accepted: bool) {
+        if let Err(error) = self.stop(accepted).await {
+            tracing::warn!(%error, "could not close a failed voice start");
+        }
+    }
+
+    async fn stop(self: &Arc<Self>, accepted: bool) -> Result<(), DriverError> {
+        if !self.begin_stop() {
+            return self.wait_for_close().await;
+        }
+        let result = self.stop_original(accepted).await;
+        if !self.closed.is_cancelled() {
+            self.finish(End::Stopped).await;
+        }
+        if let Some(route) = self.route.upgrade() {
+            route.remove(self);
+        }
+        result
     }
 
     // The stop reply only acknowledges submission. A started call can still be running,
     // even if the offer failed its final account check after the peer was accepted.
-    async fn stop(&self, accepted: bool) -> Result<(), DriverError> {
-        self.stopping.cancel();
+    async fn stop_original(&self, accepted: bool) -> Result<(), DriverError> {
         let result = self.send_stop().await;
         if self.closed.is_cancelled() {
             return Ok(());
         }
         result?;
         if accepted || self.call.has_started() {
-            tokio::time::timeout(CODEX_REQUEST_TIMEOUT, self.closed.cancelled())
-                .await
-                .map_err(|_| timeout())?;
+            self.wait_for_close().await?;
         }
         Ok(())
+    }
+
+    async fn wait_for_close(&self) -> Result<(), DriverError> {
+        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, self.closed.cancelled())
+            .await
+            .map_err(|_| timeout())
     }
 
     async fn send_stop(&self) -> Result<(), CodexError> {

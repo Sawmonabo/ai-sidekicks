@@ -28,6 +28,7 @@ pub(super) fn register_switches(
     git: GitRunner,
 ) -> Result<Arc<ProviderSwitches>, PortRegistrationError> {
     let switches = Arc::new(ProviderSwitches {
+        voice: Arc::clone(&session.changes.voice),
         read_damaged_from_sequence: Arc::clone(&database.read_damaged_from_sequence),
         pool: Arc::clone(&database.pool),
         writer: Arc::clone(&database.writer),

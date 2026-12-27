@@ -13,7 +13,7 @@ use strum::VariantArray;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
-use crate::provider::account::record::ProviderAccountId;
+use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -154,11 +154,28 @@ pub struct VoiceOperation {
     pub operation_id: ClientUuid,
 }
 
+/// The account the person began speaking on. The daemon verifies all four facts against
+/// the session and registry before admitting an offer or a recording, including retries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VoiceBinding {
+    /// Provider selected by the lead.
+    pub provider: ProviderId,
+    /// Payer selected by the lead or resolved from the current account.
+    pub account_id: ProviderAccountId,
+    /// A new login under the same account cannot take an earlier gesture.
+    pub credential_generation: CredentialGeneration,
+    /// Whether this selection stays on the account when its provider's default changes.
+    pub pinned: bool,
+}
+
 /// `voice.dictation.start`: starts a recording in a session whose voice is dictation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceDictationStartRequest {
+    /// Original selection at microphone capture.
+    pub binding: VoiceBinding,
     /// The window’s private id for this start.
     pub operation_id: ClientUuid,
     /// The session.
@@ -290,6 +307,8 @@ pub enum VoiceDictationFrame {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceCallStartRequest {
+    /// Original selection, including on a redial.
+    pub binding: VoiceBinding,
     /// The window’s private id for this start.
     pub operation_id: ClientUuid,
     /// The session.
@@ -461,6 +480,7 @@ methods! {
                 SessionNotFound,
                 ProviderNotFound,
                 ProviderAccountNotRegistered,
+                ProviderAccountSignInInFlight,
                 VoiceNotOn,
                 VoiceAccountNotEntitled,
                 ProviderCapabilityUnsupported,
@@ -497,6 +517,7 @@ methods! {
                 SessionNotFound,
                 ProviderNotFound,
                 ProviderAccountNotRegistered,
+                ProviderAccountSignInInFlight,
                 VoiceNotOn,
                 ProviderUnavailable,
                 ProviderCapabilityUnsupported,
@@ -545,6 +566,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceStateUpdateRequest>(),
         Definition::read::<VoiceState>(),
         Definition::read::<VoiceOperation>(),
+        Definition::read::<VoiceBinding>(),
         Definition::read::<VoiceDictationStartRequest>(),
         Definition::read::<VoiceDictationWriteRequest>(),
         Definition::read::<VoiceDictationStopRequest>(),

@@ -336,6 +336,15 @@ impl AccountSwitch {
                         switch.deps.observer.watch_signed_in(&mark.account);
                     }
                     drop(publication);
+                    // A declined switch leaves media untouched. The provider writer still
+                    // excludes a new start, including when the target login is deferred.
+                    if mark.is_moved {
+                        switch
+                            .deps
+                            .accounts_in_flight
+                            .changed_default(&provider, &account_id)
+                            .await;
+                    }
                     let moving = plan
                         .leads
                         .iter()
@@ -728,6 +737,13 @@ impl AccountSwitch {
             self.let_go_in_flight(in_flight_guard);
             return futures::future::ready(()).boxed();
         };
+        // Automatic moves can also follow a removal or a restored login.
+        if is_following && !plan.leads.is_empty() {
+            self.deps
+                .accounts_in_flight
+                .changed_default(&plan.provider, &plan.to)
+                .await;
+        }
         let switch_number = self.hold_moves(&plan, is_following);
         let SwitchPlan {
             provider,

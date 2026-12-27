@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::{
-    VoiceDictationFailure, VoiceDictationFrame, VoiceDictationWriteRequest,
+    VoiceBinding, VoiceDictationFailure, VoiceDictationFrame, VoiceDictationWriteRequest,
 };
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::Feed;
@@ -46,7 +45,7 @@ pub struct RecordingRequest {
     /// The session whose project supplies speech hints.
     pub session: SessionId,
     /// The account to sign in with.
-    pub account: ProviderAccountId,
+    pub binding: VoiceBinding,
     /// The session's branch reader for speech hints, including worktrees in another place.
     pub git: sidekicks_workspace::git::process::GitRunner,
     /// The shared reader which owns the account's renewal lock.
@@ -127,11 +126,11 @@ impl Recording {
     pub fn open(
         owner: VoiceOwner,
         session: SessionId,
-        account: ProviderAccountId,
         observer: Arc<ProviderAccountObserver>,
         language: Option<String>,
         git: sidekicks_workspace::git::process::GitRunner,
     ) -> (Self, RecordingRequest) {
+        let binding = owner.binding.clone();
         let (tx, audio) = mpsc::channel(50);
         let (stop, signals) = watch::channel(Stop::Open);
         let (outlet, picture) = watch::channel(Words {
@@ -150,7 +149,7 @@ impl Recording {
             },
             RecordingRequest {
                 session,
-                account,
+                binding,
                 observer,
                 git,
                 language,

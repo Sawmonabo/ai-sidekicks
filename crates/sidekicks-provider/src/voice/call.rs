@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::{
     VoiceCallAgentTranscriptDoneFrame, VoiceCallAgentTranscriptDoneKind, VoiceCallClosedCause,
@@ -29,8 +28,8 @@ pub struct CallRequest {
     pub session: SessionId,
     /// The window's peer description, passed unmodified.
     pub offer: NonEmptyText,
-    /// The admitted account that must still hold this conversation at startup.
-    pub account: ProviderAccountId,
+    /// The native conversation the daemon authorized on the owner's exact account.
+    pub conversation: String,
     /// Earlier voice messages, in conversation order.
     pub initial: Vec<Utterance>,
     /// The receiver for frames of this call only.

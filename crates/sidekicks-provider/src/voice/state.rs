@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::voice::VoiceState;
+use sidekicks_contracts::voice::{VoiceBinding, VoiceState};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError, TransportId};
 use sidekicks_ipc::stream::feed::Feed;
@@ -18,6 +18,8 @@ use crate::driver::contract::{ProviderDriver, error::DriverError};
 
 /// An operation belongs to one window on one transport. Windows can share a transport.
 pub struct VoiceOwner {
+    /// Original microphone selection, immutable even when the transport reconnects.
+    pub binding: VoiceBinding,
     operation: ClientUuid,
     transport: TransportId,
     device: Option<DeviceId>,
@@ -26,13 +28,19 @@ pub struct VoiceOwner {
 
 impl VoiceOwner {
     /// Capture the connection the gateway authenticated for the start.
-    pub fn new(context: &HandlerContext, operation: ClientUuid) -> Self {
+    pub fn new(context: &HandlerContext, operation: ClientUuid, binding: VoiceBinding) -> Self {
         Self {
             operation,
+            binding,
             transport: context.transport_id,
             device: context.device_id.clone(),
-            disconnected: context.cancellation.clone(),
+            disconnected: context.cancellation.child_token(),
         }
+    }
+
+    /// Calls cannot move to another transport, even while awaiting a peer answer.
+    pub fn disconnected(&self) -> &CancellationToken {
+        &self.disconnected
     }
 
     /// A delayed stop must never end a replacement call, even in the same session.
@@ -115,6 +123,31 @@ pub struct VoiceWork {
 }
 
 impl VoiceActivity {
+    /// Settle the affected media before moving its conversation or replacing its login.
+    /// A prepared action alone owns no media. Keep the terminal picture for existing readers.
+    /// Fails if the provider cannot confirm a stop or the final recording fails.
+    pub async fn finish_for(
+        &self,
+        affected: impl FnOnce(SessionId, &VoiceBinding) -> bool + Send,
+    ) -> Result<(), DriverError> {
+        let mut work = self.lifecycle.lock().await;
+        let Some(session) = lock(&self.session).current().session_id() else {
+            return Ok(());
+        };
+        let matches = if let Some((call, _)) = &work.call {
+            affected(session, &call.owner.binding)
+        } else {
+            lock(&self.recording)
+                .as_ref()
+                .is_some_and(|recording| affected(session, &recording.owner.binding))
+        };
+        if matches {
+            work.finish_recording(self).await?;
+            work.finish_call().await?;
+        }
+        Ok(())
+    }
+
     /// A closing session or daemon drops its activity before the provider goes away.
     pub async fn close(&self, session: Option<SessionId>) -> Result<(), DriverError> {
         let mut work = self.lifecycle.lock().await;

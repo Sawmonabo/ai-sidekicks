@@ -58,24 +58,49 @@ impl Calls {
             }
             return;
         };
+        // A matching acknowledgment and the terminal frames still settle the old
+        // payer's clock during teardown. Only the live owner can negotiate or speak.
+        let authorized = || {
+            record.provider_account_id == active.call.owner.binding.account_id
+                && active.authorized()
+        };
+        match method {
+            THREAD_REALTIME_CLOSED_METHOD | THREAD_REALTIME_ERROR_METHOD => {}
+            THREAD_REALTIME_STARTED_METHOD => {
+                if !read_non_empty_string(members, "realtimeSessionId")
+                    .map_or_else(authorized, |id| id == active.id)
+                {
+                    return;
+                }
+            }
+            _ if !authorized() => return,
+            _ => {}
+        }
         if let Some(end) = active.frame(method, members).await {
             // Keep settlement alive if the session task is replaced during this write.
-            let settlement = active.tasks.spawn(active.finish(end));
+            let (local_stop, settlement) = {
+                let _route = lock(&self.0);
+                (
+                    active.stopping.is_cancelled(),
+                    active.tasks.spawn(active.finish(end)),
+                )
+            };
             if let Err(error) = settlement.await {
                 tracing::error!(%error, "the call ended before its duration could be saved");
             }
-            self.remove(&active);
+            if !local_stop {
+                self.remove(&active);
+            }
         }
     }
 }
 
 impl Active {
     async fn fail(self: &Arc<Self>, message: &str) {
-        if self.stopping.is_cancelled() || self.closed.is_cancelled() {
+        if !self.begin_stop() {
             return;
         }
         *lock(&self.failure) = Some(failure(message));
-        self.stopping.cancel();
         let (stopped, ()) =
             tokio::join!(self.send_stop(), self.finish(End::Error(failure(message))));
         if let Err(error) = stopped {
@@ -95,11 +120,6 @@ impl Active {
                 self.answer(answer);
             }
             THREAD_REALTIME_STARTED_METHOD => {
-                if let Some(id) = read_non_empty_string(members, "realtimeSessionId")
-                    && id != self.id
-                {
-                    return None;
-                }
                 let model = self
                     .model
                     .as_deref()
@@ -159,8 +179,7 @@ impl Active {
             ITEM_COMPLETED_METHOD | ITEM_STARTED_METHOD | TURN_COMPLETED_METHOD => {
                 let answer = lock(&self.turns).observe(method, members);
                 if let Some(text) = answer
-                    && !self.stopping.is_cancelled()
-                    && !self.closed.is_cancelled()
+                    && self.live()
                 {
                     let params = ThreadRealtimeAppendSpeechParams {
                         thread_id: self.thread.clone(),
@@ -169,15 +188,24 @@ impl Active {
                     // The ordinary turn must finish even if the speech service stalls.
                     let active = Arc::clone(self);
                     self.tasks.spawn(async move {
-                        let response = tokio::select! {
-                            biased;
-                            _=active.stopping.cancelled()=>return,
-                            _=active.closed.cancelled()=>return,
-                            reply=active.connection.request(THREAD_REALTIME_APPEND_SPEECH_METHOD, &params)=>reply,
-                        };
-                        if let Err(error)=response {
+                        if !active.live() {
+                            return;
+                        }
+                        let response = active
+                            .connection
+                            .request_guarded_start(
+                                THREAD_REALTIME_APPEND_SPEECH_METHOD,
+                                &params,
+                                &active.guards(),
+                            )
+                            .await;
+                        if let Err(error) = response
+                            && active.live()
+                        {
                             tracing::warn!(%error, "could not speak the completed answer");
-                            active.fail("The voice service could not speak the answer.").await;
+                            active
+                                .fail("The voice service could not speak the answer.")
+                                .await;
                         }
                     });
                 }

@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
@@ -63,6 +63,7 @@ use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInInput, ProviderSignInLegs,
 };
 use crate::driver::contract::error::DriverError;
+use crate::voice::state::VoiceActivity;
 
 mod arm;
 mod attempt;
@@ -123,6 +124,8 @@ pub trait SignedInAccountWatcher: Send + Sync {
 /// unless the sign-in could not confirm its writer stopped.
 #[derive(Default)]
 pub struct AccountsInFlight {
+    // Only a change of credentials or a move of their users closes active media.
+    voice: Weak<VoiceActivity>,
     // The accounts held.
     accounts: Mutex<HashSet<ProviderAccountId>>,
     // The broker's original attempts distinguish a temporary hold from a retained writer.
@@ -426,6 +429,32 @@ impl ProviderSignInBroker {
 }
 
 impl AccountsInFlight {
+    /// Coordinate changes with the machine's existing voice owner.
+    pub fn new(voice: &Arc<VoiceActivity>) -> Self {
+        Self {
+            voice: Arc::downgrade(voice),
+            ..Self::default()
+        }
+    }
+
+    /// While the switch excludes new starts, settle media following the previous default.
+    /// A pinned sign-in and the destination account keep their existing operation.
+    pub async fn changed_default(&self, provider: &ProviderId, destination: &ProviderAccountId) {
+        if let Some(voice) = self.voice.upgrade()
+            && let Err(error) = voice
+                .finish_for(|_, binding| {
+                    &binding.provider == provider
+                        && !binding.pinned
+                        && &binding.account_id != destination
+                })
+                .await
+        {
+            // Local media has ended even if the provider missed the stop. The new default
+            // already committed, so continue the account move and never replay the change.
+            tracing::warn!(%error, "could not confirm the previous account's voice stop");
+        }
+    }
+
     /// Whether an operation holds `account_id`.
     pub fn is_in_flight(&self, account_id: &ProviderAccountId) -> bool {
         lock(&self.accounts).contains(account_id)
@@ -467,6 +496,24 @@ impl AccountsInFlight {
             }
             freed.await;
         }
+    }
+}
+
+impl InFlightGuard {
+    /// The registration held against another mutation.
+    pub(crate) fn account_id(&self) -> &ProviderAccountId {
+        &self.account_id
+    }
+
+    /// End the affected media before an exclusive writer can replace or remove this login.
+    /// A failed stop prevents the change. Shared starts and moves never replace credentials.
+    pub async fn before_credential_change(&self) -> Result<(), DriverError> {
+        if let Some(voice) = self.accounts.voice.upgrade() {
+            voice
+                .finish_for(|_, binding| binding.account_id == self.account_id)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -552,7 +599,7 @@ impl AttemptServices {
             }
         };
         Ok(Reservation {
-            _in_flight_guard: in_flight_guard,
+            in_flight_guard,
             services: self.clone(),
             attempt_id,
             provider,

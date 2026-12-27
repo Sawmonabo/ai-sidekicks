@@ -44,7 +44,7 @@ use crate::driver::contract::error::bound_provider_words;
 /// An unconfirmed writer keeps the reservation until shutdown and the mark for recovery.
 pub(super) struct Reservation {
     /// The account held in flight until the attempt settles.
-    pub(super) _in_flight_guard: InFlightGuard,
+    pub(super) in_flight_guard: InFlightGuard,
     /// What the attempt reaches beyond its flow.
     pub(super) services: AttemptServices,
     /// The attempt.
@@ -152,6 +152,19 @@ impl Reservation {
         if opening.is_closed() || stopping.is_cancelled() {
             self.release(false).await;
             return;
+        }
+        // A native writer can change the login even if its opening challenge later
+        // fails. Only an admitted launch on an existing account retires its media.
+        if self.minted.is_none() {
+            if let Err(error) = self.in_flight_guard.before_credential_change().await {
+                self.release(false).await;
+                opening.fail(error.into());
+                return;
+            }
+            if opening.is_closed() || stopping.is_cancelled() {
+                self.release(false).await;
+                return;
+            }
         }
         let cancellation = stopping.child_token();
         let mut start = ProviderSignInStart::new(cancellation.clone());

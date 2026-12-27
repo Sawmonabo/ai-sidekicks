@@ -302,6 +302,14 @@ impl ProviderSwitches {
             ..
         } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
+        // The pending switch excludes new starts until this settlement or hand-over lands.
+        if row.ancestry.is_empty()
+            && (changes_provider || row.binding.provider_account_id != to.provider_account_id)
+        {
+            self.voice
+                .finish_for(|session, _| session == row.session_id)
+                .await?;
+        }
         if changes_provider
             && let Some(previous) = read_agent_leg(
                 &self.pool,
