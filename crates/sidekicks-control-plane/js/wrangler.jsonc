@@ -7,7 +7,7 @@
   "build": {
     "cwd": "..",
     "command": "worker-build --release --out-dir js/dist",
-    "watch_dir": ["../src", "passkey.mjs"],
+    "watch_dir": ["../src", "passkey.mjs", "push.mjs"],
   },
   "durable_objects": {
     "bindings": [
@@ -28,6 +28,10 @@
       "RELYING_PARTY_ID",
       "RELYING_PARTY_ORIGINS",
       "APPLE_APP_IDENTIFIER",
+      "VAPID_PRIVATE_KEY",
+      "APNS_PRIVATE_KEY",
+      "APNS_KEY_ID",
+      "APNS_TEAM_ID",
     ],
   },
   "env": {
@@ -49,6 +53,10 @@
           "RELYING_PARTY_ID",
           "RELYING_PARTY_ORIGINS",
           "APPLE_APP_IDENTIFIER",
+          "VAPID_PRIVATE_KEY",
+          "APNS_PRIVATE_KEY",
+          "APNS_KEY_ID",
+          "APNS_TEAM_ID",
         ],
       },
     },

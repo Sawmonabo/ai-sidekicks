@@ -19,6 +19,18 @@ pub const RELYING_PARTY_ID: &str = "RELYING_PARTY_ID";
 /// The exact origins a passkey response may carry, separated by commas.
 pub const RELYING_PARTY_ORIGINS: &str = "RELYING_PARTY_ORIGINS";
 
+/// Optional PKCS#8 P-256 signing key for Web Push.
+pub const VAPID_PRIVATE_KEY: &str = "VAPID_PRIVATE_KEY";
+
+/// Optional PKCS#8 P-256 signing key issued by Apple.
+pub const APNS_PRIVATE_KEY: &str = "APNS_PRIVATE_KEY";
+
+/// Apple's identifier for the signing key.
+pub const APNS_KEY_ID: &str = "APNS_KEY_ID";
+
+/// The team that issued the key, if different from the app identifier prefix.
+pub const APNS_TEAM_ID: &str = "APNS_TEAM_ID";
+
 /// The account routes' settings, parsed.
 pub struct AccountSettings {
     /// The relying party id, the control plane's host.
@@ -31,6 +43,8 @@ pub struct AccountSettings {
     pub(crate) origin_text: RelyingPartyText,
     /// The keys tokens are signed and sealed with.
     pub(crate) token_keys: TokenKeys,
+    /// Each push service can be configured independently of sign-in.
+    pub(super) push: super::push::Credentials,
 }
 
 /// Why the settings could not be read; a value is never quoted, since two are keys.
@@ -49,7 +63,7 @@ pub enum SettingError {
 
 impl AccountSettings {
     /// Reads every setting through `read`, which answers a setting's text by its name or `None`
-    /// when it is absent; refuses the first that is missing or malformed.
+    /// when it is absent. Only the required sign-in settings can prevent startup.
     pub fn read(read: impl Fn(&'static str) -> Option<String>) -> Result<Self, SettingError> {
         let require = |name| read(name).ok_or(SettingError::Missing(name));
         let relying_party_id = require(RELYING_PARTY_ID)?;
@@ -77,6 +91,7 @@ impl AccountSettings {
             relying_party_origins,
             origin,
             token_keys,
+            push: super::push::Credentials::read(&read),
         })
     }
 }

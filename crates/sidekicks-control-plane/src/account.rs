@@ -16,14 +16,15 @@ use sidekicks_contracts::account::methods::{
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::device::{
     DeviceForget, DeviceLinkCancel, DeviceLinkClaim, DeviceLinkConfirm, DeviceLinkRead,
-    DeviceLinkRedeem, DeviceLinkStart, DeviceRename, DeviceRevoke, DeviceStatementList,
-    DeviceSubscribe,
+    DeviceLinkRedeem, DeviceLinkStart, DevicePushAddressUpdate, DeviceRename, DeviceRevoke,
+    DeviceStatementList, DeviceSubscribe,
 };
 use sidekicks_contracts::machine::registration::{
     MachineRegister, MachineRemoteControlRead, MachineRemoteControlUpdate, MachineRemove,
     MachineRename, MachineStatementAcknowledge,
 };
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::push::{DevicePushKeyRead, DevicePushSend};
 #[cfg(not(target_arch = "wasm32"))]
 use sidekicks_contracts::relay::negotiation::RELAY_CONNECT_PATH;
 use sidekicks_contracts::relay::negotiation::RelayNegotiate;
@@ -62,6 +63,7 @@ mod export;
 mod link;
 mod machine;
 mod oauth;
+mod push;
 mod records;
 pub(crate) mod relay;
 pub mod settings;
@@ -178,6 +180,9 @@ where
         (_, machine_register),
         (_, machine_acknowledge),
         (_, device_subscribe),
+        (_, push_key),
+        (_, push_address),
+        (_, push_send),
         (_, negotiate),
         (_, machine_rename),
         (_, machine_remove),
@@ -255,6 +260,9 @@ where
         .route(&machine_register, post(machine::register::<S, V, L>))
         .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
         .route(&device_subscribe, post(devices::subscribe::<S, V, L>))
+        .route(&push_key, post(push::key::<S, V, L>))
+        .route(&push_address, post(push::update::<S, V, L>))
+        .route(&push_send, post(push::send::<S, V, L>))
         .route(&negotiate, post(relay::negotiate::<S, V, L>))
         .route(&machine_rename, post(machine::rename::<S, V, L>))
         .route(&machine_remove, post(machine::remove::<S, V, L>))
@@ -302,7 +310,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 34] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 37] {
     [
         (
             MethodFilter::POST,
@@ -350,6 +358,9 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 34] {
             route_path::<MachineStatementAcknowledge>(),
         ),
         (MethodFilter::POST, route_path::<DeviceSubscribe>()),
+        (MethodFilter::POST, route_path::<DevicePushKeyRead>()),
+        (MethodFilter::POST, route_path::<DevicePushAddressUpdate>()),
+        (MethodFilter::POST, route_path::<DevicePushSend>()),
         (MethodFilter::POST, route_path::<RelayNegotiate>()),
         (MethodFilter::POST, route_path::<MachineRename>()),
         (MethodFilter::POST, route_path::<MachineRemove>()),

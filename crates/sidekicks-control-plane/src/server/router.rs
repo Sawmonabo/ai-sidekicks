@@ -169,6 +169,14 @@ impl ControlPlaneRefusal {
         })
     }
 
+    /// Keep addresses, provider responses and signing configuration private.
+    pub(crate) fn refuse_push() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::DevicePushRefused,
+            message: "Push notifications are unavailable for this device.".to_owned(),
+        })
+    }
+
     /// Unavailable pairings disclose no pending or linked identities.
     pub(crate) fn refuse_expired_link() -> Self {
         Self::Plain(PlainRefusal {

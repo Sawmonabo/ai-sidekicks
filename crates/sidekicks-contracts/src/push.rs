@@ -12,7 +12,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
-use crate::wire::base64::Base64Bytes;
+use crate::wire::base64::{Base64Bytes, Base64UrlText};
 use crate::wire::instant::WireInstant;
 use crate::wire::text::pattern_text;
 
@@ -42,6 +42,53 @@ pattern_text! {
     pub struct PushCollapseId("^[A-Za-z0-9_-]{1,32}$");
 }
 
+/// The sender chooses the envelope before sealing it. Only APNs accepts silent withdrawal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PushDelivery {
+    /// A visible alert the iPhone extension opens.
+    ApnsAlert,
+    /// A background update telling the iPhone to remove a resolved alert.
+    ApnsWithdrawal,
+    /// A visible notice encrypted on the machine with RFC 8291.
+    WebPush,
+}
+
+impl PushDelivery {
+    /// The number of sealed bytes that fit once the provider envelope has been added.
+    pub fn sealed_limit(self) -> usize {
+        self.apns_payload("")
+            .map_or(PUSH_SEALED_NOTICE_MAX_BYTES, |wrapper| {
+                (PUSH_SEALED_NOTICE_MAX_BYTES - wrapper.len()) / 4 * 3
+            })
+    }
+
+    fn apns_payload(self, sealed: &str) -> Option<Vec<u8>> {
+        let aps = match self {
+            Self::ApnsAlert => serde_json::json!({
+                "alert":{"title":"A session changed.","body":"Open the app to see it."},
+                "mutable-content":1
+            }),
+            Self::ApnsWithdrawal => serde_json::json!({"content-available":1}),
+            Self::WebPush => return None,
+        };
+        Some(
+            serde_json::json!({"aps":aps, "sealed": sealed})
+                .to_string()
+                .into_bytes(),
+        )
+    }
+}
+
+/// The public VAPID point the browser supplies to its push subscription.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DevicePushKeyReadResponse {
+    /// Uncompressed P-256 point, base64url without padding.
+    pub application_server_key: Base64UrlText<87, 87>,
+}
+
 /// One sealed push. Every push expires 24 hours after its moment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,6 +96,8 @@ pattern_text! {
 pub struct DevicePushSendRequest {
     /// The device the notice is for.
     pub device_id: DeviceId,
+    /// The operation allowed on this device's registered platform.
+    pub delivery: PushDelivery,
     /// The notice, sealed to the device's push key.
     pub sealed: Base64Bytes<PUSH_SEALED_NOTICE_MAX_BYTES>,
     /// Derived from the moment's stable id.
@@ -60,15 +109,33 @@ pub struct DevicePushSendRequest {
     pub expires_at: WireInstant,
 }
 
+impl DevicePushSendRequest {
+    /// The exact provider body, if the complete envelope fits in a single push.
+    pub fn payload(&self) -> Option<Vec<u8>> {
+        let bytes = self
+            .delivery
+            .apns_payload(self.sealed.as_str())
+            .unwrap_or_else(|| self.sealed.decode());
+        (bytes.len() <= PUSH_SEALED_NOTICE_MAX_BYTES).then_some(bytes)
+    }
+}
+
 methods! {
     /// The push procedure the control plane serves.
     pub const PUSH_METHOD_DESCRIPTORS = [
+        /// The signed-in device reads the public key before subscribing.
+        DevicePushKeyRead = query "device.pushKey.read" {
+            mutating: false,
+            params: EmptyPayload,
+            result: DevicePushKeyReadResponse,
+            refusals: [DevicePushRefused],
+        },
         /// Delivers one sealed notice to one of the person's devices.
         DevicePushSend = mutation "device.push.send" {
             mutating: true,
             params: DevicePushSendRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [DevicePushRefused],
         },
     ];
 }
@@ -80,6 +147,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           person's devices, sealed to the device's own push key.",
     definitions: &[
         Definition::read::<PushUrgency>(),
+        Definition::read::<PushDelivery>(),
+        Definition::read::<DevicePushKeyReadResponse>(),
         Definition::read::<PushCollapseId>(),
         Definition::read::<DevicePushSendRequest>(),
     ],

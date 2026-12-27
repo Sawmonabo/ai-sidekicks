@@ -8,3 +8,18 @@ TOKEN_ENCRYPTION_KEY=
 RELYING_PARTY_ID=localhost
 RELYING_PARTY_ORIGINS=https://localhost
 APPLE_APP_IDENTIFIER=
+
+# Optional push credentials. Leave blank to keep the service unconfigured.
+# Both signing keys are P-256 PKCS#8 PEM. The APNs topic is the bundle ID
+# from APPLE_APP_IDENTIFIER. Supply APNS_TEAM_ID if the prefix differs.
+# Web Push signing key.
+VAPID_PRIVATE_KEY=""
+
+# Apple signing key.
+APNS_PRIVATE_KEY=""
+
+# Apple key identifier.
+APNS_KEY_ID=""
+
+# Optional team override.
+APNS_TEAM_ID=""

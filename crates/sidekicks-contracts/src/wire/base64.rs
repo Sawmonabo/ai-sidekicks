@@ -208,6 +208,18 @@ impl<const MIN: usize, const MAX: usize> JsonSchema for Base64UrlText<MIN, MAX> 
 }
 
 impl<const MAX: usize> Base64Bytes<MAX> {
+    /// Encodes a nonempty notice within the decoded limit.
+    pub fn encode(bytes: &[u8]) -> Option<Self> {
+        (1..=MAX)
+            .contains(&bytes.len())
+            .then(|| Self(STANDARD_BASE64.encode(bytes)))
+    }
+
+    /// The original notice bytes.
+    pub fn decode(&self) -> Vec<u8> {
+        STANDARD_BASE64.decode(&self.0).expect("validated base64")
+    }
+
     /// The base64 text.
     pub fn as_str(&self) -> &str {
         &self.0

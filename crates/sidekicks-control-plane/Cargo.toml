@@ -52,7 +52,9 @@ rustls.workspace = true
 # The Compose relay's native program.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+reqwest.workspace = true
 rusqlite.workspace = true
+sidekicks-std = { workspace = true, features = ["outbound-http"] }
 tokio.workspace = true
 tracing.workspace = true
 
