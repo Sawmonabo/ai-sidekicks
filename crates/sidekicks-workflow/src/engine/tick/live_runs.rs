@@ -120,7 +120,7 @@ pub(crate) struct HeldTurn {
     pub(crate) answers: Vec<PersonWaitIntake>,
     /// The reports of the run's steps.
     pub(crate) reports: Vec<StepReport>,
-    /// The steps ready to dispatch: retries come due, and steps its pause's own turn readied.
+    /// Dispatches deferred by a pause, or original tool attempts held until Resume.
     pub(crate) dispatches: Vec<WorkflowStepKey>,
     /// The person's cancels of the run, taken once the capture under way ends.
     pub(crate) cancels: Vec<RunCancelIntake>,
@@ -340,6 +340,20 @@ impl LiveRun {
     /// ending undecided.
     pub(crate) fn is_parked(&self) -> bool {
         self.stop == Some(RunStop::Park) && self.ending.is_none()
+    }
+
+    /// An interrupted tool without a driver must keep its original execution index.
+    /// Finishing its row would erase its saved answers and let Resume issue a new call.
+    pub(super) fn awaits_tool_recovery(&self, step: &WorkflowStepKey) -> bool {
+        let index = step.execution_index.get();
+        self.steps.get(&index).is_some_and(|attempt| {
+            attempt.cancel.is_none()
+                && !attempt.is_winding_down
+                && (attempt.status == WorkflowStepStatus::Running
+                    || (attempt.status == WorkflowStepStatus::Pending
+                        && self.taken_back.contains(&index)))
+                && self.scope.is_mcp_step(step)
+        })
     }
 
     /// Numbers approvals in suspension order, even when a later report in the turn cancels the

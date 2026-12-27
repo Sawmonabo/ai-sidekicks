@@ -2,13 +2,12 @@
 //! set, at the engine's start or for a session settled later, its walk replayed from the log with
 //! the ending its cancel or failure decided and the waves it canceled, and the crash sweep queued
 //! as its next batch, so the loop's next turn writes every row the sweep moves on an event of its
-//! own. A step that was running settles stopped, with no error, and parks its run; a wave's
-//! members settle as their wave; a held or pending step of a parked or ending run, or one a
-//! merge's win lost, is canceled; a held step of any other run is held again and a pending one
-//! dispatched, a retry attempt once what is left of its wait has passed; a waiting step keeps its
-//! wait, asked again where its ask is gone. A run with no step left to run ends crashed, and a run
-//! whose version or log no longer reads ends crashed with the reason, each of its steps canceled
-//! on an event of its own.
+//! own. Running steps that cannot resume park the run. A wave's members settle as their wave.
+//! A sibling park holds recovered MCP attempts for their original receipts and cancels other
+//! pending and held steps. Otherwise a held step is held again and a pending one dispatched
+//! after any retry delay. A waiting step keeps its wait and is asked again if its ask is gone.
+//! A run without steps ends crashed. An unreadable version or log also ends the run crashed
+//! with the reason and a cancellation event for each step.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -266,10 +265,9 @@ impl EngineTick {
                     canceling.push(live_step.step.clone());
                 }
                 WorkflowStepStatus::Running
-                    if matches!(
-                        live.scope.nodes[&live_step.step.node_id].kind.0.as_str(),
-                        crate::kinds::execute::KIND | crate::kinds::developer::mcp_tool::KIND
-                    ) =>
+                    if live.scope.is_mcp_step(&live_step.step)
+                        || live.scope.nodes[&live_step.step.node_id].kind.0.as_str()
+                            == crate::kinds::execute::KIND =>
                 {
                     // Reattach to a child or a tool call by this execution’s durable identity.
                     live.held.dispatches.push(live_step.step.clone());
@@ -366,7 +364,10 @@ impl EngineTick {
         for step in pending {
             let index = step.execution_index.get();
             let is_lost = merge_losers.contains(&index);
-            if is_stopped || is_lost {
+            // A park must not settle an attempt that may already have issued a call.
+            // Keep the retry delay too, so Resume cannot release it early.
+            let keep_receipt = is_parked && live.scope.is_mcp_step(&step);
+            if is_lost || (is_stopped && !keep_receipt) {
                 self.dispatch.stop_stored_run(&live.record, &step).await;
                 let live_step = live.steps.get_mut(&index).expect("a pending step is live");
                 live_step.is_park_canceled = is_parked && !is_lost;

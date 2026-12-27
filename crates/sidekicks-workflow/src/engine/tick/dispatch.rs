@@ -107,13 +107,18 @@ fn prepare_program_admission(
     })
 }
 
+impl RunScope {
+    /// Whether the step calls an MCP tool, either directly or through an attached edge.
+    pub(super) fn is_mcp_step(&self, step: &WorkflowStepKey) -> bool {
+        self.nodes[&step.node_id].kind.0.as_str() == crate::kinds::developer::mcp_tool::KIND
+    }
+}
+
 impl ReadyStep {
     // A pending step can already have a receipt if the service stopped between executing
     // the tool and committing its admission. Keep admission reporting separate from recovery.
     fn recovering_tool(&self, scope: &RunScope) -> bool {
-        (self.is_taken_back || self.is_continuing)
-            && scope.nodes[&self.step.node_id].kind.0.as_str()
-                == crate::kinds::developer::mcp_tool::KIND
+        (self.is_taken_back || self.is_continuing) && scope.is_mcp_step(&self.step)
     }
 
     /// A failure before the step can launch, retaining any earlier admission.

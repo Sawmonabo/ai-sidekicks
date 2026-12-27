@@ -693,13 +693,9 @@ pub(super) async fn stop_steps(
     }
 }
 
-/// Sorts `steps`, which a cancel of `live` at `at` names, by how each stops: the run's stop, or
-/// where `is_merge_win`, a first-to-arrive merge's win, whose cause each records. A step readied
-/// earlier in this turn is canceled unrun and leaves the walk; an undispatched `pending` step, or
-/// one the restart took back held, is canceled now; a step winding down, or one that settled, is
-/// left as it is. Answers each running step with its cancel, each dispatched one the entry line or
-/// the memory gate holds with its cancel, whose driver reports its own cancel, and each waiting
-/// one, which the caller stops.
+/// Cancels undispatched losers now, except an interrupted tool held through a sibling park.
+/// Returns the drivers to cancel and the waiting steps the caller may need to stop.
+/// A merge win cancels even a held tool. Settled and winding-down steps stay as they are.
 pub(super) async fn sort_losers(
     dispatch: &StepDispatch,
     live: &mut LiveRun,
@@ -724,6 +720,9 @@ pub(super) async fn sort_losers(
                 turn.commit.canceled_unrun(&step, at, reason);
                 live.leave_walk(&step, &readied.inputs, &readied.input_ref);
             }
+            continue;
+        }
+        if is_parked && !is_merge_win && live.awaits_tool_recovery(&step) {
             continue;
         }
         let Some(live_step) = live.steps.get_mut(&step.execution_index.get()) else {

@@ -100,7 +100,11 @@ impl EngineTick {
                 Err(error) => {
                     let message = format!("the workflow's level could not be read: {error}");
                     for ready in readied {
-                        live.stop_taken_back(&self.dispatch, &ready.step).await;
+                        // Keep the pending identity until its failure lands. A preceding
+                        // sibling's failure can park the run in this same batch.
+                        if !live.awaits_tool_recovery(&ready.step) {
+                            live.stop_taken_back(&self.dispatch, &ready.step).await;
+                        }
                         live.next_batch
                             .extend(ready.failed_dispatch(&live.scope, message.clone()));
                     }

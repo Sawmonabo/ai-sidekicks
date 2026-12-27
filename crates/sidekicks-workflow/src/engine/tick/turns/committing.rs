@@ -191,7 +191,7 @@ impl EngineTick {
                 live.follow_cap(&self.deadlines, ending_event_id.is_some());
                 let mut dispatched: Vec<ReadyStep> = held_dispatches
                     .into_iter()
-                    .filter_map(|step| still_ready(&live, step))
+                    .filter_map(|step| still_ready(&mut live, step))
                     .collect();
                 // The write answers each readied step in the order the turn readied it.
                 for (turn_readied, (_step, readying_sequence)) in
@@ -226,7 +226,10 @@ impl EngineTick {
                         LiveStep::readied(ready, inputs, input_ref, readying_sequence),
                     );
                 }
-                dispatched.extend(due.into_iter().filter_map(|step| still_ready(&live, step)));
+                dispatched.extend(
+                    due.into_iter()
+                        .filter_map(|step| still_ready(&mut live, step)),
+                );
                 for reply in replies {
                     let _unheard = reply.send(Ok(()));
                 }

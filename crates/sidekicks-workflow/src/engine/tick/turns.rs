@@ -649,11 +649,15 @@ fn by_run<T>(
 }
 
 /// `step` of `live` to dispatch while it is still live and undispatched, as a retry come due, a
-/// dispatch a pause held or a step the restart takes back; `None` once it settled, was canceled or
-/// was dispatched.
-fn still_ready(live: &LiveRun, step: WorkflowStepKey) -> Option<ReadyStep> {
+/// dispatch a pause held or a step the restart takes back. Leave an interrupted tool in the
+/// held queue while a sibling park stands. A settled, canceled or dispatched step drops out.
+fn still_ready(live: &mut LiveRun, step: WorkflowStepKey) -> Option<ReadyStep> {
     let index = step.execution_index.get();
     let live_step = live.steps.get(&index)?;
+    if live.is_parked() && live.awaits_tool_recovery(&step) {
+        live.held.dispatches.push(step);
+        return None;
+    }
     is_undispatched(live_step).then(|| ReadyStep {
         step,
         run_index: live_step.run_index,
