@@ -20,6 +20,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::place::Place;
 use crate::project::ProjectId;
 use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
+use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::provider::id::ProviderId;
 use crate::repo::mount::RepoMountId;
 use crate::session::convert::{SessionConvertRequest, SessionConvertResponse};
@@ -269,6 +270,15 @@ session_list_entry_arm! {
     pub struct SessionListProjectEntry {
         /// The project.
         pub project_id: ProjectId,
+        /// The current conversation this project can continue in the host terminal.
+        /// The daemon checks the same binding and all active work again at launch.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RuntimeBindingId")]
+        pub terminal_binding_id: Option<RuntimeBindingId>,
         /// The branch the daemon holds for the session, so the row costs no git read.
         #[serde(
             default,

@@ -30,7 +30,9 @@ use sidekicks_provider::driver::child_records::nonce_search::{
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{TerminalHandle, Terminals};
-use sidekicks_workspace::folder::canonical_path::{canonical_folder_path, folder_key_with_spawner};
+use sidekicks_workspace::folder::canonical_path::{
+    canonical_folder_path, folder_key_with_spawner, live_folder_key_with_spawner,
+};
 use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
 use sidekicks_workspace::trust_envelope::is_contained_within;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -263,6 +265,7 @@ impl TableShared {
         folder: &Path,
         place: Option<&Place>,
         open_sequence: u64,
+        running_only: bool,
     ) -> Result<bool, HandlerError> {
         let mut close_begun = {
             let mut sessions = self.lock_sessions();
@@ -281,11 +284,19 @@ impl TableShared {
         {
             return Ok(false);
         }
-        let folder_key = folder_key_with_spawner(self.deps.terminals.spawner(), place, folder)
-            .await
-            .map_err(|error| {
-                HandlerError::Internal(Box::new(ShellLaunchFailure::folder(&error)))
-            })?;
+        let spawner = self.deps.terminals.spawner();
+        let folder_key = if running_only {
+            live_folder_key_with_spawner(spawner, place, folder)
+                .await
+                .map_err(|_| sidekicks_provider::cloud::terminal::handoff_refused())?
+                .ok_or_else(sidekicks_provider::cloud::terminal::handoff_refused)?
+        } else {
+            folder_key_with_spawner(spawner, place, folder)
+                .await
+                .map_err(|error| {
+                    HandlerError::Internal(Box::new(ShellLaunchFailure::folder(&error)))
+                })?
+        };
         let released = self
             .lock_folder_holds()
             .iter()

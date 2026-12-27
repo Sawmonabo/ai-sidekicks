@@ -249,6 +249,20 @@ impl ResumedRunsFinalize {
 }
 
 impl ResumedRunsIngress for ResumedRunsFinalize {
+    fn return_history<'read>(
+        &'read self,
+        session_id: sidekicks_contracts::session::id::SessionId,
+        leg: &'read sidekicks_provider::runtime_binding::store::RuntimeBinding,
+        driver: Arc<dyn ProviderDriver>,
+    ) -> BoxFuture<'read, sidekicks_contracts::session::ownership::ConversationWriter> {
+        Box::pin(async move {
+            self.deps.decisions.return_history(session_id,leg,driver).await.unwrap_or_else(|error|{
+                tracing::warn!(%session_id, %error,"could not return to the saved conversation");
+                sidekicks_contracts::session::ownership::ConversationWriter::HistoryUnavailable
+            })
+        })
+    }
+
     fn take_resumed_runs(
         &self,
         driver: Arc<dyn ProviderDriver>,

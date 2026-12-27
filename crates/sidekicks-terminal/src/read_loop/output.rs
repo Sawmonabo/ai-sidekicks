@@ -43,6 +43,13 @@ pub struct TerminalOutput {
 }
 
 impl TerminalOutput {
+    /// Follow the program independently of output consumption. A pane close
+    /// or a forced exit report can precede the actual exit.
+    pub fn child_exited(&self) -> impl Future<Output = ()> + Send + use<> {
+        let control = Arc::clone(&self.control);
+        async move { control.child_exited().await }
+    }
+
     /// Combine what accumulated while the distribution stream waited for capacity.
     pub(crate) fn coalesce(&mut self, first: Bytes) -> Bytes {
         let queued = self.chunks.len();

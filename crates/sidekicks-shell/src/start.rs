@@ -141,6 +141,7 @@ pub(crate) async fn plan_shell_start(
     input: ShellStartInput<'_>,
 ) -> Result<SpawnRequest, ShellStartPlanError> {
     let request = SpawnRequest {
+        starts_with_agent: false,
         shell: shell_command(&input).await?,
         working_directory: input.folder.to_path_buf(),
         rows: INITIAL_SHELL_SIZE.rows,
@@ -184,9 +185,34 @@ async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, Shel
         input.mark_nonce,
     )
     .await?;
-    let mut environment = launch.environment;
-    let app_set_names: Vec<&str> = input
-        .screen_reader_environment_names
+    let environment = terminal_environment(
+        launch.environment,
+        rules,
+        input.is_screen_reader_mode_on,
+        input.screen_reader_environment_names,
+        input.release_version,
+        Some(input.spawn_nonce),
+    )
+    .await?;
+    Ok(ShellCommand {
+        program: launch.program,
+        arguments: launch.arguments,
+        environment,
+        folder: input.folder.to_path_buf(),
+        raw_command_tail: None,
+    })
+}
+
+/// Apply the terminal's own variables after the selected program composes its environment.
+pub(crate) async fn terminal_environment(
+    mut environment: Vec<(String, String)>,
+    rules: sidekicks_platforms::PathRules,
+    is_screen_reader_mode_on: bool,
+    screen_reader_environment_names: &[&str],
+    release_version: &str,
+    spawn_nonce: Option<&str>,
+) -> Result<Vec<(String, String)>, ShellStartPlanError> {
+    let app_set_names: Vec<&str> = screen_reader_environment_names
         .iter()
         .copied()
         .chain([
@@ -199,10 +225,9 @@ async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, Shel
         ])
         .collect();
     remove_environment_names(&mut environment, &app_set_names, rules);
-    if input.is_screen_reader_mode_on {
+    if is_screen_reader_mode_on {
         environment.extend(
-            input
-                .screen_reader_environment_names
+            screen_reader_environment_names
                 .iter()
                 .map(|name| ((*name).to_owned(), "1".to_owned())),
         );
@@ -216,21 +241,14 @@ async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, Shel
         ("TERM_PROGRAM".to_owned(), SHELL_TERMINAL_PROGRAM.to_owned()),
         (
             "TERM_PROGRAM_VERSION".to_owned(),
-            input.release_version.to_owned(),
+            release_version.to_owned(),
         ),
         ("TERM".to_owned(), SHELL_TERMINAL_NAME.to_owned()),
     ]);
-    environment.push((
-        SPAWN_NONCE_ENVIRONMENT_NAME.to_owned(),
-        input.spawn_nonce.to_owned(),
-    ));
-    Ok(ShellCommand {
-        program: launch.program,
-        arguments: launch.arguments,
-        environment,
-        folder: input.folder.to_path_buf(),
-        raw_command_tail: None,
-    })
+    if let Some(nonce) = spawn_nonce {
+        environment.push((SPAWN_NONCE_ENVIRONMENT_NAME.to_owned(), nonce.to_owned()));
+    }
+    Ok(environment)
 }
 
 #[cfg(test)]

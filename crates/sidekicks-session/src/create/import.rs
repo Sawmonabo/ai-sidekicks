@@ -108,11 +108,14 @@ pub struct ImportLeads {
     readings: HashMap<ImportScope, LeadReading>,
 }
 
-/// The new session's lead identifies each turn.
-struct ImportedLead<'a> {
-    session_id: SessionId,
-    agent_id: AgentId,
-    account: &'a ProviderAccountId,
+/// The receiving session's lead identifies each historical turn.
+pub struct ImportedLead<'a> {
+    /// The existing or newly created session.
+    pub session_id: SessionId,
+    /// The lead on the selected leg.
+    pub agent_id: AgentId,
+    /// The saved binding's account, never today's default.
+    pub account: &'a ProviderAccountId,
 }
 
 impl SessionCreation {
@@ -292,7 +295,9 @@ impl SessionCreation {
 }
 
 impl ImportedLead<'_> {
-    fn append_turn(
+    /// Append history without starting a run, applying tools or creating a checkpoint.
+    /// The caller commits all turns and their boundary in the same write.
+    pub fn append_turn(
         &self,
         turn: ImportedTurn,
         appends: &mut Vec<Append>,

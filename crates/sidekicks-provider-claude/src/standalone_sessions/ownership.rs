@@ -8,7 +8,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
+use sidekicks_provider::driver::session_messages::{
+    WriterRead, conversation_reference, require_desktop_writer,
+};
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest, session_distribution};
 
@@ -22,6 +24,7 @@ use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::spawn::own_setup::ClaudeConfigAccount;
 
 impl ClaudeSessionEstablishment {
     /// Resolve the original home, including a retained home after a sign-in change.
@@ -35,38 +38,14 @@ impl ClaudeSessionEstablishment {
             return Ok(ConversationWriter::Available);
         };
         let sources = &self.sources;
-        let place = session_distribution(&sources.spawner, &sources.pool, session_id).await?;
-        let guest = match &place {
-            None => None,
-            Some(place) => Some(
-                account_guest(
-                    &sources.spawner,
-                    &sources.command_search,
-                    &DESCRIPTOR,
-                    match read {
-                        WriterRead::Launch => GuestTarget::Current(place),
-                        WriterRead::Current | WriterRead::AfterExit => GuestTarget::Running(place),
-                    },
-                    None,
-                )
-                .await?,
-            ),
-        };
-        let home =
-            match read_claude_conversation_home(&binding.runtime_metadata).map_err(internal)? {
-                Some(home) => home,
-                None => sources
-                    .bound_home(&binding.spawn_config.provider_account_id, guest.as_deref())?,
-            };
-        sources
-            .check_conversation_home(&home, guest.as_deref())
-            .await?;
+        let (home, guest, _) = sources.saved_home(session_id, binding, read).await?;
         let app = self.slots.live_session(session_id);
         if let Some(live) = &app {
             let legs = &live.spawn_bound_legs;
             if live.provider_session_id != *native
                 || legs.config_folder().as_ref() != Some(&home)
-                || legs.guest.as_ref().map(|guest| &guest.place) != place.as_ref()
+                || legs.guest.as_ref().map(|guest| &guest.place)
+                    != guest.as_ref().map(|guest| &guest.place)
             {
                 return Ok(ConversationWriter::Unverified);
             }
@@ -79,6 +58,42 @@ impl ClaudeSessionEstablishment {
 }
 
 impl ClaudeSpawnSources {
+    /// Resolve the original execution place and configuration for observation and return.
+    pub(crate) async fn saved_home(
+        &self,
+        session_id: SessionId,
+        binding: &RuntimeBinding,
+        read: WriterRead,
+    ) -> Result<(PathBuf, Option<Arc<GuestHome>>, ClaudeConfigAccount), DriverError> {
+        let place = session_distribution(&self.spawner, &self.pool, session_id).await?;
+        let guest = match &place {
+            None => None,
+            Some(place) => Some(
+                account_guest(
+                    &self.spawner,
+                    &self.command_search,
+                    &DESCRIPTOR,
+                    match read {
+                        WriterRead::Launch => GuestTarget::Current(place),
+                        WriterRead::Current | WriterRead::AfterExit => GuestTarget::Running(place),
+                    },
+                    None,
+                )
+                .await?,
+            ),
+        };
+        let home = match read_claude_conversation_home(&binding.runtime_metadata)
+            .map_err(internal)?
+        {
+            Some(home) => home,
+            None => self.bound_home(&binding.spawn_config.provider_account_id, guest.as_deref())?,
+        };
+        let owner = self
+            .check_conversation_home(&home, guest.as_deref())
+            .await?;
+        Ok((home, guest, owner))
+    }
+
     /// A live input or process launch already has an exact configuration and execution place.
     pub(crate) async fn check_writer(
         &self,
@@ -112,7 +127,21 @@ impl ClaudeSpawnSources {
         if native.trim().is_empty() {
             return Ok(ConversationWriter::Unverified);
         }
-        match guest {
+        // The interactive client can wait for consent before its registry
+        // entry appears. Its exit still requires a fresh native writer read.
+        let reference = conversation_reference(
+            &DESCRIPTOR.provider_id(),
+            guest.as_ref().map(|home| &home.place),
+            &folder,
+            native,
+        );
+        while let Some(exit) = self.processes.terminal_exit(reference) {
+            if read != WriterRead::AfterExit {
+                return Ok(ConversationWriter::External);
+            }
+            exit.await;
+        }
+        let owner = match guest {
             Some(home) => {
                 let guest = GuestTerminal {
                     home,
@@ -138,6 +167,13 @@ impl ClaudeSpawnSources {
                 )
                 .await
             }
+        }?;
+        // An opening on this conversation may have won during the native read.
+        if owner == ConversationWriter::Available
+            && self.processes.terminal_exit(reference).is_some()
+        {
+            return Ok(ConversationWriter::External);
         }
+        Ok(owner)
     }
 }

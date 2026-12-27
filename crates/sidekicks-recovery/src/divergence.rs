@@ -3,6 +3,7 @@
 pub mod history;
 mod outcome;
 pub mod resolve;
+mod terminal;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -118,8 +119,12 @@ struct OpenQuestion {
 
 // A recovery write can end in a steps-added notice, a question or a Keep answer.
 // Link its imported rows even when it did not need to ask the person anything.
-fn link_import(drafts: &mut [SessionEventDraft], open: Option<&OpenQuestion>) {
-    if drafts.is_empty() {
+fn link_import<'a>(
+    drafts: impl IntoIterator<Item = &'a mut SessionEventDraft>,
+    open: Option<&OpenQuestion>,
+) {
+    let mut drafts = drafts.into_iter().peekable();
+    if drafts.peek().is_none() {
         return;
     }
     let comparison = open

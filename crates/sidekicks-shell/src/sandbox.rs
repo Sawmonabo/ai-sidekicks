@@ -26,7 +26,7 @@ use sidekicks_provider::spawn_environment::{
 };
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::wsl::PtyStream;
-use sidekicks_terminal::{ShellConsole, SpawnedTerminal, Terminals};
+use sidekicks_terminal::{SpawnedTerminal, Terminals};
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::{Builder, Handle};
 
@@ -272,6 +272,7 @@ async fn start_terminal(
     })
     .await
     .map_err(io::Error::other)?;
+    start.starts_with_agent = true;
     sidekicks_platforms::suppress_shell_profile(&start.shell.program, &mut start.shell.arguments);
     let terminals = Terminals::new(
         Spawner::new(Handle::current())?,
@@ -281,11 +282,6 @@ async fn start_terminal(
         .spawn(start, |_| NoListener, KeepAllOutput)
         .await
         .map_err(io::Error::other)?;
-    let handle = terminal.handle;
-    if let Err(error) = terminals.mark_agent(handle, &ShellConsole::default()).await {
-        terminals.close(handle).await.map_err(io::Error::other)?;
-        return Err(error);
-    }
     Ok((home, terminals, terminal, marks.nonce))
 }
 

@@ -67,9 +67,16 @@ pub(crate) fn register_terminal_methods(
     )?;
     let open_shells = Arc::clone(&shells);
     registry.register::<TerminalOpen, _>(
-        move |request: TerminalOpenRequest, _context: HandlerContext| {
+        move |request: TerminalOpenRequest, context: HandlerContext| {
             let shells = Arc::clone(&open_shells);
-            async move { shells.open(request).await }.boxed()
+            async move {
+                if request.resume_binding_id.is_some() {
+                    let device = context.calling_device(TerminalOpen::DESCRIPTOR.method)?;
+                    shells.require_host(&device)?;
+                }
+                shells.open(request).await
+            }
+            .boxed()
         },
     )?;
     let close_shells = Arc::clone(&shells);

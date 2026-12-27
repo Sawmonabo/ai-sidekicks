@@ -146,10 +146,19 @@ struct StreamBinding {
 /// A retry stays with the authority that opened the shell.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct ShellOpenKey {
+    /// Only a person may interact with a provider client.
+    pub(crate) resume_binding_id:
+        Option<sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId>,
     /// The client's idempotency key for this open.
     pub(crate) client_idempotency_key: ClientUuid,
     /// Only this run and binding may address the protected terminal through a command tool.
     pub(crate) sandbox: Option<crate::sandbox::SandboxOwner>,
+}
+
+impl ShellOpenKey {
+    pub(crate) fn is_conversation(&self) -> bool {
+        self.resume_binding_id.is_some()
+    }
 }
 
 /// One shell of a session, as the shell table holds it.

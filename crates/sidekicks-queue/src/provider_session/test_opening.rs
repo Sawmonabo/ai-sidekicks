@@ -274,6 +274,15 @@ impl Default for RecordedResumedRuns {
 }
 
 impl ResumedRunsIngress for RecordedResumedRuns {
+    fn return_history<'read>(
+        &'read self,
+        _session_id: sidekicks_contracts::session::id::SessionId,
+        _leg: &'read sidekicks_provider::runtime_binding::store::RuntimeBinding,
+        _driver: Arc<dyn ProviderDriver>,
+    ) -> BoxFuture<'read, sidekicks_contracts::session::ownership::ConversationWriter> {
+        Box::pin(async { sidekicks_contracts::session::ownership::ConversationWriter::Available })
+    }
+
     fn take_resumed_runs(
         &self,
         _driver: Arc<dyn ProviderDriver>,

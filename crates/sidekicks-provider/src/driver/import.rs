@@ -16,7 +16,9 @@ use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use crate::driver::contract::error::DriverError;
+use crate::driver::record_reading::ConversationAnchor;
 use crate::run::state_entry::{RunStateEntry, RunStateReport};
+use crate::runtime_binding::store::RuntimeBinding;
 
 /// One scan of the person's own conversations, including files that could not be opened.
 #[derive(Default)]
@@ -135,8 +137,50 @@ impl<T: ConversationReader> ProviderConversationAccess for T {
 #[cfg(any(test, feature = "test-support"))]
 impl ProviderConversationAccess for super::contract::MockProviderDriver {}
 
+/// The original desktop conversation at the point where the process was released.
+pub struct ReturnRead<'a> {
+    /// The existing session and its exact provider leg.
+    pub session_id: SessionId,
+    /// The original resume handle, configuration and place.
+    pub binding: &'a RuntimeBinding,
+    /// Surviving desktop entries of this conversation, oldest first.
+    pub anchors: &'a [ConversationAnchor],
+    /// The newest recorded terminal entry for this leg, when previously imported.
+    pub previous: Option<&'a str>,
+}
+
+/// A comparison made entirely on a stable copy of the active chain.
+pub struct ReturnedConversation {
+    /// An opaque reference to the native tip, including the original conversation identity.
+    pub tip: String,
+    /// Identifies this exact record and local boundary while a decision is pending.
+    pub revision: String,
+    /// The provider's own readings for the missing material, with no billing inference.
+    pub usage: crate::usage_delta_accountant::UsageAxisCounts,
+    /// Number of anchors through the newest agreed entry.
+    pub through: usize,
+    /// Whether the previous terminal boundary survived on this branch.
+    pub kept_previous: bool,
+    /// The missing turns, never executed by the desktop.
+    pub turns: Vec<ImportedTurn>,
+}
+
+/// A file-backed conversation that can be written independently of the desktop.
+pub trait ReturnedHistory: Send + Sync {
+    /// Compare a complete record against the same binding. Fails on damaged or changing history.
+    fn read_return<'a>(
+        &'a self,
+        request: ReturnRead<'a>,
+    ) -> BoxFuture<'a, Result<ReturnedConversation, DriverError>>;
+}
+
 /// A provider that can copy its existing local conversations.
 pub trait ConversationReader: Send + Sync {
+    /// Shared services already own the current context.
+    fn returned_history(&self) -> Option<&dyn ReturnedHistory> {
+        None
+    }
+
     /// Read one page in an already identified conversation. Fails if its original
     /// provider or store is no longer available. No session or writer is started.
     fn read_terminal_page(

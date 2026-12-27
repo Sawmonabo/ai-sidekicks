@@ -193,6 +193,7 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
     let mut spawned = terminals
         .spawn(
             SpawnRequest {
+                starts_with_agent: false,
                 shell,
                 working_directory: folder.path().to_owned(),
                 rows: 24,

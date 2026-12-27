@@ -205,6 +205,7 @@ impl Terminals {
             return Err(TerminalError::Draining);
         }
         let (rows, columns) = (request.rows, request.columns);
+        let starts_with_agent = request.starts_with_agent;
         screen::check_screen_size(rows, columns).map_err(TerminalError::Spawn)?;
         let frame = request.launch_frame().map_err(TerminalError::Spawn)?;
         let runtime = Handle::current();
@@ -229,6 +230,9 @@ impl Terminals {
         )
         .map_err(TerminalError::Spawn)?;
         let control = Arc::clone(&started.control);
+        if starts_with_agent {
+            control.has_agent_input.store(true, Ordering::Release);
+        }
         let terminal = self.track(handle, started)?;
         let mut pending = PendingLaunch {
             live: &self.live,

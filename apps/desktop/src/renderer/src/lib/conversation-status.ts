@@ -2,7 +2,19 @@ import type { ConversationStatus } from "@ai-sidekicks/contracts/session/directo
 
 /** Only the terminal's own report can say whether it is working or waiting. */
 export function terminalStatus(status: ConversationStatus): string {
-  if (status.writer === "unverified") return "Can’t verify who has this conversation open";
+  switch (status.writer) {
+    case "unverified":
+      return "Can’t verify who has this conversation open";
+    case "historyUnavailable":
+      return "Can’t resume because the terminal history couldn’t be read. Your saved messages are still here.";
+    case "reconciling":
+      return "Checking terminal history…";
+    case "diverged":
+      return "Choose which conversation to continue";
+    case "available":
+    case "external":
+      break;
+  }
   switch (status.activity) {
     case "running":
       return "Working";

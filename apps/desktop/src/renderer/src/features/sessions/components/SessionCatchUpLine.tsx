@@ -59,7 +59,7 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
     clock,
   );
   if (words === undefined) {
-    if (lock?.writer !== "unverified") return null;
+    if (lock === undefined || lock.writer === "external" || lock.writer === "diverged") return null;
     const reason = terminalStatus(lock);
     return (
       <AnnouncedLine
@@ -70,10 +70,12 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
       >
         <Glyph name="lock" />
         <span>{reason}</span>
-        <TryAgainButton
-          disabled={isRetrying}
-          onPress={() => props.onTryAgain(props.sessionStore.sessionId)}
-        />
+        {lock.writer === "reconciling" ? null : (
+          <TryAgainButton
+            disabled={isRetrying}
+            onPress={() => props.onTryAgain(props.sessionStore.sessionId)}
+          />
+        )}
       </AnnouncedLine>
     );
   }

@@ -235,6 +235,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
     let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
         Arc::new(|_: &SessionId| None::<i64>);
     let idle_sleep = SessionIdleSleep::new(SessionIdleSleepDeps {
+        writer_changes: Arc::default(),
         pool: Arc::new(DatabaseReadPool::new(
             database.path(),
             READ_STATEMENT_CAPACITY,

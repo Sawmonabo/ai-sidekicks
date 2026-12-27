@@ -9,8 +9,9 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::directory::ConversationStatus;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
-use sidekicks_provider::driver::session_messages::WriterSnapshot;
+use sidekicks_provider::driver::session_messages::{WriterRead, WriterSnapshot};
 use sidekicks_queue::admission::QueueAdmission;
+use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::idle_sleep::SessionIdleSleep;
 use sidekicks_std::mutex_lock::lock;
@@ -33,6 +34,8 @@ const UNVERIFIED: ConversationStatus = ConversationStatus {
 struct Binding {
     reference: SessionId,
     leg: RuntimeBindingId,
+    can_continue: bool,
+    checking: Option<AbortOnDropHandle<()>>,
 }
 
 struct FollowedHome {
@@ -49,8 +52,9 @@ struct Members {
 
 fn status_for(snapshot: &WriterSnapshot, binding: &Binding) -> Option<ConversationStatus> {
     match snapshot {
-        None => Some(UNVERIFIED),
-        Some(rows) => rows.get(&binding.reference).copied(),
+        WriterSnapshot::Unverified => Some(UNVERIFIED),
+        WriterSnapshot::Stopped => None,
+        WriterSnapshot::Running(rows) => rows.get(&binding.reference).copied(),
     }
 }
 
@@ -58,11 +62,73 @@ struct Publication {
     list: Arc<SessionListFeed>,
     admission: Arc<QueueAdmission>,
     idle: Arc<SessionIdleSleep>,
+    sessions: Arc<ProviderSessions>,
 }
 
 impl Publication {
+    // Reopen and writer release use the same check as a desktop send. Only
+    // this binding's current read may publish, including after a fast reopen.
+    fn observe(
+        self: &Arc<Self>,
+        home: &Arc<Mutex<Members>>,
+        id: SessionId,
+        binding: &mut Binding,
+        snapshot: &WriterSnapshot,
+    ) {
+        binding.checking = None;
+        let status = status_for(snapshot, binding);
+        if status.is_some() || !matches!(snapshot, WriterSnapshot::Running(_)) {
+            self.show(
+                id,
+                status,
+                matches!(snapshot, WriterSnapshot::Running(_)).then_some(&*binding),
+            );
+            return;
+        }
+        let home = Arc::downgrade(home);
+        let publication = Arc::clone(self);
+        self.show(
+            id,
+            Some(ConversationStatus {
+                writer: ConversationWriter::Reconciling,
+                activity: None,
+            }),
+            None,
+        );
+        binding.checking = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            let writer = publication
+                .sessions
+                .prepare_writer(id, WriterRead::Current)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%id,%error,"could not verify the returned conversation");
+                    ConversationWriter::Unverified
+                });
+            let Some(home) = home.upgrade() else { return };
+            let members = lock(&home);
+            let Some(binding) = members.bindings.get(&id) else {
+                return;
+            };
+            if binding
+                .checking
+                .as_ref()
+                .is_none_or(|task| task.as_ref().id() != tokio::task::id())
+            {
+                return;
+            }
+            let status = (writer != ConversationWriter::Available).then_some(ConversationStatus {
+                writer,
+                activity: None,
+            });
+            publication.show(id, status, Some(binding));
+        })));
+    }
+
     fn show(&self, id: SessionId, status: Option<ConversationStatus>, binding: Option<&Binding>) {
-        if self.list.set_conversation_status(id, status) {
+        let terminal = binding
+            .filter(|binding| binding.can_continue && status.is_none())
+            .map(|binding| binding.leg.clone());
+        if self.list.set_conversation_status(id, status, terminal) {
             self.admission.note_run_change(id);
         }
         if let Some(binding) = binding
@@ -97,7 +163,7 @@ impl Watches {
         &mut self,
         id: SessionId,
         home: ConversationHome,
-        binding: Binding,
+        mut binding: Binding,
         directory: &SessionDirectory,
         publication: &Arc<Publication>,
     ) {
@@ -123,20 +189,25 @@ impl Watches {
             let output = Arc::clone(publication);
             let publish = Arc::new(move |snapshot: WriterSnapshot| {
                 let mut members = lock(&changed);
-                members.failed = snapshot.is_none();
+                members.failed = matches!(snapshot, WriterSnapshot::Unverified);
                 if members.snapshot == snapshot {
                     return;
                 }
-                for (&id, binding) in &members.bindings {
-                    let status = status_for(&snapshot, binding);
-                    let prior = status_for(&members.snapshot, binding);
-                    if status != prior {
-                        let changed =
-                            status.map(|value| value.writer) != prior.map(|value| value.writer);
-                        output.show(id, status, changed.then_some(binding));
+                let prior = std::mem::replace(&mut members.snapshot, snapshot);
+                let Members {
+                    bindings, snapshot, ..
+                } = &mut *members;
+                for (&id, binding) in bindings {
+                    let status = status_for(snapshot, binding);
+                    let previous = status_for(&prior, binding);
+                    if std::mem::discriminant(&prior) != std::mem::discriminant(snapshot)
+                        || status.map(|value| value.writer) != previous.map(|value| value.writer)
+                    {
+                        output.observe(&changed, id, binding, snapshot);
+                    } else if status != previous {
+                        output.show(id, status, None);
                     }
                 }
-                members.snapshot = snapshot;
             });
             let Some(watch) =
                 driver.observe_writers(home.place.clone(), home.folder.clone(), publish)
@@ -152,9 +223,12 @@ impl Watches {
                 },
             );
         }
-        let mut members = lock(&self.by_home[&home].current);
+        let current = &self.by_home[&home].current;
+        let mut members = lock(current);
         self.by_session.insert(id, home);
-        publication.show(id, status_for(&members.snapshot, &binding), Some(&binding));
+        // PendingSessions coalesces invalidations. A handoff or a retirement on
+        // this same binding can invalidate a read that has not yet published.
+        publication.observe(current, id, &mut binding, &members.snapshot);
         members.bindings.insert(id, binding);
     }
 }
@@ -177,6 +251,7 @@ impl SessionDirectory {
                     | SessionEventType::SessionReactivated
                     | SessionEventType::SessionRestoreCompleted
                     | SessionEventType::SessionConverted
+                    | SessionEventType::AgentRunRecoveryResolved
                     | SessionEventType::AgentRunProviderInitialized
                     | SessionEventType::AgentProviderBindingChanged
                     | SessionEventType::AgentRunCompleted
@@ -202,6 +277,7 @@ impl SessionDirectory {
             list: Arc::clone(&service.list_feed),
             admission: service.queue.admission(),
             idle: Arc::clone(&service.idle_sleep),
+            sessions: Arc::clone(&service.provider_sessions),
         });
         let directory = Arc::clone(self);
         tokio::spawn(async move {
@@ -275,7 +351,12 @@ impl SessionDirectory {
             home,
             Binding {
                 reference: conversation.reference,
+                can_continue: self
+                    .providers
+                    .lookup(&leg.provider_name)
+                    .is_ok_and(|driver| driver.terminal_handoff().is_some()),
                 leg: leg.id,
+                checking: None,
             },
         )))
     }

@@ -152,12 +152,17 @@ impl<'a> RecordComparison<'a> {
 
     /// Whether the session knows this anchor, so a paged reader can stop at a shared turn.
     pub fn contains(&self, anchor: &RecordAnchor) -> bool {
-        self.indices.contains_key(anchor)
+        self.position(anchor).is_some()
     }
 
     /// The run this prompt opened in the session. A match advances the agreed point.
     pub fn opening(&mut self, id: &str) -> Option<RunId> {
         self.advance(&RecordAnchor::TurnOpening(QueueItemId::new(id).ok()?))
+    }
+
+    /// The zero-based position of a match, before filtering out discarded branches.
+    pub fn position(&self, anchor: &RecordAnchor) -> Option<usize> {
+        self.indices.get(anchor).copied()
     }
 
     /// Advances to a known step, or keeps the unseen step with its rows.
@@ -171,12 +176,12 @@ impl<'a> RecordComparison<'a> {
     }
 
     fn advance(&mut self, anchor: &RecordAnchor) -> Option<RunId> {
-        let index = self.indices.get(anchor)?;
-        if *index >= self.through {
-            self.through = *index + 1;
+        let index = self.position(anchor)?;
+        if index >= self.through {
+            self.through = index + 1;
             self.steps.clear();
         }
-        Some(self.anchors[*index].run_id)
+        Some(self.anchors[index].run_id)
     }
 
     /// Returns the shared point and what each record holds beyond it.

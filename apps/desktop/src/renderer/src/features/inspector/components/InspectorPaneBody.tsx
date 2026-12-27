@@ -16,6 +16,9 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
+import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerSectionOf } from "#renderer/store/providers/name.js";
@@ -63,11 +66,22 @@ function SessionDetails({
   const { bridge, frameStore, entity } = context;
   const clock = useClock();
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
-  const { session: listing, project } = useSessionProject(
-    sessionDirectoryFeedFor(bridge),
-    projectListFeedFor(bridge),
-    sessionId,
-  );
+  const directory = sessionDirectoryFeedFor(bridge);
+  const projects = projectListFeedFor(bridge);
+  const { session: listing, project } = useSessionProject(directory, projects, sessionId);
+  const canContinue = (): boolean => {
+    const sessions = sessionDirectoryFeeds.stateOf(directory);
+    const currentProjects = projectLists.stateOf(projects);
+    return (
+      sessionDirectoryFeeds.isCurrent(directory, sessions) &&
+      listedSessionOf(sessions, sessionId) === listing &&
+      currentProjects.status === "served" &&
+      currentProjects.isCurrent?.() !== false &&
+      project !== undefined &&
+      currentProjects.projects.includes(project) &&
+      canUseProjectFolder(project)
+    );
+  };
   const shape = useSessionStore(session, selectSessionShape) ?? listing?.shape;
   const repository = useInspectedWorkspace(session);
   const checkout = repository.state.kind === "loaded" ? repository.state.value : undefined;
@@ -160,6 +174,12 @@ function SessionDetails({
       ) : null}
       {!isChat ? <SessionSnapshots session={session} /> : null}
       <SessionActions
+        canContinue={canContinue}
+        resumeBindingId={
+          !isChat && listing?.shape === "project" && canContinue()
+            ? listing.terminalBindingId
+            : undefined
+        }
         sessionId={sessionId}
         frameStore={frameStore}
         attach={attach}

@@ -12,7 +12,7 @@
 // elsewhere wait on the person's answer and go with `force` once they confirm. A close the daemon
 // refuses because another device took the shell meanwhile is asked the same way.
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -23,6 +23,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followShellList } from "#renderer/services/daemon/terminal/list.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { ShellHistory } from "../history.js";
 import { isLinkLoss } from "../link.js";
 import { forgetUnlistedShells } from "../bridge-shells.js";
@@ -73,6 +74,7 @@ export function useSessionShells(
   thisDeviceId: string | undefined,
   history: ShellHistory,
   isPassive: boolean,
+  requests: PaneOpenRequests | undefined,
 ): SessionShells {
   const { value, publish: publishState } = useSubjectScopedState<SessionShellsState>(
     bridge,
@@ -94,6 +96,16 @@ export function useSessionShells(
   );
 
   const newestOpen = useRef<string | undefined>(undefined);
+  const handoff = useRef<SessionId | undefined>(undefined);
+  useLayoutEffect(
+    () =>
+      requests?.onTerminal(sessionId, (terminalId) => {
+        handoff.current = sessionId;
+        newestOpen.current = undefined;
+        publish((current) => afterOpen(current, terminalId));
+      }),
+    [sessionId, requests, publish],
+  );
   const requestShell = useCallback(
     (splitFrom?: TerminalId) => {
       const clientIdempotencyKey = crypto.randomUUID();
@@ -116,9 +128,7 @@ export function useSessionShells(
           if (clientIdempotencyKey !== newestOpen.current) return settled;
           const { terminalId } = reply.value;
           // The list frame and the reply race; whichever comes second makes the tab active.
-          return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
-            ? { ...settled, ...shownAfterOpen(terminalId, splitFrom), refusal: undefined }
-            : { ...settled, awaitedTerminalId: terminalId, splitFrom, refusal: undefined };
+          return afterOpen(settled, terminalId, splitFrom);
         });
       });
     },
@@ -169,18 +179,22 @@ export function useSessionShells(
           frame.terminals.some((shell) => shell.terminalId === asked),
         ),
       }));
-      if (deliberateOpen && frame.terminals.length === 0) {
+      if (deliberateOpen && frame.terminals.length === 0 && handoff.current !== sessionId) {
         openShell();
       }
+      handoff.current = undefined;
       isFirstRead = false;
     });
   }, [bridge, openShell, publish, sessionId, isPassive]);
 
   const selectShell = useCallback(
     (terminalId: TerminalId, focusBody = true) => {
+      newestOpen.current = undefined;
       publish((current) => ({
         ...current,
         activeTerminalId: terminalId,
+        awaitedTerminalId: undefined,
+        splitFrom: undefined,
         openedTerminalId: focusBody ? terminalId : undefined,
       }));
     },
@@ -369,6 +383,16 @@ function withActiveShellShown(
   return isUnchanged && split === state.split
     ? state
     : { ...state, split, shownTerminalIds: isUnchanged ? shownTerminalIds : shown };
+}
+
+function afterOpen(
+  current: SessionShellsState,
+  terminalId: TerminalId,
+  splitFrom?: TerminalId,
+): SessionShellsState {
+  return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
+    ? { ...current, ...shownAfterOpen(terminalId, splitFrom), refusal: undefined }
+    : { ...current, awaitedTerminalId: terminalId, splitFrom, refusal: undefined };
 }
 
 function shownAfterOpen(

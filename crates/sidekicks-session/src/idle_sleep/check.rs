@@ -6,16 +6,25 @@
 //! processor budget.
 
 use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use jiff::Timestamp;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::cloud::terminal::{OpenConversation, handoff_refused};
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::{BudgetTerm, JobBudget, JobWorkload, metered_job};
 use sidekicks_std::scheduler::{JobCadence, JobCondition, ScheduleError, ScheduledJobHandle};
@@ -60,9 +69,10 @@ const CHECK_BUDGET: JobBudget<CheckWorkUnit> = JobBudget::new(&[
     },
 ]);
 
-enum StopReason {
+enum StopReason<'a> {
     Idle,
     External(RuntimeBindingId),
+    Terminal(&'a RuntimeBinding),
 }
 
 impl SessionIdleSleep {
@@ -222,16 +232,108 @@ impl SessionIdleSleep {
 
     // Stops `session_id`'s process under its transition lock once every hold, read again there,
     // still finds none; a trigger that came while it stopped wakes it after the exit.
-    async fn stop_session(&self, session_id: SessionId, reason: StopReason) {
+    async fn stop_session(&self, session_id: SessionId, reason: StopReason<'_>) {
         let held = self.deps.transition_lock.acquire(session_id).await;
-        if !self.begin_stopping(session_id, &reason) {
+        if self.begin_stopping(session_id, &reason).is_none() {
             return;
         }
         let stopped = self.stop_unless_held(session_id, reason).await;
+        let is_wake_due = self.settle_stop(session_id, stopped);
+        drop(held);
+        if is_wake_due {
+            self.resume(session_id, None).await;
+        }
+    }
+
+    /// Release only the exact lead the person saw, then reserve its conversation
+    /// through PTY exit. The caller retains the account and transition through startup.
+    /// A queued wake must run through normal admission after this transfer.
+    /// Fails when the binding changed, the provider is busy, or the handoff cannot be verified.
+    pub async fn continue_in_terminal(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        binding: RuntimeBinding,
+        folder: PathBuf,
+        posture: ExecutionPosture,
+        mode: SessionMode,
+        open: OpenConversation,
+    ) -> Result<(), HandlerError> {
+        let session_id = *hold.key();
+        let (driver, current) = self
+            .session_driver(session_id)
+            .await
+            .map_err(|_| handoff_refused())?;
+        if current.as_ref() != Some(&binding) {
+            return Err(handoff_refused());
+        }
+        let terminal = driver
+            .terminal_handoff()
+            .ok_or_else(handoff_refused)?
+            .prepare(session_id, &binding, folder, posture, mode)
+            .await?;
+        let reason = StopReason::Terminal(&binding);
+        let was_asleep = self
+            .begin_stopping(session_id, &reason)
+            .ok_or_else(handoff_refused)?;
+        let stopped = self.stop_unless_held(session_id, reason).await;
+        let answer = if matches!(stopped, Ok(StopOutcome::Asleep)) {
+            async {
+                let (_, current) = self
+                    .session_driver(session_id)
+                    .await
+                    .map_err(|_| handoff_refused())?;
+                if current.as_ref() != Some(&binding)
+                    || self
+                        .read_holds(driver.as_ref(), session_id)
+                        .await
+                        .map_err(|_| handoff_refused())?
+                        .is_held
+                    || driver
+                        .conversation_writer(session_id, &binding, WriterRead::Current)
+                        .await
+                        != ConversationWriter::Available
+                    || (self.deps.read_damaged_from_sequence)(&session_id).is_some()
+                    || self.is_triggered_while_stopping(session_id)
+                {
+                    return Err(handoff_refused());
+                }
+                let writer = terminal
+                    .processes
+                    .reserve_terminal(
+                        terminal.reference,
+                        session_id,
+                        Arc::clone(&self.deps.writer_changes),
+                    )
+                    .ok_or_else(handoff_refused)?;
+                open(terminal.program, writer).await
+            }
+            .await
+        } else {
+            Err(handoff_refused())
+        };
+        let outcome = if was_asleep {
+            Ok(StopOutcome::Asleep)
+        } else {
+            stopped
+        };
+        if self.settle_stop(session_id, outcome) {
+            let idle = self.shared();
+            self.transitions.spawn(async move {
+                idle.resume(session_id, None).await;
+            });
+        }
+        answer
+    }
+
+    fn settle_stop(
+        &self,
+        session_id: SessionId,
+        stopped: Result<StopOutcome, IdleSleepError>,
+    ) -> bool {
         let (still_awake, is_wake_due) = {
             let mut sessions = lock(&self.sessions);
             let Some(entry) = sessions.get_mut(&session_id) else {
-                return;
+                return false;
             };
             let next = match &stopped {
                 Ok(StopOutcome::Asleep) => SleepPhase::Asleep,
@@ -269,22 +371,25 @@ impl SessionIdleSleep {
         }
         // Each trigger kept while the stop decided against it finds its session up.
         answer_triggers(still_awake, &Ok(()));
-        // The resume takes no transition lock, so it is let go first.
-        drop(held);
-        if is_wake_due {
-            self.resume(session_id, None).await;
-        }
+        is_wake_due
     }
 
-    // External owners shorten the idle delay, never a hold.
-    fn begin_stopping(&self, session_id: SessionId, reason: &StopReason) -> bool {
+    // An explicit handoff may start from sleep, including on the first request after restart.
+    // Return the previous phase so that a refused handoff never wakes an idle process.
+    fn begin_stopping(&self, session_id: SessionId, reason: &StopReason<'_>) -> Option<bool> {
         let mut sessions = lock(&self.sessions);
-        let Some(entry) = sessions.get_mut(&session_id) else {
-            return false;
+        let entry = if matches!(reason, StopReason::Terminal(_)) {
+            sessions
+                .entry(session_id)
+                .or_insert_with(SessionSleep::unknown)
+        } else {
+            sessions.get_mut(&session_id)?
         };
+        let was_asleep = matches!(entry.phase, SleepPhase::Asleep);
         let is_due = entry.registered_holds == 0
             && match (&entry.phase, reason) {
-                (SleepPhase::Awake { .. }, StopReason::External(_)) => true,
+                (SleepPhase::Awake { .. }, StopReason::External(_))
+                | (SleepPhase::Awake { .. } | SleepPhase::Asleep, StopReason::Terminal(_)) => true,
                 (
                     SleepPhase::Awake {
                         idle_since: Some(since),
@@ -296,24 +401,35 @@ impl SessionIdleSleep {
         if is_due {
             entry.phase = SleepPhase::Stopping { kept: Vec::new() };
         }
-        is_due
+        is_due.then_some(was_asleep)
     }
 
     // Reads every hold again and, with none and no trigger come since, stops the process.
     async fn stop_unless_held(
         &self,
         session_id: SessionId,
-        reason: StopReason,
+        reason: StopReason<'_>,
     ) -> Result<StopOutcome, IdleSleepError> {
         let (driver, leg) = self.session_driver(session_id).await?;
-        if let StopReason::External(expected) = &reason {
-            let Some(leg) = leg.filter(|leg| &leg.id == expected) else {
+        let expected = match &reason {
+            StopReason::Idle => None,
+            StopReason::External(id) => Some((
+                leg.filter(|leg| &leg.id == id),
+                ConversationWriter::External,
+            )),
+            StopReason::Terminal(binding) => Some((
+                leg.filter(|leg| leg == *binding),
+                ConversationWriter::Available,
+            )),
+        };
+        if let Some((leg, writer)) = expected {
+            let Some(leg) = leg else {
                 return Ok(StopOutcome::Held);
             };
             if driver
                 .conversation_writer(session_id, &leg, WriterRead::Current)
                 .await
-                != ConversationWriter::External
+                != writer
             {
                 return Ok(StopOutcome::Held);
             }
@@ -323,11 +439,20 @@ impl SessionIdleSleep {
         // session whose fires were not stored stays awake, so the next check stores them again.
         let are_schedules_stored = self.keep_schedules(session_id, &holds.schedules).await;
         let held = match reason {
-            StopReason::Idle => holds.is_held,
+            StopReason::Idle | StopReason::Terminal(_) => holds.is_held,
             StopReason::External(_) => holds.prevents_release,
         };
         if !are_schedules_stored || held || self.is_triggered_while_stopping(session_id) {
             return Ok(StopOutcome::Held);
+        }
+        if matches!(reason, StopReason::Terminal(_)) {
+            match driver.session_process_state(&session_id) {
+                SessionProcessState::Down => return Ok(StopOutcome::Asleep),
+                SessionProcessState::Live => {}
+                SessionProcessState::Restarting | SessionProcessState::StoppedAfterCrashLoop => {
+                    return Ok(StopOutcome::Held);
+                }
+            }
         }
         Ok(match driver.sleep_session(session_id).await? {
             SessionSleepState::Asleep => StopOutcome::Asleep,

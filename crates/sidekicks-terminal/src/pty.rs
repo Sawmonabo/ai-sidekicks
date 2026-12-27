@@ -38,6 +38,8 @@ pub struct ShellCommand {
 /// The launch and initial size of one terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnRequest {
+    /// Set for a provider or agent-owned shell before it becomes visible to caller checks.
+    pub starts_with_agent: bool,
     /// The shell the person's terminal runs.
     pub shell: ShellCommand,
     /// The folder the PTY spawns the `shell` mode in, one no person removes.

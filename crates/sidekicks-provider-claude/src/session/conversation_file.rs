@@ -32,6 +32,8 @@ use crate::session::frame_observation::ClaudeToolUseMetadata;
 use crate::session::plan_files::find_claude_plan_files;
 use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_folder};
 
+mod continuation;
+pub(crate) use continuation::send_history;
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
 mod import;
@@ -105,6 +107,10 @@ enum ProjectEntry {
 struct ConversationEntry {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
     entry_type: Option<String>,
+    #[serde(rename = "sessionId", default, deserialize_with = "read_lenient")]
+    session_id: Option<String>,
+    #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
+    sidechain: Option<bool>,
     #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
     is_meta: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -169,9 +175,9 @@ struct ContentBlock {
     text: Option<String>,
 }
 
-/// Finds the conversation's file under any project folder of `config_folder`, or `None`. Fails
-/// with any read failure but a missing projects folder, and with `InvalidInput` for an id that is
-/// not one plain path component.
+/// Finds the unique conversation file in this home, or `None` if absent. A resume can
+/// cross project folders, so the current working folder does not identify the original file.
+/// Fails on unreadable entries, ambiguous or non-file matches and invalid ids.
 pub(crate) async fn find_claude_conversation_file(
     config_folder: &Path,
     provider_session_id: &str,
@@ -469,20 +475,33 @@ pub(crate) async fn delete_claude_side_files(
     Ok(())
 }
 
-// The conversation's file in the first of `project_folders` holding it, or `None`; the id is one
-// plain path component already checked. Fails as a file's presence cannot be read.
+// The caller checked that the id is a single path component. Forks reuse this same
+// listing for every ancestor, which can belong to a different project.
 async fn find_conversation_file_in(
     project_folders: &[PathBuf],
     provider_session_id: &str,
 ) -> io::Result<Option<PathBuf>> {
     let file_name = format!("{provider_session_id}.jsonl");
+    let mut found = None;
     for project_folder in project_folders {
         let file = project_folder.join(&file_name);
-        if tokio::fs::try_exists(&file).await? {
-            return Ok(Some(file));
+        let Some(metadata) = tokio::fs::symlink_metadata(&file).await.none_if_missing()? else {
+            continue;
+        };
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The Claude Code conversation is not a regular file.",
+            ));
+        }
+        if found.replace(file).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "More than one Claude Code project holds this conversation.",
+            ));
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 // The folders of `<config folder>/projects/`, none where it is missing.

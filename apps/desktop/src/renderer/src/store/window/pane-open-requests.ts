@@ -4,6 +4,7 @@
 // arrangement is restored. One request is held per session. A toggle acts on that request even
 // before the layout can say whether the inspector was saved open.
 
+import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PictureCover } from "#renderer/components/PicturePreview/PicturePreview.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
@@ -82,6 +83,8 @@ export interface PendingFileOpen {
 
 /** Requests follow a session across all windows while its view mounts. */
 export class PaneOpenRequests {
+  readonly #terminalTargets = new Map<string, TerminalId>();
+  readonly #terminalArrivals = new Emitter<string>("terminal selection");
   readonly #artifactRequests = new Emitter<ReaderRequest>("artifact reader request");
   readonly #waitingForReader = new Map<string, ReaderRequest>();
 
@@ -154,10 +157,37 @@ export class PaneOpenRequests {
     return unsubscribe;
   }
 
+  /** A successful handoff already owns a terminal. Raise that tab once its pane opens. */
+  public showTerminal(sessionId: string, terminalId: TerminalId): void {
+    this.request({
+      sessionId,
+      address: { kind: "terminal" },
+      onTake: () => {
+        this.#terminalTargets.set(sessionId, terminalId);
+        this.#terminalArrivals.emit(sessionId);
+      },
+    });
+  }
+
+  /** Only the owning view takes the selection, whether already open or newly mounted. */
+  public onTerminal(sessionId: string, select: (id: TerminalId) => void): Unsubscribe {
+    const take = (id: string): void => {
+      if (id !== sessionId) return;
+      const tab = this.#terminalTargets.get(id);
+      if (tab === undefined) return;
+      this.#terminalTargets.delete(id);
+      select(tab);
+    };
+    const release = this.#terminalArrivals.subscribe(take);
+    take(sessionId);
+    return release;
+  }
+
   /** A missing request leaves the saved state alone. Two toggles return to that state,
    * while a toggle after an explicit open or close reverses it regardless of the save. */
   public request(press: PaneOpenRequest): void {
     const { sessionId, address } = press;
+    this.#terminalTargets.delete(sessionId);
     const held = this.#held.get(sessionId);
     const previous =
       held?.address.kind === "inspect-session" && held.isCurrent?.() !== false

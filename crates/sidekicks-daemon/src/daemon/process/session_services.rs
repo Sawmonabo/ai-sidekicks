@@ -543,6 +543,7 @@ pub(crate) fn build_session_services(
         }),
     );
     let idle_sleep = SessionIdleSleep::new(SessionIdleSleepDeps {
+        writer_changes: list_feed.writer_changes(),
         pool: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         providers: Arc::clone(&providers),

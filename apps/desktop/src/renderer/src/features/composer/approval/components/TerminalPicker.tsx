@@ -2,7 +2,7 @@ import { useId } from "react";
 import type { TerminalDirection } from "@ai-sidekicks/contracts/terminal";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatByteQuantity, formatCount } from "#renderer/lib/wire/figures.js";
-import type { TerminalChoice } from "../hooks/useTerminalChoice.js";
+import { canShareTerminal, type TerminalChoice } from "../hooks/useTerminalChoice.js";
 
 import "./TerminalPicker.css";
 
@@ -29,6 +29,7 @@ export function TerminalPicker({
   if (tabs === undefined)
     return <p className="meridian-approval-card__summary">Finding terminals…</p>;
   const rows = tabs.flatMap((tab, index) => {
+    if (!canShareTerminal(tab)) return [];
     if (request.terminalId !== undefined && request.terminalId !== tab.terminalId) return [];
     const selected = chosen?.terminalId === tab.terminalId;
     const output = selected ? chosen?.output : tab.recentOutput;

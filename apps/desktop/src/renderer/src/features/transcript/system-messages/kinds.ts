@@ -583,7 +583,23 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "steps-added": {
     wireType: "agent.run.recoverySteps.added",
     read: (row, context) => {
-      const { provider, count } = row.payload as unknown as AgentRunRecoveryStepsAddedPayload;
+      const { provider, count, terminal } =
+        row.payload as unknown as AgentRunRecoveryStepsAddedPayload;
+      if (terminal !== undefined) {
+        const detail = [
+          [terminal.input, "input token"],
+          [terminal.output, "output token"],
+          [terminal.cacheRead, "cache read token"],
+          [terminal.cacheWrite, "cache write token"],
+        ] as const;
+        const counts = detail.flatMap(([value, axis]) =>
+          value === undefined ? [] : [quantity(value, axis)],
+        );
+        return {
+          label: `Added ${quantity(count, "turn")} from the terminal`,
+          ...(counts.length === 0 ? {} : { detail: counts.join(" · ") }),
+        };
+      }
       return {
         label: `Added ${quantity(count, "step")} from ${providerNameOf(context.providers, provider)}'s record after the restart`,
       };

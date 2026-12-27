@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::directory::{
     ConversationStatus, SESSION_ACTIVITY_RENEW_INTERVAL_MS, SessionActivity, SessionListDamage,
     SessionListEntry,
@@ -240,7 +241,15 @@ impl SessionListFeed {
     pub fn retry_conversation(&self, id: SessionId) {
         if lock(&self.row_sql.conversations)
             .get(&id)
-            .is_some_and(|entry| entry.writer == ConversationWriter::Unverified)
+            .and_then(|reading| reading.status)
+            .is_some_and(|entry| {
+                matches!(
+                    entry.writer,
+                    ConversationWriter::Unverified
+                        | ConversationWriter::HistoryUnavailable
+                        | ConversationWriter::Diverged
+                )
+            })
         {
             self.writer_changes.add(id);
         }
@@ -252,19 +261,23 @@ impl SessionListFeed {
         &self,
         id: SessionId,
         status: Option<ConversationStatus>,
+        terminal: Option<RuntimeBindingId>,
     ) -> bool {
+        let next = rows::ConversationReading { status, terminal };
         let previous = {
             let mut conversations = lock(&self.row_sql.conversations);
-            match status {
-                Some(value) => conversations.insert(id, value),
-                None => conversations.remove(&id),
+            if next == rows::ConversationReading::default() {
+                conversations.remove(&id)
+            } else {
+                conversations.insert(id, next.clone())
             }
-        };
-        if previous == status {
+        }
+        .unwrap_or_default();
+        if previous == next {
             return false;
         }
         self.refresh([id]);
-        previous.map(|value| value.writer) != status.map(|value| value.writer)
+        previous.status.map(|value| value.writer) != status.map(|value| value.writer)
     }
 
     /// Wakes a projection reader when a list write committed without a session event.

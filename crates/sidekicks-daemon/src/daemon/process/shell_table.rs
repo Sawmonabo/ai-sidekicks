@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::daemon::process::session_services::SessionServices;
 use futures::FutureExt as _;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -29,7 +30,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
-use sidekicks_terminal::{CommandLine, Terminals};
+use sidekicks_terminal::CommandLine;
 use sidekicks_workspace::working_folder::{
     ProjectEnvironmentReadError, WorkingFolderReadError, read_project_environment_rows,
     read_working_folder,
@@ -41,14 +42,12 @@ use crate::daemon::process::providers::Providers;
 
 /// What the shell table is built from.
 pub(crate) struct ShellTableStart<'start> {
-    /// The daemon's terminals.
-    pub(crate) terminals: Arc<Terminals>,
+    /// Terminal and provider ownership are scoped to these session services.
+    pub(crate) session: &'start SessionServices,
     /// This machine's own device id, which a run's hold names.
     pub(crate) machine_device_id: DeviceId,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
-    /// Appends each change of a shell's holder.
-    pub(crate) appender: Arc<SessionEventAppender>,
     /// The machine's settings file.
     pub(crate) settings: Arc<MachineSettingsFile>,
     /// The current login environment.
@@ -100,10 +99,9 @@ pub(crate) async fn build_shell_table(
     start: ShellTableStart<'_>,
 ) -> Result<ShellTable, ShellTableStartError> {
     let ShellTableStart {
-        terminals,
+        session,
         machine_device_id,
         reads,
-        appender,
         settings,
         base_environment,
         providers,
@@ -130,11 +128,25 @@ pub(crate) async fn build_shell_table(
         })
         .copied()
         .collect();
+    let owners = Arc::downgrade(&session.provider_sessions);
+    let idle = Arc::downgrade(&session.idle_sleep);
     Ok(ShellTable::new(ShellTableDeps {
-        terminals,
+        terminals: Arc::clone(&session.terminals),
+        continue_in_terminal: Some(Arc::new(move |id, binding, folder, open| {
+            let owners = owners.upgrade();
+            let idle = idle.upgrade();
+            async move {
+                let owners = owners.ok_or(HandlerError::Canceled)?;
+                let idle = idle.ok_or(HandlerError::Canceled)?;
+                owners
+                    .continue_in_terminal(&idle, id, binding, folder, open)
+                    .await
+            }
+            .boxed()
+        })),
         machine_device_id,
         release_version: release_version.as_str().to_owned(),
-        append_control_change: append_control_change(appender),
+        append_control_change: append_control_change(Arc::clone(&session.appender)),
         read_working_folder: read_session_working_folder(Arc::clone(&reads)),
         read_shell_settings: read_shell_settings(reads, settings),
         base_environment,

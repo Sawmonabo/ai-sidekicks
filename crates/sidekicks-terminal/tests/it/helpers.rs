@@ -35,6 +35,7 @@ pub(crate) fn request(program: TestProgram) -> SpawnRequest {
     let folder = std::env::current_dir().expect("the test runs in a folder");
     let environment = vec![("TERM".to_owned(), "xterm-256color".to_owned())];
     SpawnRequest {
+        starts_with_agent: false,
         shell: ShellCommand {
             program: program.program,
             arguments: program.arguments,

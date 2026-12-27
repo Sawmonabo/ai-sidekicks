@@ -17,12 +17,26 @@ use sidekicks_session::run::conversation_anchors::RecoveryPrefix;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
+/// Preserve the local suffix, marking only the steps not in the chosen context.
+pub(super) fn unseen_ranges(
+    anchors: &[ConversationAnchor],
+    imported: &RecoveryPrefix,
+) -> Vec<(RunId, i64)> {
+    let mut unseen_runs = HashSet::new();
+    anchors
+        .iter()
+        .filter(|anchor| !imported.marked(anchor.run_id, anchor.sequence))
+        .filter(|anchor| unseen_runs.insert(anchor.run_id))
+        .map(|anchor| (anchor.run_id, anchor.sequence))
+        .collect()
+}
+
 /// Only the prefix that could not change anything can be added without an answer.
 pub(super) struct Outcome {
     pub(super) question: Option<RunRecoveryQuestion>,
     pub(super) surplus: Vec<ProviderStep>,
     pub(super) missing_turns: Option<SafeInt<1>>,
-    unseen: Vec<(RunId, i64)>,
+    pub(super) unseen: Vec<(RunId, i64)>,
     pub(super) read_only: Vec<ProviderStep>,
 }
 
@@ -67,13 +81,7 @@ impl Outcome {
         } else {
             missing_turns.map(|missing_turns| RunRecoveryQuestion::DaemonAhead { missing_turns })
         };
-        let mut unseen_runs = HashSet::new();
-        let unseen = anchors[through..]
-            .iter()
-            .filter(|anchor| !imported.marked(anchor.run_id, anchor.sequence))
-            .filter(|anchor| unseen_runs.insert(anchor.run_id))
-            .map(|anchor| (anchor.run_id, anchor.sequence))
-            .collect();
+        let unseen = unseen_ranges(&anchors[through..], imported);
         Self {
             question,
             surplus,
@@ -82,29 +90,30 @@ impl Outcome {
             read_only,
         }
     }
+}
 
-    /// Each affected run needs its own marker. The range ends before the new transcript rows.
-    pub(super) fn append_unseen(
-        &self,
-        params: &ReadRecordParams,
-        provider: &ProviderId,
-        write: &mut RunWriteCompanions,
-    ) -> Result<(), SessionEventDraftError> {
-        let session_id = params.session_id;
-        for &(run_id, from) in &self.unseen {
-            write.preceding_events.push(SessionEventDraft::of_session(
+/// Each affected run needs its own marker. The range ends before the new transcript rows.
+pub(super) fn append_unseen(
+    session_id: sidekicks_contracts::session::id::SessionId,
+    provider: &ProviderId,
+    unseen: &[(RunId, i64)],
+    write: &mut RunWriteCompanions,
+) -> Result<(), SessionEventDraftError> {
+    for &(run_id, from) in unseen {
+        write.preceding_events.push(SessionEventDraft::of_session(
+            session_id,
+            &SessionEvent::AgentRunRecoveryStepsUnseen(AgentRunRecoveryStepsUnseenPayload {
                 session_id,
-                &SessionEvent::AgentRunRecoveryStepsUnseen(AgentRunRecoveryStepsUnseenPayload {
-                    session_id,
-                    run_id,
-                    provider: provider.clone(),
-                    from_sequence: SafeInt::new(from as u64).expect("a stored sequence"),
-                }),
-            )?);
-        }
-        Ok(())
+                run_id,
+                provider: provider.clone(),
+                from_sequence: SafeInt::new(from as u64).expect("a stored sequence"),
+            }),
+        )?);
     }
+    Ok(())
+}
 
+impl Outcome {
     /// Only resolve the daemon's suffix after the provider's when both need a decision.
     pub(super) fn append_rows(
         &mut self,
@@ -117,7 +126,7 @@ impl Outcome {
         // A marker ends at its own sequence. Emit it before importing any rows so
         // Keep cannot later mark the already imported prefix outside the context.
         if self.surplus.is_empty() || !self.read_only.is_empty() {
-            self.append_unseen(params, provider, write)?;
+            append_unseen(session_id, provider, &self.unseen, write)?;
         }
         if let Some(count) = SafeInt::<1>::new(self.read_only.len() as u64) {
             write
@@ -130,6 +139,7 @@ impl Outcome {
                     run_id,
                     provider: provider.clone(),
                     count,
+                    terminal: None,
                 }),
             )?);
         }

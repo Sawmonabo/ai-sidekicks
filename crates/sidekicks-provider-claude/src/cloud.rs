@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::spawn::settings::ClaudeSpawnSettings;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::cloud::{
@@ -19,6 +20,7 @@ use sidekicks_provider::cloud::terminal::{CloudCommand, CloudTerminal};
 use sidekicks_provider::cloud::{CloudEntitlement, CloudPrompt, CloudSessions, CloudSubmission};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
@@ -152,6 +154,22 @@ impl ClaudeSpawnSources {
         folder: PathBuf,
         arguments: &[&str],
     ) -> Result<CloudCommand, DriverError> {
+        let (executable, settings) = self.terminal_command(guest, environment).await?;
+        terminal
+            .open(
+                executable,
+                compose_claude_subcommand_arguments(&settings, arguments),
+                folder,
+            )
+            .await
+    }
+
+    /// Resolve the installed program and account settings for a provider-owned terminal.
+    pub(crate) async fn terminal_command(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+        environment: Vec<(String, String)>,
+    ) -> Result<(ResolvedProviderExecutable, ClaudeSpawnSettings), DriverError> {
         let executable = match guest {
             Some(guest) => resolve_guest_build(&self.spawner, guest, &environment).await?,
             None => {
@@ -187,13 +205,7 @@ impl ClaudeSpawnSources {
             }
         };
         let settings = compose_claude_subcommand_settings(&executable, telemetry);
-        terminal
-            .open(
-                executable,
-                compose_claude_subcommand_arguments(&settings, arguments),
-                folder,
-            )
-            .await
+        Ok((executable, settings))
     }
 }
 

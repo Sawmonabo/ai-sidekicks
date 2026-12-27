@@ -272,6 +272,7 @@ function ComposerBody({
           <span>{notice}</span>
         </AnnouncedLine>
       )}
+      <RecoveryQuestion bridge={props.bridge} first={notices.first} failure={notices.failure} />
       <section
         inert={locked}
         className="meridian-composer"
@@ -303,7 +304,6 @@ function ComposerBody({
           sessionStore={props.sessionStore}
           dispatchState={leadRunControls.dispatchState}
         />
-        <RecoveryQuestion bridge={props.bridge} first={notices.first} failure={notices.failure} />
         <RewindMenu {...props} region={regionRef} />
         <WorkflowRepositoryQuestion bridge={props.bridge} session={props.sessionStore} />
         <WorkflowStartPrefillQuestion prompt={prefillPrompt} />

@@ -46,6 +46,7 @@ impl RecoveryDecisions {
         let run_id = request.run_id;
         let hold = self.runs.acquire(run_id).await;
         let choice = request.choice;
+        let returning = request.revision.is_some();
         let (session_id, live, was_paused) = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -56,6 +57,7 @@ impl RecoveryDecisions {
                 // Undo and hand-over stop the old run first. A refusal before the durable cut
                 // or first send leaves the same question available to retry after that stop.
                 let live = match run.state {
+                    state if returning && state.is_terminal() => None,
                     RunState::WaitingForInput => Some(
                         runs.list_live_runs(Some(&run.session_id))?
                             .into_iter()
@@ -96,16 +98,28 @@ impl RecoveryDecisions {
             .open_question(session_id, run_id)
             .await?
             .ok_or(RecoveryDecisionError::Stale)?;
-        if !matches!(
-            (&question.payload.question, choice),
-            (
-                RunRecoveryQuestion::ProviderAhead { .. },
-                RunRecoveryChoice::KeepProvider | RunRecoveryChoice::UndoToAgreed
-            ) | (
-                RunRecoveryQuestion::DaemonAhead { .. },
-                RunRecoveryChoice::ContinueProvider | RunRecoveryChoice::HandOver
+        if let RunRecoveryQuestion::TerminalChanged { revision, .. } = &question.payload.question {
+            if request.revision.as_ref() != Some(revision)
+                || live.is_some()
+                || !matches!(
+                    choice,
+                    RunRecoveryChoice::ContinueProvider | RunRecoveryChoice::HandOver
+                )
+            {
+                return Err(RecoveryDecisionError::Stale);
+            }
+        } else if returning
+            || !matches!(
+                (&question.payload.question, choice),
+                (
+                    RunRecoveryQuestion::ProviderAhead { .. },
+                    RunRecoveryChoice::KeepProvider | RunRecoveryChoice::UndoToAgreed
+                ) | (
+                    RunRecoveryQuestion::DaemonAhead { .. },
+                    RunRecoveryChoice::ContinueProvider | RunRecoveryChoice::HandOver
+                )
             )
-        ) {
+        {
             return Err(RecoveryDecisionError::Stale);
         }
         Ok(RunRecoveryAnswer {
@@ -184,6 +198,15 @@ impl RunRecoveryAnswer<'_> {
     /// Keeps the provider's rows or continues outside the unseen range. A hand-over first ends
     /// this run, even when it was paused, so the new conversation can take the session's turn.
     pub async fn settle(&self, providers: &ProviderRegistry) -> Result<(), RecoveryDecisionError> {
+        if matches!(
+            self.question.payload.question,
+            RunRecoveryQuestion::TerminalChanged { .. }
+        ) {
+            return self
+                .service
+                .resolve_terminal(providers, &self.question, self.choice, self.settlement()?)
+                .await;
+        }
         let Some(live) = &self.live else {
             return Ok(());
         };
@@ -214,7 +237,12 @@ impl RunRecoveryAnswer<'_> {
                 .preceding_events
                 .pop()
                 .expect("the settlement carries its answer");
-            outcome.append_unseen(&params, &provider, &mut write)?;
+            super::outcome::append_unseen(
+                params.session_id,
+                &provider,
+                &outcome.unseen,
+                &mut write,
+            )?;
             // A repeated comparison can reveal a new read-only prefix. Keep the complete
             // answer in provider order, including steps the first comparison did not see.
             write.preceding_events.extend(

@@ -63,11 +63,21 @@ pub async fn live_folder_key(
     place: Option<&Place>,
     folder: &Path,
 ) -> io::Result<Option<PathBuf>> {
+    live_folder_key_with_spawner(git.spawner(), place, folder).await
+}
+
+/// Resolve the same key for a process owner that must leave a stopped guest alone.
+/// Fails on a filesystem error and returns no key when the guest is unavailable.
+pub async fn live_folder_key_with_spawner(
+    spawner: &sidekicks_platforms::Spawner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<Option<PathBuf>> {
     let Some(Place::Wsl(place)) = place else {
         return canonical_folder_path(folder).await.map(Some);
     };
     let path: Option<String> = sidekicks_platforms::wsl::request_if_running(
-        git.spawner(),
+        spawner,
         place,
         &Request(Work::Key(folder.into())),
     )

@@ -429,6 +429,20 @@ impl ClaudeStreamFrameRead {
         }
     }
 
+    /// One assistant message's reported figures, shared by live delivery and history.
+    pub(crate) fn message_usage(&self) -> Option<ClaudeMessageUsageObservation> {
+        if self.frame_type() != "assistant" || self.subtype.is_some() {
+            return None;
+        }
+        let message = self.message.as_ref()?;
+        let usage = message.usage.as_ref()?;
+        Some(ClaudeMessageUsageObservation {
+            message_id: filter_non_empty(message.id.clone())?,
+            counts: read_token_counts(usage)?,
+            request: read_request_facts(message.model.as_deref(), usage),
+        })
+    }
+
     /// The observation the session routes the frame by. A helper's own frames carry its id as
     /// `agent_id`, the id its `task_started` registered. A frame naming only the parent call
     /// needs that registration to identify the helper. A `result` reports its turn's own
@@ -444,17 +458,7 @@ impl ClaudeStreamFrameRead {
                 cumulative,
                 declared_per_turn: None,
             });
-        let message_usage = (frame_kind == "assistant")
-            .then_some(self.message.as_ref())
-            .flatten()
-            .and_then(|message| {
-                let usage = message.usage.as_ref()?;
-                Some(ClaudeMessageUsageObservation {
-                    message_id: filter_non_empty(message.id.clone())?,
-                    counts: read_token_counts(usage)?,
-                    request: read_request_facts(message.model.as_deref(), usage),
-                })
-            });
+        let message_usage = self.message_usage();
         let subagent_lifecycle = self.read_helper_lifecycle(&frame_kind);
         let helper_task_runs = self.read_helper_task_runs(&frame_kind);
         let results: Vec<_> = (frame_kind == "user")

@@ -95,6 +95,8 @@ pub struct ShellSettings {
 
 /// What the shell table is built from.
 pub struct ShellTableDeps {
+    /// The daemon's provider transition for a person continuing a conversation.
+    pub continue_in_terminal: Option<open::ContinueInTerminal>,
     /// The daemon's terminals.
     pub terminals: Arc<Terminals>,
     /// This machine's own device id, which a run's hold names.
@@ -356,7 +358,7 @@ impl ShellTable {
         access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         self.shared
             .held_shell(&session, id)
-            .filter(|shell| shell.key.sandbox == sandbox)
+            .filter(|shell| !shell.key.is_conversation() && shell.key.sandbox == sandbox)
             .ok_or_else(|| terminal_not_found(id).into())
     }
 
@@ -385,6 +387,7 @@ impl ShellTable {
             (Some(id), TerminalAction::Run) => id.clone(),
             (None, TerminalAction::OpenAndRun) => {
                 let request = TerminalOpenRequest {
+                    resume_binding_id: None,
                     session_id: session,
                     client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
                         .expect("a minted UUID"),
@@ -401,7 +404,7 @@ impl ShellTable {
             _ => return Err(HandlerError::Canceled),
         };
         let shell = self.shared.requested_shell(&session, &terminal).await?;
-        if shell.key.sandbox != owner {
+        if shell.key.is_conversation() || shell.key.sandbox != owner {
             return Err(terminal_not_found(&terminal).into());
         }
         if is_new {
@@ -451,6 +454,9 @@ impl ShellTable {
             .shared
             .requested_shell(&request.session_id, &request.terminal_id)
             .await?;
+        if shell.key.is_conversation() {
+            return Err(terminal_not_found(&request.terminal_id).into());
+        }
         start_run_command(
             CommandShell {
                 tracking: Some(command),
@@ -855,6 +861,7 @@ fn read_entry(
         title
     };
     Some(TerminalListEntry {
+        is_conversation: shell.key.is_conversation().then(Default::default),
         terminal_id: shell.terminal_id.clone(),
         title,
         status: shell.status(),

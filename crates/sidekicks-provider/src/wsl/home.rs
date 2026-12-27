@@ -607,8 +607,8 @@ impl GuestHome {
         Ok(())
     }
 
-    /// Keep another account's original configuration beside the active sign-in. Its
-    /// recorded placement constrains the launch but never authorizes credentials.
+    /// Keep the original configuration beside a different sign-in, or for a
+    /// read on an already running guest. Placement never authorizes credentials.
     pub fn retain_account_configuration(
         &mut self,
         owner: ProviderAccountId,
@@ -617,7 +617,7 @@ impl GuestHome {
         if self
             .account
             .as_ref()
-            .is_none_or(|payer| payer.selection.0 == owner)
+            .map_or(!self.running_only, |payer| payer.selection.0 == owner)
             || self.retained.is_some()
             || self.selected.is_some()
         {

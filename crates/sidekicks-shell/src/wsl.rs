@@ -137,7 +137,7 @@ pub(crate) fn runtime_program() -> io::Result<String> {
 }
 
 /// Starts the provider's command in this distribution's PTY, without loading a user's shell.
-pub async fn serve_cloud_terminal(spawner: &Spawner, stream: WslStream) -> io::Result<()> {
+pub async fn serve_cloud_terminal(spawner: &Spawner, mut stream: WslStream) -> io::Result<()> {
     let program = runtime_program()?;
     let terminal = sidekicks_provider::cloud::terminal::CloudTerminal {
         terminals: Arc::new(Terminals::new(
@@ -146,7 +146,16 @@ pub async fn serve_cloud_terminal(spawner: &Spawner, stream: WslStream) -> io::R
         )),
         shell_start: crate::mode::command(program),
     };
-    terminal.serve(stream).await
+    let (spawned, registration) = terminal.start_guest(&mut stream).await?;
+    let process_id = spawned.process_id;
+    serve_started(
+        &terminal.terminals,
+        spawned,
+        stream,
+        registration,
+        process_id,
+    )
+    .await
 }
 
 /// Serve one PTY or working directory read inside a distribution. The process and its PTY are
@@ -235,26 +244,14 @@ pub async fn serve(
     .await;
     let result = match started {
         Ok((terminals, terminal, spawn_nonce, nonce)) => {
-            distribution::register(
-                terminal_id.clone(),
+            serve_started(
                 &terminals,
-                terminal.handle,
-                spawn_nonce.clone(),
-            );
-            let result = match stream.reply(&Ok::<_, ShellLaunchFailure>(nonce)).await {
-                Ok(()) => sidekicks_terminal::wsl::serve(&terminals, terminal, stream).await,
-                Err(error) => finish_request(
-                    Err(error),
-                    terminals
-                        .close(terminal.handle)
-                        .await
-                        .map_err(io::Error::other),
-                ),
-            };
-            finish_request(
-                result,
-                distribution::retire(&terminal_id, spawn_nonce).await,
+                terminal,
+                stream,
+                Some((terminal_id, spawn_nonce)),
+                Ok::<_, ShellLaunchFailure>(nonce),
             )
+            .await
         }
         Err(error) => {
             let failure = ShellLaunchFailure::from_error(&error);
@@ -265,6 +262,34 @@ pub async fn serve(
         return finish_request(result, discard_mark_nonce_file(&marks).await);
     }
     result
+}
+
+// Register the folder owner before acknowledging startup to the host.
+async fn serve_started(
+    terminals: &Arc<Terminals>,
+    terminal: sidekicks_terminal::SpawnedTerminal<NoListener>,
+    mut stream: WslStream,
+    registration: Option<(TerminalId, String)>,
+    answer: impl Serialize,
+) -> io::Result<()> {
+    if let Some((id, nonce)) = &registration {
+        distribution::register(id.clone(), terminals, terminal.handle, nonce.clone());
+    }
+    let result = match stream.reply(&answer).await {
+        Ok(()) => sidekicks_terminal::wsl::serve(terminals, terminal, stream).await,
+        Err(error) => finish_request(
+            Err(error),
+            terminals
+                .close(terminal.handle)
+                .await
+                .map_err(io::Error::other),
+        ),
+    };
+    if let Some((id, nonce)) = registration {
+        finish_request(result, distribution::retire(&id, nonce).await)
+    } else {
+        result
+    }
 }
 
 // Preserve a failed operation when its cleanup also fails, including a disconnected client.

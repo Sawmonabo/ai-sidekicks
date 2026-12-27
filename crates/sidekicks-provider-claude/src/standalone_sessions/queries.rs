@@ -24,8 +24,8 @@ use sidekicks_provider::driver::import::terminal::{
     READ_PAGE_MAX_BYTES, TerminalPage, TerminalRead,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageReceipt, SessionWaitEnd, TerminalSessionQueries, TerminalTurn, WriterRead,
-    WriterSnapshot, conversation_reference,
+    SessionMessageReceipt, SessionWaitEnd, TerminalHandoff, TerminalSessionQueries, TerminalTurn,
+    WriterRead, WriterSnapshot, conversation_reference,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
@@ -56,6 +56,10 @@ use crate::spawn::settings::{
 };
 
 impl TerminalSessionQueries for ClaudeDriver {
+    fn terminal_handoff(&self) -> Option<&dyn TerminalHandoff> {
+        Some(self)
+    }
+
     fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf> {
         match read_claude_conversation_home(&binding.runtime_metadata).ok()? {
             Some(home) => Some(home),

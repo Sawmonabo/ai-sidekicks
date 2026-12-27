@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
-use sidekicks_contracts::run::control::RunRecoveryChoice;
+use sidekicks_contracts::run::control::{RunRecoveryChoice, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
@@ -41,12 +41,13 @@ const AGENT_MESSAGE_SENT_EVENT_TYPE: &str = SessionEventType::AgentMessageSent.a
 const THINKING_EVENT_TYPE: &str = SessionEventType::AgentThinkingUpdated.as_str();
 const UNSEEN_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryStepsUnseen.as_str();
 const ADDED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryStepsAdded.as_str();
+const REQUESTED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryRequested.as_str();
 const RESOLVED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryResolved.as_str();
 
 // The events an anchor or a turn's position comes from: the person's messages, the run that took
 // each and the ones canceled before delivery, the turn starts and steers that place them, the
 // rollbacks that cut them, and the steps.
-const ANCHOR_EVENT_TYPES: [&str; 12] = [
+const ANCHOR_EVENT_TYPES: [&str; 13] = [
     USER_MESSAGE_SENT_EVENT_TYPE,
     QUEUE_ITEM_ADMITTED_EVENT_TYPE,
     QUEUE_ITEM_CANCELED_EVENT_TYPE,
@@ -58,6 +59,7 @@ const ANCHOR_EVENT_TYPES: [&str; 12] = [
     THINKING_EVENT_TYPE,
     UNSEEN_EVENT_TYPE,
     ADDED_EVENT_TYPE,
+    REQUESTED_EVENT_TYPE,
     RESOLVED_EVENT_TYPE,
 ];
 
@@ -66,11 +68,23 @@ const ANCHOR_EVENT_TYPES: [&str; 12] = [
 #[derive(Default)]
 pub struct RecoveryPrefix {
     added_steps: u64,
+    terminal_tips: HashMap<RunId, String>,
+    terminal_owners: HashMap<RunId, RunId>,
     imported: Vec<(SessionEventType, String)>,
     unseen: HashMap<RunId, Vec<std::ops::Range<i64>>>,
 }
 
 impl RecoveryPrefix {
+    /// The last accepted terminal boundary on a finished desktop leg.
+    pub fn terminal_tip(&self, run: RunId) -> Option<&str> {
+        self.terminal_tips.get(&run).map(String::as_str)
+    }
+
+    /// Imported turns have their own run ids but share the original conversation's binding.
+    pub fn binding_run(&self, run: RunId) -> RunId {
+        self.terminal_owners.get(&run).copied().unwrap_or(run)
+    }
+
     /// Consume exactly the recorded number of steps in provider order. One message
     /// can have several rows, or resume under the same id on either side of a tool call.
     pub fn take_imported(&self, steps: &mut Vec<ProviderStep>) -> bool {
@@ -186,12 +200,24 @@ pub fn read_conversation_anchors(
     };
     let mut prefix = RecoveryPrefix::default();
     let mut imports = HashSet::new();
+    let mut decisions = HashMap::new();
+    let mut terminal_imports = HashMap::new();
     for event in &events {
-        let Some(operation) = event.correlation_id.as_ref().map(|id| id.as_str()) else {
-            continue;
-        };
         let sequence = i64::from(event.sequence);
+        let operation = event.correlation_id.as_ref().map(|id| id.as_str());
         match event.event_type.as_str() {
+            REQUESTED_EVENT_TYPE => {
+                if let SessionEvent::AgentRunRecoveryRequested(request) =
+                    strict_event_of(event, sequence)?
+                {
+                    decisions.remove(&request.run_id);
+                    if let RunRecoveryQuestion::TerminalChanged { terminal_tip, .. } =
+                        request.question
+                    {
+                        decisions.insert(request.run_id, terminal_tip.as_str().to_owned());
+                    }
+                }
+            }
             UNSEEN_EVENT_TYPE if belongs(event) => {
                 let SessionEvent::AgentRunRecoveryStepsUnseen(marker) =
                     strict_event_of(event, sequence)?
@@ -210,9 +236,16 @@ pub fn read_conversation_anchors(
                 else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
-                if belongs(event) {
+                if let Some(terminal) = added.terminal {
+                    if let Some(operation) = operation {
+                        terminal_imports.insert(operation, added.run_id);
+                    }
+                    prefix
+                        .terminal_tips
+                        .insert(added.run_id, terminal.tip.as_str().to_owned());
+                } else if belongs(event) {
                     prefix.added_steps = prefix.added_steps.saturating_add(added.count.get());
-                } else {
+                } else if let Some(operation) = operation {
                     imports.insert((added.run_id, operation));
                 }
             }
@@ -222,7 +255,14 @@ pub fn read_conversation_anchors(
                 else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
-                if answer.choice == RunRecoveryChoice::KeepProvider {
+                if let Some(tip) = decisions.remove(&answer.run_id)
+                    && answer.choice == RunRecoveryChoice::ContinueProvider
+                {
+                    prefix.terminal_tips.insert(answer.run_id, tip);
+                }
+                if answer.choice == RunRecoveryChoice::KeepProvider
+                    && let Some(operation) = operation
+                {
                     imports.insert((answer.run_id, operation));
                 }
             }
@@ -237,7 +277,9 @@ pub fn read_conversation_anchors(
     for event in &events {
         let sequence = i64::from(event.sequence);
         match event.event_type.as_str() {
-            UNSEEN_EVENT_TYPE | ADDED_EVENT_TYPE | RESOLVED_EVENT_TYPE => continue,
+            UNSEEN_EVENT_TYPE | ADDED_EVENT_TYPE | REQUESTED_EVENT_TYPE | RESOLVED_EVENT_TYPE => {
+                continue;
+            }
             USER_MESSAGE_SENT_EVENT_TYPE => {
                 let SessionEvent::UserMessageSent(sent) = strict_event_of(event, sequence)? else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
@@ -310,6 +352,12 @@ pub fn read_conversation_anchors(
                 .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
             prefix.imported.push((kind, provider_id.to_owned()));
             continue;
+        }
+        if let Some(operation) = event.correlation_id.as_ref().map(|id| id.as_str())
+            && let Some(owner) = terminal_imports.get(operation)
+        {
+            prefix.terminal_owners.insert(stamp.run_id, *owner);
+            imports.insert((stamp.run_id, operation));
         }
         // Only a committed import can account for a thought on its own. Live fragments
         // do not establish that the reply sharing their id has arrived.

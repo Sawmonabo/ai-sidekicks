@@ -50,6 +50,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::session::pending::PendingSessions;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot};
 use tokio::time::Instant;
@@ -134,6 +135,8 @@ pub enum IdleSleepError {
 
 /// What the idle sleep reads and acts through.
 pub struct SessionIdleSleepDeps {
+    /// Recheck the affected writer when an overlapped process has actually exited.
+    pub writer_changes: Arc<PendingSessions>,
     /// The read pool the holds, the sessions' states and the kept schedules are read on.
     pub pool: Arc<DatabaseReadPool>,
     /// The writer the kept schedules are stored through.

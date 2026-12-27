@@ -27,7 +27,8 @@ use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
 use crate::live_sessions::{RegistryWatch, conversation_writer, terminal_session};
 use crate::session::conversation_file::{
-    find_claude_conversation_file, find_claude_taken_messages, peer_replies, terminal_page,
+    find_claude_conversation_file, find_claude_taken_messages, peer_replies, send_history,
+    terminal_page,
 };
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
@@ -99,6 +100,13 @@ pub(crate) enum TerminalOperation {
         session: String,
         /// Turn from the delivery receipt, when known.
         turn: Option<String>,
+    },
+    /// Stream a stable original record to the desktop's import mapper on return.
+    Return {
+        /// Original verified configuration.
+        folder: PathBuf,
+        /// Native session handle.
+        session: String,
     },
     /// Read one page without creating a hosted copy.
     History {
@@ -236,6 +244,9 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                             stream.reply_bytes(part).await?;
                         }
                         Ok(())
+                    }
+                    TerminalOperation::Return { folder, session } => {
+                        send_history(&folder, &session, stream).await
                     }
                     TerminalOperation::Transcript(request) => request.serve(stream).await,
                 }

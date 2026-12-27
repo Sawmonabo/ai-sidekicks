@@ -125,43 +125,69 @@ pub(super) async fn active_chain(
     file: &Path,
     position: Option<&TurnPosition>,
 ) -> Result<ActiveChain, DriverError> {
-    let mut parents = HashMap::new();
-    let mut tip = None;
+    let mut links = ChainLinks::default();
     read_entries(file, |entry| {
-        let prompt = position.is_some() && entry.is_person_prompt();
-        if let Some(id) = entry.uuid {
-            if matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
-                tip = Some(id.clone());
-            }
-            parents.insert(id, (entry.parent_uuid, prompt));
-        }
+        links.record(entry);
         ControlFlow::Continue(())
     })
     .await
     .map_err(internal)?;
-    let mut entries = HashSet::new();
-    let mut previous = None;
-    let mut selected = None;
-    let mut ordinal = 0;
-    while let Some(id) = tip {
-        let Some((parent, prompt)) = parents.remove(&id) else {
-            break;
-        };
-        tip = parent;
-        entries.insert(id.clone());
-        if prompt && let Some(position) = position {
-            ordinal += 1;
-            if position.matches(&id, ordinal) {
-                selected = Some((id, previous));
-                break;
+    Ok(links.active(position))
+}
+
+/// The parent index is shared by terminal reads, resume and return.
+#[derive(Default)]
+pub(super) struct ChainLinks {
+    parents: HashMap<String, (Option<String>, bool)>,
+    /// The most recent entry in the lead's conversation.
+    pub(super) tip: Option<String>,
+}
+
+impl ChainLinks {
+    /// Remember the active branch without buffering the message bodies.
+    pub(super) fn record(&mut self, entry: ConversationEntry) {
+        if entry.sidechain == Some(true) {
+            return;
+        }
+        let prompt = entry.is_person_prompt();
+        if let Some(id) = entry.uuid {
+            if matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
+                self.tip = Some(id.clone());
             }
-            let following = previous.replace(id.clone());
-            if matches!(position, TurnPosition::Latest(_)) {
-                selected = Some((id, following));
-            }
+            self.parents.insert(id, (entry.parent_uuid, prompt));
         }
     }
-    Ok(ActiveChain { entries, selected })
+
+    /// Follow only surviving links, optionally through one selected turn.
+    pub(super) fn active(self, position: Option<&TurnPosition>) -> ActiveChain {
+        let Self {
+            mut parents,
+            mut tip,
+        } = self;
+        let mut entries = HashSet::new();
+        let mut previous = None;
+        let mut selected = None;
+        let mut ordinal = 0;
+        while let Some(id) = tip {
+            let Some((parent, prompt)) = parents.remove(&id) else {
+                break;
+            };
+            tip = parent;
+            entries.insert(id.clone());
+            if prompt && let Some(position) = position {
+                ordinal += 1;
+                if position.matches(&id, ordinal) {
+                    selected = Some((id, previous));
+                    break;
+                }
+                let following = previous.replace(id.clone());
+                if matches!(position, TurnPosition::Latest(_)) {
+                    selected = Some((id, following));
+                }
+            }
+        }
+        ActiveChain { entries, selected }
+    }
 }
 
 /// Reads the surviving chain, pairing each tool result with its original call for the compare.

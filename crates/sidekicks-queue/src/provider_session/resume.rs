@@ -20,7 +20,7 @@ use sidekicks_provider::driver::run_control::ReattachHelpersParams;
 use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, ResumeSessionParams, ResumedRunAnswer,
 };
-use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::{
     ResumeFunctionLegs, compose_resume_session_params,
@@ -353,7 +353,7 @@ impl ProviderSessions {
                     .await);
             }
         };
-        driver.require_leg_writer(session_id, &leg, read).await?;
+        require_desktop_writer(session_id, self.prepare_leg(session_id, &leg, read).await?)?;
         self.check_reviewed(
             session_id,
             Some((&lead, &leg.spawn_config.provider_account_id)),
@@ -780,9 +780,11 @@ impl ProviderSessions {
             }
             if self.is_opened(session_id) {
                 let driver = self.deps.providers.lookup(&leg.provider_name)?;
-                driver
-                    .require_leg_writer(session_id, &leg, WriterRead::Current)
-                    .await?;
+                require_desktop_writer(
+                    session_id,
+                    self.prepare_leg(session_id, &leg, WriterRead::Current)
+                        .await?,
+                )?;
                 return Ok(driver.wake_session(session_id).await?);
             }
             let resumed = self

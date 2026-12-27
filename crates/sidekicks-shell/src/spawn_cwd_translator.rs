@@ -129,6 +129,7 @@ mod tests {
 
     fn request(program: &str, arguments: &[String], environment: &[(&str, &str)]) -> SpawnRequest {
         SpawnRequest {
+            starts_with_agent: false,
             shell: command(program, arguments, environment),
             working_directory: PathBuf::from(WORKTREE),
             rows: 24,

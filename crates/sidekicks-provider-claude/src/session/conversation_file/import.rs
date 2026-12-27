@@ -16,7 +16,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead};
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
-    StoredConversation,
+    ReturnedHistory, StoredConversation,
 };
 use sidekicks_provider::installation::import_places;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
@@ -33,6 +33,10 @@ use crate::plugins::command::guest_plugin_folder;
 use crate::run::routes::ClaudeBoundRun;
 
 impl ConversationReader for ClaudeDriver {
+    fn returned_history(&self) -> Option<&dyn ReturnedHistory> {
+        Some(self)
+    }
+
     fn read_terminal_page(
         &self,
         request: TerminalRead,
@@ -252,7 +256,7 @@ async fn read_header(
     Ok(directory.map(|folder| (folder, title)))
 }
 
-fn append_entry(
+pub(super) fn append_entry(
     entry: &ConversationEntry,
     text: &str,
     session_id: SessionId,

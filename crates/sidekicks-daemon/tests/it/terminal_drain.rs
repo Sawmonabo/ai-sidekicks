@@ -274,6 +274,7 @@ async fn start_service_with_shell() -> ServiceWithShell {
     let session_id = SessionId::new(&session_id).expect("a minted UUID is a session id");
     let terminal_id = client
         .call::<TerminalOpen>(&TerminalOpenRequest {
+            resume_binding_id: None,
             session_id,
             client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
                 .expect("a minted UUID is a client key"),
@@ -374,6 +375,7 @@ fn stop_ignoring_shell(folder: &Path) -> SpawnRequest {
         raw_command_tail: None,
     };
     SpawnRequest {
+        starts_with_agent: false,
         shell: command,
         working_directory: folder.to_path_buf(),
         rows: 24,

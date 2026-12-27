@@ -26,6 +26,14 @@ pub struct ResumedRuns {
 /// Settles resumed runs and confirmed answers under the caller's session transition lock.
 /// Implementations must not take the session lock again.
 pub trait ResumedRunsIngress: Send + Sync {
+    /// Compare an idle leg with its durable history before another writer resumes.
+    fn return_history<'read>(
+        &'read self,
+        session_id: sidekicks_contracts::session::id::SessionId,
+        leg: &'read sidekicks_provider::runtime_binding::store::RuntimeBinding,
+        driver: Arc<dyn ProviderDriver>,
+    ) -> BoxFuture<'read, sidekicks_contracts::session::ownership::ConversationWriter>;
+
     /// Settles each run of `resumed` as the provider's answer for it says, reading what the
     /// provider holds through `driver`. An error leaves the resumed binding unrecorded.
     fn take_resumed_runs(

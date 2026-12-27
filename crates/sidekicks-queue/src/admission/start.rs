@@ -117,7 +117,7 @@ impl QueueAdmission {
         let current = self
             .deps
             .provider_sessions
-            .conversation_writer(session_id, read)
+            .prepare_writer(session_id, read)
             .await?;
         if current != ConversationWriter::Available {
             return Ok(current);
@@ -126,10 +126,11 @@ impl QueueAdmission {
         if !route.committed
             && let Some(destination) = route.leg
         {
-            let driver = self.deps.providers.lookup(&destination.provider_name)?;
-            return Ok(driver
-                .conversation_writer(session_id, &destination, read)
-                .await);
+            return Ok(self
+                .deps
+                .provider_sessions
+                .prepare_leg(session_id, &destination, read)
+                .await?);
         }
         Ok(current)
     }
@@ -186,12 +187,12 @@ impl QueueAdmission {
     }
 
     /// Check the committed session under the queue hold as well as the route
-    /// selected earlier. No mutation or driver launch is performed.
+    /// selected earlier. Never launch the driver here.
     pub(crate) async fn require_writer(&self, session_id: SessionId) -> Result<(), QueueError> {
         let writer = self
             .deps
             .provider_sessions
-            .conversation_writer(session_id, WriterRead::Current)
+            .prepare_writer(session_id, WriterRead::Current)
             .await?;
         Ok(require_desktop_writer(session_id, writer)?)
     }

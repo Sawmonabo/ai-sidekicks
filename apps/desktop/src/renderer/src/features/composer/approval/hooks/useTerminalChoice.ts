@@ -13,6 +13,11 @@ export interface TerminalChoice {
   readonly choose: (tab: TerminalListEntry) => void;
 }
 
+/** Interactive provider programs are visible to the person only. */
+export function canShareTerminal(tab: TerminalListEntry): boolean {
+  return tab.isConversation !== true;
+}
+
 /** One choice shared by the composer and the requesting Sidekick's card.
  * Following the list never opens a tab or subscribes to its output. */
 export function useTerminalChoice(
@@ -34,7 +39,7 @@ export function useTerminalChoice(
       const tabs = frame.terminals;
       publish(({ chosen }) => {
         const tab = tabs.find((item) => item.terminalId === chosen?.terminalId);
-        if (!tab || !chosen) return { tabs };
+        if (!tab || !canShareTerminal(tab) || !chosen) return { tabs };
         if (chosen.action === "run" && tab.status.state !== "running") return { tabs };
         const latest = tab.recentOutput;
         const pinned = chosen.output;
@@ -57,6 +62,7 @@ export function useTerminalChoice(
     tabs: value.tabs,
     chosen: request.action === "openAndRun" ? request : value.chosen,
     choose(tab) {
+      if (!canShareTerminal(tab)) return;
       const output = request.action === "read" ? tab.recentOutput : undefined;
       if (request.action === "read" && !output) return;
       publish((current) => ({

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::Lenient;
-use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncSeekExt, BufReader};
 
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 
@@ -140,10 +140,20 @@ pub(crate) async fn read_conversation_lines<Entry: Lenient>(
     mut file: tokio::fs::File,
     path: &Path,
     from: u64,
-    mut visit: impl FnMut(ConversationLine<'_, Entry>) -> ControlFlow<()>,
+    visit: impl FnMut(ConversationLine<'_, Entry>) -> ControlFlow<()>,
 ) -> io::Result<u64> {
     file.seek(io::SeekFrom::Start(from)).await?;
-    let mut reader = BufReader::new(file);
+    read_stream(file, path, from, visit).await
+}
+
+/// The same bounded decoder for an open file and a running guest's stream.
+pub(super) async fn read_stream<Entry: Lenient>(
+    source: impl AsyncRead + Unpin,
+    path: &Path,
+    from: u64,
+    mut visit: impl FnMut(ConversationLine<'_, Entry>) -> ControlFlow<()>,
+) -> io::Result<u64> {
+    let mut reader = BufReader::new(source);
     let mut lines = ConversationLines::new(path, from);
     loop {
         let chunk = reader.fill_buf().await?;

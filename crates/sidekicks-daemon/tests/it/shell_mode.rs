@@ -30,6 +30,7 @@ fn a_missing_shell_reports_its_program_to_the_daemon() {
             let missing = scratch.path().join("missing-shell");
             let missing = missing.to_string_lossy().into_owned();
             let request = SpawnRequest {
+                starts_with_agent: false,
                 shell: ShellCommand {
                     program: missing.clone(),
                     arguments: Vec::new(),

@@ -78,6 +78,7 @@ async fn open_and_remove_worktree(probe: &ShellFolderProbe) -> Result<(), String
         .map(|&argument| argument.to_owned())
         .collect();
     let request = SpawnRequest {
+        starts_with_agent: false,
         shell: ShellCommand {
             program: program.to_owned(),
             arguments,

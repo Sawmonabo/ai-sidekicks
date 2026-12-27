@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::directory::ConversationStatus;
 use sidekicks_contracts::session::id::SessionId;
 pub use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
@@ -22,6 +24,7 @@ use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 
+use crate::cloud::terminal::PreparedConversation;
 use crate::driver::contract::error::DriverError;
 use crate::runtime_binding::store::RuntimeBinding;
 
@@ -222,6 +225,11 @@ pub fn require_desktop_writer(
     let message = match writer {
         ConversationWriter::Available => return Ok(()),
         ConversationWriter::External => "Close this conversation in the terminal to resume here.",
+        ConversationWriter::Reconciling => "Wait for the terminal history to finish loading.",
+        ConversationWriter::HistoryUnavailable => {
+            "The terminal history can’t be read. Your saved messages are still available."
+        }
+        ConversationWriter::Diverged => "Choose which conversation to continue before sending.",
         ConversationWriter::Unverified => {
             "The app can’t verify who has this conversation open. Try again when the original session is available."
         }
@@ -230,12 +238,39 @@ pub fn require_desktop_writer(
         .with_detail(serde_json::json!({"sessionId":session_id,"writer":writer})))
 }
 
-/// The independent writers in one home by conversation reference. A missing
-/// snapshot means that the watch could not establish who is present.
-pub type WriterSnapshot = Option<HashMap<SessionId, ConversationStatus>>;
+/// One observation of the original execution environment.
+#[derive(Default, PartialEq, Eq)]
+pub enum WriterSnapshot {
+    /// The home could not be verified.
+    #[default]
+    Unverified,
+    /// A confirmed stopped guest. Only an explicit launch can check its history.
+    Stopped,
+    /// The independent writers on a running machine, by conversation reference.
+    Running(HashMap<SessionId, ConversationStatus>),
+}
+
+/// An installed client that can take over an existing conversation interactively.
+pub trait TerminalHandoff: Send + Sync {
+    /// Resolve the saved home, account and conversation under the current
+    /// session policy. Refuse an unreadable or unsupported continuation.
+    fn prepare<'a>(
+        &'a self,
+        session_id: SessionId,
+        binding: &'a RuntimeBinding,
+        folder: PathBuf,
+        posture: ExecutionPosture,
+        mode: SessionMode,
+    ) -> BoxFuture<'a, Result<PreparedConversation, DriverError>>;
+}
 
 /// A question on a copy of a terminal conversation and a read of its turn after a restart.
 pub trait TerminalSessionQueries {
+    /// Only a driver that can safely transfer the saved conversation offers it.
+    fn terminal_handoff(&self) -> Option<&dyn TerminalHandoff> {
+        None
+    }
+
     /// The configuration folder that holds a saved conversation. A binding with unreadable
     /// recovery data cannot be matched to a terminal by its native id alone.
     fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf>;

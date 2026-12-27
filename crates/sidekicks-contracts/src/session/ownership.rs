@@ -14,6 +14,12 @@ pub enum ConversationWriter {
     Available,
     /// Another live process owns this conversation.
     External,
+    /// The desktop is comparing the released record with its saved history.
+    Reconciling,
+    /// The provider record is damaged, missing or incompatible with continuation.
+    HistoryUnavailable,
+    /// Both records are preserved while a person chooses how to continue.
+    Diverged,
     /// The original writer or its home could not be verified.
     Unverified,
 }

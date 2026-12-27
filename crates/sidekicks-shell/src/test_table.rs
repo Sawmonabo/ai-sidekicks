@@ -63,6 +63,7 @@ pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
         .expect("the orphan guard opens");
     let changes: Arc<Mutex<Vec<TerminalControlChangedPayload>>> = Arc::default();
     let table = ShellTable::new(ShellTableDeps {
+        continue_in_terminal: None,
         terminals,
         machine_device_id: DeviceId::new("device-machine".to_owned()).expect("a device id"),
         release_version: "0.0.0-test".to_owned(),

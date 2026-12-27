@@ -498,10 +498,9 @@ pub(crate) async fn register_method_inputs(
     mcp_sign_ins.service.start_signed_in_seed();
     let shells = Arc::new(
         build_shell_table(ShellTableStart {
-            terminals: Arc::clone(&session.terminals),
+            session: &session,
             machine_device_id: machine_device_id.clone(),
             reads: Arc::clone(&reads),
-            appender: Arc::clone(&session.appender),
             settings: Arc::clone(&settings),
             base_environment,
             providers,

@@ -58,12 +58,34 @@ pub(super) fn message_text(
         | SessionEventType::AgentTurnRerouted => agent_message(kind, event, for_lead)?,
         SessionEventType::AgentRunRecoveryStepsAdded => {
             let count = event["count"].as_u64()?;
-            let step = if count == 1 { "step" } else { "steps" };
-            format!(
-                "Added {} {step} from {}'s record after the restart",
-                numbers.count(count),
-                provider?
-            )
+            if let Some(terminal) = event.get("terminal") {
+                let turn = if count == 1 { "turn" } else { "turns" };
+                let label = format!("Added {} {turn} from the terminal", numbers.count(count));
+                let counts = [
+                    ("input", "input"),
+                    ("output", "output"),
+                    ("cacheRead", "cache read"),
+                    ("cacheWrite", "cache write"),
+                ]
+                .into_iter()
+                .filter_map(|(field, axis)| {
+                    let value = terminal.get(field)?.as_u64()?;
+                    let token = if value == 1 { "token" } else { "tokens" };
+                    Some(format!("{} {axis} {token}", numbers.count(value)))
+                })
+                .collect::<Vec<_>>();
+                with_detail(
+                    &label,
+                    (!counts.is_empty()).then(|| counts.join(" · ")).as_deref(),
+                )
+            } else {
+                let step = if count == 1 { "step" } else { "steps" };
+                format!(
+                    "Added {} {step} from {}'s record after the restart",
+                    numbers.count(count),
+                    provider?
+                )
+            }
         }
         SessionEventType::AgentRunFailed => {
             let Some(exit) = event.get("processExit") else {

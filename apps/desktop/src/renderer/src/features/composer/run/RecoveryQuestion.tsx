@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type {
   AgentRunRecoveryRequestedPayload,
   RunRecoveryChoice,
@@ -30,7 +31,14 @@ export function RecoveryQuestion({
     );
   }
   return first === undefined ? null : (
-    <RecoveryChoice key={first.runId + first.question.kind} bridge={bridge} request={first} />
+    <RecoveryChoice
+      key={
+        first.runId +
+        (first.question.kind === "terminalChanged" ? first.question.revision : first.question.kind)
+      }
+      bridge={bridge}
+      request={first}
+    />
   );
 }
 
@@ -44,17 +52,26 @@ function RecoveryChoice({
   const [failure, setFailure] = useState<string>();
   const provider = providerNameOf(useProviderSections(), request.provider);
   const { question, runId } = request;
+  const lock = useConversationLock();
+  const blocked =
+    lock !== undefined && !(lock.writer === "diverged" && question.kind === "terminalChanged");
   const words =
-    question.kind === "providerAhead"
-      ? `${provider} did more than this session recorded before the restart.`
-      : `${provider}'s record is missing the last ${quantity(question.missingTurns, "turn")}.`;
+    question.kind === "terminalChanged"
+      ? `The desktop and terminal histories differ. ${question.terminalTurns === 0 ? "The terminal is missing saved messages." : `The terminal has ${quantity(question.terminalTurns, "turn")} to add.`} Continue from the terminal or send a summary of this session to a new conversation. Both histories stay saved.`
+      : question.kind === "providerAhead"
+        ? `${provider} did more than this session recorded before the restart.`
+        : `${provider}'s record is missing the last ${quantity(question.missingTurns, "turn")}.`;
   async function resolve(choice: RunRecoveryChoice): Promise<void> {
-    if (busy) {
+    if (busy || blocked) {
       return;
     }
     setBusy(true);
     setFailure(undefined);
-    const reply = await callDaemon(bridge, "agent.run.recovery.resolve", { runId, choice });
+    const reply = await callDaemon(bridge, "agent.run.recovery.resolve", {
+      runId,
+      choice,
+      ...(question.kind === "terminalChanged" ? { revision: question.revision } : {}),
+    });
     // The resolution on the stream dismisses this card or replaces it with the next question.
     if (reply.status === "refused") {
       const { code, reason, detail } = reply.refusal;
@@ -67,7 +84,7 @@ function RecoveryChoice({
       <button
         className="meridian-action-button meridian-action-button--compact"
         type="button"
-        disabled={busy}
+        disabled={busy || blocked}
         onClick={() => {
           void resolve(choice);
         }}
@@ -90,8 +107,18 @@ function RecoveryChoice({
           </>
         ) : (
           <>
-            {action("continueProvider", `Continue from ${provider}'s record`)}
-            {action("handOver", "Continue with a hand-over")}
+            {action(
+              "continueProvider",
+              question.kind === "terminalChanged"
+                ? "Continue from terminal"
+                : `Continue from ${provider}'s record`,
+            )}
+            {action(
+              "handOver",
+              question.kind === "terminalChanged"
+                ? "Send summary to a new conversation"
+                : "Continue with a hand-over",
+            )}
           </>
         )}
       </div>

@@ -24,6 +24,7 @@ use crate::jsonrpc::streaming::{
 use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::method_descriptor::NullPayload;
+use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::attachment::Bytes;
@@ -221,6 +222,14 @@ impl TerminalDirection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct TerminalListEntry {
+    /// A provider conversation is for the person alone. It is never a command tool target.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub is_conversation: Option<True>,
     /// The shell.
     pub terminal_id: TerminalId,
     /// Its title.
@@ -263,8 +272,8 @@ pub struct TerminalListUpdate {
     pub terminals: UniqueList<TerminalListEntry, 0, { usize::MAX }>,
 }
 
-/// `terminal.open`: another shell for the session, the person's own login shell in the session's
-/// tree, so the request carries no program, arguments or folder. The caller mints the key, and a
+/// `terminal.open`: a login shell or an explicit transfer of the session's current conversation.
+/// The request carries no program, arguments or folder. The caller mints the key, and a
 /// retry with the same key never opens a second shell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -274,6 +283,14 @@ pub struct TerminalOpenRequest {
     pub session_id: SessionId,
     /// The caller's key for this open.
     pub client_idempotency_key: ClientUuid,
+    /// Present only for a handoff requested by the desktop on the host device.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RuntimeBindingId")]
+    pub resume_binding_id: Option<RuntimeBindingId>,
 }
 
 impl KeyedRequest for TerminalOpenRequest {}
@@ -628,7 +645,7 @@ methods! {
             mutating: true,
             params: TerminalOpenRequest,
             result: TerminalOpenResponse,
-            refusals: [SessionNotFound, TerminalChatUnsupported],
+            refusals: [SessionNotFound, TerminalChatUnsupported, SessionChangeRefused],
         },
         /// Closes one shell.
         TerminalClose = mutation "terminal.close" {

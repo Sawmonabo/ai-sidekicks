@@ -56,7 +56,7 @@ impl ClaudeDriver {
                     .await
                 {
                     tracing::warn!(%error, "could not observe Claude conversation ownership");
-                    publish(None);
+                    publish(WriterSnapshot::Unverified);
                 }
             };
             let restart = async {
@@ -94,7 +94,7 @@ impl ClaudeDriver {
         publish: &Publish,
     ) -> Result<(), DriverError> {
         let sources = &self.sources;
-        let guest = if let Some(place) = place {
+        let mut guest = if let Some(place) = place {
             if !connected {
                 let inventory = wsl::distributions(&sources.spawner)
                     .await
@@ -102,7 +102,11 @@ impl ClaudeDriver {
                 let stopped = inventory
                     .iter()
                     .any(|entry| entry.place == *place && !entry.is_running);
-                publish(stopped.then(HashMap::new));
+                publish(if stopped {
+                    WriterSnapshot::Stopped
+                } else {
+                    WriterSnapshot::Unverified
+                });
                 return Ok(());
             }
             Some(
@@ -121,11 +125,7 @@ impl ClaudeDriver {
         let owner = sources
             .check_conversation_home(home, guest.as_deref())
             .await?;
-        let selected = if guest.is_none() {
-            owner.retain(&sources.data_folder, None).await?
-        } else {
-            None
-        };
+        let selected = owner.retain(&sources.data_folder, guest.as_mut()).await?;
         let mut changes = match guest {
             Some(guest) => {
                 let terminal = GuestTerminal {
@@ -189,12 +189,12 @@ impl ClaudeDriver {
                 .any(|entry| entry.native.as_ref().is_none_or(String::is_empty));
             previous = Some(members);
             if unread {
-                publish(None);
+                publish(WriterSnapshot::Unverified);
                 continue;
             }
             // Publish the hold before queuing behind another list or waiting for
             // a CLI reply. A failure to report activity cannot unlock this writer.
-            publish(Some(snapshot.clone()));
+            publish(WriterSnapshot::Running(snapshot.clone()));
             if snapshot.is_empty() {
                 continue;
             }
@@ -223,7 +223,7 @@ impl ClaudeDriver {
                     StandaloneTerminalActivity::Reported { .. } => None,
                 };
             }
-            publish(Some(snapshot));
+            publish(WriterSnapshot::Running(snapshot));
         }
     }
 

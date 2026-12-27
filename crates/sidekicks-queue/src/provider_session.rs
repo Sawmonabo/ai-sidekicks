@@ -35,7 +35,7 @@ use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, SessionAccountPin, SessionCloseCause,
 };
-use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::run::posture::{
     ExecutionPostureRejection, ExecutionPostureService, StoredSessionPosture,
     compose_execution_posture, compose_folderless_posture,
@@ -84,6 +84,7 @@ mod provider_missing;
 mod provider_move;
 pub mod resume;
 pub mod resumed_runs;
+mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_opening;
 
@@ -315,7 +316,17 @@ impl ProviderSessions {
             let provider = &lead.binding.provider_name;
             let opened_provider = self.opened_provider(session_id);
             let is_fresh = target.is_some_and(|target| target.is_fresh);
-            self.require_writer(session_id, WriterRead::Current).await?;
+            if hand_over && is_fresh {
+                // The recovery answer already compared the original record under
+                // its run lock. A new conversation cannot inherit that record.
+                require_desktop_writer(
+                    session_id,
+                    self.conversation_writer(session_id, WriterRead::Current)
+                        .await?,
+                )?;
+            } else {
+                self.require_writer(session_id, WriterRead::Current).await?;
+            }
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
                 return self.check_reviewed(session_id, None).await;
             }

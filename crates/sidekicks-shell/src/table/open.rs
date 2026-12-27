@@ -5,20 +5,28 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::terminal::{
     TerminalId, TerminalOpenRequest, TerminalOpenResponse, TerminalStartFailure,
 };
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{PathRules, ShellLaunchFailure};
+use sidekicks_provider::cloud::terminal::{
+    CloudTerminal, OpenConversation, ProviderTerminal, handoff_refused,
+};
 use sidekicks_provider::driver::child_records::DaemonChildRecords as _;
+use sidekicks_provider::process_registry::TerminalWriter;
 use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
+use sidekicks_terminal::SpawnedTerminal;
 use sidekicks_terminal::TerminalError;
 use sidekicks_terminal::wsl::PtyStream;
 use sidekicks_workspace::folder::canonical_path::folder_key_with_spawner;
@@ -26,6 +34,7 @@ use tokio::sync::watch;
 
 use crate::integration::injection::{ShellMarkNonce, discard_mark_nonce_file, mint_mark_nonce};
 use crate::list::ShellListFollowers;
+use crate::output::screen::ShellScreenListener;
 use crate::output::stream::ShellOutputEnd;
 use crate::record::{ShellOpenKey, ShellRecord};
 use crate::refusals::chat_unsupported;
@@ -36,6 +45,18 @@ use crate::start::{
 };
 use crate::table::output::drain_output;
 use crate::table::{ShellTable, TableShared, log_failure};
+
+/// The daemon keeps admission through release, writer reservation and startup.
+pub type ContinueInTerminal = Arc<
+    dyn Fn(
+            SessionId,
+            RuntimeBindingId,
+            PathBuf,
+            OpenConversation,
+        ) -> BoxFuture<'static, Result<(), HandlerError>>
+        + Send
+        + Sync,
+>;
 
 enum Launch {
     Local {
@@ -51,7 +72,16 @@ enum Launch {
 }
 
 impl ShellTable {
-    /// Starts one shell per key. Only a chat or missing session refuses the open. A failure
+    /// A conversation transfer is only available on the device hosting this session.
+    /// Refuses another device, even if it can open a regular shell.
+    pub fn require_host(&self, device: &DeviceId) -> Result<(), HandlerError> {
+        if device != &self.shared.deps.machine_device_id {
+            return Err(handoff_refused());
+        }
+        Ok(())
+    }
+
+    /// Starts one shell per key or takes an explicit provider handoff. A failure
     /// starting the shell leaves an ended tab with its cause.
     pub async fn open(
         &self,
@@ -69,7 +99,11 @@ impl ShellTable {
         access: Option<&SharedShellAccess>,
     ) -> Result<TerminalOpenResponse, HandlerError> {
         let session_id = request.session_id;
+        if request.resume_binding_id.is_some() && (sandbox.is_some() || access.is_some()) {
+            return Err(handoff_refused());
+        }
         let key = ShellOpenKey {
+            resume_binding_id: request.resume_binding_id,
             client_idempotency_key: request.client_idempotency_key,
             sandbox: sandbox.as_ref().map(|sandbox| sandbox.owner.clone()),
         };
@@ -140,6 +174,11 @@ impl TableShared {
         self.refuse_if_closing(session_id)?;
         let terminal_id =
             TerminalId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a terminal id");
+        if let Some(binding) = key.resume_binding_id.clone() {
+            return self
+                .start_conversation(*session_id, terminal_id, key, binding, open_sequence)
+                .await;
+        }
         let mut program = None;
         let mut folder = PathBuf::new();
         let launch = match self
@@ -191,12 +230,21 @@ impl TableShared {
                 record_failure(&record, &error)
             }
         }
+        self.publish_shell(&record)
+    }
+
+    fn publish_shell(
+        &self,
+        record: &Arc<ShellRecord>,
+    ) -> Result<TerminalOpenResponse, HandlerError> {
+        let session_id = &record.session_id;
+        let terminal_id = record.terminal_id.clone();
         let is_closing = {
             let mut sessions = self.lock_sessions();
             let session = self.session_of(&mut sessions, session_id);
             session
                 .shells
-                .insert(terminal_id.clone(), Arc::clone(&record));
+                .insert(terminal_id.clone(), Arc::clone(record));
             session.order.push(terminal_id.clone());
             session.list.mark_changed();
             session.close_holds > 0
@@ -207,6 +255,158 @@ impl TableShared {
             return Err(session_not_found(session_id).into());
         }
         Ok(TerminalOpenResponse { terminal_id })
+    }
+
+    async fn start_conversation(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        terminal_id: TerminalId,
+        key: ShellOpenKey,
+        binding: RuntimeBindingId,
+        open_sequence: u64,
+    ) -> Result<TerminalOpenResponse, HandlerError> {
+        let start = self
+            .deps
+            .continue_in_terminal
+            .as_ref()
+            .ok_or_else(handoff_refused)?;
+        let (working, folder) = loop {
+            let working = (self.deps.read_working_folder)(session_id).await?;
+            if working.shape == SessionShape::Chat {
+                return Err(chat_unsupported(&session_id).into());
+            }
+            let folder = working.working_folder.clone().ok_or_else(handoff_refused)?;
+            if !self
+                .wait_for_folder_hold(
+                    &session_id,
+                    &folder,
+                    working.place.as_ref(),
+                    open_sequence,
+                    true,
+                )
+                .await?
+            {
+                break (working, folder);
+            }
+        };
+        let table = Arc::clone(self);
+        let launch_folder = folder.clone();
+        let id = terminal_id.clone();
+        let open: OpenConversation = Box::new(move |program, writer| {
+            Box::pin(async move {
+                let place = match &working.place {
+                    Some(Place::Wsl(place)) => Some(place),
+                    _ => None,
+                };
+                if program.distribution() != place
+                    || (table.deps.read_working_folder)(session_id).await? != working
+                {
+                    return Err(handoff_refused());
+                }
+                table.refuse_if_closing(&session_id)?;
+                let list = table
+                    .session_of(&mut table.lock_sessions(), &session_id)
+                    .list
+                    .clone();
+                let record = ShellRecord::new(
+                    session_id,
+                    id,
+                    key,
+                    program.title.clone(),
+                    folder,
+                    Arc::clone(&table.record_deps),
+                    list,
+                );
+                table.launch_conversation(&record, program, writer).await?;
+                table.publish_shell(&record)?;
+                Ok(())
+            })
+        });
+        start(session_id, binding, launch_folder, open)
+            .await
+            .map_err(|error| match error {
+                HandlerError::Canceled => HandlerError::Canceled,
+                HandlerError::Refused(refusal)
+                    if matches!(
+                        refusal.code,
+                        RefusalCode::SessionNotFound | RefusalCode::SessionChangeRefused
+                    ) =>
+                {
+                    HandlerError::Refused(refusal)
+                }
+                _ => handoff_refused(),
+            })?;
+        Ok(TerminalOpenResponse { terminal_id })
+    }
+
+    async fn launch_conversation(
+        self: &Arc<Self>,
+        record: &Arc<ShellRecord>,
+        mut program: ProviderTerminal,
+        writer: TerminalWriter,
+    ) -> Result<(), HandlerError> {
+        let settings = (self.deps.read_shell_settings)(record.session_id).await?;
+        let (rules, nonce) = if program.distribution().is_some() {
+            (PathRules::Posix, None)
+        } else {
+            (
+                PathRules::NATIVE,
+                Some(
+                    self.deps
+                        .orphan_guard
+                        .prepare_spawn()
+                        .await
+                        .map_err(HandlerError::Internal)?,
+                ),
+            )
+        };
+        let owner = CloudTerminal {
+            terminals: Arc::clone(&self.deps.terminals),
+            shell_start: self.deps.shell_mode.clone(),
+        };
+        let started = async {
+            let environment = std::mem::take(program.environment());
+            *program.environment() = crate::start::terminal_environment(
+                environment,
+                rules,
+                settings.is_screen_reader_mode_on,
+                &self.deps.screen_reader_environment_names,
+                &self.deps.release_version,
+                nonce.as_deref(),
+            )
+            .await
+            .map_err(internal)?;
+            self.refuse_if_closing(&record.session_id)?;
+            program
+                .spawn(
+                    &owner,
+                    Some(record.terminal_id.clone()),
+                    INITIAL_SHELL_SIZE.rows,
+                    INITIAL_SHELL_SIZE.columns,
+                    |answers| record.listen(answers),
+                )
+                .await
+                .map_err(internal)
+        }
+        .await;
+        let (spawned, _) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(nonce) = nonce {
+                    self.deps.orphan_guard.retire(&nonce).await;
+                }
+                return Err(error);
+            }
+        };
+        // Native consent prompts can precede registration. Let the person see
+        // and answer them while the exact PTY keeps the desktop from writing.
+        let exited = spawned.output.child_exited();
+        self.deps.runtime.spawn(async move {
+            exited.await;
+            drop(writer);
+        });
+        self.observe_start(record, spawned, None, nonce).await;
+        Ok(())
     }
 
     // A move may have changed the session's folder or its place. Read both again after the hold.
@@ -245,7 +445,13 @@ impl TableShared {
             // Wait for that move before deciding whether the failed read ends this tab.
             if let Some(path) = &working.working_folder
                 && self
-                    .wait_for_folder_hold(session_id, path, working.place.as_ref(), open_sequence)
+                    .wait_for_folder_hold(
+                        session_id,
+                        path,
+                        working.place.as_ref(),
+                        open_sequence,
+                        false,
+                    )
                     .await?
             {
                 continue;
@@ -379,22 +585,8 @@ impl TableShared {
         };
         match spawned {
             Ok(spawned) => {
-                record.record_started(
-                    spawned.handle,
-                    spawned.screen,
-                    mark_nonce,
-                    spawn_nonce.clone(),
-                );
-                if let (Some(process_id), Some(spawn_nonce)) = (spawned.process_id, spawn_nonce) {
-                    self.record_child(record, &spawn_nonce, process_id).await;
-                }
-                if record.handle().is_some() {
-                    self.deps.runtime.spawn(drain_output(
-                        Arc::downgrade(self),
-                        Arc::clone(record),
-                        spawned.output,
-                    ));
-                }
+                self.observe_start(record, spawned, mark_nonce, spawn_nonce)
+                    .await;
             }
             Err(error) => {
                 if let Some(mark_nonce) = mark_nonce {
@@ -405,6 +597,31 @@ impl TableShared {
                 }
                 record_failure(record, &error);
             }
+        }
+    }
+
+    async fn observe_start(
+        self: &Arc<Self>,
+        record: &Arc<ShellRecord>,
+        spawned: SpawnedTerminal<ShellScreenListener>,
+        mark_nonce: Option<ShellMarkNonce>,
+        spawn_nonce: Option<String>,
+    ) {
+        record.record_started(
+            spawned.handle,
+            spawned.screen,
+            mark_nonce,
+            spawn_nonce.clone(),
+        );
+        if let (Some(process_id), Some(spawn_nonce)) = (spawned.process_id, spawn_nonce) {
+            self.record_child(record, &spawn_nonce, process_id).await;
+        }
+        if record.handle().is_some() {
+            self.deps.runtime.spawn(drain_output(
+                Arc::downgrade(self),
+                Arc::clone(record),
+                spawned.output,
+            ));
         }
     }
 

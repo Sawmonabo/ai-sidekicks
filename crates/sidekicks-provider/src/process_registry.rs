@@ -4,11 +4,14 @@
 //! listener where one is set.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::session::pending::PendingSessions;
+use tokio_util::sync::CancellationToken;
 
 use crate::process_identity::{ProviderProcessIdentity, ProviderProcessIds};
 
@@ -30,7 +33,27 @@ pub struct ProviderProcessRegistry {
     // Relaxed is enough: an identity is published to readers through the map's lock.
     spawn_count: AtomicU64,
     processes: Mutex<HashMap<SessionId, ProviderProcessIdentity>>,
+    // Interactive clients are independent writers, never a source of agent authority.
+    terminals: Mutex<HashMap<SessionId, CancellationToken>>,
     listener: Option<Arc<dyn ProviderProcessListener>>,
+}
+
+/// An interactive client's exclusive reservation, from launch through PTY exit.
+pub struct TerminalWriter {
+    registry: Arc<ProviderProcessRegistry>,
+    reference: SessionId,
+    session_id: SessionId,
+    changes: Arc<PendingSessions>,
+}
+
+impl Drop for TerminalWriter {
+    fn drop(&mut self) {
+        let ended = lock(&self.registry.terminals).remove(&self.reference);
+        if let Some(ended) = ended {
+            ended.cancel();
+            self.changes.add(self.session_id);
+        }
+    }
 }
 
 impl ProviderProcessRegistry {
@@ -40,6 +63,38 @@ impl ProviderProcessRegistry {
             listener: Some(listener),
             ..Self::default()
         }
+    }
+
+    /// Reserve the exact provider, place, home and native conversation named by
+    /// `reference`. A second opening cannot replace a client still at a prompt.
+    pub fn reserve_terminal(
+        self: &Arc<Self>,
+        reference: SessionId,
+        session_id: SessionId,
+        changes: Arc<PendingSessions>,
+    ) -> Option<TerminalWriter> {
+        {
+            let mut terminals = lock(&self.terminals);
+            let Entry::Vacant(entry) = terminals.entry(reference) else {
+                return None;
+            };
+            entry.insert(CancellationToken::new());
+        }
+        changes.add(session_id);
+        Some(TerminalWriter {
+            registry: Arc::clone(self),
+            reference,
+            session_id,
+            changes,
+        })
+    }
+
+    /// Wait for this conversation's current terminal to release it, if held.
+    pub fn terminal_exit(&self, reference: SessionId) -> Option<impl Future<Output = ()> + use<>> {
+        lock(&self.terminals)
+            .get(&reference)
+            .cloned()
+            .map(CancellationToken::cancelled_owned)
     }
 
     /// A process whose descendants can be attributed to this session alone. A service shared by

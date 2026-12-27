@@ -7,13 +7,14 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::directory::{
     ConversationStatus, SessionActivity, SessionExchange, SessionListChatEntry, SessionListDamage,
     SessionListEntry, SessionListGroup, SessionListProjectEntry,
 };
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -40,13 +41,20 @@ pub(super) const OPENING_READ_PAGE_ROWS: usize = 500;
 
 type HistoryDamage = dyn Fn(&SessionId) -> Option<SessionListDamage> + Send + Sync;
 
+/// One observation of the independent owner and the saved binding it covers.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ConversationReading {
+    pub(super) status: Option<ConversationStatus>,
+    pub(super) terminal: Option<RuntimeBindingId>,
+}
+
 /// The list's two row reads, their SQL composed once with the condition under which a session
 /// reads as waiting on a plan's card.
 pub(super) struct ListRowSql {
     page: String,
     some: String,
     history_damage: Box<HistoryDamage>,
-    pub(super) conversations: Mutex<HashMap<SessionId, ConversationStatus>>,
+    pub(super) conversations: Mutex<HashMap<SessionId, ConversationReading>>,
 }
 
 impl ListRowSql {
@@ -146,7 +154,13 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
     let first_message_preview = optional_text_column(row, 5, FreeFormText::new)?;
     let state = text_column(row, 3, closed_word)?;
     let history_damage = (facts.history_damage)(&session_id).map(Box::new);
-    let conversation = lock(&facts.conversations).get(&session_id).copied();
+    let ConversationReading {
+        status: conversation,
+        terminal,
+    } = lock(&facts.conversations)
+        .get(&session_id)
+        .cloned()
+        .unwrap_or_default();
     let is_create_unfinished = row.get::<_, bool>("unfinished")?.then(True::default);
     let activity = text_column(row, 13, closed_word)?;
     let pinned_at = optional_text_column(row, 7, WireInstant::try_from)?;
@@ -227,6 +241,16 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
                             }),
                         };
                     Some(SessionListEntry::Project(SessionListProjectEntry {
+                        terminal_binding_id: terminal.filter(|_| {
+                            state == SessionState::Active
+                                && history_damage.is_none()
+                                && is_create_unfinished.is_none()
+                                && workflow_definition_id.is_none()
+                                && !matches!(
+                                    activity,
+                                    SessionActivity::Running | SessionActivity::Waiting
+                                )
+                        }),
                         place,
                         workflow_definition_id,
                         session_id,
