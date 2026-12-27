@@ -161,7 +161,8 @@ pub struct SearchIndexOptions {
 /// One session's matching log rows, for the find box.
 #[derive(Clone, Debug)]
 pub struct SessionFind {
-    /// The session's matching `Event` rows' keys, newest (highest key) first.
+    /// The session's matching `Event` rows' keys, highest key first. Restored events
+    /// can have newer keys than later events in their session.
     pub row_keys: Vec<u64>,
     /// Each row's match count, in `row_keys` order, counted as `mark_matches` marks the row.
     pub match_counts: Vec<u32>,

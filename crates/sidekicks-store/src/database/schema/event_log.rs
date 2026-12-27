@@ -89,6 +89,8 @@ CREATE TABLE {SESSION_EVENTS_TABLE} (
 -- A session's events of one type in log order, so a read of given types after a position seeks
 -- past it and stops at its limit.
 CREATE INDEX {SESSION_EVENTS_TYPE_INDEX} ON {SESSION_EVENTS_TABLE}(session_id, type, sequence);
+-- Search checks for copied history before using rowid order as log order.
+CREATE INDEX idx_session_events_historical ON {SESSION_EVENTS_TABLE}(session_id) WHERE historical = 1;
 -- The sessions that skipped a damaged range, few or none, so a read over many sessions' rows
 -- probes the skipped ranges of those sessions alone.
 CREATE INDEX idx_session_events_skipped ON {SESSION_EVENTS_TABLE}(session_id)

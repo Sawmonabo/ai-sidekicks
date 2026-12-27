@@ -48,7 +48,7 @@ use crate::search::cursor::{
     search_cursor_unresolvable,
 };
 use crate::search::hits::{HitLine, HitLineReader, matching_keys};
-use crate::search::index::columns::{index_key_of, index_row_kind_of};
+use crate::search::index::columns::index_key_of;
 use crate::search::index::rows::IndexRowReader;
 use crate::search::page::{PageCandidate, PageHit, SearchPage, assemble_search_page};
 use crate::search::query::{ParsedSearchQuery, parse_session_search_query};
@@ -435,11 +435,7 @@ impl SessionCandidates<'_> {
             let read_bound = session_read_bound(|_| damaged_from, &session.session_id, None);
             if damaged_from.is_some() {
                 let rows = IndexRowReader::new(self.reader, None).before(read_bound);
-                let highest_key = rows.highest_key_before(&session.session_id, read_bound)?;
-                hit_keys.retain(|&hit_key| {
-                    index_row_kind_of(hit_key) != IndexRowKind::Event
-                        || highest_key.is_some_and(|highest_key| hit_key <= highest_key)
-                });
+                rows.limit_event_keys(&session.session_id, &mut hit_keys, None, None)?;
                 // A snippet highlights the first matching phrase. A cut row may have lost
                 // a different phrase that the held index required for this hit.
                 if let Some(query) = &self.query.search_query

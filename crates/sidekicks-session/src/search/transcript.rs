@@ -151,23 +151,13 @@ fn answer(
         &search_query,
         &mut row_keys,
     )?;
-    // The first place, highest key first, whose row sits before `sequence`.
-    let place_before = |sequence: Option<i64>| -> rusqlite::Result<usize> {
-        let Some(sequence) = sequence else {
-            return Ok(0);
-        };
-        let highest_key = rows.highest_key_before(&request.session_id, sequence)?;
-        Ok(highest_key.map_or(row_keys.len(), |highest_key| {
-            row_keys.partition_point(|&key| key > highest_key)
-        }))
-    };
-    let first = place_before(damaged_from_sequence)?.max(place_before(before_sequence)?);
-    // The cursor codec bounds sequences to the safe integer range, leaving room for this offset.
-    let end = match after_sequence {
-        Some(after) => place_before(Some(after + 1))?.max(first),
-        None => row_keys.len(),
-    };
-    let keys = &mut row_keys[first..end];
+    rows.limit_event_keys(
+        &request.session_id,
+        &mut row_keys,
+        before_sequence,
+        after_sequence,
+    )?;
+    let keys = row_keys.as_mut_slice();
     let match_count = SafeInt::new(u64::try_from(keys.len()).expect("a row count fits u64"))
         .expect("at most one match per session event, whose sequence fits a safe integer");
     if request.order == TranscriptSearchOrder::OldestFirst {
@@ -292,9 +282,7 @@ fn terminal_page(
     })
 }
 
-// The session's hits, highest key first, and each one's match count, without a key whose rowid a
-// later row may have taken since the index last matched the database: that row can be another
-// session's, and its position would start the next page in another session's log.
+// Check the held index against the database before ordering by session sequence.
 fn held_matches(
     reader: &Connection,
     index: &SearchIndex,

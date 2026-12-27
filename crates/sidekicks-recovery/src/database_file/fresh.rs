@@ -14,6 +14,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_store::database::schema::DatabaseSchema;
@@ -259,8 +260,11 @@ async fn take_richer_sessions_from_backup(
 // one would also delete its pending delivery. Only new or differing rows are copied.
 fn take_richer_sessions_sql() -> String {
     let columns = STORED_EVENT_COLUMNS.join(", ");
-    let matches = STORED_EVENT_COLUMNS
+    let results = SessionEventType::WorkflowResultsPosted.as_str();
+    let same_envelope = STORED_EVENT_COLUMNS
         .iter()
+        .copied()
+        .filter(|column| *column != "payload")
         .map(|column| format!("stored.{column} IS saved.{column}"))
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -278,11 +282,24 @@ DELETE FROM main.session_snapshots
   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
 DELETE FROM main.recovery_checkpoints
   WHERE session_id IN (SELECT session_id FROM temp.richer_sessions);
+-- Repair a still-pending original in place. Deleting it would cascade to its note and
+-- lose its delivery order. The backup alone never establishes a pending delivery.
+UPDATE main.session_events AS stored SET payload = saved.payload
+  FROM backup.session_events AS saved
+ WHERE stored.session_id IN (SELECT session_id FROM temp.richer_sessions)
+   AND stored.type = '{results}' AND stored.causation_id IS NULL
+   AND stored.historical = 0 AND saved.historical = 0
+   AND NOT json_valid(stored.payload) AND json_valid(saved.payload)
+   AND {same_envelope}
+   AND EXISTS (
+     SELECT 1 FROM main.session_delivery_notes AS pending
+      WHERE pending.workflow_event_id = stored.id AND pending.session_id = stored.session_id);
 DELETE FROM main.session_events AS stored
   WHERE stored.session_id IN (SELECT session_id FROM temp.richer_sessions)
     AND NOT EXISTS (
       SELECT 1 FROM backup.session_events saved
-       WHERE {matches} AND stored.historical = saved.historical);
+       WHERE {same_envelope} AND stored.payload IS saved.payload
+         AND stored.historical = saved.historical);
 DELETE FROM main.session_delivery_notes
   WHERE workflow_event_id IS NOT NULL
     AND session_id IN (SELECT session_id FROM temp.richer_sessions)

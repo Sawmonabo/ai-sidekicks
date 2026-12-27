@@ -15,7 +15,7 @@ use crate::index::tokenizer::{EDGE_PLACES, TextToken, tokenize, tokenize_with_pl
 use crate::index::version::IndexVersion;
 use crate::index::{MatchRange, SearchQuery, SessionFind};
 
-/// The session's live `event` rows matching every phrase, newest first, each once with the number
+/// The session's live `event` rows matching every phrase, highest key first, each once with the number
 /// of tokens `mark_matches` marks in it, a row longer than a page counted over its whole text.
 /// Fails when Tantivy fails a read.
 pub(crate) fn find_in_session(

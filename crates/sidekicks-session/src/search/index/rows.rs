@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use rusqlite::{Connection, Row, named_params};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
@@ -25,6 +25,7 @@ use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{IndexRowKind, IndexRowTag};
 use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
+use sidekicks_store::database::statement::json_list_value;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, unsigned_integer_column, wrong_type_failure,
 };
@@ -41,6 +42,7 @@ use crate::search::index::columns::{
 use crate::transcript::tool::{self, Display};
 
 mod pages;
+mod window;
 
 /// The event types searched inside a conversation, including the ones omitted across sessions.
 pub(crate) static INDEXED_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -154,14 +156,6 @@ static CUT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
         is_row = row_condition_sql("event"),
     )
 });
-
-// The rowid of the session's newest log row before a position: one entry of the session's
-// sequence index. A deleted row's rowid can come back on a later row, but a new row is appended at
-// its session's next sequence with a rowid above every rowid then held, so within a session the
-// rows held keep rowid order and log order alike, and that row's rowid is the highest before it.
-const LAST_ROWID_BEFORE_SQL: &str = "
-  SELECT rowid FROM session_events WHERE session_id = ? AND sequence < ?
-   ORDER BY sequence DESC LIMIT 1";
 
 // The columns a row other than a tag holds none of.
 const NO_TAG_SQL: &str = "NULL AS tag_fold, NULL AS session_last_activity_at";
@@ -384,24 +378,6 @@ impl<'connection> IndexRowReader<'connection> {
         Ok(highest.unwrap_or(0))
     }
 
-    /// The highest key a log row of the session before `before_sequence` can have, so a log row's
-    /// key above it sits at or past that position; `None` when the session has no row before it.
-    /// Fails as SQLite refuses the read.
-    pub(crate) fn highest_key_before(
-        &self,
-        session_id: &SessionId,
-        before_sequence: i64,
-    ) -> rusqlite::Result<Option<u64>> {
-        let rowid = self
-            .reader
-            .prepare_cached(LAST_ROWID_BEFORE_SQL)?
-            .query_row((session_id.text().as_str(), before_sequence), |row| {
-                unsigned_integer_column(row, 0)
-            })
-            .optional()?;
-        Ok(rowid.map(|rowid| index_key_of(rowid, IndexRowKind::Event)))
-    }
-
     /// The rows at these keys as the database holds them now, each whole or damaged, by key. A key
     /// whose row is gone, or no longer holds text, has none.
     pub(crate) fn read_rows(
@@ -422,8 +398,7 @@ impl<'connection> IndexRowReader<'connection> {
         }
         let mut rows = HashMap::new();
         for (kind, rowids) in rowids_by_kind {
-            let rowids = serde_json::to_string(&rowids)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let rowids = json_list_value(&rowids);
             let mut statement = self
                 .reader
                 .prepare_cached(&row_sql(kind, RowChoice::Keys))?;
