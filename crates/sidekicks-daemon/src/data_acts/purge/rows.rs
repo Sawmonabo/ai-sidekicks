@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_artifact::payload_store::{ContentHash, NotAContentHash};
+use sidekicks_artifact::publish::workflow::detach_kept_values_statement;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plan::{PlanHandOffFailedPayload, PlanHandOffStep};
 use sidekicks_contracts::repo::mount::WorkspaceState;
@@ -718,6 +719,7 @@ pub(super) fn session_deletion_statements(
         ]),
         expected_row_count: None,
     });
+    statements.push(detach_kept_values_statement(session_id));
     statements.extend(workflow_run_deletion_statements(workflow_run_ids));
     statements.extend(
         RUN_KEYED_DELETES

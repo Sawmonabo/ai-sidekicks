@@ -6,11 +6,13 @@ Each chat write creates a new manifest for the same `(repo_mount_id, workspace_p
 
 A PDF preview has its own PNG payload and manifest. The daemon commits both pairs together and publishes one event for the PDF. A preview belongs to the same session as its PDF and follows that version through copying, rehoming and deletion. Exports and attachment resolution exclude generated pages. Each payload is reclaimed only when its last reference is gone. If drawing fails the PDF keeps its original bytes and has no preview row.
 
+When a session is purged, each large value a workflow still keeps retains its own manifest and payload reference. The purge removes the session ID after matching the manifest and producing run to the kept value. Only the workflow engine can read this detached payload. Replacing or clearing the value or deleting the workflow releases it.
+
 ```sql
 -- Owner: Plan-011
 CREATE TABLE artifact_manifests (
   id                 TEXT PRIMARY KEY,             -- UUIDv7, minted by the daemon
-  session_id         TEXT NOT NULL,
+  session_id         TEXT,                         -- NULL only for detached kept values
   run_id             TEXT,
   -- The device the request that made it came from; NULL for an artifact the daemon produced.
   created_by         TEXT,
@@ -35,6 +37,17 @@ CREATE TABLE artifact_manifests (
   first_page_of      TEXT REFERENCES artifact_manifests(id),
   page_count         INTEGER CHECK(page_count >= 1), -- the PDF's, set with first_page_of
   created_at         TEXT NOT NULL,                -- RFC 3339 UTC, ms precision
+  CHECK (session_id IS NOT NULL OR (
+    artifact_type = 'workflowOutput' AND created_by IS NULL
+    AND json_type(metadata, '$.workflowStep') = 'object'
+    AND run_id IS NULL AND client_idempotency_key IS NULL
+    AND workspace_path IS NULL AND plan_id IS NULL AND first_page_of IS NULL
+    AND json_extract(metadata, '$.itemCount') IS 1
+    AND json_extract(metadata, '$.saved') IS NULL
+    AND json_type(metadata, '$.workflowRunId') IS 'text'
+    AND json_extract(metadata, '$.workflowRunId')
+        IS json_extract(metadata, '$.workflowStep.workflowRunId')
+  ) IS TRUE),
   CHECK ((workspace_path IS NULL) = (repo_mount_id IS NULL)),
   CHECK ((first_page_of IS NULL) = (page_count IS NULL))
 ) STRICT;

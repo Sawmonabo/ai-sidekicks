@@ -35,11 +35,26 @@ use crate::manifest_write::published_manifest_write;
 use crate::payload_store::ContentHash;
 use crate::read::read_step_attachment;
 use crate::refusals::ArtifactError;
+use crate::schema::{kept_manifest_sql, step_manifest_sql};
 use crate::validation::MANIFEST_FILE_NAME_SQL;
 
-// A client may also publish workflowOutput. Only the daemon's own step manifests belong here.
-const STEP_MANIFEST: &str = "artifact_type = @kind AND created_by IS NULL
-    AND json_type(metadata, '$.workflowStep') = 'object'";
+/// Detach the exact artifacts a workflow still keeps in the transaction that purges their
+/// session. The producing run may already be gone. Their references keep the bytes alive.
+pub fn detach_kept_values_statement(session: SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Owned(format!(
+            "UPDATE artifact_manifests SET session_id = NULL
+             WHERE session_id = @session AND {} AND EXISTS (
+                 SELECT 1 FROM workflow_node_state AS kept
+                 WHERE kept.artifact_id = artifact_manifests.id AND kept.node_id = ''
+                   AND kept.kept_by_run_id = json_extract(artifact_manifests.metadata,
+                                                          '$.workflowRunId'))",
+            kept_manifest_sql()
+        )),
+        bindings: StatementBindings::Named(vec![text_binding("@session", session.text().as_str())]),
+        expected_row_count: None,
+    }
+}
 
 static SAVED_OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -264,21 +279,26 @@ impl StepPayloadArtifacts for WorkflowPayloads {
     ) -> BoxFuture<'call, Result<Vec<u8>, PortError>> {
         let artifact_id = *artifact_id;
         Box::pin(async move {
-            let (hash, size) = self.publisher.reads.read(ReadLength::Short, move |connection| {
-                let sql = format!(
-                    "SELECT content_hash, size_bytes FROM artifact_manifests WHERE id = @id AND {STEP_MANIFEST}"
-                );
-                Ok::<_, ArtifactError>(connection.prepare_cached(&sql)?.query_row(
-                    rusqlite::named_params! {
-                        "@id": artifact_id.text().as_str(),
-                        "@kind": <&'static str>::from(ArtifactType::WorkflowOutput),
-                    },
-                    |row| Ok((
-                        text_column(row, 0, ContentHash::from_stored)?,
-                        unsigned_integer_column(row, 1)?,
-                    )),
-                )?)
-            }).await?;
+            let (hash, size) = self
+                .publisher
+                .reads
+                .read(ReadLength::Short, move |connection| {
+                    let sql = format!(
+                        "SELECT content_hash, size_bytes FROM artifact_manifests
+                     WHERE id = ?1 AND {}",
+                        step_manifest_sql()
+                    );
+                    Ok::<_, ArtifactError>(connection.prepare_cached(&sql)?.query_row(
+                        [artifact_id.text().as_str()],
+                        |row| {
+                            Ok((
+                                text_column(row, 0, ContentHash::from_stored)?,
+                                unsigned_integer_column(row, 1)?,
+                            ))
+                        },
+                    )?)
+                })
+                .await?;
             Ok(self
                 .publisher
                 .pipeline
@@ -363,17 +383,14 @@ impl RunPayloadCleanup for WorkflowPayloads {
 // Step payloads and tab snapshots are always JSON, with no preview pages.
 fn remove_step_payloads(
     condition: &str,
-    mut bindings: Vec<(Cow<'static, str>, rusqlite::types::Value)>,
+    bindings: Vec<(Cow<'static, str>, rusqlite::types::Value)>,
 ) -> Vec<WriteStatement> {
     let selection = format!(
-        "{STEP_MANIFEST} AND {condition}
+        "{} AND {condition}
            AND NOT EXISTS (SELECT 1 FROM workflow_node_state AS kept
-                           WHERE kept.artifact_id = artifact_manifests.id)"
+                           WHERE kept.artifact_id = artifact_manifests.id)",
+        step_manifest_sql()
     );
-    bindings.push(text_binding(
-        "@kind",
-        <&'static str>::from(ArtifactType::WorkflowOutput),
-    ));
     let bindings = StatementBindings::Named(bindings);
     [
         format!(

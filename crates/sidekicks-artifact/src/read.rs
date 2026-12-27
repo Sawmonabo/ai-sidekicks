@@ -78,7 +78,7 @@ fn version_sql(predicate: &str) -> String {
        manifests.session_id
   FROM artifact_manifests AS manifests
   JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id AND {PAYLOAD_MATCH}
-  WHERE {predicate}"
+  WHERE manifests.session_id IS NOT NULL AND {predicate}"
     )
 }
 

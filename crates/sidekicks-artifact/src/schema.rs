@@ -9,6 +9,29 @@ use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
 
+/// Only daemon-created step payloads can be read or removed through the workflow engine.
+pub(crate) fn step_manifest_sql() -> String {
+    format!(
+        "artifact_type = '{}' AND created_by IS NULL
+         AND json_type(metadata, '$.workflowStep') = 'object'",
+        <&'static str>::from(ArtifactType::WorkflowOutput)
+    )
+}
+
+/// A kept value has a dedicated one-item payload, never a client file, plan or saved output.
+pub(crate) fn kept_manifest_sql() -> String {
+    format!(
+        "{} AND run_id IS NULL AND client_idempotency_key IS NULL
+         AND workspace_path IS NULL AND plan_id IS NULL AND first_page_of IS NULL
+         AND json_extract(metadata, '$.itemCount') IS 1
+         AND json_extract(metadata, '$.saved') IS NULL
+         AND json_type(metadata, '$.workflowRunId') IS 'text'
+         AND json_extract(metadata, '$.workflowRunId')
+             IS json_extract(metadata, '$.workflowStep.workflowRunId')",
+        step_manifest_sql()
+    )
+}
+
 /// The statements the artifact services read through the shared read pool: the owner check's two,
 /// a client publish's lookup by its key, an attachment's payload read and a manifest's file name,
 /// the list's two, a read's five, the chat versions' read of a path's newest hash and their two
@@ -25,12 +48,13 @@ pub(crate) fn schema_parts() -> SchemaParts {
 
 fn artifact_schema_sql() -> String {
     let artifact_types = sql_list_of_every::<ArtifactType>();
+    let kept_manifest = kept_manifest_sql();
     format!(
         "
--- One row per artifact, never changed in place.
+-- A purge detaches workflow values and transfers shared chat versions to a surviving holder.
 CREATE TABLE artifact_manifests (
   id                     TEXT PRIMARY KEY,         -- UUIDv7, minted by the daemon
-  session_id             TEXT NOT NULL,
+  session_id             TEXT,                     -- NULL only for detached kept values
   run_id                 TEXT,
   -- The device the request that made it came from; NULL for an artifact the daemon produced.
   created_by             TEXT,
@@ -53,6 +77,7 @@ CREATE TABLE artifact_manifests (
   first_page_of          TEXT REFERENCES artifact_manifests(id),
   page_count             INTEGER CHECK(page_count >= 1), -- the PDF's, set with first_page_of
   created_at             TEXT NOT NULL,            -- RFC 3339 UTC, ms precision
+  CHECK (session_id IS NOT NULL OR ({kept_manifest}) IS TRUE),
   CHECK ((workspace_path IS NULL) = (repo_mount_id IS NULL)),
   CHECK ((first_page_of IS NULL) = (page_count IS NULL))
 ) STRICT;
