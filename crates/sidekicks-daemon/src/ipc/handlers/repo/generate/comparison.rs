@@ -18,7 +18,7 @@ use sidekicks_workspace::git::process::{GitCall, GitRunner, background_read};
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
 
 use super::super::diff::ProjectOwner;
-use super::{Form, Generate, failed};
+use super::{Form, Generate, UNREAD_TOO_LARGE, failed};
 
 /// The exact input of the generation passes. Unread paths stay out of the prompt.
 pub(super) struct Comparison {
@@ -26,7 +26,15 @@ pub(super) struct Comparison {
     pub(super) context: String,
     pub(super) committed: Option<Catalog<String>>,
     pub(super) working: Catalog<String>,
-    pub(super) unread_paths: Vec<FilesystemPath>,
+    pub(super) unread: Unread,
+}
+
+/// Growth of the reply's empty array, including JSON escaping and separators
+/// across both selections. Only these paths travel with the generated text.
+#[derive(Default)]
+pub(super) struct Unread {
+    pub(super) paths: Vec<FilesystemPath>,
+    pub(super) growth: usize,
 }
 
 impl Generate {
@@ -54,8 +62,8 @@ impl Generate {
         let changes = stream_changes(project.git, place, root, None)
             .await
             .map_err(comparison_error)?;
-        let mut unread_paths = Vec::new();
-        let working = select(project.git, changes.files, &mut unread_paths).await?;
+        let mut unread = Unread::default();
+        let working = select(project.git, changes.files, &mut unread).await?;
         let mut context = format!("Branch: {}\n", changes.base);
         let (form, committed) = if let Some(base) = base {
             let head = changes
@@ -69,7 +77,7 @@ impl Generate {
                 .proposed_changes(base, head)
                 .await
                 .map_err(comparison_error)?;
-            let files = select(project.git, committed, &mut unread_paths).await?;
+            let files = select(project.git, committed, &mut unread).await?;
             writeln!(context, "Target branch: {}", base.as_str()).expect("writing to a string");
             (Form::ChangeRequest(host.kind()), Some(files))
         } else {
@@ -104,7 +112,7 @@ impl Generate {
                 context,
                 committed,
                 working,
-                unread_paths,
+                unread,
             },
             owner,
         ))
@@ -116,10 +124,9 @@ impl Generate {
 async fn select(
     git: &GitRunner,
     mut files: FileStream,
-    unread_paths: &mut Vec<FilesystemPath>,
+    unread: &mut Unread,
 ) -> Result<Catalog<String>, HandlerError> {
     let mut rows = CatalogWriter::new(git).await.map_err(comparison_error)?;
-    let mut unread_bytes = json_utf8_byte_length(unread_paths).map_err(comparison_error)?;
     loop {
         let batch = files.next_batch().await.map_err(comparison_error)?;
         if batch.is_empty() {
@@ -128,14 +135,15 @@ async fn select(
         }
         for file in batch {
             if file.is_unreadable() {
-                // Unlike the patches, the unread list must travel in a single reply.
+                // Keep accumulation bounded. The handler checks the exact reply
+                // and its envelope before asking the provider for anything.
                 let path = FilesystemPath::new(file.path).map_err(comparison_error)?;
-                unread_bytes += usize::from(!unread_paths.is_empty())
+                unread.growth += usize::from(!unread.paths.is_empty())
                     + json_utf8_byte_length(&path).map_err(comparison_error)?;
-                if unread_bytes > MAX_MESSAGE_BYTES {
-                    return Err(failed("The list of unread files cannot fit in one reply.").into());
+                if unread.growth > MAX_MESSAGE_BYTES {
+                    return Err(failed(UNREAD_TOO_LARGE).into());
                 }
-                unread_paths.push(path);
+                unread.paths.push(path);
             } else {
                 rows.push(&file.path, CatalogLink::Patch(&file.patch))
                     .await

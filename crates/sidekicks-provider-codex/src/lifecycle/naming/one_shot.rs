@@ -26,9 +26,10 @@ use super::{
     REASONING_EFFORT_KEY, ReadFolder, choose_title_model, internal, list_mcp_server_names,
     lockdown, read_title, run_on_service, title_schema,
 };
-use crate::exec_turn::{ExecTurnEnd, read_exec_turn};
+use crate::exec_turn::ExecTurnEnd;
+use crate::service::command::child::ScratchFolder;
 use crate::service::command::{
-    CODEX_COMMAND_MAX_OUTPUT_BYTES, CodexCommandError, CommandHome, run_codex_command,
+    CODEX_COMMAND_MAX_OUTPUT_BYTES, CodexCommandError, CommandHome, run_codex_pass,
 };
 use crate::service::home::CodexHomeKind;
 use crate::service::supervisor::CodexService;
@@ -47,11 +48,13 @@ const ANSWER_FILE_NAME: &str = "answer.json";
 /// model it ran on, `None` for the home's default, what came of the command, and its export.
 struct PassExec {
     /// The pass's own folder, dropped once its spend is filed and its answer read.
-    folder: ReadFolder,
+    folder: ScratchFolder,
     /// The model the pass set, `None` for the home's default.
     model: Option<String>,
-    /// What the command printed, or why it failed.
-    ran: Result<String, CodexCommandError>,
+    /// Whether the command finished successfully.
+    ran: Result<(), CodexCommandError>,
+    /// The complete turn record, including one printed during cancellation.
+    turn: Option<ExecTurnEnd>,
     /// Its export to the daemon, `None` for a pass that exports nowhere.
     export: Option<CodexExecExport>,
 }
@@ -281,23 +284,25 @@ async fn answer_in_one_shot(
     )
     .await?;
     let Some(PassExec {
-        folder,
+        mut folder,
         model,
         ran,
+        turn,
         export,
     }) = executed
     else {
         return Ok(None);
     };
-    // A clean exit flushed every record that reached the daemon, so with none collected the
-    // printed counts are the only source and count nothing twice.
+    // The driver owns the folder and usage through teardown even after cancellation.
+    // Fall back to a complete printed record only if no export reached the daemon.
+    let folder = folder.folder();
     let exported = export.as_ref().map_or_default(CodexExecExport::take);
     if !exported.is_empty() {
         for response in exported {
             filing.file(response.meter(), service, folder.path()).await;
         }
-    } else if let Ok(printed) = &ran {
-        match read_exec_turn(printed) {
+    } else {
+        match turn {
             // No event states the tier, so the row is at the standard one; zero counts meter
             // nothing.
             Some(ExecTurnEnd::Completed { thread_id, counts }) => {
@@ -310,6 +315,15 @@ async fn answer_in_one_shot(
             Some(ExecTurnEnd::Failed) | None => {}
         }
     }
+    if cancel.is_cancelled() {
+        if let Err(CodexCommandError::End(error)) = &ran {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "a canceled Codex pass could not be stopped cleanly"
+            );
+        }
+        return Ok(None);
+    }
     if let Err(error) = ran {
         if matches!(purpose, Purpose::Generate(_)) {
             let timed_out = matches!(error, CodexCommandError::DeadlinePassed { .. });
@@ -321,11 +335,8 @@ async fn answer_in_one_shot(
         );
         return Ok(None);
     }
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
     // The answer is read from its file, since the pass prints more than the answer.
-    match read_answer(&folder).await {
+    match read_answer(folder).await {
         Ok(answer) => Ok(Some(GenerationReply::Answer(answer))),
         Err(error) if matches!(purpose, Purpose::Generate(_)) => Err(CodexError::Transport {
             detail: "Codex did not write its answer.".to_owned(),
@@ -342,8 +353,8 @@ async fn answer_in_one_shot(
 }
 
 // The one-shot pass's `codex exec` on `provider_account_id`, run to its end within `deadline`;
-// `None` with nothing launched once it passed or `cancel` fired first. Once launched, a cancel no
-// longer reaches it. Fails as `name_in_one_shot` fails.
+// `None` before dispatch if canceled or late. Once dispatched, stop and reap on cancellation
+// before returning the usage evidence. Fails as `name_in_one_shot` fails.
 async fn run_exec(
     service: &CodexService,
     prompt: &str,
@@ -370,23 +381,20 @@ async fn run_exec(
     native.launch.check = home.check;
     native.launch.cancel = Some(cancel.clone());
     // A diff may exceed the argument limit and must never appear on the command line.
-    let ran = run_codex_command(
+    let mut folder = ScratchFolder::new(folder);
+    let (ran, turn) = run_codex_pass(
         &service.dependencies().spawner,
         native.launch,
         deadline,
-        Some(prompt.as_bytes().to_vec()),
+        &mut folder,
+        prompt.as_bytes().to_vec(),
     )
     .await;
-    if let Err(CodexCommandError::Start(error)) = &ran
-        && error.kind() == std::io::ErrorKind::Interrupted
-        && cancel.is_cancelled()
-    {
-        return Ok(None);
-    }
     Ok(Some(PassExec {
         folder,
         model,
         ran,
+        turn,
         export,
     }))
 }

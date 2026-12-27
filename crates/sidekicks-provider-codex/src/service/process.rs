@@ -314,7 +314,8 @@ impl CodexProcessLaunch {
     }
 }
 
-async fn cancelled_by(signal: Option<&CancellationToken>) {
+/// Wait for a launch's cancellation, remaining pending when none was supplied.
+pub(super) async fn cancelled_by(signal: Option<&CancellationToken>) {
     match signal {
         Some(signal) => signal.cancelled().await,
         None => std::future::pending().await,

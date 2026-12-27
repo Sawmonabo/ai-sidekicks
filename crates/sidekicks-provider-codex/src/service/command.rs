@@ -27,7 +27,9 @@ use tokio_util::sync::CancellationToken;
 use self::child::{CodexChildStart, ScratchFolder, start_codex_child_tree, stop_codex_child_tree};
 use crate::exec_turn::{ExecTurnEnd, read_exec_turn};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_folders};
-use crate::service::process::{CodexProcessLaunch, LaunchFolders, ServiceLaunchCheck};
+use crate::service::process::{
+    CodexProcessLaunch, LaunchFolders, ServiceLaunchCheck, cancelled_by,
+};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexProgramResolver, CodexService, CodexServiceDependencies};
@@ -155,6 +157,7 @@ pub(crate) async fn run_codex_command(
 enum NativeInput<'a> {
     Command(Option<Vec<u8>>),
     Window(&'a mut ScratchFolder, &'a WindowTurnReceipt),
+    Pass(&'a mut ScratchFolder, Vec<u8>),
 }
 
 /// A paid command's owner keeps its output through deadline and cancellation.
@@ -199,6 +202,31 @@ pub(crate) async fn run_codex_window_command(
     read_exit(read_child_exit(&status, None))
 }
 
+/// Run one native pass with the prompt on stdin. Preserve completed usage
+/// separately from a failure or cancellation, including output drained at stop.
+pub(crate) async fn run_codex_pass(
+    spawner: &Spawner,
+    launch: CodexProcessLaunch,
+    until: Instant,
+    folder: &mut ScratchFolder,
+    prompt: Vec<u8>,
+) -> (Result<(), CodexCommandError>, Option<ExecTurnEnd>) {
+    let mut output = CommandOutput::default();
+    let result = run_native_command(
+        spawner,
+        launch,
+        until,
+        NativeInput::Pass(folder, prompt),
+        &mut output,
+    )
+    .await;
+    let turn = output.turn();
+    let ran = result.and_then(|(status, stderr)| {
+        command_result(read_child_exit(&status, None), output.stdout, &stderr, true).map(drop)
+    });
+    (ran, turn)
+}
+
 async fn run_native_command(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
@@ -206,41 +234,41 @@ async fn run_native_command(
     input: NativeInput<'_>,
     output: &mut CommandOutput,
 ) -> Result<(ExitStatus, Vec<u8>), CodexCommandError> {
+    if launch.distribution.is_some() {
+        return Err(CodexCommandError::Start(io::ErrorKind::InvalidInput.into()));
+    }
     let deadline = until.saturating_duration_since(Instant::now());
-    let (started, input, mut folder) = match input {
-        NativeInput::Window(folder, receipt) => {
-            let started = folder
-                .start(
-                    spawner,
-                    launch,
-                    Stdio::piped(),
-                    until,
-                    Some(receipt.clone()),
-                )
-                .await;
-            (started, None, Some(folder))
-        }
-        NativeInput::Command(input) => {
-            let stdin = if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            };
-            let starting = start_codex_child_tree(
-                spawner,
-                launch,
-                stdin,
-                Stdio::piped(),
-                CodexChildStart::Until(until),
-            );
-            let started = timeout_at(until, starting).await.map_err(|elapsed| {
-                CodexCommandError::DeadlinePassed {
-                    deadline,
-                    elapsed: Box::new(elapsed),
-                }
-            })?;
-            (started, input, None)
-        }
+    let cancel = launch.cancel.clone();
+    let (input, paid) = match input {
+        NativeInput::Command(input) => (input, None),
+        NativeInput::Window(folder, receipt) => (None, Some((folder, Some(receipt.clone())))),
+        NativeInput::Pass(folder, prompt) => (Some(prompt), Some((folder, None))),
+    };
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let (started, mut folder) = if let Some((folder, window)) = paid {
+        let started = folder
+            .start(spawner, launch, stdin, Stdio::piped(), until, window)
+            .await;
+        (started, Some(folder))
+    } else {
+        let starting = start_codex_child_tree(
+            spawner,
+            launch,
+            stdin,
+            Stdio::piped(),
+            CodexChildStart::Until(until),
+        );
+        let started = timeout_at(until, starting).await.map_err(|elapsed| {
+            CodexCommandError::DeadlinePassed {
+                deadline,
+                elapsed: Box::new(elapsed),
+            }
+        })?;
+        (started, None)
     };
     let mut child = started.map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= until {
@@ -252,10 +280,14 @@ async fn run_native_command(
             CodexCommandError::Start(error)
         }
     })?;
-    // A spawn can return after the deadline. Never poll the input writer for a late child.
+    // A spawn can return after cancellation or the deadline. Check both before
+    // polling the input writer and while waiting for the child to finish.
     let mut pipe = folder.as_ref().and_then(|_| child.take_stdout());
     let result = tokio::select! {
         biased;
+        () = cancelled_by(cancel.as_ref()) => {
+            Err(CodexCommandError::Wait(io::ErrorKind::Interrupted.into()))
+        }
         () = tokio::time::sleep_until(until) => Err(CodexCommandError::DeadlinePassed {
             deadline,
             elapsed: Box::new(io::Error::from(io::ErrorKind::TimedOut)),
@@ -283,7 +315,7 @@ async fn run_native_command(
                 .end_tree_with_status()
                 .await
                 .map_err(CodexCommandError::End)?;
-            folder.expect("a window command owns its folder").reaped();
+            folder.expect("a paid command owns its folder").reaped();
             return Ok((status, stderr));
         }
         Err(error) => error,
@@ -302,7 +334,7 @@ async fn run_native_command(
     {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
-            "Codex's window turn output could not be drained"
+            "Codex's turn output could not be drained"
         );
     }
     stopped.map_err(CodexCommandError::End)?;

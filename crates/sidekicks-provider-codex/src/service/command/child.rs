@@ -9,9 +9,9 @@ use sidekicks_platforms::{ChildTree, Spawner, is_native_spawn_refusal};
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::account::WindowTurnReceipt;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
-use crate::service::process::CodexProcessLaunch;
+use crate::service::process::{CodexProcessLaunch, cancelled_by};
 
 /// Keep a private read folder until the native tree is reaped or the native
 /// spawn is known to have failed. A guest uses its own guest-side receipt.
@@ -50,6 +50,7 @@ impl ScratchFolder {
         &mut self,
         spawner: &Spawner,
         launch: CodexProcessLaunch,
+        stdin: Stdio,
         stdout: Stdio,
         deadline: Instant,
         window: Option<WindowTurnReceipt>,
@@ -58,10 +59,11 @@ impl ScratchFolder {
         let receipt = self.native_dispatch.insert(receipt);
         let mut refused = false;
         let result = {
+            let cancel = launch.cancel.clone();
             let starting = start_codex_child_tree(
                 spawner,
                 launch,
-                Stdio::null(),
+                stdin,
                 stdout,
                 CodexChildStart::Tracked {
                     dispatch,
@@ -71,13 +73,20 @@ impl ScratchFolder {
                 },
             );
             tokio::pin!(starting);
-            match timeout_at(deadline, &mut starting).await {
+            let result = tokio::select! {
+                biased;
+                () = cancelled_by(cancel.as_ref()) => Err(io::ErrorKind::Interrupted),
+                () = sleep_until(deadline) => Err(io::ErrorKind::TimedOut),
+                result = &mut starting => Ok(result),
+            };
+            match result {
                 Ok(result) => result,
-                Err(_elapsed) => {
+                Err(reason) => {
                     receipt.close();
                     if receipt.is_empty() {
-                        return Err(io::ErrorKind::TimedOut.into());
+                        return Err(reason.into());
                     }
+                    // A dispatched child must return to its owner for stop and reap.
                     starting.await
                 }
             }
@@ -167,7 +176,7 @@ pub(super) async fn start_codex_child_tree(
                 if receiver.try_recv().is_err() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                // A dispatched generation still owns its usage and bounded cleanup.
+                // A dispatched command still belongs to the waiting caller.
             }
         }
     }

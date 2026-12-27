@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::git::hosting::GitHostKind;
 use sidekicks_contracts::git::local::{
@@ -12,9 +13,11 @@ use sidekicks_contracts::git::local::{
 };
 use sidekicks_contracts::git::methods::{GitChangeRequestTextGenerate, GitCommitMessageGenerate};
 use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::jsonrpc::byte_length::fits_response;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::draft::ProviderRefusedReason;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -31,6 +34,8 @@ use crate::ipc::handlers::driver::DriverMethodSources;
 mod comparison;
 mod model;
 mod passes;
+
+const UNREAD_TOO_LARGE: &str = "The list of unread files cannot fit in one reply.";
 
 struct Generate {
     review: Arc<Review>,
@@ -64,46 +69,64 @@ pub(crate) fn register(
     builder.register::<GitCommitMessageGenerate, _>(move |request, context: HandlerContext| {
         let service = Arc::clone(&commit);
         async move {
-            let result = service
-                .write(request.session_id, None, context.cancellation)
-                .await?;
-            Ok(GitCommitMessageGenerateResponse {
-                subject: result.answer.title,
-                body: result.answer.description,
-                unread_paths: result.unread_paths,
-            })
+            service
+                .write(request.session_id, None, context.cancellation, |result| {
+                    GitCommitMessageGenerateResponse {
+                        subject: result.answer.title,
+                        body: result.answer.description,
+                        unread_paths: result.unread_paths,
+                    }
+                })
+                .await
         }
         .boxed()
     })?;
     builder.register::<GitChangeRequestTextGenerate, _>(move |request, context: HandlerContext| {
         let service = Arc::clone(&generate);
         async move {
-            let result = service
-                .write(request.session_id, Some(request.base), context.cancellation)
-                .await?;
-            Ok(GitChangeRequestTextGenerateResponse {
-                title: result.answer.title,
-                description: result.answer.description,
-                unread_paths: result.unread_paths,
-            })
+            service
+                .write(
+                    request.session_id,
+                    Some(request.base),
+                    context.cancellation,
+                    |result| GitChangeRequestTextGenerateResponse {
+                        title: result.answer.title,
+                        description: result.answer.description,
+                        unread_paths: result.unread_paths,
+                    },
+                )
+                .await
         }
         .boxed()
     })
 }
 
 impl Generate {
-    async fn write(
+    async fn write<T: Serialize>(
         &self,
         session_id: SessionId,
         base: Option<GitRefName>,
         cancel: CancellationToken,
-    ) -> Result<passes::Generated, HandlerError> {
+        reply: fn(passes::Generated) -> T,
+    ) -> Result<T, HandlerError> {
         let stop = cancel.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
         let prepare = async {
             let choice = self.settings.read().await?.settings.commit_text_model;
             let (folder, lead, account) = self.snapshot(session_id, choice.as_ref()).await?;
             let (changes, owner) = self.comparison(session_id, folder, base.as_ref()).await?;
+            // Both answers are capped only by the message size. Before any paid
+            // pass, make sure the shortest valid answer fits with every unread path.
+            let shortest = reply(passes::Generated {
+                answer: passes::Answer {
+                    title: NonEmptyText::new("x".to_owned()).expect("one character"),
+                    description: String::new(),
+                },
+                unread_paths: Vec::new(),
+            });
+            if !fits_response(&shortest, changes.unread.growth) {
+                return Err(failed(UNREAD_TOO_LARGE).into());
+            }
             let held = self
                 .accounts
                 .hold_account_free(account.clone())
@@ -122,7 +145,13 @@ impl Generate {
         if stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        result
+        let response = reply(result?);
+        if !fits_response(&response, 0) {
+            return Err(
+                failed("The generated text and unread files cannot fit in one reply.").into(),
+            );
+        }
+        Ok(response)
     }
 }
 

@@ -58,7 +58,14 @@ impl CalibrationChild {
             ));
         }
         let mut child = run
-            .start(&dependencies.spawner, launch, Stdio::null(), deadline, None)
+            .start(
+                &dependencies.spawner,
+                launch,
+                Stdio::null(),
+                Stdio::null(),
+                deadline,
+                None,
+            )
             .await?;
         let error = child
             .take_stderr()

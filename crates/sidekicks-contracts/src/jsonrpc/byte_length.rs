@@ -166,7 +166,7 @@ pub fn fits_budget<T: Serialize>(value: &T, budget_bytes: usize) -> garde::Resul
 /// desktop's measurement and the actual JSON written by the service, whose number spellings
 /// can take more bytes. Leave room for later growth in fields that can change independently.
 /// Neither measurement materializes the reply.
-pub(crate) fn fits_response<T: Serialize>(result: &T, growth: usize) -> bool {
+pub fn fits_response<T: Serialize>(result: &T, growth: usize) -> bool {
     const RESULT_BYTES: usize = MAX_MESSAGE_BYTES
         - JSON_RPC_ID_MAX_BYTES
         - JSONRPC_VERSION.len()
