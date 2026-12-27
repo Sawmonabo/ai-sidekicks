@@ -121,10 +121,15 @@ impl WorkflowRunStarter {
         pins_mode: WorkflowRunMode,
         prospective: Option<SessionWorkingFolder>,
     ) -> Result<CheckedStart, WorkflowRunStartError> {
-        // Only a trigger's fire is judged here, as this machine's owner.
-        let judged_owner = match start.arrival {
+        // A tool already checked the pinned version under the calling run's
+        // posture. Never replace a lost grant with the machine owner's authority.
+        let judged_owner = match &start.arrival {
             WorkflowStartArrival::Trigger => Some(self.machines.read_owner().await?),
-            WorkflowStartArrival::Person | WorkflowStartArrival::Agent(_) => None,
+            WorkflowStartArrival::Person => None,
+            WorkflowStartArrival::Agent(cancel) => {
+                crate::agent_tools::admit(Some(cancel))?;
+                None
+            }
         };
         let workflow_version_id = start.workflow_version_id;
         let session_id = start.session_id;

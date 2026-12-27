@@ -310,7 +310,7 @@ impl PermissionCheck {
     ) -> Result<OpeningRequest, CallbackToolPortError> {
         let session = invocation.session_id;
         let caller = invocation.run_id;
-        let key = standing.bridge_request_key.clone();
+        let key = standing.native_request_key.clone();
         let digest = key
             .as_ref()
             .map(|_| invocation.bridge_digest(choice.saved()))

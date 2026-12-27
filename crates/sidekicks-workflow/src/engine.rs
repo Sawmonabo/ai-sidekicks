@@ -12,6 +12,7 @@ pub(crate) mod chain;
 pub(crate) mod children;
 mod commands;
 mod preview;
+pub(crate) use commands::RunReceipt;
 pub use commands::{SessionForWorkflow, WorkflowPlacement, WorkflowSession};
 pub(crate) mod controls;
 pub(crate) mod deadlines;

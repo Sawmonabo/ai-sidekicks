@@ -8,20 +8,27 @@ use futures::future::BoxFuture;
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::{AgentId, ToolName};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::project::{ProjectId, ProjectName, ProjectState};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::{WorkflowDocument, WorkflowVersionId};
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDocument, WorkflowNodeId, WorkflowVersionId,
+};
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_contracts::workflow::run::control::{
-    WorkflowRunCancelRequest, WorkflowRunResumeRequest, WorkflowRunResumeStatus,
-    WorkflowRunResumeVersionRepin,
+    WorkflowNodeExecute, WorkflowNodeExecuteResponse, WorkflowRunCancelRequest,
+    WorkflowRunResumeRequest, WorkflowRunResumeStatus, WorkflowRunResumeVersionRepin,
+    WorkflowRunStart as Start,
 };
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::tool::WorkflowRunToolInput;
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowRunMode, WorkflowStartedBy,
@@ -40,7 +47,7 @@ use crate::definitions::library::WorkflowLibrary;
 use crate::definitions::store::WorkflowSaveAuthor;
 use crate::engine::ports::PortError;
 use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival};
-use crate::engine::{DefaultProvider, WorkflowEngine, submit};
+use crate::engine::{DefaultProvider, RunReceipt, WorkflowEngine, submit};
 use crate::triggers::WorkflowTriggers;
 
 /// The services shared by workflow tools for the life of the daemon.
@@ -65,6 +72,10 @@ pub type WorkflowPermissionCheck = Box<
 pub struct WorkflowCaller {
     /// The asking session.
     pub session_id: SessionId,
+    /// The authenticated calling turn, including a native helper's own run.
+    pub run_id: RunId,
+    /// Only a provider's stable call id can identify a replay after disconnect.
+    pub native_request_key: Option<ClientUuid>,
     /// The live agent whose turn invoked the tool.
     pub agent_id: AgentId,
     /// The live name saved with any version this invocation writes.
@@ -78,14 +89,20 @@ pub struct WorkflowCaller {
 }
 
 impl WorkflowCaller {
-    pub(super) async fn require(
-        &self,
-        action: WorkflowAction,
-    ) -> Result<&AppendCancellation, WorkflowToolError> {
+    fn authority(&self) -> Result<&AppendCancellation, WorkflowToolError> {
         let cancel = self
             .cancel_before_queue
             .as_ref()
             .ok_or_else(|| HandlerError::from(super::expired()))?;
+        super::admit(Some(cancel)).map_err(HandlerError::from)?;
+        Ok(cancel)
+    }
+
+    pub(super) async fn require(
+        &self,
+        action: WorkflowAction,
+    ) -> Result<&AppendCancellation, WorkflowToolError> {
+        let cancel = self.authority()?;
         let start = matches!(&action, WorkflowAction::Start(_));
         let decision = cancel
             .prepare((self.authorize)(action))
@@ -248,13 +265,60 @@ impl WorkflowTools {
         project: Option<ProjectName>,
         node: Option<WorkflowNodeRun>,
     ) -> Result<String, WorkflowToolError> {
+        let cancel = caller.authority()?;
+        let receipt = caller
+            .native_request_key
+            .clone()
+            .map(|key| {
+                let method = if node.is_some() {
+                    WorkflowNodeExecute::DESCRIPTOR.method
+                } else {
+                    Start::DESCRIPTOR.method
+                };
+                // A name can be reassigned and the latest version can change. A
+                // replay identifies the original request, before either lookup.
+                RunReceipt::new(
+                    key,
+                    method,
+                    &(
+                        caller.session_id,
+                        caller.run_id,
+                        caller.agent_id,
+                        name,
+                        version,
+                        &project,
+                        &node,
+                    ),
+                    None,
+                )
+            })
+            .transpose()?;
+        let starts = &self.engine.starts;
+        let pending = starts.pending(caller.native_request_key.as_ref());
+        let acquire = |key| async move {
+            cancel
+                .prepare(starts.keys.acquire(key))
+                .await
+                .ok_or_else(|| HandlerError::from(super::expired()))
+        };
+        let mut key = None;
+        if let Some(receipt) = &receipt {
+            if pending.is_none() {
+                key = Some(acquire(receipt.key.clone()).await?);
+            }
+            if let Some(answer) = self.prior_start(receipt, name, node.is_some()).await? {
+                caller.authority()?;
+                return Ok(answer);
+            }
+        }
         let requested_name = name.to_owned();
         let (definition_id, selected, project_id) = self
             .engine
             .reloader
             .pool
-            .read(ReadLength::Short, move |connection| {
-                let definition_id = WorkflowLibrary::new(connection)
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let definition_id = WorkflowLibrary::new(&snapshot)
                     .name_holder(&requested_name, None)?
                     .ok_or_else(|| {
                         WorkflowToolError::Refused(
@@ -262,7 +326,7 @@ impl WorkflowTools {
                         )
                     })?;
                 let selected = read_version(
-                    connection,
+                    &snapshot,
                     &WorkflowDefinitionReadRequest {
                         definition_id,
                         version,
@@ -270,7 +334,7 @@ impl WorkflowTools {
                 )?;
                 let project_id = project
                     .as_ref()
-                    .map(|project| named_project(connection, project))
+                    .map(|project| named_project(&snapshot, project))
                     .transpose()?;
                 Ok::<_, WorkflowToolError>((definition_id, selected, project_id))
             })
@@ -280,13 +344,42 @@ impl WorkflowTools {
             &selected.document.trigger,
             &selected.document.nodes,
         );
-        let cancel = caller.require(WorkflowAction::Start(target)).await?;
+        let action = WorkflowAction::Start(target);
+        if pending.is_some() {
+            caller.require(action.clone()).await?;
+        }
         let trigger_kind = closed_word(selected.document.trigger.kind.0.as_str().to_owned())
             .map_err(|_unknown_trigger| {
                 WorkflowToolError::Refused("Not run: the saved trigger is unavailable.".into())
             })?;
+        // A paused call owns its position, never a receipt lock or tick
+        // permit. The first caller may finish while this one waits.
+        let _turn = cancel
+            .prepare(starts.wait(pending))
+            .await
+            .ok_or_else(|| HandlerError::from(super::expired()))?
+            .map_err(HandlerError::from)?;
+        let _key = if let Some(receipt) = &receipt
+            && key.is_none()
+        {
+            let hold = acquire(receipt.key.clone()).await?;
+            if let Some(answer) = self.prior_start(receipt, name, node.is_some()).await? {
+                caller.authority()?;
+                return Ok(answer);
+            }
+            Some(hold)
+        } else {
+            key
+        };
+        let permit = cancel
+            .prepare(self.engine.reserve())
+            .await
+            .ok_or_else(|| HandlerError::from(super::expired()))??;
+        // Rejudge the exact pinned definition with the original run's
+        // current permissions after the last wait. No second approval card.
+        caller.require(action).await?;
         let start = WorkflowRunStart {
-            receipt: None,
+            receipt,
             parent_step: None,
             workflow_version_id: selected.id,
             session_id: caller.session_id,
@@ -300,21 +393,7 @@ impl WorkflowTools {
             chain: WorkflowRunChainPlace::Starts {},
             input: None,
         };
-        // Leaving the paused-start line withdraws only this position. Once
-        // preparation starts the starter must finish it or clean up.
-        let (_turn, permit) = cancel
-            .prepare(async {
-                let turn = self
-                    .engine
-                    .starts
-                    .enter()
-                    .await
-                    .map_err(HandlerError::from)?;
-                let permit = self.engine.reserve().await?;
-                Ok::<_, HandlerError>((turn, permit))
-            })
-            .await
-            .ok_or_else(|| HandlerError::from(super::expired()))??;
+        // After preparation begins, the starter must finish it or clean up.
         if let Some(node) = node {
             let started = self
                 .engine
@@ -323,27 +402,11 @@ impl WorkflowTools {
                 .await
                 .map_err(HandlerError::from)?;
             let run = submit(permit, started.outcome)?;
-            let executed = started
-                .executed_node_ids
-                .iter()
-                .map(sidekicks_contracts::workflow::definition::document::WorkflowNodeId::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let reused = started
-                .reused_node_ids
-                .iter()
-                .map(sidekicks_contracts::workflow::definition::document::WorkflowNodeId::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let suffix = if reused.is_empty() {
-                String::new()
-            } else {
-                format!(" · reused {reused}")
-            };
-            Ok(format!(
-                "Run {} · ran {executed}{suffix}.",
-                run.workflow_run_id
-            ))
+            Ok(node_answer(WorkflowNodeExecuteResponse {
+                workflow_run_id: run.workflow_run_id,
+                executed_node_ids: started.executed_node_ids,
+                reused_node_ids: started.reused_node_ids,
+            }))
         } else {
             let started = self
                 .engine
@@ -352,8 +415,27 @@ impl WorkflowTools {
                 .await
                 .map_err(HandlerError::from)?;
             let run = submit(permit, started)?;
-            Ok(format!("Started {name} · run {}.", run.workflow_run_id))
+            Ok(run_answer(name, run.workflow_run_id))
         }
+    }
+
+    async fn prior_start(
+        &self,
+        receipt: &RunReceipt,
+        name: &str,
+        node: bool,
+    ) -> Result<Option<String>, WorkflowToolError> {
+        Ok(if node {
+            receipt
+                .prior::<WorkflowNodeExecute>(&self.engine)
+                .await?
+                .map(node_answer)
+        } else {
+            receipt
+                .prior::<Start>(&self.engine)
+                .await?
+                .map(|run| run_answer(name, run.workflow_run_id))
+        })
     }
 
     /// Starts the latest version by name, in the invoking session.
@@ -516,5 +598,27 @@ impl WorkflowTools {
             .await
             .map_err(HandlerError::from)?;
         Ok(format!("Posted {run}'s results into this session."))
+    }
+}
+
+fn run_answer(name: &str, run: WorkflowRunId) -> String {
+    format!("Started {name} · run {run}.")
+}
+
+fn node_answer(answer: WorkflowNodeExecuteResponse) -> String {
+    let names = |nodes: &[WorkflowNodeId]| {
+        nodes
+            .iter()
+            .map(WorkflowNodeId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let run = answer.workflow_run_id;
+    let executed = names(&answer.executed_node_ids);
+    let reused = names(&answer.reused_node_ids);
+    if reused.is_empty() {
+        format!("Run {run} · ran {executed}.")
+    } else {
+        format!("Run {run} · ran {executed} · reused {reused}.")
     }
 }

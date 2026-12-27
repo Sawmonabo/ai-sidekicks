@@ -135,7 +135,7 @@ impl AgentBridge {
             }
             Some(BridgeTarget::New(selected)) => selected.request_digest.clone(),
             None => standing
-                .bridge_request_key
+                .native_request_key
                 .as_ref()
                 .map(|_| call.bridge_digest(None))
                 .transpose()?,
@@ -293,7 +293,7 @@ impl AgentBridge {
                 after_run_id: None,
             },
         );
-        let key = standing.bridge_request_key.unwrap_or_else(mint_client_key);
+        let key = standing.native_request_key.unwrap_or_else(mint_client_key);
         let recipient = if let Some(peer) = &peer {
             BridgeRecipient::Open(peer.handle.bridged_agent_id)
         } else {

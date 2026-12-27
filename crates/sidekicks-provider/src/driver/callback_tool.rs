@@ -101,8 +101,9 @@ pub struct CallbackToolStanding {
     pub browser_target: Option<BrowserTarget>,
     /// A new conversation's destination. Existing conversations use their own handles.
     pub bridge_target: Option<BridgeTarget>,
-    /// Stable queue identity for a provider-authored delegation call, never a transport id.
-    pub bridge_request_key: Option<ClientUuid>,
+    /// Stable identity of a provider-authored action on this run, never a transport id.
+    /// The receiving service checks the operation and arguments against its own receipt.
+    pub native_request_key: Option<ClientUuid>,
     /// Only a caller with restricted tools narrows a peer's available effects.
     pub bridge_scope: Option<Arc<BridgeScope>>,
     /// Whether the calling agent can address participants on this registered route.
@@ -129,7 +130,7 @@ impl CallbackToolStanding {
             provider_level,
             browser_target: None,
             bridge_target: None,
-            bridge_request_key: None,
+            native_request_key: None,
             bridge_scope: None,
             can_message_agents: false,
             current: Arc::new(current),

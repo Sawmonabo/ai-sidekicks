@@ -36,7 +36,6 @@ use sidekicks_contracts::workflow::run::trigger::{
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -98,7 +97,6 @@ pub trait SessionForWorkflow: Send + Sync {
 struct RunCommands {
     engine: Arc<WorkflowEngine>,
     sessions: Arc<dyn SessionForWorkflow>,
-    keys: Arc<KeyedLock<ClientUuid>>,
 }
 
 struct Route {
@@ -110,7 +108,8 @@ struct Route {
 /// The answer written with a run. The hash covers the method as well as the request.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RunReceipt {
-    key: ClientUuid,
+    /// The stable operation whose start and replay share a place in the queue.
+    pub(crate) key: ClientUuid,
     hash: WorkflowContentHash,
     source: Option<WorkflowRunId>,
     retry: bool,
@@ -135,7 +134,6 @@ impl WorkflowEngine {
         )?;
         let commands = Arc::new(RunCommands {
             engine: Arc::clone(self),
-            keys: Arc::default(),
             sessions,
         });
         commands.register::<Start, _>(
@@ -234,23 +232,14 @@ impl RunCommands {
             },
             move |(pending, request, device, cancellation)| {
                 let commands = Arc::clone(&commands);
-                let keys = Arc::clone(&commands.keys);
+                let keys = Arc::clone(&commands.engine.starts.keys);
                 async move {
-                    let hash = hash_canonical_json(&serde_json::json!([method, &request]))
-                        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
                     let (key, source) = identify(&request);
-                    let receipt = RunReceipt {
-                        key: key.clone(),
-                        hash,
-                        source,
-                        retry: method == Retry::DESCRIPTOR.method,
-                        own_folder: false,
-                        node_plan: None,
-                    };
+                    let receipt = RunReceipt::new(key.clone(), method, &request, source)?;
                     // Answer a replay even while paused. A resend can race the original, so
                     // recheck under the key after release, never holding a key in the queue.
                     let turn = if let Some(pending) = pending {
-                        if let Some(answer) = commands.prior::<M>(&receipt).await? {
+                        if let Some(answer) = receipt.prior::<M>(&commands.engine).await? {
                             return Ok(answer);
                         }
                         Some(tokio::select! {
@@ -265,7 +254,7 @@ impl RunCommands {
                         receipt.key.clone(),
                         async move {
                             let _turn = turn;
-                            match commands.prior::<M>(&receipt).await? {
+                            match receipt.prior::<M>(&commands.engine).await? {
                                 Some(response) => Ok(response),
                                 None => start(commands, request, device, receipt).await,
                             }
@@ -286,23 +275,6 @@ impl RunCommands {
                 .boxed()
             },
         )
-    }
-
-    async fn prior<M: Method>(
-        &self,
-        receipt: &RunReceipt,
-    ) -> Result<Option<M::Result>, WorkflowRunStartError>
-    where
-        M::Result: Send + 'static,
-    {
-        let receipt = receipt.clone();
-        self.engine
-            .reloader
-            .pool
-            .read(ReadLength::Short, move |connection| {
-                receipt.prior::<M>(connection)
-            })
-            .await
     }
 
     async fn execute(
@@ -465,7 +437,47 @@ fn read_route(
 }
 
 impl RunReceipt {
-    fn prior<M: Method>(
+    /// Bind a native tool call or socket key to its original typed request.
+    /// Refuse values that cannot be hashed in canonical form.
+    pub(crate) fn new(
+        key: ClientUuid,
+        method: &str,
+        request: &impl Serialize,
+        source: Option<WorkflowRunId>,
+    ) -> Result<Self, HandlerError> {
+        let hash = hash_canonical_json(&serde_json::json!([method, request]))
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        Ok(Self {
+            key,
+            hash,
+            source,
+            retry: method == Retry::DESCRIPTOR.method,
+            own_folder: false,
+            node_plan: None,
+        })
+    }
+
+    /// Return the original response. A different request on a spent key is refused
+    /// even when the version or project it used has since disappeared.
+    pub(crate) async fn prior<M: Method>(
+        &self,
+        engine: &WorkflowEngine,
+    ) -> Result<Option<M::Result>, HandlerError>
+    where
+        M::Result: Send + 'static,
+    {
+        let receipt = self.clone();
+        engine
+            .reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                receipt.read::<M>(connection)
+            })
+            .await
+            .map_err(HandlerError::from)
+    }
+
+    fn read<M: Method>(
         &self,
         connection: &Connection,
     ) -> Result<Option<M::Result>, WorkflowRunStartError> {

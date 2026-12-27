@@ -257,6 +257,8 @@ impl WorkflowExecutor {
         let mut caller = WorkflowCaller {
             cancel_before_queue: None,
             session_id,
+            run_id,
+            native_request_key: standing.native_request_key.clone(),
             agent_id,
             agent_name,
             device_id: self.device_id.clone(),

@@ -153,7 +153,7 @@ impl AgentBridge {
         let message = BridgeMessage {
             content: request.message,
             key: standing
-                .bridge_request_key
+                .native_request_key
                 .clone()
                 .unwrap_or_else(mint_client_key),
             request_digest,

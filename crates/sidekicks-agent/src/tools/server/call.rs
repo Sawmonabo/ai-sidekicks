@@ -185,20 +185,26 @@ impl AgentToolServer {
         let (browser, standing) = match tool {
             Some(_) => {
                 let mut standing = caller.standing;
-                if matches!(request.name.as_ref(), AGENT_RUN | AGENT_MESSAGE)
+                if lifetime.execution == CallbackExecution::Settle
                     && let Some(native) = &caller.tool_call_id
                 {
                     // A request number can repeat on a replacement MCP connection. Only the
                     // driver's own call id names the same effect across lost replies.
                     let mut hash = blake3::Hasher::new();
-                    hash.update(b"sidekicks.bridge.send\0");
+                    if matches!(request.name.as_ref(), AGENT_RUN | AGENT_MESSAGE) {
+                        hash.update(b"sidekicks.bridge.send\0");
+                    } else {
+                        hash.update(b"sidekicks.callback\0");
+                        hash.update(route.descriptor.id.as_bytes());
+                        hash.update(b"\0");
+                    }
                     hash.update(session_id.text().as_str().as_bytes());
                     hash.update(caller.run_id.text().as_str().as_bytes());
                     hash.update(native.as_str().as_bytes());
                     let mut bytes = [0; 16];
                     hash.finalize_xof().fill(&mut bytes);
                     let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
-                    standing.bridge_request_key = Some(
+                    standing.native_request_key = Some(
                         ClientUuid::new(id.to_string()).expect("a custom UUID is a client key"),
                     );
                 }

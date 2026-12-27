@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::run::new_run_hold::WorkflowNewRunHoldState;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -55,6 +56,8 @@ impl Line {
 
 /// Shared ordering of paused starts, regardless of how they reached the scheduler.
 pub(crate) struct StartQueue {
+    /// Both tool and socket starts serialize a receipt lookup and its transaction here.
+    pub(crate) keys: Arc<KeyedLock<ClientUuid>>,
     line: Mutex<Line>,
     fire_ready: Notify,
     status: watch::Sender<WorkflowNewRunHoldState>,
@@ -80,6 +83,7 @@ impl StartQueue {
     pub(crate) fn new(stop: CancellationToken) -> Self {
         let line = Line::default();
         Self {
+            keys: Arc::default(),
             status: watch::Sender::new(line.state()),
             line: Mutex::new(line),
             fire_ready: Notify::new(),
@@ -131,7 +135,7 @@ impl StartQueue {
         let position = line.last;
         let ready = Arc::new(Notify::new());
         line.live.insert(position, Arc::clone(&ready));
-        // A socket call first checks whether it is asking for an existing receipt.
+        // A keyed call first checks whether it is asking for an existing receipt.
         // Reserve its order now, but count it only if it really waits for a new run.
         if key.is_none() {
             line.unkeyed += 1;
@@ -150,7 +154,15 @@ impl StartQueue {
     pub(crate) async fn enter(
         self: &Arc<Self>,
     ) -> Result<Option<ReleasedStart>, WorkflowRunControlError> {
-        match self.pending(None) {
+        self.wait(self.pending(None)).await
+    }
+
+    /// Keeps the original queue position reserved before checking a receipt.
+    pub(crate) async fn wait(
+        &self,
+        pending: Option<PendingStart>,
+    ) -> Result<Option<ReleasedStart>, WorkflowRunControlError> {
+        match pending {
             Some(pending) => pending.wait().await.map(Some),
             None if self.stop.is_cancelled() => Err(WorkflowRunControlError::EngineGone),
             None => Ok(None),
