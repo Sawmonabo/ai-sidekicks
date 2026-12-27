@@ -1,10 +1,26 @@
-// One piece of work run after the frame that asks for it, in a task of its own on the window's
-// scheduler, rather than inside the task that asked.
-
 /**
- * Queues `task` behind the work `ownerWindow`'s thread already has, in a task of its own, so work
- * a scroll event or a commit asks for runs after the frame it lands in rather than inside it.
+ * Give the window or worker a separate user-visible turn. A posted message also yields
+ * between repeated slices on browsers without the scheduler, without nested timer clamping.
+ * The caller's task still owns its stop check and any asynchronous result or failure.
  */
-export function queueTaskIn(ownerWindow: Window, task: () => void): void {
-  void ownerWindow.scheduler.postTask(task, { priority: "user-visible" });
+export function queueTaskIn<Result>(
+  owner: Pick<Window, "scheduler">,
+  task: () => Result | Promise<Result>,
+): Promise<Result> {
+  if (typeof owner.scheduler?.postTask === "function") {
+    return owner.scheduler.postTask(task, { priority: "user-visible" });
+  }
+  return new Promise<Result>((resolve, reject) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      try {
+        resolve(task());
+      } catch (error) {
+        reject(error);
+      }
+    };
+    port2.postMessage(null);
+  });
 }

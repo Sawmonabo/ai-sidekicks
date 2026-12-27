@@ -19,6 +19,7 @@
 // first wheel. The bar is hidden until a pointer move or a scroll either way, so the wait does not
 // show.
 
+import { queueIdleTaskIn } from "#renderer/lib/idle-task.js";
 import { useCallback } from "react";
 import type { OverlayScrollbars, PartialOptions, State } from "overlayscrollbars";
 
@@ -150,7 +151,7 @@ class OverlayScrollbarAttachment {
   readonly #view: Window & typeof globalThis;
   readonly #start: OverlayScrollbarStart;
   readonly #interactionListeners = new AbortController();
-  #idleStart: number | undefined;
+  #cancelStart: (() => void) | undefined;
   #instance: OverlayScrollbars | undefined;
   #heldBars: HeldBars | undefined;
   #isDetached = false;
@@ -175,9 +176,7 @@ class OverlayScrollbarAttachment {
   /** Remove the bar, or stop it from starting. */
   public detach(): void {
     this.#isDetached = true;
-    if (this.#idleStart !== undefined) {
-      this.#view.cancelIdleCallback(this.#idleStart);
-    }
+    this.#cancelStart?.();
     this.#interactionListeners.abort();
     this.#heldBars?.release();
     this.#instance?.destroy();
@@ -188,8 +187,8 @@ class OverlayScrollbarAttachment {
     if (this.#isDetached) {
       return;
     }
-    if (library === undefined) {
-      // The platform's bar comes back; the installer has recorded the failure.
+    if (library === undefined || typeof this.#view.ScrollTimeline !== "function") {
+      // Leave the platform scrollbar in place without a compositor timeline.
       this.#element.removeAttribute(AWAITING_OVERLAY_ATTRIBUTE);
       return;
     }
@@ -208,12 +207,13 @@ class OverlayScrollbarAttachment {
       return;
     }
     // The element's own window's idle time: the console document's never comes.
-    this.#idleStart = this.#view.requestIdleCallback(
+    this.#cancelStart = queueIdleTaskIn(
+      this.#view,
       () => {
-        this.#idleStart = undefined;
+        this.#cancelStart = undefined;
         this.#startOn(library);
       },
-      { timeout: OVERLAY_SCROLLBAR_START_DEADLINE_MS },
+      OVERLAY_SCROLLBAR_START_DEADLINE_MS,
     );
   }
 

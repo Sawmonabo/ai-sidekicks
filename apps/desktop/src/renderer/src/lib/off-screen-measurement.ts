@@ -121,7 +121,7 @@ export class OffScreenMeasurement<Item> {
     }
     this.#isQueued = true;
     const run = this.#run;
-    queueTaskIn(view, () => {
+    void queueTaskIn(view, () => {
       if (run === this.#run) {
         this.#isQueued = false;
         this.#drawSlice(view);
@@ -198,7 +198,7 @@ export class OffScreenMeasurement<Item> {
     }
     this.#isQueued = true;
     const run = this.#run;
-    queueTaskIn(view, () => {
+    void queueTaskIn(view, () => {
       if (run === this.#run) {
         this.#isQueued = false;
         this.#host.takeHeights(heights);

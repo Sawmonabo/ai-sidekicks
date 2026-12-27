@@ -85,7 +85,7 @@ export class LabelMeasurer {
     if (face !== undefined) {
       this.#warmFace(face);
     }
-    queueTaskIn(window, () => {
+    void queueTaskIn(window, () => {
       if (rest.length > 0) {
         this.#warmInTurn(rest);
         return;

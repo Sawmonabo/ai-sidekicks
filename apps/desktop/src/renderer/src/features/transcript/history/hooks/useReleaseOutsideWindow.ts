@@ -45,7 +45,7 @@ export function useReleaseOutsideWindow(inputs: ReleaseOutsideWindowInputs): voi
   const release = useRef<OutsideWindowRelease | undefined>(undefined);
   useEffect(() => {
     const mounted = new OutsideWindowRelease(sessionStore, (task) => {
-      queueTaskIn(ownerWindow, task);
+      void queueTaskIn(ownerWindow, task);
     });
     release.current = mounted;
     return () => {

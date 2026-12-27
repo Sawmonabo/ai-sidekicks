@@ -18,6 +18,7 @@ import textCompressionModuleUrl from "@ai-sidekicks/compression/lz4.wasm?url";
 import fuzzyMatcherModuleUrl from "@ai-sidekicks/search-ranking/matcher.wasm?url";
 import workflowCheckModuleUrl from "@ai-sidekicks/contracts/workflow/definition/check.wasm?url";
 
+import { queueTaskIn } from "#renderer/lib/queued-task.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { BlockCut, MARKDOWN_SETTLE_LAG_BLOCKS, StalledBlockCutError } from "../parse/block-cut.js";
 import {
@@ -152,7 +153,7 @@ async function cutInTurns(
     parser.children.readTopLevelChildren,
   );
   while (!cut.cutWindow()) {
-    await scheduler.postTask(() => undefined, { priority: "user-visible" });
+    await queueTaskIn(globalThis, () => undefined);
   }
   return cut.blockEnds;
 }

@@ -6,6 +6,7 @@
 // own, with what the table window draws from: the columns automatic layout gives the whole table,
 // the cells' type, and every row's height estimated at those columns.
 
+import { queueTaskIn } from "#renderer/lib/queued-task.js";
 import type { Table, TableRow } from "mdast";
 
 import {
@@ -209,16 +210,13 @@ export class TableMeasurement {
    * slice's; `letGo` is called instead when it has stopped.
    */
   async #inTaskOfItsOwn(work: () => void, letGo?: Unsubscribe): Promise<void> {
-    await this.#view.scheduler.postTask(
-      () => {
-        if (this.#isStopped) {
-          letGo?.();
-        } else {
-          work();
-        }
-      },
-      { priority: "user-visible" },
-    );
+    await queueTaskIn(this.#view, () => {
+      if (this.#isStopped) {
+        letGo?.();
+      } else {
+        work();
+      }
+    });
   }
 
   /**

@@ -544,7 +544,7 @@ export class MarkdownWorkerConnection {
         return;
       }
       this.#isHandingQueued = true;
-      queueTaskIn(this.#view, () => {
+      void queueTaskIn(this.#view, () => {
         this.#isHandingQueued = false;
         this.#handTrees();
       });
@@ -607,16 +607,12 @@ export class MarkdownWorkerConnection {
     let isHolding = true;
     let failure: string | undefined;
     const answer = (): void => {
-      this.#view.scheduler
-        .postTask(
-          () => {
-            if (port === this.#port && this.#waiting.has(pull.requestId)) {
-              const rows = undrawnRowsJson(table, pull.firstIndex, lastIndex);
-              port.postMessage({ kind: "undrawn-rows", requestId: pull.requestId, rows });
-            }
-          },
-          { priority: "user-visible" },
-        )
+      queueTaskIn(this.#view, () => {
+        if (port === this.#port && this.#waiting.has(pull.requestId)) {
+          const rows = undrawnRowsJson(table, pull.firstIndex, lastIndex);
+          port.postMessage({ kind: "undrawn-rows", requestId: pull.requestId, rows });
+        }
+      })
         .catch((error: unknown) => {
           this.#fail(
             port,

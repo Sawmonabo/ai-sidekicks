@@ -1,6 +1,7 @@
 // The console document owns one quiet period across all its windows. Nothing is armed
 // until a parser grows past its allowance, pictures leave the screen or a transcript drops rows.
 
+import { idleTasksIn } from "./idle-task.js";
 import { recordRejectedRequest } from "./diagnostic-capture/rejected-request-record.js";
 import { pictureCacheByteCap } from "./picture-cache-cap.js";
 
@@ -17,7 +18,7 @@ class QuietTrim {
   #isLive = false;
   #lastActivity = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
-  #idle: number | undefined;
+  #cancelIdle: (() => void) | undefined;
   public readonly noteActivity = (): void => {
     if (this.#waiting.size > 0) this.#lastActivity = performance.now();
   };
@@ -65,10 +66,8 @@ class QuietTrim {
   #stop(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    if (this.#idle !== undefined) {
-      this.#view?.cancelIdleCallback(this.#idle);
-      this.#idle = undefined;
-    }
+    this.#cancelIdle?.();
+    this.#cancelIdle = undefined;
   }
 
   #schedule(): void {
@@ -76,7 +75,7 @@ class QuietTrim {
       this.#isLive ||
       this.#waiting.size === 0 ||
       this.#timer !== undefined ||
-      this.#idle !== undefined
+      this.#cancelIdle !== undefined
     ) {
       return;
     }
@@ -84,11 +83,13 @@ class QuietTrim {
     this.#timer = setTimeout(
       () => {
         this.#timer = undefined;
-        // There is no timeout fallback. A busy renderer keeps its current instances.
+        // No deadline on hosts with idle callbacks. Others already waited the quiet period.
         if (this.#view === undefined) {
           this.#run();
         } else {
-          this.#idle = this.#view.requestIdleCallback(() => this.#run());
+          const idle = idleTasksIn(this.#view, 0);
+          const handle = idle.schedule(() => this.#run());
+          this.#cancelIdle = () => idle.cancel(handle);
         }
       },
       Math.max(0, Math.ceil(remaining)),
@@ -96,7 +97,7 @@ class QuietTrim {
   }
 
   #run(): void {
-    this.#idle = undefined;
+    this.#cancelIdle = undefined;
     if (!this.#isLive && performance.now() - this.#lastActivity >= QUIET_DWELL_MS) {
       for (const trim of this.#waiting) {
         try {

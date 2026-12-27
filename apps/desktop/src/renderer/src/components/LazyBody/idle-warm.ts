@@ -7,10 +7,11 @@
 // attempted set two failing chunks would be refetched forever. A failed chunk is retried when a
 // person opens that pane or screen.
 
+import { idleTasksIn } from "#renderer/lib/idle-task.js";
 import type { PreloadableRegistry } from "./loader.js";
 
 /**
- * The delay used when the host has no idle callback; in practice only a test environment. Short
+ * The delay used when the host has no idle callback. Short
  * enough that a person cannot reach a control before the warm has started.
  */
 export const LAZY_BODY_WARM_FALLBACK_DELAY_MS = 200;
@@ -110,28 +111,6 @@ export function preloadQuietly(preload: Promise<unknown>): Promise<void> {
  * The host's idle scheduler, or a timeout fallback. Both `requestIdleCallback` and
  * `cancelIdleCallback` must exist, so a walk can always be stopped.
  */
-export function idleWarmScheduler(host: IdleCallbackHost = globalThis): IdleWarmScheduler {
-  const requestIdle = host.requestIdleCallback;
-  const cancelIdle = host.cancelIdleCallback;
-  if (typeof requestIdle === "function" && typeof cancelIdle === "function") {
-    return {
-      schedule: (step) => requestIdle.call(host, step),
-      cancel: (handle) => {
-        cancelIdle.call(host, handle);
-      },
-    };
-  }
-  return {
-    schedule: (step) => host.setTimeout.call(host, step, LAZY_BODY_WARM_FALLBACK_DELAY_MS),
-    cancel: (handle) => {
-      host.clearTimeout.call(host, handle);
-    },
-  };
-}
-
-interface IdleCallbackHost {
-  requestIdleCallback?: (callback: () => void) => number;
-  cancelIdleCallback?: (handle: number) => void;
-  setTimeout: (callback: () => void, delayMs: number) => number;
-  clearTimeout: (handle: number) => void;
+export function idleWarmScheduler(): IdleWarmScheduler {
+  return idleTasksIn(globalThis, LAZY_BODY_WARM_FALLBACK_DELAY_MS);
 }

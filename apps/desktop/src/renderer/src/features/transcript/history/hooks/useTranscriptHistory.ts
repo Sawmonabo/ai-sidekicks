@@ -75,7 +75,7 @@ export function useTranscriptHistory(
     sessionStore.sessionId,
     () =>
       new TranscriptHistoryReader(sessionStore, clock, (task) => {
-        queueTaskIn(ownerWindow, task);
+        void queueTaskIn(ownerWindow, task);
       }),
     TRANSCRIPT_HISTORY_READER_DISPOSAL,
   );

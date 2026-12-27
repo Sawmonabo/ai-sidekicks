@@ -3,6 +3,8 @@
 // than waiting for idle time, which a hidden or busy window may grant late or never, and each ends
 // by the wall clock.
 
+import { queueTaskIn } from "./queued-task.js";
+
 /**
  * Runs `work` a slice at a time in `view` until it answers it is done, handing it whether the
  * slice still has time. Resolves `true` once it is done, or `false` when `isStopped` answers true
@@ -14,15 +16,12 @@ export async function workInSlices(
   isStopped: () => boolean,
 ): Promise<boolean> {
   for (;;) {
-    const isDone = await view.scheduler.postTask(
-      () => {
-        if (isStopped()) {
-          return undefined;
-        }
-        return work(startSlice());
-      },
-      { priority: "user-visible" },
-    );
+    const isDone = await queueTaskIn(view, () => {
+      if (isStopped()) {
+        return undefined;
+      }
+      return work(startSlice());
+    });
     if (isDone !== false) {
       return isDone === true;
     }
