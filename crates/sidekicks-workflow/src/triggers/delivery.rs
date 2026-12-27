@@ -19,7 +19,7 @@ use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use super::{Armed, FireReceipt, TriggerServices, Worker, WorkflowScheduleChange, webhook};
 use crate::engine::ports::PortError;
-use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival};
+use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival, mint_run_id};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -48,6 +48,19 @@ enum Response {
 }
 
 impl Options {
+    /// Only direct webhook starts can wait for their run to finish.
+    pub(super) fn on_finish(&self) -> bool {
+        matches!(self.respond, Response::OnFinish)
+    }
+
+    fn started(&self, run: WorkflowRunId) -> Delivery {
+        if self.on_finish() {
+            Delivery::Finish(run)
+        } else {
+            Delivery::Started(run)
+        }
+    }
+
     /// Reads the selected repository and delivery policies before switching on.
     pub(super) fn read(params: &JsonRecord) -> Result<Self, String> {
         super::parameters(params)
@@ -78,6 +91,8 @@ impl Occurrence {
 }
 
 /// What a webhook can acknowledge once the delivery commits.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) enum Delivery {
     Started(WorkflowRunId),
     Finish(WorkflowRunId),
@@ -91,6 +106,7 @@ impl Armed {
         &mut self,
         services: &TriggerServices,
         mut fire: Occurrence,
+        request: Option<&webhook::Receipt>,
     ) -> Result<Delivery, PortError> {
         let definition = &self.definition;
         let id = definition.id;
@@ -146,6 +162,16 @@ impl Armed {
         if webhook {
             statements.push(webhook::record(id, definition.version, &last, outcome));
         }
+        if let Some(request) = request
+            && (paused.is_some() || running.is_some())
+        {
+            let response = if outcome == WorkflowWebhookFireOutcome::Waiting {
+                Delivery::Waiting
+            } else {
+                Delivery::Skipped
+            };
+            statements.push(request.statement(id, definition.version, &last, &response)?);
+        }
         let delivery = if let Some(pending) = paused {
             self.defer(services, pending, &fire, statements).await?;
             Delivery::Waiting
@@ -172,15 +198,11 @@ impl Armed {
                 Delivery::Skipped
             }
         } else {
-            let Some(run) = self.submit(services, &fire, statements).await? else {
+            let Some(run) = self.submit(services, &fire, statements, request).await? else {
                 self.hold(services, &fire, None).await?;
                 return Ok(Delivery::Waiting);
             };
-            if webhook && matches!(self.options.respond, Response::OnFinish) {
-                Delivery::Finish(run)
-            } else {
-                Delivery::Started(run)
-            }
+            self.options.started(run)
         };
         if let Some(upcoming) = &next {
             let (event, at) = match delivery {
@@ -211,7 +233,8 @@ impl Armed {
         &self,
         services: &TriggerServices,
         fire: &Occurrence,
-        statements: Vec<sidekicks_store::database::statement::WriteStatement>,
+        mut statements: Vec<sidekicks_store::database::statement::WriteStatement>,
+        request: Option<&webhook::Receipt>,
     ) -> Result<Option<WorkflowRunId>, PortError> {
         let definition = &self.definition;
         let id = definition.id;
@@ -249,7 +272,17 @@ impl Armed {
                 error: None,
             }]),
         };
+        let run_id = mint_run_id();
+        if let Some(request) = request {
+            statements.push(request.statement(
+                id,
+                definition.version,
+                &fire.at,
+                &self.options.started(run_id),
+            )?);
+        }
         let receipt = FireReceipt {
+            run_id,
             event: SessionEventDraft::of_session(self.session, &event)?,
             statements,
         };
@@ -284,6 +317,7 @@ impl Worker {
                 .deliver(
                     &self.services,
                     Occurrence::new(at.clone(), input, WorkflowStartedBy::Schedule {}),
+                    None,
                 )
                 .await
             {

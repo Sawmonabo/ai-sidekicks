@@ -113,7 +113,7 @@ impl Armed {
                     .await;
             }
             if self
-                .submit(services, fire, vec![guard, clear])
+                .submit(services, fire, vec![guard, clear], None)
                 .await?
                 .is_none()
             {

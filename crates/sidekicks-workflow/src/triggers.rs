@@ -53,7 +53,7 @@ mod webhook;
 pub(crate) use store::{disarm_statements, trigger_config_hash};
 
 /// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
-pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 11;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
@@ -79,6 +79,8 @@ pub struct TriggerServices {
 
 /// The fired event and cursor updates committed with a run's start.
 pub(crate) struct FireReceipt {
+    /// The run which owns this occurrence and, for direct calls, the webhook receipt.
+    pub(crate) run_id: sidekicks_contracts::workflow::run::id::WorkflowRunId,
     /// A fired occurrence, ordered immediately before its started run.
     pub(crate) event: SessionEventDraft,
     /// Cursor changes and any pending fire dropped when the run starts.

@@ -138,7 +138,7 @@ impl Armed {
                 return Ok(Release::Consumed);
             }
             let statements = consume(Some(WorkflowWebhookFireOutcome::Started));
-            match self.submit(services, fire, statements).await {
+            match self.submit(services, fire, statements, None).await {
                 Ok(Some(_)) => {
                     if self.schedule.is_some() {
                         changes.schedule(

@@ -586,6 +586,20 @@ CREATE TABLE workflow_webhook_tokens (
   last_used_at      TEXT                           -- NULL until this token authenticates a call
 ) STRICT;
 
+-- A delivery key identifies one accepted call across reconnects and service restarts.
+-- Keep the original acknowledgment even after its run is deleted. A retry of an
+-- on-finish call can then report a gone result without starting the work again.
+CREATE TABLE workflow_webhook_receipts (
+  definition_id       TEXT NOT NULL REFERENCES workflow_definitions(id),
+  delivery_key        TEXT NOT NULL,
+  generation_id       TEXT NOT NULL,
+  workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(id),
+  scheduled_at        TEXT NOT NULL,
+  body_hash           TEXT NOT NULL,
+  reply_json          TEXT NOT NULL CHECK(json_valid(reply_json)),
+  PRIMARY KEY (definition_id, delivery_key)
+) STRICT;
+
 -- ---------------------------------------------------------------------------
 -- workflow_node_state: the key-value store per workflow and node.
 -- ---------------------------------------------------------------------------

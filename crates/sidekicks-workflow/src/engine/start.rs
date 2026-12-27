@@ -306,6 +306,11 @@ impl super::WorkflowEngine {
     }
 }
 
+/// Identifies a start before it stores either a run or an acknowledgment of that run.
+pub(crate) fn mint_run_id() -> WorkflowRunId {
+    WorkflowRunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id")
+}
+
 impl WorkflowRunStarter {
     /// The starter over `dependencies`.
     pub(crate) fn new(dependencies: WorkflowRunStarterDependencies) -> Self {
@@ -379,8 +384,10 @@ impl WorkflowRunStarter {
         retried: Option<&RetriedRun>,
         node_run: (Option<WorkflowNodeRun>, Option<StartedNodeRun>),
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
-        let workflow_run_id =
-            WorkflowRunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        let workflow_run_id = checked
+            .fire
+            .as_ref()
+            .map_or_else(mint_run_id, |fire| fire.run_id);
         // Held until the start returns, so a leftover sweep leaves what it stores or binds alone.
         let _under_way = self.runs_under_way.hold(workflow_run_id);
         let is_run_owned = checked.project_root.is_some();

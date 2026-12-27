@@ -1,4 +1,4 @@
-//! A single IPv4 loopback listener. Only a token digest crosses into the trigger worker.
+//! A single IPv4 loopback listener. Authenticate before receiving a delivery body.
 
 use std::error::Error;
 use std::io::ErrorKind;
@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{FromRequest as _, Path, Request, State},
+    extract::{Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse as _, Response},
     routing::post,
@@ -16,7 +15,6 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
-use sidekicks_contracts::canonical_json::check_json_depth;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -37,9 +35,8 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, text_column};
-use sidekicks_store::database::writer::WriteError;
-use subtle::ConstantTimeEq as _;
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, mpsc, oneshot, watch},
@@ -55,13 +52,25 @@ use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
 use crate::not_found::WorkflowNotFound;
 
+mod intake;
+mod receipts;
+
+use intake::{Payload, WebhookDigest};
+pub(super) use receipts::Receipt;
+
 type Reply = (StatusCode, Json<Value>);
 
-/// A request awaiting token verification and admission.
+struct Target {
+    id: WorkflowDefinitionId,
+    version: WorkflowVersionId,
+    generation: WorkflowWebhookGenerationId,
+}
+
+/// A verified delivery. The worker checks its generation in order with rotations.
 pub(super) struct Call {
-    id: String,
-    digest: blake3::Hash,
-    body: Result<Bytes, StatusCode>,
+    target: Target,
+    body: Result<Payload, StatusCode>,
+    can_wait: bool,
     reply: oneshot::Sender<Result<Delivery, Reply>>,
 }
 
@@ -73,6 +82,8 @@ pub(super) struct Endpoint {
     pool: Arc<DatabaseReadPool>,
     finished: watch::Receiver<()>,
     requests: Arc<Semaphore>,
+    completions: Arc<Semaphore>,
+    writer: Arc<DatabaseWriter>,
     stop: CancellationToken,
 }
 
@@ -90,6 +101,8 @@ impl Endpoint {
             commands,
             finished,
             requests: Arc::new(Semaphore::new(16)),
+            completions: Arc::new(Semaphore::new(16)),
+            writer: Arc::clone(&services.writer),
             stop,
         }
     }
@@ -210,21 +223,10 @@ async fn receive(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    let Ok(_request) = endpoint.requests.try_acquire() else {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))).into_response();
-    };
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-        .map_or("", |(_, token)| token.trim());
-    let digest = blake3::hash(token.as_bytes());
-    let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    let unavailable = || empty(StatusCode::SERVICE_UNAVAILABLE);
     let reply = tokio::select! {
         ()=endpoint.stop.cancelled()=>unavailable(),
-        response=respond(&endpoint,id,digest,request)=>match response{
+        response=respond(&endpoint,id,request)=>match response{
             Ok(reply)=>reply,
             Err(error)=>{
                 tracing::error!(
@@ -244,28 +246,36 @@ async fn receive(
     response
 }
 
-async fn respond(
-    endpoint: &Endpoint,
-    id: String,
-    digest: blake3::Hash,
-    request: Request,
-) -> Result<Reply, PortError> {
-    // Authenticate even a rejected body. No extractor diagnostic or raw input crosses the wire.
-    let body = Bytes::from_request(request, &())
-        .await
-        .map_err(|error| error.status());
+fn empty(status: StatusCode) -> Reply {
+    (status, Json(json!({})))
+}
+
+async fn respond(endpoint: &Endpoint, id: String, request: Request) -> Result<Reply, PortError> {
+    let Ok(intake) = endpoint.requests.try_acquire() else {
+        return Ok(empty(StatusCode::TOO_MANY_REQUESTS));
+    };
+    let digest = WebhookDigest::from_headers(request.headers());
+    let Some(target) = endpoint.authenticate(id, digest).await? else {
+        return Ok(unauthorized());
+    };
+    let body = intake::read(request).await;
+    // Reserve a completion slot before issuing an on-finish start. A full set of long
+    // waits cannot occupy intake, and immediate calls never require a completion slot.
+    let completion = endpoint.completions.try_acquire().ok();
     let (reply, answer) = oneshot::channel();
     let call = Call {
-        id,
-        digest,
+        target,
         body,
+        can_wait: completion.is_some(),
         reply,
     };
     let mut changes = endpoint.finished.clone();
     if endpoint.commands.send(Command::Hook(call)).await.is_err() {
         return Err("the workflow service stopped".into());
     }
-    Ok(match answer.await? {
+    let answer = answer.await?;
+    drop(intake);
+    Ok(match answer {
         Ok(Delivery::Started(run)) => (
             StatusCode::ACCEPTED,
             Json(json!({"workflowRunId":run,"outcome":"started"})),
@@ -323,7 +333,7 @@ pub(super) async fn rotate(
     getrandom::fill(&mut random)
         .map_err(|error| HandlerError::Internal(error.to_string().into()))?;
     let token = URL_SAFE_NO_PAD.encode(random);
-    let digest = blake3::hash(token.as_bytes());
+    let digest = WebhookDigest::of(&token);
     let created_at = WireInstant::now();
     let generation_id = WorkflowWebhookGenerationId::try_from(mint_uuid_v7())
         .expect("a minted UUID is a webhook generation id");
@@ -345,7 +355,7 @@ pub(super) async fn rotate(
             text_binding("@version", request.workflow_version_id.text().as_str()),
             nullable_text_binding("@expected", expected.as_ref().map(UuidText::as_str)),
             text_binding("@generation", generation_id.text().as_str()),
-            text_binding("@hash", digest.to_hex().as_str()),
+            text_binding("@hash", &digest.stored()),
             text_binding("@at", created_at.as_str()),
         ]),
         expected_row_count: None,
@@ -427,36 +437,13 @@ pub(super) fn settle_waiting(
     }
 }
 
-impl Worker {
-    /// Authenticates and dispatches a call in the same order as rotations and disables.
-    pub(super) async fn webhook(&mut self, call: Call) {
-        let Call {
-            id,
-            digest,
-            body,
-            reply,
-        } = call;
-        let answer = self
-            .authenticate(id, digest, body)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::error!(
-                    error = error.as_ref() as &(dyn Error + 'static),
-                    "a webhook could not start its workflow"
-                );
-                Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
-            });
-        let _unheard = reply.send(answer);
-    }
-
+impl Endpoint {
     async fn authenticate(
-        &mut self,
+        &self,
         address: String,
-        digest: blake3::Hash,
-        body: Result<Bytes, StatusCode>,
-    ) -> Result<Result<Delivery, Reply>, PortError> {
+        digest: WebhookDigest,
+    ) -> Result<Option<Target>, PortError> {
         let saved = self
-            .services
             .pool
             .read(ReadLength::Short, move |connection| {
                 Ok::<_, PortError>(
@@ -465,7 +452,7 @@ impl Worker {
                             "SELECT d.id,
                                 (SELECT id FROM workflow_versions WHERE definition_id=d.id
                                     ORDER BY version_number DESC LIMIT 1),
-                                t.token_hash
+                                t.token_hash,t.generation_id
                              FROM workflow_definitions d
                              LEFT JOIN workflow_webhook_tokens t ON t.definition_id=d.id
                              WHERE d.id=?1 AND d.deleted_at IS NULL
@@ -477,29 +464,36 @@ impl Worker {
                                 text_column(row, 0, |text| WorkflowDefinitionId::new(&text))?,
                                 text_column(row, 1, |text| WorkflowVersionId::new(&text))?,
                                 row.get::<_, Option<String>>(2)?,
+                                optional_text_column(row, 3, |text| {
+                                    WorkflowWebhookGenerationId::new(&text)
+                                })?,
                             ))
                         })
                         .optional()?,
                 )
             })
             .await?;
-        let kept = saved
-            .as_ref()
-            .and_then(|(_, _, hash)| hash.as_deref())
-            .map(blake3::Hash::from_hex)
-            .transpose()?;
-        let expected = kept.unwrap_or_else(|| blake3::Hash::from_bytes([0; 32]));
-        let matches = bool::from(expected.as_bytes().ct_eq(digest.as_bytes()));
-        let Some((id, version, Some(_))) = saved.as_ref().filter(|_| matches) else {
-            if let Some((id, version, _)) = saved {
+        let matches = digest.matches(
+            saved
+                .as_ref()
+                .and_then(|(_, _, hash, _)| hash.as_deref())
+                .unwrap_or_default(),
+        );
+        let Some((id, version, _, Some(generation))) = saved.as_ref().filter(|_| matches) else {
+            if let Some((id, version, _, _)) = saved {
                 let mismatch = record(
                     id,
                     version,
                     &WireInstant::now(),
                     WorkflowWebhookFireOutcome::TokenMismatch,
                 );
-                match self.services.writer.write(vec![mismatch]).await {
-                    Ok(result) if result[0].row_count != 0 => self.publish_call(id),
+                match self.writer.write(vec![mismatch]).await {
+                    Ok(result) if result[0].row_count != 0 => {
+                        self.engine
+                            .definitions
+                            .changes_for_clients
+                            .webhook(Some(id));
+                    }
                     Ok(_) => {}
                     // The caller must receive the same refusal even if recording it failed.
                     Err(error) => tracing::error!(
@@ -508,20 +502,54 @@ impl Worker {
                     ),
                 }
             }
-            return Ok(Err(unauthorized()));
+            return Ok(None);
         };
-        let (id, version) = (*id, *version);
+        Ok(Some(Target {
+            id: *id,
+            version: *version,
+            generation: *generation,
+        }))
+    }
+}
+
+impl Worker {
+    /// Admit in order with other calls, rotations and disables.
+    pub(super) async fn webhook(&mut self, call: Call) {
+        let answer = self
+            .admit(call.target, call.body, call.can_wait)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "a webhook could not start its workflow"
+                );
+                Err(empty(StatusCode::SERVICE_UNAVAILABLE))
+            });
+        let _unheard = call.reply.send(answer);
+    }
+
+    async fn admit(
+        &mut self,
+        target: Target,
+        body: Result<Payload, StatusCode>,
+        can_wait: bool,
+    ) -> Result<Result<Delivery, Reply>, PortError> {
+        let Target {
+            id,
+            version,
+            generation,
+        } = target;
         let used = self
             .services
             .writer
             .write(vec![WriteStatement {
                 sql: "UPDATE workflow_webhook_tokens SET last_used_at=@at
-                    WHERE definition_id=@id AND token_hash=@hash"
+                    WHERE definition_id=@id AND generation_id=@generation"
                     .into(),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@id", id.text().as_str()),
                     text_binding("@at", WireInstant::now().as_str()),
-                    text_binding("@hash", digest.to_hex().as_str()),
+                    text_binding("@generation", generation.text().as_str()),
                 ]),
                 expected_row_count: None,
             }])
@@ -531,7 +559,25 @@ impl Worker {
         }
         // Accepted calls persist their outcome in the trigger transaction. Record refusals
         // separately against this saved version, so a replacement never inherits them.
-        let result = self.deliver_webhook(id, version, body).await;
+        let delivery = body.as_ref().ok().and_then(|payload| {
+            payload.delivery.as_ref().map(|key| Receipt {
+                id: key.clone(),
+                generation,
+                body: payload.hash,
+            })
+        });
+        if let Some(request) = &delivery
+            && let Some(prior) = request.prior(&self.services.pool, id).await?
+        {
+            self.publish_call(id);
+            if !can_wait && matches!(prior, Ok(Delivery::Finish(_))) {
+                return Ok(Err(empty(StatusCode::TOO_MANY_REQUESTS)));
+            }
+            return Ok(prior);
+        }
+        let result = self
+            .deliver_webhook(id, version, body, delivery.as_ref(), can_wait)
+            .await;
         let refusal = match &result {
             Ok(Ok(_)) => None,
             Ok(Err((outcome, _))) => Some(*outcome),
@@ -560,7 +606,9 @@ impl Worker {
         &mut self,
         id: WorkflowDefinitionId,
         version: WorkflowVersionId,
-        body: Result<Bytes, StatusCode>,
+        body: Result<Payload, StatusCode>,
+        request: Option<&Receipt>,
+        can_wait: bool,
     ) -> Result<Result<Delivery, (WorkflowWebhookFireOutcome, Reply)>, PortError> {
         let Some(armed) = self
             .armed
@@ -575,35 +623,27 @@ impl Worker {
         if armed.definition.version != version {
             return Err("The saved workflow changed before delivery.".into());
         }
-        let input = body.and_then(|bytes| {
-            if bytes.is_empty() {
-                Ok(json!({}))
-            } else {
-                serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
-            }
-        });
-        let input = match input {
-            // Leave room for the occurrence, durable queue and run input containers. A
-            // body that only just fits the parser on its own can block every later start.
-            Ok(input) if check_json_depth(&input).is_ok() => input,
-            Ok(_) => {
-                return Ok(Err((
-                    WorkflowWebhookFireOutcome::InvalidBody,
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"message":"Send JSON with fewer nested objects or arrays."})),
-                    ),
-                )));
-            }
+        let payload = match body {
+            Ok(payload) => payload,
             Err(status) => {
                 return Ok(Err((
                     WorkflowWebhookFireOutcome::InvalidBody,
-                    (status, Json(json!({"message":"Send a JSON body."}))),
+                    empty(status),
                 )));
             }
         };
-        let fire = Occurrence::new(WireInstant::now(), input, WorkflowStartedBy::Webhook {});
-        Ok(Ok(armed.deliver(&self.services, fire).await?))
+        if armed.options.on_finish() && !can_wait {
+            return Ok(Err((
+                WorkflowWebhookFireOutcome::Refused,
+                empty(StatusCode::TOO_MANY_REQUESTS),
+            )));
+        }
+        let fire = Occurrence::new(
+            WireInstant::now(),
+            payload.input,
+            WorkflowStartedBy::Webhook {},
+        );
+        Ok(Ok(armed.deliver(&self.services, fire, request).await?))
     }
 }
 
