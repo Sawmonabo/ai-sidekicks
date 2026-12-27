@@ -250,7 +250,7 @@ export class VoiceController {
                     else
                       this.report(press.sessionId, {
                         reason: "notice",
-                        words: "The draft changed. Dictate again to add words.",
+                        words: "Draft changed · Dictate again",
                       });
                   }
                 : undefined,
@@ -389,7 +389,7 @@ export class VoiceController {
       if (!confirmed && this.kindFor(explicitEnd) === "call") {
         this.report(explicitEnd, {
           reason: "notice",
-          words: "Audio stopped here. Couldn’t confirm that the call ended.",
+          words: "Audio stopped here · Couldn’t confirm the call ended",
         });
       }
     });

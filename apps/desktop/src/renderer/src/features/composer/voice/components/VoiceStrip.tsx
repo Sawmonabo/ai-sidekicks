@@ -140,7 +140,7 @@ function describeNotice(notice: VoiceNotice, account: string, kind: VoiceKind | 
     case "unavailable":
       return "This voice action isn’t available";
     case "tooLong":
-      return "Hold ended after two minutes. Try a shorter message.";
+      return "Hold ended after 2 minutes · Try a shorter message";
     case "notOn":
       return "Voice is off";
     case "notEntitled":
