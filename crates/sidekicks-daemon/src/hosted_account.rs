@@ -123,6 +123,14 @@ impl Session {
             .is_some_and(|record| record.user.is_some())
     }
 
+    fn sign_out_due(&self) -> bool {
+        self.pending_sign_out.is_some()
+            || self
+                .record
+                .as_ref()
+                .is_some_and(|record| record.remote_cleanup_user.is_some())
+    }
+
     fn state(&self, last_attempt: Option<AccountSignInLastAttempt>) -> PublishedAccount {
         let relay_origin = self.origin();
         let account = match self.record.as_ref().and_then(|record| record.user.as_ref()) {
@@ -180,7 +188,7 @@ impl HostedSignIn {
             pending_sign_out: None,
             name_unsaved: false,
         };
-        if session.signed_in() {
+        if session.signed_in() || session.sign_out_due() {
             session.due = Some(services.clock.now());
         }
         let due = session.due;

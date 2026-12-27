@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::integer::Port;
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -176,18 +177,20 @@ impl SharedPorts {
         Ok(())
     }
 
-    /// Stops sharing every port and closes every connection open on them, as removing this
-    /// machine does. Fails with [`WriteError`] when the rows were not removed, with nothing
-    /// changed. The call runs to its answer: a caller never drops its future, which would leave
-    /// memory behind the table.
-    pub(crate) async fn clear(&self) -> Result<(), WriteError> {
+    /// Commit the removal and its empty shared list together. A failed transaction leaves
+    /// the list unchanged. Hold the change lock until every existing connection is closed.
+    pub(crate) async fn clear_on_removal(
+        &self,
+        mut removal: Vec<WriteStatement>,
+    ) -> Result<(), WriteError> {
         let _change = self.changes.lock().await;
-        if lock(&self.list).ports.is_empty() {
-            return Ok(());
-        }
-        delete_every_shared_port(&self.writer).await?;
+        removal.push(delete_every_shared_port());
+        self.writer.write(removal).await?;
         {
             let mut list = lock(&self.list);
+            if list.ports.is_empty() {
+                return Ok(());
+            }
             list.listening.clear();
             for shared in list.ports.drain(..) {
                 shared.closed.cancel();
@@ -498,7 +501,7 @@ mod tests {
         );
 
         shared_ports
-            .clear()
+            .clear_on_removal(Vec::new())
             .await
             .expect("every port stops being shared");
         assert!(readded_closed.is_cancelled());

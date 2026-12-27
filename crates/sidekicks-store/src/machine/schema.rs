@@ -37,6 +37,8 @@ CREATE TABLE hosted_account (
   signed_out_cause  TEXT CHECK (
     signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn', 'machineKeyChanged')
   ),
+  -- Keep just the removed user until the settings file forgets this machine's approval.
+  remote_cleanup_user TEXT CHECK (remote_cleanup_user IS NULL OR user_id IS NULL),
   CHECK ((user_id IS NULL) = (display_name IS NULL)),
   CHECK (user_id IS NULL OR signed_out_cause IS NULL)
 ) STRICT;

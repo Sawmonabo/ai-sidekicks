@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
+use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::{AppVersion, MachineKeyReplacement};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
@@ -20,6 +21,7 @@ use sidekicks_contracts::method::Method;
 use sidekicks_contracts::relay::negotiation::{
     RelayNegotiate, RelayNegotiationRequest, RelayNegotiationResponse,
 };
+use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::trust_statement::{
     MachineIdentityKey, PlatformDescription, TrustStatement, TrustStatementHash,
 };
@@ -70,17 +72,24 @@ pub(crate) struct RemoteGrant {
     revocations: broadcast::Sender<Arc<TrustStatement>>,
 }
 
+impl HostedSignInStart {
+    /// The installation and issuer are fixed even while a removed user's approval is pending.
+    pub(super) fn remote_owner(&self, origin: &SiteOrigin, user: UserId) -> RemoteControlOwner {
+        RemoteControlOwner {
+            account: AccountSelection {
+                expected_user_id: user,
+                expected_relay_origin: origin.clone(),
+            },
+            machine_id: self.machines.machine_id().clone(),
+        }
+    }
+}
+
 impl RemoteGrant {
     pub(super) fn new(services: &HostedSignInStart, record: &HostedAccount) -> Option<Self> {
         let user = record.user.as_ref()?;
         Some(Self {
-            identity: RemoteControlOwner {
-                account: AccountSelection {
-                    expected_user_id: user.user_id,
-                    expected_relay_origin: record.relay_origin.clone(),
-                },
-                machine_id: services.machines.machine_id().clone(),
-            },
+            identity: services.remote_owner(&record.relay_origin, user.user_id),
             stop: services.stop.child_token(),
             relay_devices: Arc::default(),
             peers: watch::Sender::new(Arc::default()),

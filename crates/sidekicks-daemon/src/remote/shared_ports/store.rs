@@ -142,16 +142,13 @@ pub(crate) async fn delete_shared_port(
     Ok(())
 }
 
-/// Removes every row. Fails as [`DatabaseWriter::write`] does.
-pub(crate) async fn delete_every_shared_port(writer: &DatabaseWriter) -> Result<(), WriteError> {
-    writer
-        .write(vec![WriteStatement {
-            sql: Cow::Borrowed(DELETE_EVERY_SHARED_PORT_SQL),
-            bindings: StatementBindings::None,
-            expected_row_count: None,
-        }])
-        .await?;
-    Ok(())
+/// Clear the list in the same transaction that removes the registration.
+pub(super) fn delete_every_shared_port() -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(DELETE_EVERY_SHARED_PORT_SQL),
+        bindings: StatementBindings::None,
+        expected_row_count: None,
+    }
 }
 
 fn port_binding(port: Port) -> (Cow<'static, str>, Value) {

@@ -26,11 +26,11 @@ impl InstantJob for HostedSignIn {
             }
             if session.attempt.is_some() {
                 self.end_attempt(&mut session, Some(AccountSignInLastAttempt::Expired {}));
-            } else if session.pending_sign_out.is_some() {
+            } else if session.sign_out_due() {
                 if let Err(error) = self.flush_sign_out(&mut session).await {
                     tracing::error!(
                         error = error.as_ref() as &dyn std::error::Error,
-                        "the sign-out is still unsaved"
+                        "the sign-out could not be completed"
                     );
                 }
             } else if session.signed_in() {

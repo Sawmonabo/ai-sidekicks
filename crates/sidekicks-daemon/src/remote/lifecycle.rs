@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::direct::DirectPeers;
 use super::relay;
 use super::shared_ports::SharedPorts;
-use crate::daemon::machine_settings::file::MachineSettingsFile;
+use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
 use crate::ipc::local_gateway::GatewayServices;
 use crate::orchestration::session_messages::SessionMessageService;
@@ -54,8 +54,11 @@ pub(crate) type UpdateRemoteControl = Arc<
 >;
 
 /// Clear exactly the registration whose removal the issuer has confirmed.
-pub(crate) type RemoteCleanup =
-    Arc<dyn Fn(RemoteControlOwner) -> BoxFuture<'static, Result<(), HandlerError>> + Send + Sync>;
+pub(crate) struct RemoteCleanup {
+    file: Arc<MachineSettingsFile>,
+    /// Holds the list lock across the sign-out transaction and publishing the empty list.
+    pub(crate) shared_ports: Arc<SharedPorts>,
+}
 
 /// One service owns the user's changes and one connected lifetime at a time.
 pub(crate) struct RemoteControl {
@@ -795,27 +798,28 @@ impl RemoteControl {
 }
 
 impl RemoteStart {
-    /// Remove a deleted account's local receipts before another sign-in. The caller holds
-    /// the account lock, so this takes only the file lock. Fails if the file cannot be saved.
+    /// Use the same settings file and port list as an active connection.
     pub(crate) fn cleanup(&self) -> RemoteCleanup {
-        let file = Arc::clone(&self.file);
-        let shared_ports = Arc::clone(&self.shared_ports);
-        Arc::new(move |owner| {
-            let file = Arc::clone(&file);
-            let shared_ports = Arc::clone(&shared_ports);
-            async move {
-                let receipts = file
-                    .change_remote(|approvals| {
-                        clear_owner(approvals, &owner);
-                        approvals.displaced.retain(|entry| entry.owner != owner);
-                    })
-                    .await;
-                let cleared = shared_ports.clear().await;
-                receipts?;
-                cleared.map_err(|error| HandlerError::Internal(Box::new(error)))
-            }
-            .boxed()
-        })
+        RemoteCleanup {
+            file: Arc::clone(&self.file),
+            shared_ports: Arc::clone(&self.shared_ports),
+        }
+    }
+}
+
+impl RemoteCleanup {
+    /// Forget only this registration under the account lock. Propagate settings write failures.
+    pub(crate) async fn clear_approval(
+        &self,
+        owner: &RemoteControlOwner,
+    ) -> Result<(), MachineSettingsFileError> {
+        self.file
+            .change_remote(|approvals| {
+                clear_owner(approvals, owner);
+                approvals.displaced.retain(|entry| &entry.owner != owner);
+            })
+            .await?;
+        Ok(())
     }
 }
 

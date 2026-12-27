@@ -24,7 +24,7 @@ use crate::database::stored_column::closed_word;
 use crate::database::writer::{DatabaseWriter, WriteError};
 
 const SELECT_HOSTED_ACCOUNT_SQL: &str =
-    "SELECT relay_origin, user_id, display_name, signed_out_cause, relay_spki
+    "SELECT relay_origin, user_id, display_name, signed_out_cause, relay_spki, remote_cleanup_user
      FROM hosted_account WHERE singleton = 1";
 
 const RECORD_HOSTED_SIGN_IN_SQL: &str =
@@ -32,10 +32,12 @@ const RECORD_HOSTED_SIGN_IN_SQL: &str =
      VALUES (1, @relayOrigin, @relaySpki, @userId, @displayName)
      ON CONFLICT(singleton) DO UPDATE SET
        user_id = excluded.user_id, display_name = excluded.display_name, signed_out_cause = NULL
-     WHERE relay_origin = excluded.relay_origin AND relay_spki IS excluded.relay_spki";
+     WHERE relay_origin = excluded.relay_origin AND relay_spki IS excluded.relay_spki
+       AND remote_cleanup_user IS NULL";
 
 const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
-    "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause
+    "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause,
+       remote_cleanup_user = @removed
      WHERE singleton = 1 AND relay_origin = @origin AND user_id = @user";
 
 const UPDATE_HOSTED_NAME_SQL: &str = "UPDATE hosted_account SET display_name = @displayName
@@ -52,6 +54,8 @@ pub struct HostedAccount {
     pub user: Option<AccountReadResponse>,
     /// Why the relay signed this machine out, kept until the next sign-in.
     pub signed_out_cause: Option<AccountSignOutCause>,
+    /// The removed registration whose settings still need clearing before another sign-in.
+    pub remote_cleanup_user: Option<UserId>,
 }
 
 /// Why the hosted sign-in record could not be read.
@@ -100,13 +104,15 @@ pub async fn read_hosted_account(
                             row.get::<_, Option<String>>(2)?,
                             row.get::<_, Option<String>>(3)?,
                             row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
                         ))
                     })
                     .optional()?,
             )
         })
         .await?;
-    let Some((relay_origin, user_id, display_name, signed_out_cause, relay_spki)) = stored else {
+    let Some((relay_origin, user_id, display_name, signed_out_cause, relay_spki, removed)) = stored
+    else {
         return Ok(None);
     };
     Ok(Some(HostedAccount {
@@ -117,10 +123,12 @@ pub async fn read_hosted_account(
             .map(|pin| Sha256Hex::new(pin).ok_or(HostedAccountError::StoredRelayPin))
             .transpose()?,
         user: match (user_id, display_name) {
-            (Some(id), Some(name)) if signed_out_cause.is_none() => Some(AccountReadResponse {
-                user_id: UserId::new(&id).map_err(HostedAccountError::StoredUserId)?,
-                display_name: FreeFormText::new(name)?,
-            }),
+            (Some(id), Some(name)) if signed_out_cause.is_none() && removed.is_none() => {
+                Some(AccountReadResponse {
+                    user_id: UserId::new(&id).map_err(HostedAccountError::StoredUserId)?,
+                    display_name: FreeFormText::new(name)?,
+                })
+            }
             (None, None) => None,
             _ => return Err(HostedAccountError::Inconsistent),
         },
@@ -128,6 +136,11 @@ pub async fn read_hosted_account(
             .map(closed_word::<AccountSignOutCause>)
             .transpose()
             .map_err(HostedAccountError::StoredSignOutCause)?,
+        remote_cleanup_user: removed
+            .as_deref()
+            .map(UserId::new)
+            .transpose()
+            .map_err(HostedAccountError::StoredUserId)?,
     }))
 }
 
@@ -157,6 +170,7 @@ pub async fn record_hosted_sign_in(
         relay_spki,
         user: Some(user),
         signed_out_cause: None,
+        remote_cleanup_user: None,
     })
 }
 
@@ -213,18 +227,18 @@ fn identity_bindings(
     ]
 }
 
-/// End the selected sign-in together with any statements that withdrew this machine's key.
+/// End the selected sign-in in the transaction that also removes its shares, if required.
 /// A changed account or head refuses the write. Only account deletion removes history.
-pub async fn record_hosted_sign_out(
-    writer: &DatabaseWriter,
-    origin: &SiteOrigin,
+pub fn hosted_sign_out_statements(
+    record: &HostedAccount,
     user: UserId,
-    cause: Option<AccountSignOutCause>,
     account_deleted: bool,
     trust: Option<&TrustedSuffix>,
-) -> Result<(), WriteError> {
-    let cause =
-        cause.map(|cause| serde_json::to_value(cause).expect("a sign-out cause writes as JSON"));
+) -> Vec<WriteStatement> {
+    let origin = &record.relay_origin;
+    let cause = record
+        .signed_out_cause
+        .map(|cause| serde_json::to_value(cause).expect("a sign-out cause writes as JSON"));
     let cause = cause
         .as_ref()
         .map(|cause| cause.as_str().expect("a sign-out cause writes as one word"));
@@ -243,15 +257,46 @@ pub async fn record_hosted_sign_out(
             expected_row_count: None,
         });
     }
+    let user = user.text();
     writes.push(WriteStatement {
         sql: Cow::Borrowed(UPDATE_HOSTED_SIGN_OUT_SQL),
         bindings: StatementBindings::Named(vec![
             nullable_text_binding("@cause", cause),
+            nullable_text_binding(
+                "@removed",
+                record
+                    .remote_cleanup_user
+                    .is_some()
+                    .then_some(user.as_str()),
+            ),
             text_binding("@origin", origin.as_str()),
-            text_binding("@user", user.text().as_str()),
+            text_binding("@user", user.as_str()),
         ]),
         expected_row_count: Some(1),
     });
-    writer.write(writes).await?;
+    writes
+}
+
+/// Acknowledge the settings write only for this signed-out owner. A changed selection or
+/// database error refuses the acknowledgement. Repeating a completed write is harmless.
+pub async fn finish_remote_cleanup(
+    writer: &DatabaseWriter,
+    origin: &SiteOrigin,
+    user: UserId,
+) -> Result<(), WriteError> {
+    writer
+        .write(vec![WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE hosted_account SET remote_cleanup_user = NULL
+                 WHERE singleton = 1 AND relay_origin = @origin AND user_id IS NULL
+                   AND (remote_cleanup_user = @user OR remote_cleanup_user IS NULL)",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@origin", origin.as_str()),
+                text_binding("@user", user.text().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }])
+        .await?;
     Ok(())
 }

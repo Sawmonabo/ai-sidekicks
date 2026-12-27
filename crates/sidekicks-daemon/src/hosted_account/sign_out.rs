@@ -7,7 +7,7 @@ use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCaus
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::webauthn::ceremony::RefreshToken;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_store::machine::hosted_account::record_hosted_sign_out;
+use sidekicks_store::machine::hosted_account::{finish_remote_cleanup, hosted_sign_out_statements};
 use sidekicks_store::machine::registry::trust::TrustedSuffix;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -107,27 +107,13 @@ impl HostedSignIn {
         } else {
             None
         };
-        let deleted = matches!(
+        let removed = matches!(
             reason,
             SignOut::Deleted(_)
                 | SignOut::Untrusted(AccountSignOutCause::MachineRemoved, _)
                 | SignOut::Revoked(Some(AccountSignOutCause::MachineRemoved))
         );
-        let grant = session.remote.take();
-        let removed = grant
-            .as_ref()
-            .filter(|_| deleted)
-            .map(|remote| remote.identity.clone());
-        let mut retiring = grant.map(super::RemoteGrant::end);
-        if let Some(owner) = removed
-            && let Err(error) = (self.services.remote_cleanup)(owner).await
-        {
-            tracing::error!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "the remote approval of a removed machine could not be cleared"
-            );
-            failure = Some(Box::new(error) as AccountError);
-        }
+        let mut retiring = session.remote.take().map(super::RemoteGrant::end);
         if let Some(original) = local {
             failure = self
                 .revocations
@@ -150,6 +136,7 @@ impl HostedSignIn {
             .take()
             .expect("the selected account was signed in")
             .user_id;
+        record.remote_cleanup_user = removed.then_some(user);
         record.signed_out_cause = match reason {
             SignOut::Untrusted(cause, _) => Some(cause),
             SignOut::Local(cause) | SignOut::Deleted(cause) | SignOut::Revoked(cause) => cause,
@@ -171,6 +158,51 @@ impl HostedSignIn {
         self: &Arc<Self>,
         session: &mut Session,
     ) -> Result<(), AccountError> {
+        if !session.sign_out_due() {
+            return Ok(());
+        }
+        let result = self.save_sign_out(session).await;
+        // Credential retirement has its own recovery. Even if it failed, finish clearing
+        // the settings file once the sign-out and the empty port list are durable.
+        let cleanup = if session.pending_sign_out.is_none() {
+            self.clear_remote_approval(session).await
+        } else {
+            Ok(())
+        };
+        if session.sign_out_due() {
+            if !self.services.stop.is_cancelled() {
+                let next = retry_wait(session.retry).map(|delay| self.services.clock.now() + delay);
+                session.retry = session.retry.saturating_add(1);
+                self.schedule(session, next);
+            }
+        } else {
+            session.retry = 0;
+            self.schedule(session, None);
+        }
+        if let Err(error) = &cleanup {
+            tracing::error!(
+                error = error.as_ref() as &dyn std::error::Error,
+                "the remote approval of a removed machine still needs clearing"
+            );
+        }
+        result.and(cleanup)
+    }
+
+    async fn clear_remote_approval(&self, session: &mut Session) -> Result<(), AccountError> {
+        let record = session
+            .record
+            .as_mut()
+            .expect("a sign-out retains its issuer");
+        if let Some(user) = record.remote_cleanup_user {
+            let owner = self.services.remote_owner(&record.relay_origin, user);
+            self.services.remote_cleanup.clear_approval(&owner).await?;
+            finish_remote_cleanup(&self.services.writer, &record.relay_origin, user).await?;
+            record.remote_cleanup_user = None;
+        }
+        Ok(())
+    }
+
+    async fn save_sign_out(self: &Arc<Self>, session: &mut Session) -> Result<(), AccountError> {
         let Some(pending) = &session.pending_sign_out else {
             return Ok(());
         };
@@ -183,29 +215,25 @@ impl HostedSignIn {
             SignOut::Untrusted(_, trust) => trust.as_ref(),
             SignOut::Local(_) | SignOut::Deleted(_) | SignOut::Revoked(_) => None,
         };
-        if let Err(error) = record_hosted_sign_out(
-            &self.services.writer,
-            &origin,
+        let writes = hosted_sign_out_statements(
+            record,
             pending.user,
-            record.signed_out_cause,
             matches!(pending.reason, SignOut::Deleted(_)),
             trust,
-        )
-        .await
-        {
-            if !self.services.stop.is_cancelled() {
-                let next = retry_wait(session.retry).map(|delay| self.services.clock.now() + delay);
-                session.retry += 1;
-                self.schedule(session, next);
-            }
-            return Err(Box::new(error));
+        );
+        if record.remote_cleanup_user.is_some() {
+            self.services
+                .remote_cleanup
+                .shared_ports
+                .clear_on_removal(writes)
+                .await?;
+        } else {
+            self.services.writer.write(writes).await?;
         }
         let pending = session
             .pending_sign_out
             .take()
             .expect("the pending sign-out committed");
-        session.retry = 0;
-        self.schedule(session, None);
         let original = match pending.reason {
             SignOut::Local(_) => return Ok(()),
             SignOut::Untrusted(..) => OriginalToken::Transfer {
