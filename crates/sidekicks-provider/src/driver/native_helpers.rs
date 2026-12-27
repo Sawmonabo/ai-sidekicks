@@ -17,6 +17,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPT
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemId, QueuedAgentPick};
@@ -373,8 +374,19 @@ pub struct IdleHelperMessage {
         Box<dyn FnOnce(RunId) -> BoxFuture<'static, Result<IdleHelperReceipt, DriverError>> + Send>,
 }
 
+/// Provider evidence for the exact conversation before and after a helper cut.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperHistory {
+    /// Every turn in the reviewed conversation.
+    pub original: Sha256Hex,
+    /// Every turn before the first approved removal, including an empty history.
+    pub retained: Sha256Hex,
+}
+
 /// The owning conversation and the first whole turn outside its agreement.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelperRewind {
     /// The session that resumed the helper.
     pub session_id: SessionId,
@@ -393,13 +405,15 @@ pub struct HelperRewind {
     /// Exact suffix in order. Empty if the first difference shares a turn
     /// with agreed work or the provider has no native cut.
     pub turns: Vec<ProviderTurnId>,
+    /// Absent while requesting a preview. Required to apply or confirm a cut.
+    pub history: Option<HelperHistory>,
 }
 
 /// A preview or a confirmed native cut. Only the latter can authorize file restoration.
 pub enum HelperRewindResult {
     /// The provider accepts this kind of boundary.
-    Available,
-    /// The native cut succeeded.
+    Available(HelperHistory),
+    /// The native cut succeeded or the exact retained history was confirmed.
     Applied,
     /// The reason the person cannot undo this helper's work.
     Unavailable(&'static str),

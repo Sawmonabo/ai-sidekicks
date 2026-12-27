@@ -5,9 +5,11 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::ProviderTurnId;
-use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
+use sidekicks_provider::driver::native_helpers::{HelperHistory, HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::rewind::{
     RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
@@ -419,7 +421,8 @@ pub(crate) async fn revert_helper(
     if record.session_id != target.session_id
         || record.provider_account_id != target.account
         || record.thread_id != target.root
-        || (apply && record.binding_id.as_ref() != Some(&target.binding_id))
+        || ((apply || target.history.is_some())
+            && record.binding_id.as_ref() != Some(&target.binding_id))
         || id == target.root
         || record.delivery.waiting_helper_thread_ids.contains(id)
         || record
@@ -467,11 +470,14 @@ pub(crate) async fn revert_helper(
                     != crate::service::supervisor::routing::CodexMultiAgentVersion::V1
             {
                 return Ok(Unavailable(
-                    "Codex doesn’t allow direct changes to this Sidekick’s conversation. Its changes stay in place.",
+                    "Codex doesn’t allow direct changes to this Sidekick’s conversation.",
                 ));
             }
             cold = thread.status == Some(CodexThreadStatus::NotLoaded);
-            if apply && !cold && thread.status != Some(CodexThreadStatus::Idle) {
+            if (apply || target.history.is_some())
+                && !cold
+                && thread.status != Some(CodexThreadStatus::Idle)
+            {
                 return Ok(Unavailable(
                     "Codex can only undo this Sidekick’s work when it’s idle.",
                 ));
@@ -481,7 +487,7 @@ pub(crate) async fn revert_helper(
     }
     let Some(before) = target.turns.first() else {
         return Ok(Unavailable(
-            "Codex can only undo a whole turn. It couldn’t verify a separate turn for the extra work.",
+            "Codex can only undo a whole turn. The extra work needs its own turn.",
         ));
     };
     if apply && cold {
@@ -504,21 +510,46 @@ pub(crate) async fn revert_helper(
             return Ok(Unavailable(CHANGED));
         }
     }
-    let turns = read_codex_turns(&connection, id).await?;
-    let Some(cut) = turns.iter().position(|turn| turn.id == before.as_str()) else {
+    let turns = super::history::record::helper_history(&connection, id)
+        .await
+        .map_err(CodexError::Driver)?;
+    let digest = |turns: &[(String, Sha256Hex)]| {
+        digest_canonical_json(&serde_json::json!(turns))
+            .expect("turn ids and digests have bounded depth")
+    };
+    let original = digest(&turns);
+    if !apply && let Some(expected) = &target.history {
+        // This read only reconciles a saved authorization. A missing id alone
+        // cannot tell us whether earlier work was also lost or a new turn arrived.
+        if original == expected.retained {
+            forget_helper_turns(record, target);
+            return Ok(Applied);
+        }
+        if original != expected.original {
+            return Ok(Unavailable(CHANGED));
+        }
+    }
+    let Some(cut) = turns.iter().position(|(turn, _)| turn == before.as_str()) else {
         return Ok(Unavailable(CHANGED));
     };
     if !turns[cut..]
         .iter()
-        .map(|turn| turn.id.as_str())
+        .map(|(turn, _)| turn.as_str())
         .eq(target.turns.iter().map(ProviderTurnId::as_str))
     {
         return Ok(Unavailable(
-            "Codex found other turns after this Sidekick’s last agreed turn. Its changes stay in place.",
+            "Codex found other turns after this Sidekick’s last agreed turn.",
         ));
     }
+    let history = HelperHistory {
+        original,
+        retained: digest(&turns[..cut]),
+    };
     if !apply {
-        return Ok(Available);
+        return Ok(Available(history));
+    }
+    if target.history.as_ref() != Some(&history) {
+        return Ok(Unavailable(CHANGED));
     }
     call.check()?;
     if !service.registered_on(&record.inbound, &target.root)
@@ -540,14 +571,24 @@ pub(crate) async fn revert_helper(
                 "Codex can’t undo a temporary Sidekick conversation.",
             ));
         }
-        Err(error) if error.is_standing_refusal() => {
+        Err(error)
+            if error.is_standing_refusal()
+                || error.is_service_overloaded()
+                || error.is_service_draining() =>
+        {
             return Ok(Unavailable(
                 "Codex declined to undo this Sidekick’s conversation. Its changes stay in place.",
             ));
         }
         other => other?,
     }
-    // A later helper message must not reuse an approval or hook for a removed turn.
+    forget_helper_turns(record, target);
+    Ok(Applied)
+}
+
+// A later helper message must not reuse an approval or hook for a removed turn.
+fn forget_helper_turns(record: &mut CodexSessionRecord, target: &HelperRewind) {
+    let id = target.helper.as_str();
     for child in record
         .delivery
         .child_run_by_thread_id
@@ -558,12 +599,11 @@ pub(crate) async fn revert_helper(
         if child
             .hook_turn_id
             .as_ref()
-            .is_some_and(|turn_id| turns[cut..].iter().any(|turn| turn.id == *turn_id))
+            .is_some_and(|turn_id| target.turns.iter().any(|turn| turn.as_str() == turn_id))
         {
             child.hook_turn_id = None;
         }
     }
-    Ok(Applied)
 }
 
 /// Cuts before a turn, using a copied fork when Codex refuses an in-place revert on that

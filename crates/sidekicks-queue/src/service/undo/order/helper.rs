@@ -16,12 +16,14 @@ use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResul
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
-use sidekicks_session::checkpoints::restore_cuts::{
-    FilesPutBack, RecordedCut, record_cut_statement,
-};
+use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
-use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
+use sidekicks_session::checkpoints::store::restores::{
+    AcceptedRestore, HelperCut, RestoreIdentity,
+};
+use sidekicks_session::interventions::store::run_at_version_statement;
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_provider};
+use sidekicks_session::run::recovery::RecoveryRequest;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -43,14 +45,40 @@ pub struct HelperRestore {
     pub provider: ProviderId,
     /// Local agreement used to check the provider again after all waits.
     pub params: ReadRecordParams,
-    /// Owned file calls only, keyed by the original question.
-    pub point: Checkpoint,
-    /// Provider suffix included in the preview digest.
-    pub proof: Sha256Hex,
-    /// Only this native conversation can be reverted.
-    pub target: HelperRewind,
+    /// Approved conversation and files, retained until the cut is confirmed.
+    pub cut: HelperCut,
     /// The guard, resolution and any local unseen markers.
     pub write: RunWriteCompanions,
+}
+
+/// Bind agreement to the original owner and every local anchor. A changed
+/// provider suffix cannot change what we expected the cut to retain.
+pub fn agreement_proof(
+    params: &ReadRecordParams,
+    target: &HelperRewind,
+    reading: &RecordReading,
+) -> Option<Sha256Hex> {
+    let positions: Vec<_> = params
+        .anchors
+        .iter()
+        .map(|anchor| (anchor.run_id, anchor.sequence))
+        .collect();
+    digest_canonical_json(
+        &serde_json::to_value((
+            params.session_id,
+            params.run_id,
+            params.agent_id,
+            &target.account,
+            &target.root,
+            &target.helper,
+            &target.ancestors,
+            positions,
+            reading.agreed_anchor.as_ref().map(|anchor| anchor.sequence),
+            &reading.missing_turn_openings,
+        ))
+        .ok()?,
+    )
+    .ok()
 }
 
 /// Bind the content and order of the provider suffix, including a changed tool result
@@ -68,32 +96,50 @@ pub fn record_proof(
         }
         steps.push((&step.provider_id, &step.cut_before_turn, rows));
     }
-    digest_canonical_json(
-        &serde_json::to_value((
-            params.session_id,
-            params.run_id,
-            &params.binding_id,
-            &target.account,
-            &target.root,
-            &target.helper,
-            &target.ancestors,
-            reading.agreed_anchor.as_ref().map(|anchor| anchor.sequence),
-            &reading.missing_turn_openings,
-            steps,
-        ))
-        .ok()?,
-    )
-    .ok()
+    let agreement = agreement_proof(params, target, reading)?;
+    digest_canonical_json(&serde_json::to_value((agreement, steps)).ok()?).ok()
 }
 
 impl UndoService {
+    /// A disconnected control can still be using the provider. Wait for it
+    /// before checking whether its grant needs a read-only reconciliation.
+    pub async fn awaiting_helper(
+        &self,
+        request: RecoveryRequest,
+    ) -> Result<Option<AcceptedRestore>, UndoError> {
+        let _one = self.queue.undos.acquire(request.session_id).await;
+        Ok(self
+            .queue
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(RestoreIdentity::awaiting_helper(
+                    reader,
+                    request.session_id,
+                    &request.id,
+                )?)
+            })
+            .await?)
+    }
+
+    /// A second preview never replaces a pending grant. Wake the same
+    /// read-only comparison after the provider becomes reachable again.
+    pub async fn check_helper_review(&self, request: RecoveryRequest) -> Result<(), UndoError> {
+        if self.awaiting_helper(request).await?.is_some() {
+            self.queue.interrupted_undo.notify_one();
+            return Err(UndoError::HelperUnavailable(
+                "Checking the previous Undo. You can keep the current conversation and files.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Read just the verified captures of this helper, even with no local opener.
     pub async fn preview_helper(
         &self,
         helper: &HelperRestore,
         files: &CheckpointFiles,
     ) -> Result<SessionRestorePreviewResponse, UndoError> {
-        let point = &helper.point;
+        let point = &helper.cut.point;
         let mut preview = SessionRestorePreviewResponse {
             opening_words: Some("this Sidekick’s extra work".to_owned()),
             ..SessionRestorePreviewResponse::default()
@@ -159,14 +205,14 @@ impl UndoService {
         &self,
         plan: &HelperRestore,
     ) -> Result<std::sync::Arc<dyn ProviderDriver>, UndoError> {
-        let run = plan.point.run_id;
-        let session = plan.point.session_id;
-        if plan.target.run_id != run
-            || plan.target.session_id != session
+        let run = plan.cut.point.run_id;
+        let session = plan.cut.point.session_id;
+        if plan.cut.target.run_id != run
+            || plan.cut.target.session_id != session
             || plan.params.run_id != run
             || plan.params.session_id != session
-            || plan.params.binding_id != plan.target.binding_id
-            || plan.params.subagent_id.as_ref() != Some(&plan.target.helper)
+            || plan.params.binding_id != plan.cut.target.binding_id
+            || plan.params.subagent_id.as_ref() != Some(&plan.cut.target.helper)
         {
             return Err(UndoError::Superseded);
         }
@@ -179,7 +225,8 @@ impl UndoService {
             .read_record_after(plan.params.clone())
             .await
             .map_err(QueueError::from)?;
-        if record_proof(&plan.params, &plan.target, &reading).as_ref() != Some(&plan.proof) {
+        if record_proof(&plan.params, &plan.cut.target, &reading).as_ref() != Some(&plan.cut.proof)
+        {
             return Err(UndoError::Superseded);
         }
         let guards = plan.write.statements.clone();
@@ -223,6 +270,47 @@ impl UndoService {
         Ok(driver)
     }
 
+    async fn cut_helper(
+        &self,
+        driver: &dyn ProviderDriver,
+        identity: &RestoreIdentity,
+        plan: &HelperRestore,
+    ) -> Result<(), UndoError> {
+        match driver
+            .rewind_helper(plan.cut.target.clone(), true)
+            .await
+            .map_err(QueueError::from)?
+        {
+            HelperRewindResult::Applied => {}
+            HelperRewindResult::Unavailable(reason) => {
+                self.queue
+                    .save_restore(identity.withdraw_helper(&plan.cut))
+                    .await
+                    .map_err(QueueError::from)?;
+                return Err(UndoError::HelperUnavailable(reason));
+            }
+            HelperRewindResult::Available(_) => return Err(UndoError::Superseded),
+        }
+        let mut write = plan.write.clone();
+        write.statements.extend(identity.confirm_helper(&plan.cut));
+        let settled = self
+            .queue
+            .engine
+            .finalize_resumed_run(
+                &plan.live,
+                RunState::WaitingForInput,
+                ProviderTurnAnswer::Gone,
+                write,
+                None,
+            )
+            .await
+            .map_err(QueueError::from)?;
+        if !settled.is_written {
+            return Err(UndoError::Superseded);
+        }
+        Ok(())
+    }
+
     async fn restore_helper(
         &self,
         run: RunId,
@@ -249,7 +337,9 @@ impl UndoService {
             || request.resend.is_some()
             || request.restart_agreed.is_some()
             || request.stops != SessionRestoreStops::default()
-            || !matches!(&request.target, SessionRestoreTarget::Snapshot { snapshot_id } if snapshot_id.as_str() == identity.key.as_str())
+            || !matches!(&request.target,
+                SessionRestoreTarget::Snapshot { snapshot_id }
+                    if snapshot_id.as_str() == identity.key.as_str())
         {
             return Err(UndoError::Superseded);
         }
@@ -262,87 +352,70 @@ impl UndoService {
                 && point.run_id == run
                 && point.checkpoint_id.as_str() == identity.key.as_str()
         };
-        let unfinished = |error| UndoError::Unfinished(Box::new(error));
-        let (sequence, result) =
-            if let Some(cut) = recorded_cut(self, session, &identity.key).await? {
-                if !valid(&cut.checkpoint) || !cut.draft.is_empty() || cut.resend.is_some() {
-                    return Err(UndoError::PendingCut);
-                }
-                resume_helper_files(files, &identity, &cut).await?
-            } else {
-                let plan = plan
-                    .filter(|plan| valid(&plan.point))
-                    .ok_or(UndoError::Superseded)?;
-                let (freeze, apply) = match files.prepare(&plan.point, &identity).await {
-                    Ok(prepared) => prepared,
-                    Err(failure) => {
-                        return Ok(restore_outcome(
-                            request.scope,
-                            Some(Err(failure.clone())),
-                            Some(FilesPutBack::Failed(failure)),
-                        ));
-                    }
-                };
-                let driver = self.verify_helper(&plan).await?;
-                let mut write = plan.write;
-                write.statements.push(identity.record(None));
-                write.statements.push(freeze.ok_or(UndoError::PendingCut)?);
-                write.statements.push(record_cut_statement(
-                    session,
-                    &identity.key,
-                    &plan.point,
-                    &[],
-                    None,
-                ));
-                match driver
-                    .rewind_helper(plan.target, true)
-                    .await
-                    .map_err(QueueError::from)?
-                {
-                    HelperRewindResult::Applied => {}
-                    HelperRewindResult::Unavailable(reason) => {
-                        return Err(UndoError::HelperUnavailable(reason));
-                    }
-                    HelperRewindResult::Available => return Err(UndoError::Superseded),
-                }
-                let settled = self
-                    .queue
-                    .engine
-                    .finalize_resumed_run(
-                        &plan.live,
-                        RunState::WaitingForInput,
-                        ProviderTurnAnswer::Gone,
-                        write,
-                        None,
-                    )
-                    .await
-                    .map_err(QueueError::from)?;
-                if !settled.is_written {
-                    return Err(UndoError::Superseded);
-                }
-                match apply.await {
-                    Err(error) if publication_unconfirmed(&error) => {
-                        // The durable cut now authorizes only the remaining frozen paths.
-                        sleep(RETRY_WAITS[0]).await;
-                        let cut = recorded_cut(self, session, &identity.key)
-                            .await?
-                            .filter(|cut| {
-                                cut.checkpoint == plan.point
-                                    && cut.draft.is_empty()
-                                    && cut.resend.is_none()
-                            })
-                            .ok_or(UndoError::PendingCut)?;
-                        resume_helper_files(files, &identity, &cut).await?
-                    }
-                    Err(error) => return Err(unfinished(error)),
-                    Ok(result) => {
-                        self.record_files(identity.clone(), result.clone())
-                            .await
-                            .map_err(unfinished)?;
-                        (plan.point.stop_sequence(), result)
-                    }
+        let cut = if let Some(saved) = recorded_cut(self, session, &identity.key).await? {
+            saved
+        } else {
+            let plan = plan
+                .filter(|plan| valid(&plan.cut.point))
+                .ok_or(UndoError::Superseded)?;
+            let (freeze, apply) = match files.prepare(&plan.cut.point, &identity).await {
+                Ok(prepared) => prepared,
+                Err(failure) => {
+                    return Ok(restore_outcome(
+                        request.scope,
+                        Some(Err(failure.clone())),
+                        Some(FilesPutBack::Failed(failure)),
+                    ));
                 }
             };
+            let driver = self.verify_helper(&plan).await?;
+            // A live guard and the immutable grant must both commit before
+            // dispatch. Neither this reservation nor a lost reply is a cut.
+            let mut reserve = plan.write.statements.clone();
+            reserve.push(run_at_version_statement(&run, plan.live.run.version));
+            reserve.push(identity.record(None));
+            reserve.push(freeze.ok_or(UndoError::PendingCut)?);
+            reserve.push(identity.stage_helper(&plan.cut));
+            self.queue
+                .writer
+                .write(reserve)
+                .await
+                .map_err(QueueError::from)?;
+            // Preparation holds temporary images until the durable plan owns
+            // them. Both first publication and replay use that saved plan.
+            drop(apply);
+            let attempt = self.cut_helper(driver.as_ref(), &identity, &plan).await;
+            if let Err(error) = attempt {
+                // The daemon rechecks the stored grant under the question lock
+                // even when the caller disconnected or the guard lost a race.
+                self.queue.interrupted_undo.notify_one();
+                if matches!(error, UndoError::HelperUnavailable(_)) {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    %run,
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the helper undo needs confirmation"
+                );
+                return Err(UndoError::HelperUnavailable(
+                    "Undo couldn’t be confirmed. The Sidekick’s files haven’t been restored.",
+                ));
+            }
+            recorded_cut(self, session, &identity.key)
+                .await?
+                .filter(|cut| cut.checkpoint == plan.cut.point)
+                .ok_or(UndoError::PendingCut)?
+        };
+        if !valid(&cut.checkpoint) || !cut.draft.is_empty() || cut.resend.is_some() {
+            return Err(UndoError::PendingCut);
+        }
+        let (sequence, result) = match resume_helper_files(files, &identity, &cut).await {
+            Err(UndoError::Unfinished(error)) if publication_unconfirmed(&error) => {
+                sleep(RETRY_WAITS[0]).await;
+                resume_helper_files(files, &identity, &cut).await?
+            }
+            result => result?,
+        };
         let outcome = restore_outcome(request.scope, Some(Ok(Vec::new())), Some(result));
         finish_restore(
             self,

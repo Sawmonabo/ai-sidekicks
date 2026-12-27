@@ -76,7 +76,8 @@ static INSERT_TURN_START_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
 // The version takes the checkpoint's next sequence, so the order recorded is the order kept.
 const INSERT_VERSION_SQL: &str = "INSERT INTO checkpoint_versions
   (checkpoint_id, sequence, path, leg, kind, copy_hash, permissions,
-   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count, after_image, executing_run_id)
+   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count, after_image,
+   executing_run_id)
   VALUES (@checkpointId,
           (SELECT COALESCE(MAX(sequence) + 1, 0) FROM checkpoint_versions
             WHERE checkpoint_id = @checkpointId),
@@ -87,7 +88,8 @@ static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO checkpoint_commands
   (window_id, checkpoint_id, tree_before, head_before, commit_before, git_common_dir,
-   ignored_folders, repo_mount_id, command, tool_call_id, apart_run_id, executing_run_id, started_at)
+   ignored_folders, repo_mount_id, command, tool_call_id, apart_run_id, executing_run_id,
+   started_at)
   VALUES (@windowId, @checkpointId, @treeBefore, @headBefore, @commitBefore, @gitCommonDir,
           @ignoredFolders, @repoMountId, @command, @toolCallId, @apartRunId, @executingRunId,
           {DATABASE_NOW_SQL})"

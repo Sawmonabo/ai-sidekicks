@@ -140,7 +140,13 @@ impl UndoService {
             let mut failures = 0usize;
             loop {
                 // If no failure was reported during the last pass, go dormant.
-                if service.queue.interrupted_undo.notified().now_or_never().is_none() {
+                if service
+                    .queue
+                    .interrupted_undo
+                    .notified()
+                    .now_or_never()
+                    .is_none()
+                {
                     failures = 0;
                     tokio::select! {
                         () = stop.cancelled() => return,
@@ -172,12 +178,19 @@ impl UndoService {
                     Ok(errors) => {
                         for (session, error) in errors {
                             if !storage_interrupted(&error) {
-                                tracing::warn!(%session, %error, "could not return the interrupted edit");
+                                tracing::warn!(
+                                    %session,
+                                    error = &error as &(dyn Error + 'static),
+                                    "could not return the interrupted edit"
+                                );
                             }
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "could not read interrupted edits");
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "could not read interrupted edits"
+                        );
                     }
                 }
                 recover().await;
@@ -204,7 +217,11 @@ impl UndoService {
             })
             .await?;
         match receipt {
-            RestoreReceipt::Proceed => Ok(SessionRestoreReceiptResponse::Absent {}),
+            // A helper grant without a confirmed cut cannot publish files. Leave the
+            // question open for Keep instead of trapping the person in receipt polling.
+            RestoreReceipt::Proceed | RestoreReceipt::AwaitingHelper => {
+                Ok(SessionRestoreReceiptResponse::Absent {})
+            }
             RestoreReceipt::Finished(result) => {
                 Ok(SessionRestoreReceiptResponse::Finished { result })
             }
@@ -347,34 +364,37 @@ impl UndoService {
         let mut confirmed = true;
         // A completed path list cannot prove the checkout passed final verification.
         // A saved aggregate is authoritative unless a retry can still improve it.
-        let result = if let Some(result) =
-            prior.filter(|_| changed || !pending.plan.requires_retry())
-        {
-            result
-        } else if changed {
-            match pending.plan.outcome(None) {
-                FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
-                    outcome,
-                    failure: SessionRestoreFailure {
-                        code: RefusalCode::SessionRestoreFailed,
-                        reason: NonEmptyText::new(
-                            "The restored files could not be verified".to_owned(),
-                        )
-                        .expect("a fixed cause"),
+        let result =
+            if let Some(result) = prior.filter(|_| changed || !pending.plan.requires_retry()) {
+                result
+            } else if changed {
+                match pending.plan.outcome(None) {
+                    FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
+                        outcome,
+                        failure: SessionRestoreFailure {
+                            code: RefusalCode::SessionRestoreFailed,
+                            reason: NonEmptyText::new(
+                                "The restored files could not be verified".to_owned(),
+                            )
+                            .expect("a fixed cause"),
+                        },
                     },
-                },
-                incomplete => incomplete,
-            }
-        } else {
-            let result = self
-                .apply_files(files, identity, point, &mut pending.plan, deferred)
-                .await?;
-            if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
-                tracing::warn!(%session, %error, "saving the file result with the final receipt");
-                confirmed = false;
-            }
-            result
-        };
+                    incomplete => incomplete,
+                }
+            } else {
+                let result = self
+                    .apply_files(files, identity, point, &mut pending.plan, deferred)
+                    .await?;
+                if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
+                    tracing::warn!(
+                        %session,
+                        error = &error as &(dyn Error + 'static),
+                        "saving the file result with the final receipt"
+                    );
+                    confirmed = false;
+                }
+                result
+            };
         let may_resend = if let Some(edit) = cut.and_then(|saved| saved.resend.as_ref()) {
             let id = key.clone();
             let staged = self

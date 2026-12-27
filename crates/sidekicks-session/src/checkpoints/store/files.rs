@@ -79,7 +79,8 @@ fn opening_words(
 const WINDOWS: &str = concat!(
     "SELECT commands.ignored_folders, commands.covered IS NOT 1
      FROM checkpoint_commands AS commands
-     JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
+     JOIN session_checkpoints AS checkpoints
+           ON checkpoints.checkpoint_id = commands.checkpoint_id
      WHERE ",
     available_checkpoints!(),
     " AND ",
@@ -90,7 +91,8 @@ const WINDOWS: &str = concat!(
 const BRANCH_MOVED: &str = concat!(
     "SELECT DISTINCT versions.path
      FROM checkpoint_commands AS commands
-     JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
+     JOIN session_checkpoints AS checkpoints
+           ON checkpoints.checkpoint_id = commands.checkpoint_id
      JOIN checkpoint_versions AS versions ON versions.window_id = commands.window_id
         AND versions.checkpoint_id = commands.checkpoint_id
      WHERE commands.tree_after IS NOT NULL AND commands.head_before IS NOT commands.head_after
@@ -103,7 +105,8 @@ const BRANCH_MOVED: &str = concat!(
 const HEAD_MOVES: &str = concat!(
     "SELECT DISTINCT commands.head_before, commands.head_after
      FROM checkpoint_commands AS commands
-     JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
+     JOIN session_checkpoints AS checkpoints
+           ON checkpoints.checkpoint_id = commands.checkpoint_id
      WHERE commands.tree_after IS NOT NULL AND commands.head_before IS NOT commands.head_after
         AND ",
     available_checkpoints!(),
@@ -155,20 +158,23 @@ static WRITES: LazyLock<String> = LazyLock::new(|| {
     let pending = PENDING_PATHS.as_str();
     let active = ACTIVE_WRITE.as_str();
     format!(
-    "WITH pending AS ({pending}), own AS (
+        "WITH pending AS ({pending}), own AS (
         SELECT versions.path,
                CASE WHEN pending.path IS NULL AND (@helperCalls IS NULL
                     OR capture.window_id IS NULL
                     OR (capture.covered IS 1 AND NOT EXISTS (
                          SELECT 1 FROM checkpoint_commands AS concurrent
-                           JOIN session_checkpoints AS owner ON owner.checkpoint_id = concurrent.checkpoint_id
+                           JOIN session_checkpoints AS owner
+                             ON owner.checkpoint_id = concurrent.checkpoint_id
                           WHERE owner.session_id = @sessionId
                             AND concurrent.window_id <> capture.window_id
                             AND concurrent.apart_run_id IS capture.apart_run_id
                             AND concurrent.started_at <= capture.ended_at
-                            AND (concurrent.ended_at IS NULL OR concurrent.ended_at >= capture.started_at))))
+                            AND (concurrent.ended_at IS NULL
+                                 OR concurrent.ended_at >= capture.started_at))))
                     THEN versions.after_image END AS after_image,
-               versions.rowid AS written, COALESCE(capture.started_at, versions.recorded_at) AS started,
+               versions.rowid AS written,
+               COALESCE(capture.started_at, versions.recorded_at) AS started,
                versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id,
                versions.leg
         FROM session_checkpoints AS checkpoints
@@ -199,7 +205,7 @@ static WRITES: LazyLock<String> = LazyLock::new(|| {
                                   WHERE session_id = @sessionId AND run_id = @runId
                                     AND epoch = @epoch AND position = @position LIMIT 1) END
     ORDER BY written"
-)
+    )
 });
 
 impl Checkpoint {
@@ -428,9 +434,12 @@ pub(in crate::checkpoints) fn capture_status(
     let bindings = ReachedBindings::new(point.session_id, point, &later);
     let mut statement = reader.prepare_cached(concat!(
         "SELECT commands.window_id FROM checkpoint_commands AS commands
-         JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
+         JOIN session_checkpoints AS checkpoints
+           ON checkpoints.checkpoint_id = commands.checkpoint_id
          WHERE commands.ended_at IS NULL AND ",
-        reached_checkpoints!(), " AND ", selected_commands!(),
+        reached_checkpoints!(),
+        " AND ",
+        selected_commands!(),
         " ORDER BY commands.rowid LIMIT 1"
     ))?;
     let open = statement

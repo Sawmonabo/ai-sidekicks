@@ -10,6 +10,7 @@ use sidekicks_contracts::run::control::{
     AgentRunRecoveryResolveRequest, AgentRunRecoveryResolveResponse, RunRecoveryChoice,
     RunRecoveryQuestion, RunRecoveryUndo,
 };
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreOutcome, SessionRestorePreviewRequest, SessionRestoreRequest,
     SessionRestoreScope, SessionRestoreTarget,
@@ -23,6 +24,7 @@ use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoError, UndoService
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
+use sidekicks_session::checkpoints::store::restores::AcceptedRestore;
 use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::provider_switch::ProviderSwitches;
@@ -60,7 +62,10 @@ impl RunRecovery {
             Ok(grants) => grants,
             Err(error) => {
                 if !self.undo.defer_interrupted(&error) || startup {
-                    tracing::warn!(%error, "could not read interrupted restores");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "could not read interrupted restores"
+                    );
                 }
                 return;
             }
@@ -70,6 +75,18 @@ impl RunRecovery {
                 break;
             }
             let session = grant.request.session_id;
+            if grant.helper.is_some()
+                && let Err(error) = self.reconcile_helper(&grant).await
+            {
+                if !self.undo.defer_interrupted(&error) || startup {
+                    tracing::warn!(
+                        %session,
+                        error = &error as &(dyn Error + 'static),
+                        "could not confirm the Sidekick’s interrupted undo"
+                    );
+                }
+                continue;
+            }
             let _hold = if let Some((run, _)) = &grant.recovery {
                 match self
                     .decisions
@@ -78,7 +95,7 @@ impl RunRecovery {
                 {
                     Ok((hold, request)) if request == grant.request => Some(hold),
                     Ok(_) => {
-                        tracing::warn!(%session, "the saved restore does not match the recovery answer");
+                        tracing::warn!(%session, "the restore does not match the recovery answer");
                         continue;
                     }
                     Err(error) => {
@@ -90,7 +107,11 @@ impl RunRecovery {
                                 &error
                             };
                         if !self.undo.defer_interrupted(cause) || startup {
-                            tracing::warn!(%session, %error, "could not verify the recovery answer");
+                            tracing::warn!(
+                                %session,
+                                error = &error as &(dyn Error + 'static),
+                                "could not verify the recovery answer"
+                            );
                         }
                         continue;
                     }
@@ -101,9 +122,43 @@ impl RunRecovery {
             if let Err(error) = self.undo.recover_files(&grant, &self.files, !startup).await
                 && (!self.undo.defer_interrupted(&error) || startup)
             {
-                tracing::warn!(%session, %error, "could not finish the interrupted restore");
+                tracing::warn!(
+                    %session,
+                    error = &error as &(dyn Error + 'static),
+                    "could not finish the interrupted restore"
+                );
             }
         }
+    }
+
+    // This pass runs after the provider resumes and before the queue can
+    // start a later turn. Never dispatch the native cut during recovery.
+    async fn reconcile_helper(&self, grant: &AcceptedRestore) -> Result<(), DomainError> {
+        let (run, _) = grant
+            .recovery
+            .as_ref()
+            .ok_or_else(|| refusal(RecoveryDecisionError::Stale))?;
+        let answer = self
+            .decisions
+            .answer(
+                *run,
+                &grant.request.client_idempotency_key,
+                RunRecoveryChoice::UndoToAgreed,
+                None,
+            )
+            .await
+            .map_err(refusal)?;
+        let current = self
+            .undo
+            .awaiting_helper(answer.request())
+            .await
+            .map_err(undo_failure)?
+            .filter(|current| current.identity() == grant.identity())
+            .ok_or_else(|| refusal(RecoveryDecisionError::Stale))?;
+        answer
+            .confirm_helper(&self.switches.providers, &current)
+            .await
+            .map_err(refusal)
     }
 
     /// Preview the point named by this specific open question, without ending its turn.
@@ -121,6 +176,12 @@ impl RunRecovery {
             )
             .await
             .map_err(refusal)?;
+        if answer.question().subagent_id.is_some() {
+            self.undo
+                .check_helper_review(answer.request())
+                .await
+                .map_err(undo_failure)?;
+        }
         Ok(self.review(&answer).await?.0)
     }
 
@@ -153,24 +214,9 @@ impl RunRecovery {
                     .recorded_undo(request.run_id, request.question_id)
                     .await
                     .map_err(refusal)?;
-                let result = self
-                    .undo
-                    .restore(
-                        restore,
-                        device,
-                        Arc::clone(&self.files),
-                        Some(RecoveryUndo {
-                            run_id: request.run_id,
-                            consent,
-                            settlement: None,
-                            helper: None,
-                        }),
-                    )
-                    .await
-                    .map_err(undo_failure)?;
-                return Ok(AgentRunRecoveryResolveResponse::Undo {
-                    result: Box::new(result),
-                });
+                return self
+                    .resume_undo(restore, request.run_id, device, consent)
+                    .await;
             }
             Err(error) => return Err(refusal(error)),
         };
@@ -199,7 +245,7 @@ impl RunRecovery {
                         .await
                         .map_err(failed)?;
                     answer
-                        .settle(&self.switches.providers)
+                        .settle(&self.switches.providers, None)
                         .await
                         .map_err(refusal)?;
                     let claim = RecoveryHandOver {
@@ -230,7 +276,7 @@ impl RunRecovery {
                             }
                             tracing::warn!(
                                 error = &*error as &(dyn Error + 'static),
-                                "the provider received the recovery brief but its run could not start"
+                                "the provider received the brief but its run could not start"
                             );
                         }
                     }
@@ -238,8 +284,16 @@ impl RunRecovery {
                 answer.committed();
             }
             RunRecoveryChoice::KeepProvider | RunRecoveryChoice::ContinueProvider => {
+                let pending = if answer.question().subagent_id.is_some() {
+                    self.undo
+                        .awaiting_helper(answer.request())
+                        .await
+                        .map_err(undo_failure)?
+                } else {
+                    None
+                };
                 answer
-                    .settle(&self.switches.providers)
+                    .settle(&self.switches.providers, pending.as_ref())
                     .await
                     .map_err(refusal)?;
             }
@@ -267,7 +321,7 @@ impl RunRecovery {
             .map_err(refusal)?;
         let (target, preview) = if let Some(plan) = &helper {
             let target = SessionRestoreTarget::Snapshot {
-                snapshot_id: plan.point.checkpoint_id.clone(),
+                snapshot_id: plan.cut.point.checkpoint_id.clone(),
             };
             let preview = self
                 .undo
@@ -303,9 +357,7 @@ impl RunRecovery {
             answer.request(),
             &target,
             &preview,
-            helper
-                .as_ref()
-                .map(|plan| (&plan.proof, &plan.point, &plan.target.turns)),
+            helper.as_ref().map(|plan| &plan.cut),
         ))
         .map_err(failed)?;
         Ok((
@@ -318,12 +370,60 @@ impl RunRecovery {
         ))
     }
 
+    // The queue keeps this work alive even if the retrying client disconnects.
+    async fn resume_undo(
+        &self,
+        restore: SessionRestoreRequest,
+        run_id: RunId,
+        device: DeviceId,
+        consent: RunRecoveryUndo,
+    ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
+        let result = self
+            .undo
+            .restore(
+                restore,
+                device,
+                Arc::clone(&self.files),
+                Some(RecoveryUndo {
+                    run_id,
+                    consent,
+                    settlement: None,
+                    helper: None,
+                }),
+            )
+            .await
+            .map_err(undo_failure)?;
+        Ok(AgentRunRecoveryResolveResponse::Undo {
+            result: Box::new(result),
+        })
+    }
+
     async fn undo_to_agreed(
         &self,
         answer: RunRecoveryAnswer<'_>,
         device: DeviceId,
         consent: RunRecoveryUndo,
     ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
+        if answer.question().subagent_id.is_some()
+            && let Some(grant) = self
+                .undo
+                .awaiting_helper(answer.request())
+                .await
+                .map_err(undo_failure)?
+        {
+            if grant.device != device
+                || grant.recovery.as_ref() != Some(&(answer.question().run_id, consent.clone()))
+            {
+                return Err(refusal(RecoveryDecisionError::Stale));
+            }
+            answer
+                .confirm_helper(&self.switches.providers, &grant)
+                .await
+                .map_err(refusal)?;
+            return self
+                .resume_undo(grant.request, answer.question().run_id, device, consent)
+                .await;
+        }
         let (review, helper) = self.review(&answer).await?;
         if review.preview_digest != consent.preview_digest {
             return Ok(AgentRunRecoveryResolveResponse::PreviewChanged {

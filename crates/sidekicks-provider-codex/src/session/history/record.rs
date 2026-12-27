@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
@@ -77,11 +79,109 @@ pub(crate) async fn read_codex_record_after(
         agent_id: params.agent_id,
         binding_id: params.binding_id,
     };
+    let mut comparison = RecordComparison::new(&params.anchors);
+    let mut steps = Vec::new();
+    visit_turns(connection, thread_id, async |turn: RecordedItems| {
+        // A helper may have no queued opener. Only its first unmatched item can
+        // authorize removing this turn, and never after a shared item in it.
+        let mut cut_before_turn = ProviderTurnId::new(turn.id).ok();
+        let mut opened = false;
+        for item in turn.items {
+            let kind = item_type(&item)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(incomplete)?;
+            let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
+            // These frames belong to their own lifecycle handlers. They
+            // produce no transcript step and cannot establish agreement.
+            if matches!(
+                kind,
+                CONTEXT_COMPACTION_ITEM_TYPE
+                    | ENTERED_REVIEW_MODE_ITEM_TYPE
+                    | HOOK_PROMPT_ITEM_TYPE
+                    | SUB_AGENT_ACTIVITY_ITEM_TYPE
+            ) {
+                continue;
+            }
+            if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
+                // Codex can open a background turn with a terminal tool
+                // result instead of one of the daemon's prompts.
+                opened = false;
+                continue;
+            }
+            if kind == USER_MESSAGE_ITEM_TYPE {
+                let prompt = read_non_empty_string(&item, "clientId").unwrap_or_default();
+                opened = comparison.opening(prompt).is_some();
+                if opened {
+                    cut_before_turn = None;
+                    steps.clear();
+                }
+                continue;
+            }
+            // Live reasoning deltas do not prove that the reply was delivered.
+            // Only those fragments can be dropped by a later exact match.
+            let rows: Vec<_> = recorded_codex_item(&item, &run, shells)?
+                .into_iter()
+                .map(|(row, at)| match at {
+                    Some(at) => row.with_occurred_at(at),
+                    None => row,
+                })
+                .collect();
+            if comparison.step(id, rows.first().map(SessionEventDraft::event_type)) {
+                cut_before_turn = None;
+                steps.clear();
+                continue;
+            }
+            let effect = if rows.is_empty() {
+                StepEffect::Unreadable
+            } else if !opened {
+                StepEffect::Changes
+            } else {
+                step_effect(&item, shell_lines, shells).await?
+            };
+            steps.push(ProviderStep {
+                cut_before_turn: cut_before_turn.take(),
+                provider_id: id.to_owned(),
+                effect,
+                is_opened_by_daemon_message: opened,
+                rows,
+            });
+        }
+
+        Ok(())
+    })
+    .await?;
+    Ok(comparison.finish(steps))
+}
+
+/// Read the complete native history for a helper cut. Bind the payload of every
+/// item, including prompts and outputs without a corresponding transcript row.
+/// Item pages can supply optional lifecycle times separately from the payload.
+pub(crate) async fn helper_history(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<Vec<(String, Sha256Hex)>, DriverError> {
+    let mut history = Vec::new();
+    visit_turns(connection, thread_id, async |mut turn: RecordedItems| {
+        for item in &mut turn.items {
+            item.remove("startedAtMs");
+            item.remove("completedAtMs");
+        }
+        let items = serde_json::to_value(turn.items).map_err(internal)?;
+        history.push((turn.id, digest_canonical_json(&items).map_err(internal)?));
+        Ok(())
+    })
+    .await?;
+    Ok(history)
+}
+
+async fn visit_turns(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    mut visit: impl AsyncFnMut(RecordedItems) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
     let mut turns = HashSet::new();
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
-    let mut comparison = RecordComparison::new(&params.anchors);
-    let mut steps = Vec::new();
     let mut head = None;
     loop {
         let page = read_turns_page(
@@ -108,71 +208,8 @@ pub(crate) async fn read_codex_record_after(
                 head = Some(record_head(connection, thread_id).await?);
             }
             turn.load_items(connection, thread_id).await?;
-            // A helper may have no queued opener. Only its first unmatched item can
-            // authorize removing this turn, and never after a shared item in it.
-            let mut cut_before_turn = ProviderTurnId::new(turn.id.clone()).ok();
-            last = Some(turn.id);
-            let mut opened = false;
-            for item in turn.items {
-                let kind = item_type(&item)
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(incomplete)?;
-                let id = read_non_empty_string(&item, "id").ok_or_else(incomplete)?;
-                // These frames belong to their own lifecycle handlers. They
-                // produce no transcript step and cannot establish agreement.
-                if matches!(
-                    kind,
-                    CONTEXT_COMPACTION_ITEM_TYPE
-                        | ENTERED_REVIEW_MODE_ITEM_TYPE
-                        | HOOK_PROMPT_ITEM_TYPE
-                        | SUB_AGENT_ACTIVITY_ITEM_TYPE
-                ) {
-                    continue;
-                }
-                if kind == FUNCTION_CALL_OUTPUT_ITEM_TYPE {
-                    // Codex can open a background turn with a terminal tool
-                    // result instead of one of the daemon's prompts.
-                    opened = false;
-                    continue;
-                }
-                if kind == USER_MESSAGE_ITEM_TYPE {
-                    let prompt = read_non_empty_string(&item, "clientId").unwrap_or_default();
-                    opened = comparison.opening(prompt).is_some();
-                    if opened {
-                        cut_before_turn = None;
-                        steps.clear();
-                    }
-                    continue;
-                }
-                // Live reasoning deltas do not prove that the reply was delivered.
-                // Only those fragments can be dropped by a later exact match.
-                let rows: Vec<_> = recorded_codex_item(&item, &run, shells)?
-                    .into_iter()
-                    .map(|(row, at)| match at {
-                        Some(at) => row.with_occurred_at(at),
-                        None => row,
-                    })
-                    .collect();
-                if comparison.step(id, rows.first().map(SessionEventDraft::event_type)) {
-                    cut_before_turn = None;
-                    steps.clear();
-                    continue;
-                }
-                let effect = if rows.is_empty() {
-                    StepEffect::Unreadable
-                } else if !opened {
-                    StepEffect::Changes
-                } else {
-                    step_effect(&item, shell_lines, shells).await?
-                };
-                steps.push(ProviderStep {
-                    cut_before_turn: cut_before_turn.take(),
-                    provider_id: id.to_owned(),
-                    effect,
-                    is_opened_by_daemon_message: opened,
-                    rows,
-                });
-            }
+            last = Some(turn.id.clone());
+            visit(turn).await?;
         }
         if cursor.is_none() {
             if let Some(before) = head
@@ -181,7 +218,7 @@ pub(crate) async fn read_codex_record_after(
             {
                 return Err(incomplete());
             }
-            return Ok(comparison.finish(steps));
+            return Ok(());
         }
     }
 }

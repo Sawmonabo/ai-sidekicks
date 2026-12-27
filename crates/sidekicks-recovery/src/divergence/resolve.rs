@@ -3,9 +3,9 @@
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::native_helpers::HelperRewindResult;
+use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::RecordAnchor;
-use sidekicks_queue::service::undo::order::helper::{HelperRestore, record_proof};
+use sidekicks_queue::service::undo::order::helper::{HelperRestore, agreement_proof, record_proof};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use std::sync::Arc;
 
@@ -23,8 +23,11 @@ use sidekicks_contracts::session::restore::SessionRestoreRequest;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
-use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
+use sidekicks_session::checkpoints::store::restores::{
+    AcceptedRestore, HelperCut, RestoreIdentity,
+};
 use sidekicks_session::queue_store::current_interrupted_lead_run_statement;
+use sidekicks_session::run::conversation_anchors::ConversationRuns;
 use sidekicks_session::run::engine::undo::{RollbackCheckError, RollbackCompanions};
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_through, safe_run_version};
 use sidekicks_session::run::recovery::RecoveryRequest;
@@ -83,7 +86,7 @@ impl RecoveryDecisions {
         Ok((hold, request))
     }
 
-    /// Reads the run before its question, refusing a stale or unrelated answer before a driver call.
+    /// Refuse a stale or unrelated answer before a driver call.
     pub async fn answer(
         &self,
         run_id: RunId,
@@ -265,6 +268,8 @@ impl RunRecoveryAnswer<'_> {
             .lookup(&provider)
             .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
         let reading = driver.read_record_after(params.clone()).await?;
+        let agreement =
+            agreement_proof(&params, &target, &reading).ok_or(RecoveryDecisionError::Stale)?;
         let proof = record_proof(&params, &target, &reading).ok_or(RecoveryDecisionError::Stale)?;
         let outcome = self
             .service
@@ -277,7 +282,7 @@ impl RunRecoveryAnswer<'_> {
         }
         super::bind_turns(&mut target, &outcome);
         match driver.rewind_helper(target.clone(), false).await? {
-            HelperRewindResult::Available => {}
+            HelperRewindResult::Available(history) => target.history = Some(history),
             HelperRewindResult::Unavailable(reason) => {
                 return Err(RecoveryDecisionError::HelperUnavailable(reason));
             }
@@ -324,11 +329,157 @@ impl RunRecoveryAnswer<'_> {
             live: live.clone(),
             provider,
             params,
-            point,
-            proof,
-            target,
+            cut: HelperCut {
+                point,
+                proof,
+                target,
+                agreement,
+            },
             write,
         })))
+    }
+
+    async fn verified_owner(
+        &self,
+        helper: Option<HelperRewind>,
+        cut: &HelperCut,
+    ) -> Result<HelperRewind, RecoveryDecisionError> {
+        let mut owner = helper.ok_or(RecoveryDecisionError::Stale)?;
+        owner.history.clone_from(&cut.target.history);
+        owner.turns.clone_from(&cut.target.turns);
+        // A restart mints a new binding after the resume comparison.
+        // Reconcile only on its proven successor, never a new conversation.
+        let mut expected = cut.target.clone();
+        if owner.binding_id != expected.binding_id {
+            let current = owner.binding_id.clone();
+            let prior = expected.binding_id.clone();
+            let same = self
+                .service
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, RecoveryDecisionError>(ConversationRuns::same_origin(
+                        reader, &current, &prior,
+                    )?)
+                })
+                .await?;
+            if !same {
+                return Err(RecoveryDecisionError::Stale);
+            }
+            expected.binding_id.clone_from(&owner.binding_id);
+        }
+        if owner != expected {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        Ok(owner)
+    }
+
+    /// Reconcile an accepted dispatch without sending a second cut. The
+    /// native history and the comparison against this run must both agree.
+    pub async fn confirm_helper(
+        &self,
+        providers: &ProviderRegistry,
+        grant: &AcceptedRestore,
+    ) -> Result<(), RecoveryDecisionError> {
+        let cut = grant.helper.as_ref().ok_or(RecoveryDecisionError::Stale)?;
+        let request = self.request();
+        let live = self
+            .live
+            .as_ref()
+            .filter(|live| !live.is_lead())
+            .ok_or(RecoveryDecisionError::Stale)?;
+        if self.choice != RunRecoveryChoice::UndoToAgreed
+            || !cut.point.is_helper()
+            || cut.point.session_id != request.session_id
+            || cut.point.run_id != request.run_id
+            || i64::from(cut.point.message_sequence) != request.sequence
+            || cut.point.checkpoint_id.as_str() != request.id.as_str()
+            || grant.request.client_idempotency_key != request.id
+            || grant.request.session_id != request.session_id
+            || grant.recovery.as_ref().map(|(run, _)| *run) != Some(request.run_id)
+            || cut.target.history.is_none()
+            || cut.target.turns.is_empty()
+        {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        let LocalRecord {
+            provider,
+            params,
+            prefix,
+            guard,
+            helper,
+        } = self
+            .service
+            .record_params(ComparedRun::Live(live), Some(&self.question))
+            .await?
+            .ok_or(RecoveryDecisionError::Stale)?;
+        let owner = self.verified_owner(helper, cut).await?;
+        let driver = providers
+            .lookup(&provider)
+            .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
+        let reading = driver.read_record_after(params.clone()).await?;
+        if agreement_proof(&params, &owner, &reading).as_ref() != Some(&cut.agreement) {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        let unchanged = record_proof(&params, &owner, &reading).as_ref() == Some(&cut.proof);
+        let outcome = self
+            .service
+            .compare_reading(reading, &params, Some(&self.question), prefix)
+            .await?;
+        let identity = grant.identity();
+        let mut write = self.settlement()?;
+        write.statements.push(guard);
+        match driver.rewind_helper(owner, false).await? {
+            HelperRewindResult::Applied
+                if outcome.surplus.is_empty() && outcome.read_only.is_empty() => {}
+            HelperRewindResult::Available(history)
+                if unchanged && cut.target.history.as_ref() == Some(&history) =>
+            {
+                // Even a crash before dispatch has a durable grant. Require a
+                // fresh review with a new key once both records prove no change.
+                write.statements.push(identity.withdraw_helper(cut));
+                let mut replacement = SessionEventDraft::of_session(
+                    request.session_id,
+                    &SessionEvent::AgentRunRecoveryRequested(self.question.payload.clone()),
+                )?;
+                super::link_import([&mut replacement], Some(&self.question));
+                self.service
+                    .appender
+                    .append(
+                        replacement,
+                        SessionEventLinkage {
+                            transactional_prelude: write.statements,
+                            ..SessionEventLinkage::default()
+                        },
+                    )
+                    .await?;
+                return Err(RecoveryDecisionError::HelperUnavailable(
+                    "The conversation hasn’t changed. Review Undo again or keep its work.",
+                ));
+            }
+            _ => {
+                return Err(RecoveryDecisionError::HelperUnavailable(
+                    "The Sidekick’s history changed. Keep its work to leave files in place.",
+                ));
+            }
+        }
+        write.statements.extend(identity.confirm_helper(cut));
+        super::outcome::append_unseen(params.session_id, &provider, &outcome.unseen, &mut write)?;
+        let settled = self
+            .service
+            .engine
+            .finalize_resumed_run(
+                live,
+                RunState::WaitingForInput,
+                ProviderTurnAnswer::Gone,
+                write,
+                None,
+            )
+            .await?;
+        if !settled.is_written {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        self.committed();
+        Ok(())
     }
 
     /// The settlement and its preflight check for the provider's own cut.
@@ -360,7 +511,11 @@ impl RunRecoveryAnswer<'_> {
 
     /// Keeps the provider's rows or continues outside the unseen range. A hand-over first ends
     /// this run, even when it was paused, so the new conversation can take the session's turn.
-    pub async fn settle(&self, providers: &ProviderRegistry) -> Result<(), RecoveryDecisionError> {
+    pub async fn settle(
+        &self,
+        providers: &ProviderRegistry,
+        pending: Option<&AcceptedRestore>,
+    ) -> Result<(), RecoveryDecisionError> {
         if matches!(
             self.question.payload.question,
             RunRecoveryQuestion::TerminalChanged { .. }
@@ -391,7 +546,7 @@ impl RunRecoveryAnswer<'_> {
                 params,
                 prefix,
                 guard,
-                ..
+                helper,
             } = self
                 .service
                 .record_params(run, Some(&self.question))
@@ -404,7 +559,18 @@ impl RunRecoveryAnswer<'_> {
                 .service
                 .compare(driver.as_ref(), &params, Some(&self.question), prefix)
                 .await?;
-            if outcome.question.as_ref() != Some(&self.question.payload.question) {
+            // Keeping the current provider history explicitly abandons any
+            // unconfirmed file work, even when its suffix changed meanwhile.
+            if let Some(grant) = pending {
+                if self.choice != RunRecoveryChoice::KeepProvider
+                    || grant.request.client_idempotency_key != self.request().id
+                {
+                    return Err(RecoveryDecisionError::Stale);
+                }
+                let cut = grant.helper.as_ref().ok_or(RecoveryDecisionError::Stale)?;
+                self.verified_owner(helper, cut).await?;
+                write.statements.push(grant.identity().withdraw_helper(cut));
+            } else if outcome.question.as_ref() != Some(&self.question.payload.question) {
                 return Err(RecoveryDecisionError::Stale);
             }
             write.statements.push(guard);

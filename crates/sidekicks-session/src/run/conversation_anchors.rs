@@ -14,12 +14,14 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::{RunRecoveryChoice, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
     TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
 };
+use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_provider::driver::record_reading::{
     ConversationAnchor, ProviderStep, RecordAnchor, StepEffect,
 };
@@ -35,7 +37,9 @@ use sidekicks_store::events::session::read::{
     SessionEventFilter, SessionEventReads, SessionLogReadError, readable_event_sql,
 };
 
+use crate::agent_tree::read::{AgentTreeReadError, SessionTree};
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
+use crate::run::read::read_run_provider;
 use crate::transcript::turn_attribution::{
     RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
@@ -80,8 +84,74 @@ pub struct ConversationRuns {
 }
 
 impl ConversationRuns {
-    /// A helper never inherits the lead's record, even when it shares the process binding.
-    pub fn only(run: RunId) -> Self {
+    /// A message can open another run on a resting helper's original conversation.
+    /// Require the same native node, carrying conversation and provider for every
+    /// such run. A different sender can parent the new run on that same node.
+    pub fn helper(
+        reader: &Connection,
+        target: &HelperRewind,
+        head: i64,
+    ) -> Result<Option<Self>, AgentTreeReadError> {
+        let tree = SessionTree::read(reader, &target.session_id, head + 1)?;
+        let Some(&place) = tree.node_of_run.get(&target.run_id) else {
+            return Ok(None);
+        };
+        let node = &tree.nodes[place];
+        if node.own_run_id != target.run_id || node.subagent_id != target.helper {
+            return Ok(None);
+        }
+        let mut owners = Self::only(target.run_id);
+        for (&run, &index) in &tree.node_of_run {
+            if index != place {
+                continue;
+            }
+            let row = tree.run(run)?;
+            let Some(bound) = read_run_provider(reader, &run)? else {
+                return Ok(None);
+            };
+            if row.reached_by != Some(ChildRunProvenance::ProviderSubagent)
+                || row.parent_run_id.is_none()
+                || (run != target.run_id && !row.state.is_terminal())
+                || bound.independent_owner.is_some()
+                || bound.provider != node.provider_name
+                || !Self::same_origin(reader, &target.binding_id, &bound.binding_id)?
+            {
+                return Ok(None);
+            }
+            owners.bound.insert(run);
+        }
+        Ok(Some(owners))
+    }
+
+    /// A relaunch mints a binding but carries the original provider conversation.
+    /// A different root or helper cannot be inferred from the origin alone.
+    pub fn same_origin(
+        reader: &Connection,
+        current: &RuntimeBindingId,
+        prior: &RuntimeBindingId,
+    ) -> rusqlite::Result<bool> {
+        reader
+            .prepare_cached(
+                "SELECT 1 FROM runtime_bindings AS current JOIN runtime_bindings AS prior
+             ON coalesce(current.conversation_origin, current.id)
+                = coalesce(prior.conversation_origin, prior.id)
+             AND current.provider_name = prior.provider_name
+             WHERE current.id = ? AND prior.id = ?",
+            )?
+            .exists([current.as_str(), prior.as_str()])
+    }
+
+    /// A previous run without a single comparable row cannot prove a safe
+    /// starting point for importing or undoing a later run on the same thread.
+    pub fn covers_prior_runs(&self, current: RunId, anchors: &[ConversationAnchor]) -> bool {
+        let recorded: HashSet<_> = anchors.iter().map(|anchor| anchor.run_id).collect();
+        self.bound
+            .iter()
+            .all(|run| *run == current || recorded.contains(run))
+    }
+
+    /// A single run without any copied history.
+    fn only(run: RunId) -> Self {
         Self {
             bound: HashSet::from([run]),
             copied: HashSet::new(),
@@ -109,7 +179,8 @@ impl ConversationRuns {
             "SELECT DISTINCT binding.run_id FROM runtime_bindings binding
                JOIN runs ON runs.run_id = binding.run_id
               WHERE coalesce(binding.conversation_origin, binding.id) = ?
-                AND binding.provider_name = ? AND runs.session_id = ? AND runs.parent_run_id IS NULL",
+                AND binding.provider_name = ? AND runs.session_id = ?
+                AND runs.parent_run_id IS NULL",
         )?;
         let bound = statement
             .query_map(
@@ -194,7 +265,8 @@ impl ActivePrompts {
         Some(WriteStatement {
             sql: Cow::Borrowed(
                 "WITH copies AS MATERIALIZED (
-                    SELECT json_extract(value, '$[0]') AS original, json_extract(value, '$[1]') AS copied
+                    SELECT json_extract(value, '$[0]') AS original,
+                           json_extract(value, '$[1]') AS copied
                     FROM json_each(@copies)
                  ), eligible AS (
                     SELECT min(id) AS item, coalesce(provider_message_id, id) AS physical

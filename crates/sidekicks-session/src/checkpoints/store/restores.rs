@@ -18,6 +18,7 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_provider::driver::native_helpers::HelperRewind;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
@@ -27,13 +28,14 @@ use sidekicks_store::database::stored_column::{
 
 use super::Checkpoint;
 use crate::checkpoints::put_back::PreparedFiles;
-use crate::checkpoints::restore_cuts::FilesPutBack;
+use crate::checkpoints::restore_cuts::{FilesPutBack, record_cut_statement};
 use crate::queue_store::QueueItemReader;
 
 static RECORD: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_restores
-           (session_id, client_idempotency_key, request_digest, recovery_request, accepted, outcome, created_at)
+           (session_id, client_idempotency_key, request_digest, recovery_request,
+            accepted, outcome, created_at)
          VALUES (@sessionId, @key, @digest, @recovery, @accepted, @outcome, {DATABASE_NOW_SQL})
          ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET
            outcome = excluded.outcome, accepted = NULL, files_plan = NULL,
@@ -45,7 +47,9 @@ static RECORD: LazyLock<String> = LazyLock::new(|| {
 
 // Read the grant and both effects in one snapshot. A missing expected cut or
 // plan must never authorize a second cut or a broader set of files.
-const READ: &str = "SELECT receipt.request_digest, receipt.outcome, pending, kept.restore_digest, (receipt.files_plan IS NOT NULL AND receipt.outcome IS NULL)
+const READ: &str = "SELECT receipt.request_digest, receipt.outcome, pending,
+       kept.restore_digest, (receipt.files_plan IS NOT NULL AND receipt.outcome IS NULL),
+       json_type(receipt.accepted, '$.helper') IS 'object'
   FROM (SELECT EXISTS (SELECT 1 FROM session_restore_cuts
          WHERE session_id = @sessionId AND client_idempotency_key = @key) AS pending)
   LEFT JOIN session_restores AS receipt
@@ -77,6 +81,8 @@ pub enum RestoreReceipt {
     Proceed,
     /// The service owns the edit, including any pre-cut return to the draft.
     Reserved,
+    /// The provider may have received this request. There is no committed cut yet.
+    AwaitingHelper,
     /// A matching authorization with work left to do.
     Pending,
     /// The original request finished.
@@ -105,6 +111,7 @@ impl RestoreIdentity {
             scope: request.scope,
             accepted: Some(Arc::from(
                 serde_json::to_string(&AcceptedRestore {
+                    helper: None,
                     request: request.clone(),
                     device: device.clone(),
                     recovery: recovery.map(|(run, consent)| (run, consent.clone())),
@@ -214,6 +221,15 @@ impl RestoreIdentity {
                 Ok(match (outcome, pending) {
                     (Some(result), false) => RestoreReceipt::Finished(result),
                     (None, true)
+                        if !cut
+                            && files
+                            && row.get::<_, bool>(5)?
+                            && self.recovery_request.is_some()
+                            && !self.resends =>
+                    {
+                        RestoreReceipt::AwaitingHelper
+                    }
+                    (None, true)
                         if cut == (self.scope != SessionRestoreScope::Files)
                             && files == (self.scope != SessionRestoreScope::Conversation)
                             && kept.is_some() == self.resends =>
@@ -255,10 +271,28 @@ impl RestoreIdentity {
     }
 }
 
+/// Evidence recorded before a provider can change a helper's conversation.
+/// Only a matching provider read can promote this to a committed cut after a crash.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperCut {
+    /// Exact live owner, turn suffix and native history on either side of the cut.
+    pub target: HelperRewind,
+    /// Checkpoint whose files were frozen before dispatch.
+    pub point: Checkpoint,
+    /// The complete compared record in the approved preview.
+    pub proof: Sha256Hex,
+    /// Agreement and local anchors that must survive the cut.
+    pub agreement: Sha256Hex,
+}
+
 /// The original authorization for a restore that did not reach its final receipt.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptedRestore {
+    /// Present between dispatch authorization and confirmation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper: Option<Box<HelperCut>>,
     /// All the choices the person accepted, including the original edit.
     pub request: SessionRestoreRequest,
     /// The device that owns that edit.
@@ -331,6 +365,70 @@ impl RestoreIdentity {
         }
     }
 
+    /// Save the native boundary in the original grant alongside the frozen files.
+    pub fn stage_helper(&self, cut: &HelperCut) -> WriteStatement {
+        self.helper_write(
+            "UPDATE session_restores SET accepted = json_set(accepted,'$.helper',json(@helper))",
+            "json_type(accepted,'$.helper') IS NULL",
+            cut,
+        )
+    }
+
+    /// Remove dispatch authority in the same transaction as the verified native cut.
+    pub fn confirm_helper(&self, cut: &HelperCut) -> [WriteStatement; 2] {
+        [
+            self.helper_write(
+                "UPDATE session_restores SET accepted = json_remove(accepted,'$.helper')",
+                "json_extract(accepted,'$.helper') = json(@helper)",
+                cut,
+            ),
+            record_cut_statement(self.session_id, &self.key, &cut.point, &[], None),
+        ]
+    }
+
+    /// An explicit refusal, unchanged history or Keep releases an unconfirmed grant.
+    pub fn withdraw_helper(&self, cut: &HelperCut) -> WriteStatement {
+        self.helper_write(
+            "DELETE FROM session_restores",
+            "json_extract(accepted,'$.helper') = json(@helper)",
+            cut,
+        )
+    }
+
+    fn helper_write(&self, action: &str, guard: &str, cut: &HelperCut) -> WriteStatement {
+        let mut write = self.pending_write(format!(
+            "{action} WHERE {PENDING} AND {guard}
+               AND files_plan IS NOT NULL AND files_checkpoint = json_extract(@helper,'$.point')
+               AND NOT EXISTS (SELECT 1 FROM session_restore_cuts
+                 WHERE session_id = @sessionId AND client_idempotency_key = @key)"
+        ));
+        if let StatementBindings::Named(bindings) = &mut write.bindings {
+            bindings.push(text_binding(
+                "@helper",
+                &serde_json::to_string(cut).expect("a verified helper boundary is JSON"),
+            ));
+        }
+        write
+    }
+
+    /// Read only an unconfirmed helper cut for this question, authenticating
+    /// the saved grant exactly as the startup pass does.
+    pub fn awaiting_helper(
+        reader: &Connection,
+        session: SessionId,
+        key: &ClientUuid,
+    ) -> rusqlite::Result<Option<AcceptedRestore>> {
+        reader
+            .prepare_cached(
+                "SELECT accepted, session_id, client_idempotency_key, request_digest
+               FROM session_restores
+              WHERE session_id = ? AND client_idempotency_key = ?
+                AND json_type(accepted,'$.helper') = 'object' AND outcome IS NULL",
+            )?
+            .query_row([session.text().as_str(), key.as_str()], read_grant)
+            .optional()
+    }
+
     /// Attach the exact plan to the receipt, in the cut's write or before the first
     /// files-only replacement. A repeated request cannot replace this plan.
     pub fn freeze_files(
@@ -338,10 +436,13 @@ impl RestoreIdentity {
         checkpoint: &Checkpoint,
         plan: &PreparedFiles,
     ) -> Result<WriteStatement, serde_json::Error> {
-        let mut write = self.pending_write(format!("UPDATE session_restores SET
+        let mut write = self.pending_write(format!(
+            "UPDATE session_restores SET
             files_checkpoint = @point, files_plan = @plan,
-            files_sequence = (SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE session_id = @sessionId)
-            WHERE {PENDING} AND files_plan IS NULL"));
+            files_sequence = (SELECT COALESCE(MAX(sequence), 0) FROM session_events
+                               WHERE session_id = @sessionId)
+            WHERE {PENDING} AND files_plan IS NULL"
+        ));
         if let StatementBindings::Named(bindings) = &mut write.bindings {
             bindings.push(text_binding("@point", &serde_json::to_string(checkpoint)?));
             bindings.push(text_binding("@plan", &serde_json::to_string(plan)?));
@@ -353,7 +454,9 @@ impl RestoreIdentity {
     /// saved images, without authorizing any further automatic replacements.
     pub fn unresolved(&self, outcome: &SessionRestoreOutcome) -> WriteStatement {
         let mut write = self.pending_write(format!(
-            "UPDATE session_restores SET outcome = @report WHERE {PENDING} AND files_plan IS NOT NULL"));
+            "UPDATE session_restores SET outcome = @report
+              WHERE {PENDING} AND files_plan IS NOT NULL"
+        ));
         if let StatementBindings::Named(bindings) = &mut write.bindings {
             bindings.push(text_binding(
                 "@report",
@@ -388,7 +491,9 @@ impl RestoreIdentity {
     /// Save the latest verified aggregate before the queue releases the lead.
     pub fn record_files(&self, files: &FilesPutBack) -> WriteStatement {
         let mut write = self.pending_write(format!(
-            "UPDATE session_restores SET files_result = @result WHERE {PENDING} AND files_plan IS NOT NULL"));
+            "UPDATE session_restores SET files_result = @result
+              WHERE {PENDING} AND files_plan IS NOT NULL"
+        ));
         if let StatementBindings::Named(bindings) = &mut write.bindings {
             bindings.push(text_binding(
                 "@result",
@@ -436,27 +541,32 @@ pub fn recoverable_restores(reader: &Connection) -> rusqlite::Result<Vec<Accepte
            FROM session_restores
           WHERE accepted IS NOT NULL AND outcome IS NULL ORDER BY rowid",
         )?
-        .query_map([], |row| {
-            let grant: AcceptedRestore = text_column(row, 0, |text| serde_json::from_str(&text))?;
-            let identity = grant.identity();
-            if identity.session_id.text().as_str() != row.get::<_, String>(1)?
-                || identity.key.as_str() != row.get::<_, String>(2)?
-                || identity.digest.as_str() != row.get::<_, String>(3)?
-            {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            Ok(grant)
-        })?
+        .query_map([], read_grant)?
         .filter_map(|grant| match grant {
             Ok(grant) => Some(Ok(grant)),
             Err(
                 error @ (rusqlite::Error::InvalidQuery
                 | rusqlite::Error::FromSqlConversionFailure(..)),
             ) => {
-                tracing::warn!(%error, "an interrupted restore has no verifiable authorization");
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "an interrupted restore has no verifiable authorization"
+                );
                 None
             }
             Err(error) => Some(Err(error)),
         })
         .collect()
+}
+
+fn read_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcceptedRestore> {
+    let grant: AcceptedRestore = text_column(row, 0, |text| serde_json::from_str(&text))?;
+    let identity = grant.identity();
+    if identity.session_id.text().as_str() != row.get::<_, String>(1)?
+        || identity.key.as_str() != row.get::<_, String>(2)?
+        || identity.digest.as_str() != row.get::<_, String>(3)?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(grant)
 }

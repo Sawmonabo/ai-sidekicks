@@ -7,7 +7,8 @@
 macro_rules! reached_checkpoints {
     () => {
         "checkpoints.session_id = @sessionId
-   AND (@helperCalls IS NOT NULL OR ((checkpoints.run_id, checkpoints.epoch, checkpoints.position) >= (@runId, @epoch, @position)
+   AND (@helperCalls IS NOT NULL OR (
+       (checkpoints.run_id, checkpoints.epoch, checkpoints.position) >= (@runId, @epoch, @position)
    AND (checkpoints.run_id = @runId
         OR checkpoints.run_id IN (SELECT value FROM json_each(@laterRunIds)))
    AND (@onlyTurn IS NULL OR (checkpoints.run_id = @runId AND checkpoints.epoch = @epoch

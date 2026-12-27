@@ -37,6 +37,7 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
 use sidekicks_session::checkpoints::command_windows::CommandWindows;
+use sidekicks_session::checkpoints::store::restores::{AcceptedRestore, RestoreIdentity};
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::conversation_anchors::{
     ConversationAnchorsReadError, ConversationRuns, RecoveryPrefix, read_conversation_anchors,
@@ -199,6 +200,7 @@ fn helper_owner(
         ancestors,
         binding_id: leg.id.clone(),
         turns: Vec::new(),
+        history: None,
     })
 }
 
@@ -322,6 +324,20 @@ impl RecoveryDecisions {
             .await
     }
 
+    async fn awaiting_helper(
+        &self,
+        question: &OpenQuestion,
+    ) -> Result<Option<AcceptedRestore>, RecoveryDecisionError> {
+        let session = question.payload.session_id;
+        let key = sidekicks_contracts::wire::id::ClientUuid::new(question.id.clone())
+            .map_err(|_| RecoveryDecisionError::Stale)?;
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                Ok(RestoreIdentity::awaiting_helper(reader, session, &key)?)
+            })
+            .await
+    }
+
     // A session can have several lead runs over one conversation. A child has its own record,
     // even when its parent's runtime binding carried it.
     async fn record_params(
@@ -397,10 +413,11 @@ impl RecoveryDecisions {
                     SessionEventReads::new(reader, |id| status.read_damaged_from_sequence(id))
                         .read_head(&session_id)?
                         .ok_or(RecoveryDecisionError::Stale)?;
-                let owners = if is_lead {
-                    ConversationRuns::lead(reader, session_id, &leg.id, head)?
+                let owners = if let Some(target) = &helper {
+                    ConversationRuns::helper(reader, target, head)?
+                        .ok_or(RecoveryDecisionError::Stale)?
                 } else {
-                    ConversationRuns::only(run_id)
+                    ConversationRuns::lead(reader, session_id, &leg.id, head)?
                 };
                 let (anchors, prefix) = read_conversation_anchors(
                     reader,
@@ -409,6 +426,9 @@ impl RecoveryDecisions {
                     &owners,
                     comparison.as_ref().map(FreeFormText::as_str),
                 )?;
+                if !is_lead && !owners.covers_prior_runs(run_id, &anchors) {
+                    return Err(RecoveryDecisionError::Stale);
+                }
                 let agent_id = match RunAgentReader::new(reader).read_agent(&session_id, &run_id) {
                     Ok(agent) => agent,
                     // A run without a queued agent or any conversation entries holds no record yet.
@@ -456,6 +476,19 @@ impl RecoveryDecisions {
         open: Option<&OpenQuestion>,
         prefix: RecoveryPrefix,
     ) -> Result<Outcome, RecoveryDecisionError> {
+        // Earlier runs of the same native helper must already agree before any
+        // provider rows can be attributed to its latest run, kept or removed.
+        if params.subagent_id.is_some()
+            && params.anchors.iter().any(|anchor| {
+                anchor.run_id != params.run_id
+                    && reading
+                        .agreed_anchor
+                        .as_ref()
+                        .is_none_or(|agreed| agreed.sequence < anchor.sequence)
+            })
+        {
+            return Err(RecoveryDecisionError::Stale);
+        }
         // The read starts at the original agreement, even after a restart. A changed
         // prefix cannot be reconciled by deleting matching ids elsewhere in the record.
         if !prefix.take_imported(&mut reading.provider_steps) {
@@ -553,22 +586,34 @@ impl RecoveryDecisions {
             bind_turns(target, &outcome);
             match driver.rewind_helper(target.clone(), false).await {
                 Ok(HelperRewindResult::Unavailable(reason)) => NonEmptyText::new(reason.to_owned()),
-                Ok(HelperRewindResult::Available) => None,
+                Ok(HelperRewindResult::Available(_)) => None,
                 Ok(HelperRewindResult::Applied) => return Err(RecoveryDecisionError::Stale),
                 Err(error) => {
-                    tracing::warn!(%run_id, %error, "could not check helper revert support during recovery");
+                    tracing::warn!(
+                        %run_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not check helper revert support during recovery"
+                    );
                     None
                 }
             }
         } else {
             None
         };
-        let same_question = open.as_ref().is_some_and(|open| {
-            outcome.question.as_ref().is_none_or(|question| {
-                *question == open.payload.question
-                    && undo_unavailable == open.payload.undo_unavailable
-            })
-        });
+        // Keep the original key through startup. The restore pass after provider
+        // reattachment must compare the exact grant before replacing the question.
+        let pending = if let Some(question) = open.as_ref().filter(|_| helper.is_some()) {
+            self.awaiting_helper(question).await?.is_some()
+        } else {
+            false
+        };
+        let same_question = pending
+            || open.as_ref().is_some_and(|open| {
+                outcome.question.as_ref().is_none_or(|question| {
+                    *question == open.payload.question
+                        && undo_unavailable == open.payload.undo_unavailable
+                })
+            });
         let halt = same_question || outcome.question.is_some();
         let mut canceled = Vec::new();
         let mut write = if halt {

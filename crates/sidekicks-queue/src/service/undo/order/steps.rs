@@ -201,6 +201,11 @@ impl UndoSteps for UndoService {
                     RefusalCode::SessionRestoreFailed,
                 )
                 .into()),
+                RestoreReceipt::AwaitingHelper => Err(DomainError::new(
+                    "The Sidekick’s undo is still unconfirmed",
+                    RefusalCode::SessionRestoreFailed,
+                )
+                .into()),
                 RestoreReceipt::Pending => Ok(None),
                 RestoreReceipt::Proceed | RestoreReceipt::Reserved => {
                     self.queue.refuse_unchangeable(session_id).await?;
