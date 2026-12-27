@@ -17,14 +17,27 @@ use sidekicks_store::database::statement::{
 
 use super::secondary::Baseline;
 use super::{Profile, domain};
-use crate::cdp::{Connection, Page, Result, field};
+use crate::cdp::{Connection, Page, Result};
 use crate::pages::Store;
 
 pub(super) const BATCH_SIZE: usize = 256;
 pub(super) const DESKTOP_WRITE: &str = "Network.setCookies";
 
 pub(super) type Fingerprint = [u8; 32];
-pub(super) type Changes = HashMap<Fingerprint, Option<Fingerprint>>;
+pub(super) type Changes = HashMap<CookieKey, Option<Fingerprint>>;
+
+/// A cleared site can have seeds even after its last live cookie was deleted.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) struct CookieKey {
+    pub(super) site: Fingerprint,
+    digest: Fingerprint,
+}
+
+impl CookieKey {
+    fn encoded(&self) -> String {
+        base16ct::lower::encode_string(&self.digest)
+    }
+}
 
 pub(super) enum Destination<'a> {
     Background(&'a Connection),
@@ -40,12 +53,12 @@ pub(super) enum Receipts<'a> {
     Clear,
 }
 
-fn site_digest(site: &str) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(site.as_bytes()))
+pub(super) fn site_digest(site: &str) -> Fingerprint {
+    Sha256::digest(site.as_bytes()).into()
 }
 
 /// Chrome distinguishes cookies by name, domain, path and the complete partition key.
-pub(super) fn identity(cookie: &Value) -> Fingerprint {
+pub(super) fn identity(cookie: &Value) -> CookieKey {
     let key = json!([
         cookie["domain"],
         cookie["path"],
@@ -53,7 +66,11 @@ pub(super) fn identity(cookie: &Value) -> Fingerprint {
         cookie["partitionKey"]["topLevelSite"],
         cookie["partitionKey"]["hasCrossSiteAncestor"],
     ]);
-    fingerprint(&key)
+    let host = cookie["domain"].as_str().expect("validated cookie domain");
+    CookieKey {
+        site: site_digest(domain(host)),
+        digest: fingerprint(&key),
+    }
 }
 
 /// The sandbox baseline and the two saved inventories use the same digest.
@@ -198,10 +215,6 @@ impl Destination<'_> {
     }
 }
 
-fn key(cookie: &Value) -> String {
-    base16ct::lower::encode_string(&identity(cookie))
-}
-
 pub(super) fn electron_cookie(cookie: &Value) -> bool {
     cookie["partitionKey"].is_null() && cookie["expires"] != 0
 }
@@ -219,7 +232,7 @@ fn evidence(id: &str, cookie: &Value, desktop: bool) -> String {
 
 impl Store {
     pub(super) async fn forget_cookie_copies(&self, site: Option<&str>) -> Result<()> {
-        let digest = site.map(site_digest);
+        let digest = site.map(|site| base16ct::lower::encode_string(&site_digest(site)));
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
@@ -301,7 +314,7 @@ impl<'a> Copies<'a> {
         let ids = incoming
             .iter()
             .chain(&existing)
-            .map(key)
+            .map(|cookie| identity(cookie).encoded())
             .collect::<HashSet<_>>();
         let requested = serde_json::to_string(&ids)?;
         let previous = store
@@ -327,11 +340,12 @@ impl<'a> Copies<'a> {
             .await?;
         let mut existing: HashMap<_, _> = existing
             .into_iter()
-            .map(|cookie| (key(&cookie), cookie))
+            .map(|cookie| (identity(&cookie).encoded(), cookie))
             .collect();
         let mut writes = Vec::new();
         for cookie in incoming.drain(..) {
-            let id = key(&cookie);
+            let key = identity(&cookie);
+            let id = key.encoded();
             let prior = previous.get(&id);
             let current = existing
                 .remove(&id)
@@ -346,7 +360,7 @@ impl<'a> Copies<'a> {
                 // Readback alone cannot prove replacement of an identical unmanaged cookie.
                 continue;
             }
-            let site = site_digest(domain(field(&cookie, "domain")?));
+            let site = base16ct::lower::encode_string(&key.site);
             copies.sites.insert(id.clone(), (site, expected));
             // A proven write needs no replay. Keep any later target edit or deletion
             // and let that host carry it back after a successful handoff.
@@ -390,7 +404,7 @@ impl<'a> Copies<'a> {
     async fn stage(&self, changes: &Changes) -> Result<()> {
         let mut staged = HashMap::new();
         for key in changes.keys() {
-            let id = base16ct::lower::encode_string(key);
+            let id = key.encoded();
             if self.pending.contains(&id) {
                 staged.insert(id.clone(), &self.sites[&id]);
             }
@@ -417,7 +431,7 @@ impl<'a> Copies<'a> {
         let mut confirmed = HashMap::new();
         let mut removed = Vec::new();
         for (key, next) in changes {
-            let id = base16ct::lower::encode_string(key);
+            let id = key.encoded();
             if next.is_none() {
                 removed.push(id);
             } else {

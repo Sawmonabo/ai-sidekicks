@@ -106,12 +106,14 @@ impl<L: PageLink + 'static> Browser<L> {
             )
         };
         let observers = self.tool_events(session, lifetime);
-        let (page, rejoined) = if let Some(owner) = owner {
-            self.desktop(owner).await?;
-            self.inner
+        let (page, rejoined, partition) = if let Some(owner) = owner {
+            let partition = self.desktop(owner).await?;
+            let (page, rejoined) = self
+                .inner
                 .relay
                 .open(owner, &request, admission, Some(observers))
-                .await?
+                .await?;
+            (page, rejoined, Some(partition))
         } else {
             let connection = background.expect("a background browser");
             let reply = connection
@@ -126,11 +128,11 @@ impl<L: PageLink + 'static> Browser<L> {
             let target = field(&reply, "targetId")?.to_owned();
             let mut page = connection.attach(target, Some(observers)).await?;
             page.headless = Some(super::viewport::Headless::default());
-            (page, false)
+            (page, false, None)
         };
         // Observe commits before navigation. Publication can wait for a complete page load.
         let changes = page.changes();
-        self.watch_origins(page.events(), changes.clone());
+        self.watch_origins(page.events(), changes.clone(), partition);
         let prepared = Prepared {
             changes,
             view: LivePage {

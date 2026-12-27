@@ -8,7 +8,8 @@ use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_std::mutex_lock::lock;
 
 use super::cookies::{
-    Changes, Destination, Fingerprint, Receipts, fingerprint, identity, verify, version,
+    Changes, CookieKey, Destination, Fingerprint, Receipts, fingerprint, identity, site_digest,
+    verify, version,
 };
 use super::{Profile, domain};
 use crate::cdp::{Connection, Result, field};
@@ -18,10 +19,16 @@ use crate::cdp::{Connection, Result, field};
 pub(crate) struct Baseline {
     /// A desktop handoff has settled the writes. Refresh before giving this copy to a page.
     pub(crate) stale: bool,
-    origins: HashMap<SiteOrigin, Fingerprint>,
-    cookies: HashMap<Fingerprint, Fingerprint>,
+    origins: HashMap<SiteOrigin, Restored>,
+    cookies: HashMap<CookieKey, Fingerprint>,
     // If the readback is interrupted, the next transfer may be in the other direction.
     pending: Option<(bool, Changes)>,
+}
+
+struct Restored {
+    digest: Fingerprint,
+    // The data was verified, but the persistent profile may still need its ownership row.
+    pending_owner: bool,
 }
 
 impl Baseline {
@@ -31,12 +38,30 @@ impl Baseline {
                 saved["localStorage"] != serde_json::json!([])
                     || saved["indexedDB"] != serde_json::json!([])
             },
-            |previous| *previous != fingerprint(saved),
+            |previous| previous.digest != fingerprint(saved),
         )
     }
 
-    pub(super) fn remember(&mut self, origin: SiteOrigin, digest: Fingerprint) {
-        self.origins.insert(origin, digest);
+    pub(super) fn remember(&mut self, origin: SiteOrigin, digest: Fingerprint, returning: bool) {
+        self.origins.insert(
+            origin,
+            Restored {
+                digest,
+                pending_owner: returning,
+            },
+        );
+    }
+
+    pub(super) fn pending_owner(&self, origin: &SiteOrigin) -> bool {
+        self.origins
+            .get(origin)
+            .is_some_and(|restored| restored.pending_owner)
+    }
+
+    pub(super) fn owned(&mut self, origin: &SiteOrigin) {
+        if let Some(restored) = self.origins.get_mut(origin) {
+            restored.pending_owner = false;
+        }
     }
 
     pub(super) fn stage(&mut self, returning: bool, changes: &Changes) {
@@ -69,19 +94,16 @@ impl Baseline {
         }
     }
 
-    pub(super) fn cleared(&mut self, origins: &[String], site: Option<&str>, cookies: &[Value]) {
+    pub(super) fn cleared(&mut self, origins: &[String], site: Option<&str>) {
         self.origins
             .retain(|origin, _| !origins.iter().any(|item| item == origin.as_str()));
-        if site.is_none() {
-            self.cookies.clear();
-            self.pending = None;
-        } else {
-            for cookie in cookies {
-                let key = identity(cookie);
-                self.cookies.remove(&key);
-                if let Some((_, pending)) = &mut self.pending {
-                    pending.remove(&key);
-                }
+        let site = site.map(site_digest);
+        let keep = |key: &CookieKey| site.is_some_and(|site| site != key.site);
+        self.cookies.retain(|key, _| keep(key));
+        if let Some((_, pending)) = &mut self.pending {
+            pending.retain(|key, _| keep(key));
+            if pending.is_empty() {
+                self.pending = None;
             }
         }
     }

@@ -4,10 +4,11 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use super::{Profile, desktop::Host};
+use super::{Profile, VisitSource, desktop::Host};
 use crate::cdp::{Connection, Result};
 use crate::host::Browser;
 use crate::page_link::PageLink;
@@ -18,7 +19,7 @@ use crate::tools::events::Events;
 pub(super) struct Document {
     snapshots: Arc<Snapshots>,
     connection: Weak<Connection>,
-    desktop: bool,
+    partition: Option<ClientUuid>,
     session: String,
     changes: watch::Receiver<u64>,
 }
@@ -37,14 +38,17 @@ impl Document {
 
 impl<L: PageLink + 'static> Browser<L> {
     /// A busy page operation must not delay storage accounting or miss short-lived frames.
-    pub(crate) fn watch_origins(&self, events: &Arc<Events>, mut changes: watch::Receiver<u64>) {
+    pub(crate) fn watch_origins(
+        &self,
+        events: &Arc<Events>,
+        mut changes: watch::Receiver<u64>,
+        partition: Option<ClientUuid>,
+    ) {
         let (connection, session) = events.debugger();
         let document = Arc::new(Document {
             snapshots: Arc::clone(&events.snapshots),
             // A desktop page can close before its still-current partition is saved.
-            desktop: connection
-                .upgrade()
-                .is_some_and(|connection| matches!(&connection.profile, Profile::Desktop)),
+            partition,
             connection,
             session,
             changes: changes.clone(),
@@ -90,22 +94,35 @@ impl<L: PageLink + 'static> Browser<L> {
         let (visits, owns_storage) = document.snapshots.commits();
         if !visits.is_empty() {
             match (
-                document.desktop,
+                &document.partition,
                 self.inner.relay.link.transport_id(),
                 debugger,
             ) {
-                (true, Some(owner), _) if host.active == Some(owner) && owns_storage => {
+                (Some(_), Some(owner), _) if host.active == Some(owner) && owns_storage => {
                     self.inner
                         .pages
-                        .visit(Some(&Profile::Desktop), &visits)
+                        .visit(VisitSource::Current(&Profile::Desktop), &visits)
+                        .await?;
+                }
+                // Only first-party evidence captured before disconnection can mark
+                // the original launch's desktop copy. A new launch revokes that mark.
+                (Some(partition), _, _) => {
+                    self.inner
+                        .pages
+                        .visit(VisitSource::DesktopCopy(partition), &visits)
                         .await?;
                 }
                 // A headless commit can predate the new host even when its write was
                 // delayed. Its lifetime was checked at intake. Recheck the actual profile.
-                (false, _, Some(connection)) => {
+                (None, _, Some(connection)) => {
                     self.inner.browsers.visit(&connection, &visits).await?;
                 }
-                _ => self.inner.pages.visit(None, &visits).await?,
+                _ => {
+                    self.inner
+                        .pages
+                        .visit(VisitSource::Accounting, &visits)
+                        .await?
+                }
             }
             document.snapshots.persisted(&visits);
         }
@@ -129,6 +146,7 @@ impl<L: PageLink + 'static> Browser<L> {
     pub(crate) async fn retire_browsers(&self, stopping: bool) -> Result<()> {
         let host = self.inner.data.owner.lock().await;
         self.reconcile_frames(&host).await?;
+        self.record_sign_ins(None).await?;
         self.inner.browsers.retire_profiles(stopping).await
     }
 

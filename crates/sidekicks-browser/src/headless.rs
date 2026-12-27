@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cdp::{Connection, Result};
 use crate::host::Browser;
 use crate::page_link::PageLink;
-use crate::site_data::{Carry, Profile, SignInOrigins};
+use crate::site_data::{Carry, Profile, SignInOrigins, VisitSource};
 
 const IDLE: Duration = Duration::from_secs(600);
 const LAUNCH: Duration = Duration::from_secs(180);
@@ -424,9 +424,12 @@ impl Browsers {
             .iter()
             .flatten()
             .any(|browser| Arc::ptr_eq(&browser.connection, connection) && !browser.stale());
-        self.pages
-            .visit(current.then_some(&connection.profile), visits)
-            .await
+        let source = if current && !connection.closed() {
+            VisitSource::Current(&connection.profile)
+        } else {
+            VisitSource::Accounting
+        };
+        self.pages.visit(source, visits).await
     }
 
     async fn primary_locked(

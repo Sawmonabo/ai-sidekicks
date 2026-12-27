@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use sidekicks_contracts::browser::SiteOrigin;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -71,6 +71,16 @@ pub(crate) struct Visit {
     pub(crate) partition: Option<String>,
 }
 
+/// The authority held when committed storage is indexed.
+pub(crate) enum VisitSource<'a> {
+    /// The profile is still current.
+    Current(&'a Profile),
+    /// A previously committed desktop write can only return through its original partition.
+    DesktopCopy(&'a ClientUuid),
+    /// Keep clear evidence without granting export rights.
+    Accounting,
+}
+
 impl Store {
     /// A missing or discarded Chrome profile cannot supply an empty snapshot for old visits.
     pub(crate) async fn discard_shared_profile(&self) -> Result<()> {
@@ -106,39 +116,56 @@ impl Store {
     }
 
     /// A secondary visit leaves the persistent owner intact until the copy succeeds.
-    pub(crate) async fn visit(&self, profile: Option<&Profile>, origins: &[Visit]) -> Result<()> {
+    pub(crate) async fn visit(&self, source: VisitSource<'_>, origins: &[Visit]) -> Result<()> {
         if origins.is_empty() {
             return Ok(());
         }
-        let secondary = profile.is_some_and(|profile| profile.secondary().is_some());
+        let (owner, secondary, partition) = match source {
+            VisitSource::Current(profile) if profile.secondary().is_some() => {
+                (None, Some(profile.id()), None)
+            }
+            VisitSource::Current(profile) => (Some(profile.id()), None, None),
+            VisitSource::DesktopCopy(id) => (None, None, Some(id.as_str())),
+            VisitSource::Accounting => (None, None, None),
+        };
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT INTO preview_origins(origin,visited_at,storage_owner,secondary_writer)
-                 SELECT value->>'origin',@at,
-                        CASE WHEN value->>'first_party' THEN @owner END,
-                        CASE WHEN value->>'first_party' THEN @secondary END
-                 FROM json_each(@origins) WHERE true
-                 ON CONFLICT(origin) DO UPDATE SET visited_at=excluded.visited_at,
-                    storage_owner=coalesce(excluded.storage_owner,storage_owner),
-                    secondary_writer=coalesce(excluded.secondary_writer,secondary_writer)",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@at", WireInstant::now().as_str()),
-                    json_list_binding("@origins", &origins),
-                    nullable_text_binding("@owner", profile.filter(|_| !secondary).map(Profile::id)),
-                    nullable_text_binding("@secondary", profile.filter(|_| secondary).map(Profile::id)),
-                ]),
-                expected_row_count: None,
-            }, WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT OR IGNORE INTO preview_partitions(storage_key,origin)
-                     SELECT value->>'partition',value->>'origin' FROM json_each(@origins)
-                     WHERE value->>'partition' IS NOT NULL",
-                ),
-                bindings: StatementBindings::Named(vec![json_list_binding("@origins", &origins)]),
-                expected_row_count: None,
-            }])
+            .write(vec![
+                WriteStatement {
+                    sql: Cow::Borrowed(
+                        "INSERT INTO preview_origins(
+                            origin,visited_at,storage_owner,secondary_writer,desktop_copy)
+                         SELECT value->>'origin',@at,
+                                CASE WHEN value->>'first_party' THEN @owner END,
+                                CASE WHEN value->>'first_party' THEN @secondary END,
+                                (value->>'first_party') AND EXISTS(
+                                    SELECT 1 FROM preview_desktop WHERE partition_id=@partition)
+                         FROM json_each(@origins) WHERE true
+                         ON CONFLICT(origin) DO UPDATE SET visited_at=excluded.visited_at,
+                            storage_owner=coalesce(excluded.storage_owner,storage_owner),
+                            secondary_writer=coalesce(excluded.secondary_writer,secondary_writer),
+                            desktop_copy=desktop_copy OR excluded.desktop_copy",
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@at", WireInstant::now().as_str()),
+                        json_list_binding("@origins", &origins),
+                        nullable_text_binding("@owner", owner),
+                        nullable_text_binding("@secondary", secondary),
+                        nullable_text_binding("@partition", partition),
+                    ]),
+                    expected_row_count: None,
+                },
+                WriteStatement {
+                    sql: Cow::Borrowed(
+                        "INSERT OR IGNORE INTO preview_partitions(storage_key,origin)
+                         SELECT value->>'partition',value->>'origin' FROM json_each(@origins)
+                         WHERE value->>'partition' IS NOT NULL",
+                    ),
+                    bindings: StatementBindings::Named(vec![json_list_binding(
+                        "@origins", &origins,
+                    )]),
+                    expected_row_count: None,
+                },
+            ])
             .await?;
         Ok(())
     }

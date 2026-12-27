@@ -44,7 +44,7 @@ mod storage;
 mod visits;
 use cookies::{Destination, Receipts};
 use visits::Visits;
-pub(crate) use visits::{Profile, Visit};
+pub(crate) use visits::{Profile, Visit, VisitSource};
 
 /// The transport whose profile is current and the sign-ins outside the tab list.
 #[derive(Default)]
@@ -333,6 +333,37 @@ impl<L: PageLink + 'static> Browser<L> {
             .cookies)
     }
 
+    // A host save can take the owner lock ahead of the sign-in's independent close.
+    // Only the dedicated top-level tracker can make these origins eligible for export.
+    async fn record_sign_ins(&self, owner: Option<u64>) -> Result<()> {
+        let entries = self
+            .inner
+            .data
+            .sign_ins
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.owner == owner && !entry.closed.is_cancelled())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut desktop = Vec::new();
+        for entry in entries {
+            let visits = entry.origins.visits(true);
+            if entry.origins.overflow.is_cancelled() {
+                return Err("The sign-in page visited too many origins.".into());
+            }
+            if let Some(source) = &entry.source {
+                self.inner.browsers.visit(source, &visits).await?;
+            } else {
+                desktop.extend(visits);
+            }
+        }
+        self.inner
+            .pages
+            .visit(VisitSource::Current(&Profile::Desktop), &desktop)
+            .await
+    }
+
     /// Preserve the same desktop's authority if a prepared quit is later canceled.
     pub async fn carry(&self, owner: u64) -> Result<PreviewPageSiteDataCarryResponse> {
         let held = self.inner.data.owner.lock().await;
@@ -340,19 +371,7 @@ impl<L: PageLink + 'static> Browser<L> {
         // Main asks even when Preview has never used this partition.
         if held.active == Some(owner) {
             self.reconcile_frames(&held).await?;
-            let mut visits = Vec::new();
-            for entry in self.inner.data.sign_ins.lock().await.values() {
-                if entry.owner == Some(owner) && !entry.closed.is_cancelled() {
-                    if entry.origins.overflow.is_cancelled() {
-                        return Err("The sign-in page visited too many origins.".into());
-                    }
-                    visits.extend(entry.origins.visits(true));
-                }
-            }
-            self.inner
-                .pages
-                .visit(Some(&Profile::Desktop), &visits)
-                .await?;
+            self.record_sign_ins(Some(owner)).await?;
             storage::leave(self, owner).await?;
         }
         Ok(PreviewPageSiteDataCarryResponse {
@@ -430,8 +449,8 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner
             .browsers
             .each_profile(async |connection| {
-                let mut expired = Vec::new();
                 if let Some(site) = &domain {
+                    let mut expired = Vec::new();
                     for mut cookie in Destination::Background(&connection).read().await? {
                         if self::domain(field(&cookie, "domain")?) == site {
                             cookie["expires"] = 0.into();
@@ -450,11 +469,8 @@ impl<L: PageLink + 'static> Browser<L> {
                     storage::clear(&connection, &origins, &partitions).await?;
                 }
                 if let Some(copy) = connection.profile.secondary() {
-                    lock(copy).cleared(
-                        if cookies_only { &[] } else { &origins },
-                        domain.as_deref(),
-                        &expired,
-                    );
+                    lock(copy)
+                        .cleared(if cookies_only { &[] } else { &origins }, domain.as_deref());
                 }
                 Ok(())
             })
@@ -615,9 +631,11 @@ impl<L: PageLink + 'static> Browser<L> {
         });
         let relay = &self.inner.relay;
         let owner = relay.link.transport_id();
-        if let Some(owner) = owner {
-            self.desktop(owner).await?;
-        }
+        let partition = if let Some(owner) = owner {
+            Some(self.desktop(owner).await?)
+        } else {
+            None
+        };
         let _held = self.inner.data.owner.lock().await;
         let lifetime = relay.link.page_lifetime(owner)?;
         let page = if let Some(owner) = owner {
@@ -663,7 +681,7 @@ impl<L: PageLink + 'static> Browser<L> {
             page
         };
         page.snapshots().track_sign_in(&page.session);
-        self.watch_origins(page.events(), page.changes());
+        self.watch_origins(page.events(), page.changes(), partition);
         page.input_owner()
             .files
             .attach(self.staging(), None, &page_id);
@@ -761,7 +779,10 @@ impl<L: PageLink + 'static> Browser<L> {
                     .is_none_or(|owner| self.inner.relay.link.transport_id() == Some(owner));
             self.inner
                 .pages
-                .visit(Some(profile), &entry.origins.visits(complete))
+                .visit(
+                    VisitSource::Current(profile),
+                    &entry.origins.visits(complete),
+                )
                 .await?;
             close?;
             if entry.origins.incomplete.is_cancelled() {

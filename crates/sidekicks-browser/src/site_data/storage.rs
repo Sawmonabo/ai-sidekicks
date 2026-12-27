@@ -350,8 +350,16 @@ impl Transfer {
         let secondary = source.page.connection.profile.secondary();
         for (origin, time) in visits {
             let saved = source.storage(&origin, None).await?;
-            if secondary.is_some_and(|copy| !lock(copy).changed(&origin, &saved)) {
-                continue;
+            if let Some(copy) = secondary {
+                let baseline = lock(copy);
+                if !baseline.changed(&origin, &saved) {
+                    // A prior attempt may have completed the write without committing its
+                    // ownership row. Retry the row without overwriting newer primary edits.
+                    if baseline.pending_owner(&origin) {
+                        transfer.visits.push((origin, time));
+                    }
+                    continue;
+                }
             }
             let encoded = serde_json::to_vec(&saved)?;
             let digest = Sha256::digest(&encoded).into();
@@ -388,7 +396,10 @@ impl Transfer {
         let mut retained = Vec::new();
         for snapshot in self.pending.drain(..) {
             let current = target.storage(&snapshot.origin, None).await?;
-            if !lock(copy).changed(&snapshot.origin, &current) {
+            let baseline = lock(copy);
+            if !baseline.pending_owner(&snapshot.origin)
+                && !baseline.changed(&snapshot.origin, &current)
+            {
                 retained.push(snapshot);
             }
         }
@@ -396,7 +407,7 @@ impl Transfer {
         Ok(())
     }
 
-    async fn restore(&self, target: &Inspector) -> Result<()> {
+    async fn restore(&self, source: &Profile, target: &Inspector) -> Result<()> {
         // Read every target inventory before the first delete. Account for the CDP and
         // execution-context ids, picker filtering, and the escaped desktop envelope.
         for snapshot in &self.pending {
@@ -412,16 +423,25 @@ impl Transfer {
             if restored != saved {
                 return Err("Chromium couldn't restore the site's saved data.".into());
             }
+            // Another origin or cookie batch can fail after this independently verified write.
+            let returning = source.secondary();
+            if let Some(copy) = returning.or_else(|| target.page.connection.profile.secondary()) {
+                lock(copy).remember(
+                    snapshot.origin.clone(),
+                    snapshot.digest,
+                    returning.is_some(),
+                );
+            }
         }
         Ok(())
     }
 
     async fn commit(self, store: &Store, source: &Profile, target: &Profile) -> Result<()> {
         store.transferred(&self.visits, source, target).await?;
-        if let Some(copy) = source.secondary().or_else(|| target.secondary()) {
+        if let Some(copy) = source.secondary() {
             let mut baseline = lock(copy);
-            for snapshot in self.pending {
-                baseline.remember(snapshot.origin, snapshot.digest);
+            for (origin, _) in self.visits {
+                baseline.owned(&origin);
             }
         }
         Ok(())
@@ -447,7 +467,7 @@ pub(super) async fn between_modes(
             if site.is_some() {
                 transfer.protect_pending(&destination).await?;
             }
-            transfer.restore(&destination).await?;
+            transfer.restore(&source.profile, &destination).await?;
         }
         transfer
     };
@@ -509,7 +529,7 @@ pub(super) async fn enter<L: PageLink + 'static>(
     for request in &requests {
         crate::relay::preflight::<PreviewPageCookieUpdate>(request)?;
     }
-    transfer.restore(&desktop).await?;
+    transfer.restore(&connection.profile, &desktop).await?;
     Destination::Desktop(&desktop.page)
         .write(&keyed, Receipts::Saved(&copies))
         .await?;
@@ -563,7 +583,10 @@ pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u6
             .await?;
             if !transfer.pending.is_empty() {
                 transfer
-                    .restore(&Inspector::background(&connection).await?)
+                    .restore(
+                        &Profile::Desktop,
+                        &Inspector::background(&connection).await?,
+                    )
                     .await?;
             }
             browser.inner.relay.link.page_lifetime(Some(owner))?;

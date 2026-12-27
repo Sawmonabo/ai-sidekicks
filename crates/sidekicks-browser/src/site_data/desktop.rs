@@ -63,18 +63,19 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     /// Replays clears before giving a new desktop access to the shared profile.
-    pub(crate) async fn desktop(&self, owner: u64) -> Result<()> {
+    pub(crate) async fn desktop(&self, owner: u64) -> Result<ClientUuid> {
         let mut previous = self.inner.data.owner.lock().await;
-        if previous.active == Some(owner) {
-            return Ok(());
-        }
         self.inner.relay.link.page_lifetime(Some(owner))?;
-        self.reconcile_frames(&previous).await?;
         let registration = previous
             .registration
             .as_ref()
             .filter(|registration| registration.transport == owner)
             .ok_or(Refusal::NoPage)?;
+        let partition = registration.partition.clone();
+        if previous.active == Some(owner) {
+            return Ok(partition);
+        }
+        self.reconcile_frames(&previous).await?;
         let pending = self.inner.pages.pending().await?;
         for clear in &pending {
             self.clear_desktop(clear).await?;
@@ -124,6 +125,6 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         self.inner.pages.writer.write(commit).await?;
         previous.active = Some(owner);
-        Ok(())
+        Ok(partition)
     }
 }
