@@ -6,6 +6,23 @@ import { CARRIAGE_RETURN, LINE_FEED } from "#renderer/components/Markdown/parse/
 import { DEFERRED_FENCE_KINDS } from "#renderer/components/Markdown/rules.js";
 import { hashOf } from "#renderer/lib/text/hash.js";
 
+/** On the wire each little-endian offset starts a block and ends its predecessor. */
+export function settledBlockEnds(starts: Uint8Array, length: number, from = 0): Uint32Array {
+  const offsets = new DataView(starts.buffer, starts.byteOffset, starts.byteLength);
+  const ends = new Uint32Array(starts.byteLength / 4 + 1);
+  let count = 0;
+  let previous = from;
+  for (let index = 0; index < offsets.byteLength; index += 4) {
+    const start = offsets.getUint32(index, true);
+    if (start > previous && start < length) {
+      ends[count++] = start;
+      previous = start;
+    }
+  }
+  if (length > from) ends[count++] = length;
+  return ends.subarray(0, count);
+}
+
 /**
  * Whether a line of `text` could open a footnote definition: `[^label]:` after any indentation,
  * block quote markers and list markers. It can answer yes for more than defines one, which only

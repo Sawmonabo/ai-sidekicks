@@ -12,6 +12,7 @@ import { createContext, type Context } from "react";
 
 import { ByteBoundedCache } from "#renderer/lib/byte-bounded-cache.js";
 import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
+import { quietTrim } from "../quiet-trim.js";
 import { defaultLabelFacesFor } from "./default-label-faces.js";
 import type { DiagramPalette } from "./palette.js";
 import { LabelMeasurer } from "./label-measurer.js";
@@ -260,7 +261,7 @@ export const DiagramPicturesContext: Context<DiagramPictures | undefined> = crea
 
 /**
  * Empties the renderer's caches once the pictures on screen have fallen from their height since
- * the last emptying by `CACHE_RELEASE_DROP_BYTES` and stayed down for `CACHE_RELEASE_DWELL_MS`, so
+ * the last emptying by `CACHE_RELEASE_DROP_BYTES` and stayed down through a quiet period, so
  * a scroll past a few pictures or a quick return to a session costs nothing.
  */
 class RendererCacheRelease {
@@ -268,7 +269,11 @@ class RendererCacheRelease {
   /** The markup bytes of the pictures on screen, and their most since the last emptying. */
   #shownBytes = 0;
   #peakBytes = 0;
-  #dwell: ReturnType<typeof setTimeout> | undefined;
+  readonly #release = (): boolean => {
+    this.#peakBytes = this.#shownBytes;
+    this.#freeUnusedMemory();
+    return true;
+  };
 
   public constructor(freeUnusedMemory: () => void) {
     this.#freeUnusedMemory = freeUnusedMemory;
@@ -278,20 +283,13 @@ class RendererCacheRelease {
     this.#shownBytes += byteLength;
     this.#peakBytes = Math.max(this.#peakBytes, this.#shownBytes);
     if (!this.#hasFallen()) {
-      clearTimeout(this.#dwell);
-      this.#dwell = undefined;
+      quietTrim.cancel(this.#release);
     }
   }
 
   public noteReleased(byteLength: number): void {
     this.#shownBytes -= byteLength;
-    if (this.#hasFallen() && this.#dwell === undefined) {
-      this.#dwell = setTimeout(() => {
-        this.#dwell = undefined;
-        this.#peakBytes = this.#shownBytes;
-        this.#freeUnusedMemory();
-      }, CACHE_RELEASE_DWELL_MS);
-    }
+    if (this.#hasFallen()) quietTrim.request(this.#release);
   }
 
   #hasFallen(): boolean {
@@ -304,12 +302,6 @@ class RendererCacheRelease {
  * emptied: about 20 MB of caches, since 45 pictures of 750 KB of markup left 32 MB to empty.
  */
 const CACHE_RELEASE_DROP_BYTES = 512 * 1024;
-
-/**
- * How long the pictures must stay down before the emptying, in milliseconds. Memory left by gone
- * pictures stays put, so waiting longer frees nothing more, and a person back sooner keeps them.
- */
-const CACHE_RELEASE_DWELL_MS = 30_000;
 
 /** One drawing asked for: what to draw, and who is waiting with how far each is from reading. */
 interface PendingDrawing {

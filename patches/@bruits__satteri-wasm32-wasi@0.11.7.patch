@@ -1,26 +1,143 @@
 diff --git a/satteri_napi.wasi-browser.js b/satteri_napi.wasi-browser.js
-index fd8cc49..c62593c 100644
 --- a/satteri_napi.wasi-browser.js
 +++ b/satteri_napi.wasi-browser.js
-@@ -11,7 +11,6 @@ const __wasi = new __WASI({
-   version: 'preview1',
- })
- 
+@@ -1,60 +1,84 @@
+ import {
+-  createOnMessage as __wasmCreateOnMessageForFsProxy,
+-  getDefaultContext as __emnapiGetDefaultContext,
+-  instantiateNapiModule as __emnapiInstantiateNapiModule,
++  createContext,
++  instantiateNapiModuleSync,
+   WASI as __WASI,
+ } from '@napi-rs/wasm-runtime'
+-
+-
+-
+-const __wasi = new __WASI({
+-  version: 'preview1',
+-})
+-
 -const __wasmUrl = new URL('./satteri_napi.wasm32-wasi.wasm', import.meta.url).href
- const __emnapiContext = __emnapiGetDefaultContext()
- 
- 
-@@ -21,7 +20,12 @@ const __sharedMemory = new WebAssembly.Memory({
-   shared: true,
- })
- 
+-const __emnapiContext = __emnapiGetDefaultContext()
+-
+-
+-const __sharedMemory = new WebAssembly.Memory({
+-  initial: 4000,
+-  maximum: 65536,
+-  shared: true,
+-})
+-
 -const __wasmFile = await fetch(__wasmUrl).then((res) => res.arrayBuffer())
-+// The compiled parser, set by the thread that loads this file before it imports it: the first
-+// worker compiles it, and the page keeps it, hands it to every later worker and runs it itself.
-+const __wasmFile = await globalThis.satteriWasmModule
-+if (!(__wasmFile instanceof WebAssembly.Module)) {
+-
+-const {
+-  instance: __napiInstance,
+-  module: __wasiModule,
+-  napiModule: __napiModule,
+-} = await __emnapiInstantiateNapiModule(__wasmFile, {
+-  context: __emnapiContext,
+-  asyncWorkPoolSize: 4,
+-  wasi: __wasi,
+-  onCreateWorker() {
+-    const worker = new Worker(new URL('@bruits/satteri-wasm32-wasi/wasi-worker-browser.mjs', import.meta.url), {
+-      type: 'module',
+-    })
+-
+-
+-    return worker
+-  },
+-  overwriteImports(importObject) {
+-    importObject.env = {
+-      ...importObject.env,
+-      ...importObject.napi,
+-      ...importObject.emnapi,
+-      memory: __sharedMemory,
+-    }
+-    return importObject
+-  },
+-  beforeInit({ instance }) {
+-    for (const name of Object.keys(instance.exports)) {
+-      if (name.startsWith('__napi_register__')) {
+-        instance.exports[name]()
+-      }
+-    }
+-  },
+-})
++
++// The worker compiles once. Both threads instantiate that same module.
++const compiled = globalThis.satteriWasmModule
++if (!(compiled instanceof WebAssembly.Module)) {
 +  throw new TypeError('globalThis.satteriWasmModule holds no compiled parser')
 +}
- 
- const {
-   instance: __napiInstance,
++
++function startParser() {
++  const context = createContext()
++  const workers = []
++  const memory = new WebAssembly.Memory({ initial: 4000, maximum: 65536, shared: true })
++  function release() {
++    try {
++      context.destroy()
++    } finally {
++      for (const worker of workers) worker.terminate()
++    }
++  }
++  try {
++    const { napiModule } = instantiateNapiModuleSync(compiled, {
++      context,
++      asyncWorkPoolSize: 4,
++      wasi: new __WASI({ version: 'preview1' }),
++      onCreateWorker() {
++        const worker = new Worker(new URL('@bruits/satteri-wasm32-wasi/wasi-worker-browser.mjs', import.meta.url), {
++          type: 'module',
++        })
++        workers.push(worker)
++        return worker
++      },
++      overwriteImports(importObject) {
++        importObject.env = {
++          ...importObject.env,
++          ...importObject.napi,
++          ...importObject.emnapi,
++          memory,
++        }
++        return importObject
++      },
++      beforeInit({ instance }) {
++        for (const name of Object.keys(instance.exports)) {
++          if (name.startsWith('__napi_register__')) instance.exports[name]()
++        }
++      },
++    })
++    const baseline = memory.buffer.byteLength
++    return { api: napiModule.exports, growth: () => memory.buffer.byteLength - baseline, release }
++  } catch (error) {
++    release()
++    throw error
++  }
++}
++
++// Keep the named exports stable across a swap, including imports cached by the bundler.
++let current = startParser()
++const __napiModule = {
++  exports: Object.fromEntries(Object.getOwnPropertyNames(current.api).map(name =>
++    [name, (...args) => current.api[name](...args)]
++  )),
++}
++globalThis.satteriWasmRuntime = {
++  growthBytes: () => current.growth(),
++  replace(warm) {
++    const previous = current
++    current = startParser()
++    try {
++      warm()
++    } catch (error) {
++      const failed = current
++      current = previous
++      failed.release()
++      throw error
++    }
++    previous.release()
++  },
++}
++
+ export default __napiModule.exports
+ export const applyCommandsAndCompileHandle = __napiModule.exports.applyCommandsAndCompileHandle

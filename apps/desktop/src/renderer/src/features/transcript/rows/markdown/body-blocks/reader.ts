@@ -33,7 +33,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import type { PublishedText } from "#renderer/lib/text/published.js";
 import { startSlice, WHOLE_SLICE } from "#renderer/lib/work-slices.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { mayDefineLink } from "../settled-block.js";
+import { mayDefineLink, settledBlockEnds } from "../settled-block.js";
 import { VolatileTailParser } from "../volatile-tail.js";
 import {
   definitionsOf,
@@ -558,20 +558,7 @@ export class MarkdownBodyBlocks {
     const from = generation.cutEnd;
     const starts = isComplete ? this.#readBlockStarts?.(text) : undefined;
     if (starts !== undefined) {
-      // The wire names starts in the whole body. A block ends where its successor begins.
-      const offsets = new DataView(starts.buffer, starts.byteOffset, starts.byteLength);
-      const ends = new Uint32Array(starts.byteLength / 4 + 1);
-      let count = 0;
-      let previous = from;
-      for (let index = 0; index < offsets.byteLength; index += 4) {
-        const start = offsets.getUint32(index, true);
-        if (start > previous && start < text.length) {
-          ends[count++] = start;
-          previous = start;
-        }
-      }
-      if (text.length > from) ends[count++] = text.length;
-      generation.takeCut(0, ends.subarray(0, count), text.length);
+      generation.takeCut(0, settledBlockEnds(starts, text.length, from), text.length);
       generation.recordCut(startSlice());
       this.#changed();
       return;

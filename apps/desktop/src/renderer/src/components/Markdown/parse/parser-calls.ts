@@ -8,6 +8,11 @@ export interface MarkdownParserCalls {
   readonly children: typeof import("./top-level-children.js");
 }
 
+/** Each thread's loader measures its own memory above a fresh instance. */
+export function parserRuntime(): ParserRuntime | undefined {
+  return (globalThis as { satteriWasmRuntime?: ParserRuntime }).satteriWasmRuntime;
+}
+
 /** Imports the parser's calls and warms the parser up on a short reply. */
 export async function loadMarkdownParserCalls(): Promise<MarkdownParserCalls> {
   const serializerLoad = import("./serialized-tree.js");
@@ -17,4 +22,10 @@ export async function loadMarkdownParserCalls(): Promise<MarkdownParserCalls> {
   const serializer = await serializerLoad;
   serializer.warmUpMarkdownParser();
   return { serializer, children: await childrenLoad };
+}
+
+/** Installed by the browser loader, with all arena handles dropped between calls. */
+interface ParserRuntime {
+  growthBytes(): number;
+  replace(warm: () => void): void;
 }

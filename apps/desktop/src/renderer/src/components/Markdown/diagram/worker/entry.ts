@@ -69,7 +69,22 @@ class PageLabelAsks {
 // The script runs only as a dedicated worker, whose global scope is this shape.
 const workerScope = globalThis as unknown as DiagramWorkerScope;
 
-const libraryLoad = initMerman();
+// wasm-bindgen returns the initialized exports on subsequent calls. Read the live
+// memory each time, since a growth can detach the buffer seen at startup.
+const libraryLoad = initMerman().then(async (module) => {
+  const exports = await module.default();
+  if (
+    typeof exports !== "object" ||
+    exports === null ||
+    !("memory" in exports) ||
+    !(exports.memory instanceof WebAssembly.Memory)
+  ) {
+    throw new Error("The diagram library did not expose its memory");
+  }
+  const memory = exports.memory;
+  const baseline = memory.buffer.byteLength;
+  return () => memory.buffer.byteLength - baseline;
+});
 
 // The page counts a drawing's deadline from here, so a slow load never reads as a stuck drawing.
 void libraryLoad.then(
@@ -93,15 +108,16 @@ workerScope.addEventListener("message", (event) => {
     return;
   }
   void libraryLoad
-    .then(() =>
-      drawMeasuredDiagram(
+    .then(async (growth) => {
+      const drawing = await drawMeasuredDiagram(
         request.source,
         request.palette,
         request.pictureKind,
         labelWidths,
         (labels) => pageLabelAsks.ask(request.requestId, labels),
-      ),
-    )
+      );
+      return { ...drawing, growthBytes: growth() };
+    })
     .then(
       (drawing): DiagramDrawReply => ({ requestId: request.requestId, ...drawing }),
       (error: unknown): DiagramDrawReply => ({

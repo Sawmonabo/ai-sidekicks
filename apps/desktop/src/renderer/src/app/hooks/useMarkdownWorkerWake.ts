@@ -8,12 +8,13 @@ import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import { useEffect } from "react";
 
 import type { MarkdownWorkerConnection } from "#renderer/components/Markdown/worker/connection.js";
+import { quietTrim } from "#renderer/components/Markdown/quiet-trim.js";
 import {
   onceMarkdownWorkerLoads,
   wakeMarkdownWorker,
 } from "#renderer/components/Markdown/worker/wake.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
-import { readRunState } from "#renderer/services/daemon/wire/identifiers.js";
+import { isLiveRunState, readRunState } from "#renderer/services/daemon/wire/identifiers.js";
 import type { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { OpenWindowStore } from "../window/stores.js";
@@ -25,7 +26,9 @@ import type { OpenWindowStore } from "../window/stores.js";
 export function useMarkdownWorkerWake(
   sessionStoreRegistry: SessionStoreRegistry,
   windows: readonly OpenWindowStore[],
+  physicalMemoryBytes: number,
 ): void {
+  useEffect(() => quietTrim.attach(window, physicalMemoryBytes), [physicalMemoryBytes]);
   useEffect(() => {
     wakeMarkdownWorker();
   }, []);
@@ -47,8 +50,13 @@ function wakeOnWindowSigns(
   markdownWorker: MarkdownWorkerConnection,
   windows: readonly OpenWindowStore[],
 ): Unsubscribe {
-  const unsubscribes = windows.map(({ store }) =>
-    store.readable.subscribe((state, previous) => {
+  const unsubscribes = windows.map(({ store, openWindow }) => {
+    const view = openWindow.window;
+    const events = ["scroll", "keydown", "pointerdown", "input"] as const;
+    for (const event of events) {
+      view.addEventListener(event, quietTrim.noteActivity, { capture: true, passive: true });
+    }
+    const unsubscribe = store.readable.subscribe((state, previous) => {
       const shownSessionId = routeSessionId(state.route);
       if (
         (state.isWindowFocused && !previous.isWindowFocused) ||
@@ -56,8 +64,12 @@ function wakeOnWindowSigns(
       ) {
         markdownWorker.wake();
       }
-    }),
-  );
+    });
+    return () => {
+      unsubscribe();
+      for (const event of events) view.removeEventListener(event, quietTrim.noteActivity, true);
+    };
+  });
   return () => {
     for (const unsubscribe of unsubscribes) {
       unsubscribe();
@@ -87,13 +99,16 @@ function holdAwakeWhileTurnRuns(
   const storeWatches = new Map<string, Unsubscribe>();
   let releaseHold: Unsubscribe | undefined;
   const reconcile = (): void => {
+    let hasLiveRun = false;
     const isTurnRunning = registry.openSessionIds.some((sessionId) => {
       const runs = registry.peek(sessionId)?.snapshot().partitions.run ?? {};
       return Object.values(runs).some((run) => {
         const state = run.state === undefined ? undefined : readRunState(run.state);
+        if (state !== undefined && isLiveRunState(state)) hasLiveRun = true;
         return state !== undefined && TEXT_PRODUCING_RUN_STATES.has(state);
       });
     });
+    quietTrim.setLive(hasLiveRun);
     if (isTurnRunning && releaseHold === undefined) {
       worker.wake();
       releaseHold = worker.holdAwake();

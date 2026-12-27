@@ -20,7 +20,11 @@ import workflowCheckModuleUrl from "@ai-sidekicks/contracts/workflow/definition/
 
 import { describeFailure } from "#shared/failure-message.js";
 import { BlockCut, MARKDOWN_SETTLE_LAG_BLOCKS, StalledBlockCutError } from "../parse/block-cut.js";
-import { loadMarkdownParserCalls, type MarkdownParserCalls } from "../parse/parser-calls.js";
+import {
+  loadMarkdownParserCalls,
+  parserRuntime,
+  type MarkdownParserCalls,
+} from "../parse/parser-calls.js";
 import { MarkdownWorkerAnswers, type MarkdownTreeParser } from "./answer.js";
 import type {
   CompiledPageModule,
@@ -181,8 +185,24 @@ const parserLoad = new Promise<MarkdownParserCalls | undefined>((resolve) => {
   });
 });
 
+/** Only a change in the high-water mark needs an extra message. */
+class ParserGrowth {
+  #reported = 0;
+
+  public report(): void {
+    const bytes = parserRuntime()?.growthBytes() ?? 0;
+    if (bytes > this.#reported) {
+      this.#reported = bytes;
+      workerScope.postMessage({ status: "parser-growth", bytes }, []);
+    }
+  }
+}
+
+const growth = new ParserGrowth();
+
 const treeOutbox = new AnswerOutbox<SerializedMarkdownTree>(
   (trees) => {
+    growth.report();
     workerScope.postMessage(
       { status: "parsed", trees },
       trees.map((tree) => tree.buffer),
@@ -193,6 +213,7 @@ const treeOutbox = new AnswerOutbox<SerializedMarkdownTree>(
 
 const cutOutbox = new AnswerOutbox<MarkdownBlockEnds>(
   (cuts) => {
+    growth.report();
     workerScope.postMessage(
       { status: "cut", cuts },
       cuts.map((cut) => cut.blockEnds.buffer),
@@ -203,6 +224,7 @@ const cutOutbox = new AnswerOutbox<MarkdownBlockEnds>(
 
 const answers = new MarkdownWorkerAnswers(
   (reply, transfer) => {
+    growth.report();
     workerScope.postMessage(reply, transfer);
   },
   parserLoad.then((parser): MarkdownTreeParser | undefined => parser?.serializer.parseMarkdownTree),
@@ -233,6 +255,7 @@ workerScope.addEventListener("message", (event) => {
         });
       } catch (error: unknown) {
         // A cut that stalls fails that text alone; the parser itself is sound.
+        growth.report();
         workerScope.postMessage(
           error instanceof StalledBlockCutError
             ? { status: "cut-failed", requestId: message.requestId, reason: error.message }

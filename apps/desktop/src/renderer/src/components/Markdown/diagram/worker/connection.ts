@@ -7,6 +7,7 @@
 // diagram.
 
 import type { WorkerPort, WorkerStart } from "#renderer/lib/worker-port.js";
+import { quietTrim } from "../../quiet-trim.js";
 import type { LabelMeasurer } from "../label-measurer.js";
 import type { DiagramPalette } from "../palette.js";
 import {
@@ -45,6 +46,14 @@ export class DiagramWorkerConnection {
   #loadWatchdog: ReturnType<typeof setTimeout> | undefined;
   #inFlight: InFlightDrawing | undefined;
   #requestCount = 0;
+  readonly #replace = (): boolean => {
+    const port = this.#port;
+    if (port === undefined) return true;
+    if (!this.#isLoaded || this.#inFlight !== undefined) return false;
+    this.#open();
+    port.terminate();
+    return true;
+  };
 
   /** `labelMeasurer` measures the labels the worker asks for. */
   public constructor(startWorker: DiagramWorkerStart, labelMeasurer: LabelMeasurer) {
@@ -119,6 +128,7 @@ export class DiagramWorkerConnection {
     if (port !== this.#port) {
       return;
     }
+    quietTrim.noteActivity();
     if (reply.status === "loaded") {
       clearTimeout(this.#loadWatchdog);
       this.#isLoaded = true;
@@ -149,6 +159,7 @@ export class DiagramWorkerConnection {
     }
     const { settle } = this.#inFlight;
     this.#inFlight = undefined;
+    quietTrim.observeGrowth(reply.growthBytes ?? 0, this.#replace);
     settle(
       reply.status === "timed-out"
         ? { status: "timed-out", outcome: { kind: "failed", reason: TOO_LONG_REASON } }
@@ -161,6 +172,7 @@ export class DiagramWorkerConnection {
     if (port !== this.#port) {
       return;
     }
+    quietTrim.cancel(this.#replace);
     port.terminate();
     clearTimeout(this.#loadWatchdog);
     this.#port = undefined;

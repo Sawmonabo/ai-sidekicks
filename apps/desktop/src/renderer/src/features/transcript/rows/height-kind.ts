@@ -47,7 +47,7 @@ const TOOL_LINE_REM = scaleStep(TYPE_SCALE_REM, "text-12-5") * READING_LINE_HEIG
 const FIGURE_LINE_REM = scaleStep(TYPE_SCALE_REM, "text-xs") * BODY_LINE_HEIGHT;
 
 /** The time or actions under a message and the space above and below the row. */
-const MESSAGE_SPACING_REM = TRANSCRIPT_ROW_GAP_REM * 1.5 + FIGURE_LINE_REM;
+export const MESSAGE_SPACING_REM = TRANSCRIPT_ROW_GAP_REM * 1.5 + FIGURE_LINE_REM;
 
 /** One line of a process's printed output: `text-xs` mono at the reading line height. */
 const PRINTED_LINE_REM = scaleStep(TYPE_SCALE_REM, "text-xs") * READING_LINE_HEIGHT;

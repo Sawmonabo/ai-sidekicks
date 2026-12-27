@@ -149,7 +149,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     () => windowStores.commandWindow()?.store,
     [windowStores],
   );
-  useMarkdownWorkerWake(sessionStoreRegistry, windows);
+  useMarkdownWorkerWake(sessionStoreRegistry, windows, bridge.app.physicalMemoryBytes);
   const documentUsedLast = useCallback(
     (): Document | undefined => windowStores.commandWindow()?.openWindow.window.document,
     [windowStores],

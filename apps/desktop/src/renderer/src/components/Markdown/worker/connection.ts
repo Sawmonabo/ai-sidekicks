@@ -36,6 +36,7 @@ import {
 } from "#renderer/lib/text/pieces.js";
 import { drawnTreeLength, drawnTreeText, type CopyFlavor, type DrawnTree } from "../drawn-text.js";
 import { appPageParser, type PageParser } from "../parse/page-parser.js";
+import { quietTrim } from "../quiet-trim.js";
 import { piecedRowsOf } from "../parse/pieced-table.js";
 import { holdTableRows, passTableRows } from "../parse/table-rows.js";
 import { appFuzzyMatcherLoad, appWorkflowChecks, type PageModuleLoad } from "./page-module-load.js";
@@ -126,6 +127,22 @@ export class MarkdownWorkerConnection {
   #holdCount = 0;
   #requestCount = 0;
   #startCount = 0;
+  readonly #replace = (): boolean => {
+    const port = this.#port;
+    if (port === undefined) return true;
+    if (
+      this.#holdCount > 0 ||
+      this.#waiting.size > 0 ||
+      this.#waitingWorkCount > 0 ||
+      this.fuzzyMatcher.isModuleWanted ||
+      this.workflowChecks.isModuleWanted
+    ) {
+      return false;
+    }
+    this.#end(port);
+    this.wake();
+    return true;
+  };
 
   /**
    * `view` is the window whose thread encodes and decodes the texts, a slice at a time, and starts
@@ -273,6 +290,7 @@ export class MarkdownWorkerConnection {
    * or scroll sample. A worker that cannot start is recorded, and the next request reports it.
    */
   public wake(): void {
+    quietTrim.noteActivity();
     this.#lastUseMs = performance.now();
     if (this.#port !== undefined) {
       return;
@@ -387,7 +405,11 @@ export class MarkdownWorkerConnection {
     if (port !== this.#port) {
       return;
     }
+    quietTrim.noteActivity();
     switch (reply.status) {
+      case "parser-growth":
+        quietTrim.observeGrowth(reply.bytes, this.#replace);
+        return;
       case "compiled":
         this.#parser = reply.parser;
         this.#handToPageParser(reply.parser);
@@ -676,6 +698,7 @@ export class MarkdownWorkerConnection {
 
   /** End `port` and its timers; the next request or wake starts a new worker. */
   #end(port: MarkdownWorkerPort): void {
+    quietTrim.cancel(this.#replace);
     port.terminate();
     clearTimeout(this.#parseWatchdog);
     clearTimeout(this.#idleCheck);

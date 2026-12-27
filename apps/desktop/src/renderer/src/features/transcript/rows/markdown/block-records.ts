@@ -185,15 +185,8 @@ const INITIAL_BLOCK_CAPACITY = 16;
 const INITIAL_LINE_CAPACITY = 64;
 const INITIAL_REFERENCE_CAPACITY = 16;
 
-/** `array` copied into one twice its length. */
-function grown<TArray extends Uint8Array | Uint32Array>(array: TArray): TArray {
-  const larger = new (array.constructor as new (length: number) => TArray)(array.length * 2);
-  larger.set(array);
-  return larger;
-}
-
 /** The `BlockFlag` bits of a block's text. */
-function flagsOf(text: string): number {
+export function flagsOf(text: string): number {
   let flags = 0;
   if (FENCE_OPENER.test(text)) {
     flags |= BlockFlag.Fence;
@@ -214,4 +207,11 @@ function flagsOf(text: string): number {
     flags |= BlockFlag.MayHoldLongTable;
   }
   return flags;
+}
+
+/** `array` copied into one twice its length. */
+function grown<TArray extends Uint8Array | Uint32Array>(array: TArray): TArray {
+  const larger = new (array.constructor as new (length: number) => TArray)(array.length * 2);
+  larger.set(array);
+  return larger;
 }

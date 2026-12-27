@@ -11,8 +11,13 @@ import type { Root } from "mdast";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { quietTrim } from "../quiet-trim.js";
 import { BlockCut, MARKDOWN_SETTLE_LAG_BLOCKS } from "./block-cut.js";
-import { loadMarkdownParserCalls, type MarkdownParserCalls } from "./parser-calls.js";
+import {
+  loadMarkdownParserCalls,
+  parserRuntime,
+  type MarkdownParserCalls,
+} from "./parser-calls.js";
 
 /**
  * Where the page parser stands: not handed a module yet, loading one, ready to parse, or failed to
@@ -32,6 +37,10 @@ export class PageParser {
   #calls: MarkdownParserCalls | undefined;
   /** Whether a start has run the loader, which the page's module map holds to what it met. */
   #hasStarted = false;
+  readonly #replace = (): boolean => {
+    parserRuntime()?.replace(this.#readyCalls().serializer.warmUpMarkdownParser);
+    return true;
+  };
 
   public constructor(loadCalls: () => Promise<MarkdownParserCalls>) {
     this.#loadCalls = loadCalls;
@@ -87,7 +96,11 @@ export class PageParser {
    * read as text. Throws when the parser is not `ready`, or when the parser breaks on the text.
    */
   public parse(source: string): Root {
-    return this.#readyCalls().serializer.parseMarkdownTree(source);
+    try {
+      return this.#readyCalls().serializer.parseMarkdownTree(source);
+    } finally {
+      quietTrim.observeGrowth(parserRuntime()?.growthBytes() ?? 0, this.#replace);
+    }
   }
 
   /**
@@ -96,12 +109,16 @@ export class PageParser {
    */
   public cut(source: string, isFinal: boolean): Uint32Array {
     const { children } = this.#readyCalls();
-    return new BlockCut(
-      source,
-      isFinal,
-      MARKDOWN_SETTLE_LAG_BLOCKS,
-      children.readTopLevelChildren,
-    ).cutWhole();
+    try {
+      return new BlockCut(
+        source,
+        isFinal,
+        MARKDOWN_SETTLE_LAG_BLOCKS,
+        children.readTopLevelChildren,
+      ).cutWhole();
+    } finally {
+      quietTrim.observeGrowth(parserRuntime()?.growthBytes() ?? 0, this.#replace);
+    }
   }
 
   #readyCalls(): MarkdownParserCalls {

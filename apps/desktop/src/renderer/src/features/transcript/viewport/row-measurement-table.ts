@@ -3,7 +3,8 @@
 //     invalidate its cache every frame; `acceptedHeight` is what `measureElement` returns.
 //   - Remembered heights: an accepted height is written to the session's one record of its row
 //     heights, which outlives this mount, so a transcript mounted again lays its rows out at them.
-//   - Estimates: a row with no height takes its kind's estimate. A row that reports its body's
+//   - Estimates: an unmeasured row uses its settled text where available, then its kind's
+//     estimate. A row that reports its body's
 //     length, of a kind whose measured rows fit a line of height on body length, is estimated on
 //     that line; any other row at the median of its kind's newest measured rows or, before any,
 //     at the kind's seed. An open call is estimated no taller than it draws with its output cut
@@ -16,6 +17,7 @@
 //     each other; a distinct virtual key per row keeps every row and counts the defect.
 
 import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
+import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import {
   RememberedRowHeights,
   type RowHeightDisplay,
@@ -26,6 +28,7 @@ import {
   cutCallHeightPx,
   type RowHeightKind,
 } from "../rows/height-kind.js";
+import { SettledRowHeights } from "./settled-row-height.js";
 
 /** The keys the virtualizer is given, and what projecting them cost. */
 export interface RowKeyProjection {
@@ -52,6 +55,8 @@ export interface RowMeasurementTableOptions {
    * none. A table given none estimates every row at its kind's median or seed.
    */
   readonly bodyLengthOf?: ((rowKey: string) => number | undefined) | undefined;
+  /** The row's retained text for prediction, absent during a reveal or outside the window. */
+  readonly settledRowOf?: ((rowKey: string) => ProjectedTranscriptRow | undefined) | undefined;
   /** Called after each height the table accepts, synchronously, inside `acceptedHeight`. */
   readonly onHeightAccepted?: (() => void) | undefined;
   /**
@@ -98,6 +103,8 @@ export class RowMeasurementTable {
   readonly #rememberedHeights: RememberedRowHeights;
   readonly #heightKindOf: (rowKey: string) => RowHeightKind;
   readonly #bodyLengthOf: (rowKey: string) => number | undefined;
+  readonly #settledRowOf: RowMeasurementTableOptions["settledRowOf"];
+  readonly #predictions = new SettledRowHeights();
   readonly #onHeightAccepted: () => void;
   readonly #viewportHeightPx: () => number | undefined;
   readonly #isRowRevealing: (rowKey: string) => boolean;
@@ -127,6 +134,8 @@ export class RowMeasurementTable {
     this.#rememberedHeights = options.rememberedHeights ?? new RememberedRowHeights();
     this.#heightKindOf = options.heightKindOf ?? (() => "not-loaded");
     this.#bodyLengthOf = options.bodyLengthOf ?? (() => undefined);
+    this.#settledRowOf = options.settledRowOf;
+    this.#predictions.publish(this.rowWidthPx, this.#rootFontSizePx());
     this.#onHeightAccepted = options.onHeightAccepted ?? (() => undefined);
     this.#viewportHeightPx = options.viewportHeightPx ?? (() => undefined);
     this.#isRowRevealing = options.isRowRevealing ?? (() => false);
@@ -147,6 +156,7 @@ export class RowMeasurementTable {
     const previousRootFontSizePx = this.#rootFontSizePx();
     const isDropped = this.#rememberedHeights.declareDisplay(display);
     if (isDropped) {
+      this.#predictions.releaseWidths();
       this.#clearSamples();
     }
     if (!isDropped && display.rootFontSizePx === previousRootFontSizePx) {
@@ -222,6 +232,7 @@ export class RowMeasurementTable {
    */
   public publishEstimates(): boolean {
     this.#sampleSettledRows();
+    const predictionMoved = this.#predictions.publish(this.rowWidthPx, this.#rootFontSizePx());
     const previousCutCallHeightPx = this.#cutCallHeightPx;
     const viewportHeightPx = this.#viewportHeightPx();
     this.#cutCallHeightPx =
@@ -245,7 +256,7 @@ export class RowMeasurementTable {
         Math.abs(estimatePx - previousEstimatePx) >= SCROLL_GEOMETRY_EPSILON_PX ||
         hasLineMoved(previousLine, line);
     }
-    return isMoved;
+    return isMoved || (this.#settledRowOf !== undefined && predictionMoved);
   }
 
   /**
@@ -255,6 +266,7 @@ export class RowMeasurementTable {
    * a retained row is never dropped, so nothing on screen is re-measured.
    */
   public forgetAllExcept(retainedRowKeys: readonly string[]): void {
+    this.#predictions.releaseWidths();
     const retained = new Set(retainedRowKeys);
     this.#rememberedHeights.forgetAllExcept((measuredKey) =>
       retained.has(rowKeyOfMeasuredKey(measuredKey)),
@@ -275,8 +287,9 @@ export class RowMeasurementTable {
     rowKey: string,
     kind: RowHeightKind,
     bodyLength: number | undefined,
+    row?: ProjectedTranscriptRow,
   ): number {
-    return this.#rememberedHeights.heightOf(rowKey) ?? this.#estimateFor(kind, bodyLength);
+    return this.#rememberedHeights.heightOf(rowKey) ?? this.#estimateFor(kind, bodyLength, row);
   }
 
   /**
@@ -330,11 +343,11 @@ export class RowMeasurementTable {
 
   #estimateOf(measuredKey: string): number {
     const kind = this.#kindOf(measuredKey);
+    const rowKey = this.#rowKeyOf(measuredKey);
     return this.#estimateFor(
       kind,
-      this.#lineByKind[kind] === undefined
-        ? undefined
-        : this.#bodyLengthOf(this.#rowKeyOf(measuredKey)),
+      this.#lineByKind[kind] === undefined ? undefined : this.#bodyLengthOf(rowKey),
+      this.#settledRowOf?.(rowKey),
     );
   }
 
@@ -342,7 +355,15 @@ export class RowMeasurementTable {
    * A kind's estimate: on its line where it has one and the length is known, else its median,
    * held to the cut height where the kind is bound to it.
    */
-  #estimateFor(kind: RowHeightKind, bodyLength: number | undefined): number {
+  #estimateFor(
+    kind: RowHeightKind,
+    bodyLength: number | undefined,
+    row: ProjectedTranscriptRow | undefined,
+  ): number {
+    if (row !== undefined) {
+      const prediction = this.#predictions.heightOf(row, kind);
+      if (prediction !== undefined) return prediction;
+    }
     const line = this.#lineByKind[kind];
     return this.#heldToCutPx(
       kind,

@@ -372,7 +372,7 @@ export function useTranscriptFeedWindows(
   };
   const [renderedRowDrawing] = useState(() => new RenderedRowDrawing(transcriptWindow, rowDrawing));
   renderedRowDrawing.adopt(transcriptWindow, rowDrawing);
-  const { heightKindOf, bodyLengthOf } = renderedRowDrawing;
+  const { heightKindOf, bodyLengthOf, settledRowOf } = renderedRowDrawing;
   // The register moves only on an act that also replaces the log, so it is read with the window
   // the log derived rather than subscribed to on its own.
   const waitingOnPerson = inputs.sessionStore.waitingOnPersonRecords;
@@ -414,6 +414,7 @@ export function useTranscriptFeedWindows(
       rememberedRowHeights,
       heightKindOf,
       bodyLengthOf,
+      settledRowOf,
       readBeyondLogEdge,
       jumpToLogEnd,
       isRowPrepared: preparedRows.isPrepared,
@@ -438,6 +439,7 @@ export function useTranscriptFeedWindows(
       rememberedRowHeights,
       heightKindOf,
       bodyLengthOf,
+      settledRowOf,
       readBeyondLogEdge,
       jumpToLogEnd,
       preparedRows.isPrepared,

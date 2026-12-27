@@ -13,7 +13,7 @@ import { type RememberedRowHeights } from "#renderer/store/session/remembered-ro
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { type RowHeightKind } from "../rows/height-kind.js";
 import { ReadingAnchor } from "./reading-anchor.js";
-import { RowMeasurementTable } from "./row-measurement-table.js";
+import { RowMeasurementTable, type RowMeasurementTableOptions } from "./row-measurement-table.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import {
   SCROLL_GEOMETRY_EPSILON_PX,
@@ -58,6 +58,7 @@ export interface ViewportControllerOptions {
   readonly heightKindOf?: ((rowKey: string) => RowHeightKind) | undefined;
   /** The UTF-8 byte length of a row key's body; see `RowMeasurementTableOptions`. */
   readonly bodyLengthOf?: ((rowKey: string) => number | undefined) | undefined;
+  readonly settledRowOf?: RowMeasurementTableOptions["settledRowOf"];
   /**
    * Asks the history reader for the stretch past one edge of the log, once the reader's gesture
    * reaches an edge the window already holds; answers whether the daemon has more there to read,
@@ -167,6 +168,7 @@ export class ViewportController {
       rememberedHeights: options.rememberedRowHeights,
       heightKindOf: options.heightKindOf,
       bodyLengthOf: options.bodyLengthOf,
+      settledRowOf: options.settledRowOf,
       onHeightAccepted: () => {
         this.#tailFollow.queueEstimatePublication();
       },

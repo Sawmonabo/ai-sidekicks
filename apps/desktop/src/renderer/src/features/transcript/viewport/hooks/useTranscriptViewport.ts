@@ -7,6 +7,7 @@
 
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import type { VirtualItem } from "@tanstack/virtual-core";
 import {
   useCallback,
@@ -130,6 +131,7 @@ export interface TranscriptViewportBinding {
     rowKey: string,
     kind: RowHeightKind,
     bodyLength: number | undefined,
+    row?: ProjectedTranscriptRow | undefined,
   ) => number;
   /** The least height any drawn row is estimated at, read when called; stable likewise. */
   readonly smallestRowHeightPx: () => number;
@@ -169,6 +171,7 @@ export interface UseTranscriptViewportOptions extends ViewportConditions {
    * row on its kind's line of height on body length.
    */
   readonly bodyLengthOf?: ((rowKey: string) => number | undefined) | undefined;
+  readonly settledRowOf?: ViewportControllerOptions["settledRowOf"];
   /**
    * The row a link to a message lands on, or `undefined` for none. Landed once per key, on the
    * first committed render that holds it, and the log takes focus there.
@@ -231,6 +234,7 @@ export function useTranscriptViewport(
     rememberedRowHeights,
     heightKindOf,
     bodyLengthOf,
+    settledRowOf,
   } = options;
   // The attached element, for the one act that needs the node. A ref because nothing renders
   // from it.
@@ -242,7 +246,7 @@ export function useTranscriptViewport(
   const ownerWindow = useOwnerWindow();
   const [controller, setController] = useState<ViewportController>(() =>
     mintViewportController(
-      { clock, rememberedRowHeights, heightKindOf, bodyLengthOf },
+      { clock, rememberedRowHeights, heightKindOf, bodyLengthOf, settledRowOf },
       latestOptions,
       ownerWindow,
     ),
@@ -252,7 +256,7 @@ export function useTranscriptViewport(
     if (controller.isDisposed) {
       setController(
         mintViewportController(
-          { clock, rememberedRowHeights, heightKindOf, bodyLengthOf },
+          { clock, rememberedRowHeights, heightKindOf, bodyLengthOf, settledRowOf },
           latestOptions,
           ownerWindow,
         ),
@@ -268,6 +272,7 @@ export function useTranscriptViewport(
     rememberedRowHeights,
     heightKindOf,
     bodyLengthOf,
+    settledRowOf,
     latestOptions,
     ownerWindow,
   ]);
@@ -509,8 +514,12 @@ export function useTranscriptViewport(
     selectionTracker: controller.selection,
     selectedRowKeys: useCallback(() => controller.selectedRowKeys(), [controller]),
     estimatedRowHeightPx: useCallback(
-      (rowKey: string, kind: RowHeightKind, bodyLength: number | undefined) =>
-        controller.measurements.estimatedHeightOf(rowKey, kind, bodyLength),
+      (
+        rowKey: string,
+        kind: RowHeightKind,
+        bodyLength: number | undefined,
+        row?: ProjectedTranscriptRow,
+      ) => controller.measurements.estimatedHeightOf(rowKey, kind, bodyLength, row),
       [controller],
     ),
     smallestRowHeightPx: useCallback(

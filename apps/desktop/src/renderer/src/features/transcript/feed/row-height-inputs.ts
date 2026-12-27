@@ -4,6 +4,7 @@
 
 import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
 
+import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload, readWireCount } from "#renderer/store/session/events/wire-payload.js";
 import { readRunWindowEdgeKey, type RunWindowMeasure } from "../runs/call-window.js";
 import { type RowHeightKind } from "../rows/height-kind.js";
@@ -50,6 +51,10 @@ export class RenderedRowDrawing implements RowDrawing {
   /** The body length a key of the list draws; stable for the instance. */
   public readonly bodyLengthOf = (rowKey: string): number | undefined =>
     rowBodyLengthOf(this.#transcriptWindow, this.#drawing.isRevealing, rowKey);
+
+  /** Stable reader for the unmeasured rows of the viewport's current window. */
+  public readonly settledRowOf = (rowKey: string): ProjectedTranscriptRow | undefined =>
+    settledRowOf(this.#transcriptWindow, this.#drawing.isRevealing, rowKey);
 
   #transcriptWindow: TranscriptWindowModel;
   #drawing: RowDrawing;
@@ -154,8 +159,8 @@ export function rowBodyLengthOf(
   isRevealing: (rowId: string) => boolean,
   rowKey: string,
 ): number | undefined {
-  const row = transcriptWindow.rowsByKey.get(rowKey);
-  if (row === undefined || isRevealing(row.id)) {
+  const row = settledRowOf(transcriptWindow, isRevealing, rowKey);
+  if (row === undefined) {
     return undefined;
   }
   return readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY);
@@ -171,6 +176,7 @@ export function estimatedRowHeightPxOf(
     rowKey,
     rowHeightKindOf(transcriptWindow, estimates, rowKey),
     rowBodyLengthOf(transcriptWindow, estimates.isRevealing, rowKey),
+    settledRowOf(transcriptWindow, estimates.isRevealing, rowKey),
   );
 }
 
@@ -183,4 +189,13 @@ export function runWindowMeasureOf(
     screenHeightPx: estimates.screenHeightPx,
     rowHeightPx: (rowId) => estimatedRowHeightPxOf(transcriptWindow, estimates, rowId),
   };
+}
+
+function settledRowOf(
+  transcriptWindow: TranscriptWindowModel,
+  isRevealing: (rowId: string) => boolean,
+  rowKey: string,
+): ProjectedTranscriptRow | undefined {
+  const row = transcriptWindow.rowsByKey.get(rowKey);
+  return row === undefined || isRevealing(row.id) ? undefined : row;
 }

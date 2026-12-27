@@ -159,6 +159,7 @@ export interface MarkdownWorkerMade {
  * what it made, or why it made nothing. A request has one ask unanswered at most.
  */
 export type MarkdownWorkerReply =
+  | { readonly status: "parser-growth"; readonly bytes: number }
   | { readonly status: "compiled"; readonly parser: WebAssembly.Module }
   | {
       readonly status: "text-compression";

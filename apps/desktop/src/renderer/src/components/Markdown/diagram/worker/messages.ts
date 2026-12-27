@@ -117,9 +117,10 @@ export type WorkerDrawingOutcome =
  * itself failed (it did not load, or a drawing left it unusable), after which the page ends this
  * worker and starts another.
  */
-export type DiagramDrawReply =
+export type DiagramDrawReply = { readonly growthBytes?: number } & (
   | (WorkerDrawingOutcome & { readonly requestId: number })
-  | { readonly requestId: number; readonly status: "library-failed"; readonly reason: string };
+  | { readonly requestId: number; readonly status: "library-failed"; readonly reason: string }
+);
 
 /** Everything the worker sends the page. */
 export type DiagramWorkerReply = DiagramLibraryLoad | DiagramDrawReply | LabelMeasureAsk;
