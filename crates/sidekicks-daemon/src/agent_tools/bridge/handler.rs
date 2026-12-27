@@ -82,7 +82,7 @@ impl AgentBridge {
                     "h-{} · {} · {}",
                     peer.handle.number.get(),
                     peer.name,
-                    peer.status()
+                    Peer::status(peer.state)
                 ));
             }
             if standing.can_message_agents {

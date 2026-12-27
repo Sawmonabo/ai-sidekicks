@@ -68,18 +68,19 @@ impl Peer {
         format!("{} (h-{})", self.name, self.handle.number.get())
     }
 
-    fn status(&self) -> &'static str {
-        match self.state {
+    fn status(state: RunState) -> &'static str {
+        match state {
+            RunState::Queued => "queued",
+            RunState::Starting => "starting",
+            RunState::Running => "running",
+            RunState::WaitingForApproval => "waiting for approval",
+            RunState::WaitingForInput => "waiting for the person's answer",
+            RunState::Pausing => "pausing",
+            RunState::Paused => "paused",
             RunState::Completed => "finished",
             RunState::Failed => "failed",
-            RunState::Interrupted | RunState::Stopped => "interrupted",
-            RunState::Queued
-            | RunState::Starting
-            | RunState::Running
-            | RunState::WaitingForApproval
-            | RunState::WaitingForInput
-            | RunState::Pausing
-            | RunState::Paused => "running",
+            RunState::Interrupted => "interrupted",
+            RunState::Stopped => "stopped",
         }
     }
 }

@@ -2,14 +2,18 @@
 //! between the read and the subscription. A person's steer is reported once, before the answer.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_agent::tools::bridge::AGENT_WAIT_MAX;
+use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::orchestration::InterruptReason;
+use sidekicks_contracts::run::control::StopTrigger;
+use sidekicks_contracts::run::intervention::InterventionType;
 use sidekicks_contracts::run::queue::{
-    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason, QueueItemState,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -18,13 +22,16 @@ use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackTool
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
+use sidekicks_session::checkpoints::store::kept::KEPT_CHECKPOINT_SQL;
 use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
-use sidekicks_store::database::writer::messages::WriteJob;
+use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::read::readable_event_sql;
 use tokio::time::Instant;
 
@@ -34,36 +41,83 @@ use super::{AgentBridge, BridgeResult, HandleKey, Peer};
 // A report that reaches its deadline during commit keeps the hold until the writer answers.
 static STEER_REPORTS: LazyLock<KeyedLock<HandleKey>> = LazyLock::new(KeyedLock::new);
 
-static READ_STEER: LazyLock<String> = LazyLock::new(|| {
+// The queue can reorder messages or deliver one to a different run. Advance in admission
+// order, using the send only for the person's words. A steer may precede its checkpoint.
+static ADMITTED_STEERS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT e.sequence, json_extract(e.payload, '$.message') FROM session_events AS e
-     JOIN agent_bridge_handles AS h ON h.session_id = e.session_id AND h.number = @number
-     WHERE e.session_id = @session_id AND e.run_id = @run_id AND h.closed_at IS NULL
-       AND e.sequence > h.reported_sequence
-       AND json_extract(e.payload, '$.queueItemId') IS NOT NULL
-       AND json_extract(e.payload, '$.answersQuestionId') IS NULL
-       AND json_extract(e.payload, '$.planMessage') IS NULL
-       AND e.type = '{}' AND {} ORDER BY e.sequence LIMIT 1",
-        SessionEventType::UserMessageSent.as_str(),
-        readable_event_sql("e")
+        "SELECT admitted.sequence, json_extract(sent.payload, '$.message') AS words,
+                json_extract(sent.payload, '$.firstWords') AS summary
+     FROM agent_bridge_handles AS h
+     JOIN session_events AS admitted ON admitted.session_id = h.session_id
+       AND admitted.sequence > h.reported_sequence AND admitted.type = '{admitted}'
+       AND json_extract(admitted.payload, '$.runId') = @run_id
+     JOIN queue_items AS item ON item.session_id = h.session_id
+       AND item.id = json_extract(admitted.payload, '$.queueItemId')
+       AND item.target_run_id = @run_id AND item.state = '{taken}' AND item.device_id IS NOT NULL
+     JOIN session_events AS sent ON sent.session_id = h.session_id
+       AND sent.correlation_id = item.id AND sent.type = '{sent}'
+       AND json_extract(sent.payload, '$.queueItemId') = item.id
+       AND json_extract(sent.payload, '$.message') = json_extract(item.payload, '$.content')
+     LEFT JOIN session_checkpoints AS kept ON kept.session_id = h.session_id
+       AND kept.message_sequence = sent.sequence
+     WHERE h.session_id = @sessionId AND h.number = @number AND h.closed_at IS NULL
+       AND json_extract(sent.payload, '$.answersQuestionId') IS NULL
+       AND json_extract(sent.payload, '$.planMessage') IS NULL
+       AND {readable_sent} AND {readable_admitted}
+       AND (kept.checkpoint_id IS NULL OR (kept.run_id = @run_id AND {kept}))",
+        admitted = SessionEventType::AgentQueueItemAdmitted.as_str(),
+        taken = <&'static str>::from(QueueItemState::Admitted),
+        sent = SessionEventType::UserMessageSent.as_str(),
+        readable_sent = readable_event_sql("sent"),
+        readable_admitted = readable_event_sql("admitted"),
+        kept = *KEPT_CHECKPOINT_SQL,
     )
 });
 
+static READ_STEER: LazyLock<String> =
+    LazyLock::new(|| format!("{} ORDER BY admitted.sequence LIMIT 1", *ADMITTED_STEERS));
+
+// A return to the draft, a rollback or a close can win after the read.
+static CLAIM_STEER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE agent_bridge_handles SET reported_sequence = @sequence
+          WHERE session_id = @sessionId AND number = @number AND reported_sequence < @sequence
+            AND closed_at IS NULL AND EXISTS (
+              SELECT 1 FROM ({} AND admitted.sequence = @sequence)
+              WHERE words = @words AND summary = @summary)",
+        *ADMITTED_STEERS
+    )
+});
+
+// An interrupt that finds a run already ended can still record a verdict. Only one
+// issued against the preceding version and resolved before this end can explain it.
 static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT
-      (SELECT json_extract(e.payload, '$.providerFailureDetail') FROM session_events AS e
-        WHERE e.session_id = @session_id AND e.run_id = @run_id AND e.type = '{}' AND {}
-        ORDER BY e.sequence DESC LIMIT 1),
-      (SELECT json_extract(e.payload, '$.actor') FROM session_events AS e
-        WHERE e.session_id = @session_id AND e.run_id = @run_id AND e.type = '{}' AND {}
-        ORDER BY e.sequence DESC LIMIT 1),
-      (SELECT closed_at IS NOT NULL FROM agent_bridge_handles
-        WHERE session_id = @session_id AND number = @number)",
-        SessionEventType::AgentRunFailed.as_str(),
-        readable_event_sql("e"),
-        SessionEventType::AgentInterventionApplied.as_str(),
-        readable_event_sql("e")
+        "SELECT h.closed_at IS NOT NULL, json_extract(ended.payload, '$.providerFailureDetail'),
+       json_extract(ended.payload, '$.trigger'), json_extract(ended.payload, '$.previousState'),
+       COUNT(i.id) = 1 AND i.device_id IS NOT NULL,
+       COUNT(i.id) = 1 AND json_type(i.payload, '$.undoKey') IS NOT NULL
+     FROM agent_bridge_handles AS h
+     LEFT JOIN session_events AS ended ON ended.session_id = h.session_id
+       AND ended.run_id = @run_id AND ended.run_version = @version
+       AND ended.category = '{lifecycle}' AND ended.type IN ({terminal}) AND {readable_end}
+     LEFT JOIN interventions AS i ON ended.type = '{interrupted}'
+       AND i.target_run_id = ended.run_id AND i.expected_run_version + 1 = ended.run_version
+       AND i.type = '{interrupt}' AND EXISTS (
+         SELECT 1 FROM session_events AS verdict
+          WHERE verdict.session_id = h.session_id AND verdict.target_run_id = i.target_run_id
+            AND verdict.type IN ('{applied}', '{degraded}') AND verdict.sequence < ended.sequence
+            AND json_extract(verdict.payload, '$.interventionId') = i.id AND {readable_verdict})
+     WHERE h.session_id = @session_id AND h.number = @number
+     GROUP BY h.session_id, h.number",
+        lifecycle = EventCategory::RunLifecycle.as_str(),
+        terminal = *RUN_TERMINAL_EVENT_TYPES_SQL,
+        interrupted = SessionEventType::AgentRunInterrupted.as_str(),
+        readable_end = readable_event_sql("ended"),
+        interrupt = <&'static str>::from(InterventionType::Interrupt),
+        applied = SessionEventType::AgentInterventionApplied.as_str(),
+        degraded = SessionEventType::AgentInterventionDegraded.as_str(),
+        readable_verdict = readable_event_sql("verdict"),
     )
 });
 
@@ -184,12 +238,18 @@ impl AgentBridge {
                             .prepare_cached(&READ_STEER)?
                             .query_row(
                                 named_params! {
-                                    "@session_id": session.text().as_str(),
+                                    "@sessionId": session.text().as_str(),
                                     "@run_id": run.text().as_str(),
                                     "@number": i64::from(number),
                                     "@read_bound": bound,
                                 },
-                                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                                |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, String>(2)?,
+                                    ))
+                                },
                             )
                             .optional()?,
                     )
@@ -198,54 +258,78 @@ impl AgentBridge {
             Ok((hold, steer))
         };
         let (hold, steer) = deadline.read(self, read).await?;
-        let Some((sequence, words)) = steer else {
+        let Some((sequence, words, summary)) = steer else {
             return Ok((!standing.is_current()).then(CallbackToolResult::expired));
-        };
-        // Enqueue only once the words are ready to return. Dropping a pending write cannot
-        // withdraw it, so a slow commit must still deliver the words to this caller.
-        let claim = WriteStatement {
-            sql: Cow::Borrowed(
-                "UPDATE agent_bridge_handles SET reported_sequence = ?3
-                 WHERE session_id = ?1 AND number = ?2 AND reported_sequence < ?3 AND closed_at IS NULL",
-            ),
-            bindings: StatementBindings::Positional(vec![
-                session.to_string().into(),
-                i64::from(number).into(),
-                sequence.into(),
-            ]),
-            expected_row_count: Some(1),
-        };
-        let job = WriteJob {
-            statements: vec![claim],
-            events: Vec::new(),
         };
         if !standing.is_current() {
             return Ok(Some(CallbackToolResult::expired()));
         }
-        // The writer retains the reporting lock until commit or failure, even
-        // when the caller leaves before receiving the answer.
-        let mut pending = self
-            .writer
-            .enqueue(job, Some(Box::new(move |_| drop(hold))))?;
-        let committed = wait_within(
-            std::pin::Pin::new(&mut pending),
-            deadline.remaining(),
-            Some(&self.stop),
-        )
-        .await;
-        if let Some(outcome) = committed {
-            outcome?;
-        } else {
-            tokio::spawn(async move {
-                if let Err(error) = pending.await {
-                    tracing::error!(
-                        run_id = %run,
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "recording a reported steer failed"
+        let claim = WriteStatement {
+            sql: Cow::Borrowed(&CLAIM_STEER),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session.text().as_str()),
+                text_binding("@run_id", run.text().as_str()),
+                ("@number".into(), i64::from(number).into()),
+                ("@read_bound".into(), self.bound(session).into()),
+                ("@sequence".into(), sequence.into()),
+                text_binding("@words", &words),
+                text_binding("@summary", &summary),
+            ]),
+            expected_row_count: Some(1),
+        };
+        // The deadline may win while the write is queued. Closing the receiver then
+        // refuses the savepoint. Once the guard passes, return the words even if
+        // commit is slow and keep the reporting lock until it settles.
+        let (confirm, mut confirmed) = tokio::sync::oneshot::channel();
+        let writer = Arc::clone(&self.writer);
+        let grant = standing.clone();
+        let mut pending = Box::pin(async move {
+            writer
+                .write_and_read(
+                    vec![claim],
+                    Some(Box::new(move |_| drop(hold))),
+                    move |_, _| {
+                        if grant.is_current() && confirm.send(()).is_ok() {
+                            Ok(())
+                        } else {
+                            Err(rusqlite::Error::QueryReturnedNoRows)
+                        }
+                    },
+                )
+                .await
+        });
+        match wait_within(pending.as_mut(), deadline.remaining(), Some(&self.stop)).await {
+            Some(Ok(())) => {}
+            Some(Err(WriteError::Refused { .. })) => return Ok(None),
+            Some(Err(error)) => {
+                if !standing.is_current() {
+                    return Ok(Some(CallbackToolResult::expired()));
+                }
+                return Err(error.into());
+            }
+            None => {
+                confirmed.close();
+                if confirmed.try_recv().is_err() {
+                    return Err(
+                        "the wait ended before the agent's message could be confirmed".into(),
                     );
                 }
-            });
+                tokio::spawn(async move {
+                    if let Err(error) = pending.await {
+                        tracing::error!(
+                            run_id = %run,
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "recording a reported steer failed"
+                        );
+                    }
+                });
+            }
         }
+        let words = if words.trim().is_empty() {
+            summary
+        } else {
+            words
+        };
         Ok(Some(completed(format!(
             "The person sent it a message from its row: \"{words}\"."
         ))))
@@ -270,7 +354,12 @@ impl AgentBridge {
                     .await?
                     .ok_or("the peer's run is no longer present")?
                     .state;
-                if state.is_terminal() || state == RunState::WaitingForInput {
+                if state.is_terminal()
+                    || matches!(
+                        state,
+                        RunState::WaitingForInput | RunState::WaitingForApproval | RunState::Paused
+                    )
+                {
                     return Ok::<_, CallbackToolPortError>(());
                 }
                 changes.changed().await?;
@@ -294,22 +383,23 @@ impl AgentBridge {
         let bound = self.bound(session);
         let read = self.reads.read(ReadLength::Long, move |reader| {
             let snapshot = reader.unchecked_transaction()?;
-            let state = RunStateReader::new(&snapshot)
+            let observed = RunStateReader::new(&snapshot)
                 .read_run(&run)?
-                .ok_or("the peer's run is no longer present")?
-                .state;
-            let (failure, actor, closed) = snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
+                .ok_or("the peer's run is no longer present")?;
+            let state = observed.state;
+            let (closed, failure, stopped) = snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
                 named_params! {
                     "@session_id": session.text().as_str(),
                     "@run_id": run.text().as_str(),
                     "@number": i64::from(number),
+                    "@version": observed.version,
                     "@read_bound": bound,
                 },
                 |row| {
                     Ok((
-                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, bool>(0)?,
                         row.get::<_, Option<String>>(1)?,
-                        row.get::<_, bool>(2)?,
+                        stop_reason(row, state)?,
                     ))
                 },
             )?;
@@ -320,7 +410,7 @@ impl AgentBridge {
                 && QueueItemReader::new(&snapshot)
                     .bridge_task(&session, &run)?
                     .is_some_and(|task| task.output_schema.is_some());
-            let output = if state == RunState::WaitingForInput {
+            let output = if state == RunState::WaitingForInput || stopped.is_some() {
                 None
             } else if structured {
                 read_run_structured_output(&snapshot, &session, run, bound)?
@@ -328,14 +418,14 @@ impl AgentBridge {
                 read_run_final_message(&snapshot, &session, run, None, bound)?
             };
             snapshot.commit()?;
-            Ok(Some((state, output, failure, actor, structured)))
+            Ok(Some((state, output, failure, stopped, structured)))
         });
         let result = deadline.read(self, read).await?;
         if !standing.is_current() {
             return Ok(CallbackToolResult::expired());
         }
         let label = peer.label();
-        let Some((state, output, failure, actor, structured)) = result else {
+        let Some((state, output, failure, stopped, structured)) = result else {
             return Ok(completed(format!("{label} was closed.")));
         };
         let output = output.unwrap_or_default();
@@ -355,24 +445,61 @@ impl AgentBridge {
                 "{label} failed: {}. Output so far:\n{output}",
                 failure.as_deref().unwrap_or("the provider stopped")
             ),
-            RunState::Interrupted | RunState::Stopped if actor.as_deref() == Some("daemon") => {
-                format!(
-                    "{label} was interrupted by you. It keeps its conversation: \
-                     agent_message gives it more work, agent_close ends it."
-                )
-            }
-            RunState::Interrupted | RunState::Stopped if actor.is_none() => {
-                format!("{label} was stopped. It keeps its conversation.")
-            }
             RunState::Interrupted | RunState::Stopped => format!(
-                "{label} was interrupted by the person from its row. It keeps its conversation."
+                "{label} {}. It keeps its conversation.",
+                stopped.expect("each stopped or interrupted run has a status")
             ),
             RunState::Queued
             | RunState::Starting
             | RunState::Running
             | RunState::WaitingForApproval
             | RunState::Pausing
-            | RunState::Paused => format!("{label} is running. Output so far:\n{output}"),
+            | RunState::Paused => format!(
+                "{label} is {}. Output so far:\n{output}",
+                Peer::status(state)
+            ),
         }))
     }
+}
+
+fn stop_reason(row: &rusqlite::Row<'_>, state: RunState) -> rusqlite::Result<Option<&'static str>> {
+    let reason = match state {
+        RunState::Interrupted => match optional_text_column(row, 2, closed_word)? {
+            Some(InterruptReason::StepLimit) => "was interrupted at its step limit",
+            Some(InterruptReason::SpendLimit) => "was interrupted at the spend limit",
+            Some(InterruptReason::WorkflowPhaseCanceled) => {
+                "was interrupted when its workflow phase was canceled"
+            }
+            Some(InterruptReason::DaemonRestart) => "was interrupted when the service restarted",
+            Some(InterruptReason::DaemonStop) => "was interrupted when the service stopped",
+            None if row.get::<_, bool>(4)? => "was interrupted by the person from its row",
+            None if row.get::<_, bool>(5)? => "was interrupted for Undo",
+            None => "was interrupted",
+        },
+        RunState::Stopped => match optional_text_column(row, 2, closed_word)? {
+            Some(StopTrigger::TokenLimit) => "stopped at its token limit",
+            Some(StopTrigger::DaemonStop) => "was stopped when the service stopped",
+            Some(StopTrigger::MessagesRemoved) => {
+                "was stopped when its queued messages were removed"
+            }
+            Some(StopTrigger::TurnTaken) => "was stopped when another turn started",
+            Some(StopTrigger::StopAll) | None => {
+                if optional_text_column(row, 3, closed_word)? == Some(RunState::Queued) {
+                    "was stopped before it started"
+                } else {
+                    "was stopped"
+                }
+            }
+        },
+        RunState::Queued
+        | RunState::Starting
+        | RunState::Running
+        | RunState::WaitingForApproval
+        | RunState::WaitingForInput
+        | RunState::Pausing
+        | RunState::Paused
+        | RunState::Completed
+        | RunState::Failed => return Ok(None),
+    };
+    Ok(Some(reason))
 }

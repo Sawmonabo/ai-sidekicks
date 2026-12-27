@@ -187,20 +187,29 @@ static SENT_MESSAGE_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The newest checkpoint of a lead run before `@messageSequence` that stands at a prompt sent
-// through the queue, with its queue item, past each a rollback cut away: the k-th readable
-// rollback of a run cuts its positions above its target in epochs k and earlier, the cuts
-// `is_superseded` reads. Read newest first on the session's prompt order, so it stops at the
-// first it keeps. A reply instead names the exact point of its attributed
-// turn, including an opening with no new queued prompt.
-static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
+/// Whether a checkpoint aliased `kept` survives every readable rollback in `@sessionId`.
+/// Each rollback cuts positions past its target in its own epoch and all earlier epochs.
+pub static KEPT_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH rollbacks AS (
+        "NOT EXISTS (SELECT 1 FROM (
     SELECT run_id, json_extract(payload, '$.targetPosition') AS point,
       ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY sequence) - 1 AS rewound_epoch
     FROM session_events AS event
-    WHERE session_id = @sessionId AND type = '{rolled_back}' AND {readable_rollback})
-  SELECT kept.checkpoint_id, kept.session_id, kept.message_sequence, kept.run_id,
+    WHERE session_id = @sessionId AND type = '{}' AND {}) AS rollbacks
+  WHERE rollbacks.run_id = kept.run_id AND rollbacks.rewound_epoch >= kept.epoch
+    AND rollbacks.point < kept.position)",
+        SessionEventType::AgentRunRolledBack.as_str(),
+        readable_event_sql("event"),
+    )
+});
+
+// The newest checkpoint of a lead run before `@messageSequence` that stands at a prompt sent
+// through the queue, with its queue item. Read newest first on the session's prompt order, so
+// it stops at the first it keeps. A reply instead names the exact point of its attributed
+// turn, including an opening with no new queued prompt.
+static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT kept.checkpoint_id, kept.session_id, kept.message_sequence, kept.run_id,
     kept.turn_number, kept.epoch, kept.position, kept.created_at, kept.turn_opening_id,
     json_extract(sent.payload, '$.queueItemId')
   FROM session_checkpoints AS kept
@@ -216,12 +225,10 @@ static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
           SELECT 1 FROM session_events AS reply
            WHERE reply.session_id = kept.session_id AND reply.sequence = @messageSequence - 1
              AND {readable_reply})))
-    AND NOT EXISTS (SELECT 1 FROM rollbacks WHERE rollbacks.run_id = kept.run_id
-      AND rollbacks.rewound_epoch >= kept.epoch AND rollbacks.point < kept.position)
+    AND {kept}
   ORDER BY kept.message_sequence DESC LIMIT 1",
-        rolled_back = SessionEventType::AgentRunRolledBack.as_str(),
+        kept = *KEPT_CHECKPOINT_SQL,
         sent = SessionEventType::UserMessageSent.as_str(),
-        readable_rollback = readable_event_sql("event"),
         readable_sent = readable_event_sql("sent"),
         readable_reply = readable_event_sql("reply"),
     )
