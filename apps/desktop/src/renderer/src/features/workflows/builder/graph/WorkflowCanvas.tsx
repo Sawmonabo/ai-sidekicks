@@ -30,6 +30,8 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
+import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
+import { toolLabels } from "#renderer/lib/tool-labels.js";
 import { widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { readWorkflowSelection } from "#renderer/services/workflow-input.js";
@@ -114,6 +116,21 @@ export function WorkflowCanvas({
   const previousEdges = new Map(runDocument?.edges.map((edge) => [edge.id, edge]));
   const counts = new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount]));
   const catalog = editing.callbackTools.state;
+  const callbackTools = useMemo(
+    () => toolLabels(catalog.kind === "loaded" ? catalog.value : []),
+    [catalog],
+  );
+  const inventory = editing.toolInventory.state;
+  const servers = useMemo(() => {
+    const labels = new Map<string, ReadonlyMap<string, string>>();
+    if (inventory.kind === "loaded") {
+      for (const server of inventory.value.servers) {
+        if (!server.bindingStoreUnavailable && server.tools)
+          labels.set(mcpBindingKeyOf(server), toolLabels(server.tools));
+      }
+    }
+    return labels;
+  }, [inventory]);
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
   const unresolvedPackages = useMemo(
     () => new Set(editing.saved?.packageWarnings.map((warning) => warning.nodeId)),
@@ -156,7 +173,8 @@ export function WorkflowCanvas({
         invalid: invalid.has(node.id),
         packagesNotLocked: unresolvedPackages.has(node.id),
         agents: editing.agents,
-        callbackTools: catalog.kind === "loaded" ? catalog.value : undefined,
+        callbackTools,
+        servers,
         view,
         stale,
         pinned: document.pinData?.[node.id] !== undefined,

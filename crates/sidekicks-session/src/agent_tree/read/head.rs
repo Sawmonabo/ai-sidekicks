@@ -18,16 +18,15 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_std::text_cut::cut_to_code_points;
-use sidekicks_store::database::schema::{
-    RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_TOOL_CALL_INDEX,
-};
+use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
-use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
 use sidekicks_store::transcript::rejoin::{RowReads, row_condition_sql};
+
+use crate::transcript::tool::{Display, display_sql};
 
 // Each listed run's tool calls, counted over the same rows as its tokens.
 static SELECT_TOOL_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -42,29 +41,11 @@ static SELECT_TOOL_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Each listed run's newest readable call that recorded an action, taken by its start: one seek
-// newest first down the run's starts, past only the starts that recorded none. Where that start
-// named no subject, the newest readable end of the same call that names one, one seek on the
-// call's id, stands in its place; the end's read names the call's index, since unhinted the
-// planner takes the run's index and walks back across the run's other ends. A run with no such
-// call reads a null action.
+// Each run's newest opening with an action, including any later word or subject for that call.
 static SELECT_NEWEST_TOOLS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT listed.value,
-         (SELECT COALESCE(
-                   CASE WHEN json_extract(invoked.payload, '$.action.subject') IS NULL THEN
-                     (SELECT json_extract(completed.payload, '$.action')
-                        FROM session_events AS completed INDEXED BY {SESSION_EVENTS_TOOL_CALL_INDEX}
-                       WHERE completed.session_id = @session_id
-                         AND completed.tool_call_id
-                             = json_extract(invoked.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-                         AND completed.type = '{completed}'
-                         AND completed.run_id = invoked.run_id
-                         AND json_extract(completed.payload, '$.action') IS NOT NULL
-                         AND {readable_completed}
-                       ORDER BY completed.sequence DESC LIMIT 1)
-                   END,
-                   json_extract(invoked.payload, '$.action'))
+         (SELECT {activity}
             FROM session_events AS invoked
            WHERE invoked.session_id = @session_id
              AND invoked.type = '{invoked}'
@@ -74,9 +55,8 @@ static SELECT_NEWEST_TOOLS_SQL: LazyLock<String> = LazyLock::new(|| {
            ORDER BY invoked.sequence DESC LIMIT 1)
     FROM json_each(@run_ids) AS listed",
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
-        completed = SessionEventType::AgentToolCallCompleted.as_str(),
+        activity = display_sql("invoked", Display::Activity, "@read_bound"),
         readable_invoked = readable_event_sql("invoked"),
-        readable_completed = readable_event_sql("completed"),
     )
 });
 

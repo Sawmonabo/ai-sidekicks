@@ -1,0 +1,186 @@
+//! Display facts paired with a tool opening. The original identifier and action in the log
+//! remain untouched. A later use of the same call id starts another call.
+
+use sidekicks_contracts::event::envelope::SOURCE_EPOCH_PAYLOAD_KEY;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
+use sidekicks_store::database::sql_list::sql_list_of;
+use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
+use sidekicks_store::events::session::read::readable_event_sql;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+
+const OPENING: &str = SessionEventType::AgentToolCallInvoked.as_str();
+const SESSION: &str = SessionEventType::SessionToolUpdated.as_str();
+const COMPLETED: &str = SessionEventType::AgentToolCallCompleted.as_str();
+const FAILED: &str = SessionEventType::AgentToolCallFailed.as_str();
+const MOVED: &str = SessionEventType::AgentToolCallBackgrounded.as_str();
+const LABEL_EVENTS: [&str; 5] = [OPENING, SESSION, COMPLETED, FAILED, MOVED];
+const LABEL_INDEX: &str = "idx_tool_display";
+
+/// What a caller needs from one call, including facts the driver could only supply later.
+#[derive(Clone, Copy)]
+pub(crate) enum Display {
+    /// The visible label and original name for inspection, before the literal arguments.
+    Search,
+    /// A child's latest action, or a lead's action frozen at the interruption.
+    Activity,
+}
+
+/// Only events that can change a tool opening's display word or subject.
+pub(crate) fn changes_sql(alias: &str) -> String {
+    format!(
+        "{alias}.joins_sequence IS NULL AND {alias}.type IN ({})",
+        sql_list_of(LABEL_EVENTS[1..].iter().copied()),
+    )
+}
+
+/// An unstamped after-run row may join a stamped opening, but two stamped rows must agree.
+pub(crate) fn same_call_sql(row: &str, held: &str) -> String {
+    format!(
+        "{row}.session_id = {held}.session_id
+        AND {row}.run_id = {held}.run_id
+        AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+          = json_extract({held}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+        AND (json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
+          OR json_extract({held}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
+          OR json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')
+            = json_extract({held}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}'))"
+    )
+}
+
+/// Both the outbox and the projections seek within a single run and call id.
+pub(crate) fn label_index_sql() -> String {
+    format!(
+        "CREATE INDEX {LABEL_INDEX} ON session_events(
+             session_id, run_id, json_extract(payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}'),
+             type, sequence)
+          WHERE joins_sequence IS NULL AND json_valid(payload) AND type IN ({});",
+        sql_list_of(LABEL_EVENTS),
+    )
+}
+
+// A stamped result may arrive after a rollback and the reuse of an id in the new epoch.
+fn same_call(opening: &str, update: &str) -> String {
+    let epoch = format!("json_extract({update}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')");
+    format!(
+        "{same_call} AND {opening}.sequence < {update}.sequence
+         AND CASE WHEN {epoch} IS NULL THEN TRUE ELSE {epoch} = coalesce(
+             json_extract({opening}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}'),
+             (SELECT count(*) FROM session_events AS cut
+               WHERE cut.session_id = {opening}.session_id AND cut.run_id = {opening}.run_id
+                 AND cut.type = '{TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE}'
+                 AND cut.sequence < {opening}.sequence AND {readable})) END",
+        same_call = same_call_sql(opening, update),
+        readable = outside_skipped_ranges_sql("cut"),
+    )
+}
+
+fn indexed(alias: &str) -> String {
+    format!(
+        "{alias}.joins_sequence IS NULL AND json_valid({alias}.payload)
+         AND {alias}.type IN ({})",
+        sql_list_of(LABEL_EVENTS)
+    )
+}
+
+/// The opening a late label can change. This is also the only row the search index must revisit.
+pub(crate) fn opening_sql(update: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({update}.payload) THEN (
+         SELECT anchor.rowid FROM session_events AS anchor INDEXED BY {LABEL_INDEX}
+          WHERE {indexed} AND anchor.type = '{OPENING}' AND {identity} AND {readable}
+            AND anchor.sequence <
+              CASE WHEN {update}.type IN ('{COMPLETED}', '{FAILED}')
+                     AND json_extract({update}.payload, '$.taskId') IS NOT NULL THEN (
+                SELECT held.sequence FROM session_events AS held INDEXED BY {LABEL_INDEX}
+                 WHERE {held_index} AND held.type = '{MOVED}' AND {held_identity}
+                   AND held.sequence < {update}.sequence AND {held_readable}
+                   AND json_extract(held.payload, '$.taskId')
+                     = json_extract({update}.payload, '$.taskId')
+                 ORDER BY held.sequence DESC LIMIT 1) ELSE {update}.sequence END
+          ORDER BY anchor.sequence DESC LIMIT 1) END",
+        indexed = indexed("anchor"),
+        identity = same_call("anchor", update),
+        readable = outside_skipped_ranges_sql("anchor"),
+        held_index = indexed("held"),
+        held_identity = same_call_sql("held", update),
+        held_readable = outside_skipped_ranges_sql("held"),
+    )
+}
+
+/// Read the word and server separately. A session's own word is authoritative, and a result
+/// without a word never displaces the one already reported on the opening.
+pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> String {
+    // Only a named task can close after a new call took the same id in the same epoch.
+    let reuse = format!(
+        "(SELECT newer.rowid FROM session_events AS newer INDEXED BY {LABEL_INDEX}
+           WHERE {indexed} AND newer.type = '{OPENING}' AND {identity} AND {readable}
+             AND NOT EXISTS (SELECT 1 FROM session_events AS cut
+                  WHERE cut.session_id = first_call.session_id AND cut.run_id = first_call.run_id
+                    AND cut.type = '{TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE}'
+                    AND cut.sequence BETWEEN first_call.sequence AND newer.sequence
+                    AND {cut_readable})
+           ORDER BY newer.sequence LIMIT 1)",
+        indexed = indexed("newer"),
+        identity = same_call("first_call", "newer"),
+        readable = readable_event_sql("newer"),
+        cut_readable = outside_skipped_ranges_sql("cut"),
+    );
+    let latest = |condition: &str, before: &str| {
+        format!(
+            "(SELECT update_row.rowid FROM session_events AS update_row INDEXED BY {LABEL_INDEX}
+               WHERE {indexed} AND {condition} AND {identity} AND {readable}
+                 AND update_row.sequence > first_call.sequence
+                 AND update_row.sequence <= {through} AND update_row.sequence < {before}
+                 AND {anchor} = first_call.rowid
+               ORDER BY update_row.sequence DESC LIMIT 1)",
+            indexed = indexed("update_row"),
+            identity = same_call_sql("first_call", "update_row"),
+            readable = readable_event_sql("update_row"),
+            anchor = opening_sql("update_row"),
+        )
+    };
+    let before = "coalesce(reused.sequence, @read_bound)";
+    let session = latest(&format!("update_row.type = '{SESSION}'"), before);
+    let background = latest(&format!("update_row.type = '{MOVED}'"), before);
+    let result = latest(
+        &format!("update_row.type IN ('{COMPLETED}', '{FAILED}')"),
+        &format!("CASE WHEN moved.rowid IS NULL THEN {before} ELSE @read_bound END"),
+    );
+    let word = "coalesce(json_extract(delivery.payload, '$.word'),
+                         json_extract(result.payload, '$.toolWord'),
+                         json_extract(moved.payload, '$.toolWord'),
+                         json_extract(first_call.payload, '$.toolWord'), 'Tool')";
+    let server = "CASE WHEN delivery.rowid IS NULL
+                  AND json_extract(result.payload, '$.action.appToolFamily') IS NULL
+                  AND json_extract(moved.payload, '$.action.appToolFamily') IS NULL
+                  AND json_extract(first_call.payload, '$.action.appToolFamily') IS NULL
+                  THEN coalesce(json_extract(result.payload, '$.mcpServerLabel'),
+                                json_extract(moved.payload, '$.mcpServerLabel'),
+                                json_extract(first_call.payload, '$.mcpServerLabel')) END";
+    let label = format!("{word} || coalesce(' · ' || ({server}), '')");
+    let text = match display {
+        Display::Search => format!(
+            "{label} || coalesce(' ' || json_extract(result.payload, '$.action.notebookCellId'), '')
+             || CASE WHEN {word} = json_extract(first_call.payload, '$.toolName') THEN ''
+                     ELSE ' ' || json_extract(first_call.payload, '$.toolName') END"
+        ),
+        Display::Activity => {
+            let action = "coalesce(json_extract(result.payload, '$.action'),
+                                   json_extract(moved.payload, '$.action'),
+                                   json_extract(first_call.payload, '$.action'))";
+            format!(
+                "CASE WHEN json_extract({action}, '$.kind') = 'tool'
+                      THEN json_set({action}, '$.subject', {label}) ELSE {action} END"
+            )
+        }
+    };
+    format!(
+        "(SELECT {text} FROM session_events AS first_call
+            LEFT JOIN session_events AS reused ON reused.rowid = {reuse}
+            LEFT JOIN session_events AS moved ON moved.rowid = {background}
+            LEFT JOIN session_events AS result ON result.rowid = {result}
+            LEFT JOIN session_events AS delivery ON delivery.rowid = {session}
+           WHERE first_call.rowid = {opening}.rowid)"
+    )
+}

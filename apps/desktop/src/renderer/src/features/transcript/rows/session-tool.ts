@@ -3,6 +3,12 @@ import type {
   SessionMessageUpdatedPayload,
 } from "@ai-sidekicks/contracts/session/messaging";
 import { formatClockTime, formatCount } from "#renderer/lib/wire/figures.js";
+import {
+  lastSessionListing,
+  type SessionDirectoryState,
+} from "#renderer/store/session/directory/state.js";
+import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
+import { toolResultLine, toolRowHeadingOf } from "./tool-heading.js";
 import type {
   ProjectedTranscriptRow,
   SessionToolActivity,
@@ -23,7 +29,7 @@ export interface SessionToolReading {
 /** Answers start open. Lists, reads, sends and a paused queue open on demand. */
 export function sessionToolOpen(row: ProjectedTranscriptRow, toggled: boolean): boolean {
   const activity = row.sessionTool;
-  const word = activity?.call?.word;
+  const word = sessionCallWord(row);
   const kind = activity?.message?.content?.kind;
   const answer =
     word === "SessionAsk" ||
@@ -36,7 +42,29 @@ export function sessionToolOpen(row: ProjectedTranscriptRow, toggled: boolean): 
 /** Use the delivery the provider reported even when its tool result arrived later. */
 export function sessionToolReading(
   row: ProjectedTranscriptRow,
-  sharedName = false,
+  directory?: SessionDirectoryState,
+  clockLocale?: string,
+): SessionToolReading {
+  const reading = deliveryOf(row, directory, clockLocale);
+  // A stop or failure can be the only ending of a waiting call. Preserve any actual reply.
+  if (!row.toolResult?.failed || reading.failed || reading.reply) return reading;
+  const output = row.content?.status === "available" ? row.content.body : undefined;
+  return { ...reading, failed: true, result: toolResultLine(toolRowHeadingOf(row), output) };
+}
+
+// Delivery can arrive before the session tool's own outcome. Keep the initiating operation.
+function sessionCallWord(row: ProjectedTranscriptRow): string | undefined {
+  return (
+    row.sessionTool?.call?.word ??
+    (row.type === TOOL_CALL_OPENING_EVENT_TYPE || row.toolResult
+      ? toolRowHeadingOf(row).word
+      : undefined)
+  );
+}
+
+function deliveryOf(
+  row: ProjectedTranscriptRow,
+  directory?: SessionDirectoryState,
   clockLocale?: string,
 ): SessionToolReading {
   const { message, waiting, call } = row.sessionTool!;
@@ -69,6 +97,11 @@ export function sessionToolReading(
   const receiving = message.sourceSessionId !== row.sessionId;
   const name = receiving ? message.sourceName : message.targetName;
   const id = receiving ? message.sourceSessionId : message.targetSessionId;
+  const sharedName =
+    directory &&
+    lastSessionListing(directory)?.sessions.some(
+      (entry) => entry.name === name && entry.sessionId !== id,
+    );
   const peer = "@" + name + (sharedName ? " · " + id : "");
   const body = wordsOf(message.content, peer);
   const files = message.attachments;
@@ -105,7 +138,7 @@ export function sessionToolReading(
   }
   const { call: outcome, firstLine } = sentCallOutcome(row) ?? {};
   return {
-    word: call?.word ?? "SessionSend",
+    word: sessionCallWord(row) ?? "SessionSend",
     subject: (receiving ? "from " : "") + peer + (body === "" ? "" : " · " + body),
     result: (outcome?.result ?? stateWords(message, peer)) + count,
     failed:

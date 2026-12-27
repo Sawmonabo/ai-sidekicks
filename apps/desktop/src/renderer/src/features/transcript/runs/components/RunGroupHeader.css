@@ -26,13 +26,20 @@
 }
 
 .meridian-transcript-run-tool {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  vertical-align: middle;
   max-width: 100%;
   --meridian-figure-derived-color: currentColor;
 }
 
-.meridian-transcript-run-tool > span:first-child {
+.meridian-transcript-run-tool > span {
   font-weight: 500;
+}
+
+.meridian-transcript-run-tool > span:first-of-type {
+  color: var(--meridian-text-muted);
 }
 
 .meridian-transcript-run-failed,

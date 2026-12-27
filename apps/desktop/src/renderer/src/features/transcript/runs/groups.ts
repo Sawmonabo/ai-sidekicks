@@ -15,6 +15,8 @@ import {
 } from "#renderer/store/session/entities/vocabulary.js";
 import { sessionToolReading } from "../rows/session-tool.js";
 import { toolRowHeadingOf } from "../rows/tool-heading.js";
+import { toolDisplayName, type ToolLabel } from "#renderer/lib/tool-labels.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { SystemMessageClassifier } from "../system-messages/classifier.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
@@ -23,6 +25,11 @@ import { PublishedKeyedList } from "../window/published-keyed-list.js";
 
 /** The session store's run entities by run id, whose facts each run group reads. */
 export type RunEntitiesByRunId = Readonly<Record<string, StoredEntity>>;
+
+/** Display counts aggregate matching labels without identifying or pairing the calls. */
+export interface ToolCount extends ToolLabel {
+  readonly count: number;
+}
 
 /**
  * The drawn rows of a stretch the store let go past one end of the rows it holds, and have not
@@ -188,12 +195,12 @@ export class RunGroupIndex {
     const previous = callSummaryOf(before);
     const next = callSummaryOf(after);
     if (
-      previous.word === next.word &&
+      previous.key === next.key &&
       previous.failed === next.failed &&
       previous.running === next.running
     )
       return;
-    if (previous.word !== next.word) {
+    if (previous.key !== next.key) {
       countCall(group, previous, -1);
       countCall(group, next, 1);
     } else {
@@ -617,28 +624,36 @@ function letGoReaderOf(
 
 /** Counts travel with an edge of a long run even after the store releases its calls. */
 interface CallCounts {
-  readonly toolCounts: ReadonlyMap<string, number>;
+  readonly toolCounts: ReadonlyMap<string, ToolCount>;
   readonly failedCount: number;
 }
 
 interface MutableCallCounts {
-  readonly toolCounts: Map<string, number>;
+  readonly toolCounts: Map<string, ToolCount>;
   failedCount: number;
 }
 
 interface CallSummary {
-  readonly word: string;
+  readonly key: string;
+  readonly label: ToolLabel;
   readonly failed: boolean;
   readonly running: string | undefined;
 }
 
 function callSummaryOf(row: ProjectedTranscriptRow): CallSummary {
-  if (row.sessionTool !== undefined) {
-    const { word, failed } = sessionToolReading(row);
-    return { word, failed: failed && row.toolDecision === undefined, running: undefined };
-  }
-  const { word, failed, argument } = toolRowHeadingOf(row);
+  const session = row.sessionTool && sessionToolReading(row);
+  const { word, server, family, failed, argument } = session
+    ? {
+        word: session.word,
+        server: undefined,
+        family: "session" as const,
+        failed: session.failed,
+        argument: "",
+      }
+    : toolRowHeadingOf(row);
+  const label = { word, server, family };
   const pending =
+    !session &&
     row.type === TOOL_CALL_OPENING_EVENT_TYPE &&
     row.toolDecision === undefined &&
     row.toolResult === undefined &&
@@ -646,16 +661,17 @@ function callSummaryOf(row: ProjectedTranscriptRow): CallSummary {
     row.kind === "run" &&
     row.superseded === undefined;
   return {
-    word,
+    key: structuralKey([word, server ?? "", family ?? ""]),
+    label,
     failed: failed && row.toolDecision === undefined,
-    running: pending ? argument || word : undefined,
+    running: pending ? argument || toolDisplayName(label) : undefined,
   };
 }
 
 function countCall(counts: MutableCallCounts, call: CallSummary, change: 1 | -1): void {
-  const count = (counts.toolCounts.get(call.word) ?? 0) + change;
-  if (count > 0) counts.toolCounts.set(call.word, count);
-  else counts.toolCounts.delete(call.word);
+  const count = (counts.toolCounts.get(call.key)?.count ?? 0) + change;
+  if (count > 0) counts.toolCounts.set(call.key, { ...call.label, count });
+  else counts.toolCounts.delete(call.key);
   if (call.failed) counts.failedCount += change;
 }
 
@@ -690,7 +706,7 @@ function withReleasedRow(
   row: ProjectedTranscriptRow,
   side: "earlier" | "later",
 ): ReleasedEntries {
-  const counts = entries ?? { toolCounts: new Map<string, number>(), failedCount: 0 };
+  const counts = entries ?? { toolCounts: new Map<string, ToolCount>(), failedCount: 0 };
   if (classifyTranscriptRow(row)?.kind === "tool-call") countCall(counts, callSummaryOf(row), 1);
   const isOutermost =
     entries === undefined ||

@@ -14,6 +14,7 @@ import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { sessionToolReading } from "../rows/session-tool.js";
+import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
 import { FindWords } from "./words.js";
@@ -58,6 +59,11 @@ export class FindMatchList {
   #systemMessageByRowId: ReadonlyMap<string, SystemMessageReading> = new Map();
   #openedSummaryRowIds: ReadonlySet<string> = new Set();
   #result: FindResult = EMPTY_FIND_RESULT;
+  readonly #sessionWords: SessionWords | undefined;
+
+  public constructor(sessionWords?: SessionWords) {
+    this.#sessionWords = sessionWords;
+  }
 
   /**
    * The result of `query` over `rows`, holding the matches a step either way from `selected`
@@ -88,7 +94,14 @@ export class FindMatchList {
     this.#result =
       grown !== undefined && holdsStepsFrom(grown, selected)
         ? grown
-        : findInTranscript(rows, query, systemMessageByRowId, openedSummaryRowIds, selected);
+        : findInTranscript(
+            rows,
+            query,
+            systemMessageByRowId,
+            openedSummaryRowIds,
+            selected,
+            this.#sessionWords,
+          );
     return this.#result;
   }
 
@@ -109,8 +122,14 @@ export class FindMatchList {
       const nextRow = rows[position] as ProjectedTranscriptRow;
       if (
         previousRow.sequence !== nextRow.sequence ||
-        rowMatches(previousRow, needle, this.#systemMessageByRowId, openedSummaryRowIds) !==
-          rowMatches(nextRow, needle, systemMessageByRowId, openedSummaryRowIds)
+        rowMatches(
+          previousRow,
+          needle,
+          this.#systemMessageByRowId,
+          openedSummaryRowIds,
+          this.#sessionWords,
+        ) !==
+          rowMatches(nextRow, needle, systemMessageByRowId, openedSummaryRowIds, this.#sessionWords)
       ) {
         return undefined;
       }
@@ -121,7 +140,7 @@ export class FindMatchList {
     let { totalMatchCount, firstMatch, lastMatch } = held;
     for (let position = growth.appendedFrom; position < rows.length; position += 1) {
       const row = rows[position] as ProjectedTranscriptRow;
-      if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds)) {
+      if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds, this.#sessionWords)) {
         continue;
       }
       const match = matchOf(row);
@@ -158,6 +177,7 @@ export function findInTranscript(
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
   openedSummaryRowIds: ReadonlySet<string>,
   selected?: FindMatch,
+  sessionWords?: SessionWords,
 ): FindResult {
   if (query.trim().length === 0) {
     return EMPTY_FIND_RESULT;
@@ -179,7 +199,7 @@ export function findInTranscript(
 
   for (const row of rows) {
     isPastSelection ||= row.id === selected?.rowId;
-    if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds)) {
+    if (!rowMatches(row, needle, systemMessageByRowId, openedSummaryRowIds, sessionWords)) {
       continue;
     }
     totalMatchCount += 1;
@@ -250,6 +270,11 @@ export function stepFindMatch(
 /** How many matches before the selection a result holds: half the cap. */
 const HELD_BEFORE_SELECTION = FIND_MATCH_CAP / 2;
 
+interface SessionWords {
+  readonly directory: SessionDirectoryState;
+  readonly clockLocale: string;
+}
+
 /** The match a matching row makes. */
 function matchOf(row: ProjectedTranscriptRow): FindMatch {
   return { rowId: row.id, sequence: row.sequence };
@@ -261,8 +286,9 @@ function rowMatches(
   needle: FindWords,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
   openedSummaryRowIds: ReadonlySet<string>,
+  sessionWords: SessionWords | undefined,
 ): boolean {
-  const text = drawnTextOf(row, systemMessageByRowId, openedSummaryRowIds);
+  const text = drawnTextOf(row, systemMessageByRowId, openedSummaryRowIds, sessionWords);
   return text !== undefined && needle.matches(text);
 }
 
@@ -274,6 +300,7 @@ function drawnTextOf(
   row: ProjectedTranscriptRow,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
   openedSummaryRowIds: ReadonlySet<string>,
+  sessionWords: SessionWords | undefined,
 ): string | undefined {
   const systemMessage = systemMessageByRowId.get(row.id);
   if (systemMessage !== undefined) {
@@ -290,12 +317,31 @@ function drawnTextOf(
       return questionText(row);
     case "user-message":
       return userMessageTextOf(row);
-    case "tool-call":
+    case "tool-call": {
+      const heading = toolRowHeadingOf(row);
       if (row.sessionTool !== undefined) {
-        const { word, subject, result, body, files } = sessionToolReading(row);
-        return [word, subject, result, body, ...files].join("\n");
+        const { word, subject, result, body, files, failed } = sessionToolReading(
+          row,
+          sessionWords?.directory,
+          sessionWords?.clockLocale,
+        );
+        return [
+          word,
+          subject,
+          failed && "Failed",
+          heading.elapsed,
+          result,
+          body,
+          ...files,
+          heading.originalName,
+        ]
+          .filter(Boolean)
+          .join("\n");
       }
-      return toolRowHeadingText(toolRowHeadingOf(row));
+      return [toolRowHeadingText(heading), heading.outcome, heading.originalName]
+        .filter(Boolean)
+        .join("\n");
+    }
     case "agent-message":
     case "thinking":
       return row.content?.status === "available" ? row.content.body.slice(0) : undefined;

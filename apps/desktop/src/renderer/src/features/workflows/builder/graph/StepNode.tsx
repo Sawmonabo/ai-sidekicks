@@ -3,7 +3,6 @@ import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
 import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useMemo, useState } from "react";
 import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
-import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type {
   WorkflowToolBinding,
@@ -15,7 +14,8 @@ import { FigureSentence } from "#renderer/components/FigureSentence/FigureSenten
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
+import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
+import { savedToolLabel } from "#renderer/lib/tool-labels.js";
 import { ItemCount } from "../../canvas/ItemCount.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
 import { nodeKindWords } from "../../words.js";
@@ -29,7 +29,8 @@ export type StepBox = Node<
     readonly handles: WorkflowNodeHandles | undefined;
     readonly view: RunGraphNodeView | undefined;
     readonly agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined;
-    readonly callbackTools: readonly CallbackToolEntry[] | undefined;
+    readonly callbackTools: ReadonlyMap<string, string>;
+    readonly servers: ReadonlyMap<string, ReadonlyMap<string, string>>;
     readonly stale: boolean;
     readonly invalid: boolean;
     readonly pinned: boolean;
@@ -48,10 +49,10 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
   useEffect(() => {
     update(id);
   }, [update, id, key]);
-  const { agents, callbackTools } = data;
+  const { agents, callbackTools, servers } = data;
   const summary = useMemo(
-    () => stepSummary({ node, kind, agents, callbackTools }),
-    [node, kind, agents, callbackTools],
+    () => stepSummary({ node, kind, agents, callbackTools, servers }),
+    [node, kind, agents, callbackTools, servers],
   );
   const detail = data.packagesNotLocked ? PACKAGES_NOT_LOCKED : summary;
   const kindName = kind?.displayName ?? nodeKindWords(node.kind);
@@ -177,7 +178,10 @@ function stepSummary({
   kind,
   agents,
   callbackTools,
-}: Pick<StepBox["data"], "node" | "kind" | "agents" | "callbackTools">): string | undefined {
+  servers,
+}: Pick<StepBox["data"], "node" | "kind" | "agents" | "callbackTools" | "servers">):
+  | string
+  | undefined {
   if (kind === undefined) return undefined;
   for (const field of kind.params) {
     if (
@@ -198,12 +202,13 @@ function stepSummary({
     }
     if (field.type === "callbackTool") {
       if (typeof value !== "string" || value === "") return "Choose a tool";
-      const tool = callbackTools?.find((entry) => entry.name === value);
-      return callbackToolLabel(value, tool?.label);
+      return callbackTools.get(value) ?? savedToolLabel(value);
     }
     if (field.type === "mcpTool" && typeof value !== "string") {
-      const name = (value as WorkflowToolBinding | undefined)?.toolName;
-      return typeof name === "string" ? callbackToolLabel(name) : "Choose a tool";
+      const tool = value as WorkflowToolBinding | undefined;
+      if (typeof tool?.toolName !== "string" || !tool.toolName) return "Choose a tool";
+      const labels = tool.binding && servers.get(mcpBindingKeyOf(tool.binding));
+      return labels?.get(tool.toolName) ?? savedToolLabel(tool.toolName);
     }
     if (field.type === "agent")
       return typeof value === "string"

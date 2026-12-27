@@ -1,4 +1,5 @@
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import { toolDisplayName, toolLabelOf, type ToolLabel } from "#renderer/lib/tool-labels.js";
 import type {
   ToolActivityPayload,
   ToolCallEndCause,
@@ -33,9 +34,8 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
     (row.type === "agent.command.ended"
       ? (payload as unknown as AgentCommandEndedPayload)
       : undefined);
-  const action = result?.action ?? input.action;
-  const originalName = result?.toolName ?? input.toolName;
-  const word = result?.toolWord ?? input.toolWord ?? originalName ?? (ending ? "Command" : "Tool");
+  const action = result?.action ?? row.toolHandoff?.action ?? input.action;
+  const originalName = input.toolName ?? result?.toolName;
   // A search edits the directory, while its subject is still the original pattern.
   const subject =
     action?.kind === "search" && row.editedAction !== undefined
@@ -61,10 +61,14 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
         ? { path: patches[0].path }
         : undefined;
   const duration = ending?.durationMs ?? result?.durationMs ?? input.durationMs;
-  const parts = result?.toolArgumentSummary ?? input.toolArgumentSummary;
+  const changes = row.toolHandoff?.toolArgumentSummary;
+  const parts =
+    result?.toolArgumentSummary ?? (changes === undefined ? input.toolArgumentSummary : changes);
   const argument = file
     ? [file.path, file.line, file.column].filter((part) => part !== undefined).join(":")
-    : (subject ?? parts?.join(" ") ?? "");
+    : ((row.editedAction === undefined && (action?.kind === "network" || action?.kind === "search")
+        ? (parts?.join(" ") ?? subject)
+        : (subject ?? parts?.join(" "))) ?? "");
   const failed =
     ending?.ending !== "endedByPerson" &&
     (row.type === "agent.toolCall.failed" ||
@@ -73,10 +77,11 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
   const cause = ((result ?? input) as ToolCallFailedPayload).endCause;
   const decision = row.toolDecision;
   return {
-    word,
+    ...toolLabelOf(input, result, row.toolHandoff, ending ? "Command" : "Tool"),
     originalName,
     argument,
     file,
+    cell: action?.notebookCellId,
     patchCall,
     outputId:
       (!!patches?.length && rowId === bodyId && !(result ?? input).patchOutput) ||
@@ -84,7 +89,6 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
       holdsToolInput(row)
         ? undefined
         : bodyId,
-    server: result?.mcpServerLabel ?? input.mcpServerLabel,
     elapsed: duration === undefined ? undefined : formatToolDuration(duration),
     failed: failed || decision !== undefined,
     exit:
@@ -120,9 +124,9 @@ export function toolRowHeadingText(
   counts?: PatchProjection["counts"],
 ): string {
   return [
-    heading.word,
-    heading.server === undefined ? undefined : `· ${heading.server}`,
+    toolDisplayName(heading),
     heading.argument,
+    heading.cell,
     counts ? `+${formatCount(counts.insertions)} −${formatCount(counts.deletions)}` : undefined,
     heading.failed ? "Failed" : undefined,
     heading.elapsed,
@@ -168,11 +172,10 @@ export function toolResultLine(heading: ToolRowHeading, output: PublishedText | 
 }
 
 /** The same heading drives the row, Find, the group counts and a copy of an undrawn row. */
-interface ToolRowHeading {
-  readonly word: string;
+interface ToolRowHeading extends ToolLabel {
   readonly originalName: string | undefined;
-  readonly server: string | undefined;
   readonly argument: string;
+  readonly cell: string | undefined;
   readonly file: TranscriptFile | undefined;
   readonly patchCall: PatchLocation | undefined;
   /** The event holding the printed result. A file list and call input are not output. */

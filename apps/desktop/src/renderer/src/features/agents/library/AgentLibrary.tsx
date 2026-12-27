@@ -15,6 +15,8 @@ import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { pickFolder } from "#renderer/services/daemon/folder.js";
 import { importDefinitions } from "#renderer/services/daemon/definitions.js";
+import { toolLabels } from "#renderer/lib/tool-labels.js";
+import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -53,9 +55,18 @@ export function AgentLibrary(props: {
   const [deleting, setDeleting] = useState<readonly AgentDefinitionId[]>();
   const list = state.status === "served" ? state : undefined;
   const count = list?.definitions.length;
+  const { state: callbacks } = useCallbackTools(
+    bridge,
+    clock,
+    list?.definitions.some((entry) => !!entry.toolAllowlist?.length) === true,
+  );
+  const labels = useMemo(
+    () => toolLabels(callbacks.kind === "loaded" ? callbacks.value : []),
+    [callbacks],
+  );
   const filtered = useMemo(() => {
     const matches =
-      list?.definitions.filter((entry) => matchesDefinition(entry, query, sections)) ?? [];
+      list?.definitions.filter((entry) => matchesDefinition(entry, query, sections, labels)) ?? [];
     if (deleting === undefined) return matches;
     const order = new Map(deleting.map((id, index) => [id, index]));
     return matches.toSorted(
@@ -63,7 +74,7 @@ export function AgentLibrary(props: {
         (order.get(left.definitionId) ?? order.size) -
         (order.get(right.definitionId) ?? order.size),
     );
-  }, [list, query, sections, deleting]);
+  }, [list, query, sections, labels, deleting]);
   const live = filtered.filter((entry) => !entry.orphaned);
   const gone = filtered.filter((entry) => entry.orphaned);
   const all = list?.definitions.filter((entry) => !entry.orphaned) ?? [];

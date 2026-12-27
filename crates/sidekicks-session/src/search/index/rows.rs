@@ -41,6 +41,7 @@ use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
     index_key_of, index_key_sql, index_row_kind_of, source_rowid_of, sqlite_rowid,
 };
+use crate::transcript::tool::{self, Display};
 
 /// The event types searched inside a conversation, including the ones omitted across sessions.
 pub(crate) static INDEXED_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -127,7 +128,7 @@ static CONTINUATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Only rows with pieces on both sides of the damage point can match differently once cut.
+// Both joined pieces and a late tool label can change what matches before a damage point.
 static CUT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT event.rowid FROM session_events AS event
@@ -137,7 +138,13 @@ static CUT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
               SELECT 1 FROM session_events AS piece
                WHERE piece.session_id = event.session_id
                  AND piece.joins_sequence = coalesce(event.joins_sequence, event.sequence)
-                 AND piece.sequence >= @read_bound)",
+                 AND piece.sequence >= @read_bound)
+          UNION SELECT event.rowid FROM session_events AS later
+            JOIN session_events AS event ON event.rowid = {opening}
+           WHERE later.session_id = @session_id AND later.sequence >= @read_bound
+             AND {changes} AND {readable}",
+        opening = tool::opening_sql("later"),
+        changes = tool::changes_sql("later"),
         readable = readable_event_sql("event"),
         types = INDEXED_EVENT_TYPES_SQL.as_str(),
         is_row = row_condition_sql("event"),
@@ -565,7 +572,9 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
     match kind {
         IndexRowKind::Event => format!(
             "SELECT {key} AS key, session.rowid AS owner_key,
-           {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
+           CASE WHEN event.type = '{tool_call}' AND json_type(event.payload, '$.toolName') = 'text'
+                THEN {label} ELSE {event_text} END AS text,
+           event.id AS event_id, event.sequence, {NO_TAG_SQL},
            {event_body},
            CASE WHEN event.join_key IS NOT NULL THEN (
               SELECT CASE WHEN min(json_valid(piece.payload)) = 0 THEN NULL
@@ -588,6 +597,8 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
        {chosen}",
             key = index_key_sql("event.rowid", IndexRowKind::Event),
             event_text = EVENT_TEXT_SQL.as_str(),
+            tool_call = SessionEventType::AgentToolCallInvoked.as_str(),
+            label = tool::display_sql("event", Display::Search, "@read_bound"),
             event_body = EVENT_BODY_SQL.as_str(),
             piece_length = stored_body_length_sql("piece"),
             piece_readable = readable_event_sql("piece"),
@@ -867,6 +878,6 @@ mod tests {
             .iter()
             .map(|row| pages_of(&rows, row).concat())
             .collect();
-        assert_eq!(texts, [reply, format!("edit {arguments}")]);
+        assert_eq!(texts, [reply, format!("Tool edit {arguments}")]);
     }
 }

@@ -7,7 +7,6 @@ import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { placedPath } from "#renderer/lib/place.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 
@@ -35,6 +34,7 @@ export function matchesDefinition(
   entry: AgentDefinitionListEntry,
   query: string,
   providers: readonly ProviderSection[],
+  callbackLabels: ReadonlyMap<string, string>,
 ): boolean {
   const needle = foldName(query.trim());
   if (!needle) return true;
@@ -44,7 +44,7 @@ export function matchesDefinition(
     catalogOrigin(entry, providers),
     ...(entry.toolAllowlist ?? []).flatMap((name) => [
       name,
-      callbackToolLabel(name),
+      callbackLabels.get(name) ?? "",
       ...providers.flatMap((provider) =>
         provider.builtInTools.filter((tool) => tool.name === name).map((tool) => tool.label),
       ),

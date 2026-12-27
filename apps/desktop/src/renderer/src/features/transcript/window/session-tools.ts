@@ -1,16 +1,19 @@
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
+import type { ToolCallBackgroundedPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import type {
   ProjectedTranscriptRow,
   SessionToolActivity,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { projectedPayload, readWireCount } from "#renderer/store/session/events/wire-payload.js";
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { PublishedKeyedList } from "./published-keyed-list.js";
 
 /** Join the provider's timing, the tool's answer and delivery changes on one transcript row. */
 export class SessionToolRows {
   readonly #calls = new Map<string, number>();
+  readonly #tasks = new Map<string, number>();
   readonly #messages = new Map<string, number>();
   readonly #waiting = new Map<string, SessionMessageUpdatedPayload>();
   readonly #rows: PublishedKeyedList<Row, Row>;
@@ -35,11 +38,7 @@ export class SessionToolRows {
       const call = payload as unknown as SessionToolUpdatedPayload;
       return this.#merge(row, { call }, this.#callPosition(row, call));
     }
-    if (
-      row.type !== TOOL_CALL_OPENING_EVENT_TYPE &&
-      row.type !== "agent.toolCall.failed" &&
-      row.type !== "agent.toolCall.completed"
-    )
+    if (row.type !== TOOL_CALL_OPENING_EVENT_TYPE && row.type !== "agent.toolCall.backgrounded")
       return row;
     const run = payload["runId"];
     const id = payload["toolCallId"];
@@ -53,9 +52,22 @@ export class SessionToolRows {
     const position = this.#calls.get(key);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
-    if (opening.sessionTool === undefined) return row;
-    const durationMs = readWireCount(payload, "durationMs");
-    return this.#merge(row, durationMs === undefined ? {} : { durationMs }, position);
+    const toolHandoff = payload as unknown as ToolCallBackgroundedPayload;
+    this.#tasks.set(structuralKey([key, toolHandoff.taskId]), position);
+    this.#updateCall(position, { ...opening, toolHandoff }, row);
+    return { ...row, hasToolOpening: true };
+  }
+
+  /** A named background result belongs to its handoff even after the call ID is reused. */
+  public positionOf(key: string, taskId?: string): number | undefined {
+    return taskId === undefined
+      ? this.#calls.get(key)
+      : this.#tasks.get(structuralKey([key, taskId]));
+  }
+
+  /** An ended command with its provider result no longer needs an opening. */
+  public forget(key: string, position: number): void {
+    if (this.#calls.get(key) === position) this.#calls.delete(key);
   }
 
   #callPosition(row: Row, call: { readonly runId?: string; readonly toolCallId?: string }): number {

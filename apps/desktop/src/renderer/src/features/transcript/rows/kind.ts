@@ -6,6 +6,7 @@ import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/oper
 
 import { projectedPayload, readWireCount } from "#renderer/store/session/events/wire-payload.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
+import type { ToolLabel } from "#renderer/lib/tool-labels.js";
 import { type ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
 /**
@@ -133,14 +134,21 @@ export function hasToolBody(row: ProjectedTranscriptRow): boolean {
 }
 
 /** The tool's icon and color are shared by its row and the group's count. */
-export function toolMark(word: string): { readonly glyph: GlyphName; readonly color: string } {
-  if (word.startsWith("Session"))
-    return { glyph: "sessions", color: "var(--meridian-tool-hue-browser)" };
-  if (word.startsWith("Browser"))
-    return { glyph: "browser", color: "var(--meridian-tool-hue-browser)" };
-  if (word.startsWith("Workflow"))
-    return { glyph: "workflow", color: "var(--meridian-tool-hue-workflow)" };
-  switch (word) {
+export function toolMark({ word, server, family }: ToolLabel): {
+  readonly glyph: GlyphName;
+  readonly color: string;
+} {
+  switch (family) {
+    case "session":
+      return { glyph: "sessions", color: "var(--meridian-tool-hue-browser)" };
+    case "browser":
+      return { glyph: "browser", color: "var(--meridian-tool-hue-browser)" };
+    case "workflow":
+      return { glyph: "workflow", color: "var(--meridian-tool-hue-workflow)" };
+    case undefined:
+      break;
+  }
+  switch (server === undefined ? word : undefined) {
     case "Read":
     case "ViewImage":
       return { glyph: "eye", color: "var(--meridian-tool-hue-read)" };

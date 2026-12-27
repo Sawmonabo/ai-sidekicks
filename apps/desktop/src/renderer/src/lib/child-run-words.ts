@@ -29,13 +29,7 @@ export function childActivityWords(activity: ChildRunHead["activity"]): string |
   if (activity === null) return undefined;
   const { kind, subject } = activity;
   if (subject === undefined) return kind === "search" ? "browsing…" : undefined;
-  const name =
-    kind === "tool"
-      ? subject.replace(/(?:^|[-_. ]+)(.)/gu, (_match: string, letter: string) =>
-          letter.toUpperCase(),
-        )
-      : subject;
-  return ACTIVE_VERBS[kind] + " " + name;
+  return ACTIVE_VERBS[kind] + " " + subject;
 }
 
 /** The cause on a failed run, with no action or guessed text when no cause is known. */

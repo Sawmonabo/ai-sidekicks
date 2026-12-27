@@ -16,6 +16,11 @@ export function RunningCommandRow(props: {
   readonly clock: Clock;
   readonly locale: string;
   readonly onShow?: () => void;
+  readonly heading?: {
+    readonly name: string;
+    readonly originalName: string | undefined;
+    readonly argument: string;
+  };
   /** The transcript supplies its own output cut. The list has a scrollable tail. */
   readonly output?: React.ReactNode;
 }): React.JSX.Element {
@@ -26,18 +31,22 @@ export function RunningCommandRow(props: {
   const now = useDrawnInstant(clock, [started], (instant) =>
     started === undefined ? Infinity : nextSecondMark(instant),
   );
-  const name = command.waitingInForeground ? (
-    command.name
-  ) : (
-    <BackgroundMark>{command.name}</BackgroundMark>
-  );
+  const subject = props.heading?.argument || command.name;
+  const name = command.waitingInForeground ? subject : <BackgroundMark>{subject}</BackgroundMark>;
   const isList = onShow !== undefined;
   const hasTranscriptControls = !isList || command.toolCallId === undefined;
   return (
     <div className="meridian-running-command" data-list={isList || undefined}>
       <div className="meridian-running-command__line">
-        {!isList ? <span className="meridian-running-command__word">Command</span> : null}
-        <HoverLabel text={command.name} textRole="visible-text">
+        {props.heading && (
+          <HoverLabel text={props.heading.originalName} textRole="description">
+            <span className="meridian-running-command__word">{props.heading.name}</span>
+          </HoverLabel>
+        )}
+        <HoverLabel
+          text={command.name}
+          textRole={command.name === subject ? "visible-text" : "description"}
+        >
           {isList && command.toolCallId !== undefined ? (
             <button type="button" className="meridian-running-command__name" onClick={onShow}>
               {name}

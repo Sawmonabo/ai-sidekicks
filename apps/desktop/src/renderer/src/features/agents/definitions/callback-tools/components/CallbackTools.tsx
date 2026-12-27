@@ -3,7 +3,7 @@ import "./CallbackTools.css";
 import { useEffect } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
+import { toolLabels } from "#renderer/lib/tool-labels.js";
 import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -42,11 +42,12 @@ export function CallbackTools({
       />
     );
   }
+  const labels = toolLabels(state.value);
   return (
     <ul className="meridian-callback-tools">
-      {state.value.map(({ name, label, description }) => {
+      {state.value.map(({ name, description }) => {
         const checked = selected.includes(name);
-        const words = callbackToolLabel(name, label);
+        const words = labels.get(name);
         if (onToggle === undefined && !checked) {
           return null;
         }

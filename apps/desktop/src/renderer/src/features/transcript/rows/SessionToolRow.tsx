@@ -1,6 +1,5 @@
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
-import { formatToolDuration } from "#renderer/lib/wire/figures.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -10,6 +9,7 @@ import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import type { ToolRowProps } from "./card-props.js";
 import { useClippedSubject } from "./hooks/useClippedSubject.js";
 import { sessionToolOpen, sessionToolReading } from "./session-tool.js";
+import { toolRowHeadingOf } from "./tool-heading.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
 import "./SessionToolRow.css";
@@ -17,22 +17,16 @@ import "./SessionToolRow.css";
 /** A session tool's input, its result and the details revealed by its disclosure. */
 export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const { row } = props;
-  const { message, durationMs, waiting } = row.sessionTool!;
+  const { message, waiting } = row.sessionTool!;
+  const { originalName, elapsed } = toolRowHeadingOf(row);
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
     message !== undefined && message.content?.kind !== "reminder",
   );
-  const peerName =
-    message?.sourceSessionId === row.sessionId ? message.targetName : message?.sourceName;
-  const peerId =
-    message?.sourceSessionId === row.sessionId ? message.targetSessionId : message?.sourceSessionId;
-  const shared =
-    directory.status === "served" &&
-    directory.sessions.some((entry) => entry.name === peerName && entry.sessionId !== peerId);
   const { word, subject, result, body, failed, files, reply } = sessionToolReading(
     row,
-    shared,
+    directory,
     clockLocale,
   );
   const inlineMessage = message !== undefined && message.content?.kind !== "wakeUp";
@@ -52,6 +46,9 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   return (
     <ToolLine
       word={word}
+      family="session"
+      server={undefined}
+      originalName={originalName}
       subject={subject}
       subjectRef={subjectLine}
       subjectTitle={subject}
@@ -60,7 +57,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         waiting !== undefined ||
         (message !== undefined && message.sourceSessionId !== row.sessionId)
       }
-      elapsed={durationMs === undefined ? undefined : formatToolDuration(durationMs)}
+      elapsed={elapsed}
       failed={failed}
       open={open}
       onToggle={expandable ? props.onDensityToggle : undefined}

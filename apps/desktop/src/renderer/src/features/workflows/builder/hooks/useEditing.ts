@@ -3,6 +3,7 @@ import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/def
 import { workflowNodes } from "../../canvas/nodes.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
+import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
 import {
   useCallbackTools,
   type CallbackToolReading,
@@ -50,6 +51,7 @@ export interface WorkflowEditing {
   readonly document: WorkflowDraftDocument;
   readonly registry: AgentDefinitionReading;
   readonly callbackTools: CallbackToolReading;
+  readonly toolInventory: Omit<ReturnType<typeof useToolInventory>, "read">;
   readonly agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined;
   readonly saved: WorkflowDefinitionReadResponse | undefined;
   readonly selection: Selection;
@@ -137,6 +139,12 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     (node) => kindOf(start.kinds, node)?.category === "agent",
   );
   const registry = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasAgent);
+  const toolInventory = useToolInventory(
+    location.sources,
+    workflowNodes(current.document).some((node) =>
+      kindOf(start.kinds, node)?.params.some((field) => field.type === "mcpTool"),
+    ),
+  );
   const callbackTools = useCallbackTools(
     bridge,
     clock,
@@ -464,6 +472,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     saved,
     registry,
     callbackTools,
+    toolInventory,
     agents,
     selection,
     selected,

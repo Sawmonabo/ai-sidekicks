@@ -30,7 +30,7 @@ use sidekicks_provider::run::delivery::{
     DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
 };
 use sidekicks_provider::tool_call_action::{
-    argument_part, is_own_tool_name, tool_argument_summary, tool_word,
+    argument_part, daemon_tool_family, is_own_tool_name, tool_argument_summary, tool_word,
 };
 use sidekicks_provider::tool_server_name::{
     DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
@@ -454,7 +454,12 @@ fn tool_activity(
     let tool_call_id = ToolCallId::new(read_non_empty_string(item, "id")?.to_owned()).ok()?;
     let name = read_tool_name(item);
     let tool_name = event_text(&name.raw).or_else(|| event_text(item_type(item)?))?;
-    let (word, action) = read_codex_tool_call_action(item, name.own, line_shells, phase);
+    let (word, mut action) = read_codex_tool_call_action(item, name.own, line_shells, phase);
+    if name.is_daemon
+        && let Some(action) = &mut action
+    {
+        action.app_tool_family = name.own.and_then(daemon_tool_family);
+    }
     let mcp_server_label = name.server_label.and_then(argument_part);
     let tool_argument_summary = match item_type(item)? {
         MCP_TOOL_CALL_ITEM_TYPE if name.is_daemon && name.own == Some(BROWSER_CALL_PAGE_TOOL) => {

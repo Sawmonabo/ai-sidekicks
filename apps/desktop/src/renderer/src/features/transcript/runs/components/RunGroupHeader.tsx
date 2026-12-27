@@ -6,6 +6,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { toolMark } from "../../rows/kind.js";
+import { toolDisplayName } from "#renderer/lib/tool-labels.js";
 import { type RunGroup } from "../groups.js";
 import { runGroupHeadingOf } from "../heading.js";
 
@@ -29,17 +30,18 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
       >
         <Glyph name={props.isOpen ? "chevron-down" : "chevron-right"} />
         <span className="meridian-transcript-run-counts">
-          {heading.tools.map(({ word, count }, index) => (
-            <Fragment key={word}>
-              {index === 0 ? null : " · "}
-              <span
-                className="meridian-transcript-run-tool"
-                style={{ color: toolMark(word).color }}
-              >
-                <span>{word}</span> <DerivedFigure text={count} />
-              </span>
-            </Fragment>
-          ))}
+          {heading.tools.map((tool, index) => {
+            const mark = toolMark(tool);
+            return (
+              <Fragment key={tool.key}>
+                {index === 0 ? null : " · "}
+                <span className="meridian-transcript-run-tool" style={{ color: mark.color }}>
+                  <Glyph name={mark.glyph} />
+                  <span>{toolDisplayName(tool)}</span> <DerivedFigure text={tool.count} />
+                </span>
+              </Fragment>
+            );
+          })}
           {heading.notifications === undefined ? null : ` · ${heading.notifications}`}
           {heading.failed === undefined ? null : (
             <>

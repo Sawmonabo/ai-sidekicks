@@ -5,7 +5,7 @@ use heck::ToPascalCase as _;
 use jiff::Timestamp;
 use serde_json::Value;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
+use sidekicks_contracts::provider::tool_call::{AppToolFamily, ToolCallAction, ToolCallActionKind};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
@@ -35,7 +35,20 @@ pub fn compose_tool_call_action(kind: ToolCallActionKind, subject: &str) -> Opti
             subject: Some(subject),
             line: None,
             column: None,
+            notebook_cell_id: None,
+            app_tool_family: None,
         })
+}
+
+/// The icon family of a tool the driver already identified as a daemon call. Use the original
+/// tool namespace, never the display word or a server-qualified identifier.
+pub fn daemon_tool_family(name: &str) -> Option<AppToolFamily> {
+    match name.split_once('_')?.0 {
+        "session" => Some(AppToolFamily::Session),
+        "browser" => Some(AppToolFamily::Browser),
+        "workflow" => Some(AppToolFamily::Workflow),
+        _ => None,
+    }
 }
 
 /// The open kind over the tool's own name, for a call no other kind covers or whose subject no row

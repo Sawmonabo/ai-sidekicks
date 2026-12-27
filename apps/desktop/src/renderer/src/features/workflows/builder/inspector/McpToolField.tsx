@@ -23,7 +23,7 @@ import {
 import { placedPath } from "#renderer/lib/place.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
-import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
+import { savedToolLabel, toolLabels } from "#renderer/lib/tool-labels.js";
 import { useMcpAccounts } from "#renderer/services/daemon/hooks/useMcpAccounts.js";
 import { missingSourceCount } from "#renderer/services/daemon/mcp/inventory.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
@@ -33,7 +33,6 @@ import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import type { Inspection } from "./context.js";
-import { toolLabels } from "./tool-labels.js";
 
 /** A server choice stays local until a tool completes the binding. Only that identity is saved. */
 export function McpToolField(props: {
@@ -45,7 +44,7 @@ export function McpToolField(props: {
 }): React.JSX.Element {
   const { inspection, serverLabel, toolLabel, set } = props;
   const { bridge, clock } = inspection.location.sources;
-  const { state, paused, probeState, probe, retry } = useToolInventory(inspection.location.sources);
+  const { state, paused, probeState, probe, retry } = inspection.editing.toolInventory;
   const probing = probeState === "checking";
   const inventory = state.kind === "loaded" ? state.value : undefined;
   const servers = inventory?.servers ?? [];
@@ -148,8 +147,7 @@ export function McpToolField(props: {
           <option value="">{listed?.length === 0 ? "No tools listed" : "Choose a tool"}</option>
           {name !== "" && !tool?.isListed && (
             <option value={name} disabled>
-              {tool?.toolWord ?? "Tool"}
-              {tool?.toolWord !== name && ` · ${name}`}
+              {savedToolLabel(name, tool?.toolWord)}
               {tools && " · Not listed"}
             </option>
           )}

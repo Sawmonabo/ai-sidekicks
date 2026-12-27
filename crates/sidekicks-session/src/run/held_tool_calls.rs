@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::event::declared_variants::{
     ToolActivityPayload, ToolCallBackgroundedPayload, ToolCallEndCause,
 };
-use sidekicks_contracts::event::envelope::{EventOccurredAt, SOURCE_EPOCH_PAYLOAD_KEY};
+use sidekicks_contracts::event::envelope::EventOccurredAt;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -26,10 +26,10 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, text_column,
 };
-use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
+use crate::transcript::tool::same_call_sql;
 
 // The payload member that names why a call ended with no result.
 const END_CAUSE_PAYLOAD_KEY: &str = "endCause";
@@ -37,20 +37,6 @@ const END_CAUSE_PAYLOAD_KEY: &str = "endCause";
 /// The statements a read connection keeps prepared for the held calls of one session; the sessions
 /// that hold one are read at the start, whose set counts that statement.
 pub const HELD_TOOL_CALLS_STATEMENT_CAPACITY: usize = 1;
-
-// An unstamped after-run row may join a stamped opening, but two stamped rows must agree.
-fn same_call_sql(row: &str) -> String {
-    format!(
-        "{row}.session_id = held.session_id
-        AND {row}.run_id = held.run_id
-        AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-          = json_extract(held.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-        AND (json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
-          OR json_extract(held.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
-          OR json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')
-            = json_extract(held.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}'))"
-    )
-}
 
 // A task owns its own ending, even after the provider reuses the call id. An unnamed close
 // only pairs when no later invocation or competing task could account for it.
@@ -70,8 +56,8 @@ fn closes_held_call_sql() -> String {
                   OR (other.type = '{backgrounded}'
                     AND json_extract(other.payload, '$.taskId')
                       <> json_extract(held.payload, '$.taskId'))))))",
-        same_call = same_call_sql("close"),
-        same_id = same_call_sql("other"),
+        same_call = same_call_sql("close", "held"),
+        same_id = same_call_sql("other", "held"),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         completed = SessionEventType::AgentToolCallCompleted.as_str(),
@@ -165,7 +151,7 @@ WHERE (close.sequence IS NULL
 ORDER BY background.sequence DESC
 LIMIT {HELD_TOOL_CALLS_READ_MAX}",
         closes_held_call = closes_held_call_sql(),
-        same_opening = same_call_sql("invoked"),
+        same_opening = same_call_sql("invoked", "held"),
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         lineage =

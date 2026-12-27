@@ -14,6 +14,7 @@ use crate::search::index::columns::index_key_sql;
 use crate::search::index::outbox::OutboxOperation;
 use crate::search::index::rows::INDEXED_EVENT_TYPES_SQL;
 use crate::search::rowid_floors::rowid_floor_trigger_sql;
+use crate::transcript::tool;
 
 /// mcp's schema list, then the search index's own part, whose triggers follow the
 /// session directory's tables they watch.
@@ -90,6 +91,20 @@ fn joined_event_outbox_sql(source: &str, anchor: &str) -> String {
     )
 }
 
+fn tool_outbox_sql(source: &str) -> String {
+    let event = <&'static str>::from(IndexRowKind::Event);
+    let row = <&'static str>::from(OutboxOperation::Row);
+    format!(
+        "INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
+         SELECT {key}, '{event}', session.rowid, '{row}'
+           FROM sessions AS session JOIN session_events AS opening ON opening.rowid = {opening}
+          WHERE session.id = {source}.session_id AND {changes};",
+        key = index_key_sql("opening.rowid", IndexRowKind::Event),
+        opening = tool::opening_sql(source),
+        changes = tool::changes_sql(source),
+    )
+}
+
 fn search_index_schema_sql() -> String {
     let kinds = sql_list_of_every::<IndexRowKind>();
     let operations = sql_list_of_every::<OutboxOperation>();
@@ -119,6 +134,13 @@ fn search_index_schema_sql() -> String {
         "coalesce(skipped.joins_sequence, skipped.sequence)",
     );
     let skipped_anchor_key = index_key_sql("first.rowid", IndexRowKind::Event);
+    let tool_index = tool::label_index_sql();
+    let new_tool = tool_outbox_sql("NEW");
+    let old_tool = tool_outbox_sql("OLD");
+    let new_labels = tool::changes_sql("NEW");
+    let old_labels = tool::changes_sql("OLD");
+    let skipped_labels = tool::changes_sql("skipped");
+    let skipped_tool = tool::opening_sql("skipped");
     let skipped_key = index_key_sql("skipped.rowid", IndexRowKind::Event);
     let title_key = index_key_sql("NEW.rowid", IndexRowKind::Title);
     let session_insert_members = group_members_outbox_sql("NEW.group_id");
@@ -200,6 +222,28 @@ BEGIN
   {changed_join}
 END;
 
+-- Results and delivery events enrich the original opening, never a second search hit.
+{tool_index}
+CREATE TRIGGER trg_session_search_tool_insert AFTER INSERT ON {SESSION_EVENTS_TABLE}
+WHEN {new_labels}
+BEGIN
+  {new_tool}
+END;
+
+CREATE TRIGGER trg_session_search_tool_update
+AFTER UPDATE OF type, payload ON {SESSION_EVENTS_TABLE}
+WHEN {old_labels} OR {new_labels}
+BEGIN
+  {old_tool}
+  {new_tool}
+END;
+
+CREATE TRIGGER trg_session_search_tool_delete AFTER DELETE ON {SESSION_EVENTS_TABLE}
+WHEN {old_labels}
+BEGIN
+  {old_tool}
+END;
+
 -- An exchange can end after the provider confirms an interruption. Its message replaces
 -- the ordinary interruption for that turn.
 CREATE TRIGGER trg_session_search_exchange_ended AFTER INSERT ON {SESSION_EVENTS_TABLE}
@@ -234,6 +278,15 @@ END;
 CREATE TRIGGER trg_session_search_events_skipped AFTER INSERT ON {SESSION_EVENTS_TABLE}
 WHEN NEW.type = '{skipped_type}'
 BEGIN
+  INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
+  SELECT DISTINCT {skipped_anchor_key}, '{event}', session.rowid, '{row}'
+    FROM {SESSION_EVENTS_TABLE} AS skipped
+    JOIN sessions AS session ON session.id = skipped.session_id
+    JOIN {SESSION_EVENTS_TABLE} AS first ON first.rowid = {skipped_tool}
+   WHERE skipped.session_id = NEW.session_id AND {skipped_labels}
+     AND skipped.sequence BETWEEN json_extract(NEW.payload, '$.fromSequence')
+                              AND json_extract(NEW.payload, '$.toSequence');
+
   INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
   SELECT {skipped_key}, '{event}', session.rowid, '{row}'
     FROM {SESSION_EVENTS_TABLE} AS skipped

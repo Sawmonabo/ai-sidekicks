@@ -201,7 +201,6 @@ class WindowAccumulation {
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
-  readonly #callOpenings = new Map<string, number>();
   // A file edit may reuse an id before the previous background command ends.
   readonly #commandOpenings = new Map<string, number>();
   readonly #callByApproval = new Map<string, { position: number; requestEventId: string }>();
@@ -455,7 +454,7 @@ class WindowAccumulation {
         (action && typeof action === "object" && "kind" in action && action.kind === "commandInput")
       )
         return row;
-      const position = this.#callOpenings.get(callKey(row, row.runId, request.toolCallId));
+      const position = this.#sessionTools.positionOf(callKey(row, row.runId, request.toolCallId));
       if (position !== undefined)
         this.#callByApproval.set(request.approvalRequestId, { position, requestEventId: row.id });
       return row;
@@ -576,15 +575,16 @@ class WindowAccumulation {
     if (callId === undefined) return row;
     const key = callKey(row, row.runId, callId);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
-      this.#callOpenings.set(key, this.#rows.length);
       if (canOpenCommand(row)) this.#commandOpenings.set(key, this.#rows.length);
       return row;
     }
     const command = row.type === "agent.command.ended";
-    const position = (command ? this.#commandOpenings : this.#callOpenings).get(key);
+    const result = command ? undefined : (row.payload as unknown as ToolActivityPayload);
+    const position = command
+      ? this.#commandOpenings.get(key)
+      : this.#sessionTools.positionOf(key, result?.taskId);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
-    if (opening.sessionTool || row.hasSessionOpening) return row;
     if (command && !canOpenCommand(opening)) return row;
 
     // A command can report its full output before or after the provider's shortened copy.
@@ -593,7 +593,7 @@ class WindowAccumulation {
       ? (row.payload as unknown as AgentCommandEndedPayload)
       : opening.commandEnd;
     const prior = opening.toolResult;
-    const payload = command ? prior?.payload : (row.payload as unknown as ToolActivityPayload);
+    const payload = result ?? prior?.payload;
     const keepOutput =
       prior !== undefined &&
       (command ? !hasToolBody(row) : opening.commandEnd !== undefined && hasToolBody(opening));
@@ -615,9 +615,10 @@ class WindowAccumulation {
       row,
     );
     if (ending) this.#commandOpenings.delete(key);
-    if (payload && ending && position === this.#callOpenings.get(key))
-      this.#callOpenings.delete(key);
-    return { ...row, hasToolOpening: true };
+    if (payload && ending) this.#sessionTools.forget(key, position);
+    return opening.sessionTool
+      ? { ...row, hasSessionOpening: true }
+      : { ...row, hasToolOpening: true };
   }
 
   #publish(previous: TranscriptWindowModel | undefined): TranscriptWindowModel {

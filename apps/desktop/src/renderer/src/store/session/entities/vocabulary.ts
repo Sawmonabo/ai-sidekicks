@@ -14,7 +14,10 @@ import type {
 import type { SessionStreamChange } from "@ai-sidekicks/contracts/session/methods";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
-import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import type {
+  ToolActivityPayload,
+  ToolCallBackgroundedPayload,
+} from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type { ApprovalReviewerDeniedPayload } from "@ai-sidekicks/contracts/approval";
 import type { EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
@@ -168,6 +171,8 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly hasSessionOpening?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
+          /** Verified changes learned when the provider put the call in the background. */
+          readonly toolHandoff?: ToolCallBackgroundedPayload;
           /** The latest event of each kind that supplies the call's result, timing or decision. */
           readonly toolSourceIds?: Readonly<Record<string, string>>;
           /** A person or the provider's reviewer stopped the call before it could run. */
@@ -206,7 +211,6 @@ export interface SessionToolActivity {
   readonly call?: SessionToolUpdatedPayload;
   readonly message?: SessionMessageUpdatedPayload;
   readonly waiting?: readonly SessionMessageUpdatedPayload[];
-  readonly durationMs?: number;
 }
 
 /** The payload the contracts give an event of `Type`. */

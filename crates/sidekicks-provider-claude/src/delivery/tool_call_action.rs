@@ -21,12 +21,15 @@ use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::held_tool_calls::HeldToolHeading;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::tool_call_action::{
-    argument_part, compose_ask_tool_call_action, compose_tool_call_action, tool_argument_summary,
-    tool_word,
+    argument_part, compose_ask_tool_call_action, compose_tool_call_action, daemon_tool_family,
+    tool_argument_summary, tool_word,
 };
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
+use sidekicks_store::transcript::whole_patch::WholePatchFile;
 
 use crate::delivery::ask_action::read_action;
+use crate::delivery::file_tool_writes::ClaudeFileTool;
+use crate::delivery::patches::read_claude_patch_file;
 use crate::delivery::turn_readings::ClaudeTaskTool;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 
@@ -207,6 +210,8 @@ impl ClaudeToolHeading {
                 subject: None,
                 line: None,
                 column: None,
+                notebook_cell_id: None,
+                app_tool_family: None,
             });
         }
         let action = read_claude_tool_call_action(name, input);
@@ -214,6 +219,26 @@ impl ClaudeToolHeading {
             self.facts.parts = read_arguments(input);
         }
         action
+    }
+
+    /// An insert's input names its neighbor. Only a successful result identifies the edited cell.
+    pub(super) fn read_patch(
+        &mut self,
+        tool: ClaudeFileTool,
+        (raw, result): &(&RawValue, Value),
+    ) -> Option<WholePatchFile> {
+        let patch = read_claude_patch_file(tool, result, raw)?;
+        if tool == ClaudeFileTool::NotebookEdit
+            && let Some(result) = result.as_object()
+            && let Some(cell) = read_non_empty_string(result, "cell_id")
+            && let Ok(cell) = EventText::new(cell.to_owned())
+            && let Some(path) = tool.result_path(result)
+            && let Some(mut action) = compose_tool_call_action(ToolCallActionKind::FileChange, path)
+        {
+            action.notebook_cell_id = Some(cell);
+            self.facts.late_action = Some(action);
+        }
+        Some(patch)
     }
 
     /// Keep the configured server separate from both the raw identifier and the tool's name.
@@ -279,8 +304,13 @@ impl ClaudeToolHeading {
         let Some(word) = tool_word(name.as_str()) else {
             return;
         };
-        if !matches!(&self.mcp_name, McpName::Metadata(known) if known == name) {
+        let family = daemon_tool_family(name.as_str());
+        if family.is_some() || !matches!(&self.mcp_name, McpName::Metadata(known) if known == name)
+        {
             self.set_mcp_word(name, word);
+            if let Some(action) = &mut self.facts.late_action {
+                action.app_tool_family = family;
+            }
         }
         let corrected = matches!(&self.mcp_name, McpName::Metadata(known) if known != name);
         if input.is_some() || corrected {

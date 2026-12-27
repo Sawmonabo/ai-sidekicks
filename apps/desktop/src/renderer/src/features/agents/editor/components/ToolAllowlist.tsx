@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
+import { savedToolLabel } from "#renderer/lib/tool-labels.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
@@ -157,7 +157,7 @@ function ToolChoices(props: {
               : "No longer listed · still saved"}
           </span>
           <div className="meridian-agent-tool-options">
-            {unlisted.map((name) => choice(name, callbackToolLabel(name)))}
+            {unlisted.map((name) => choice(name, savedToolLabel(name)))}
           </div>
         </div>
       )}

@@ -8,6 +8,7 @@ import { useRunControlFeedback } from "../run/controls/hooks/useRunControlFeedba
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
+import { toolDisplayName, toolLabelOf } from "#renderer/lib/tool-labels.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { knownRefusalCause, refusedActWords } from "#renderer/lib/code-words.js";
@@ -28,7 +29,10 @@ import {
   useSessionPartition,
   useSessionStore,
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
+import {
+  payloadOf,
+  type SessionEventPayload,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ComposerLeadContext } from "../chips/hooks/useComposerLead.js";
@@ -124,25 +128,54 @@ export function LeadWorkingLine(
   const running = rows?.findLast(
     ({ command }) => command.runId === run?.runId && command.waitingInForeground,
   );
-  const step = useSessionStore(sessionStore, (state) =>
-    shown === undefined || frozen !== undefined
-      ? undefined
-      : selectTranscript(state).findLast(
-          (event) =>
-            event.payload?.["runId"] === shown.runId &&
-            (event.kind === "agent.turn.started" ||
-              event.kind === "agent.toolCall.invoked" ||
-              (event.kind === "agent.toolCall.completed" &&
-                payloadOf(event, "agent.toolCall.completed")?.action !== undefined)),
-        ),
-  );
-  const action =
-    step?.kind === "agent.toolCall.invoked"
-      ? payloadOf(step, "agent.toolCall.invoked")?.action
-      : step?.kind === "agent.toolCall.completed"
-        ? payloadOf(step, "agent.toolCall.completed")?.action
-        : frozen?.activity;
-  const words = childActivityWords(action ?? null);
+  const words = useSessionStore(sessionStore, (state) => {
+    if (shown === undefined || frozen !== undefined)
+      return childActivityWords(frozen?.activity ?? null);
+    const events = selectTranscript(state);
+    const position = events.findLastIndex(
+      (event) =>
+        event.payload?.["runId"] === shown.runId &&
+        (event.kind === "agent.turn.started" || event.kind === "agent.toolCall.invoked"),
+    );
+    const step = events[position];
+    const opening = step && payloadOf(step, "agent.toolCall.invoked");
+    if (!step || !opening) return undefined;
+    // An older command may finish after this one. Only enrich the latest opening.
+    let handoff: SessionEventPayload<"agent.toolCall.backgrounded"> | undefined;
+    let result:
+      | SessionEventPayload<"agent.toolCall.completed" | "agent.toolCall.failed">
+      | undefined;
+    let session: SessionEventPayload<"session.tool.updated"> | undefined;
+    if (opening.toolCallId !== undefined) {
+      for (let i = position + 1; i < events.length; i++) {
+        const event = events[i]!;
+        if (
+          event.runStamp?.epoch !== step.runStamp?.epoch ||
+          event.payload?.["runId"] !== shown.runId ||
+          event.payload["toolCallId"] !== opening.toolCallId
+        )
+          continue;
+        if (event.kind === "agent.toolCall.backgrounded") handoff = payloadOf(event, event.kind);
+        else if (event.kind === "session.tool.updated") session = payloadOf(event, event.kind);
+        else if (
+          event.kind === "agent.toolCall.completed" ||
+          event.kind === "agent.toolCall.failed"
+        ) {
+          const end = payloadOf(event, event.kind);
+          if (end?.taskId === undefined || end.taskId === handoff?.taskId) result = end;
+        }
+      }
+    }
+    const action = result?.action ?? handoff?.action ?? opening.action;
+    return childActivityWords(
+      action?.kind === "tool"
+        ? {
+            ...action,
+            subject: session?.word ?? toolDisplayName(toolLabelOf(opening, result, handoff)),
+          }
+        : (action ?? null),
+    );
+  });
   const isThinking = useSessionStore(sessionStore, (state) => {
     if (run?.state !== "running" || !words || compacting || running) return false;
     const last = selectTranscript(state).findLast(

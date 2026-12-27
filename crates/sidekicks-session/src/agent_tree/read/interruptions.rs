@@ -22,6 +22,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::queue_store::QueueItemReader;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
+use crate::transcript::tool::{Display, display_sql};
 
 use super::{AgentTreeReadError, LinkDraft, SessionTree};
 
@@ -119,7 +120,7 @@ static INTERRUPTED_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
                WHERE usage.session_id = @session_id AND usage.run_id = @run_id
                  AND usage.type = '{usage}' AND usage.sequence BETWEEN start.sequence AND stop.sequence
                  AND json_extract(usage.payload, '$.subagentId') IS NULL AND {usage_readable}),
-             (SELECT json_extract(tool.payload, '$.action') FROM session_events AS tool
+             (SELECT {activity} FROM session_events AS tool
                WHERE tool.session_id = @session_id AND tool.run_id = @run_id
                  AND tool.type = '{invoked}' AND tool.sequence BETWEEN start.sequence AND stop.sequence
                  AND {tool_readable}
@@ -136,6 +137,7 @@ static INTERRUPTED_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
         started = SessionEventType::AgentTurnStarted.as_str(),
         usage = SessionEventType::UsageTokenCountRecorded.as_str(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
+        activity = display_sql("tool", Display::Activity, "stop.sequence"),
         start_readable = readable_event_sql("start"),
         stop_readable = readable_event_sql("stop"),
         usage_readable = readable_event_sql("usage"),

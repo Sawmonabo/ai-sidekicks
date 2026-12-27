@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { MeasuringFrames } from "#renderer/components/MeasuringFrames/MeasuringFrames.js";
+import { Chip } from "#renderer/components/Chip/Chip.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { inlineCardRegistry } from "#renderer/registries/inline-cards/registry.js";
 import type { HeldValues } from "#renderer/store/session/held-values.js";
@@ -22,8 +23,14 @@ export function OffListPatchFrames(props: {
           <div className={inRun ? "meridian-transcript-run-member" : undefined}>
             <ToolLine
               word={heading.word}
+              family={heading.family}
               server={heading.server}
-              subject={heading.argument}
+              subject={
+                <>
+                  {heading.argument}
+                  {heading.cell && <Chip label={heading.cell} mono />}
+                </>
+              }
               elapsed={heading.elapsed}
               failed={heading.failed}
               open

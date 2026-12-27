@@ -1,9 +1,8 @@
 import type { WorkflowLeafParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
+import { savedToolLabel, toolLabels } from "#renderer/lib/tool-labels.js";
 import type { Inspection } from "./context.js";
-import { toolLabels } from "./tool-labels.js";
 
 /** An app tool is attached by name. Its label and description come from the current catalog. */
 export function CallbackToolField(props: {
@@ -34,7 +33,7 @@ export function CallbackToolField(props: {
           </option>
           {name !== "" && selected === undefined && (
             <option value={name} disabled>
-              {callbackToolLabel(name)}
+              {savedToolLabel(name)}
               {state.kind === "loaded" && " · Unavailable"}
             </option>
           )}

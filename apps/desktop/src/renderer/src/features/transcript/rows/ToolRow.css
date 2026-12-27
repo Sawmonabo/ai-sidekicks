@@ -1,5 +1,6 @@
 .meridian-tool-card__path {
   display: flex;
+  align-items: center;
   max-width: 100%;
   min-width: 0;
   padding: 0;
@@ -7,6 +8,11 @@
   border: none;
   font: inherit;
   color: inherit;
+}
+
+.meridian-tool-card__path > .meridian-chip {
+  margin-inline-start: var(--meridian-space-2);
+  max-width: 50%;
 }
 
 button.meridian-tool-card__path {

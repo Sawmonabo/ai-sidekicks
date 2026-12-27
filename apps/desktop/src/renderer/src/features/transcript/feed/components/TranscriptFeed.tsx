@@ -23,6 +23,8 @@ import { childDispatches } from "#renderer/registries/transcript/child.js";
 import { WorkflowWindow } from "../../rows/WorkflowRow.js";
 import { TranscriptCommands } from "./TranscriptCommands.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { FindMarksContext } from "../../find/hooks/useFindMarks.js";
 import { DimmedRowsContext } from "../../viewport/dimmed-rows.js";
@@ -437,6 +439,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       fullBodyOf: (rowId: string) => ProjectedFullBody | undefined,
     ): RowTextSources => ({
       transcriptWindow: rowTextWindow,
+      directory: sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge)),
       reveal: revealChannel,
       densityOf: (rowId) => densityFor(rowId, foldedCallRowIds),
       fullBodyOf,
@@ -444,7 +447,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       openedSummaryRowIds,
       view: ownerWindow,
     }),
-    [revealChannel, foldedCallRowIds, clockLocale, openedSummaryRowIds, ownerWindow],
+    [bridge, revealChannel, foldedCallRowIds, clockLocale, openedSummaryRowIds, ownerWindow],
   );
   const [offListPatches] = useState(() => new OffListPatches());
   const isProject = useContext(WorkspaceFiles)?.isProject;

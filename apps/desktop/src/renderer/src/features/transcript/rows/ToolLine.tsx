@@ -5,17 +5,18 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { ViewportSelectionTrackerContext } from "../viewport/selection/context.js";
 import { toolMark } from "./kind.js";
+import { toolDisplayName, type ToolLabel } from "#renderer/lib/tool-labels.js";
 import "./ToolLine.css";
 
 /** The word and input share one line. The result and its details start under the word. */
 export function ToolLine(props: ToolLineProps): React.JSX.Element {
-  const { word, open, onToggle } = props;
-  const name = props.server === undefined ? word : `${word} · ${props.server}`;
+  const { open, onToggle } = props;
+  const name = toolDisplayName(props);
   const selection = useContext(ViewportSelectionTrackerContext);
   const clearsSelection = useRef(false);
-  const mark = toolMark(props.isSession ? "Session" : word);
+  const mark = toolMark(props);
   return (
-    <TranscriptRowLayout authorLabel={word}>
+    <TranscriptRowLayout authorLabel={name}>
       <div
         className="meridian-tool-card"
         data-session={props.isSession}
@@ -81,7 +82,7 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
                 className="meridian-tool-card__disclosure"
                 type="button"
                 aria-expanded={open}
-                aria-label={word}
+                aria-label={name}
                 onClick={onToggle}
               >
                 <Glyph name={open ? "chevron-down" : "chevron-right"} />
@@ -105,10 +106,8 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
   );
 }
 
-interface ToolLineProps {
-  readonly word: string;
+interface ToolLineProps extends ToolLabel {
   readonly originalName?: string | undefined;
-  readonly server?: string | undefined;
   readonly subject: React.ReactNode;
   readonly subjectTitle?: string;
   readonly subjectRef?: React.Ref<HTMLSpanElement>;

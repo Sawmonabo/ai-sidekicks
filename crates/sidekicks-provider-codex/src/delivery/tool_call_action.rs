@@ -156,6 +156,8 @@ fn named_action(kind: ToolCallActionKind, subject: Option<&str>) -> ToolCallActi
             subject: None,
             line: None,
             column: None,
+            notebook_cell_id: None,
+            app_tool_family: None,
         })
 }
 

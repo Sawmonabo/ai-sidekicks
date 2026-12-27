@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -41,6 +42,18 @@ pub enum ToolCallActionKind {
     Tool,
 }
 
+/// Icon family for a daemon tool. This display hint never grants access to a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AppToolFamily {
+    /// A call between sessions.
+    Session,
+    /// A browser operation.
+    Browser,
+    /// A workflow operation.
+    Workflow,
+}
+
 /// What one tool call does and to what, read by its provider's driver from the call's own input:
 /// the command line, the input, a file's path, the pattern or query, the host, or the tool's own
 /// name for the open kind.
@@ -74,6 +87,22 @@ pub struct ToolCallAction {
     )]
     #[schemars(with = "SafeInt<1>")]
     pub column: Option<SafeInt<1>>,
+    /// The edited cell's own identifier, only when confirmed by the notebook result.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub notebook_cell_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The daemon tool's icon family, separate from its name and the provider's identifier.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AppToolFamily")]
+    pub app_tool_family: Option<AppToolFamily>,
 }
 
 /// The TypeScript module of a provider's tool call.
@@ -85,6 +114,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<ToolCallId>(),
         Definition::read::<ToolCallActionKind>(),
+        Definition::read::<AppToolFamily>(),
         Definition::read::<ToolCallAction>(),
     ],
     constants: &[],

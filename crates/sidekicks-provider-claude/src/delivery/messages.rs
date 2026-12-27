@@ -36,7 +36,6 @@ use sidekicks_store::transcript::whole_patch::{WholePatchFile, omitted_patches_o
 use crate::DESCRIPTOR;
 use crate::delivery::file_tool_writes::{ClaudeFileTool, ClaudeFileToolWrites};
 use crate::delivery::mcp_tasks::ClaudeHeldCalls;
-use crate::delivery::patches::read_claude_patch_file;
 use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_readings::ClaudeTaskTool;
@@ -735,7 +734,7 @@ pub(crate) fn read_claude_user_rows(
         };
         let patch = file_tool
             .zip(tool_use_result.as_ref())
-            .and_then(|(tool, (raw, result))| read_claude_patch_file(tool, result, raw));
+            .and_then(|(tool, result)| opened.heading.read_patch(tool, result));
         if is_tracing
             && let Some(trace) = opened.take_trace(session_id, call_id, || {
                 read_raw_value(block.content.as_deref())

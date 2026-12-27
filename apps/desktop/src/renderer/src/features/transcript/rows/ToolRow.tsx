@@ -1,6 +1,7 @@
 import { useContext, useSyncExternalStore } from "react";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { Chip } from "#renderer/components/Chip/Chip.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
@@ -10,6 +11,7 @@ import { RunningCommandRow } from "#renderer/components/RunningCommandRow/Runnin
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import type { LiveCommand } from "#renderer/lib/running-command.js";
+import { toolDisplayName } from "#renderer/lib/tool-labels.js";
 import { publishedTextOf } from "#renderer/lib/text/published.js";
 import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -110,7 +112,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
         sourceId={row.id}
         largeBodyId={heading.outputId}
         footnotes={props.footnotes}
-        label={`Output of ${word}`}
+        label={`Output of ${toolDisplayName(heading)}`}
         opening={props.outputOpening}
         holdRowInPlace={props.holdRowInPlace}
       />
@@ -141,9 +143,10 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const renderChanges: InlineCardPropsByKind["patches"]["renderChanges"] = (changes, counts) => (
     <ToolLine
       word={word}
+      family={heading.family}
       server={heading.server}
       originalName={originalName}
-      subject={file ? <ToolFile file={file} label={argument} /> : argument}
+      subject={file ? <ToolFile file={file} label={argument} cell={heading.cell} /> : argument}
       subjectTitle={argument}
       changes={
         counts ? (
@@ -186,9 +189,11 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
 function ToolFile({
   file,
   label,
+  cell,
 }: {
   readonly file: TranscriptFile;
   readonly label: string;
+  readonly cell: string | undefined;
 }): React.JSX.Element {
   const files = useContext(WorkspaceFiles);
   const open = files?.open;
@@ -200,6 +205,7 @@ function ToolFile({
         <bdi dir="ltr">{label.slice(0, separator)}</bdi>
       </bdi>
       <bdi className="meridian-tool-card__filename">{label.slice(separator)}</bdi>
+      {cell && <Chip mono label={cell} />}
     </>
   );
   return open ? (
@@ -208,7 +214,7 @@ function ToolFile({
         className="meridian-tool-card__path"
         type="button"
         data-copy-as-text=""
-        aria-label={`Open ${label}`}
+        aria-label={`Open ${[label, cell].filter(Boolean).join(" ")}`}
         onClick={(event) => {
           event.stopPropagation();
           run((signal) => open(file, signal));
@@ -250,14 +256,17 @@ function RunningTool({
 }): React.JSX.Element {
   const clock = useClock();
   const locale = useClockLocale();
-  const mark = toolMark("Command");
+  const heading = toolRowHeadingOf(row.row);
+  const name = toolDisplayName(heading);
+  const mark = toolMark(heading);
   return (
-    <TranscriptRowLayout authorLabel="Command">
+    <TranscriptRowLayout authorLabel={name}>
       <div className="meridian-tool-card">
         <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
           <Glyph name={mark.glyph} />
         </span>
         <RunningCommandRow
+          heading={{ name, originalName: heading.originalName, argument: heading.argument }}
           row={command}
           clock={clock}
           locale={locale}

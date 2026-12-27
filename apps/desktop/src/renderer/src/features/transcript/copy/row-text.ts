@@ -14,7 +14,7 @@
 import type { SelectedPatches } from "../rows/off-list-patches.js";
 import type { PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
-import { formatClockTime, formatToolDuration } from "#renderer/lib/wire/figures.js";
+import { formatClockTime } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { type RowRevealContextValue } from "../reveal/components/RowRevealProvider.js";
@@ -57,6 +57,8 @@ export interface RowBodySources {
 
 /** What a row's text is read from: where its body is, its large body read in full, its clock. */
 export interface RowTextSources extends RowBodySources {
+  /** The directory used to disambiguate same-named peers. */
+  readonly directory?: Parameters<typeof sessionToolReading>[1];
   /**
    * A large body a copy read in full, by its row's id, or `undefined` where none was read, as in
    * a composition that reads no bodies; the row then copies its unread badge.
@@ -215,12 +217,11 @@ function readToolRowText(
   if (row.sessionTool !== undefined) {
     const { word, subject, result, failed, body, files } = sessionToolReading(
       row,
-      false,
+      sources.directory,
       sources.clockLocale,
     );
-    const { durationMs } = row.sessionTool;
+    const { elapsed } = toolRowHeadingOf(row);
     const open = sessionToolOpen(row, sources.densityOf(row.id) === "collapsed");
-    const elapsed = durationMs === undefined ? undefined : formatToolDuration(durationMs);
     return plainPart(
       [
         [word, subject, failed ? "Failed" : undefined, elapsed].filter(Boolean).join(" "),

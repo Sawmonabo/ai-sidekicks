@@ -9,6 +9,9 @@ import type { ReadRound, ReadScope } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { CHILD_RUN_LIFECYCLE_EVENTS } from "#renderer/services/daemon/child-run-links.js";
 import { readSearch } from "#renderer/services/daemon/session/search.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { searchTranscript } from "#renderer/services/daemon/transcript/search.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -21,7 +24,14 @@ import { FindMatchList, stepFindMatch, type FindMatch } from "../matcher.js";
 import { selectedIndex, walkToMatch, type FindWalk } from "../walk.js";
 
 const HELD_QUERY = new HeldValueKey<{ query: string }>();
-const SEARCH_CHANGES = [...TRANSCRIPT_SEARCH_EVENTS, ...CHILD_RUN_LIFECYCLE_EVENTS];
+const SEARCH_CHANGES = [
+  ...TRANSCRIPT_SEARCH_EVENTS,
+  ...CHILD_RUN_LIFECYCLE_EVENTS,
+  "agent.toolCall.completed",
+  "agent.toolCall.failed",
+  "agent.toolCall.backgrounded",
+  "session.tool.updated",
+] as const;
 const EMPTY: FindWalk = { before: 0, total: 0 };
 const NO_ROWS: readonly ProjectedTranscriptRow[] = [];
 
@@ -54,7 +64,6 @@ export function useTranscriptFind(inputs: {
   const { sessionStore, indexed, rows, systemMessageByRowId, openedSummaryRowIds } = inputs;
   const ownerWindow = useOwnerWindow();
   const bridge = usePlatformBridge();
-  const [findMatchList] = useState(() => new FindMatchList());
   const [indexedRows] = useState(() => new Set<string>(TRANSCRIPT_SEARCH_EVENTS));
   const [isOpen, setIsOpen] = useState(false);
   const [openRequestCount, setOpenRequestCount] = useState(0);
@@ -69,6 +78,12 @@ export function useTranscriptFind(inputs: {
     [saved],
   );
   const search = isOpen ? query : "";
+  const clockLocale = useClockLocale();
+  const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge), search.trim() !== "");
+  const findMatchList = useMemo(
+    () => new FindMatchList({ directory, clockLocale }),
+    [directory, clockLocale],
+  );
   const clock = useBridgeClock();
   const needsIndex = indexed && search.trim() !== "";
   const subject = useMemo(
@@ -95,7 +110,14 @@ export function useTranscriptFind(inputs: {
       search.trim() === ""
         ? NO_ROWS
         : indexed
-          ? rows.filter((row) => !indexedRows.has(row.type) && systemMessageByRowId.has(row.id))
+          ? rows.filter(
+              (row) =>
+                !indexedRows.has(row.type) &&
+                (systemMessageByRowId.has(row.id) ||
+                  (row.type === "session.message.updated" &&
+                    (row.sessionTool?.waiting ||
+                      row.sessionTool?.message?.sourceSessionId !== row.sessionId))),
+            )
           : rows,
     [search, indexed, indexedRows, rows, systemMessageByRowId],
   );
