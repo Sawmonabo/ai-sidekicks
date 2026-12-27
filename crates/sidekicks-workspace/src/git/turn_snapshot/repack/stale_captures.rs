@@ -15,6 +15,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 
 use super::answers::{read_loose_points, read_object_ids, read_object_types};
+use super::gone_objects::Recovery;
 use super::ref_state::read_ref_state;
 use super::storage::SweepStorage;
 use super::{
@@ -76,11 +77,7 @@ pub(super) struct FailedPacks {
 impl CapturePacking {
     // Under the folder hold, before a purge can remove the folder and forget its failures.
     pub(super) fn keep_failed_pack(&self, captured: &CapturedCommit, _hold: &KeyHold<'_, PathBuf>) {
-        let point = SnapshotPoint {
-            commit: captured.commit.clone(),
-            tree: captured.tree.clone(),
-            base: captured.base.clone(),
-        };
+        let point = captured.point();
         let folder = captured.capture_folder.folder();
         let mut failures = lock(&self.failed_packs);
         let failed = failures
@@ -101,6 +98,60 @@ impl CapturePacking {
         }
     }
 
+    // A shared name rules out pruning the folder or trusting a complete capture.
+    // Preserve independent objects first, including borrowed ones not yet in this store.
+    pub(super) async fn select_loose(
+        &self,
+        place: Option<&Place>,
+        capture: &CaptureFolder,
+        storage: &Arc<SweepStorage>,
+        cutoff: Option<SystemTime>,
+        single: Option<&SnapshotPoint>,
+        hold: &KeyHold<'_, PathBuf>,
+    ) -> Result<Vec<GitObjectId>, PackingError> {
+        let selected = Arc::clone(storage);
+        let loose = joined(
+            self.folder_work
+                .run_blocking(move || selected.loose_objects(cutoff))
+                .await,
+        )
+        .map_err(PackingError::Folder)?;
+        if loose.shared.is_empty() {
+            return Ok(loose.isolated);
+        }
+        let folder = storage.folder();
+        lock(&self.swept_folders).remove(folder);
+        if !loose.isolated.is_empty() {
+            self.pack_listed_objects(place, storage, &loose.isolated)
+                .await?;
+        }
+        let mut points = self
+            .loose_commits(place, folder, &loose.isolated, hold)
+            .await?;
+        if let Some(point) = single
+            && !points.iter().any(|other| other.commit == point.commit)
+        {
+            points.push(point.clone());
+        }
+        points.retain(|point| {
+            !loose.shared.contains(&point.commit)
+                && !loose.shared.contains(&point.tree)
+                && point
+                    .base
+                    .as_ref()
+                    .is_none_or(|base| !loose.shared.contains(base))
+        });
+        let packable = self.read_failed_points(place, capture, points).await?;
+        let points: Vec<_> = packable.iter().collect();
+        self.pack_stale_points(place, capture, &points, Some(&loose.shared), storage, hold)
+            .await?;
+        storage.confirm().await?;
+        Err(PackingError::Folder(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a loose capture object has another name",
+        )))
+    }
+
     // Every retry runs before any reclaim or fold can pack a loose commit on its own.
     // Keep the record on error or cancellation. No other pack can register under this hold.
     pub(super) async fn pack_failed_captures(
@@ -115,22 +166,23 @@ impl CapturePacking {
         };
         storage.confirm().await?;
         let capture = &failed.capture_folder;
+        let loose = self
+            .select_loose(place, capture, storage, None, failed.single.as_ref(), hold)
+            .await?;
         let points = if let Some(point) = failed.single {
             vec![point]
         } else {
             // Coalescing revokes background folds until a sweep holds the original store.
-            let selected = Arc::clone(storage);
-            let loose = joined(run_blocking(move || selected.loose_objects(None)).await)
-                .map_err(PackingError::Folder)?;
             self.loose_commits(place, folder, &loose, hold).await?
         };
         let packable = self.read_failed_points(place, capture, points).await?;
         if !packable.is_empty() {
             let points: Vec<_> = packable.iter().collect();
-            self.pack_stale_points(place, capture, &points, false, storage, hold)
+            self.pack_stale_points(place, capture, &points, None, storage, hold)
                 .await?;
             let commits: Vec<_> = packable.into_iter().map(|point| point.commit).collect();
             self.pack_listed_objects(place, storage, &commits).await?;
+            self.prune_packed(place, storage).await?;
         }
         storage.confirm().await?;
         lock(&self.failed_packs).remove(folder);
@@ -407,7 +459,7 @@ impl CapturePacking {
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         points: &[&SnapshotPoint],
-        verify: bool,
+        verify_excluding: Option<&HashSet<GitObjectId>>,
         storage: &Arc<SweepStorage>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
@@ -429,12 +481,12 @@ impl CapturePacking {
                 revisions.push_str(base.as_str());
                 revisions.push_str("^{tree}\n");
             }
-            if verify {
+            if let Some(excluded) = verify_excluding {
                 self.pack_present_objects(
                     place,
                     capture_folder,
                     revisions.into_bytes(),
-                    None,
+                    Recovery::Missing { excluded },
                     storage,
                 )
                 .await?;
@@ -447,7 +499,7 @@ impl CapturePacking {
     }
 
     // Packs the folder's own `objects` not yet in a pack, nothing attached, so an id the folder
-    // lacks fails the pack, then removes the loose copies.
+    // lacks fails the pack. Only a complete pass may then prune loose copies.
     pub(super) async fn pack_listed_objects(
         &self,
         place: Option<&Place>,
@@ -458,15 +510,19 @@ impl CapturePacking {
         // `--incremental` leaves out what the passes above packed; nothing is borrowed here.
         let mut arguments = in_git_folder(
             folder,
-            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
+            &[
+                &CORE_FSYNC_PIN,
+                &PACK_SIZE_LIMIT_PIN,
+                &PATH_WALK_PIN,
+                &USE_REPLACE_REFS_PIN,
+            ],
             &["pack-objects", "-q", "--incremental", "--non-empty"],
         );
         arguments.push(pack_name_base(folder));
         let call = GitCall::read(arguments).with_input(object_lines(objects));
         storage.confirm().await?;
         self.git.run(place, call).await?;
-        self.prune_packed(place, storage).await?;
-        Ok(())
+        storage.confirm().await
     }
 }
 

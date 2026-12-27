@@ -48,6 +48,7 @@ use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
 use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
 use crate::git::turn_snapshot::retention::RunContextKey;
 use answers::{ObjectCounts, read_object_counts, read_points};
+use gone_objects::Recovery;
 use leftovers::{clear_partial_capture_folders, stale_cutoff};
 use object_folders::{ObjectFolderState, read_object_folder_state};
 use ref_state::{RefState, read_ref_state};
@@ -121,6 +122,14 @@ impl CapturedCommit {
             commit,
             tree,
             base,
+        }
+    }
+
+    fn point(&self) -> SnapshotPoint {
+        SnapshotPoint {
+            commit: self.commit.clone(),
+            tree: self.tree.clone(),
+            base: self.base.clone(),
         }
     }
 
@@ -550,15 +559,10 @@ impl CapturePacking {
         // A temporary loose object counts as garbage and a stale one as loose, so the fan-out
         // folders are listed only then.
         let stale_objects = if counts.garbage > 0 || counts.loose > 0 {
-            let selected = Arc::clone(&storage);
             // Completed objects are immutable, even across a coarse-clock restart.
             let cutoff = stale_cutoff().max(began_at);
-            joined(
-                self.folder_work
-                    .run_blocking(move || selected.loose_objects(Some(cutoff)))
-                    .await,
-            )
-            .map_err(PackingError::Folder)?
+            self.select_loose(place, &capture_folder, &storage, Some(cutoff), None, &hold)
+                .await?
         } else {
             Vec::new()
         };
@@ -644,7 +648,7 @@ impl CapturePacking {
                 place,
                 &capture_folder,
                 &failed_points,
-                verify,
+                verify.then_some(&HashSet::new()),
                 &storage,
                 &hold,
             )
@@ -652,6 +656,7 @@ impl CapturePacking {
             if !stale.is_empty() {
                 self.pack_listed_objects(place, &storage, &stale_objects)
                     .await?;
+                self.prune_packed(place, &storage).await?;
             }
         }
         if let Some(marks) = due_marks {
@@ -728,8 +733,14 @@ impl CapturePacking {
         storage.confirm().await?;
         if let Err(failure) = self.git.run(place, call).await {
             storage.confirm().await?;
-            self.pack_present_objects(place, capture_folder, revisions, Some(failure), storage)
-                .await?;
+            self.pack_present_objects(
+                place,
+                capture_folder,
+                revisions,
+                Recovery::Failed(failure),
+                storage,
+            )
+            .await?;
         }
         self.prune_packed(place, storage).await?;
         self.count_objects(place, folder, hold).await

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl;
+use sidekicks_std::mutex_lock::lock;
 
 use super::{
     CaptureDiagnostic, CapturePacking, CapturedCommit, PackingError, SweepStorage,
@@ -129,6 +130,19 @@ impl CapturePacking {
         }
         let packed = async {
             let storage = selected?;
+            // A previous run or incomplete sweep can leave shared loose objects.
+            // An ordinary capture must not let Git prune those on its way through.
+            if !lock(&self.swept_folders).contains(&folder) {
+                self.select_loose(
+                    place,
+                    capture_folder,
+                    &storage,
+                    None,
+                    Some(&captured.point()),
+                    &hold,
+                )
+                .await?;
+            }
             let counts = self
                 .pack_revisions(
                     place,

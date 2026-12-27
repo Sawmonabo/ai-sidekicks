@@ -2,6 +2,7 @@
 //! the gone objects are logged and the present ones packed as a bare list, so one gone object never
 //! stops every later pack of the folder.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_contracts::place::Place;
@@ -17,6 +18,12 @@ use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
+/// A recovery copies only missing objects. A failed pack salvages everything left.
+pub(super) enum Recovery<'a> {
+    Missing { excluded: &'a HashSet<GitObjectId> },
+    Failed(GitError),
+}
+
 impl CapturePacking {
     // On recovery, copy only objects missing locally from the tree delta. After a failed
     // pack, salvage the available objects if Git confirms a loss, or return the original
@@ -26,7 +33,7 @@ impl CapturePacking {
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         revisions: Vec<u8>,
-        failure: Option<GitError>,
+        recovery: Recovery<'_>,
         storage: &Arc<SweepStorage>,
     ) -> Result<(), PackingError> {
         let folder = capture_folder.folder();
@@ -48,26 +55,28 @@ impl CapturePacking {
         }
         let output = self.git.run(place, listing).await?;
         let (mut present, gone) = read_listed_objects(&output.stdout)?;
-        if let Some(failure) = failure {
-            if gone.is_empty() {
-                return Err(failure.into());
+        match recovery {
+            Recovery::Failed(failure) if gone.is_empty() => return Err(failure.into()),
+            Recovery::Failed(_) => {}
+            Recovery::Missing { excluded } => {
+                // A tree walk can name a shared descendant even when both roots are isolated.
+                present.retain(|id| !excluded.contains(id));
+                // A concurrent fold or reclaim can own the commit but miss borrowed objects.
+                // Compare only the tree delta with this store alone. A healthy pack stays as is.
+                let mut missing = Vec::new();
+                for batch in present.chunks(super::stale_captures::BATCH) {
+                    let ids: Vec<_> = batch.iter().collect();
+                    let presence = self.object_types(place, folder, None, &ids).await?;
+                    missing.extend(
+                        batch
+                            .iter()
+                            .zip(presence)
+                            .filter(|(_, kind)| kind.is_none())
+                            .map(|(id, _)| id.clone()),
+                    );
+                }
+                present = missing;
             }
-        } else {
-            // A concurrent fold or reclaim can own the commit but miss borrowed objects.
-            // Compare only the tree delta with this store alone. A healthy pack stays as is.
-            let mut missing = Vec::new();
-            for batch in present.chunks(super::stale_captures::BATCH) {
-                let ids: Vec<_> = batch.iter().collect();
-                let presence = self.object_types(place, folder, None, &ids).await?;
-                missing.extend(
-                    batch
-                        .iter()
-                        .zip(presence)
-                        .filter(|(_, kind)| kind.is_none())
-                        .map(|(id, _)| id.clone()),
-                );
-            }
-            present = missing;
         }
         if !gone.is_empty() {
             CaptureDiagnostic::ObjectsGone {

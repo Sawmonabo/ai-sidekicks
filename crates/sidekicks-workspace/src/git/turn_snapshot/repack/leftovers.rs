@@ -1,6 +1,7 @@
 //! Recover interrupted reclaims and retire stale files under the original owner.
 //! Keep shared Git temporaries. The sweep decides which loose objects need packing.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
@@ -34,6 +35,13 @@ use crate::git::turn_snapshot::capture_steps::joined;
 pub(super) const STALE_LEFTOVER_AGE: Duration = Duration::from_hours(1);
 
 const TEMPORARY_OBJECT_PREFIX: &str = "tmp_obj_";
+
+/// Only isolated names can be packed. A shared name also rules out folder-wide pruning.
+#[derive(Default)]
+pub(super) struct LooseObjects {
+    pub(super) isolated: Vec<GitObjectId>,
+    pub(super) shared: HashSet<GitObjectId>,
+}
 
 /// Clear the owner's stale partial folders even when the repository is gone.
 /// Reject changes to the selected folder or its ancestry.
@@ -178,9 +186,9 @@ impl SweepStorage {
     }
 
     /// List all loose objects on explicit retry. During a sweep, also retire old
-    /// temporary files and return objects older than the cutoff. Fail on unsafe entries.
-    pub(super) fn loose_objects(&self, cutoff: Option<SystemTime>) -> io::Result<Vec<GitObjectId>> {
-        let mut loose = Vec::new();
+    /// temporary files and select isolated objects older than the cutoff.
+    pub(super) fn loose_objects(&self, cutoff: Option<SystemTime>) -> io::Result<LooseObjects> {
+        let mut loose = LooseObjects::default();
         let objects = &self.objects;
         for name in listed_entries(objects.held()?, objects.path())? {
             let name = name?;
@@ -207,16 +215,27 @@ impl SweepStorage {
                 else {
                     continue;
                 };
-                let Some((file, _)) = parent.open_isolated_file(folder.path(), Path::new(&name))?
+                let Some((file, facts)) =
+                    parent.open_regular_file(folder.path(), Path::new(&name))?
                 else {
                     continue;
                 };
+                // Git may leave the published and temporary names linked after a crash.
+                // Refuse that object even if it is too young for this pass.
+                match facts.link_count {
+                    0 => return Err(io::ErrorKind::InvalidData.into()),
+                    1 => {}
+                    _ => {
+                        loose.shared.insert(object);
+                        continue;
+                    }
+                }
                 if let Some(cutoff) = cutoff
                     && file.metadata()?.modified()? > cutoff
                 {
                     continue;
                 }
-                loose.push(object);
+                loose.isolated.push(object);
             }
             folder.verify()?;
         }
