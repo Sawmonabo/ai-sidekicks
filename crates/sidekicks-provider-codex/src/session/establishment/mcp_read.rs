@@ -203,6 +203,20 @@ impl<'a> CodexCall<'a> {
     }
 }
 
+/// A route can outlive the settings of the conversation that opened it.
+#[derive(Clone, Copy)]
+pub(in crate::session) enum CallTable<'a> {
+    /// A start, cold resume or fork, possibly on an already installed route.
+    NewThread { retained: bool },
+    /// A loaded conversation keeps the settings its own launch applied.
+    Loaded {
+        retained: bool,
+        previous: Option<&'a crate::mcp::proxy::CodexProxy>,
+    },
+    /// A helper or a history read shares the live route without replacing its grants.
+    Subscription,
+}
+
 /// The `mcp_servers` table one start, resume or fork of `settings`' session carries over
 /// `loaded`, the call's own read, with the daemon's entries the spawn opened on `route` and each
 /// stdio server in the sandbox of `service`, the session's own, where the session runs sandboxed:
@@ -212,15 +226,19 @@ impl<'a> CodexCall<'a> {
 /// them all.
 /// Returns the hooks admitted on this attempt beside its table. Fails if the sandbox,
 /// service, configuration or hook identities cannot be prepared.
-pub(crate) async fn compose_codex_call_table(
+pub(in crate::session) async fn compose_codex_call_table(
     services: &CodexServiceRegistry,
     call: CodexCall<'_>,
     settings: &CodexThreadSettings,
     opened: Option<&CodexDaemonToolServers>,
     loaded: &mut CodexLoadedServers,
-    retained: bool,
+    usage: CallTable<'_>,
 ) -> Result<(Map<String, Value>, ThreadHooks), CodexError> {
     call.check()?;
+    let retained = match usage {
+        CallTable::NewThread { retained } | CallTable::Loaded { retained, .. } => retained,
+        CallTable::Subscription => true,
+    };
     let CodexCall {
         service,
         account,
@@ -458,6 +476,18 @@ pub(crate) async fn compose_codex_call_table(
         verify_empty,
     )
     .await?;
+    if let Some(opened) = opened {
+        let proxy = &opened.callback_tools.proxy;
+        match usage {
+            CallTable::NewThread { .. } => {
+                proxy
+                    .install_search_guard(settings, &loaded.helper_search, connection)
+                    .await;
+            }
+            CallTable::Loaded { previous, .. } => proxy.retain_search_guard(settings, previous),
+            CallTable::Subscription => {}
+        }
+    }
     call.check()?;
     Ok((servers, hooks))
 }

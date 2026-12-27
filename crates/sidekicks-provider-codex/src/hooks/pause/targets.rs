@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::CodexRunPauses;
 use crate::DESCRIPTOR;
 use crate::hooks::server::{CodexHookAnswer, CodexHookInput};
+use crate::service::supervisor::CodexService;
 use crate::transport::connection::read_codex_object;
 
 /// The tool Codex names a message to another agent by at its hooks.
@@ -77,16 +78,7 @@ impl CodexRunPauses {
             return None;
         }
         let lookup = self.agent_tree.port()?;
-        let found = match target {
-            AimedTarget::Thread(thread_id) => {
-                lookup
-                    .helper_by_subagent_id(session_id, DESCRIPTOR.provider_id(), thread_id)
-                    .await
-            }
-            AimedTarget::Path(reference) => {
-                find_target_helper(lookup.as_ref(), session_id, input, reference).await
-            }
-        };
+        let found = target.resolve(lookup.as_ref(), input).await;
         match found {
             Ok(Some(helper)) => {
                 if is_copy && let Some(reason) = side_question_denial(&helper) {
@@ -140,14 +132,62 @@ fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
     let target = read_codex_object::<CollaborationCall>(input.tool_input.as_deref()?.get())?
         .target
         .filter(|target| !target.is_empty() && target != ROOT_PATH)?;
-    if Uuid::parse_str(&target).is_ok() {
-        return Some(AimedTarget::Thread(target));
+    Some(AimedTarget::parse(target))
+}
+
+impl AimedTarget {
+    fn parse(target: String) -> Self {
+        if let Ok(thread) = Uuid::parse_str(&target) {
+            return Self::Thread(thread.to_string());
+        }
+        Self::Path(if target.starts_with('/') {
+            PathReference::Absolute(target)
+        } else {
+            PathReference::Relative(target)
+        })
     }
-    Some(AimedTarget::Path(if target.starts_with('/') {
-        PathReference::Absolute(target)
-    } else {
-        PathReference::Relative(target)
-    }))
+
+    async fn resolve(
+        self,
+        lookup: &dyn AgentTreeLookup,
+        input: &CodexHookInput,
+    ) -> Result<Option<AgentTreeHelper>, Box<dyn Error + Send + Sync>> {
+        let session_id = input.owner.session_id;
+        match self {
+            Self::Thread(thread_id) => {
+                lookup
+                    .helper_by_subagent_id(session_id, DESCRIPTOR.provider_id(), thread_id)
+                    .await
+            }
+            Self::Path(reference) => find_target_helper(lookup, session_id, input, reference).await,
+        }
+    }
+}
+
+/// The session's own helper named by a native message or resume call.
+/// Fails if the caller's path or the target cannot be read.
+pub(crate) async fn helper_target(
+    service: &CodexService,
+    lookup: Option<&dyn AgentTreeLookup>,
+    input: &CodexHookInput,
+    target: String,
+) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    let target = AimedTarget::parse(target);
+    if let AimedTarget::Thread(id) = &target
+        && service
+            .session_of_thread(id)
+            .or_else(|| service.former_session_of_thread(id))
+            == Some(input.owner.session_id)
+    {
+        return Ok(Some(id.clone()));
+    }
+    let Some(lookup) = lookup else {
+        return Ok(None);
+    };
+    Ok(target
+        .resolve(lookup, input)
+        .await?
+        .map(|helper| helper.subagent_id))
 }
 
 // The thread of the helper `reference` names in `session_id`, `None` where no node holds its

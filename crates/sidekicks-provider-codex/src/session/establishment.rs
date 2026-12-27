@@ -49,7 +49,7 @@ use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
 use crate::session::establishment::answer_steer::CodexAnswerSteer;
 use crate::session::establishment::mcp_read::{
-    CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
+    CallTable, CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::establishment::settings::{
     CodexProfileRefresh, CodexSettingsRequest, compose_resume_settings_request,
@@ -474,7 +474,7 @@ impl CodexSessionEstablishment {
                         start_settings,
                         servers,
                         &mut loaded,
-                        false,
+                        CallTable::NewThread { retained: false },
                     )
                     .await?;
                     let mut start = compose_codex_thread_start_params(

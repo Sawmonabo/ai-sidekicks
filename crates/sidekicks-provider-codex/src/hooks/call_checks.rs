@@ -26,6 +26,7 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
+use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_provider::port::permission_ask::{
     CommandSyntax, DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, PermissionAskPort,
     ProviderAskAction, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
@@ -40,6 +41,7 @@ use tokio_util::task::TaskTracker;
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
 use crate::permission_level::CodexApprovalPolicy;
 use crate::session::errors::CodexError;
+use crate::session::helper_roles::search::{SearchCall, SearchCheck};
 use crate::tools::{CODEX_PATCH_TOOL, CodexToolAccess};
 use crate::transport::connection::read_codex_object;
 
@@ -101,6 +103,11 @@ pub(crate) trait CodexCallRuns: Send + Sync {
         None
     }
 
+    /// A session restriction can outlive a helper's generation-specific grants.
+    fn helper_search(&self, _session: SessionId) -> Option<SearchCheck> {
+        None
+    }
+
     /// The reason `run`'s next call is denied when it reached its token limit or, on a helper, its
     /// turn cap; `None` while it may go on.
     fn read_limit_refusal(&self, run: &CodexHookCallRun) -> Option<String>;
@@ -111,6 +118,8 @@ pub(crate) struct CodexCallChecksDependencies {
     /// The fixed configuration of an agent working apart from the session's lead.
     pub(crate) agent:
         Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
+    /// The caller's session tree for native helper messages.
+    pub(crate) agent_tree: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
     /// The approval pipeline's intake, where a held call's card is raised.
     pub(crate) permission_asks: Arc<PortRegistration<Arc<dyn PermissionAskPort>>>,
     /// The rules in force on a session, and those revoked.
@@ -232,6 +241,38 @@ impl CodexCallChecks {
         } else {
             None
         };
+        if let Some(run) = &run
+            && let Some(call) = SearchCall::read(input)
+            && let Some(check) = runs.helper_search(run.session_id)
+        {
+            if let Some(reason) = check
+                .check(
+                    call,
+                    input,
+                    self.dependencies.agent_tree.port().map(Arc::as_ref),
+                    proxy.as_ref(),
+                )
+                .await?
+            {
+                return Ok(Some(CodexHookAnswer::Deny {
+                    reason: reason.to_owned(),
+                }));
+            }
+            if input
+                .turn_id
+                .as_deref()
+                .and_then(|turn| runs.find_call_run(run.session_id, &input.thread_id, turn))
+                .as_ref()
+                != Some(run)
+                || !runs
+                    .helper_search(run.session_id)
+                    .is_some_and(|current| check.same_launch(&current))
+            {
+                return Ok(Some(CodexHookAnswer::Deny {
+                    reason: SESSION_CLOSED_REASON.to_owned(),
+                }));
+            }
+        }
         let command = tool_input
             .and_then(|tool_input| tool_input.command)
             .and_then(|command| match command {
@@ -642,6 +683,7 @@ mod tests {
         let rule_port: Arc<dyn SessionRulePort> = Arc::new(RevokedPush);
         assert!(session_rules.register(rule_port).is_ok());
         let checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
+            agent_tree: Arc::new(PortRegistration::new("agent tree lookup")),
             agent: None,
             permission_asks,
             session_rules,

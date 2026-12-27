@@ -48,7 +48,7 @@ use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
 use crate::session::establishment::adoption::registration::{Opening, Reservation};
 use crate::session::establishment::mcp_read::{
-    CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
+    CallTable, CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
@@ -404,7 +404,7 @@ async fn request_codex_fork(
                     settings,
                     tool_servers,
                     &mut loaded,
-                    retained,
+                    CallTable::NewThread { retained },
                 )
                 .await?;
                 let mut fork = compose_codex_thread_fork_params(

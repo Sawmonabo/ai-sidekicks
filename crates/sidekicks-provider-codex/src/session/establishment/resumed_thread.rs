@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::CodexSessionEstablishment;
 use super::adoption::registration::Reservation;
 use super::mcp_read::{
-    CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
+    CallTable, CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams, TurnItemsView};
 use crate::capabilities::read_codex_service_model_catalog;
@@ -51,10 +51,8 @@ use crate::thread::settings::{
     compose_codex_bare_thread_resume_params, compose_codex_level_config,
     compose_codex_thread_resume_params, set_codex_project_config,
 };
-use crate::thread::view::{
-    CodexThreadPaths, CodexThreadStatus, read_thread, request_thread_reading,
-};
-use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+use crate::thread::view::{CodexThreadPaths, CodexThreadStatus, read_thread};
+use crate::transport::connection::CodexAppServerConnection;
 
 /// Whether Codex is applying a new configuration or returning a loaded conversation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,7 +125,19 @@ impl CodexSessionEstablishment {
                         settings,
                         tool_servers,
                         &mut loaded,
-                        retained,
+                        match kind {
+                            ResumeKind::Cold | ResumeKind::Reopen => {
+                                CallTable::NewThread { retained }
+                            }
+                            ResumeKind::Held => CallTable::Loaded {
+                                retained,
+                                previous: record.mcp_proxy().map(AsRef::as_ref),
+                            },
+                            ResumeKind::LoadedAdoption { .. } => CallTable::Loaded {
+                                retained,
+                                previous: None,
+                            },
+                        },
                     )
                     .await?;
                     let mut resume = compose_codex_thread_resume_params(
@@ -360,7 +370,7 @@ impl CodexSessionRecord {
                         settings,
                         servers,
                         &mut loaded,
-                        true,
+                        CallTable::Subscription,
                     )
                     .await?;
                     if thread_id != self.thread_id {
@@ -384,20 +394,15 @@ impl CodexSessionRecord {
                     let _payer = call.hold()?;
                     // Only V2 thread-spawn children resume through their parent.
                     // A direct-input helper can cold-start like the lead.
-                    let direct = if thread_id == self.thread_id
-                        || matches!(target, ReopenTarget::ApprovedHelper)
-                    {
-                        true
-                    } else {
-                        request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
-                            .await?
-                            .filter(|thread| thread.id.as_deref() == Some(thread_id))
-                            .ok_or_else(|| CodexError::Transport {
-                                detail: "Codex did not identify the helper to reopen.".to_owned(),
-                                cause: None,
-                            })?
-                            .can_accept_direct_input
-                    };
+                    let direct = thread_id == self.thread_id
+                        || crate::session::helper_roles::search::prepare_helper_resume(
+                            self.mcp_proxy().map(AsRef::as_ref),
+                            connection,
+                            thread_id,
+                            matches!(target, ReopenTarget::ApprovedHelper),
+                            &mut params.config,
+                        )
+                        .await?;
                     let environment = if direct {
                         Some(
                             self.prepare_reactivation(call, settings, &mut params)

@@ -26,11 +26,11 @@ use crate::hooks::call_checks::CodexHookCallRun;
 use crate::hooks::pause::PauseState;
 use crate::permission_level::CodexApprovalPolicy;
 use crate::session::errors::CodexError;
+use crate::session::helper_roles::search::SearchCheck;
 use crate::session::state::CodexSessionRecord;
 use crate::tools::CodexToolAccess;
 
-/// The binding a run's deliveries go on, the agent whose run it is, and the bound on the steps
-/// one of its turns may take.
+/// The destination and step bound for this run's deliveries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexRunBinding {
     /// The session.
@@ -72,16 +72,13 @@ pub(crate) struct CodexHelperRoute {
     pub(crate) is_interrupted_by_daemon: bool,
 }
 
-/// A change of a session's goal the driver is making, a set or a replace: the clear a replace
-/// sends first draws no row, nor does an update of a goal whose objective is one of
-/// `absorbed_objectives`; the update carrying `awaited_goal`, the goal the set or put-back
-/// answered, settles as `end` says. An update of any other goal draws its row as any does.
+/// A goal replacement hides the initial clear and absorbed updates. The
+/// awaited update completes the replacement. Other updates remain visible.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodexGoalReplace {
     /// The objectives whose updates draw no row, trimmed as Codex keeps them.
     pub(crate) absorbed_objectives: Vec<String>,
-    /// The goal the set or the put-back answered, once it answered and until its update went by;
-    /// Codex's update carries the same value.
+    /// The value carried by the update that completes the set or put-back.
     pub(crate) awaited_goal: Option<HeldGoal>,
     /// What the awaited goal's update does.
     pub(crate) end: CodexGoalReplaceEnd,
@@ -510,6 +507,12 @@ impl CodexRunRoutes {
         }
     }
 
+    /// A restored helper still observes restrictions without inheriting any MCP authority.
+    pub(crate) fn helper_search(&self, session: SessionId) -> Option<SearchCheck> {
+        let proxy = self.lock().proxies.get(&session)?.1.upgrade()?;
+        SearchCheck::for_proxy(proxy)
+    }
+
     /// A session's proxy can name calls only for its lead and verified helpers.
     pub(crate) fn proxy(
         &self,
@@ -723,8 +726,7 @@ impl CodexRunRoutes {
         Some(previous)
     }
 
-    /// Clears the daemon's interrupt mark of a helper's child run whose interrupt failed, so its
-    /// own end reads as its own; the route stays.
+    /// Roll back a failed interrupt on the helper's original route.
     pub(crate) fn end_helper_interrupt(&self, run_id: RunId, target: &CodexHelperRoute) {
         let mut routes = self.lock();
         if routes.controlled_helper(run_id, target).is_some()
@@ -763,8 +765,7 @@ impl CodexRunRoutes {
         self.lock().goal_turn_claims.insert(session_id, run_id);
     }
 
-    /// Removes and answers the run `session_id`'s next turn Codex starts by itself is claimed
-    /// for: the turn's start takes it, and the goal's run takes it back once no turn came.
+    /// The next turn takes its claim. The goal takes it back if no turn arrived.
     pub(crate) fn take_goal_turn_claim(&self, session_id: SessionId) -> Option<RunId> {
         let taken = self.lock().goal_turn_claims.remove(&session_id);
         self.goal_turn_claims_taken.notify_waiters();

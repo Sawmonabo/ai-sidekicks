@@ -39,6 +39,13 @@ impl CodexCallRuns for CodexEngineCallRuns {
         self.run_routes.proxy(session_id, thread_id)
     }
 
+    fn helper_search(
+        &self,
+        session: SessionId,
+    ) -> Option<crate::session::helper_roles::search::SearchCheck> {
+        self.run_routes.helper_search(session)
+    }
+
     fn find_call_run(
         &self,
         session_id: SessionId,

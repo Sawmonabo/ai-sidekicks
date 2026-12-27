@@ -650,7 +650,8 @@ impl CodexThreadSettings {
             .filter(|agent| agent.tool_allowlist.is_some())
     }
 
-    fn effective_helper_policy(&self) -> Option<&SubagentPolicy> {
+    /// Only helpers admitted for this launch can inherit its tools.
+    pub(crate) fn effective_helper_policy(&self) -> Option<&SubagentPolicy> {
         self.subagent_policy
             .as_ref()
             .filter(|_| self.restricted_agent().is_none())
@@ -676,13 +677,18 @@ impl CodexThreadSettings {
                 config.insert(SHELL_TOOL_FEATURE_KEY.to_owned(), Value::Bool(false));
             }
             if !agent.allows_tool(CODEX_WEB_SEARCH_TOOL) {
-                let (key, value) = WEB_SEARCH_OFF;
-                config.insert(key.to_owned(), json!(value));
+                disable_web_search(config);
             }
         } else if let Some(roles) = compose_helper_roles(self) {
             config.insert("agents".to_owned(), roles);
         }
     }
+}
+
+/// Disable both hosted and standalone search on a thread accepting its own overrides.
+pub(crate) fn disable_web_search(config: &mut Map<String, Value>) {
+    let (key, value) = WEB_SEARCH_OFF;
+    config.insert(key.to_owned(), json!(value));
 }
 
 // Codex counts the lead as one thread. It refuses zero, so disable the feature for no helpers.

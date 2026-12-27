@@ -24,6 +24,8 @@ use crate::service::supervisor::CodexService;
 use crate::thread::settings::{ADDITIONAL_TOOL_SWITCHES, SHELL_TOOL_FEATURE_KEY};
 use crate::tools::{CODEX_COMMAND_TOOL, CodexToolAccess};
 
+pub(crate) mod search;
+
 /// A role file is readable and writable by the person alone.
 const ROLE_FILE_MODE: u32 = 0o600;
 

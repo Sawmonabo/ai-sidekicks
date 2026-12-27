@@ -1,6 +1,5 @@
-//! A conversation's route to external tool servers. A loaded declaration is disabled before
-//! installing an address under a different key because Codex merges every transport member.
-//! This keeps the route secret out of the original entry and the server credentials off the route.
+//! A conversation's external routes. Disable merged declarations before assigning a fresh
+//! address, keeping secrets off the route and server credentials out of the conversation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,6 +133,8 @@ pub(crate) struct CodexProxy {
     status: Mutex<Option<McpServerStatusProducer>>,
     source: OnceLock<RouteSource>,
     generation: Arc<()>,
+    /// Native helper restrictions held with the launching thread's grants.
+    pub(crate) helper_search: Mutex<Option<Arc<crate::session::helper_roles::search::SearchGuard>>>,
     /// The latest bounded listings used for approvals and plan descriptions.
     pub(super) listed: Mutex<HashMap<McpServerName, super::identity::ListedTools>>,
     /// Enabled declarations keyed by their original name.
@@ -258,7 +259,12 @@ impl CodexProxy {
 
     /// Charged or external effects require both the original dial and its payer.
     pub(crate) fn is_live(&self) -> bool {
-        self.source.get().and_then(RouteSource::live).is_some()
+        self.live_service().is_some()
+    }
+
+    /// The service bound to this launch, only while its original dial and payer still match.
+    pub(crate) fn live_service(&self) -> Option<Arc<CodexService>> {
+        self.source.get().and_then(RouteSource::live)
     }
 
     /// The payer and conversation can be revoked independently of socket loss.
