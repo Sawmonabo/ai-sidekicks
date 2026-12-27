@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{MethodFilter, get, post};
+#[cfg(target_arch = "wasm32")]
+use axum::routing::MethodFilter;
+use axum::routing::{get, post};
 use sidekicks_contracts::account::methods::{
     AccountChainOpen, AccountExport, AccountNameUpdate, AccountRead,
 };
@@ -157,6 +159,116 @@ impl<S, V, L> AccountRoutes<S, V, L> {
     }
 }
 
+// Keep each POST's path next to its handler. The Worker edge needs just
+// the paths to reject unknown calls before waking the account object.
+macro_rules! account_posts {
+    (
+        [$(($counted_path:expr, $($counted_handler:ident)::+)),+ $(,)?],
+        [$(($path:expr, $($handler:ident)::+)),+ $(,)?]
+    ) => {
+        fn post_router<S, V, L, A>(counted: &CountedRoute<A>) -> Router<AccountRoutes<S, V, L>>
+        where
+            S: SharedAccountStore,
+            V: PasskeyVerifier,
+            L: AuthenticatorList,
+            A: AdmissionCheck,
+        {
+            Router::new()
+                $(.route(
+                    &$counted_path,
+                    post($($counted_handler)::+::<S, V, L>)
+                        .route_layer(from_fn_with_state(counted.clone(), rate_limit::<A>)),
+                ))+
+                $(.route(&$path, post($($handler)::+::<S, V, L>)))+
+        }
+
+        /// Account POSTs forwarded by the Worker, excluding the browser pages.
+        #[cfg(target_arch = "wasm32")]
+        fn account_post_paths() -> impl Iterator<Item = String> {
+            [$($counted_path,)+ $($path,)+].into_iter()
+        }
+    };
+}
+
+account_posts!(
+    [
+        // Passkey ceremonies, token operations and linking share the sign-in budget.
+        (
+            route_path::<WebAuthnRegistrationOptionsIssue>(),
+            registration::issue_registration_options
+        ),
+        (
+            route_path::<WebAuthnRegistrationVerify>(),
+            registration::verify_registration
+        ),
+        (
+            route_path::<WebAuthnAuthenticationOptionsIssue>(),
+            authentication::issue_authentication_options
+        ),
+        (
+            route_path::<WebAuthnAuthenticationVerify>(),
+            authentication::verify_authentication
+        ),
+        (
+            OAUTH_PAR_PATH.to_owned(),
+            oauth::par::push_authorization_request
+        ),
+        (OAUTH_TOKEN_PATH.to_owned(), oauth::token::issue_token),
+        (OAUTH_REVOKE_PATH.to_owned(), oauth::revoke::revoke_token),
+        (route_path::<DeviceLinkStart>(), link::start),
+        (route_path::<DeviceLinkRedeem>(), link::redeem),
+        (route_path::<DeviceLinkRead>(), link::read),
+        (route_path::<DeviceLinkConfirm>(), link::confirm),
+        (route_path::<DeviceLinkCancel>(), link::cancel),
+        (route_path::<DeviceLinkClaim>(), link::claim),
+    ],
+    [
+        (
+            route_path::<WebAuthnCredentialActivate>(),
+            activation::activate_passkey
+        ),
+        (
+            route_path::<WebAuthnCredentialRevoke>(),
+            activation::revoke_passkey
+        ),
+        (route_path::<AccountRead>(), user_record::read_account),
+        (route_path::<AccountExport>(), export::export_account),
+        (route_path::<AccountNameUpdate>(), user_record::update_name),
+        (route_path::<AccountDelete>(), delete::delete_account),
+        (
+            route_path::<DeviceStatementList>(),
+            statement_chain::list_statements
+        ),
+        (
+            route_path::<AccountChainOpen>(),
+            statement_chain::open_chain
+        ),
+        (
+            route_path::<MachineRemoteControlRead>(),
+            machine::read_permission
+        ),
+        (
+            route_path::<MachineRemoteControlUpdate>(),
+            machine::update_permission
+        ),
+        (route_path::<MachineRegister>(), machine::register),
+        (
+            route_path::<MachineStatementAcknowledge>(),
+            machine::acknowledge
+        ),
+        (route_path::<DeviceSubscribe>(), devices::subscribe),
+        (route_path::<DevicePushKeyRead>(), push::key),
+        (route_path::<DevicePushAddressUpdate>(), push::update),
+        (route_path::<DevicePushSend>(), push::send),
+        (route_path::<RelayNegotiate>(), relay::negotiate),
+        (route_path::<MachineRename>(), machine::rename),
+        (route_path::<MachineRemove>(), machine::remove),
+        (route_path::<DeviceRename>(), devices::rename),
+        (route_path::<DeviceRevoke>(), devices::revoke),
+        (route_path::<DeviceForget>(), devices::forget),
+    ]
+);
+
 /// Builds the account's routes, counting the ceremony, browser and token requests under
 /// the sign-in budget. The host adds the refusal fallbacks after all its routes.
 pub fn build_account_router<S, V, L, A>(routes: AccountRoutes<S, V, L>, admission: A) -> Router
@@ -172,138 +284,16 @@ where
         clock: routes.clock,
     };
     let count = || from_fn_with_state(counted.clone(), rate_limit::<A>);
-    let [
-        (_, registration_options),
-        (_, registration_verify),
-        (_, authentication_options),
-        (_, authentication_verify),
-        (_, credential_activate),
-        (_, credential_revoke),
-        (_, pushed_request),
-        (_, token_request),
-        (_, revoke_request),
-        (_, account_read),
-        (_, account_export),
-        (_, name_update),
-        (_, account_delete),
-        (_, statement_list),
-        (_, authorize),
-        (_, code_page),
-        (_, open_chain),
-        (_, permission_read),
-        (_, permission_update),
-        (_, machine_register),
-        (_, machine_acknowledge),
-        (_, device_subscribe),
-        (_, push_key),
-        (_, push_address),
-        (_, push_send),
-        (_, negotiate),
-        (_, machine_rename),
-        (_, machine_remove),
-        (_, devices_rename),
-        (_, devices_revoke),
-        (_, devices_forget),
-        (_, link_start),
-        (_, link_redeem),
-        (_, link_read),
-        (_, link_confirm),
-        (_, link_cancel),
-        (_, link_claim),
-    ] = list_account_route_paths();
-    let router = Router::new()
+    let router = post_router(&counted)
         .route(
-            &registration_options,
-            post(registration::issue_registration_options::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &registration_verify,
-            post(registration::verify_registration::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &authentication_options,
-            post(authentication::issue_authentication_options::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &authentication_verify,
-            post(authentication::verify_authentication::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &credential_activate,
-            post(activation::activate_passkey::<S, V, L>),
-        )
-        .route(
-            &credential_revoke,
-            post(activation::revoke_passkey::<S, V, L>),
-        )
-        .route(
-            &pushed_request,
-            post(oauth::par::push_authorization_request::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &token_request,
-            post(oauth::token::issue_token::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &revoke_request,
-            post(oauth::revoke::revoke_token::<S, V, L>).route_layer(count()),
-        )
-        .route(&account_read, post(user_record::read_account::<S, V, L>))
-        .route(&account_export, post(export::export_account::<S, V, L>))
-        .route(&name_update, post(user_record::update_name::<S, V, L>))
-        .route(&account_delete, post(delete::delete_account::<S, V, L>))
-        .route(
-            &statement_list,
-            post(statement_chain::list_statements::<S, V, L>),
-        )
-        .route(
-            &authorize,
+            OAUTH_AUTHORIZE_PATH,
             get(oauth::page::show_request::<S, V, L>)
                 .post(oauth::authorize::authorize::<S, V, L>)
                 .route_layer(count()),
         )
         .route(
-            &code_page,
+            SIGNED_IN_CODE_PATH,
             get(oauth::page::show_code::<S, V, L>).route_layer(count()),
-        )
-        .route(&open_chain, post(statement_chain::open_chain::<S, V, L>))
-        .route(&permission_read, post(machine::read_permission::<S, V, L>))
-        .route(
-            &permission_update,
-            post(machine::update_permission::<S, V, L>),
-        )
-        .route(&machine_register, post(machine::register::<S, V, L>))
-        .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
-        .route(&device_subscribe, post(devices::subscribe::<S, V, L>))
-        .route(&push_key, post(push::key::<S, V, L>))
-        .route(&push_address, post(push::update::<S, V, L>))
-        .route(&push_send, post(push::send::<S, V, L>))
-        .route(&negotiate, post(relay::negotiate::<S, V, L>))
-        .route(&machine_rename, post(machine::rename::<S, V, L>))
-        .route(&machine_remove, post(machine::remove::<S, V, L>))
-        .route(&devices_rename, post(devices::rename::<S, V, L>))
-        .route(&devices_revoke, post(devices::revoke::<S, V, L>))
-        .route(&devices_forget, post(devices::forget::<S, V, L>))
-        .route(
-            &link_start,
-            post(link::start::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &link_redeem,
-            post(link::redeem::<S, V, L>).route_layer(count()),
-        )
-        .route(&link_read, post(link::read::<S, V, L>).route_layer(count()))
-        .route(
-            &link_confirm,
-            post(link::confirm::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &link_cancel,
-            post(link::cancel::<S, V, L>).route_layer(count()),
-        )
-        .route(
-            &link_claim,
-            post(link::claim::<S, V, L>).route_layer(count()),
         );
     #[cfg(not(target_arch = "wasm32"))]
     let router = router.route(
@@ -334,71 +324,18 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
     ]
 }
 
-/// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 37] {
-    [
-        (
-            MethodFilter::POST,
-            route_path::<WebAuthnRegistrationOptionsIssue>(),
-        ),
-        (
-            MethodFilter::POST,
-            route_path::<WebAuthnRegistrationVerify>(),
-        ),
-        (
-            MethodFilter::POST,
-            route_path::<WebAuthnAuthenticationOptionsIssue>(),
-        ),
-        (
-            MethodFilter::POST,
-            route_path::<WebAuthnAuthenticationVerify>(),
-        ),
-        (
-            MethodFilter::POST,
-            route_path::<WebAuthnCredentialActivate>(),
-        ),
-        (MethodFilter::POST, route_path::<WebAuthnCredentialRevoke>()),
-        (MethodFilter::POST, OAUTH_PAR_PATH.to_owned()),
-        (MethodFilter::POST, OAUTH_TOKEN_PATH.to_owned()),
-        (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
-        (MethodFilter::POST, route_path::<AccountRead>()),
-        (MethodFilter::POST, route_path::<AccountExport>()),
-        (MethodFilter::POST, route_path::<AccountNameUpdate>()),
-        (MethodFilter::POST, route_path::<AccountDelete>()),
-        (MethodFilter::POST, route_path::<DeviceStatementList>()),
-        (
-            MethodFilter::GET.or(MethodFilter::POST),
-            OAUTH_AUTHORIZE_PATH.to_owned(),
-        ),
-        (MethodFilter::GET, SIGNED_IN_CODE_PATH.to_owned()),
-        (MethodFilter::POST, route_path::<AccountChainOpen>()),
-        (MethodFilter::POST, route_path::<MachineRemoteControlRead>()),
-        (
-            MethodFilter::POST,
-            route_path::<MachineRemoteControlUpdate>(),
-        ),
-        (MethodFilter::POST, route_path::<MachineRegister>()),
-        (
-            MethodFilter::POST,
-            route_path::<MachineStatementAcknowledge>(),
-        ),
-        (MethodFilter::POST, route_path::<DeviceSubscribe>()),
-        (MethodFilter::POST, route_path::<DevicePushKeyRead>()),
-        (MethodFilter::POST, route_path::<DevicePushAddressUpdate>()),
-        (MethodFilter::POST, route_path::<DevicePushSend>()),
-        (MethodFilter::POST, route_path::<RelayNegotiate>()),
-        (MethodFilter::POST, route_path::<MachineRename>()),
-        (MethodFilter::POST, route_path::<MachineRemove>()),
-        (MethodFilter::POST, route_path::<DeviceRename>()),
-        (MethodFilter::POST, route_path::<DeviceRevoke>()),
-        (MethodFilter::POST, route_path::<DeviceForget>()),
-        (MethodFilter::POST, route_path::<DeviceLinkStart>()),
-        (MethodFilter::POST, route_path::<DeviceLinkRedeem>()),
-        (MethodFilter::POST, route_path::<DeviceLinkRead>()),
-        (MethodFilter::POST, route_path::<DeviceLinkConfirm>()),
-        (MethodFilter::POST, route_path::<DeviceLinkCancel>()),
-        (MethodFilter::POST, route_path::<DeviceLinkClaim>()),
-    ]
+/// Only the account routes served by the Worker. The edge handles the relay separately.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn list_account_route_paths() -> impl Iterator<Item = (MethodFilter, String)> {
+    account_post_paths()
+        .map(|path| (MethodFilter::POST, path))
+        .chain([
+            (
+                MethodFilter::GET.or(MethodFilter::POST),
+                OAUTH_AUTHORIZE_PATH.to_owned(),
+            ),
+            (MethodFilter::GET, SIGNED_IN_CODE_PATH.to_owned()),
+        ])
 }
 
 // The logged 500 for a failure, or what the route answered.

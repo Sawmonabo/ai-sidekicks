@@ -119,11 +119,9 @@ fn build_router(env: &Env) -> Router {
     stateless.push(super::web::routes(read_origin(read), env));
     let env = SendWrapper::new(env.clone());
     let forward = move |request: Request| forward_to_account_object(env.clone(), request);
-    let account = list_account_route_paths()
-        .iter()
-        .fold(Router::new(), |router, (method, path)| {
-            router.route(path, on(*method, forward.clone()))
-        });
+    let account = list_account_route_paths().fold(Router::new(), |router, (method, path)| {
+        router.route(&path, on(method, forward.clone()))
+    });
     router::build_router(account, stateless)
 }
 
