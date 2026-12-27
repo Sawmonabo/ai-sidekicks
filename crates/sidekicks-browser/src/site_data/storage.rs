@@ -474,6 +474,13 @@ pub(super) async fn enter<L: PageLink + 'static>(
     let store = &browser.inner.pages;
     let visits = store.visits(Some(&connection.profile)).await?;
     let mut incoming = super::cookies(connection).await?;
+    // The ordinary desktop cookie API requires an explicit SameSite setting. Compare
+    // the same values we will write, including when recovering an interrupted batch.
+    for cookie in &mut incoming {
+        if cookie["partitionKey"].is_null() && cookie["sameSite"].is_null() {
+            cookie["sameSite"] = "Lax".into();
+        }
+    }
     let transfer = if visits.is_empty() {
         Transfer::default()
     } else {
@@ -483,6 +490,7 @@ pub(super) async fn enter<L: PageLink + 'static>(
     let copies = Copies::reconcile(
         store,
         &connection.profile,
+        &Profile::Desktop,
         &mut incoming,
         desktop.cookies().await?,
     )
@@ -510,27 +518,34 @@ pub(super) async fn enter<L: PageLink + 'static>(
     }
     transfer.restore(&desktop).await?;
     for batch in keyed.chunks(256) {
-        desktop
+        let send = desktop
             .page
-            .send("Network.setCookies", json!({"cookies":batch}))
-            .await?;
+            .send("Network.setCookies", json!({"cookies":batch}));
+        copies.batch(batch, send).await?;
     }
     let link = &browser.inner.relay.link;
     for request in &requests {
-        let result = link
-            .call_checked::<PreviewPageCookieUpdate>(request, || {
-                link.page_lifetime(Some(owner))
-                    .map(|_| ())
-                    .map_err(Into::into)
+        copies
+            .batch(&request.cookies, async {
+                let result = link
+                    .call_checked::<PreviewPageCookieUpdate>(request, || {
+                        link.page_lifetime(Some(owner))
+                            .map(|_| ())
+                            .map_err(Into::into)
+                    })
+                    .await?;
+                if result.written
+                    != sidekicks_contracts::wire::integer::SafeInt::from_usize(
+                        request.cookies.len(),
+                    )
+                {
+                    return Err("The desktop did not write every cookie.".into());
+                }
+                Ok(())
             })
             .await?;
-        if result.written
-            != sidekicks_contracts::wire::integer::SafeInt::from_usize(request.cookies.len())
-        {
-            return Err("The desktop did not write every cookie.".into());
-        }
     }
-    copies.commit(store).await?;
+    copies.commit().await?;
     transfer
         .commit(store, &connection.profile, &Profile::Desktop)
         .await
@@ -548,16 +563,22 @@ pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u6
         .browsers
         .with_primary(needed, false, async |connection| {
             let existing = super::cookies(&connection).await?;
-            let copies =
-                Copies::reconcile(store, &connection.profile, &mut cookies, existing).await?;
+            let copies = Copies::reconcile(
+                store,
+                &Profile::Desktop,
+                &connection.profile,
+                &mut cookies,
+                existing,
+            )
+            .await?;
             if !transfer.pending.is_empty() {
                 transfer
                     .restore(&Inspector::background(&connection).await?)
                     .await?;
             }
             browser.inner.relay.link.page_lifetime(Some(owner))?;
-            super::write(&connection, cookies).await?;
-            copies.commit(store).await?;
+            super::write(&connection, cookies, Some(&copies)).await?;
+            copies.commit().await?;
             transfer
                 .commit(store, &Profile::Desktop, &connection.profile)
                 .await

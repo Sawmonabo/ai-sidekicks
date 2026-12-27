@@ -236,12 +236,19 @@ fn parameters(cookies: &mut [Value]) {
     }
 }
 
-async fn write(connection: &Connection, mut cookies: Vec<Value>) -> Result<()> {
+async fn write(
+    connection: &Connection,
+    mut cookies: Vec<Value>,
+    copies: Option<&cookies::Copies<'_>>,
+) -> Result<()> {
     parameters(&mut cookies);
     for batch in cookies.chunks(256) {
-        connection
-            .call(None, "Storage.setCookies", json!({"cookies":batch}))
-            .await?;
+        let send = connection.call(None, "Storage.setCookies", json!({"cookies":batch}));
+        if let Some(copies) = copies {
+            copies.batch(batch, send).await?;
+        } else {
+            send.await?;
+        }
     }
     Ok(())
 }
@@ -270,9 +277,6 @@ pub(crate) async fn carry(
 }
 
 fn for_main(mut cookie: Value) -> Result<PreviewCookie> {
-    if cookie["sameSite"].is_null() {
-        cookie["sameSite"] = "Lax".into();
-    }
     let fields = cookie.as_object_mut().ok_or("Invalid cookie record.")?;
     fields.retain(|key, _| {
         matches!(
@@ -476,7 +480,7 @@ impl<L: PageLink + 'static> Browser<L> {
                             expired.push(cookie);
                         }
                     }
-                    write(&connection, expired.clone()).await?;
+                    write(&connection, expired.clone(), None).await?;
                 } else {
                     connection
                         .call(None, "Storage.clearCookies", json!({}))

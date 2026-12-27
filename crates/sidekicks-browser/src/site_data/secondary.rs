@@ -4,11 +4,10 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_std::mutex_lock::lock;
 
-use super::cookies::identity;
+use super::cookies::{fingerprint, identity};
 use super::{Profile, domain};
 use crate::cdp::{Connection, Result, field};
 
@@ -49,10 +48,6 @@ impl Baseline {
             }
         }
     }
-}
-
-fn fingerprint(value: &Value) -> Fingerprint {
-    Sha256::digest(value.to_string().as_bytes()).into()
 }
 
 fn selected(cookie: &Value, site: Option<&str>) -> Result<bool> {
@@ -122,7 +117,7 @@ pub(super) async fn cookies(
             synchronized.push((key, Some(next)));
         }
     }
-    super::write(target, changes).await?;
+    super::write(target, changes, None).await?;
     let mut baseline = lock(secondary);
     for (key, next) in synchronized {
         if let Some(next) = next {
