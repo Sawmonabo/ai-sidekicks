@@ -110,7 +110,9 @@ impl LivePricing {
         let Some(price_list) = self.price_list.port() else {
             return;
         };
-        price_list.mark_in_use(&[model_id.as_str()]).await;
+        if let Some(pricing_model) = rows.first().and_then(|row| row.key.pricing_model()) {
+            price_list.mark_in_use(&[pricing_model]).await;
+        }
         let table = price_list.table();
         let mut row_pricings = vec![RowPricing::Released; rows.len()];
         for key_requests in group_requests(&rows) {
@@ -293,6 +295,12 @@ impl LivePricing {
 }
 
 impl LiveUsageRow {
+    /// Applies a provider's price lookup name at completion, leaving the usage model intact.
+    pub fn set_pricing_model(&mut self, model: &FreeFormText<EVENT_FIELD_MAX_LEN>) {
+        self.key.pricing_model_id =
+            (self.key.model_id.as_ref() != Some(model)).then(|| model.clone());
+    }
+
     /// The row `recorded` wrote on `session_id` from `delta`, keyed by the delta's model, speed and
     /// region exactly as the stored token row keeps them, so a live key and a repriced one are one.
     pub fn new(recorded: &RecordedUsage, session_id: SessionId, delta: &MeteredUsageDelta) -> Self {
@@ -304,6 +312,7 @@ impl LiveUsageRow {
                 provider: delta.provider.clone(),
                 account_id: recorded.provider_account_id.clone(),
                 model_id: delta.request.model_id.clone(),
+                pricing_model_id: None,
                 speed: delta.request.speed.clone(),
                 processing_region: delta.request.processing_region.clone(),
             },

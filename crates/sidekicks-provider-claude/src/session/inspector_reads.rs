@@ -587,7 +587,13 @@ impl ClaudeInspectorReads {
     }
 
     /// A late init frame from a retired process cannot replace the current stores.
-    pub(crate) fn keep_memory_stores(&self, live: &LiveClaudeSession, stores: Vec<FilesystemPath>) {
+    pub(crate) fn keep_memory_stores(
+        &self,
+        live: &LiveClaudeSession,
+        mut stores: Vec<FilesystemPath>,
+    ) {
+        let rules = live.spawn_bound_legs.path_rules();
+        stores.retain(|path| rules.names_complete_location(path.as_str()));
         if let Some(kept) = lock(&self.sessions)
             .get_mut(&live.session_id)
             .filter(|kept| kept.belongs_to(live))

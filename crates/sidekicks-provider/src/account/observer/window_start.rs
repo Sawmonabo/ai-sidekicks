@@ -572,6 +572,7 @@ impl ObserverShared {
                     provider: account.provider.clone(),
                     account_id: provider_account_id.clone(),
                     model_id: spend.model_id.clone(),
+                    pricing_model_id: None,
                     speed: spend.speed.clone(),
                     processing_region: None,
                 },

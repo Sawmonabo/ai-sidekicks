@@ -28,7 +28,7 @@ pub(super) const PAGE: usize = 16;
 const TURN_READINGS: &str = "
     WITH readings AS (
         SELECT usage.rowid AS position, session_id, turn_id, account_id, run_id, subagent_id,
-               provider, model_id, speed, processing_region, billing_account_plan,
+               provider, model_id, speed, processing_region, pricing_model_id, billing_account_plan,
                cost_usd_micros, cost_source, is_held,
                lower(trim(COALESCE(billing_account_plan,'')))='ent26' AS native,
                COALESCE(billing_uses_plan, CASE
@@ -62,7 +62,8 @@ static CHARGE_SQL: LazyLock<String> = LazyLock::new(|| {
 static LIST_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{TURN_READINGS}
-         SELECT provider, account_id, model_id, speed, processing_region, position, turn_id
+         SELECT provider, account_id, model_id, speed, processing_region, pricing_model_id,
+                position, turn_id
            FROM readings WHERE position>?6 AND uses_plan=1 AND native=0
             AND cost_usd_micros IS NULL AND is_held=0
           ORDER BY position LIMIT 64"
@@ -252,9 +253,9 @@ impl Worker {
                                 ],
                                 |row| {
                                     Ok((
-                                        row.get::<_, i64>(5)?,
+                                        row.get::<_, i64>(6)?,
                                         UnpricedUsageKey::read(row)?,
-                                        text_column(row, 6, closed_word)?,
+                                        text_column(row, 7, closed_word)?,
                                     ))
                                 },
                             )?

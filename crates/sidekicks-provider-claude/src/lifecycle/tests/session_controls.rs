@@ -75,6 +75,7 @@ pub(super) fn opus_spend(
         model_costs: stated.map(|(input, output, cost_usd)| {
             vec![ClaudeModelCost {
                 model_id: model_id(),
+                pricing_model_id: None,
                 counts: counts(input, output),
                 web_search_requests: None,
                 cost_usd: Some(cost_usd),

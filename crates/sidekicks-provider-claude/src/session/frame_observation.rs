@@ -7,12 +7,12 @@
 //! start-up hook's start or end. The frame is untrusted, so it is read once into a struct naming
 //! only these members, each leniently: an absent or malformed one reads as absent, and every other
 //! member is skipped unread. A `result`'s cost per model is its `model_usage_since_last_result`,
-//! each model's counts and cost since the process's previous result; `modelUsage`, the process's
-//! running total, is never read.
+//! each model's counts and cost since the process's previous result. Only the pricing identity
+//! for that same model is read from `modelUsage`, whose totals can include earlier sessions.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::marker::PhantomData;
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -142,16 +142,25 @@ pub(crate) struct ClaudeStreamFrameRead {
     #[serde(default, deserialize_with = "read_lenient")]
     hook_event: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    model_usage_since_last_result: Option<ClaudeModelUsage>,
+    model_usage_since_last_result: Option<ClaudeModelUsage<ClaudeModelUsageEntry>>,
+    #[serde(rename = "modelUsage", default, deserialize_with = "read_lenient")]
+    model_usage: Option<ClaudeModelUsage<ClaudePricingIdentity>>,
 }
 
-// A `result`'s `model_usage_since_last_result`: each model's entry that reads as an object, in the
-// frame's order.
-struct ClaudeModelUsage(Vec<(String, ClaudeModelUsageEntry)>);
+// The entries of a model map that read as objects, in the frame's order.
+struct ClaudeModelUsage<T>(Vec<(String, T)>);
+
+#[derive(Deserialize)]
+struct ClaudePricingIdentity {
+    #[serde(rename = "canonicalModel", default, deserialize_with = "read_lenient")]
+    canonical_model: Option<String>,
+}
 
 // One model's entry: its counts, its cost and that cost's basis.
 #[derive(Deserialize)]
 struct ClaudeModelUsageEntry {
+    #[serde(rename = "canonicalModel", default, deserialize_with = "read_lenient")]
+    canonical_model: Option<String>,
     #[serde(rename = "inputTokens", default)]
     input_tokens: Option<Box<RawValue>>,
     #[serde(rename = "cacheReadInputTokens", default)]
@@ -164,8 +173,15 @@ struct ClaudeModelUsageEntry {
     web_search_requests: Option<Box<RawValue>>,
     #[serde(rename = "costUSD", default, deserialize_with = "read_lenient")]
     cost_usd: Option<f64>,
-    #[serde(rename = "costBasis", default, deserialize_with = "read_lenient")]
+    #[serde(rename = "costBasis", default, deserialize_with = "read_cost_basis")]
     cost_basis: Option<String>,
+}
+
+// Only omission means list pricing. A malformed basis cannot authorize a reported amount.
+fn read_cost_basis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(
+        String::read(deserializer)?.unwrap_or_else(|| "unknown".to_owned()),
+    ))
 }
 
 // A message as its frame carries it: an assistant message's id, model and usage so far, and the
@@ -296,14 +312,15 @@ lenient_object!(
     ClaudeTokenUsage,
     ClaudeCacheCreation,
     ClaudeServerToolUse,
-    ClaudeModelUsageEntry
+    ClaudeModelUsageEntry,
+    ClaudePricingIdentity
 );
 
 // Reads a `ClaudeModelUsage` from a JSON object and skips any other shape.
-struct ClaudeModelUsageVisitor;
+struct ClaudeModelUsageVisitor<T>(PhantomData<T>);
 
-impl<'de> Visitor<'de> for ClaudeModelUsageVisitor {
-    type Value = Option<ClaudeModelUsage>;
+impl<'de, T: Lenient> Visitor<'de> for ClaudeModelUsageVisitor<T> {
+    type Value = Option<ClaudeModelUsage<T>>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("any JSON value")
@@ -311,9 +328,7 @@ impl<'de> Visitor<'de> for ClaudeModelUsageVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = Vec::new();
-        while let Some((model, entry)) =
-            map.next_entry::<String, LenientElement<ClaudeModelUsageEntry>>()?
-        {
+        while let Some((model, entry)) = map.next_entry::<String, LenientElement<T>>()? {
             entries.extend(entry.0.map(|entry| (model, entry)));
         }
         Ok(Some(ClaudeModelUsage(entries)))
@@ -330,9 +345,9 @@ impl<'de> Visitor<'de> for ClaudeModelUsageVisitor {
     skip_other_shapes!(@seq);
 }
 
-impl Lenient for ClaudeModelUsage {
+impl<T: Lenient> Lenient for ClaudeModelUsage<T> {
     fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
-        deserializer.deserialize_any(ClaudeModelUsageVisitor)
+        deserializer.deserialize_any(ClaudeModelUsageVisitor(PhantomData))
     }
 }
 
@@ -538,7 +553,21 @@ impl ClaudeStreamFrameRead {
         let model_costs = is_claude_result_frame_kind(&frame_kind)
             .then_some(self.model_usage_since_last_result)
             .flatten()
-            .map(|usage| usage.0.into_iter().filter_map(read_model_cost).collect());
+            .map(|usage| {
+                let identities: HashMap<_, _> = self
+                    .model_usage
+                    .into_iter()
+                    .flat_map(|usage| usage.0)
+                    .filter_map(|(model, entry)| Some((model, entry.canonical_model?)))
+                    .collect();
+                usage
+                    .0
+                    .into_iter()
+                    .filter_map(|(model, entry)| {
+                        read_model_cost(&model, entry, identities.get(&model).map(String::as_str))
+                    })
+                    .collect()
+            });
         let result_input_uuid = is_claude_result_frame_kind(&frame_kind)
             .then(|| Uuid::parse_str(self.user_message_uuid.as_deref()?).ok())
             .flatten();
@@ -600,7 +629,6 @@ impl ClaudeStreamFrameRead {
                 .iter()
                 .flat_map(|paths| [paths.auto.clone(), paths.team.clone()])
                 .flatten()
-                .filter(|path| Path::new(path).is_absolute())
                 .filter_map(|path| FilesystemPath::new(path).ok())
                 .collect(),
         }
@@ -747,9 +775,21 @@ fn read_request_facts(model: Option<&str>, usage: &ClaudeTokenUsage) -> ClaudeMe
 
 // One model's counts and cost, at the model as the stream reads its messages' model, without the
 // larger-window mark; `None` for a model id that does not fit.
-fn read_model_cost((model, entry): (String, ClaudeModelUsageEntry)) -> Option<ClaudeModelCost> {
+fn read_model_cost(
+    model: &str,
+    entry: ClaudeModelUsageEntry,
+    canonical: Option<&str>,
+) -> Option<ClaudeModelCost> {
+    let pricing_model_id = entry
+        .canonical_model
+        .as_deref()
+        .into_iter()
+        .chain(canonical)
+        .filter(|id| !id.trim().is_empty())
+        .find_map(|id| FreeFormText::new(id.to_owned()).ok());
     Some(ClaudeModelCost {
-        model_id: FreeFormText::new(without_larger_window_mark(&model).to_owned()).ok()?,
+        model_id: FreeFormText::new(without_larger_window_mark(model).to_owned()).ok()?,
+        pricing_model_id,
         counts: UsageAxisCounts {
             input: read_count(entry.input_tokens.as_deref()),
             cached_input: read_count(entry.cache_read_input_tokens.as_deref()),

@@ -31,7 +31,7 @@ use crate::account::registry::StoredValueRefused;
 
 // Unknown sign-ins on provider turns stay pending until the original pricing rule is known.
 const SELECT_UNPRICED_KEYS_SQL: &str = "
-  SELECT DISTINCT provider, account_id, model_id, speed, processing_region
+  SELECT DISTINCT provider, account_id, model_id, speed, processing_region, pricing_model_id
     FROM provider_account_usage_turns
    WHERE cost_usd_micros IS NULL
      AND (billing_thread_id IS NULL OR billing_uses_plan=0 OR is_held=1)";
@@ -45,6 +45,7 @@ const UNPRICED_ROWS_SQL: &str = "
     FROM provider_account_usage_turns
    WHERE cost_usd_micros IS NULL AND provider = @provider AND account_id = @account_id
      AND model_id IS @model_id AND speed IS @speed AND processing_region IS @processing_region
+     AND pricing_model_id IS @pricing_model_id
      AND (is_held = 1 OR ((billing_thread_id IS NULL OR billing_uses_plan=0)
                           AND daemon_started_at IS NOT @daemon_started_at))";
 
@@ -54,6 +55,7 @@ const UNPRICED_ROWS_SQL: &str = "
 const MARK_HELD_SQL: &str = "
   UPDATE provider_account_usage_turns
      SET is_held = 1,
+         pricing_model_id = @pricing_model_id,
          billing_uses_plan = CASE
            WHEN billing_thread_id IS NOT NULL AND billing_turn_id IS NOT NULL
                 AND billing_uses_plan IS NULL THEN 1
@@ -95,7 +97,7 @@ static REQUEST_REST_SQL: LazyLock<String> = LazyLock::new(|| {
 type RequestFact = BoundedText<1, EVENT_FIELD_MAX_LEN>;
 
 /// What a price list prices a held row by: its account and the account's provider, and the
-/// request's model, speed and region as its token event carried them.
+/// request's model, speed, region and any distinct pricing identity reported at completion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UnpricedUsageKey {
     /// The account's provider.
@@ -104,6 +106,8 @@ pub struct UnpricedUsageKey {
     pub account_id: ProviderAccountId,
     /// The model the requests ran on, `None` where the provider named none.
     pub model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// A different model id the provider gave for the price lookup.
+    pub pricing_model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The speed tier, `None` for the standard rates.
     pub speed: Option<RequestFact>,
     /// The processing region, `None` for no region multiplier.
@@ -111,7 +115,15 @@ pub struct UnpricedUsageKey {
 }
 
 impl UnpricedUsageKey {
-    /// Reads the provider, account, model, speed and processing region from the first five columns.
+    /// The provider's exact price lookup name, defaulting to the reported model.
+    pub fn pricing_model(&self) -> Option<&str> {
+        self.pricing_model_id
+            .as_ref()
+            .or(self.model_id.as_ref())
+            .map(FreeFormText::as_str)
+    }
+
+    /// Reads the provider, account, model, speed, region and pricing model from six columns.
     pub fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             provider: text_column(row, 0, |text| {
@@ -121,6 +133,7 @@ impl UnpricedUsageKey {
                 ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
             })?,
             model_id: optional_text_column(row, 2, FreeFormText::new)?,
+            pricing_model_id: optional_text_column(row, 5, FreeFormText::new)?,
             speed: optional_text_column(row, 3, request_fact)?,
             processing_region: optional_text_column(row, 4, request_fact)?,
         })
@@ -194,10 +207,19 @@ pub(crate) fn read_unpriced_keys(
 /// The statement that marks the usage rows `row_ids` of a request its driver left unpriced held,
 /// so a page read takes them before the next start; a row already priced keeps its figure unmarked,
 /// and one its account's removal took is gone, so neither is refused.
-pub fn held_mark_statement(row_ids: &[FreeFormText<EVENT_FIELD_MAX_LEN>]) -> WriteStatement {
+pub fn held_mark_statement(
+    row_ids: &[FreeFormText<EVENT_FIELD_MAX_LEN>],
+    key: &UnpricedUsageKey,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(MARK_HELD_SQL),
-        bindings: StatementBindings::Named(vec![json_list_binding("@turn_ids", &row_ids)]),
+        bindings: StatementBindings::Named(vec![
+            json_list_binding("@turn_ids", &row_ids),
+            nullable_text_binding(
+                "@pricing_model_id",
+                key.pricing_model_id.as_ref().map(FreeFormText::as_str),
+            ),
+        ]),
         expected_row_count: None,
     }
 }
@@ -267,6 +289,10 @@ fn page_bindings(
         text_binding("@provider", key.provider.as_str()),
         text_binding("@account_id", key.account_id.as_str()),
         nullable_text_binding("@model_id", key.model_id.as_ref().map(FreeFormText::as_str)),
+        nullable_text_binding(
+            "@pricing_model_id",
+            key.pricing_model_id.as_ref().map(FreeFormText::as_str),
+        ),
         nullable_text_binding("@speed", key.speed.as_ref().map(BoundedText::as_str)),
         nullable_text_binding(
             "@processing_region",
@@ -463,6 +489,7 @@ mod tests {
             provider: first_provider(),
             account_id: ProviderAccountId::new("account-a".to_owned()).expect("an account id"),
             model_id: Some(FreeFormText::new(LEAD_MODEL.to_owned()).expect("a model id")),
+            pricing_model_id: None,
             speed: BoundedText::new("fast".to_owned()),
             processing_region: BoundedText::new("us".to_owned()),
         }

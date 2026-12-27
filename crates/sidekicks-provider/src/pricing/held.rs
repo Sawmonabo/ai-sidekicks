@@ -240,7 +240,7 @@ impl HeldRequestRepricing {
         let models: Vec<&str> = keys
             .iter()
             .filter(|key| self.pricers.contains_key(&key.provider))
-            .filter_map(|key| key.model_id.as_ref().map(FreeFormText::as_str))
+            .filter_map(UnpricedUsageKey::pricing_model)
             .collect();
         self.price_list.mark_in_use(&models).await;
         for key in keys {
@@ -284,9 +284,9 @@ impl HeldRequestRepricing {
         let models: HashSet<String> = lock(&self.held_keys)
             .price_held
             .iter()
-            .filter_map(|key| key.model_id.as_ref())
-            .filter(|model_id| table.row(model_id.as_str()).is_none())
-            .map(|model_id| model_id.as_str().to_owned())
+            .filter_map(UnpricedUsageKey::pricing_model)
+            .filter(|model_id| table.row(model_id).is_none())
+            .map(str::to_owned)
             .collect();
         for model_id in &models {
             self.price_list.report_missing(model_id);
@@ -351,8 +351,11 @@ impl HeldRequestRepricing {
 
     // Prices what of `key`'s rows its pricer can, and says where the key is left.
     async fn price_key(&self, key: &UnpricedUsageKey) -> KeyOutcome {
-        let (Some(model_id), Some(pricer)) = (&key.model_id, self.pricers.get(&key.provider))
-        else {
+        let (Some(model_id), Some(pricing_model), Some(pricer)) = (
+            &key.model_id,
+            key.pricing_model(),
+            self.pricers.get(&key.provider),
+        ) else {
             if lock(&self.held_keys).unpriceable.insert(key.clone()) {
                 tracing::info!(
                     provider = key.provider.as_str(),
@@ -363,7 +366,7 @@ impl HeldRequestRepricing {
             return KeyOutcome::Released;
         };
         // Already in use for a key the start read, so this reads the copy only for a new model.
-        self.price_list.mark_in_use(&[model_id.as_str()]).await;
+        self.price_list.mark_in_use(&[pricing_model]).await;
         let table = self.price_list.table();
         if !pricer.prices_key(&table, key) {
             return KeyOutcome::HeldForPrice;
@@ -579,7 +582,7 @@ impl RequestHeldListener for HeldRequestRepricing {
         let hand_off = tokio::spawn(async move {
             if !held.row_ids.is_empty() {
                 writer
-                    .write(vec![held_mark_statement(&held.row_ids)])
+                    .write(vec![held_mark_statement(&held.row_ids, &held.key)])
                     .await?;
             }
             lock(&held_keys).queued_keys.insert(held.key);
@@ -661,6 +664,7 @@ impl RequestHeldListener for HeldRequestRepricing {
                         provider: request.provider,
                         account_id: request.provider_account_id,
                         model_id: request.spend.model_id,
+                        pricing_model_id: None,
                         speed: request.spend.speed,
                         processing_region: request.processing_region,
                     });

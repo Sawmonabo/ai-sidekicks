@@ -38,7 +38,6 @@ use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::DESCRIPTOR;
 use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_catalog};
 use crate::compaction::bound::change_claude_compaction_bound;
-use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, record_unheard_claude_failure,
@@ -358,10 +357,6 @@ impl ClaudeDriver {
                 ClaudeCatalogRead::Models,
             )
             .await?;
-        self.exports
-            .pricing()
-            .mark_in_use(&[CLAUDE_CLASSIFIER_MODEL])
-            .await;
         let figures = self.figures.for_build(guest.as_deref(), None);
         resolve_claude_model_catalog(reading, &figures, &environment, provider_account_id)
     }

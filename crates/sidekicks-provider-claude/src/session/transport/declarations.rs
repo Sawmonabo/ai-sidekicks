@@ -41,9 +41,8 @@ pub(crate) struct ClaudeHandshakeDeclaration {
     /// The readings of the MCP servers `mcp_servers` lists, with the rows refused; `None` where
     /// the frame carries no list.
     pub(crate) mcp_servers: Option<McpServerStatusIngestResult>,
-    /// The folders of Claude Code's auto-memory and team-memory stores `memory_paths` names, each
-    /// kept where it is an absolute path a filesystem path carries, the auto-memory store first;
-    /// empty where the frame names none, as it does with auto memory off.
+    /// The folders in `memory_paths`, auto memory first. The inspector checks each path in the
+    /// process's filesystem before keeping it. Empty when auto memory is off.
     pub(crate) memory_stores: Vec<FilesystemPath>,
 }
 
@@ -145,13 +144,15 @@ pub(crate) struct ClaudeMessageRequestFacts {
 pub(crate) struct ClaudeModelCost {
     /// The model, without the larger-window mark.
     pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// The provider's exact price lookup name, when it supplied one.
+    pub(crate) pricing_model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The input, cached input, cache write and output, each absent where it is no whole count.
     pub(crate) counts: UsageAxisCounts,
     /// `webSearchRequests`, absent where it is no whole count.
     pub(crate) web_search_requests: Option<u64>,
     /// `costUSD`, the spend on the model in dollars, where it is a number.
     pub(crate) cost_usd: Option<f64>,
-    /// `costBasis`, as sent.
+    /// `costBasis`, absent for list pricing and unknown for a malformed value.
     pub(crate) cost_basis: Option<String>,
 }
 

@@ -7,8 +7,9 @@
 //!   when the whole request's input passes the row's threshold, the cache writes split by lifetime
 //!   and the web searches at the row's per-search rate.
 //! - **A result's rows.** At a lead `result` stating each model's usage and cost since the
-//!   process's previous result, a model whose entry reads `list` or `managed` with a cost takes
-//!   that cost, shared over the model's rows; any other stated model is priced from the price
+//!   process's previous result, a model with a list or managed cost takes that cost, shared
+//!   over the model's rows. An omitted basis means list. Other models use the provider's exact
+//!   pricing identity where given, falling back to their reported name for the price
 //!   list. A model the result leaves out, or every model where it states no figures, keeps its
 //!   rows for the next result that states them, since a call finishing after a result is stated on
 //!   the next; the rows still kept when the process ends are priced from the price list.
@@ -60,10 +61,6 @@ const SPEND_FIGURES: usize = 5;
 
 // The micro-dollars in a dollar, the unit `costUSD` is reported in.
 const MICRO_DOLLARS_PER_DOLLAR: f64 = 1_000_000.0;
-
-/// The model Claude Code's auto-mode classifier runs on by default, whose requests Claude Code
-/// bills where the server's own checks do not run.
-pub(crate) const CLAUDE_CLASSIFIER_MODEL: &str = "claude-sonnet-5";
 
 /// The region words a Claude message names that the price list's rows carry a multiplier for.
 const CLAUDE_REGION_WORDS: &[&str] = &["us"];
@@ -293,7 +290,7 @@ impl ClaudeResultPricing {
     /// last result, as one delta per model on `thread_id`: at the entry's model, a request of its
     /// own at the standard speed, in the kept rows' region. A figure the rows exceed is carried as
     /// the model's balance, which the model's next stated spend fills before any delta comes of it.
-    /// A `list` or `managed` figure with no tokens left to carry, on a model with no row kept since
+    /// A reported figure with no tokens left to carry, on a model with no row kept since
     /// the last result, is still spend: one delta of no tokens at its model, which takes it whole.
     pub(crate) fn take_unshown_spend(
         &mut self,
@@ -350,8 +347,8 @@ impl ClaudeResultPricing {
     }
 
     /// Takes the rows of each model `model_costs` states at a `result`, each model's cost since
-    /// the process's previous result: a model whose entry reads `list` or `managed` with a cost
-    /// takes that cost; any other takes none. A model the result leaves out keeps its rows for the
+    /// the process's previous result. Keep its pricing identity separate from the model its rows
+    /// report. A model the result leaves out keeps its rows for the
     /// result that states them, since a call that finishes after a result is stated on the next.
     /// A basis the driver does not know is logged once per process on `session_id` and
     /// `provider_account_id`.
@@ -375,6 +372,11 @@ impl ClaudeResultPricing {
                 .find(|model| model.model_id == entry.model_id)
             {
                 model.provider_figure_usd_micros = figure;
+                if let Some(pricing_model) = &entry.pricing_model_id {
+                    for row in &mut model.rows {
+                        row.set_pricing_model(pricing_model);
+                    }
+                }
             }
         }
         taken
@@ -385,8 +387,7 @@ impl ClaudeResultPricing {
         std::mem::take(&mut self.kept)
     }
 
-    // The provider's figure `entry` states, in micro-dollars: its cost where its basis is `list`
-    // or `managed`, else none.
+    // Unknown pricing is an estimate at another model's rates. Price it locally.
     fn provider_figure(
         &mut self,
         entry: &ClaudeModelCost,
@@ -433,11 +434,7 @@ impl RequestPricer for ClaudeRequestPricer {
     }
 
     fn prices_key(&self, table: &PriceTable, key: &UnpricedUsageKey) -> bool {
-        let Some(row) = key
-            .model_id
-            .as_ref()
-            .and_then(|model_id| table.row(model_id.as_str()))
-        else {
+        let Some(row) = key.pricing_model().and_then(|id| table.row(id)) else {
             return false;
         };
         let Some(speed) = ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)) else {
@@ -467,7 +464,7 @@ impl RequestPricer for ClaudeRequestPricer {
         _sign_in_kind: Option<ProviderAuthMode>,
     ) -> RequestPricing {
         let (Some(model_id), Some(speed)) = (
-            key.model_id.as_ref(),
+            key.pricing_model(),
             ClaudeSpeed::read(key.speed.as_ref().map(BoundedText::as_str)),
         ) else {
             return RequestPricing::HeldForPrice;
@@ -490,7 +487,7 @@ impl RequestPricer for ClaudeRequestPricer {
                 let counts = RowCounts::of(row);
                 let cache_write_extended = count(row.cache_write_extended_tokens);
                 RequestUsage {
-                    model_id: model_id.as_str(),
+                    model_id,
                     speed: speed.row_word(),
                     region: key.processing_region.as_ref().map(BoundedText::as_str),
                     region_words: CLAUDE_REGION_WORDS,
@@ -519,9 +516,9 @@ impl RequestPricer for ClaudeRequestPricer {
     }
 }
 
-// The figure `entry` states in micro-dollars where its basis is `list` or `managed`.
+// Claude Code defines an omitted basis as list pricing, including on older builds.
 fn stated_figure(entry: &ClaudeModelCost) -> Option<f64> {
-    let is_figure = matches!(entry.cost_basis.as_deref(), Some("list" | "managed"));
+    let is_figure = matches!(entry.cost_basis.as_deref(), None | Some("list" | "managed"));
     let cost_usd = entry.cost_usd.filter(|_| is_figure);
     cost_usd.map(|cost_usd| cost_usd * MICRO_DOLLARS_PER_DOLLAR)
 }

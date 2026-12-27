@@ -260,6 +260,7 @@ CREATE TABLE provider_account_usage_turns (
   billing_uses_plan     INTEGER CHECK (billing_uses_plan IN (0, 1)),
   total_tokens          INTEGER,
   -- What a later repricing reads of the turn's request, each NULL where the provider named none.
+  pricing_model_id  TEXT,     -- distinct price lookup id supplied on handoff to list pricing
   request_key       TEXT,     -- the provider's id of the request, shared by its rows
   speed             TEXT,     -- the request's speed tier, in the provider's word
   processing_region TEXT,     -- where the request was processed
@@ -301,7 +302,7 @@ CREATE INDEX idx_provider_account_usage_turns_session_time
 -- in turn order, with no sort.
 CREATE INDEX idx_provider_account_usage_turns_unpriced
   ON provider_account_usage_turns(cost_usd_micros, provider, account_id, model_id, speed,
-                                  processing_region, request_key, turn_id);
+                                  processing_region, pricing_model_id, request_key, turn_id);
 
 -- Each sighting of a request a provider sees more than once, kept apart from the usage rows, which
 -- a session's rebuild clears and writes again: a record is the sightings sharing a record id, the

@@ -398,6 +398,7 @@ fn late_key() -> UnpricedUsageKey {
         provider: provider("table-rule"),
         account_id: account("account-a"),
         model_id: Some(FreeFormText::new("late".to_owned()).expect("a model id")),
+        pricing_model_id: None,
         speed: None,
         processing_region: None,
     }

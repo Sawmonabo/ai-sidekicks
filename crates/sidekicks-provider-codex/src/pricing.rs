@@ -621,6 +621,7 @@ pub(crate) mod tests {
             provider: DESCRIPTOR.provider_id(),
             account_id: ProviderAccountId::new("account-a".to_owned()).expect("an account id"),
             model_id: Some(FreeFormText::new(model.to_owned()).expect("a model id")),
+            pricing_model_id: None,
             speed: fact(speed),
             processing_region: fact(region),
         };
