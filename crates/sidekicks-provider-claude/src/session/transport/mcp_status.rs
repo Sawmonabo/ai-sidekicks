@@ -16,7 +16,7 @@ use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read_server_address};
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolAnnotations};
-use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
+use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
 use crate::mcp::config::{HTTP_TYPE, STDIO_TYPE};
@@ -105,6 +105,8 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) command: Option<String>,
     /// A program's arguments.
     pub(crate) args: Option<Vec<String>>,
+    /// Whether the reported argument list can identify a specific program start.
+    pub(crate) complete_args: bool,
 }
 
 // The members of a row's `config` the read takes.
@@ -123,7 +125,7 @@ struct ClaudeMcpServerStatusConfigMembers {
     #[serde(default, deserialize_with = "read_lenient")]
     command: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    args: Option<LenientList<String>>,
+    args: Option<LenientList<LenientElement<String>>>,
 }
 
 /// An MCP server's status as an `mcp_status` row sends it.
@@ -257,7 +259,15 @@ impl Lenient for ClaudeMcpServerStatusConfig {
                 headers: members.headers,
                 has_headers_helper: members.headers_helper.is_some(),
                 command: members.command,
-                args: members.args.map(|args| args.0),
+                // Preserve lenient inventory reads. A dropped argument must
+                // never identify the start behind a connection error.
+                complete_args: members
+                    .args
+                    .as_ref()
+                    .is_some_and(|args| args.0.iter().all(|arg| arg.0.is_some())),
+                args: members
+                    .args
+                    .map(|args| args.0.into_iter().filter_map(|arg| arg.0).collect()),
             }),
         )
     }

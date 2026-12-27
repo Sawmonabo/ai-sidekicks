@@ -95,7 +95,7 @@ pub enum PartyRecord {
         /// Only a known agent command can use a verified native sandbox.
         agent_line: Option<[u8; 32]>,
         /// Whether a server handshake can wait for the initialization reply.
-        negotiation: bool,
+        negotiation: prefix::Negotiation,
         /// Optional bounded provider input facts, never a copy of stdin.
         proof: Option<prefix::HookInput>,
     },

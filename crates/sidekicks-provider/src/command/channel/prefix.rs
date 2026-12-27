@@ -30,6 +30,10 @@ use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::{PrefixCommand, StdioSandbox};
 use crate::process_identity::ProviderProcessIdentity;
 
+mod report;
+
+pub use report::{Negotiation, ProgramKey};
+
 /// The marker follows the party key through the restart. No provider is chosen by environment.
 pub(crate) const PROTECTED_PREFIX: &str = "--protected-prefix=";
 
@@ -127,7 +131,10 @@ pub enum Decision {
 
 /// The launch can receive hooks before initialization. Only a server waits for
 /// the acknowledged settings, and it must still have those settings at dispatch.
-pub struct Programs(watch::Sender<Settings>);
+pub struct Programs {
+    settings: watch::Sender<Settings>,
+    launches: report::Launches,
+}
 
 enum Settings {
     Starting,
@@ -153,7 +160,10 @@ impl Settings {
 
 impl Default for Programs {
     fn default() -> Self {
-        Self(watch::Sender::new(Settings::Starting))
+        Self {
+            settings: watch::Sender::new(Settings::Starting),
+            launches: report::Launches::default(),
+        }
     }
 }
 
@@ -161,7 +171,7 @@ impl Programs {
     /// A startup hook can block the initialization reply. No other event
     /// can use this interval to dispense with a catalog match.
     pub fn starting(&self) -> bool {
-        matches!(&*self.0.borrow(), Settings::Starting)
+        matches!(&*self.settings.borrow(), Settings::Starting)
     }
 
     /// Close the startup exception the instant the provider answers initialize.
@@ -170,7 +180,7 @@ impl Programs {
         endpoint: &CommandEndpoint,
         key: Option<Uuid>,
     ) -> io::Result<()> {
-        self.0.send_if_modified(|state| {
+        self.settings.send_if_modified(|state| {
             if !matches!(state, Settings::Starting) {
                 return false;
             }
@@ -180,7 +190,7 @@ impl Programs {
         if let Some(guest) = endpoint.guest() {
             let launch = key.ok_or(io::ErrorKind::NotConnected)?;
             if guest.advance(launch, 1).await.is_err() {
-                self.0.send_replace(Settings::Retired);
+                self.settings.send_replace(Settings::Retired);
                 guest.retire(launch).await?;
             }
         }
@@ -188,7 +198,7 @@ impl Programs {
     }
 
     fn authorize(&self, action: Action) -> io::Result<watch::Ref<'_, Settings>> {
-        let settings = self.0.borrow();
+        let settings = self.settings.borrow();
         let allowed = match action {
             Action::Server | Action::Native | Action::Hook => {
                 matches!(*settings, Settings::Ready { .. })
@@ -204,7 +214,7 @@ impl Programs {
 
     /// Publish once, after the launch settings are acknowledged.
     pub fn initialized(&self, sandbox: Option<StdioSandbox>) {
-        self.0.send_if_modified(|state| {
+        self.settings.send_if_modified(|state| {
             if !matches!(state, Settings::Pending) {
                 return false;
             }
@@ -256,7 +266,7 @@ impl ProgramChange {
     /// effective settings agree. A superseding read owns its own decision.
     pub fn unchanged(&self, current: &StdioSandbox) -> bool {
         let mut changed = false;
-        self.policy.programs().0.send_if_modified(|state| {
+        self.policy.programs().settings.send_if_modified(|state| {
             let Settings::Checking(previous, check) = state else {
                 return false;
             };
@@ -279,7 +289,10 @@ impl ProgramChange {
     /// Invalidate the exact launch before waiting on its protected parties.
     /// Fails if their retirement cannot be confirmed on the owning machine.
     pub async fn retire(self) -> io::Result<()> {
-        self.policy.programs().0.send_replace(Settings::Retired);
+        self.policy
+            .programs()
+            .settings
+            .send_replace(Settings::Retired);
         if let Some(channel) = self.endpoint.local() {
             return channel.retire_prefix(self.launch).await;
         }
@@ -726,7 +739,7 @@ impl CommandEndpoint {
     ) -> Option<ProgramChange> {
         let (launch, policy) = self.original_policy(pin, key)?;
         let mut check = 0;
-        let suspended = policy.programs().0.send_if_modified(|state| {
+        let suspended = policy.programs().settings.send_if_modified(|state| {
             check = state.revision() + 1;
             let (Settings::Ready {
                 sandbox: previous, ..
@@ -780,7 +793,7 @@ impl CommandEndpoint {
         proof: Provenance,
         hook: Option<HookInput>,
         native: Option<Permit>,
-        negotiation: bool,
+        negotiation: Negotiation,
     ) {
         let policy = self.policy(proof.launch);
         let has_note = native.is_some();
@@ -788,7 +801,7 @@ impl CommandEndpoint {
             launch: proof.launch,
             revision: policy
                 .as_ref()
-                .map_or(0, |owner| owner.programs().0.borrow().revision()),
+                .map_or(0, |owner| owner.programs().settings.borrow().revision()),
         });
         let choice = match &policy {
             None => Decision::Refuse,
@@ -805,15 +818,19 @@ impl CommandEndpoint {
             (Decision::StartupHook, Isolation::ProviderSocket) => Verdict::StartupHook,
             (Decision::Protect { provider, driver }, _) => {
                 let guest = self.guest().map(|guest| (&guest.spawner, &guest.place));
+                let attempt = policy.as_ref().and_then(|policy| {
+                    let launches = &policy.programs().launches;
+                    Some((launches, launches.begin(negotiation)?))
+                });
                 let wrapped = async {
                     let policy = policy.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-                    let mut settings = policy.programs().0.subscribe();
+                    let mut settings = policy.programs().settings.subscribe();
                     let sandbox = match &*settings
                         .wait_for(|state| {
                             // A startup hook can itself be holding up initialize.
                             // Unknown input must not create a dependency cycle.
                             match state {
-                                Settings::Starting => !negotiation,
+                                Settings::Starting => !negotiation.has_greeting,
                                 Settings::Pending | Settings::Checking(..) => false,
                                 _ => true,
                             }
@@ -838,8 +855,14 @@ impl CommandEndpoint {
                     }
                     Ok(plan)
                 };
-                match tokio::time::timeout(Duration::from_secs(35), wrapped).await {
-                    Ok(Ok((command, lease))) => {
+                let result = tokio::time::timeout(Duration::from_secs(35), wrapped)
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                if let Some((launches, key)) = attempt {
+                    launches.complete(key, result.as_ref().err().map(io::Error::kind));
+                }
+                match result {
+                    Ok((command, lease)) => {
                         hold = Some(lease);
                         Verdict::Protected(command)
                     }

@@ -15,7 +15,7 @@ use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
 use sidekicks_provider::command::channel::prefix::{
-    Decision, GuestLaunch, HookRead, Origin, PrefixPolicy, ProgramChange, Programs,
+    Decision, GuestLaunch, HookRead, Origin, PrefixPolicy, ProgramChange, ProgramKey, Programs,
 };
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
 use sidekicks_provider::command::channel::{CommandChannel, command_channel_root};
@@ -23,6 +23,7 @@ use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::command::wrapper::COMMAND_PROVIDER_VARIABLE;
 use sidekicks_provider::driver::command_sandbox::StepCommands;
+use sidekicks_provider::driver::mcp_server::status::sandbox_start_failure;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
@@ -36,6 +37,7 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeFlagSettings, ClaudeSandboxSend};
+use crate::session::transport::mcp_status::{ClaudeMcpServerStatus, ClaudeMcpStatusReply};
 
 type Distribution<'a> = Option<(&'a Spawner, &'a GuestHome)>;
 
@@ -472,6 +474,61 @@ impl ClaudeCommandChannel {
     pub(crate) fn hook_read(&self, process: &dyn ClaudeProcessChannel) -> Option<HookRead> {
         self.channel
             .hook_read(process.pinned_process(), process.guest_key())
+    }
+
+    /// A refused prefix and an ordinary crash both reach Claude Code as a
+    /// closed connection. Explain only an unambiguous refusal from this process.
+    pub(crate) fn explain_program_failures(
+        &self,
+        process: &dyn ClaudeProcessChannel,
+        reply: &mut ClaudeMcpStatusReply,
+    ) {
+        let Some(rows) = &mut reply.servers else {
+            return;
+        };
+        let failures = self
+            .channel
+            .program_failures(process.pinned_process(), process.guest_key());
+        if failures.is_empty() {
+            return;
+        }
+        let mut unique = HashMap::new();
+        for (index, row) in rows.0.iter().enumerate().filter(|(_, row)| row.is_stdio()) {
+            let Some((command, arguments)) = row
+                .config
+                .as_ref()
+                .filter(|config| config.complete_args)
+                .and_then(|config| config.command.as_deref().zip(config.args.as_ref()))
+            else {
+                // An unnamed launch could be another copy of any of these programs.
+                return;
+            };
+            let key = ProgramKey::for_argv(
+                std::iter::once(command).chain(arguments.iter().map(String::as_str)),
+            );
+            if let Some(&cause) = failures.get(&key) {
+                unique
+                    .entry(key)
+                    .and_modify(|found| *found = None)
+                    .or_insert(Some((index, cause)));
+            }
+        }
+        for (index, cause) in unique.into_values().flatten() {
+            let row = &mut rows.0[index];
+            if row.status != Some(ClaudeMcpServerStatus::Failed)
+                || row.error.as_deref() != Some("Connection closed")
+            {
+                continue;
+            }
+            row.error = Some(sandbox_start_failure(match cause {
+                io::ErrorKind::PermissionDenied => "Sandbox access wasn’t available",
+                io::ErrorKind::TimedOut => "Sandbox setup timed out",
+                io::ErrorKind::NotFound => "A required program or folder was missing",
+                io::ErrorKind::NotConnected => "The sandbox connection was unavailable",
+                io::ErrorKind::Unsupported => "Sandboxed launch isn’t available here",
+                _ => "Sandbox setup failed",
+            }));
+        }
     }
 
     /// Binds the channel to the pinned provider process and follows its records into

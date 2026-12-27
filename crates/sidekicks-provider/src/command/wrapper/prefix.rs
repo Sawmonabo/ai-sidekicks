@@ -12,7 +12,7 @@ use sidekicks_platforms::{POSIX_SHELL, exec_command, take_in_orphans};
 
 use super::{command_group, run_child, run_line, shell_line, without_party_secret};
 use crate::command::channel::party::{PartyLaunch, PartyStart};
-use crate::command::channel::prefix::{HookInput, Verdict};
+use crate::command::channel::prefix::{HookInput, Negotiation, Verdict};
 use crate::command::channel::{DaemonRequest, PartyRecord};
 use crate::driver::ProviderDescriptorLookup;
 use crate::driver::command_sandbox::stdio::apply_server_environment;
@@ -57,7 +57,7 @@ pub(super) fn run(
         .records
         .send(&PartyRecord::Prefix {
             proof,
-            negotiation,
+            negotiation: Negotiation::for_line(input.line(), negotiation),
             agent_line: agent
                 .as_ref()
                 .map(|line| *blake3::hash(line.as_bytes()).as_bytes()),

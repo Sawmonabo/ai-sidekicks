@@ -532,6 +532,9 @@ impl LiveClaudeSession {
         if let Some(rows) = &mut reply.servers {
             rows.0.retain(|row| !row.is_sdk());
         }
+        if let Some(channel) = &self.spawn_bound_legs.command_channel {
+            channel.explain_program_failures(self.channel.as_ref(), &mut reply);
+        }
         if let Some(mut read) = normalize_claude_mcp_status_reply(&reply) {
             self.update_mcp_routes(&reply, sink, &mut read).await;
             self.report_mcp_servers(&read, "mcp_status");
