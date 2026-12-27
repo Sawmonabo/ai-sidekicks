@@ -11,7 +11,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
-import { DeleteConfirm } from "./DeleteConfirm.js";
+import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 import { RetentionPeriod } from "./RetentionPeriod.js";
 import { useRetention } from "./hooks/useRetention.js";
 

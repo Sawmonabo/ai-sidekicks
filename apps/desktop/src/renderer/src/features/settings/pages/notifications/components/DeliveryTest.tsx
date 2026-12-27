@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { NOTIFICATION_CONTROLS } from "../controls.js";
 import { useState } from "react";
@@ -52,7 +53,11 @@ export function DeliveryTest(props: {
         >
           {control.label}
         </button>
-        <span role="status">{pending ? "Sending…" : status}</span>
+        <AnnouncedLine
+          element="span"
+          words={pending ? "Sending…" : (status ?? "")}
+          politeness="polite"
+        />
       </div>
       <p className="meridian-settings-page__aside">
         {outcomeWords(lastOutcome, channel, microsoft, locale, false)}

@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import type { ReactNode } from "react";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useOsNotificationPermission } from "../os/permission.js";
@@ -15,8 +16,11 @@ export function NotificationPermissionNotice({
   );
   const notice = deliveryFor(permission);
   return notice === undefined ? null : (
-    <p className="meridian-settings-page__aside">
-      {notice} The bell and the count inside the app keep working.
-    </p>
+    <AnnouncedLine
+      element="p"
+      className="meridian-settings-page__aside"
+      words={`${notice} The bell and the count inside the app keep working.`}
+      politeness="polite"
+    />
   );
 }

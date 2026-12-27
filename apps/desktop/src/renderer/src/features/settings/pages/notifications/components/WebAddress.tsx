@@ -1,6 +1,8 @@
 import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
-import { useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
+import { useRef, useState } from "react";
 import {
   MACHINE_SETTINGS_DEFAULTS,
   type WebAddressSettings,
@@ -32,7 +34,6 @@ export function WebAddress(props: {
     delivery.saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
   );
   const [secret, setSecret] = useState<string>();
-  const [confirming, setConfirming] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [notice, setNotice] = useState<string>();
   const [revision, setRevision] = useState(0);
@@ -40,7 +41,6 @@ export function WebAddress(props: {
     setSecret(signingSecret);
     setRevision((value) => value + 1);
     setNotice(undefined);
-    setConfirming(false);
     refresh();
   };
   async function rotate(): Promise<void> {
@@ -121,34 +121,12 @@ export function WebAddress(props: {
                 </button>
               </>
             )}
-            {confirming && (
-              <span>
-                Make a new secret? The receiver will reject messages until you give it the new one.
-              </span>
-            )}
-            <button
-              className="meridian-settings-page__action meridian-action-button"
-              type="button"
-              {...settingsControlAnchor(NOTIFICATION_CONTROLS.signingSecret)}
+            <Rotation
+              key={JSON.stringify([delivery.host, revision])}
               disabled={disabled || rotating}
-              onClick={() => {
-                if (confirming) void rotate();
-                else setConfirming(true);
-              }}
-            >
-              {NOTIFICATION_CONTROLS.signingSecret.label}
-            </button>
-            {confirming && (
-              <button
-                className="meridian-settings-page__action meridian-action-button"
-                type="button"
-                disabled={rotating}
-                onClick={() => setConfirming(false)}
-              >
-                Cancel
-              </button>
-            )}
-            <span role="status">{notice}</span>
+              rotate={() => void rotate()}
+            />
+            {notice && <AnnouncedLine element="span" words={notice} politeness="polite" />}
           </div>
           {secret !== undefined && (
             <p className="meridian-settings-page__aside">
@@ -167,5 +145,51 @@ export function WebAddress(props: {
         refresh={refresh}
       />
     </section>
+  );
+}
+
+// Leave the opener in place while the separate confirmation takes focus. A double click
+// at the original position can only press the opener again.
+function Rotation({
+  disabled,
+  rotate,
+}: {
+  readonly disabled: boolean;
+  readonly rotate: () => void;
+}): React.JSX.Element {
+  const opener = useRef<HTMLButtonElement>(null);
+  const [confirming, setConfirming] = useState(false);
+  const control = NOTIFICATION_CONTROLS.signingSecret;
+  const close = (): void => {
+    setConfirming(false);
+    opener.current?.focus();
+  };
+  return (
+    <>
+      <button
+        {...settingsControlAnchor(control)}
+        ref={opener}
+        className="meridian-settings-page__action meridian-action-button"
+        type="button"
+        disabled={disabled}
+        onKeyDown={(event) => {
+          if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+        }}
+        onClick={() => setConfirming((open) => !open)}
+      >
+        {control.label}
+      </button>
+      {confirming && (
+        <DeleteConfirm
+          words="Make a new secret? The receiver will reject messages until you give it the new one."
+          verb={control.label}
+          onCancel={close}
+          onConfirm={() => {
+            close();
+            if (!disabled) rotate();
+          }}
+        />
+      )}
+    </>
   );
 }

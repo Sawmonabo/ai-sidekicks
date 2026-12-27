@@ -1,3 +1,4 @@
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import type { SettingsControl } from "#renderer/features/settings/types.js";
 import { useRef, useState } from "react";
@@ -104,12 +105,13 @@ export function DeliverySecret(props: {
         </div>
       )}
       {refusal && (
-        <p
-          role="alert"
+        <AnnouncedLine
+          element="p"
+          politeness="assertive"
           className="meridian-settings-page__state meridian-settings-page__state--failed"
-        >
-          {refusalWords(refusal)}
-        </p>
+          words={refusalWords(refusal)}
+          attempt={refusal}
+        />
       )}
       <p className="meridian-settings-page__aside">{props.control.hint}</p>
     </div>

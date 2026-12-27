@@ -10,7 +10,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { eraseWarnings } from "#shared/daemon/erase.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
 import { useDataExport } from "./hooks/useDataExport.js";
-import { DeleteConfirm } from "./DeleteConfirm.js";
+import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 
 /** The service answers before shutdown. Show every exception until the app starts fresh. */
 export function EraseBlock(): ReactNode {

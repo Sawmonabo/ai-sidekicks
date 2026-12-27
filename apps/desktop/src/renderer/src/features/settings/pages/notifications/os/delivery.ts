@@ -5,7 +5,7 @@ export function deliveryFor(reading: OsNotificationPermissionReading): string | 
   if (reading.kind === "unread") return undefined;
   switch (reading.state) {
     case "denied":
-      return "The operating system is not allowing notifications from this app.";
+      return "Desktop notifications blocked · allow in system settings.";
     case "unsupported":
       return "This computer cannot show notifications outside the app.";
     case "granted":
