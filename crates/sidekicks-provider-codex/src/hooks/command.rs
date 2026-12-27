@@ -1,19 +1,22 @@
 //! Codex passes the lead's command rows to helpers. The private file fixes the command
-//! and its owner. Only Codex's event envelope selects the matching owner.
+//! and its owner. Codex's event selects the owner, with the child's rollout resolving
+//! the default name Codex also supplies for a child without a role.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentHooks;
-use sidekicks_platforms::{PathRules, shell_line_command};
+use sidekicks_platforms::{PathRules, real_path, shell_line_command};
 use sidekicks_provider::port::agent_hook::{AgentCommand, AgentCommandScope};
 use tokio::process::Command;
 
+use crate::session::helper_roles::DEFAULT_ROLE;
 use crate::shells::{CodexShellKind, read_codex_shells};
+use crate::telemetry::rollouts::file::read_helper_role;
 
 mod decision;
 
@@ -164,14 +167,21 @@ pub fn select_agent_command(
     match (commands, scope) {
         (Commands::Helpers(mut definitions), AgentCommandScope::Helpers) => {
             let blocks_failure = blocking_events(&definitions).contains(event);
-            Ok(role
-                .and_then(|name| definitions.remove(name))
-                .map(|hooks| AgentCommand::Handlers {
-                    hooks,
-                    shell: shell_command,
-                    classify: decision::classify,
-                    blocks_failure,
-                }))
+            let Some(hooks) = role.and_then(|name| definitions.remove(name)) else {
+                return Ok(None);
+            };
+            if role == Some(DEFAULT_ROLE)
+                && (!hooks.as_map().keys().any(|name| name.as_str() == event)
+                    || !uses_default_role(event, input)?)
+            {
+                return Ok(None);
+            }
+            Ok(Some(AgentCommand::Handlers {
+                hooks,
+                shell: shell_command,
+                classify: decision::classify,
+                blocks_failure,
+            }))
         }
         (
             Commands::Lead {
@@ -200,6 +210,45 @@ pub fn select_agent_command(
         }
         _ => Err(invalid()),
     }
+}
+
+// The private command runs on the provider's host, with the same selected home.
+// SubagentStop names the parent transcript first and the child's separately.
+fn uses_default_role(event: &str, input: &Map<String, Value>) -> io::Result<bool> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Codex couldn't confirm the Sidekick's role.",
+        )
+    };
+    let field = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(invalid)
+    };
+    let session = field("session_id")?;
+    let thread = field("agent_id")?;
+    field("turn_id")?;
+    if thread == session
+        || input
+            .get("thread_id")
+            .is_some_and(|id| id.as_str() != Some(thread))
+    {
+        return Err(invalid());
+    }
+    let path = field(if event == "SubagentStop" {
+        "agent_transcript_path"
+    } else {
+        "transcript_path"
+    })?;
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(invalid)?;
+    let role = read_helper_role(&real_path(&home)?, Path::new(path), session, thread)?;
+    Ok(role.as_deref() == Some(DEFAULT_ROLE))
 }
 
 // Resolve the shell on the machine running the hook, including inside a distribution.

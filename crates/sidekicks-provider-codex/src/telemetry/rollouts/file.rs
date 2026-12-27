@@ -11,19 +11,25 @@
 //! A turn that settled with no record names the file as one that cannot be read until the file
 //! yields a record, and the turn the file shows live is kept with its start. Only the payloads of
 //! the kinds read are parsed, a response item only once it begins as a search, and only a usage
-//! record that does not read is counted as refused.
+//! record that does not read is counted as refused. The private command runner also
+//! reads the opening metadata alone to resolve a helper's role.
 
 use std::collections::VecDeque;
+use std::io::{self, BufRead as _, BufReader, Read as _};
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_provider::bounded_queue::remember;
 use sidekicks_provider::pricing::receiver::records::RecordRefusal;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
+use super::fallback::open_thread_rollout;
 use crate::DESCRIPTOR;
+use crate::session::helper_roles::DEFAULT_ROLE;
 
 /// The record kind a completed response's usage is written under.
 const TOKEN_USAGE_RECORD_KIND: &str = "token_usage_record";
@@ -137,10 +143,74 @@ struct RolloutLine {
 #[derive(Deserialize)]
 struct SessionMetaPayload {
     id: Option<String>,
+    session_id: Option<String>,
     parent_thread_id: Option<String>,
     forked_from_id: Option<String>,
     thread_source: Option<String>,
     source: Option<Value>,
+    agent_role: Option<String>,
+    multi_agent_version: Option<String>,
+}
+
+impl SessionMetaPayload {
+    fn spawn(&self) -> Option<&Value> {
+        self.source.as_ref()?.get("subagent")?.get("thread_spawn")
+    }
+}
+
+/// Return the role applied to this child. Only the opening record belongs to
+/// the file for certain. A fork can include its parent's metadata after it.
+pub(crate) fn read_helper_role(
+    home: &Path,
+    transcript: &Path,
+    session: &str,
+    thread: &str,
+) -> io::Result<Option<String>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let file = open_thread_rollout(home, transcript, thread)?;
+    let mut line = Vec::new();
+    BufReader::new(file.take(MAX_MESSAGE_BYTES as u64 + 1)).read_until(b'\n', &mut line)?;
+    if !line.ends_with(b"\n") {
+        return Err(invalid());
+    }
+    let line: RolloutLine = serde_json::from_slice(&line).map_err(|_invalid_line| invalid())?;
+    if line.kind.as_deref() != Some("session_meta") {
+        return Err(invalid());
+    }
+    let meta: SessionMetaPayload = line
+        .payload
+        .as_deref()
+        .and_then(read_payload)
+        .ok_or_else(invalid)?;
+    if meta.id.as_deref() != Some(thread) || meta.session_id.as_deref() != Some(session) {
+        return Err(invalid());
+    }
+    // A hosted worker can share a session without having a ThreadSpawn role.
+    let Some(spawn) = meta.spawn() else {
+        return Ok(None);
+    };
+    let parent = spawn
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if meta.thread_source.as_deref() != Some("subagent")
+        || parent.is_empty()
+        || parent == thread
+        || meta.parent_thread_id.as_deref() != Some(parent)
+    {
+        return Err(invalid());
+    }
+    match (spawn.get("agent_role"), meta.agent_role.as_deref()) {
+        (Some(Value::String(role)), Some(saved)) if role == saved => Ok(meta.agent_role),
+        // V1 applies the default to an unnamed fresh child and records no role.
+        // An unnamed full fork inherits its parent without applying that role.
+        (Some(Value::Null), None) => {
+            let implicit =
+                meta.multi_agent_version.as_deref() == Some("v1") && meta.forked_from_id.is_none();
+            Ok(implicit.then(|| DEFAULT_ROLE.to_owned()))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -539,11 +609,8 @@ fn read_thread(meta: SessionMetaPayload) -> Option<CodexRolloutThread> {
     {
         return None;
     }
-    let spawn = meta
-        .source
-        .as_ref()
-        .and_then(|source| source.get("subagent"))
-        .and_then(|subagent| subagent.get("thread_spawn"));
+    let spawn = meta.spawn();
+    let is_spawned_helper = spawn.is_some();
     let spawned_from = spawn
         .and_then(|spawn| spawn.get("parent_thread_id"))
         .and_then(Value::as_str)
@@ -554,7 +621,7 @@ fn read_thread(meta: SessionMetaPayload) -> Option<CodexRolloutThread> {
             .parent_thread_id
             .or(spawned_from)
             .or(meta.forked_from_id),
-        is_spawned_helper: spawn.is_some(),
+        is_spawned_helper,
     })
 }
 

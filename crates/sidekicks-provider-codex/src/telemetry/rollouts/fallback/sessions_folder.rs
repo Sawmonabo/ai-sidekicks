@@ -1,13 +1,59 @@
 //! The rollout files a Codex home's sessions folder holds, by the day folders Codex writes them
 //! under, read for a launch's rollout fallback.
 
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sidekicks_platforms::{RegularFileOpen, file_facts_of, open_regular_file};
 use sidekicks_std::missing_entry::is_missing_entry;
+use uuid::Uuid;
 
 /// The folder of a Codex home its rollout files are written under, by day.
 pub(super) const SESSIONS_FOLDER: &str = "sessions";
+
+/// Open only the named thread's rollout in the selected home. A hook supplies the
+/// path, so check the native layout before opening any part of it through the home.
+pub(in crate::telemetry::rollouts) fn open_thread_rollout(
+    home: &Path,
+    path: &Path,
+    thread_id: &str,
+) -> io::Result<File> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let relative = path.strip_prefix(home).map_err(|_outside_home| invalid())?;
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let stem = name
+        .strip_prefix("rollout-")
+        .and_then(|name| name.strip_suffix(".jsonl"))
+        .ok_or_else(invalid)?;
+    let (stamp, ids) = stem.split_at_checked(19).ok_or_else(invalid)?;
+    let time = jiff::civil::DateTime::strptime("%Y-%m-%dT%H-%M-%S", stamp)
+        .map_err(|_invalid_time| invalid())?;
+    let ids = ids.strip_prefix('-').ok_or_else(invalid)?;
+    // Reverted threads append the new rollout ID after their stable thread ID.
+    let (thread, rollout) = ids.split_once('_').unwrap_or((ids, ids));
+    let valid_id = |id: &str| id.len() == 36 && Uuid::try_parse(id).is_ok();
+    if thread != thread_id || !valid_id(thread) || !valid_id(rollout) {
+        return Err(invalid());
+    }
+    let folder = relative.parent().ok_or_else(invalid)?;
+    if folder != Path::new("archived_sessions")
+        && folder != Path::new(SESSIONS_FOLDER).join(time.strftime("%Y/%m/%d").to_string())
+    {
+        return Err(invalid());
+    }
+    let RegularFileOpen::Opened(file) = open_regular_file(home, relative)? else {
+        return Err(invalid());
+    };
+    if file_facts_of(&file)?.link_count != 1 {
+        return Err(invalid());
+    }
+    Ok(file)
+}
 
 // The rollout files under `sessions` written in day folders from the day before `since_ms`'s,
 // in UTC, on, and modified since it, each with its size; a folder that cannot be read is logged
