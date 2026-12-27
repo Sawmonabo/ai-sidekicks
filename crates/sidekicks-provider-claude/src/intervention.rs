@@ -716,8 +716,11 @@ async fn stop_helper_command(
         Err(error) if error.unsupported_control() == Some(ClaudeControlSubtype::StopTask) => {
             return Err(error);
         }
-        Ok(_) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => HelperCommandStop::Ended,
-        Err(ClaudeSessionError::InputUnwritable(_)) if !current() => HelperCommandStop::Ended,
+        Ok(_) => HelperCommandStop::Ended,
+        Err(
+            ClaudeSessionError::ControlRequestRefused { .. }
+            | ClaudeSessionError::InputUnwritable(_),
+        ) if !current() => HelperCommandStop::Ended,
         Err(error) if stop_on_cut_write(&*live.channel, &error).await => {
             HelperCommandStop::ProcessStopped
         }
@@ -823,8 +826,8 @@ async fn protect_helpers(
     })))
 }
 
-/// A successful reply defaults to moved, as in Claude Code's SDK. A missing
-/// reply is unresolved. A cut write stops the process.
+/// Claude Code defaults the flag inside a successful response object to true.
+/// A missing object is unresolved. A cut write stops the process.
 pub(crate) async fn request_claude_background_task(
     channel: &dyn ClaudeProcessChannel,
     tool_use_id: &str,
@@ -843,10 +846,9 @@ pub(crate) async fn request_claude_background_task(
     if let Err(error) = &answer {
         stop_on_cut_write(channel, error).await;
     }
-    let Some(response) = answer?.response else {
-        return Ok(true);
-    };
-    read_object::<ClaudeBackgroundTasksReply>(response.get())
+    answer?
+        .response
+        .and_then(|response| read_object::<ClaudeBackgroundTasksReply>(response.get()))
         .map(|reply| reply.backgrounded.unwrap_or(true))
         .ok_or(ClaudeSessionError::Unanswered {
             subtype: ClaudeControlSubtype::BackgroundTasks,
