@@ -29,8 +29,8 @@ use crate::session::permissions::{
 };
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSandboxSend,
-    ClaudeSettingsReply, LOCAL_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE,
+    ClaudePermissionMode, ClaudeSandboxSend, ClaudeSettingsReply, LOCAL_SETTINGS_SOURCE,
+    PROJECT_SETTINGS_SOURCE,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
@@ -46,21 +46,6 @@ pub(crate) struct ClaudeStartingLevel {
     pub(crate) level: PermissionLevel,
     /// Plan where Claude Code itself would start planning, else Build.
     pub(crate) session_mode: SessionMode,
-}
-
-/// Why a live level move was refused or failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ClaudeLevelMoveError {
-    /// Claude Code cannot run the session at the level on its model or this system
-    /// (`session.permissionLevel.notOffered`); nothing was sent.
-    #[error(transparent)]
-    NotOffered(DomainError),
-    /// The checked session or the latest report changed before the move.
-    #[error(transparent)]
-    Changed(#[from] DriverError),
-    /// The rules could not be composed, or Claude Code refused or did not answer a request.
-    #[error(transparent)]
-    Permissions(#[from] ClaudePermissionsError),
 }
 
 /// Native Windows has no Claude Code command sandbox. A WSL session runs on Linux.
@@ -161,6 +146,17 @@ pub(crate) fn claude_permission_mode_for(level: Option<PermissionLevel>) -> Clau
     }
 }
 
+/// Plan temporarily takes precedence over the permission level's Build mode.
+pub(super) fn claude_permission_mode_for_session(
+    mode: SessionMode,
+    level: Option<PermissionLevel>,
+) -> ClaudePermissionMode {
+    match mode {
+        SessionMode::Plan => ClaudePermissionMode::Plan,
+        SessionMode::Build => claude_permission_mode_for(level),
+    }
+}
+
 /// The level and session mode a permission mode runs, the inverse of
 /// [`claude_permission_mode_for`]: `plan` runs no level of its own and plans.
 pub(crate) fn claude_level_of_mode(
@@ -246,11 +242,16 @@ impl LiveClaudeSession {
     }
 
     /// A different payer cannot borrow a running process's declaration of Auto.
-    pub(crate) async fn offers_reviewed(&self, account: &ProviderAccountId) -> bool {
-        self.permission_mode.current_login(account).await
+    pub(crate) async fn can_use_auto_declaration(&self, account: &ProviderAccountId) -> bool {
+        self.account.is_launched_on(account)
+            && self.permission_mode.current_login(account).await
             && !self.launch_held.requires_relaunch_before_next_turn()
             && self.account.read().as_ref() == Some(account)
-            && self.account.is_launched_on(account)
+    }
+
+    /// Applying Reviewed also requires the process's current model to support it.
+    pub(crate) async fn offers_reviewed(&self, account: &ProviderAccountId) -> bool {
+        self.can_use_auto_declaration(account).await
             && self
                 .initialize
                 .auto_mode_models
@@ -270,8 +271,7 @@ pub(crate) async fn move_claude_permission_level(
     live: &LiveClaudeSession,
     params: &UpdatePermissionLevelParams,
     session_rules: &[ProviderAskRule],
-    path_rules: PathRules,
-) -> Result<(), ClaudeLevelMoveError> {
+) -> Result<(), DriverError> {
     let posture = &params.execution_posture;
     let level = posture.permission_level();
     let session_mode = params
@@ -280,15 +280,8 @@ pub(crate) async fn move_claude_permission_level(
         .and_then(|check| check.report_mode(params.is_provider_reported))
         .unwrap_or_else(|| lock(&live.settings).session_mode);
     let launch_held = &live.launch_held;
-    let (permissions, grant) = compose_live_claude_permissions(
-        turn,
-        live,
-        posture.writable_roots(),
-        Some(level),
-        session_rules,
-        path_rules,
-    )
-    .await?;
+    let permissions =
+        compose_live_claude_permissions(turn, live, Some(posture), session_rules).await?;
     let sandbox = if level == PermissionLevel::Sandboxed {
         ClaudeSandboxSend::On(
             live.spawn_bound_legs
@@ -307,78 +300,37 @@ pub(crate) async fn move_claude_permission_level(
             .offers_reviewed(&live.admitted_provider_account_id())
             .await
     {
-        return Err(ClaudeLevelMoveError::NotOffered(
-            permission_level_not_offered(level),
-        ));
+        return Err(permission_level_not_offered(level).into());
     }
     live.verify_permission(params.check.as_ref()).await?;
-    let mut mode_before = None;
-    // A planning session stays in plan mode; the level's own mode returns when it builds again.
+    let mode = claude_permission_mode_for_session(session_mode, Some(level));
+    // Plan stays in effect unless the process has moved away from it.
     let reported_auto = live.permission_mode.newest_report() == Some(ClaudePermissionMode::Auto);
-    if !params.is_provider_reported
+    let mode_before = if !params.is_provider_reported
         && (session_mode == SessionMode::Build
             || reported_auto
             || live.permission_mode.running() != ClaudePermissionMode::Plan)
     {
-        let mode = if session_mode == SessionMode::Plan {
-            ClaudePermissionMode::Plan
-        } else {
-            claude_permission_mode_for(Some(level))
-        };
-        let running = live.permission_mode.running();
-        // Held until the reply, and past a send back, so the report the send causes is known as
-        // the daemon's own.
-        let mut send = live.permission_mode.begin_send(mode);
-        match send
-            .request(
-                &*live.channel,
-                reported_auto || running == ClaudePermissionMode::Auto,
-            )
+        let before = live
+            .move_permission_mode(mode, reported_auto)
             .await
-        {
-            Ok(true) => send.acknowledge(),
-            Ok(false) => {
-                settle_partial_move(live, Some(running), false).await;
-                return Err(ClaudeLevelMoveError::NotOffered(
-                    permission_level_not_offered(level),
-                ));
-            }
-            Err(error) => {
-                if may_have_applied(&error) {
-                    settle_partial_move(live, Some(running), false).await;
-                }
-                return Err(level_request_failure(error));
-            }
-        }
-        mode_before = Some(running);
-    }
-    let rules_sent = live
-        .channel
-        .send_control_request_if(
-            ClaudeControlRequest::ApplyFlagSettings {
-                settings: ClaudeFlagSettings {
-                    permissions: Some(permissions.clone()),
-                    sandbox: Some(sandbox),
-                    ..ClaudeFlagSettings::default()
-                },
-            },
-            grant,
-            None,
-        )
-        .await;
-    if let Err(error) = rules_sent {
-        settle_partial_move(live, mode_before, may_have_applied(&error)).await;
+            .map_err(level_request_failure)?
+            .ok_or_else(|| permission_level_not_offered(level))?;
+        Some(before)
+    } else {
+        None
+    };
+    if let Err(error) = permissions
+        .send(&ClaudeRulesChange::LevelMoved, Some(sandbox))
+        .await
+    {
+        let uncertain = matches!(error, ClaudeSessionError::Unanswered { .. });
+        settle_partial_move(live, mode_before, uncertain).await;
         return Err(level_request_failure(error));
     }
-    launch_held.record_owed(&permissions, Some(level), &ClaudeRulesChange::LevelMoved);
     if params.is_provider_reported {
         live.verify_permission(params.check.as_ref()).await?;
-        live.permission_mode
-            .adopt_report(if session_mode == SessionMode::Plan {
-                ClaudePermissionMode::Plan
-            } else {
-                claude_permission_mode_for(Some(level))
-            })?;
+        live.permission_mode.adopt_report(mode)?;
     }
     let mut settings = lock(&live.settings);
     settings.execution_posture = Some(posture.clone());
@@ -386,32 +338,15 @@ pub(crate) async fn move_claude_permission_level(
     Ok(())
 }
 
-// Whether a failed send may still have reached the process: one that went out unanswered.
-fn may_have_applied(error: &ClaudeSessionError) -> bool {
-    matches!(error, ClaudeSessionError::Unanswered { .. })
-}
-
-impl From<ClaudeLevelMoveError> for DriverError {
-    /// A level the session cannot run keeps its refusal, and a failed composition or send its own
-    /// answer.
-    fn from(error: ClaudeLevelMoveError) -> Self {
-        match error {
-            ClaudeLevelMoveError::Changed(error) => error,
-            ClaudeLevelMoveError::NotOffered(refusal) => Self::from(refusal),
-            ClaudeLevelMoveError::Permissions(error) => error.into(),
-        }
-    }
-}
-
 // Claude Code's own refusal of a level's request refuses the level as not offered, in its words;
 // any other failure is the request's.
-fn level_request_failure(error: ClaudeSessionError) -> ClaudeLevelMoveError {
+fn level_request_failure(error: ClaudeSessionError) -> DriverError {
     match error.into_refusal_as(
         RefusalCode::SessionPermissionLevelNotOffered,
         "Claude Code refused the permission level",
     ) {
-        Ok(refusal) => ClaudeLevelMoveError::NotOffered(refusal),
-        Err(error) => ClaudePermissionsError::from(error).into(),
+        Ok(refusal) => refusal.into(),
+        Err(error) => error.into(),
     }
 }
 

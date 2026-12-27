@@ -123,15 +123,7 @@ impl ClaudeDriver {
                     )
                     .await
                     .map_err(DriverError::Internal)?;
-                    move_claude_permission_level(
-                        &turn,
-                        &live,
-                        params,
-                        &session_rules,
-                        live.spawn_bound_legs.path_rules(),
-                    )
-                    .await
-                    .map_err(DriverError::from)
+                    move_claude_permission_level(&turn, &live, params, &session_rules).await
                 }
                 .await;
                 if moved.is_err() {
@@ -311,15 +303,9 @@ impl ClaudeDriver {
                 },
                 None => ClaudeRulesChange::RuleKept,
             };
-            resend_claude_permissions(
-                &turn,
-                &live,
-                &in_force,
-                &change,
-                live.spawn_bound_legs.path_rules(),
-            )
-            .await
-            .map_err(DriverError::from)
+            resend_claude_permissions(&turn, &live, &in_force, &change)
+                .await
+                .map_err(DriverError::from)
         }
         .await;
         if let Err(error) = &result {
@@ -402,31 +388,25 @@ impl ClaudeDriver {
         });
         // A live process read only the catalog of the account it launched on, which an in-place
         // switch has since left.
-        let live = live.filter(|live| {
-            listed_account
-                .as_ref()
-                .is_some_and(|account| live.account.is_launched_on(account))
-        });
-        let offered = if let Some(live) = live {
+        let launched = live
+            .as_ref()
+            .zip(listed_account.as_ref())
+            .filter(|(live, account)| live.account.is_launched_on(account));
+        let offered = if let Some((live, account)) = launched {
             let legs = &live.spawn_bound_legs;
             let mut offered = self
                 .figures
                 .for_build(legs.guest.as_deref(), None)
-                .held_levels(&live.admitted_provider_account_id())
+                .held_levels(account)
                 .unwrap_or_else(|| ClaudeOfferedLevels::unread(legs.guest.is_some()));
             if live.launch_held.holds_sandbox() {
                 offered.sandbox = SandboxReadiness::Ready;
             }
-            offered
-                .auto_mode_models
-                .clone_from(&live.initialize.auto_mode_models);
-            if !live
-                .permission_mode
-                .current_login(&live.admitted_provider_account_id())
-                .await
-                || live.launch_held.requires_relaunch_before_next_turn()
-                || live.account.read().as_ref() != listed_account.as_ref()
-            {
+            if live.can_use_auto_declaration(account).await {
+                offered
+                    .auto_mode_models
+                    .clone_from(&live.initialize.auto_mode_models);
+            } else {
                 offered.auto_mode_models.clear();
             }
             offered

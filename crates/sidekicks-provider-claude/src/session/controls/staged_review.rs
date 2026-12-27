@@ -102,15 +102,17 @@ impl ClaudeStagedOpening {
         {
             return Err(refused());
         }
-        if actual != Some(expected) {
-            let mut sent = self.permission.begin_send(expected);
-            if !sent
-                .request(channel, actual == Some(ClaudePermissionMode::Auto))
+        if actual != Some(expected)
+            && !self
+                .permission
+                .apply(
+                    channel,
+                    expected,
+                    actual == Some(ClaudePermissionMode::Auto),
+                )
                 .await?
-            {
-                return Err(refused());
-            }
-            sent.acknowledge();
+        {
+            return Err(refused());
         }
         if level == PermissionLevel::Sandboxed {
             confirm_started_sandbox(initialize.sandbox_enabled).map_err(DriverError::from)?;

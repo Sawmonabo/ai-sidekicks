@@ -489,7 +489,6 @@ impl ClaudeDriver {
                     session_rules: Arc::clone(&ports.session_rules),
                     repositories: Arc::clone(&ports.repositories),
                     home_folder: sources.home_folder.clone(),
-                    path_rules: PathRules::NATIVE,
                     waiting_changes: Arc::clone(&waiting_changes),
                 },
                 command_windows: Arc::clone(&command_windows),

@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use sidekicks_contracts::approval::RememberedRuleSense;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -39,7 +38,8 @@ use crate::session::rules::{
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionsDocument, ClaudeSettingsReply,
+    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionsDocument, ClaudeSandboxSend,
+    ClaudeSettingsReply,
 };
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePermissionsRequest, compose_claude_permissions};
@@ -174,15 +174,9 @@ impl ClaudeRunStart {
                 read_claude_session_rules(&self.restarts.ports.session_rules, live.session_id)
                     .await
                     .map_err(DriverError::Internal)?;
-            resend_claude_permissions(
-                turn,
-                live,
-                &in_force,
-                &ClaudeRulesChange::SettingsChanged,
-                live.spawn_bound_legs.path_rules(),
-            )
-            .await
-            .map_err(DriverError::from)
+            resend_claude_permissions(turn, live, &in_force, &ClaudeRulesChange::SettingsChanged)
+                .await
+                .map_err(DriverError::from)
         };
         if let Err(error) = resent.await {
             // A failed replacement may leave a previously granted memory folder writable.
@@ -242,31 +236,60 @@ impl ClaudeRunStart {
     }
 }
 
-/// The live session's whole permissions document at `level` with `writable_roots` and the rules
-/// in force, `session_rules`, from the legs its process was started with and the folders the
-/// person's own settings add as the process reports them now, which the session's record then
-/// shows. The caller holds the session's permission turn. Fails if the folders or the
-/// session's rules cannot be read.
-pub(crate) async fn compose_live_claude_permissions(
-    turn: &ClaudePermissionSendTurn,
-    live: &LiveClaudeSession,
-    writable_roots: &[FilesystemPath],
+/// Rules composed for one process and the memory grant that must still hold at write.
+pub(crate) struct LivePermissions<'a> {
+    live: &'a LiveClaudeSession,
     level: Option<PermissionLevel>,
+    permissions: ClaudePermissionsDocument,
+    grant: Option<ClaudeControlGuard>,
+}
+
+impl LivePermissions<'_> {
+    /// Record any owed relaunch only after Claude confirms the rules and sandbox together.
+    pub(crate) async fn send(
+        self,
+        change: &ClaudeRulesChange<'_>,
+        sandbox: Option<ClaudeSandboxSend>,
+    ) -> Result<(), ClaudeSessionError> {
+        self.live
+            .channel
+            .send_control_request_if(
+                ClaudeControlRequest::ApplyFlagSettings {
+                    settings: ClaudeFlagSettings {
+                        permissions: Some(self.permissions.clone()),
+                        sandbox,
+                        ..ClaudeFlagSettings::default()
+                    },
+                },
+                self.grant,
+                None,
+            )
+            .await?;
+        self.live
+            .launch_held
+            .record_owed(&self.permissions, self.level, change);
+        Ok(())
+    }
+}
+
+/// Read the current added folders and rules under the permission hold. Both path
+/// interpretation and command settings belong to the process accepting the update.
+pub(crate) async fn compose_live_claude_permissions<'a>(
+    turn: &ClaudePermissionSendTurn,
+    live: &'a LiveClaudeSession,
+    posture: Option<&ExecutionPosture>,
     session_rules: &[ProviderAskRule],
-    path_rules: PathRules,
-) -> Result<(ClaudePermissionsDocument, Option<ClaudeControlGuard>), ClaudePermissionsError> {
+) -> Result<LivePermissions<'a>, ClaudePermissionsError> {
     let legs = &live.spawn_bound_legs;
+    let level = posture.map(ExecutionPosture::permission_level);
+    let path_rules = legs.path_rules();
     let reply = turn
         .settings(live)
         .await
         .map_err(ClaudePermissionsError::AddedFolders)?;
     let added_folders = read_claude_added_folders(
         reply,
-        &ClaudeAddedFolderPlaces::of(
-            &legs.working_folders,
-            &legs.spawn_environment,
-            legs.path_rules(),
-        ),
+        &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment, path_rules),
     )
     .map_err(ClaudePermissionsError::AddedFolders)?;
     let grant = if level == Some(PermissionLevel::Sandboxed)
@@ -287,14 +310,19 @@ pub(crate) async fn compose_live_claude_permissions(
             background_work: &legs.background_work,
             added_folders: &added_folders,
         },
-        writable_roots,
+        posture.map_or_default(ExecutionPosture::writable_roots),
         level,
     )
     .map_err(ClaudePermissionsError::Compose)?;
     live.added_folder_reports
         .report(live.session_id, &added_folders)
         .await;
-    Ok((permissions, grant))
+    Ok(LivePermissions {
+        live,
+        level,
+        permissions,
+        grant,
+    })
 }
 
 /// Resends the live session's whole permissions document at the level it runs at, with the rules
@@ -306,35 +334,12 @@ pub(crate) async fn resend_claude_permissions(
     live: &LiveClaudeSession,
     session_rules: &[ProviderAskRule],
     change: &ClaudeRulesChange<'_>,
-    path_rules: PathRules,
 ) -> Result<(), ClaudePermissionsError> {
     let posture = lock(&live.settings).execution_posture.clone();
-    let writable_roots = posture
-        .as_ref()
-        .map_or_default(ExecutionPosture::writable_roots);
-    let level = posture.as_ref().map(ExecutionPosture::permission_level);
-    let (permissions, grant) = compose_live_claude_permissions(
-        turn,
-        live,
-        writable_roots,
-        level,
-        session_rules,
-        path_rules,
-    )
-    .await?;
-    live.channel
-        .send_control_request_if(
-            ClaudeControlRequest::ApplyFlagSettings {
-                settings: ClaudeFlagSettings {
-                    permissions: Some(permissions.clone()),
-                    ..ClaudeFlagSettings::default()
-                },
-            },
-            grant,
-            None,
-        )
+    compose_live_claude_permissions(turn, live, posture.as_ref(), session_rules)
+        .await?
+        .send(change, None)
         .await?;
-    live.launch_held.record_owed(&permissions, level, change);
     Ok(())
 }
 
@@ -347,7 +352,6 @@ pub(crate) async fn keep_claude_rule_in_flag_settings(
     live: &LiveClaudeSession,
     rule: &ProviderAskRule,
     session_rules: &[ProviderAskRule],
-    path_rules: PathRules,
 ) -> Result<(), ClaudePermissionsError> {
     let mut standing: Vec<ProviderAskRule> = session_rules
         .iter()
@@ -357,14 +361,7 @@ pub(crate) async fn keep_claude_rule_in_flag_settings(
         .cloned()
         .collect();
     standing.push(rule.clone());
-    resend_claude_permissions(
-        turn,
-        live,
-        &standing,
-        &ClaudeRulesChange::RuleKept,
-        path_rules,
-    )
-    .await
+    resend_claude_permissions(turn, live, &standing, &ClaudeRulesChange::RuleKept).await
 }
 
 /// Writes the project rule an answer made into the local settings of each of the project's

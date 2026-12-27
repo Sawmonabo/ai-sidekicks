@@ -94,8 +94,6 @@ pub(crate) struct ClaudeAnswerRules {
     pub(crate) repositories: Arc<PortRegistration<Arc<dyn RepositoryReader>>>,
     /// The home folder of the place the sessions run in.
     pub(crate) home_folder: PathBuf,
-    /// How that place spells and compares paths.
-    pub(crate) path_rules: PathRules,
     /// The changes each session's process has not taken, which a kept rule can end.
     pub(crate) waiting_changes: Arc<ClaudeWaitingChanges>,
 }
@@ -368,12 +366,7 @@ impl ClaudeAnswerRules {
         let standing = read_claude_session_rules(&self.session_rules, live.session_id)
             .await
             .map_err(ClaudeAnswerRuleError::SessionRulesUnreadable)?;
-        let path_rules = if live.spawn_bound_legs.guest.is_some() {
-            PathRules::Posix
-        } else {
-            self.path_rules
-        };
-        keep_claude_rule_in_flag_settings(&turn, live, rule, &standing, path_rules).await?;
+        keep_claude_rule_in_flag_settings(&turn, live, rule, &standing).await?;
         drop(turn);
         self.waiting_changes.report(live).await;
         Ok(())

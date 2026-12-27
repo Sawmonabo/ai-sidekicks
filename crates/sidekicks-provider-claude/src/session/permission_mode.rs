@@ -27,7 +27,7 @@ use tokio::sync::watch;
 
 use crate::DESCRIPTOR;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
-use crate::session::permission_level::{claude_level_of_mode, claude_permission_mode_for};
+use crate::session::permission_level::{claude_level_of_mode, claude_permission_mode_for_session};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudePermissionMode};
@@ -37,7 +37,7 @@ use crate::session::transport::inbound::ClaudeControlAnswer;
 /// a payload can acknowledge ordinary changes, but cannot confirm entering or leaving Auto.
 /// Returns the verified reply, or no confirmation if the reported mode conflicts.
 /// Fails when the request fails.
-pub(crate) async fn set_permission_mode(
+async fn set_permission_mode(
     channel: &dyn ClaudeProcessChannel,
     mode: ClaudePermissionMode,
     may_be_auto: bool,
@@ -64,6 +64,36 @@ pub(crate) async fn set_permission_mode(
 }
 
 impl LiveClaudeSession {
+    /// Return the prior mode on confirmation, or no mode on a conflicting answer.
+    /// Keep the original send in flight through any rollback so its report cannot
+    /// be mistaken for a change initiated in Claude Code.
+    pub(super) async fn move_permission_mode(
+        &self,
+        mode: ClaudePermissionMode,
+        reported_auto: bool,
+    ) -> Result<Option<ClaudePermissionMode>, ClaudeSessionError> {
+        let mut send = self.permission_mode.begin_send(mode);
+        let before = self.permission_mode.running();
+        let applied = send
+            .request(
+                &*self.channel,
+                reported_auto || before == ClaudePermissionMode::Auto,
+            )
+            .await;
+        if matches!(
+            applied,
+            Ok(false) | Err(ClaudeSessionError::Unanswered { .. })
+        ) {
+            settle_partial_move(self, Some(before), false).await;
+        }
+        if applied? {
+            send.acknowledge();
+            Ok(Some(before))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Moves the session between Build and Plan from its next turn: Plan is Claude Code's `plan`
     /// mode and Build its level's own mode, stored once Claude Code takes it. A move that follows
     /// a mode Claude Code reported running sends nothing and takes that mode as the one the
@@ -78,10 +108,7 @@ impl LiveClaudeSession {
             .execution_posture
             .as_ref()
             .map(ExecutionPosture::permission_level);
-        let permission_mode = match mode {
-            SessionMode::Plan => ClaudePermissionMode::Plan,
-            SessionMode::Build => claude_permission_mode_for(level),
-        };
+        let permission_mode = claude_permission_mode_for_session(mode, level);
         if permission_mode == ClaudePermissionMode::Auto
             && (!self
                 .offers_reviewed(&self.admitted_provider_account_id())
@@ -99,26 +126,15 @@ impl LiveClaudeSession {
             lock(&self.settings).session_mode = mode;
             return Ok(());
         }
-        // Held until the reply, so the report the send causes is known as the daemon's own.
-        let mut send = self.permission_mode.begin_send(permission_mode);
-        let auto = permission_mode == ClaudePermissionMode::Auto;
-        let before = self.permission_mode.running();
-        let applied = send
-            .request(&*self.channel, before == ClaudePermissionMode::Auto)
-            .await;
-        if matches!(
-            applied,
-            Ok(false) | Err(ClaudeSessionError::Unanswered { .. })
-        ) {
-            settle_partial_move(self, Some(before), false).await;
-        }
-        match applied {
-            Ok(true) => {}
+        match self.move_permission_mode(permission_mode, false).await {
+            Ok(Some(_)) => {}
             Err(error) if error.unsupported_control().is_some() => return Err(error.into()),
-            Ok(false) | Err(ClaudeSessionError::ControlRequestRefused { .. }) if auto => {
+            Ok(None) | Err(ClaudeSessionError::ControlRequestRefused { .. })
+                if permission_mode == ClaudePermissionMode::Auto =>
+            {
                 return Err(permission_level_not_offered(PermissionLevel::Reviewed).into());
             }
-            Ok(false) => {
+            Ok(None) => {
                 return Err(DomainError::new(
                     "Claude Code could not apply this permission mode.",
                     RefusalCode::SessionModeNotOffered,
@@ -137,7 +153,6 @@ impl LiveClaudeSession {
                 );
             }
         }
-        send.acknowledge();
         lock(&self.settings).session_mode = mode;
         Ok(())
     }
@@ -145,7 +160,7 @@ impl LiveClaudeSession {
 
 /// Confirm a safe rollback of a partial permission move. An uncertain mode or
 /// rules reply blocks the next turn until relaunch.
-pub(crate) async fn settle_partial_move(
+pub(super) async fn settle_partial_move(
     live: &LiveClaudeSession,
     mode_before: Option<ClaudePermissionMode>,
     are_rules_unsettled: bool,
@@ -154,25 +169,18 @@ pub(crate) async fn settle_partial_move(
         None => true,
         // Restoration of Auto needs a fresh capability decision.
         Some(ClaudePermissionMode::Auto) => false,
-        Some(mode) => {
-            let mut send = live.permission_mode.begin_send(mode);
-            match send.request(&*live.channel, true).await {
-                Ok(false) => false,
-                Ok(true) => {
-                    send.acknowledge();
-                    true
-                }
-                Err(error) => {
-                    record_unheard_claude_failure(
-                        DriverDiagnosticKind::ProcessReportFailed,
-                        live.session_id,
-                        "the permission mode's send back after a failed change",
-                        &error,
-                    );
-                    false
-                }
+        Some(mode) => match live.permission_mode.apply(&*live.channel, mode, true).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "the permission mode's send back after a failed change",
+                    &error,
+                );
+                false
             }
-        }
+        },
     };
     if are_rules_unsettled || !is_mode_back {
         live.launch_held.require_relaunch_before_next_turn();
@@ -263,6 +271,22 @@ impl ClaudePermissionModeRecord {
                 .read_credential_generation(account.clone())
                 .await
                 .is_ok_and(|generation| generation == login.generation)
+    }
+
+    /// Apply a launch or restoration mode. A rejected or unanswered send leaves
+    /// the caller responsible for abandoning the launch or requiring a relaunch.
+    pub(super) async fn apply(
+        &self,
+        channel: &dyn ClaudeProcessChannel,
+        mode: ClaudePermissionMode,
+        may_be_auto: bool,
+    ) -> Result<bool, ClaudeSessionError> {
+        let mut send = self.begin_send(mode);
+        let applied = send.request(channel, may_be_auto).await?;
+        if applied {
+            send.acknowledge();
+        }
+        Ok(applied)
     }
 
     /// Counts a `set_permission_mode` to `mode` in flight until the guard settles: acknowledged,
@@ -400,22 +424,15 @@ impl ClaudePermissionModeRecord {
     pub(crate) fn reported_level(&self) -> Option<(Option<PermissionLevel>, SessionMode)> {
         let sends = lock(&self.sends);
         if sends.owes_ask {
-            return Some((
-                Some(PermissionLevel::Ask),
-                if sends.running == ClaudePermissionMode::Plan {
-                    SessionMode::Plan
-                } else {
-                    SessionMode::Build
-                },
-            ));
+            let (_, mode) = claude_level_of_mode(sends.running);
+            return Some((Some(PermissionLevel::Ask), mode));
         }
         let reported = self.newest_report()?;
         if reported == sends.running || sends.in_flight.contains_key(&reported) {
             return None;
         }
         drop(sends);
-        let (level, session_mode) = claude_level_of_mode(reported);
-        Some((level, session_mode))
+        Some(claude_level_of_mode(reported))
     }
 
     // Settles one send of `mode`, which becomes the mode the process runs when acknowledged. A
@@ -489,7 +506,7 @@ pub(crate) async fn follow_claude_reported_levels(
 impl ClaudePermissionModeSend<'_> {
     /// Verify this send's reply and retain its place among status reports.
     /// A refused or unanswered request leaves the send held through recovery.
-    pub(crate) async fn request(
+    async fn request(
         &mut self,
         channel: &dyn ClaudeProcessChannel,
         may_be_auto: bool,

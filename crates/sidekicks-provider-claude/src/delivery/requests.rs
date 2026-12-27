@@ -293,11 +293,8 @@ impl ClaudeInboundRequests {
                         };
                     }
                 }
-                let composed = compose_claude_ask_answer(
-                    ask,
-                    &answer,
-                    self.dependencies.answer_rules.path_rules,
-                )?;
+                let composed =
+                    compose_claude_ask_answer(ask, &answer, live.spawn_bound_legs.path_rules())?;
                 let id = ask.tool_use_id.as_deref();
                 let process = live.process_identity;
                 if matches!(answer, ProviderPermissionAnswer::Refuse { .. }) {

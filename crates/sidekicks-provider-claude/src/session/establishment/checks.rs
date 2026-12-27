@@ -75,17 +75,13 @@ impl ClaudeSessionEstablishment {
             let expected = permission_mode.running();
             if let Some(actual) = started.initialize.current_permission_mode
                 && actual != expected
-            {
-                let mut send = permission_mode.begin_send(expected);
-                if !send
-                    .request(channel, actual == ClaudePermissionMode::Auto)
+                && !permission_mode
+                    .apply(channel, expected, actual == ClaudePermissionMode::Auto)
                     .await?
-                {
-                    return Err(ClaudeEstablishmentError::LevelNotOffered(
-                        permission_level_not_offered(level),
-                    ));
-                }
-                send.acknowledge();
+            {
+                return Err(ClaudeEstablishmentError::LevelNotOffered(
+                    permission_level_not_offered(level),
+                ));
             }
             if level == PermissionLevel::Reviewed {
                 let available = started.initialize.auto_mode_models.contains(&legs.model)
@@ -93,12 +89,11 @@ impl ClaudeSessionEstablishment {
                 let runs_reviewed = if permission_mode.running() == ClaudePermissionMode::Plan {
                     available
                 } else if available {
-                    let mut send = permission_mode.begin_send(ClaudePermissionMode::Auto);
-                    match send.request(channel, false).await {
-                        Ok(true) => {
-                            send.acknowledge();
-                            true
-                        }
+                    match permission_mode
+                        .apply(channel, ClaudePermissionMode::Auto, false)
+                        .await
+                    {
+                        Ok(true) => true,
                         Err(error) if error.unsupported_control().is_some() => {
                             return Err(error.into());
                         }
@@ -109,15 +104,14 @@ impl ClaudeSessionEstablishment {
                     false
                 };
                 if !runs_reviewed {
-                    if permission_mode.running() != ClaudePermissionMode::Plan {
-                        let ask = ClaudePermissionMode::AcceptEdits;
-                        let mut send = permission_mode.begin_send(ask);
-                        if !send.request(channel, available).await? {
-                            return Err(ClaudeEstablishmentError::LevelNotOffered(
-                                permission_level_not_offered(PermissionLevel::Ask),
-                            ));
-                        }
-                        send.acknowledge();
+                    if permission_mode.running() != ClaudePermissionMode::Plan
+                        && !permission_mode
+                            .apply(channel, ClaudePermissionMode::AcceptEdits, available)
+                            .await?
+                    {
+                        return Err(ClaudeEstablishmentError::LevelNotOffered(
+                            permission_level_not_offered(PermissionLevel::Ask),
+                        ));
                     }
                     legs.execution_posture =
                         Some(compose_execution_posture(PermissionLevel::Ask, None));
