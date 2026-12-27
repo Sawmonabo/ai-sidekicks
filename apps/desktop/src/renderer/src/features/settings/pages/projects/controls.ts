@@ -1,5 +1,5 @@
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
-import type { ProjectListState } from "#renderer/store/projects/list.js";
+import { lastProjectListing, type ProjectListState } from "#renderer/store/projects/list.js";
 import type { SettingsControl } from "../../types.js";
 
 /** The controls inside an attached project's disclosure. */
@@ -37,9 +37,7 @@ export const PROJECT_CONTROLS: Readonly<
 /** Projects and search use the same attachments and section order. */
 export function settingsProjectRows(state: ProjectListState) {
   const entries =
-    state.status === "served"
-      ? state.projects.filter((project) => project.repoMountId !== null)
-      : [];
+    lastProjectListing(state)?.filter((project) => project.repoMountId !== null) ?? [];
   return {
     entries,
     active: entries.filter((project) => project.state === "active"),
@@ -101,6 +99,7 @@ export function projectControlList(
   state: ProjectListState,
   canOpenEditor: boolean,
 ): readonly SettingsControl[] {
+  if (state.status !== "served") return [];
   const { active, archived } = settingsProjectRows(state);
   return [...active, ...archived].flatMap((project) => {
     const row = projectControls(project);

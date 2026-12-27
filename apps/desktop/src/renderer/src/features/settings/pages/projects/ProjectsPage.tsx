@@ -1,6 +1,8 @@
+import { projectLists } from "#renderer/store/projects/list.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import "./ProjectsPage.css";
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
@@ -26,6 +28,14 @@ function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
   const { settings } = preferences;
   const { projects, sessionDirectory } = useSettingsProjects(bridge);
   const { entries, active, archived } = settingsProjectRows(projects.state);
+  // A fresh bridge can already have a list with the same project ids. Its
+  // controls must not inherit drafts or pending edits from the previous one.
+  const [visit, setVisit] = useState({ bridge, revision: 0 });
+  if (visit.bridge !== bridge) setVisit({ bridge, revision: visit.revision + 1 });
+  const isCurrent = (): boolean =>
+    projects.state.status === "served" &&
+    projects.state.isCurrent?.() !== false &&
+    projectLists.stateOf(projectListFeedFor(bridge)) === projects.state;
   const { state: editors, readAgain } = useEditorList(bridge, clock);
   const projectOpen = useReadScope(bridge, "project-open");
   const editorId =
@@ -41,6 +51,7 @@ function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
   };
   const row = {
     bridge,
+    isCurrent,
     sessionDirectory,
     projects: entries,
     settings: preferences.snapshot.reading?.settings,
@@ -129,14 +140,14 @@ function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
           </p>
         ) : null}
         {active.map((project) => (
-          <ProjectRow {...row} key={project.projectId} project={project} />
+          <ProjectRow {...row} key={`${visit.revision}/${project.projectId}`} project={project} />
         ))}
       </section>
       {archived.length === 0 ? null : (
         <section className="meridian-settings-page__block">
           <h3 className="meridian-settings-page__section-head">Archived</h3>
           {archived.map((project) => (
-            <ProjectRow {...row} key={project.projectId} project={project} />
+            <ProjectRow {...row} key={`${visit.revision}/${project.projectId}`} project={project} />
           ))}
         </section>
       )}

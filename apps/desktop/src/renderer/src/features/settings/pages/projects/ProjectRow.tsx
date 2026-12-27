@@ -41,7 +41,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const row = projectControls(project);
   if (row.kind === "removed") {
     return (
-      <div className="meridian-settings-projects__line">
+      <div inert={!props.isCurrent()} className="meridian-settings-projects__line">
         <WireFigure value={name} />
         <WireFigure value={`${row.distro} is no longer on this computer.`} />
         <ProjectRemoval
@@ -93,7 +93,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   );
   if (isArchived) {
     return (
-      <div className="meridian-settings-projects__line">
+      <div inert={!props.isCurrent()} className="meridian-settings-projects__line">
         {summary}
         {archiveAction}
       </div>
@@ -105,8 +105,16 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
         {summary}
       </Collapsible.Trigger>
       <Collapsible.Panel hiddenUntilFound>
-        <div className="meridian-settings-page__block meridian-settings-projects__details">
-          <WorktreeSetup bridge={bridge} project={project} controls={row.controls} />
+        <div
+          inert={!props.isCurrent()}
+          className="meridian-settings-page__block meridian-settings-projects__details"
+        >
+          <WorktreeSetup
+            isCurrent={props.isCurrent}
+            bridge={bridge}
+            project={project}
+            controls={row.controls}
+          />
           {settings === undefined ? null : (
             <Overrides {...props} settings={settings} controls={row.controls} />
           )}
@@ -149,6 +157,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
 }
 
 interface ProjectRowProps {
+  readonly isCurrent: () => boolean;
   readonly bridge: PlatformBridge;
   readonly project: ProjectListEntry;
   readonly projects: readonly ProjectListEntry[];

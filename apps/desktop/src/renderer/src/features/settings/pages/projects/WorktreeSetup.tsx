@@ -13,26 +13,27 @@ import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 /** Only Save writes the draft, so an arriving project list cannot overwrite an unfinished edit. */
 export function WorktreeSetup(props: {
   readonly controls: ActiveProjectControls;
+  readonly isCurrent: () => boolean;
   readonly bridge: PlatformBridge;
   readonly project: ProjectListEntry;
 }): ReactNode {
   const { setup: control, files, commands, timeout } = props.controls;
   const { setup, projectId } = props.project;
   const { submit, pending, refusal, clear } = useRowEdit();
-  const [draft, setDraft] = useState<ProjectSetup>();
-  const current = draft ?? setup;
+  const [draft, setDraft] = useState<{ original: ProjectSetup; edit: ProjectSetup }>();
+  const current = draft?.edit ?? setup;
+  if (draft && sameSetup(draft.edit, setup)) setDraft(undefined);
+  const changed = draft !== undefined;
+  const conflict = changed && !sameSetup(draft.original, setup);
   const change = (next: ProjectSetup): void => {
     clear();
     setDraft(
-      next.timeLimitSeconds === setup.timeLimitSeconds &&
-        JSON.stringify(next.filesToCopy) === JSON.stringify(setup.filesToCopy) &&
-        JSON.stringify(next.commands) === JSON.stringify(setup.commands)
-        ? undefined
-        : next,
+      sameSetup(next, setup) ? undefined : { original: draft?.original ?? setup, edit: next },
     );
   };
   const canSave =
-    draft !== undefined &&
+    changed &&
+    props.isCurrent() &&
     !pending &&
     (current.timeLimitSeconds === undefined ||
       (current.timeLimitSeconds > 0 && Number.isInteger(current.timeLimitSeconds)));
@@ -77,9 +78,9 @@ export function WorktreeSetup(props: {
         />
         seconds
       </label>
-      {draft === undefined ? null : (
+      {!changed ? null : (
         <span className="meridian-settings-page__aside">
-          Unsaved changes. Nothing is written until Save is pressed.
+          {conflict ? "Setup changed elsewhere · Revert to load it" : "Unsaved changes"}
         </span>
       )}
       <div className="meridian-settings-page__actions">
@@ -87,19 +88,20 @@ export function WorktreeSetup(props: {
           type="button"
           className="meridian-action-button meridian-settings-page__action"
           disabled={!canSave}
-          onClick={() =>
+          onClick={() => {
+            if (!canSave || !props.isCurrent()) return;
             submit(
               () => callDaemon(props.bridge, "project.setup.update", { projectId, setup: current }),
               () => setDraft(undefined),
-            )
-          }
+            );
+          }}
         >
-          Save
+          {conflict ? "Replace setup" : "Save"}
         </button>
         <button
           type="button"
           className="meridian-clickable-word"
-          disabled={pending || draft === undefined}
+          disabled={pending || !changed}
           onClick={() => {
             clear();
             setDraft(undefined);
@@ -112,6 +114,14 @@ export function WorktreeSetup(props: {
         <InlineRefusal code={refusal.code} detail={refusal.detail} isQuiet attempt={refusal} />
       )}
     </section>
+  );
+}
+
+function sameSetup(left: ProjectSetup, right: ProjectSetup): boolean {
+  return (
+    left.timeLimitSeconds === right.timeLimitSeconds &&
+    JSON.stringify(left.filesToCopy) === JSON.stringify(right.filesToCopy) &&
+    JSON.stringify(left.commands) === JSON.stringify(right.commands)
   );
 }
 
