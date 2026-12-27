@@ -22,6 +22,7 @@ use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoError, UndoService
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
+use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::provider_switch::ProviderSwitches;
 
@@ -42,11 +43,24 @@ pub(crate) struct RunRecovery {
 
 impl RunRecovery {
     /// Resume only a committed authorization, before the queue releases later work.
-    pub(crate) async fn recover_files(&self, stop: &tokio_util::sync::CancellationToken) {
+    pub(crate) async fn recover_files(&self, stop: &CancellationToken) {
+        self.settle_restores(stop, true).await;
+        let service = self.clone();
+        let stop = stop.clone();
+        self.undo.follow_interrupted(stop.clone(), move || {
+            let service = service.clone();
+            let stop = stop.clone();
+            async move { service.settle_restores(&stop, false).await }
+        });
+    }
+
+    async fn settle_restores(&self, stop: &CancellationToken, startup: bool) {
         let grants = match self.undo.pending_restores().await {
             Ok(grants) => grants,
             Err(error) => {
-                tracing::warn!(%error, "could not read interrupted restores");
+                if !self.undo.defer_interrupted(&error) || startup {
+                    tracing::warn!(%error, "could not read interrupted restores");
+                }
                 return;
             }
         };
@@ -67,14 +81,25 @@ impl RunRecovery {
                         continue;
                     }
                     Err(error) => {
-                        tracing::warn!(%session, %error, "could not verify the recovery answer");
+                        // The transparent Database wrapper forwards SQLite's own source.
+                        let cause: &(dyn Error + 'static) =
+                            if let RecoveryDecisionError::Database(source) = &error {
+                                source
+                            } else {
+                                &error
+                            };
+                        if !self.undo.defer_interrupted(cause) || startup {
+                            tracing::warn!(%session, %error, "could not verify the recovery answer");
+                        }
                         continue;
                     }
                 }
             } else {
                 None
             };
-            if let Err(error) = self.undo.recover_files(&grant, &self.files).await {
+            if let Err(error) = self.undo.recover_files(&grant, &self.files).await
+                && (!self.undo.defer_interrupted(&error) || startup)
+            {
                 tracing::warn!(%session, %error, "could not finish the interrupted restore");
             }
         }

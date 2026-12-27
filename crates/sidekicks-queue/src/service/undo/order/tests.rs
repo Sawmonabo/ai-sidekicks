@@ -111,6 +111,7 @@ struct RecordingSteps {
     visible_stops: UndoStopSet,
     grown: Option<SessionRestoreStops>,
     recorded: Option<RecordedCut>,
+    recorded_files: Option<FilesPutBack>,
     is_live: Mutex<bool>,
     released_resends: Mutex<Vec<Option<SessionRestoreResend>>>,
 }
@@ -217,11 +218,11 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
 ) {
     let is_files_recorded = recorded_files.is_some();
     let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.recorded_files = recorded_files;
     steps.recorded = Some(RecordedCut {
         checkpoint: reach_at_point(steps.run_id).checkpoint,
         draft: vec![edited()],
         resend: Some(edited()),
-        files: recorded_files,
         cursor_result: Some(Ok(())),
         is_lead_turn_started_since,
     });
@@ -365,6 +366,7 @@ impl RecordingSteps {
             visible_stops: UndoStopSet::default(),
             grown: None,
             recorded: None,
+            recorded_files: None,
             is_live: Mutex::new(false),
             released_resends: Mutex::new(Vec::new()),
         }
@@ -619,8 +621,7 @@ impl UndoSteps for RecordingSteps {
 
     fn record_files(
         &self,
-        _session_id: SessionId,
-        _undo_key: ClientUuid,
+        _identity: RestoreIdentity,
         files: FilesPutBack,
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         self.take(Step::RecordFiles);
@@ -657,7 +658,7 @@ impl UndoFiles for RecordingFiles<'_> {
     ) -> BoxFuture<'a, Result<Option<super::recovery::ResumedFiles>, super::UndoError>> {
         async move {
             let Some(cut) = cut else { return Ok(None) };
-            let result = cut.files.clone().unwrap_or_else(|| {
+            let result = self.steps.recorded_files.clone().unwrap_or_else(|| {
                 self.steps.take(Step::PutBack);
                 self.steps.take(Step::RecordFiles);
                 FilesPutBack::Restored(file_outcome())

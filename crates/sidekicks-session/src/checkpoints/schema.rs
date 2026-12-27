@@ -373,7 +373,6 @@ CREATE TABLE session_restore_cuts (
   draft                   TEXT NOT NULL,        -- JSON: the pressed message and its group
   resend                  TEXT,                 -- JSON: the message the undo resends
   cursor_result           TEXT,                 -- positive fence or refusal for the edited send
-  files_outcome           TEXT,                 -- JSON: what the files' put-back did, once it ended
   cut_sequence            INTEGER NOT NULL,     -- the session's last log sequence at the cut
   created_at              TEXT NOT NULL,
   PRIMARY KEY (session_id, client_idempotency_key)

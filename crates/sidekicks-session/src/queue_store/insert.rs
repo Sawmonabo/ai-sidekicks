@@ -50,7 +50,7 @@ fn insertion(resend: bool) -> String {
                    AND pending.accepted IS NOT NULL AND pending.outcome IS NULL
                    AND pending.files_plan IS NOT NULL AND pending.files_sequence IS NOT NULL
                    AND cut.resend = kept.resend AND cut.cursor_result = '{confirmed}'
-                   AND json_extract(cut.files_outcome, '$.restored.skipped') = '[]'
+                   AND json_extract(pending.files_result, '$.restored.skipped') = '[]'
                    AND sessions.state = '{active}' AND NOT ({}))",
                 *SUPERSEDED
             ),
@@ -127,11 +127,11 @@ fn insert(item: &NewQueueItem, sql: &'static str) -> WriteStatement {
 
 impl NewQueueItem {
     /// Reserve the first waiting position and move held sends together with the insertion.
-    /// The caller keeps the admission guard and both statements in one transaction.
+    /// A displaced Send now keeps its receipt but cannot reclaim its old priority.
     pub fn resend_statements(&self) -> (WriteStatement, WriteStatement) {
         let shift = WriteStatement {
             sql: Cow::Owned(format!(
-                "UPDATE queue_items SET position = position + 1, updated_at = @now
+                "UPDATE queue_items SET position = position + 1, send_now_id = NULL, updated_at = @now
                  WHERE session_id = @session AND {} AND state = @queued AND id <> @id",
                 *DELIVERY_TARGET_SQL,
             )),

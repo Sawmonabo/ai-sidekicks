@@ -2,6 +2,7 @@
 //! No new provider cut or stop is authorized by a saved plan.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -28,11 +29,13 @@ use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::restores::{
     AcceptedRestore, RestoreIdentity, RestoreReceipt, recoverable_restores,
 };
-use sidekicks_std::retry::waits::RETRY_WAITS;
+use sidekicks_std::retry::waits::{RETRY_WAITS, retry_wait};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{WriteError, sqlite_error_code};
 use sidekicks_store::events::session::appender::SessionEventDraft;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use super::outcome::{queue_refusal, reason_of, restore_outcome};
 use super::{UndoError, UndoService, UndoSteps, live_turn};
@@ -92,6 +95,71 @@ impl FileProgress for SaveProgress<'_> {
 }
 
 impl UndoService {
+    /// Wake the grant reader after a temporary storage outage. Only the database
+    /// can supply an accepted identity. A permission or integrity failure
+    /// cannot be retried this way. Returns whether a retry was requested.
+    pub fn defer_interrupted(&self, error: &(dyn Error + 'static)) -> bool {
+        use rusqlite::ErrorCode;
+        if database_busy(error)
+            || matches!(
+                sqlite_error_code(error),
+                Some(ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen)
+            )
+        {
+            self.interrupted.notify_one();
+            return true;
+        }
+        false
+    }
+
+    /// Follow storage only when an accepted restore could not settle. A later commit
+    /// may signal recovery. On an otherwise idle daemon the timer also covers a person
+    /// freeing disk space. The daemon reuses its startup grant and question checks.
+    pub fn follow_interrupted<Work>(
+        self: &Arc<Self>,
+        stop: CancellationToken,
+        mut recover: impl FnMut() -> Work + Send + 'static,
+    ) where
+        Work: Future<Output = ()> + Send + 'static,
+    {
+        let service = Arc::clone(self);
+        let mut commits = self.queue.writer.follow_commits();
+        self.queue.releases.spawn(async move {
+            let mut failures = 0usize;
+            loop {
+                // If no failure was reported during the last pass, go dormant.
+                if service.interrupted.notified().now_or_never().is_none() {
+                    failures = 0;
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = service.interrupted.notified() => {}
+                    }
+                }
+                // Ignore the previous pass's own writes. Even a busy database cannot
+                // drive another recovery faster than the bounded backoff.
+                commits.mark_unchanged();
+                let delay = retry_wait(failures);
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = sleep(delay) => {}
+                }
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    changed = commits.changed() => if changed.is_err() { return; },
+                    () = sleep(delay) => {}
+                }
+                if stop.is_cancelled()
+                    || service.queue.writer.is_ended()
+                    || service.queue.releases.is_closed()
+                {
+                    return;
+                }
+                recover().await;
+                failures = failures.saturating_add(1);
+            }
+        });
+    }
+
     /// Resolve a lost reply after any current restore has released the session.
     /// A read cannot acquire a new grant, mutate a draft or resume file work.
     pub async fn receipt(
@@ -142,7 +210,6 @@ impl UndoService {
         identity: &RestoreIdentity,
         point: &Checkpoint,
         plan: &mut PreparedFiles,
-        files_only: bool,
     ) -> Result<FilesPutBack, QueueError> {
         if self.queue.releases.is_closed() {
             return Err(QueueError::Stopped);
@@ -176,14 +243,6 @@ impl UndoService {
                 }
             }
         };
-        if files_only
-            && let Err(error) = self
-                .queue
-                .save_restore(identity.record_files(&result))
-                .await
-        {
-            tracing::warn!(session_id = %identity.session_id, %error, "saving the file result with the final receipt");
-        }
         Ok(result)
     }
 
@@ -233,7 +292,7 @@ impl UndoService {
         // Already verified paths are never revisited. A user could have changed
         // one during the interruption, so do not start an edit against them.
         let had_completed = pending.plan.has_completed();
-        let prior = cut.and_then(|saved| saved.files.clone()).or(pending.result);
+        let prior = pending.result;
         let mut confirmed = true;
         // A completed path list cannot prove the checkout passed final verification.
         // A saved aggregate is authoritative unless a retry can still improve it.
@@ -257,13 +316,9 @@ impl UndoService {
             }
         } else {
             let result = self
-                .apply_files(files, identity, point, &mut pending.plan, files_only)
+                .apply_files(files, identity, point, &mut pending.plan)
                 .await?;
-            if !files_only
-                && let Err(error) = self
-                    .record_files(session, key.clone(), result.clone())
-                    .await
-            {
+            if let Err(error) = self.record_files(identity.clone(), result.clone()).await {
                 tracing::warn!(%session, %error, "saving the file result with the final receipt");
                 confirmed = false;
             }
@@ -313,7 +368,7 @@ impl RunQueue {
             else {
                 return Err(error);
             };
-            tokio::time::sleep(wait).await;
+            sleep(wait).await;
         }
     }
 
@@ -360,7 +415,7 @@ impl RunQueue {
             let Some(wait) = waits.next().filter(|_| database_busy(&error)) else {
                 return Err(error);
             };
-            tokio::time::sleep(wait).await;
+            sleep(wait).await;
         }
     }
 

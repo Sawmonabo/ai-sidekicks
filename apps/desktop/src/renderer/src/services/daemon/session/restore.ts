@@ -23,7 +23,12 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { answerLost, callDaemon, type DaemonReply } from "../reply.js";
 
-import type { RestorePoint, RestoreQuestion, RestoreReading } from "#renderer/lib/restore.js";
+import {
+  undoFailureWords,
+  type RestorePoint,
+  type RestoreQuestion,
+  type RestoreReading,
+} from "#renderer/lib/restore.js";
 
 /** Holds consent and the exact retry key. The service saves draft returns with the undo. */
 export class SessionRestore {
@@ -240,7 +245,13 @@ export class SessionRestore {
       });
       return;
     }
-    // The durable completion owns even a total failure. Keep an unclaimed edit open without
+    // Before a cut, the recovery question stays open and has no completion event.
+    // Show the cause there so another press can review the current preview.
+    if (question.recovery && result.restored === "nothing") {
+      this.#publish({ ...reading, phase: "failed", failure: undoFailureWords(result.failures) });
+      return;
+    }
+    // Ordinary restores have a durable completion. Keep an unclaimed edit open without
     // duplicating the same failure beside the action or replaying the earlier submission.
     if (result.restored === "nothing" && reading.edit && !leftEdit) {
       this.#publish({ ...reading, phase: "editing" });

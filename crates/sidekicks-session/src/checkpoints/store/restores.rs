@@ -284,7 +284,7 @@ pub struct PendingFiles {
     pub checkpoint: Checkpoint,
     /// The frozen sources and per-path verification state.
     pub plan: PreparedFiles,
-    /// A files-only attempt's prior report. Conversation cuts retain their report alongside the cut.
+    /// The report for the latest durable path states, if verification completed.
     pub result: Option<FilesPutBack>,
     /// A newer turn or another restore can own these paths now.
     pub superseded: bool,
@@ -364,15 +364,20 @@ impl RestoreIdentity {
     }
 
     /// Keep a prepared replacement or verified result under the original authorization.
+    /// A report from before this write cannot certify the new progress, even if
+    /// this was the final path and a restart finds no more work to publish.
     pub fn save_files(
         &self,
         plan: &PreparedFiles,
         index: usize,
     ) -> Result<WriteStatement, serde_json::Error> {
         let mut write = self.pending_write(format!(
-            "UPDATE session_restores AS pending SET files_plan = json_replace(files_plan, @path, json(@entry))
+            "UPDATE session_restores AS pending SET files_result = NULL,
+                files_plan = json_replace(files_plan, @path, json(@entry))
               WHERE {PENDING} AND json_type(files_plan, @path) IS NOT NULL
-              AND (json_type(@entry, '$.Pending[1]') IS NOT 'object' OR NOT ({}))", *SUPERSEDED));
+              AND (json_type(@entry, '$.Pending[1]') IS NOT 'object' OR NOT ({}))",
+            *SUPERSEDED
+        ));
         if let StatementBindings::Named(bindings) = &mut write.bindings {
             bindings.push(text_binding("@path", &format!("$.batch.paths[{index}]")));
             bindings.push(text_binding("@entry", &plan.path_json(index)?));
@@ -380,7 +385,7 @@ impl RestoreIdentity {
         Ok(write)
     }
 
-    /// Save the latest files-only result before the queue releases the lead.
+    /// Save the latest verified aggregate before the queue releases the lead.
     pub fn record_files(&self, files: &FilesPutBack) -> WriteStatement {
         let mut write = self.pending_write(format!(
             "UPDATE session_restores SET files_result = @result WHERE {PENDING} AND files_plan IS NOT NULL"));

@@ -130,7 +130,7 @@ impl UndoFiles for RestoreFiles<'_> {
             };
             let apply = async move {
                 self.service
-                    .apply_files(self.files, identity, point, &mut plan, files_only)
+                    .apply_files(self.files, identity, point, &mut plan)
                     .await
             }
             .boxed();
@@ -256,6 +256,9 @@ impl UndoService {
                     UndoSource::Control(recovery.as_mut()),
                 )
                 .await
+                .inspect_err(|error| {
+                    service.defer_interrupted(error);
+                })
             })
             .await?
     }

@@ -21,9 +21,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::checkpoints::resends::{
     is_resend_returned, read_staged_resend, stage_resend_statement, unstage_resend_statement,
 };
-use sidekicks_session::checkpoints::restore_cuts::{
-    FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement,
-};
+use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut, read_recorded_cut};
 use sidekicks_session::checkpoints::snapshot_name;
 use sidekicks_session::checkpoints::store::restores::{RestoreIdentity, RestoreReceipt};
 use sidekicks_session::interventions::service::InterventionError;
@@ -148,8 +146,7 @@ pub(super) trait UndoSteps: Sync {
 
     fn record_files(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         files: FilesPutBack,
     ) -> BoxFuture<'_, Result<(), QueueError>>;
 
@@ -536,13 +533,12 @@ impl UndoSteps for UndoService {
 
     fn record_files(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         files: FilesPutBack,
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         async move {
             self.queue
-                .save_restore(record_files_statement(session_id, &undo_key, &files))
+                .save_restore(identity.record_files(&files))
                 .await?;
             Ok(())
         }

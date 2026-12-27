@@ -26,6 +26,7 @@ use sidekicks_session::queue_store::CurrentLeadRun;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::retry::waits::RETRY_WAITS;
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use super::{ConversationCut, ConversationCutError, ProviderCut};
@@ -187,6 +188,8 @@ pub struct UndoService {
     stops: UndoStops,
     // One undo of a session at a time, so a second one reads its point and its key after the first.
     undos: KeyedLock<SessionId>,
+    // Only a storage interruption wakes the daemon to revisit accepted grants.
+    interrupted: Notify,
 }
 
 // Only a live control can authorize new stops and a provider cut. A saved
@@ -246,6 +249,7 @@ impl UndoService {
             interventions,
             stops,
             undos: KeyedLock::new(),
+            interrupted: Notify::new(),
         }
     }
 }
@@ -796,11 +800,9 @@ async fn held_after_stops<Steps: UndoSteps>(
         (Some(apply), _) => Some(apply.await?),
         (None, _) => None,
     };
-    if matches!(conversation, Some(Ok(_)))
+    if *committed
         && let Some(files) = &put_back
-        && let Err(error) = steps
-            .record_files(session_id, undo_key, files.clone())
-            .await
+        && let Err(error) = steps.record_files(identity.clone(), files.clone()).await
     {
         tracing::warn!(%session_id, %error, "saving the file result with the final receipt");
         resend = None;

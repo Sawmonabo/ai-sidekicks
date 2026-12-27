@@ -29,9 +29,7 @@ use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::checkpoints::resends::{
     is_resend_returned, read_staged_resend, stage_resend_statement,
 };
-use sidekicks_session::checkpoints::restore_cuts::{
-    FilesPutBack, read_recorded_cut, record_files_statement,
-};
+use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, read_recorded_cut};
 use sidekicks_session::checkpoints::store::restores::{RestoreIdentity, RestoreReceipt};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
@@ -294,11 +292,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
             fixture
                 .queue
                 .writer
-                .write(vec![record_files_statement(
-                    fixture.session_id,
-                    &undo_key,
-                    &verified_files(),
-                )])
+                .write(vec![identity.record_files(&verified_files())])
                 .await
                 .expect("files verified before the lost reply");
             // The first attempt's resend is never sent: its reply was lost with the process.

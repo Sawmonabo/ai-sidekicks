@@ -28,7 +28,7 @@ use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::checkpoints::resends::stage_resend_statement;
 use sidekicks_session::checkpoints::restore_cuts::{
-    FilesPutBack, record_cursor_statement, record_cut_statement, record_files_statement,
+    FilesPutBack, record_cursor_statement, record_cut_statement,
 };
 use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
@@ -620,11 +620,7 @@ async fn resend_of(
     }
     queue
         .writer
-        .write(vec![record_files_statement(
-            session_id,
-            key,
-            &verified_files(),
-        )])
+        .write(vec![identity.record_files(&verified_files())])
         .await
         .expect("the files are verified");
     edit

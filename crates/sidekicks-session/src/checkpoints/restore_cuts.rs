@@ -1,8 +1,5 @@
-//! The conversation cuts recorded under an undo's key once the cut applied, with the checkpoint
-//! the undo's files go back to, the message the undo resends, where the session's log stood at the
-//! cut and, once the files' put-back ran, what it did, so a retry under that key after an outcome
-//! the daemon could not read never cuts again, finishes the files to the point the cut took away
-//! while no lead turn has started since, else answers what the put-back did, and sends the resend.
+//! A committed conversation cut keeps the checkpoint, draft and cursor evidence.
+//! Its restore receipt owns the frozen selection, file progress and aggregate.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -35,13 +32,10 @@ static RECORD_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const RECORD_FILES_SQL: &str = "UPDATE session_restore_cuts SET files_outcome = @filesOutcome
-  WHERE session_id = @sessionId AND client_idempotency_key = @key";
-
 // A turn of a lead run that started after the cut's write; a child run's turn leaves the files.
 static RECORDED_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT checkpoint, resend, files_outcome, draft, cursor_result,
+        "SELECT checkpoint, resend, draft, cursor_result,
     EXISTS (SELECT 1 FROM session_events AS started JOIN runs ON runs.run_id = started.run_id
       WHERE started.session_id = cut.session_id AND started.sequence > cut.cut_sequence
         AND started.type = '{turn_started}' AND runs.parent_run_id IS NULL)
@@ -77,8 +71,6 @@ pub struct RecordedCut {
     pub draft: Vec<SessionRestoreResend>,
     /// The message the undo resends once its cut applied, `None` for an undo with no resend.
     pub resend: Option<SessionRestoreResend>,
-    /// What the files' put-back did, `None` until one ran.
-    pub files: Option<FilesPutBack>,
     /// Absent until the provider cursor is confirmed or refused after recording the cut.
     pub cursor_result: Option<Result<(), SessionRestoreFailure>>,
     /// Whether a lead turn started after the cut was recorded, so the files a retry would finish
@@ -140,35 +132,15 @@ pub fn record_cursor_statement(
     }
 }
 
-/// The statement that records `files`, what the put-back of the files of `session_id`'s undo
-/// `undo_key` did, beside the cut it recorded, in place of what an earlier put-back recorded;
-/// refused where the key recorded no cut.
-pub fn record_files_statement(
-    session_id: SessionId,
-    undo_key: &ClientUuid,
-    files: &FilesPutBack,
-) -> WriteStatement {
-    let files = serde_json::to_string(files).expect("a put-back serializes");
-    WriteStatement {
-        sql: Cow::Borrowed(RECORD_FILES_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@filesOutcome", &files),
-            text_binding("@sessionId", session_id.text().as_str()),
-            text_binding("@key", undo_key.as_str()),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// What `session_id`'s undo `undo_key` recorded of its conversation cut, `None` where it recorded
-/// none. Fails as SQLite does, and as a conversion failure where the stored resend or put-back
+/// none. Fails as SQLite does, and as a conversion failure where the stored cut
 /// does not read or the checkpoint the cut named is gone.
 pub fn read_recorded_cut(
     connection: &Connection,
     session_id: SessionId,
     undo_key: &ClientUuid,
 ) -> rusqlite::Result<Option<RecordedCut>> {
-    let Some((checkpoint, resend, files, draft, cursor, is_lead_turn_started_since)) = connection
+    let Some((checkpoint, resend, draft, cursor, is_lead_turn_started_since)) = connection
         .prepare_cached(RECORDED_CUT_SQL.as_str())?
         .query_row(
             named_params! {
@@ -179,10 +151,9 @@ pub fn read_recorded_cut(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, bool>(5)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         )
@@ -199,19 +170,14 @@ pub fn read_recorded_cut(
         .map(|resend| serde_json::from_str(&resend))
         .transpose()
         .map_err(|error| conversion(1, error.into()))?;
-    let files = files
-        .map(|files| serde_json::from_str(&files))
-        .transpose()
-        .map_err(|error| conversion(2, error.into()))?;
     Ok(Some(RecordedCut {
         checkpoint,
-        draft: serde_json::from_str(&draft).map_err(|error| conversion(3, error.into()))?,
+        draft: serde_json::from_str(&draft).map_err(|error| conversion(2, error.into()))?,
         resend,
-        files,
         cursor_result: cursor
             .map(|cursor| serde_json::from_str(&cursor))
             .transpose()
-            .map_err(|error| conversion(4, error.into()))?,
+            .map_err(|error| conversion(3, error.into()))?,
         is_lead_turn_started_since,
     }))
 }
