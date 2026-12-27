@@ -432,7 +432,7 @@ impl ProtocolNegotiator {
         // An unregistered method passes, so the registry answers that it is not served.
         match handshake {
             LatchedHandshake::Incompatible { reason, .. } => registry
-                .descriptor(method)
+                .descriptor_for(method, context)
                 .is_some_and(|descriptor| descriptor.is_mutating)
                 .then(|| version_mismatch(*reason)),
             LatchedHandshake::Compatible { .. } => None,

@@ -102,9 +102,9 @@ impl Peer {
         }
     }
 
-    /// Whether this peer holds sockets for an active attempt.
-    pub(super) fn active(&self) -> bool {
-        self.attempt.is_some()
+    /// Each new attempt must use the server authorized by this negotiation.
+    pub(super) fn stun(&self) -> &str {
+        &self.stun
     }
 
     /// Whether a previous negotiation established the retained peer's identity.

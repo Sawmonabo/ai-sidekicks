@@ -1,11 +1,6 @@
 //! Direct peers live inside one signed-in, opted-in relay scope. Each device owns one task.
 //! The relay's sealed session survives a change of carrier.
 
-#![expect(
-    dead_code,
-    reason = "the carrier switch that registers each device's peer"
-)]
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
@@ -29,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 use self::connection::Connection;
 use self::local_names::LocalNames;
 use self::peer::Peer;
+pub(crate) use self::setup::methods;
+pub(super) use self::setup::offer;
+use super::channel::Peer as AuthenticatedPeer;
 
 mod connection;
 mod local_names;
@@ -37,17 +35,25 @@ mod peer;
 mod port_mapping;
 mod public_address;
 mod remote_candidates;
+mod setup;
 mod sockets;
 
-/// Bound to the account and STUN authority of the current signed-in connection.
+/// Two computers may be connected in both directions. Each has its own RTC identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Role {
+    Offerer,
+    Answerer,
+}
+
+/// Bound to the account of the current signed-in connection.
 pub(super) struct DirectPeers {
-    stun: String,
     network: watch::Receiver<NetworkReading>,
     names: Arc<LocalNames>,
-    devices: HashMap<PeerId, DeviceTask>,
+    devices: HashMap<(PeerId, Role), DeviceTask>,
 }
 
 struct DeviceTask {
+    key: [u8; 32],
     end: CancellationToken,
     worker: JoinHandle<Option<Peer>>,
 }
@@ -60,7 +66,7 @@ pub(super) struct DevicePeer {
 }
 
 /// Commands are serialized with the peer's own events, including the transition to direct.
-pub(super) enum Command {
+pub(crate) enum Command {
     Subscribe {
         id: SubscriptionId,
         request: ChannelDirectPathSubscribeRequest,
@@ -73,22 +79,23 @@ pub(super) enum Command {
         id: SubscriptionId,
         state: ChannelDirectPathState,
     },
-    CutOver,
-    End,
-    Discard,
+    CutOver(Arc<()>),
+    End(Arc<()>),
+    Discard(Arc<()>),
 }
 
 /// A machine acting as the device starts a subscription for each new sequence, then sends
 /// candidates under that subscription. A change to the candidates keeps the same sequence.
-pub(super) struct LocalOffer {
-    pub(super) sequence: u64,
-    pub(super) request: ChannelDirectPathSubscribeRequest,
-    pub(super) candidates: Vec<FreeFormText<CHANNEL_ICE_CANDIDATE_MAX_LEN>>,
+pub(crate) struct LocalOffer {
+    sequence: u64,
+    request: ChannelDirectPathSubscribeRequest,
+    candidates: Vec<FreeFormText<CHANNEL_ICE_CANDIDATE_MAX_LEN>>,
 }
 
 /// The ordered carrier of whole sealed messages. A new channel gets new queues even when
 /// the same peer is retained. Neither outstanding reads nor writes can migrate to it.
 pub(super) struct DirectPipe {
+    pub(super) generation: Arc<()>,
     pub(super) incoming: mpsc::Receiver<Bytes>,
     writes: mpsc::Sender<Write>,
 }
@@ -100,9 +107,8 @@ struct Write {
 
 impl DirectPeers {
     /// Use the relay's network receiver. Nothing here starts a second network watch.
-    pub(super) fn new(stun: String, network: watch::Receiver<NetworkReading>) -> Self {
+    pub(super) fn new(network: watch::Receiver<NetworkReading>) -> Self {
         Self {
-            stun,
             network,
             names: Arc::default(),
             devices: HashMap::new(),
@@ -110,28 +116,39 @@ impl DirectPeers {
     }
 
     /// Supersede the old connection, carrying over only an idle RTC with an established identity.
-    pub(super) async fn attach(&mut self, id: PeerId) -> DevicePeer {
+    pub(super) async fn attach(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        role: Role,
+        stun: String,
+    ) -> DevicePeer {
+        let id = (peer.id().clone(), role);
+        let key = peer.channel_key();
         let retained = match self.devices.get_mut(&id) {
-            Some(old) => old.stop().await,
+            Some(old) => old
+                .stop()
+                .await
+                .filter(|rtc| old.key == key && rtc.stun() == stun),
             None => None,
         };
         let end = CancellationToken::new();
         let (controls, connection) = Connection::new(
-            self.stun.clone(),
+            stun,
             retained,
             Arc::clone(&self.names),
             self.network.clone(),
         );
         let worker = tokio::spawn(connection.run(end.clone()));
-        self.devices.insert(id, DeviceTask { end, worker });
+        self.devices.insert(id, DeviceTask { key, end, worker });
         controls
     }
 
     /// Stop both active and dormant peers for a revoked identity.
-    pub(super) async fn revoke(&mut self, id: &PeerId) {
-        if let Some(old) = self.devices.get_mut(id) {
+    pub(super) async fn revoke(&mut self, peer: &PeerId, role: Role) {
+        let id = (peer.clone(), role);
+        if let Some(old) = self.devices.get_mut(&id) {
             old.stop().await;
-            self.devices.remove(id);
+            self.devices.remove(&id);
         }
     }
 
@@ -166,11 +183,17 @@ impl Drop for DeviceTask {
 impl DirectPipe {
     /// Return only after SCTP accepted the complete message. Closing the generation cancels
     /// the pending write and every queued write.
-    pub(super) async fn send(&mut self, bytes: Bytes) -> io::Result<()> {
-        let (accepted, receipt) = oneshot::channel();
-        if self.writes.send(Write { bytes, accepted }).await.is_err() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+    pub(super) fn send(
+        &self,
+        bytes: Bytes,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'static + use<> {
+        let writes = self.writes.clone();
+        async move {
+            let (accepted, receipt) = oneshot::channel();
+            if writes.send(Write { bytes, accepted }).await.is_err() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            receipt.await.map_err(io::Error::other)
         }
-        receipt.await.map_err(io::Error::other)
     }
 }

@@ -21,15 +21,15 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::sync::CancellationToken;
 
-use self::gateway::Outgoing;
+use self::gateway::{Outgoing, Pending};
 use self::routes::Routes;
 use self::socket::Socket;
-use super::channel::{ChannelError, ChannelFrame, Peer};
+use super::channel::{ChannelError, Peer};
 use super::lifecycle::remote_off;
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
-use crate::ipc::local_gateway::GatewayServices;
 
 pub(crate) mod client;
+mod cut_over;
 mod devices;
 mod gateway;
 mod routes;
@@ -37,6 +37,7 @@ mod socket;
 
 pub(super) use self::client::Destination;
 pub(crate) use self::devices::RelayDevices;
+pub(super) use self::gateway::{Connections, Leg};
 
 const SILENCE: Duration = Duration::from_secs(SILENCE_SECONDS);
 const IDLE: Duration = Duration::from_secs(IDLE_SECONDS);
@@ -48,7 +49,7 @@ type Peers = watch::Receiver<Arc<HashMap<PeerId, Peer>>>;
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Listener {
-        services: &'a Arc<GatewayServices>,
+        legs: &'a mpsc::Sender<Leg>,
         connected: &'a watch::Sender<u64>,
     },
     Machine(&'a Destination),
@@ -90,6 +91,7 @@ struct Relay {
     socket: Socket,
     channels: Channels,
     writes: mpsc::Receiver<Outgoing>,
+    pending: Pending,
     last_in: Instant,
     last_out: Instant,
     last_ping: Instant,
@@ -149,15 +151,12 @@ pub(super) async fn connect(
         )
         .await
         .map_err(handler_error)?;
+        let stun = answer.stun_address.as_str().to_owned();
         drop(answer);
         let (writes, pending) = mpsc::channel(1);
         let end = match target {
-            Target::Listener {
-                services,
-                connected,
-            } => {
-                let routes =
-                    Routes::new(account, grant, Arc::clone(services), writes, stop.clone());
+            Target::Listener { legs, connected } => {
+                let routes = Routes::new(account, grant, legs.clone(), writes, stun);
                 connected.send_modify(|count| *count = count.wrapping_add(1));
                 Relay::new(socket, Channels::Listener(routes), pending)
                     .run(network)
@@ -165,7 +164,7 @@ pub(super) async fn connect(
             }
             Target::Machine(destination) => {
                 destination
-                    .open(account.identity(), socket, network, writes, pending)
+                    .open(account.identity(), socket, network, writes, pending, stun)
                     .await
             }
         };
@@ -207,6 +206,7 @@ impl Relay {
             socket,
             channels,
             writes,
+            pending: None,
             last_in: now,
             last_out: now,
             last_ping: now,
@@ -254,7 +254,8 @@ impl Relay {
                         self.network_ping = self.network_ping.wrapping_add(1);
                         let until = Instant::now() + NETWORK_PONG_WAIT;
                         self.pong_by = Some(until);
-                        let message = Message::Ping(self.network_ping.to_be_bytes().to_vec().into());
+                        let payload = self.network_ping.to_be_bytes().to_vec();
+                        let message = Message::Ping(payload.into());
                         if !matches!(timeout_at(until, self.send(message)).await, Ok(Ok(()))) {
                             return Ok(Some(End::Redial));
                         }
@@ -262,8 +263,12 @@ impl Relay {
                     () = sleep_until(deadline) => {
                         if let Some((at, route)) = next && at <= next_ping {
                             let due = match (&mut self.channels, route) {
-                                (Channels::Listener(routes), Some(route)) => routes.on_deadline(route).await,
-                                (Channels::Machine(link), None) => link.channel.on_deadline().await?.map(Body::Data),
+                                (Channels::Listener(routes), Some(route)) => {
+                                    routes.on_deadline(route).await
+                                }
+                                (Channels::Machine(link), None) => {
+                                    link.channel.on_deadline().await?.map(Body::Data)
+                                }
                                 _ => return Err(RelayError::Protocol),
                             };
                             if let Some(body) = due {
@@ -273,7 +278,12 @@ impl Relay {
                             self.ping().await?;
                         }
                     }
-                    incoming = self.socket.next() => {
+                    () = async {
+                        if let Some(delivery) = &mut self.pending {
+                            delivery.await;
+                        }
+                    }, if self.pending.is_some() => self.pending = None,
+                    incoming = self.socket.next(), if self.pending.is_none() => {
                         let Some(message) = incoming else { return Ok(Some(End::Lost)) };
                         self.last_in = Instant::now();
                         return self.receive(message?).await;
@@ -307,9 +317,17 @@ impl Relay {
                 let (route, answer) = match &mut self.channels {
                     Channels::Listener(routes) => {
                         let envelope = Envelope::decode(bytes)?;
-                        (Some(envelope.route), routes.receive(envelope).await)
+                        (
+                            Some(envelope.route),
+                            routes.receive(envelope, &mut self.pending).await,
+                        )
                     }
-                    Channels::Machine(link) => (None, link.receive(bytes).await?.map(Body::Data)),
+                    Channels::Machine(link) => (
+                        None,
+                        link.receive(bytes, &mut self.pending)
+                            .await?
+                            .map(Body::Data),
+                    ),
                 };
                 if let Some(body) = answer {
                     self.forward(route, body).await?;
@@ -349,7 +367,8 @@ impl Relay {
 
     async fn write(&mut self, write: Outgoing) -> Result<(), RelayError> {
         match write {
-            Outgoing::Closed(route) => {
+            Outgoing::Closed(None) => return Err(RelayError::Protocol),
+            Outgoing::Closed(Some(route)) => {
                 if let Channels::Listener(routes) = &mut self.channels
                     && let Some(close) = routes.close(route, None)
                 {
@@ -357,7 +376,6 @@ impl Relay {
                 }
             }
             Outgoing::Write { route, frame, sent } => {
-                let frame = ChannelFrame::Lane(frame);
                 let body = match (&mut self.channels, route) {
                     (Channels::Listener(routes), Some(route)) => routes.send(route, frame),
                     (Channels::Machine(link), None) => Some(Body::Data(link.channel.send(frame)?)),

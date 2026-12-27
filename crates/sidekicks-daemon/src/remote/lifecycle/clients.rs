@@ -14,13 +14,13 @@ use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_platforms::NetworkReading;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 
 use super::{RemoteControl, remote_off};
 use crate::hosted_account::RemoteGrant;
 use crate::remote::channel::Peer;
+use crate::remote::direct::Role;
 use crate::remote::relay::client::RemoteClient;
-use crate::remote::relay::{Destination, Target};
+use crate::remote::relay::{Connections, Destination, Leg, Target};
 
 /// Installed only while the registered computer is available. A queued
 /// request cannot cross a disconnect of the registration that admitted it.
@@ -78,10 +78,10 @@ impl RemoteControl {
     // was displaced. An ordinary loss, refusal or removal affects one target.
     pub(super) async fn serve_clients(
         &self,
-        grant: &RemoteGrant,
+        transport: &Connections<'_>,
         network: watch::Receiver<NetworkReading>,
-        scope: &CancellationToken,
     ) {
+        let grant = transport.grant;
         let (sender, mut requests) = mpsc::channel(1);
         *lock(&self.clients.0) = Some(sender);
         let mut clients = HashMap::<PeerId, (Peer, Weak<RemoteClient>)>::new();
@@ -111,10 +111,11 @@ impl RemoteControl {
                         let _left = request.answer.send(current.ok_or_else(denied));
                         continue;
                     }
-                    let (destination, handle) = Destination::new(request.peer);
+                    let (send, legs) = mpsc::channel(1);
+                    let (destination, handle) = Destination::new(request.peer, send);
                     clients.insert(id, (destination.peer.clone(), Arc::downgrade(&handle)));
                     let _left = request.answer.send(Ok(handle));
-                    connections.push(self.visit(grant, destination, network.clone(), scope));
+                    connections.push(self.visit(transport, destination, network.clone(), legs));
                 }
             }
         }
@@ -122,11 +123,12 @@ impl RemoteControl {
 
     async fn visit(
         &self,
-        grant: &RemoteGrant,
+        transport: &Connections<'_>,
         destination: Destination,
         mut network: watch::Receiver<NetworkReading>,
-        scope: &CancellationToken,
+        legs: mpsc::Receiver<Leg>,
     ) -> (PeerId, bool) {
+        let grant = transport.grant;
         network.mark_unchanged();
         let mut peers = grant.peers();
         let target = Target::Machine(&destination);
@@ -137,7 +139,8 @@ impl RemoteControl {
                 false
             }
             () = destination.until_released() => false,
-            result = self.connect(grant, network, target, scope, true) => match result {
+            () = transport.visit(&destination, legs) => false,
+            result = self.connect(grant, network, target, &transport.stop, true) => match result {
                 Ok(()) => true,
                 Err(HandlerError::Refused(reason)) => {
                     destination.refused(reason.code);
@@ -146,7 +149,17 @@ impl RemoteControl {
                 Err(_) => false,
             },
         };
-        (destination.peer.id().clone(), displaced)
+        let id = destination.peer.id().clone();
+        drop(destination);
+        if !displaced {
+            transport
+                .direct
+                .lock()
+                .await
+                .revoke(&id, Role::Offerer)
+                .await;
+        }
+        (id, displaced)
     }
 }
 

@@ -112,6 +112,13 @@ impl Link {
         self.link.lock().last_frame_at
     }
 
+    /// Windows that can arrive during a carrier switch. A subscription's data can precede
+    /// the acknowledgment still on the old path. The lane reader checks actual admission
+    /// once both paths have been put back in order.
+    pub fn receive_windows(&self) -> usize {
+        self.client.receive_windows(&self.link)
+    }
+
     /// Resolves once the link has ended, with why.
     pub async fn ended(&self) -> LinkFault {
         self.link.ended.cancelled().await;
@@ -239,6 +246,11 @@ impl LinkShared {
     /// Admits the lane a successful subscribe answer opens, before the reader reads its next frame.
     pub(crate) fn admit_lane(&self) {
         self.lock().incoming.admit_lane();
+    }
+
+    /// The link's receive windows, while its client excludes new admissions.
+    pub(crate) fn admitted_windows(&self) -> usize {
+        self.lock().incoming.windows()
     }
 
     /// Holds `subscription` under `subscription_id` until a lane binds to it; on a link that has

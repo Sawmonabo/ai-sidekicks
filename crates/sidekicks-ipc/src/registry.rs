@@ -1,8 +1,8 @@
 //! The method registry: each method's handler, registered once at start under its wire name and
 //! frozen before the socket listens, and the one dispatch path every gate in front of it shares. A
 //! call's params are checked and read once before its handler runs, and its result is held to its
-//! rules before it is written. The daemon serves every method table but the page host's
-//! (`PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS`), which a preview page answers itself.
+//! rules before it is written. A forwarded connection adds its own signaling methods only
+//! for its lifetime. A preview page answers the page host methods itself.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
@@ -66,6 +66,8 @@ pub struct HandlerContext {
     pub transport_id: TransportId,
     /// Where the call came from and which device to record as its author.
     pub origin: CallOrigin,
+    /// The authenticated channel's setup methods, bound to that connection alone.
+    pub channel_methods: Option<Arc<MethodRegistry>>,
     /// The process the system names at the client's end of the connection, pinned at the
     /// connect; `None` where the system could not name it.
     pub caller_process: Option<PinnedProcess>,
@@ -490,6 +492,30 @@ impl MethodRegistryBuilder {
 }
 
 impl MethodRegistry {
+    /// Resolve a method for the same connection used by the final dispatch.
+    pub fn descriptor_for(
+        &self,
+        method: &str,
+        context: &HandlerContext,
+    ) -> Option<&'static MethodDescriptor> {
+        self.lookup(method, &context.origin, context.channel_methods.as_deref())
+            .map(|registered| registered.descriptor)
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        method: &str,
+        origin: &CallOrigin,
+        channel: Option<&'a Self>,
+    ) -> Option<&'a RegisteredMethod> {
+        self.methods.get(method).or_else(|| {
+            if origin.is_local() {
+                return None;
+            }
+            channel?.methods.get(method)
+        })
+    }
+
     /// The table entry of `method`, or `None` when no handler is registered under it.
     pub fn descriptor(&self, method: &str) -> Option<&'static MethodDescriptor> {
         self.methods
@@ -498,13 +524,20 @@ impl MethodRegistry {
     }
 }
 
+impl fmt::Debug for MethodRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.methods.keys()).finish()
+    }
+}
+
 impl Dispatch for MethodRegistry {
     fn dispatch(
         &self,
         request: Request,
-        context: HandlerContext,
+        mut context: HandlerContext,
     ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
-        match self.methods.get(request.method.as_str()) {
+        let channel = context.channel_methods.take();
+        match self.lookup(&request.method, &context.origin, channel.as_deref()) {
             Some(registered) => (registered.call)(request.params, request.attachments, context),
             None => futures::future::ready(Err(DispatchError::MethodNotFound)).boxed(),
         }

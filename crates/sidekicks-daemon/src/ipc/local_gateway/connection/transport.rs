@@ -14,7 +14,7 @@ use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_ipc::registry::{CallOrigin, TransportId};
 use sidekicks_platforms::PinnedProcess;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -26,6 +26,7 @@ use crate::ipc::local_gateway::outbound::OutboundCalls;
 use crate::ipc::local_gateway::writer::{Outbox, write_pieces};
 use crate::ipc::local_gateway::{CONNECTION_CLOSE_WAIT, GatewayServices, next_transport_id};
 use crate::remote::channel::Peer;
+use crate::remote::direct;
 
 /// Serves one accepted connection until it closes, its replies and streams going out through
 /// `outbox`: the reader runs here, the writer on its own task. Every close reports exactly one
@@ -71,6 +72,7 @@ pub(crate) async fn serve_forwarded(
     incoming: impl Stream<Item = Result<Frame, FramingError>> + Send + Unpin + 'static,
     outgoing: impl Sink<Frame, Error = FramingError> + Send + Unpin + 'static,
     services: Arc<GatewayServices>,
+    commands: mpsc::Sender<direct::Command>,
     stop: CancellationToken,
 ) {
     if stop.is_cancelled() || !services.hooks.accepting() {
@@ -100,7 +102,7 @@ pub(crate) async fn serve_forwarded(
             }
         }
     };
-    let reader = ConnectionReader::new(
+    let mut reader = ConnectionReader::new(
         next_transport_id(),
         origin,
         None,
@@ -110,6 +112,7 @@ pub(crate) async fn serve_forwarded(
         // Revoke outstanding calls even before a dropped carrier's task is polled again.
         stop.child_token(),
     );
+    reader.channel_methods = Some(Arc::new(direct::methods(commands)));
     reader.serve(incoming, outgoing, |_| None, stop).await;
 }
 
@@ -127,6 +130,7 @@ impl ConnectionReader {
         Self {
             transport,
             origin,
+            channel_methods: None,
             caller_process,
             is_signed_build,
             services,

@@ -48,7 +48,7 @@ pub(crate) enum ChannelFrame {
 /// Exactly one outcome per whole incoming carrier message.
 #[must_use]
 pub(crate) enum Received {
-    /// Send the first KK message in response to the machine's profile choice.
+    /// Send the profile choice or the first KK message.
     Send(Bytes),
     /// The initial or replacement keys are active. Queue the reply first, if any.
     Ready {
@@ -66,6 +66,10 @@ pub(crate) struct Channel {
 }
 
 enum Phase {
+    Listening {
+        local: Arc<MachineIdentity>,
+        peer: Peer,
+    },
     Offered {
         local: Arc<MachineIdentity>,
         peer: Peer,
@@ -182,24 +186,9 @@ impl Channel {
         Ok((Self::new(phase), offer))
     }
 
-    /// Start as the machine. Reject an invalid offer or one with no supported profile.
-    pub(crate) fn answer(
-        local: Arc<MachineIdentity>,
-        peer: Peer,
-        offer: &[u8],
-    ) -> Result<(Self, Bytes), ChannelError> {
-        check_length(offer)?;
-        let request: ChannelOffer = parse_received(offer, vec![]).map_err(opening_error)?;
-        let answer = request.answer().ok_or(ChannelError::Incompatible)?;
-        let bytes = Bytes::from(serde_json::to_vec(&answer)?);
-        let binding = Binding::new(local, peer, answer.profile, offer, &bytes);
-        Ok((
-            Self::new(Phase::Handshake {
-                binding,
-                pending: None,
-            }),
-            bytes,
-        ))
+    /// Wait for the first frame from the peer identified by this carrier.
+    pub(crate) fn listen(local: Arc<MachineIdentity>, peer: Peer) -> Self {
+        Self::new(Phase::Listening { local, peer })
     }
 
     fn new(phase: Phase) -> Self {
@@ -213,7 +202,7 @@ impl Channel {
     pub(crate) fn authenticated(&self) -> Option<&Peer> {
         match self.phase.as_ref()? {
             Phase::Open(transport) => Some(&transport.binding.peer),
-            Phase::Offered { .. } | Phase::Handshake { .. } => None,
+            Phase::Listening { .. } | Phase::Offered { .. } | Phase::Handshake { .. } => None,
         }
     }
 
@@ -248,6 +237,21 @@ impl Channel {
         let phase = self.take_live()?;
         check_length(message)?;
         let (next, event) = match phase {
+            Phase::Listening { local, peer } => {
+                let request: ChannelOffer =
+                    parse_received(message, vec![]).map_err(opening_error)?;
+                let answer = request.answer().ok_or(ChannelError::Incompatible)?;
+                let bytes = Bytes::from(serde_json::to_vec(&answer)?);
+                let binding = Binding::new(local, peer, answer.profile, message, &bytes);
+                self.deadline = Instant::now() + HANDSHAKE_WAIT;
+                (
+                    Phase::Handshake {
+                        binding,
+                        pending: None,
+                    },
+                    Received::Send(bytes),
+                )
+            }
             Phase::Offered { local, peer, offer } => {
                 // This desktop offered exactly the profiles ChannelAnswer can name.
                 let answer: ChannelAnswer =
@@ -302,7 +306,10 @@ impl Channel {
             Phase::Open(active) if active.initiates() && active.writable() => {
                 self.deadline + HANDSHAKE_WAIT
             }
-            Phase::Offered { .. } | Phase::Handshake { .. } | Phase::Open(_) => self.deadline,
+            Phase::Listening { .. }
+            | Phase::Offered { .. }
+            | Phase::Handshake { .. }
+            | Phase::Open(_) => self.deadline,
         };
         if Instant::now() >= expires {
             return Err(ChannelError::Expired);

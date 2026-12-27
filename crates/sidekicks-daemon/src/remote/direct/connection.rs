@@ -26,7 +26,7 @@ use super::{Command, DevicePeer, DirectPipe, LocalOffer, Write};
 
 pub(super) struct Connection {
     stun: String,
-    peer: Peer,
+    peer: Option<Peer>,
     commands: mpsc::Receiver<Command>,
     openings: mpsc::Sender<DirectPipe>,
     path: watch::Sender<ChannelPath>,
@@ -34,6 +34,7 @@ pub(super) struct Connection {
     network: watch::Receiver<NetworkReading>,
     remote: RemoteCandidates,
     role: Option<Role>,
+    generation: Option<Arc<()>>,
     channel: Option<Channel>,
     selected: Option<SelectedPair>,
     public: Option<(SocketAddr, SocketAddr)>,
@@ -72,7 +73,7 @@ impl Connection {
             path: reading,
         };
         let connection = Self {
-            peer: retained.unwrap_or_else(|| Peer::new(stun.clone())),
+            peer: retained,
             stun,
             commands: requests,
             openings,
@@ -81,6 +82,7 @@ impl Connection {
             network,
             remote: RemoteCandidates::default(),
             role: None,
+            generation: None,
             channel: None,
             selected: None,
             public: None,
@@ -93,11 +95,25 @@ impl Connection {
         let (desired, targets) = watch::channel(None);
         let (published, updates) = watch::channel(None);
         let drive = async {
+            let owner = self.openings.clone();
             let result = tokio::select! {
+                biased;
                 () = end.cancelled() => Ok(()),
+                () = owner.closed() => Ok(()),
                 result = self.drive(&desired, updates) => result,
             };
-            self.peer.end();
+            // A failed generation's final command can race the carrier closing.
+            self.commands.close();
+            while let Ok(command) = self.commands.try_recv() {
+                if let Command::Discard(generation) = command
+                    && self.current(&generation)
+                {
+                    self.peer = None;
+                }
+            }
+            if let Some(peer) = self.peer.as_mut() {
+                peer.end();
+            }
             self.channel = None;
             self.path.send_replace(ChannelPath::Relay);
             drop(desired);
@@ -106,7 +122,7 @@ impl Connection {
         };
         let (result, ()) = tokio::join!(drive, port_mapping::maintain(targets, published));
         match result {
-            Ok(()) if self.peer.has_identity() && !self.awaiting_answer() => Some(self.peer),
+            Ok(()) if !self.awaiting_answer() => self.peer.filter(Peer::has_identity),
             Ok(()) => None,
             Err(error) => {
                 tracing::debug!(
@@ -129,6 +145,10 @@ impl Connection {
                     Some(command) => self.command(command).await?,
                     None => return Ok(()),
                 },
+                () = subscription_ended(&self.role), if self.channel.is_none() => {
+                    self.end().await;
+                    self.role = None;
+                }
                 change = self.network.changed() => {
                     if change.is_err() {
                         return Err(io::ErrorKind::ConnectionAborted.into());
@@ -144,38 +164,50 @@ impl Connection {
                     if update.is_err() {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
-                    if let Some(target) = *desired.borrow() {
+                    if let Some(target) = *desired.borrow() && let Some(peer) = self.peer.as_mut() {
                         let address = updates.borrow_and_update()
                             .filter(|(owner, _)| *owner == target)
                             .map(|(_, address)| address);
-                        self.peer.mapped(target.base, address)?;
+                        peer.mapped(target.base, address)?;
                     }
                 }
-                event = self.peer.next() => match event? {
-                    PeerEvent::Closed => return Err(io::ErrorKind::ConnectionAborted.into()),
-                    PeerEvent::Ended => self.end().await?,
+                event = next_event(&mut self.peer) => match event? {
+                    PeerEvent::Closed => self.discard().await,
+                    PeerEvent::Ended => self.end().await,
                     PeerEvent::Opened => {
                         let (incoming, messages) = mpsc::channel(1);
                         let (writes, queued) = mpsc::channel(1);
-                        let pipe = DirectPipe { incoming: messages, writes };
+                        let generation = Arc::new(());
+                        let pipe = DirectPipe {
+                            generation: Arc::clone(&generation),
+                            incoming: messages,
+                            writes,
+                        };
+                        let deadline = self.peer.as_ref().and_then(Peer::loss_deadline);
                         tokio::select! {
-                            () = loss(self.peer.loss_deadline()) => self.end().await?,
+                            () = loss(deadline) => self.end().await,
                             ready = self.openings.send(pipe) => {
                                 if ready.is_err() {
                                     return Ok(());
                                 }
-                                self.channel = Some(Channel { incoming, writes: queued, pending: None });
+                                self.generation = Some(generation);
+                                self.channel = Some(Channel {
+                                    incoming,
+                                    writes: queued,
+                                    pending: None,
+                                });
                             }
                         }
                     }
                     PeerEvent::Bytes(bytes) => {
                         if let Some(channel) = &self.channel {
+                            let deadline = self.peer.as_ref().and_then(Peer::loss_deadline);
                             let delivered = tokio::select! {
-                                () = loss(self.peer.loss_deadline()) => false,
-                                result = channel.incoming.send(Bytes::from(bytes)) => result.is_ok(),
+                                () = loss(deadline) => false,
+                                result = channel.incoming.send(bytes.into()) => result.is_ok(),
                             };
                             if !delivered {
-                                self.end().await?;
+                                self.end().await;
                             }
                         }
                     }
@@ -192,10 +224,11 @@ impl Connection {
                 },
                 write = next_write(&mut self.channel) => {
                     if let Some(write) = write {
-                        self.channel.as_mut().expect("write from this channel").pending = Some(write);
+                        let channel = self.channel.as_mut().expect("write from this channel");
+                        channel.pending = Some(write);
                         self.flush()?;
                     } else {
-                        self.end().await?;
+                        self.end().await;
                     }
                 }
             }
@@ -211,31 +244,36 @@ impl Connection {
                     drop(reply.send(Err(RefusalCode::ChannelDirectPathOfferInvalid)));
                     return Ok(());
                 };
-                if !self.peer.is_restart(&offer) {
+                if let Some(peer) = &self.peer
+                    && !peer.is_restart(&offer)
+                {
                     if self.direct {
                         drop(reply.send(Err(RefusalCode::ChannelDirectPathAlreadyDirect)));
                         return Ok(());
                     }
-                    if self.peer.has_identity() || self.peer.active() {
-                        self.end().await?;
-                        self.peer = Peer::new(self.stun.clone());
-                    }
+                    self.discard().await;
                 }
-                let result = self.peer.answer(id, offer, &self.network.borrow());
+                let peer = self
+                    .peer
+                    .get_or_insert_with(|| Peer::new(self.stun.clone()));
+                let result = peer.answer(id, offer, &self.network.borrow());
                 match result {
                     Ok(state) => {
+                        if self.channel.is_none() {
+                            self.generation = None;
+                        }
                         self.selected = None;
                         self.remote.replace(Some(id)).await;
                         let (sender, initial) = watch::channel(state);
                         self.role = Some(Role::Answerer(sender));
-                        if reply.send(Ok(initial)).is_err() {
-                            self.end().await?;
-                        }
+                        // Dropping the receiver retires only an attempt still setting up.
+                        drop(reply.send(Ok(initial)));
                     }
                     Err(error) => {
                         drop(reply.send(Err(RefusalCode::ChannelDirectPathOfferInvalid)));
                         if error.kind() != io::ErrorKind::InvalidInput {
-                            return Err(error);
+                            // The engine may already have applied part of this offer.
+                            self.discard().await;
                         }
                     }
                 }
@@ -245,11 +283,14 @@ impl Connection {
             }
             Command::Offer(reply) => {
                 if self.role.is_none() {
-                    let request = self.peer.offer(&self.network.borrow())?;
+                    let peer = self
+                        .peer
+                        .get_or_insert_with(|| Peer::new(self.stun.clone()));
+                    let request = peer.offer(&self.network.borrow())?;
                     let (current, initial) = watch::channel(LocalOffer {
                         sequence: 0,
                         request,
-                        candidates: self.peer.candidates(),
+                        candidates: peer.candidates(),
                     });
                     self.role = Some(Role::Offerer {
                         current,
@@ -268,10 +309,21 @@ impl Connection {
             } => {
                 self.accept(sequence, id, state).await?;
             }
-            Command::CutOver if self.channel.is_some() => self.direct = true,
-            Command::CutOver => return Err(io::ErrorKind::NotConnected.into()),
-            Command::End => self.end().await?,
-            Command::Discard => return Err(io::ErrorKind::ConnectionAborted.into()),
+            Command::CutOver(generation) => {
+                if self.current(&generation) && self.channel.is_some() {
+                    self.direct = true;
+                }
+            }
+            Command::End(generation) => {
+                if self.current(&generation) {
+                    self.end().await;
+                }
+            }
+            Command::Discard(generation) => {
+                if self.current(&generation) {
+                    self.discard().await;
+                }
+            }
         }
         Ok(())
     }
@@ -293,8 +345,10 @@ impl Connection {
         if sequence != current.borrow().sequence || accepted.is_some_and(|old| old != id) {
             return Ok(());
         }
-        if accepted.is_none() {
-            self.peer.accept_answer(id, &state)?;
+        if accepted.is_none()
+            && let Some(peer) = self.peer.as_mut()
+        {
+            peer.accept_answer(id, &state)?;
             self.selected = None;
             self.remote.replace(Some(id)).await;
             *accepted = Some(id);
@@ -319,7 +373,10 @@ impl Connection {
 
     fn add_candidate(&mut self, id: SubscriptionId, candidate: Candidate) -> io::Result<()> {
         let (kind, addr) = (candidate.kind(), candidate.addr());
-        if !self.remote.contains(&candidate) && self.peer.add_remote(id, candidate)? {
+        if let Some(peer) = self.peer.as_mut()
+            && !self.remote.contains(&candidate)
+            && peer.add_remote(id, candidate)?
+        {
             self.remote.accepted(kind, addr);
         }
         Ok(())
@@ -332,10 +389,12 @@ impl Connection {
     async fn network_changed(&mut self) -> io::Result<()> {
         self.public = None;
         self.selected = None;
-        self.peer.network_changed(&self.network.borrow())?;
+        if let Some(peer) = self.peer.as_mut() {
+            peer.network_changed(&self.network.borrow())?;
+        }
         match &mut self.role {
             Some(Role::Answerer(sender)) => {
-                let candidates = self.peer.candidates();
+                let candidates = self.peer.as_ref().map(Peer::candidates).unwrap_or_default();
                 sender.send_modify(|state| {
                     state.candidates = candidates;
                     state.restart_requests = SafeInt::new(state.restart_requests.get() + 1)
@@ -360,31 +419,34 @@ impl Connection {
         else {
             return Ok(());
         };
-        if accepted.is_some() && *restarts_due != 0 {
+        if (accepted.is_some() || self.peer.is_none()) && *restarts_due != 0 {
             *accepted = None;
             *restarts_due -= 1;
             self.remote.replace(None).await;
-            let request = self.peer.offer(&self.network.borrow())?;
+            if self.channel.is_none() {
+                self.generation = None;
+            }
+            let peer = self
+                .peer
+                .get_or_insert_with(|| Peer::new(self.stun.clone()));
+            let request = peer.offer(&self.network.borrow())?;
             current.send_modify(|offer| {
                 offer.request = request;
                 offer.sequence += 1;
-                offer.candidates = self.peer.candidates();
+                offer.candidates = peer.candidates();
             });
         }
         Ok(())
     }
 
     fn publish_candidates(&self) {
+        let candidates = self.peer.as_ref().map(Peer::candidates).unwrap_or_default();
         match &self.role {
             Some(Role::Answerer(sender)) => {
-                sender.send_if_modified(|state| {
-                    update(&mut state.candidates, self.peer.candidates())
-                });
+                sender.send_if_modified(|state| update(&mut state.candidates, candidates));
             }
             Some(Role::Offerer { current, .. }) => {
-                current.send_if_modified(|offer| {
-                    update(&mut offer.candidates, self.peer.candidates())
-                });
+                current.send_if_modified(|offer| update(&mut offer.candidates, candidates));
             }
             None => {}
         }
@@ -401,8 +463,10 @@ impl Connection {
         });
         let prior = *desired.borrow();
         if prior != target {
-            if let Some(prior) = prior {
-                self.peer.mapped(prior.base, None)?;
+            if let Some(prior) = prior
+                && let Some(peer) = self.peer.as_mut()
+            {
+                peer.mapped(prior.base, None)?;
             }
             desired.send_replace(target);
         }
@@ -420,25 +484,40 @@ impl Connection {
         self.path.send_if_modified(|old| update(old, path));
     }
 
-    async fn end(&mut self) -> io::Result<()> {
-        self.peer.end();
+    fn current(&self, generation: &Arc<()>) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|id| Arc::ptr_eq(id, generation))
+    }
+
+    // A failed identity check or closed RTC cannot be reused. The connection stays on
+    // the relay. Only a new offer or a network change can start a fresh negotiation.
+    async fn discard(&mut self) {
+        self.peer = None;
+        self.generation = None;
+        self.end().await;
+    }
+
+    async fn end(&mut self) {
+        if self.awaiting_answer() {
+            self.peer = None;
+        } else if let Some(peer) = self.peer.as_mut() {
+            peer.end();
+        }
         self.public = None;
         self.selected = None;
         self.channel = None;
         self.direct = false;
         self.remote.replace(None).await;
-        if self.awaiting_answer() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
         self.publish_candidates();
-        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         if let Some(channel) = &mut self.channel
             && let Some(write) = channel.pending.take()
         {
-            if self.peer.write(&write.bytes)? {
+            let peer = self.peer.as_mut().expect("a writable channel has a peer");
+            if peer.write(&write.bytes)? {
                 if write.accepted.send(()).is_err() {
                     tracing::debug!("caller dropped a direct write after acceptance");
                 }
@@ -447,6 +526,13 @@ impl Connection {
             }
         }
         Ok(())
+    }
+}
+
+async fn next_event(peer: &mut Option<Peer>) -> io::Result<PeerEvent> {
+    match peer {
+        Some(peer) => peer.next().await,
+        None => pending().await,
     }
 }
 
@@ -461,6 +547,14 @@ async fn next_write(channel: &mut Option<Channel>) -> Option<Write> {
             channel.incoming.closed().await;
             None
         }
+        None => pending().await,
+    }
+}
+
+async fn subscription_ended(role: &Option<Role>) {
+    match role {
+        Some(Role::Answerer(states)) => states.closed().await,
+        Some(Role::Offerer { current, .. }) => current.closed().await,
         None => pending().await,
     }
 }

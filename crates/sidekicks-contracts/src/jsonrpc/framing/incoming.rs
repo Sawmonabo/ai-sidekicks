@@ -135,6 +135,11 @@ impl IncomingLanes {
         self.admitted += 1;
     }
 
+    /// Receive windows already open or admitted, including the control lane.
+    pub fn windows(&self) -> usize {
+        self.lanes.len().saturating_add(self.admitted)
+    }
+
     /// Credits every lane its owed credit and answers the credit to send, one per lane for the sum.
     pub fn release_owed(&mut self) -> Vec<LaneCredit> {
         let owing = std::mem::take(&mut self.owing);

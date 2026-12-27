@@ -20,11 +20,12 @@ use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationE
 use sidekicks_platforms::{NetworkReading, NetworkWatch};
 use sidekicks_std::retry::waits::retry_wait;
 use sidekicks_std::scheduler::{Scheduler, WakeSignal};
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use super::direct::DirectPeers;
 use super::relay;
 use super::shared_ports::SharedPorts;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
@@ -32,6 +33,12 @@ use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
 use crate::ipc::local_gateway::GatewayServices;
 
 mod clients;
+
+enum SessionChange {
+    Stop,
+    Displaced,
+    Reconnect,
+}
 
 /// Change this computer's Remote Control permission from an admitted settings request.
 pub(crate) type UpdateRemoteControl = Arc<
@@ -493,54 +500,83 @@ impl RemoteControl {
             displaced = None;
         }
         loop {
-            let dial = self.available(grant, watch.receiver(), &connected, services, registered);
-            registered = false;
-            tokio::pin!(dial);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = &mut end => return Ok(()),
-                    result = &mut devices => {
-                        result?;
-                        return Err(HandlerError::Internal("the device feed ended".into()));
-                    }
-                    result = network.changed() => {
-                        result.map_err(|error| HandlerError::Internal(Box::new(error)))?;
-                        self.account.network_available();
-                    }
-                    _ = changes.changed(), if displaced.is_some() => {
-                        let approvals = self.file.remote_approvals().await?;
-                        if !approvals.displaced.iter().any(|entry| entry.owner == grant.identity) {
-                            displaced = None;
-                            break;
+            let direct = Mutex::new(DirectPeers::new(watch.receiver()));
+            let result = async {
+                let dial = self.available(
+                    grant,
+                    watch.receiver(),
+                    &connected,
+                    services,
+                    registered,
+                    &direct,
+                );
+                registered = false;
+                tokio::pin!(dial);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut end => return Ok(SessionChange::Stop),
+                        result = &mut devices => {
+                            result?;
+                            return Err(HandlerError::Internal("the device feed ended".into()));
+                        }
+                        result = network.changed() => {
+                            result.map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                            self.account.network_available();
+                        }
+                        _ = changes.changed(), if displaced.is_some() => {
+                            let approvals = self.file.remote_approvals().await?;
+                            if !approvals.displaced.iter()
+                                .any(|entry| entry.owner == grant.identity)
+                            {
+                                return Ok(SessionChange::Reconnect);
+                            }
+                        }
+                        result = &mut dial, if displaced.is_none() => {
+                            result?;
+                            return Ok(SessionChange::Displaced);
                         }
                     }
-                    result = &mut dial, if displaced.is_none() => {
-                        result?;
-                        let entry = DisplacedRelay {owner: grant.identity.clone(), key: key.clone()};
-                        let mut retry = 0;
-                        loop {
-                            let save = self.file.change_remote(|approvals| {
+                }
+            }
+            .await;
+            // The dial and its gateways have dropped. Drain leases, resolvers
+            // and sockets before releasing the opt-in or sign-out barrier.
+            direct.into_inner().shutdown().await;
+            match result? {
+                SessionChange::Stop => return Ok(()),
+                SessionChange::Reconnect => displaced = None,
+                SessionChange::Displaced => {
+                    let entry = DisplacedRelay {
+                        owner: grant.identity.clone(),
+                        key: key.clone(),
+                    };
+                    let mut retry = 0;
+                    loop {
+                        let save = self
+                            .file
+                            .change_remote(|approvals| {
                                 if approvals.active.as_ref() != Some(&grant.identity)
                                     && !approvals.pending_off.contains(&grant.identity)
                                 {
                                     return;
                                 }
-                                approvals.displaced.retain(|held| held.owner != grant.identity);
+                                approvals
+                                    .displaced
+                                    .retain(|held| held.owner != grant.identity);
                                 approvals.displaced.push(entry.clone());
-                            }).await;
-                            match save {
-                                Ok(_) => break,
-                                Err(error) => failed(&error),
-                            }
-                            tokio::select! {
-                                () = &mut end => return Ok(()),
-                                () = Self::wait(&mut retry, None, self.scheduler.on_wake()) => {}
-                            }
+                            })
+                            .await;
+                        match save {
+                            Ok(_) => break,
+                            Err(error) => failed(&error),
                         }
-                        displaced = Some(entry);
-                        break;
+                        tokio::select! {
+                            () = &mut end => return Ok(()),
+                            () = Self::wait(&mut retry, None, self.scheduler.on_wake()) => {}
+                        }
                     }
+                    displaced = Some(entry);
                 }
             }
         }
@@ -555,17 +591,26 @@ impl RemoteControl {
         connected: &watch::Sender<u64>,
         services: &Arc<GatewayServices>,
         registered: bool,
+        direct: &Mutex<DirectPeers>,
     ) -> Result<(), HandlerError> {
         let scope = grant.stop.child_token();
         let _cancel = scope.clone().drop_guard();
         let _tunnels = self.shared_ports.allow_tunnels(grant, &scope);
+        let connections = relay::Connections {
+            grant,
+            direct,
+            identity: self.account.identity(),
+            stop: scope.clone(),
+        };
+        let (send, incoming) = mpsc::channel(1);
         let listener = relay::Target::Listener {
-            services,
+            legs: &send,
             connected,
         };
         tokio::select! {
             result = self.connect(grant, network.clone(), listener, &scope, registered) => result,
-            () = self.serve_clients(grant, network, &scope) => Ok(()),
+            () = connections.listen(services, incoming) => Err(HandlerError::Canceled),
+            () = self.serve_clients(&connections, network) => Ok(()),
         }
     }
 

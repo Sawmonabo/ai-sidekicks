@@ -30,7 +30,8 @@ use sidekicks_contracts::wire::attachment::parse_received;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::jsonrpc_error_mapping::{CallFailure, map_json_rpc_error};
 use sidekicks_ipc::registry::{
-    AfterReply, CallOrigin, DispatchError, HandlerContext, Reply, Request, TransportId,
+    AfterReply, CallOrigin, DispatchError, HandlerContext, MethodRegistry, Reply, Request,
+    TransportId,
 };
 use sidekicks_ipc::stream::subscriptions::subscription_limit_reached;
 use sidekicks_platforms::PinnedProcess;
@@ -77,6 +78,7 @@ pub(crate) struct ConnectionClose {
 struct ConnectionReader {
     transport: TransportId,
     origin: CallOrigin,
+    channel_methods: Option<Arc<MethodRegistry>>,
     caller_process: Option<PinnedProcess>,
     /// Whether this daemon admits the desktop's client by its signature.
     is_signed_build: bool,
@@ -527,32 +529,32 @@ impl ConnectionReader {
                 return;
             }
         }
+        let after_reply = AfterReply::default();
+        let context = HandlerContext {
+            transport_id: self.transport,
+            origin: self.origin.clone(),
+            channel_methods: self.channel_methods.clone(),
+            caller_process: self.caller_process.clone(),
+            hook_origin: None,
+            cancellation: self.calls.child_token(),
+            recorded_call: None,
+            after_reply: after_reply.clone(),
+        };
         let is_subscribe = self
             .services
             .registry
-            .descriptor(&request.method)
+            .descriptor_for(&request.method, &context)
             .is_some_and(|descriptor| descriptor.procedure_type == ProcedureType::Subscription);
         if is_subscribe && !self.services.subscriptions.has_room(self.transport) {
             self.reply(refused(subscription_limit_reached()), id, permit);
             return;
         }
 
-        let cancellation = self.calls.child_token();
         let call = self.next_call;
         self.next_call += 1;
         let registration = self
             .cancel_table
-            .insert(id.clone(), call, cancellation.clone());
-        let after_reply = AfterReply::default();
-        let context = HandlerContext {
-            transport_id: self.transport,
-            origin: self.origin.clone(),
-            caller_process: self.caller_process.clone(),
-            hook_origin: None,
-            cancellation,
-            recorded_call: None,
-            after_reply: after_reply.clone(),
-        };
+            .insert(id.clone(), call, context.cancellation.clone());
         let answer = self.services.dispatch.dispatch(request, context);
         let pending = PendingCall {
             id,

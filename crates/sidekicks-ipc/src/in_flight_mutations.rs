@@ -142,7 +142,7 @@ impl Dispatch for InFlightMutations {
     ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
         let is_mutating = self
             .registry
-            .descriptor(&request.method)
+            .descriptor_for(&request.method, &context)
             .is_some_and(|descriptor| descriptor.is_mutating);
         if !is_mutating {
             return self.next.dispatch(request, context);

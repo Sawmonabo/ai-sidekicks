@@ -57,6 +57,8 @@ pub(crate) enum Answer {
     Current(oneshot::Sender<Result<RawReply, ClientError>>),
     /// A caller waiting for a subscription's acknowledgment and stream.
     Subscribe(oneshot::Sender<Result<OpenedSubscription, ClientError>>),
+    /// Open the stream only on the caller's exact link, including after waiting for a slot.
+    CurrentSubscribe(oneshot::Sender<Result<OpenedSubscription, ClientError>>),
     /// Nobody: the cancel a stream sends as it is dropped, for the subscription it names; a
     /// failure is logged.
     Detached(SubscriptionId),
@@ -135,11 +137,19 @@ impl Call {
 }
 
 impl Answer {
+    fn opens_lane(&self) -> bool {
+        matches!(self, Self::Subscribe(_) | Self::CurrentSubscribe(_))
+    }
+
+    fn current_only(&self) -> bool {
+        matches!(self, Self::Current(_) | Self::CurrentSubscribe(_))
+    }
+
     /// Settles the call with `error`.
     fn fail(self, error: ClientError) {
         match self {
             Self::Call(sender) | Self::Current(sender) => deliver(sender, Err(error)),
-            Self::Subscribe(sender) => deliver(sender, Err(error)),
+            Self::Subscribe(sender) | Self::CurrentSubscribe(sender) => deliver(sender, Err(error)),
             Self::Detached(_) => tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "A dropped stream's cancel failed"
@@ -290,7 +300,7 @@ impl ClientState {
             if !self
                 .calls
                 .get(key)
-                .is_some_and(|call| matches!(call.answer, Answer::Current(_)))
+                .is_some_and(|call| call.answer.current_only())
             {
                 return true;
             }
@@ -301,6 +311,21 @@ impl ClientState {
 }
 
 impl ClientShared {
+    /// Read both counts under the same client lock as the transition from an opening to
+    /// an admitted lane. Like sending a request, take the link lock inside this lock.
+    pub(crate) fn receive_windows(&self, link: &LinkShared) -> usize {
+        let phase = Phase::InFlight {
+            generation: link.generation(),
+        };
+        let state = self.lock();
+        let pending = state
+            .calls
+            .values()
+            .filter(|call| call.phase == phase && call.answer.opens_lane())
+            .count();
+        link.admitted_windows().saturating_add(pending)
+    }
+
     /// Allocate a link only to the original destination. In particular, never present a
     /// local token to a channel or send held calls to another machine or a replacement key.
     pub(super) fn next_generation(&self, destination: &Destination) -> Result<u64, ClientError> {
@@ -325,7 +350,7 @@ impl ClientShared {
         let id = take_id(&self.next_id);
         let key = CallKey(id);
         let method = request.descriptor.method;
-        let current = matches!(answer, Answer::Current(_));
+        let current = answer.current_only();
         let takes_slot = (pinned.is_none() || current) && request.descriptor.takes_call_slot;
         let resend = (request.descriptor.keyed && !current).then(|| request.clone());
         let message = match encode_request(id, request) {
@@ -476,6 +501,9 @@ impl ClientShared {
                 .calls
                 .remove(&key)
                 .expect("an id in flight names a call");
+            if outcome.is_ok() && call.answer.opens_lane() {
+                link.admit_lane();
+            }
             if call.takes_slot {
                 state.slots_in_use -= 1;
                 if call.method == ControlPlaneCall::DESCRIPTOR.method {
@@ -489,7 +517,7 @@ impl ClientShared {
             Answer::Call(sender) | Answer::Current(sender) => {
                 deliver(sender, outcome.map_err(ClientError::Remote))
             }
-            Answer::Subscribe(sender) => {
+            Answer::Subscribe(sender) | Answer::CurrentSubscribe(sender) => {
                 let opened = outcome
                     .map_err(ClientError::Remote)
                     .and_then(|acknowledgment| {
@@ -510,22 +538,19 @@ impl ClientShared {
         }
     }
 
-    /// Reads the acknowledgment's `subscriptionId`, admits the lane a subscribe call's success
-    /// opens, and registers its stream by that id. Where the acknowledgment carries none the lane
-    /// is still admitted, since the daemon opens it, and fails: the link cancels the subscription
-    /// its lane's first message names, as it does any it holds no stream for.
+    /// Register the already admitted lane's stream. If the acknowledgment lacks a readable
+    /// ID the link cancels the subscription its lane's first message names.
     fn open_subscription(
         self: &Arc<Self>,
         link: &Arc<LinkShared>,
         method: &'static str,
         acknowledgment: RawReply,
     ) -> Result<OpenedSubscription, ClientError> {
-        let probed = probe_subscription_id(&acknowledgment.json);
-        link.admit_lane();
-        let subscription_id = probed.map_err(|error| ClientError::Reply {
-            method: method.to_owned(),
-            source: ReplyError::Read(AttachmentError::Json(error)),
-        })?;
+        let subscription_id =
+            probe_subscription_id(&acknowledgment.json).map_err(|error| ClientError::Reply {
+                method: method.to_owned(),
+                source: ReplyError::Read(AttachmentError::Json(error)),
+            })?;
         let shared = SubscriptionShared::new(method);
         link.register_subscription(subscription_id, Arc::clone(&shared));
         Ok(OpenedSubscription {

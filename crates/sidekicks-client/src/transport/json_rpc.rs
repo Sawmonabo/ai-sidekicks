@@ -296,6 +296,15 @@ impl JsonRpcClient {
         self.issue_typed::<M>(params, Answer::Current, Some(cancel), None)
     }
 
+    /// Send a follow-up only to the exact live connection that opened its stream.
+    pub fn call_on_link<M: Method + 'static>(
+        &self,
+        params: &M::Params,
+        link: &Link,
+    ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M> {
+        self.call_current_on::<M>(params, link.shared())
+    }
+
     /// A subscription's follow-up call. Wait for its normal slot only on the original
     /// responder and fail if it has gone away, even if another link is already open.
     pub(crate) fn call_current_on<M>(
@@ -358,7 +367,36 @@ impl JsonRpcClient {
     where
         M: SubscriptionMethod + 'static,
     {
-        let opening = self.issue(typed_request::<M>(params), Answer::Subscribe, None, None);
+        self.issue_subscription::<M>(params, None)
+    }
+
+    /// Open a stream scoped to this link. A slot wait cannot carry its offer to a
+    /// replacement connection.
+    pub fn subscribe_on_link<M: SubscriptionMethod + 'static>(
+        &self,
+        params: &M::Params,
+        link: &Link,
+    ) -> impl Future<Output = Result<(M::Result, Subscription<M::Emission>), ClientError>>
+    + Send
+    + 'static
+    + use<M> {
+        self.issue_subscription::<M>(params, Some(link.shared()))
+    }
+
+    fn issue_subscription<M: SubscriptionMethod + 'static>(
+        &self,
+        params: &M::Params,
+        link: Option<&Arc<LinkShared>>,
+    ) -> impl Future<Output = Result<(M::Result, Subscription<M::Emission>), ClientError>>
+    + Send
+    + 'static
+    + use<M> {
+        let answer = if link.is_some() {
+            Answer::CurrentSubscribe
+        } else {
+            Answer::Subscribe
+        };
+        let opening = self.issue(typed_request::<M>(params), answer, None, link);
         async move {
             let (acknowledgment, subscription) =
                 opening.await?.into_stream(read_typed_value::<M::Emission>);

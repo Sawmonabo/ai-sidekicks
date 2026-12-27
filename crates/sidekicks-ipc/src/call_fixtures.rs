@@ -59,6 +59,7 @@ struct ChannelFeed {
 pub fn context(transport: u64) -> HandlerContext {
     HandlerContext {
         transport_id: TransportId(transport),
+        channel_methods: None,
         origin: CallOrigin::Local(Some(
             DeviceId::new("device".to_owned()).expect("the id is well formed"),
         )),

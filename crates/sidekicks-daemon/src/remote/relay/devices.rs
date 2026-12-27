@@ -12,6 +12,7 @@ use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 
 use crate::hosted_account::RemoteGrant;
 use crate::remote::channel::Peer;
@@ -30,7 +31,7 @@ struct Device {
 #[derive(Default)]
 struct Counts {
     connected: bool,
-    path: Option<ChannelPath>,
+    path: Option<watch::Receiver<ChannelPath>>,
     last_out: Option<Instant>,
     last_in: Option<Instant>,
     connections: u64,
@@ -38,6 +39,11 @@ struct Counts {
 }
 
 pub(super) struct Connection(Arc<Mutex<Counts>>);
+
+#[derive(Clone)]
+pub(super) struct Activity(Arc<Mutex<Counts>>);
+
+pub(super) struct Showing(Arc<Mutex<Counts>>);
 
 impl RemoteGrant {
     /// Current trusted remote participants, even between relay connections.
@@ -97,7 +103,7 @@ impl Counts {
         DaemonRelayDevice {
             name: BoundedText::new(name.to_owned()).expect("trust names fit the status text bound"),
             connected: self.connected,
-            path: self.path,
+            path: self.path.as_ref().map(|path| *path.borrow()),
             last_frame_out_age_ms: self.last_out.map(age),
             last_frame_in_age_ms: self.last_in.map(age),
             reconnect_count: count(self.connections.saturating_sub(1)),
@@ -107,10 +113,12 @@ impl Counts {
 }
 
 impl Connection {
-    pub(super) fn established(&self) {
-        lock(&self.0).path = Some(ChannelPath::Relay);
+    pub(super) fn activity(&self) -> Activity {
+        Activity(Arc::clone(&self.0))
     }
+}
 
+impl Activity {
     pub(super) fn sent(&self) {
         lock(&self.0).last_out = Some(Instant::now());
     }
@@ -123,13 +131,22 @@ impl Connection {
         let mut counts = lock(&self.0);
         counts.rejected = counts.rejected.saturating_add(1);
     }
+
+    pub(super) fn show(&self, path: watch::Receiver<ChannelPath>) -> Showing {
+        lock(&self.0).path = Some(path);
+        Showing(Arc::clone(&self.0))
+    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let mut counts = lock(&self.0);
-        counts.connected = false;
-        counts.path = None;
+        lock(&self.0).connected = false;
+    }
+}
+
+impl Drop for Showing {
+    fn drop(&mut self) {
+        lock(&self.0).path = None;
     }
 }
 

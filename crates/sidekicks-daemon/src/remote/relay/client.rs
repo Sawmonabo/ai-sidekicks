@@ -2,18 +2,14 @@
 //! never a change of grant, destination or key. Only the authenticated channel
 //! supplies the endpoint that may receive held calls.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use futures::SinkExt as _;
-use futures::channel::mpsc;
 use sidekicks_client::daemon_connection::LINK_REOPEN_WINDOW;
 use sidekicks_client::error::LinkFault;
 use sidekicks_client::transport::json_rpc::{ChannelEndpoint, JsonRpcClient};
 use sidekicks_client::transport::link::Link;
 use sidekicks_contracts::channel::PeerId;
-use sidekicks_contracts::jsonrpc::framing::FramingError;
-use sidekicks_contracts::jsonrpc::framing::frame::Frame;
 use sidekicks_contracts::jsonrpc::negotiation::ConnectionInitializeResponse;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
@@ -21,13 +17,14 @@ use sidekicks_contracts::relay::forwarding::Body;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::NetworkReading;
 use sidekicks_store::machine::identity_key::MachineIdentity;
-use tokio::sync::{mpsc as socket, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::gateway::{self, Outgoing};
+use super::gateway::{self, Frames, Input, Leg, Outgoing, Pending, Write};
 use super::{Channels, End, Relay, RelayError, Socket};
-use crate::remote::channel::{Channel, ChannelError, ChannelFrame, Peer, Received};
+use crate::remote::channel::{Channel, ChannelError, Peer, Received};
+use crate::remote::direct::{self, Command};
 
 /// A desktop consumer holds this computer's one client until its last view closes.
 pub(crate) struct RemoteClient {
@@ -61,21 +58,23 @@ pub(crate) enum State {
 /// Owned by the grant's active connection set, independently of consumer handles.
 pub(in crate::remote) struct Destination {
     pub(in crate::remote) peer: Peer,
+    legs: mpsc::Sender<Leg>,
     rpc: JsonRpcClient,
     status: watch::Sender<ConnectionStatus>,
     end: CancellationToken,
 }
 
-/// The client side of a single relay socket. The first successful handshake
-/// starts one link. A scheduled rekey keeps the same link and subscriptions.
+/// The device's sealed relay session can outlive the link and carry a fallback.
 pub(super) struct Connection {
     pub(super) channel: Channel,
-    initialized: Option<oneshot::Sender<ChannelEndpoint>>,
-    incoming: mpsc::Sender<Result<Frame, FramingError>>,
+    legs: mpsc::Sender<Leg>,
+    writes: mpsc::Sender<Outgoing>,
+    stun: String,
+    input: Option<Input>,
 }
 
 struct OpenLink<'a> {
-    link: Link,
+    link: &'a Link,
     status: &'a watch::Sender<ConnectionStatus>,
 }
 
@@ -95,13 +94,15 @@ impl Drop for OpenLink<'_> {
     fn drop(&mut self) {
         self.link.close(LinkFault::Closed);
         self.status.send_modify(|status| {
-            status.state = State::Connecting(Instant::now());
+            if matches!(status.state, State::Connected(_)) {
+                status.state = State::Connecting(Instant::now());
+            }
         });
     }
 }
 
 impl Destination {
-    pub(in crate::remote) fn new(peer: Peer) -> (Self, Arc<RemoteClient>) {
+    pub(in crate::remote) fn new(peer: Peer, legs: mpsc::Sender<Leg>) -> (Self, Arc<RemoteClient>) {
         let (status, reading) = watch::channel(ConnectionStatus {
             generation: 0,
             state: State::Connecting(Instant::now()),
@@ -116,6 +117,7 @@ impl Destination {
         (
             Self {
                 peer,
+                legs,
                 rpc,
                 status,
                 end,
@@ -171,73 +173,99 @@ impl Destination {
         identity: Arc<MachineIdentity>,
         socket: Socket,
         network: watch::Receiver<NetworkReading>,
-        writes: socket::Sender<Outgoing>,
-        pending: socket::Receiver<Outgoing>,
+        writes: mpsc::Sender<Outgoing>,
+        pending: mpsc::Receiver<Outgoing>,
+        stun: String,
     ) -> Result<End, RelayError> {
         let (channel, offer) = Channel::offer(identity, self.peer.clone())?;
-        let (incoming, frames) = mpsc::channel(0);
-        let (opened, endpoint) = oneshot::channel();
         let deadline = channel.deadline();
         let connection = Connection {
             channel,
-            initialized: Some(opened),
-            incoming,
+            legs: self.legs.clone(),
+            writes,
+            stun,
+            input: None,
         };
         let mut relay = Relay::new(socket, Channels::Machine(Box::new(connection)), pending);
         timeout_at(deadline, relay.forward(None, Body::Data(offer))).await??;
-        let client = async {
-            let endpoint = endpoint.await.map_err(|_| RelayError::Protocol)?;
-            let (initialized, link) = self
-                .rpc
-                .open_channel(&endpoint, frames, gateway::writer(None, writes))
-                .await
-                .map_err(|_| RelayError::Protocol)?;
-            let link = OpenLink {
-                link,
-                status: &self.status,
-            };
-            self.status.send_modify(|status| {
-                status.generation = status.generation.wrapping_add(1);
-                status.state = State::Connected(initialized);
-            });
-            link.link.ended().await;
-            Ok(End::Lost)
+        relay.run(network).await
+    }
+
+    pub(super) async fn initialize(
+        &self,
+        frames: Frames,
+        writes: mpsc::Sender<Write>,
+        commands: mpsc::Sender<Command>,
+        exposed: &OnceLock<Link>,
+    ) {
+        let PeerId::Machine { machine_id } = self.peer.id() else {
+            return;
         };
+        let endpoint = ChannelEndpoint {
+            machine_id: machine_id.clone(),
+            channel_key: self.peer.channel_key(),
+        };
+        let Ok((initialized, link)) = self
+            .rpc
+            .open_channel(&endpoint, frames, gateway::writer(writes))
+            .await
+        else {
+            return;
+        };
+        let link = OpenLink {
+            link: exposed.get_or_init(|| link),
+            status: &self.status,
+        };
+        self.status.send_modify(|status| {
+            status.generation = status.generation.wrapping_add(1);
+            status.state = State::Connected(initialized);
+        });
+        let setup = direct::offer(commands, self.rpc.clone(), link.link);
         tokio::select! {
-            biased;
-            result = relay.run(network) => result,
-            result = client => result,
+            _ = link.link.ended() => {}
+            () = setup => {
+                link.link.ended().await;
+            }
         }
     }
 }
 
 impl Connection {
-    pub(super) async fn receive(&mut self, bytes: Bytes) -> Result<Option<Bytes>, RelayError> {
+    pub(super) async fn receive(
+        &mut self,
+        bytes: Bytes,
+        pending: &mut Pending,
+    ) -> Result<Option<Bytes>, RelayError> {
         match self.channel.receive(&bytes).await? {
             Received::Send(bytes) => Ok(Some(bytes)),
             Received::Ready { reply } => {
-                if let Some(opened) = self.initialized.take() {
+                if self.input.is_none() {
                     let peer = self.channel.authenticated().ok_or(RelayError::Protocol)?;
-                    let PeerId::Machine { machine_id } = peer.id() else {
-                        return Err(RelayError::Protocol);
-                    };
-                    opened
-                        .send(ChannelEndpoint {
-                            machine_id: machine_id.clone(),
-                            channel_key: peer.channel_key(),
-                        })
-                        .map_err(|_| RelayError::Protocol)?;
+                    let input = Input::attach(
+                        peer,
+                        self.writes.clone(),
+                        None,
+                        None,
+                        self.stun.clone(),
+                        &self.legs,
+                    )
+                    .await
+                    .ok_or(RelayError::Protocol)?;
+                    self.input = Some(input);
                 }
                 Ok(reply)
             }
-            Received::Message(ChannelFrame::Lane(frame)) => {
-                self.incoming
-                    .send(Ok(frame))
-                    .await
-                    .map_err(|_| RelayError::Protocol)?;
-                Ok(None)
+            Received::Message(frame) => {
+                if self
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.deliver(frame, pending))
+                {
+                    Ok(None)
+                } else {
+                    Err(RelayError::Protocol)
+                }
             }
-            Received::Message(ChannelFrame::CutOver) => Err(RelayError::Protocol),
         }
     }
 }
