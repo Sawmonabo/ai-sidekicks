@@ -43,6 +43,7 @@ mod actions;
 mod call;
 mod feed;
 mod link;
+mod push;
 mod stream;
 
 pub(crate) use self::feed::DeviceFollower;

@@ -79,26 +79,19 @@ CREATE INDEX idx_trust_statements_order
   ON trust_statements(relay_origin, user_id, position);
 
 -- Owner: Plan-025
--- One row per device the chain trusts or has revoked. Kept until the account is gone; a
--- forgotten device's row goes.
-CREATE TABLE trusted_devices (
-  device_id               TEXT PRIMARY KEY,
-  relay_origin            TEXT NOT NULL,
-  user_id                 TEXT NOT NULL,
-  public_key              BLOB NOT NULL,
-  key_algorithm           TEXT NOT NULL
-                          CHECK(key_algorithm IN ('p256', 'ed25519')),  -- every public key carries its algorithm, because the Secure Enclave has no Ed25519
-  name                    TEXT NOT NULL,
-  platform                TEXT NOT NULL,
-  trusted_by_statement    TEXT NOT NULL,  -- the statement that trusts it
-  revoked_at              TEXT,                   -- NULL while trusted
-  notification_settings   TEXT,                   -- JSON: the device's switches {notifyOutsideTheApp, countOnAppIcon, kinds}, handed over by device.notificationSettings.update; the device holds the source of truth
-  push_key                BLOB,                   -- the key a push notice to this device is sealed to
-  web_push_keys           TEXT,                   -- JSON: the web client's subscription keys {p256dh, auth}; NULL on every other device
+-- The current copy of the device's notification settings and push keys, supplied through
+-- its own authenticated channel. Revocation removes the copy and all its push receipts.
+CREATE TABLE device_notification_settings (
+  relay_origin          TEXT NOT NULL,
+  user_id               TEXT NOT NULL,
+  device_id             TEXT NOT NULL,
+  trusted_by_statement  TEXT NOT NULL,
+  settings              TEXT NOT NULL,    -- DeviceNotificationSettingsUpdateRequest JSON
+  after_version         INTEGER NOT NULL, -- machine-wide attention version at handoff
+  PRIMARY KEY (relay_origin, user_id, device_id),
   FOREIGN KEY (relay_origin, user_id, trusted_by_statement)
-    REFERENCES trust_statements(relay_origin, user_id, statement_hash) ON DELETE CASCADE,
-  CHECK(revoked_at IS NULL OR (notification_settings IS NULL AND push_key IS NULL AND web_push_keys IS NULL))  -- the switches and push keys are kept until the device is revoked
-) STRICT;
+    REFERENCES trust_statements(relay_origin, user_id, statement_hash) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
 
 -- Owner: Plan-025
 -- The ports this machine shares with the account's devices: only listed ports, and only loopback,

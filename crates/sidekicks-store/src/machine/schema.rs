@@ -63,6 +63,19 @@ CREATE UNIQUE INDEX idx_trust_statements_opening
 CREATE INDEX idx_trust_statements_order
   ON trust_statements(relay_origin, user_id, position);
 
+-- The last notification handoff, bound to the link that authorized it.
+CREATE TABLE device_notification_settings (
+  relay_origin          TEXT NOT NULL,
+  user_id               TEXT NOT NULL,
+  device_id             TEXT NOT NULL,
+  trusted_by_statement  TEXT NOT NULL,
+  settings              TEXT NOT NULL,
+  after_version         INTEGER NOT NULL,
+  PRIMARY KEY (relay_origin, user_id, device_id),
+  FOREIGN KEY (relay_origin, user_id, trusted_by_statement)
+    REFERENCES trust_statements(relay_origin, user_id, statement_hash) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
 -- This machine's registration: one row per machine and owning user.
 CREATE TABLE machine_trust_state (
   machine_id      TEXT NOT NULL,

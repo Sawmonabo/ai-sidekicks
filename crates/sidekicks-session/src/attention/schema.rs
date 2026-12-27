@@ -4,9 +4,9 @@
 //!
 //! The entries are a projection of the session events, written in each event's own write and
 //! rebuilt from the log; the deliveries, the seen marks and the counts are the daemon's own
-//! writes, which a rebuild leaves alone. Only the web address's send queue refers to another
-//! table, the deliveries, so a purge's delete of a delivery takes its queued message with it and
-//! the purge deletes the rest in any order. A provider's new build is never an entry row: the
+//! writes, which a rebuild leaves alone. A purge takes a queued web message with its
+//! delivery. Push receipts survive the entry so its removal can withdraw the notice,
+//! but leave with the device's link. A provider's new build is never an entry row: the
 //! projection lists it from the provider drivers' record of each provider's builds, which this
 //! part's list therefore holds.
 
@@ -90,6 +90,7 @@ CREATE TABLE attention_deliveries (
   web_address_attempt_count  INTEGER CHECK(web_address_attempt_count IS NULL
                                            OR web_address_attempt_count >= 0),
   digested_at                TEXT,             -- when an email digest carried it
+  push_version               INTEGER,          -- machine version at the first decision, unless quiet
   muted_at_decision          TEXT,             -- the session's mute when it was decided
   CHECK((web_address_state IS NULL) = (web_address_attempt_count IS NULL))
 ) STRICT;
@@ -97,6 +98,29 @@ CREATE TABLE attention_deliveries (
 -- The undecided entries a resolving entry hands its banner back to.
 CREATE INDEX idx_attention_deliveries_merged_into ON attention_deliveries(merged_into)
   WHERE merged_into IS NOT NULL;
+
+-- One version per closed batch, unchanged by a handed-back banner.
+CREATE INDEX idx_attention_push_version ON attention_deliveries(push_version)
+  WHERE push_version IS NOT NULL;
+
+-- Receipts survive attention purges so the sender can withdraw a deleted wait.
+CREATE TABLE push_deliveries (
+  relay_origin  TEXT NOT NULL,
+  user_id       TEXT NOT NULL,
+  device_id     TEXT NOT NULL,
+  entry_id      TEXT NOT NULL,
+  moment_id     TEXT NOT NULL,
+  collapse_id   TEXT NOT NULL,
+  withdrawable INTEGER NOT NULL CHECK(withdrawable IN (0, 1)),
+  state         TEXT NOT NULL CHECK(state IN ('sent', 'replaced')),
+  sent_at       TEXT NOT NULL,
+  PRIMARY KEY (relay_origin, user_id, device_id, entry_id),
+  FOREIGN KEY (relay_origin, user_id, device_id)
+    REFERENCES device_notification_settings(relay_origin, user_id, device_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_push_deliveries_sent_at ON push_deliveries(sent_at);
+CREATE UNIQUE INDEX idx_push_deliveries_current
+  ON push_deliveries(relay_origin, user_id, device_id, collapse_id) WHERE state = 'sent';
 
 -- How far the person has seen each subject, as the session's newest event sequence when they
 -- looked: a session's own row has run_id '', a workflow run's names the run.

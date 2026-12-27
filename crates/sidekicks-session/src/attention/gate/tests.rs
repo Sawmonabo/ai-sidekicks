@@ -45,6 +45,7 @@ async fn a_failed_settings_read_withholds_every_channel() {
             AttentionTrigger::PendingApproval,
             None,
         )],
+        false,
     )
     .await
     .expect("the decision is written");
@@ -100,7 +101,7 @@ async fn a_mute_after_the_decision_read_withholds_the_end_it_decided() {
         )
         .expect("the test mutes the session");
 
-    write_decisions(&harness.writer, &decisions)
+    write_decisions(&harness.writer, &decisions, false)
         .await
         .expect("the decisions are written");
 
@@ -131,6 +132,7 @@ async fn a_decision_for_a_session_purged_after_the_read_writes_no_delivery_and_n
             AttentionTrigger::RunCompleted,
             None,
         )],
+        false,
     )
     .await
     .expect("the decisions are written");

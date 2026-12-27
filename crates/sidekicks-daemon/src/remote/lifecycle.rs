@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::device::DeviceNotificationSettingsUpdate;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{
     DisplacedRelay, MachineSettings, RemoteControlApprovals, RemoteControlOwner,
@@ -18,6 +19,7 @@ use sidekicks_contracts::trust_statement::MachineIdentityKey;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_platforms::{NetworkReading, NetworkWatch};
+use sidekicks_session::attention::service::AttentionService;
 use sidekicks_std::retry::waits::retry_wait;
 use sidekicks_std::scheduler::{Scheduler, WakeSignal};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
@@ -57,6 +59,7 @@ pub(crate) struct RemoteControl {
     file: Arc<MachineSettingsFile>,
     scheduler: Arc<Scheduler>,
     shared_ports: Arc<SharedPorts>,
+    attention: Arc<AttentionService>,
     clients: clients::Requests,
     changes: Mutex<()>,
     // Held only by the cancellable connection scope. A turn-off waits for it to drain.
@@ -67,24 +70,42 @@ pub(crate) struct RemoteControl {
 
 impl RemoteControl {
     /// Bind the existing account and settings writer without starting remote work.
-    /// Fails if the local Connect here method is already registered.
+    /// Fails if either method is already registered.
     pub(crate) fn new(
         registry: &mut MethodRegistryBuilder,
         account: &Arc<HostedSignIn>,
         file: &Arc<MachineSettingsFile>,
         scheduler: &Arc<Scheduler>,
         shared_ports: Arc<SharedPorts>,
+        attention: &Arc<AttentionService>,
     ) -> Result<Arc<Self>, RegistrationError> {
         let service = Arc::new(Self {
             account: Arc::clone(account),
             file: Arc::clone(file),
             scheduler: Arc::clone(scheduler),
             shared_ports,
+            attention: Arc::clone(attention),
             clients: clients::Requests::default(),
             changes: Mutex::new(()),
             connected: Mutex::new(()),
             changed: watch::Sender::new(()),
         });
+        let remote = Arc::clone(&service);
+        registry.register::<DeviceNotificationSettingsUpdate, _>(move |request, context| {
+            let remote = Arc::clone(&remote);
+            async move {
+                remote
+                    .account
+                    .notification_settings(
+                        &remote.attention,
+                        context.origin,
+                        request,
+                        &context.cancellation,
+                    )
+                    .await
+            }
+            .boxed()
+        })?;
         let remote = Arc::clone(&service);
         registry.register::<RelayReconnect, _>(move |_, context| {
             let remote = Arc::clone(&remote);
@@ -611,6 +632,9 @@ impl RemoteControl {
         let scope = grant.stop.child_token();
         let _cancel = scope.clone().drop_guard();
         let _tunnels = self.shared_ports.allow_tunnels(grant, &scope);
+        let pushes = self.attention.follow_push(&grant.identity, async |push| {
+            self.account.send_push(grant, push).await
+        });
         let connections = relay::Connections {
             grant,
             direct,
@@ -626,6 +650,7 @@ impl RemoteControl {
             result = self.connect(grant, network.clone(), listener, &scope, registered) => result,
             () = connections.listen(services, incoming) => Err(HandlerError::Canceled),
             () = self.serve_clients(&connections, network) => Ok(()),
+            () = pushes => Err(HandlerError::Canceled),
         }
     }
 

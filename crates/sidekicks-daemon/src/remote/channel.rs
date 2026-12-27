@@ -156,7 +156,7 @@ impl Peer {
     }
 
     /// Current name in the signed chain.
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         self.name.as_str()
     }
 

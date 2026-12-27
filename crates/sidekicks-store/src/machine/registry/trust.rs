@@ -88,6 +88,20 @@ impl TrustedSuffix {
             {
                 writes.push(record_local_machine_rename(machine_id, name));
             }
+            if let TrustStatement::DeviceRevoked { device_id, .. } = statement {
+                writes.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "DELETE FROM device_notification_settings
+                           WHERE relay_origin = @origin AND user_id = @user AND device_id = @device",
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@origin", origin.as_str()),
+                        text_binding("@user", user.text().as_str()),
+                        text_binding("@device", device_id.as_str()),
+                    ]),
+                    expected_row_count: None,
+                });
+            }
             previous = Some(hash);
         }
     }

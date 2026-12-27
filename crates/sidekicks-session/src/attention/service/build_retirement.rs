@@ -1,4 +1,4 @@
-//! The provider build retirement's job: the one retirement armed on the wall clock's timer, which
+//! The provider build and push retirement job: the one retirement armed on the wall clock's timer, which
 //! fires across sleep, and the retry of a job a refused timer or a failed retirement left empty, a
 //! minute later on the monotonic clock and again each minute while it keeps failing.
 
@@ -12,15 +12,14 @@ use jiff::Timestamp;
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use crate::attention::retention::next_provider_build_retirement;
+use crate::attention::retention::next_retirement;
 use crate::attention::service::{AttentionService, AttentionServiceError};
 
 /// The retirement's job name, as the program's log names it.
-pub(super) const PROVIDER_BUILD_RETIREMENT_JOB: &str = "attention provider build retirement";
+pub(super) const RETIREMENT_JOB: &str = "attention retirement";
 
 /// The retry's job name, as the program's log names it.
-pub(super) const PROVIDER_BUILD_RETIREMENT_RETRY_JOB: &str =
-    "attention provider build retirement retry";
+pub(super) const RETIREMENT_RETRY_JOB: &str = "attention retirement retry";
 
 impl InstantJob for AttentionService {
     fn armed_instant(&self) -> &ArmedInstant {
@@ -40,20 +39,20 @@ impl InstantJob for AttentionService {
     }
 
     fn rearm(self: Arc<Self>) -> BoxFuture<'static, ()> {
-        async move { self.arm_provider_build_retirement().await }.boxed()
+        async move { self.arm_retirement().await }.boxed()
     }
 }
 
 impl AttentionService {
-    /// Arms the next provider build line's retirement on the wall clock's timer in place of the
+    /// Arms the next provider build or push retirement on the wall clock's timer in place of the
     /// one armed; a failed read schedules the retry while none is armed. Boxed, since a fired
     /// retirement's advance awaits it in turn.
-    pub(super) fn arm_provider_build_retirement(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+    pub(super) fn arm_retirement(self: &Arc<Self>) -> BoxFuture<'_, ()> {
         async move {
             match self
                 .pool
                 .read(ReadLength::Short, |connection| {
-                    Ok::<_, AttentionServiceError>(next_provider_build_retirement(connection)?)
+                    Ok::<_, AttentionServiceError>(next_retirement(connection)?)
                 })
                 .await
             {

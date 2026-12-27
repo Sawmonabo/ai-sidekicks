@@ -1,0 +1,143 @@
+//! Read the same public name and state as the banner immediately before posting.
+
+use sidekicks_contracts::attention::{AttentionId, AttentionItem, AttentionSeverity, PushNotice};
+use sidekicks_contracts::machine::settings::{NotificationKind, RemoteControlOwner};
+use sidekicks_contracts::push::PushCollapseId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::base64::Base64UrlText;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_store::database::stored_column::safe_int_column;
+
+use super::{
+    AttentionService, AttentionServiceError, Connection, DeviceNotificationSettingsUpdateRequest,
+    DevicePush, ReadLength, UndecidedEntry,
+};
+use crate::attention::read::read_attention_entry;
+
+impl AttentionService {
+    /// Project the selected entry and recheck the recipient before a visible post.
+    pub(super) async fn visible_notice(
+        &self,
+        owner: &RemoteControlOwner,
+        device: &DeviceId,
+        settings: &DeviceNotificationSettingsUpdateRequest,
+        entry: &UndecidedEntry,
+        kind: NotificationKind,
+        version: u64,
+    ) -> Result<Option<DevicePush>, AttentionServiceError> {
+        let id = entry.id.clone();
+        let owner = owner.clone();
+        let device = device.clone();
+        let settings = settings.clone();
+        let presence = self.presence.clone();
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                // A slow earlier delivery may have crossed a new connection, mute,
+                // revocation or change of settings. Do not post the old decision.
+                let current = snapshot
+                    .prepare_cached(
+                        "SELECT EXISTS (
+                   SELECT 1 FROM device_notification_settings AS recipient
+                   JOIN attention_entries AS entry ON entry.id = ?4
+                   LEFT JOIN sessions ON sessions.id = entry.session_id
+                   WHERE recipient.relay_origin = ?1 AND recipient.user_id = ?2
+                     AND recipient.device_id = ?3 AND recipient.after_version < ?5
+                     AND entry.resolved_at IS NULL AND (?6 OR sessions.muted_at IS NULL))",
+                    )?
+                    .query_row(
+                        (
+                            owner.account.expected_relay_origin.as_str(),
+                            owner.account.expected_user_id.text().as_str(),
+                            device.as_str(),
+                            id.as_str(),
+                            version,
+                            !matches!(kind, NotificationKind::Finished | NotificationKind::Failed),
+                        ),
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if !current {
+                    return Ok(None);
+                }
+                let Some((item, _)) = read_attention_entry(&snapshot, &id)? else {
+                    return Ok(None);
+                };
+                let (session_id, workflow_run_id, moment_id, display_name, state_word, at) =
+                    match item {
+                        AttentionItem::Moment(item) => (
+                            item.session_id,
+                            item.workflow_run_id,
+                            item.moment_id,
+                            item.display_name,
+                            item.state_word,
+                            item.created_at,
+                        ),
+                        AttentionItem::Notify(item) => (
+                            item.session_id,
+                            Some(item.run_id),
+                            item.moment_id,
+                            item.display_name,
+                            item.state_word,
+                            item.created_at,
+                        ),
+                        AttentionItem::ProviderBuild(_) => return Ok(None),
+                    };
+                let waiting_count = waiting_count(&snapshot, &settings)?;
+                snapshot.commit()?;
+                if presence.read().devices.iter().any(|connected| {
+                    connected.device_id == device
+                        || (connected.app_visible && kind != NotificationKind::NotifyStep)
+                }) {
+                    return Ok(None);
+                }
+                let collapse_id = collapse_id(&owner, &moment_id);
+                Ok(Some(DevicePush {
+                    device_id: device,
+                    settings,
+                    notice: PushNotice::Show {
+                        machine_id: owner.machine_id,
+                        machine_name: None,
+                        session_id,
+                        workflow_run_id,
+                        collapse_id,
+                        moment_id,
+                        display_name,
+                        state_word,
+                        kind,
+                        waiting_count,
+                        at,
+                    },
+                }))
+            })
+            .await
+    }
+}
+
+/// This machine's contribution to a device's badge, only when requested.
+pub(super) fn waiting_count(
+    reader: &Connection,
+    settings: &DeviceNotificationSettingsUpdateRequest,
+) -> rusqlite::Result<Option<SafeInt<0>>> {
+    if !settings.count_on_app_icon {
+        return Ok(None);
+    }
+    reader
+        .prepare_cached(
+            "SELECT count(*) FROM attention_entries WHERE severity = ?1 AND resolved_at IS NULL",
+        )?
+        .query_row(
+            [<&'static str>::from(AttentionSeverity::Actionable)],
+            |row| safe_int_column(row, 0),
+        )
+        .map(Some)
+}
+
+// A topic belongs to one machine and one stable moment, independent of its
+// state or its mutable display name. Web Push allows 32 base64url characters.
+fn collapse_id(owner: &RemoteControlOwner, moment: &AttentionId) -> PushCollapseId {
+    let key = serde_json::to_vec(&(&owner.machine_id, moment)).expect("ids serialize");
+    let hash = blake3::hash(&key);
+    let topic = Base64UrlText::<32, 32>::encode(&hash.as_bytes()[..24])
+        .expect("24 bytes encode as 32 characters");
+    PushCollapseId::new(topic.as_str().to_owned()).expect("the topic is base64url")
+}

@@ -21,7 +21,8 @@ use sidekicks_contracts::attention::{AttentionSeverity, AttentionWebAddressState
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::build_record::{is_retirement_due, listed_builds, retirement_statements};
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::optional_text_column;
 
 use crate::attention::projection::{binding, session_binding, statement, version_bump_sql};
 use crate::attention::provider_build::record_change_statements;
@@ -134,33 +135,47 @@ pub fn advance_retention_statements(session_id: SessionId, now: Timestamp) -> Ve
     statements
 }
 
-/// The write that retires every provider build moved to that was recorded more than a day before
+// The earliest push expiry uses the same 24-hour cut and timer as build retirement.
+fn first_push(reader: &Connection) -> rusqlite::Result<Option<WireInstant>> {
+    reader
+        .prepare_cached("SELECT min(sent_at) FROM push_deliveries")?
+        .query_row([], |row| {
+            optional_text_column(row, 0, WireInstant::try_from)
+        })
+}
+
+/// Retire sent receipts and every provider build moved to that was recorded more than a day before
 /// `now`, read on `reader`, with the bump of the machine's count; empty when none is due, so a pass
 /// that retires nothing wakes no follower. `now` is the caller's clock. Fails when the read fails.
-pub(crate) fn provider_build_retirement_statements(
+pub(crate) fn due_retirement_statements(
     reader: &Connection,
     now: Timestamp,
 ) -> rusqlite::Result<Vec<WriteStatement>> {
     let before = retained_before(now);
-    if !is_retirement_due(reader, &before)? {
-        return Ok(Vec::new());
+    let mut statements = Vec::new();
+    if first_push(reader)?.is_some_and(|sent| sent.as_str() < before.as_str()) {
+        statements.push(statement(
+            "DELETE FROM push_deliveries WHERE sent_at < @before",
+            vec![text_binding("@before", before.as_str())],
+        ));
     }
-    let at = WireInstant::from_timestamp(now).expect("the clock's instant is after year 0000");
-    let mut statements = record_change_statements();
-    statements.extend(retirement_statements(&before, &at));
+    if is_retirement_due(reader, &before)? {
+        let at = WireInstant::from_timestamp(now).expect("the clock's instant is after year 0000");
+        statements.extend(record_change_statements());
+        statements.extend(retirement_statements(&before, &at));
+    }
     Ok(statements)
 }
 
-/// The first instant at which a listed provider build moved to is due to retire, read on `reader`:
+/// The first instant at which a push or a provider build is due to retire:
 /// one millisecond past a day after the earliest was recorded; `None` while none is listed. Fails
 /// when the read fails.
-pub(crate) fn next_provider_build_retirement(
-    reader: &Connection,
-) -> rusqlite::Result<Option<Timestamp>> {
+pub(crate) fn next_retirement(reader: &Connection) -> rusqlite::Result<Option<Timestamp>> {
     Ok(listed_builds(reader)?
         .into_iter()
         .filter(|build| build.from_version.is_some())
         .filter_map(|build| build.recorded_at.timestamp())
+        .chain(first_push(reader)?.and_then(|sent| sent.timestamp()))
         .min()
         .and_then(|recorded_at| {
             recorded_at

@@ -1,0 +1,265 @@
+//! Push follows the first decision of the same windows the desktop uses. A slow
+//! post can coalesce change signals, so advance through committed decision batches,
+//! then check the outstanding receipts against the latest projection.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use rusqlite::{Connection, OptionalExtension as _, Row};
+use sidekicks_contracts::attention::{AttentionTrigger, PushNotice};
+use sidekicks_contracts::device::DeviceNotificationSettingsUpdateRequest;
+use sidekicks_contracts::machine::settings::{NotificationKind, RemoteControlOwner};
+use sidekicks_contracts::trust_statement::{DeviceId, TrustStatementHash};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::text_binding;
+use sidekicks_store::database::stored_column::{StoredJsonFault, closed_word, text_column};
+
+use super::{AttentionService, AttentionServiceError, UndecidedEntry};
+use crate::attention::changes::{MACHINE_SCOPE_KEY, scope_version};
+use crate::attention::gate::allowed_kind;
+use crate::attention::projection::statement;
+use crate::attention::retention::ENTRY_SEQUENCE;
+
+mod notices;
+mod receipts;
+
+/// Scope cursor, batch, recipients, current decision, count and resolved wait.
+pub(super) const STATEMENT_CAPACITY: usize = 6;
+
+/// One device's own keys and the approved notification to seal for it. Never logged.
+pub struct DevicePush {
+    /// The recipient established by the settings handoff.
+    pub device_id: DeviceId,
+    /// The last settings handed over by this device.
+    pub settings: DeviceNotificationSettingsUpdateRequest,
+    /// Only the recipient may see this payload.
+    pub notice: PushNotice,
+}
+
+// Reuse the same parser when following a receipt, never including the raw
+// subscription keys in a database failure.
+fn device_settings(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<DeviceNotificationSettingsUpdateRequest> {
+    text_column(row, column, |value| {
+        serde_json::from_str(&value).map_err(StoredJsonFault::from)
+    })
+}
+
+// The first decision of one closed batch. Banner resettlement never advances this cursor.
+static BATCH: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT attention_entries.id, attention_entries.session_id,
+            attention_entries.workflow_run_id, attention_entries.trigger, attention_entries.severity,
+            attention_entries.resolved_at IS NOT NULL, {ENTRY_SEQUENCE},
+            COALESCE(delivery.muted_at_decision, session_row.muted_at), delivery.push_version
+       FROM attention_deliveries AS delivery
+       JOIN attention_entries ON attention_entries.id = delivery.entry_id
+       LEFT JOIN sessions AS session_row ON session_row.id = attention_entries.session_id
+      WHERE delivery.push_version = (
+        SELECT min(push_version) FROM attention_deliveries
+         WHERE push_version > ?1 AND push_version <= ?2)"
+    )
+});
+
+struct Batch {
+    version: u64,
+    entries: Vec<UndecidedEntry>,
+}
+
+impl Batch {
+    fn read(reader: &Connection, after: u64, through: u64) -> rusqlite::Result<Option<Self>> {
+        let mut statement = reader.prepare_cached(&BATCH)?;
+        let mut rows = statement.query((after, through))?;
+        let Some(first) = rows.next()? else {
+            return Ok(None);
+        };
+        let version = first.get(8)?;
+        let mut entries = vec![UndecidedEntry::of_row(first)?];
+        while let Some(row) = rows.next()? {
+            entries.push(UndecidedEntry::of_row(row)?);
+        }
+        Ok(Some(Self { version, entries }))
+    }
+
+    // Merge within this device's enabled kinds. A Notify step always stands alone.
+    fn selected(
+        &self,
+        settings: &DeviceNotificationSettingsUpdateRequest,
+    ) -> Vec<(&UndecidedEntry, NotificationKind)> {
+        let mut picked = HashMap::new();
+        let mut selected = Vec::new();
+        for entry in &self.entries {
+            let Some(kind) = allowed_kind(
+                settings.notify_outside_the_app,
+                settings.kinds,
+                entry.trigger,
+                entry.muted_at.is_some(),
+                entry.is_resolved,
+                false,
+            ) else {
+                continue;
+            };
+            if entry.trigger == AttentionTrigger::WorkflowNotify {
+                selected.push((entry, kind));
+            } else {
+                let best = picked.entry(entry.subject).or_insert((entry, kind));
+                if entry.priority() > best.0.priority() {
+                    *best = (entry, kind);
+                }
+            }
+        }
+        selected.extend(picked.into_values());
+        selected
+    }
+}
+
+impl AttentionService {
+    /// Replace this link's last handoff under its verified statement. The handoff covers
+    /// only later decisions, so a connected device cannot replay earlier live notices.
+    /// Fails if the link has gone or the writer refuses the update.
+    pub async fn set_device_notifications(
+        &self,
+        owner: &RemoteControlOwner,
+        device: &DeviceId,
+        link: &TrustStatementHash,
+        settings: &DeviceNotificationSettingsUpdateRequest,
+    ) -> Result<(), AttentionServiceError> {
+        let mut bindings = receipts::recipient(owner, device);
+        let json = serde_json::to_string(settings).expect("typed device settings serialize");
+        bindings.extend([
+            text_binding("@link", link.as_str()),
+            text_binding("@settings", &json),
+        ]);
+        self.writer
+            .write(vec![statement(
+                "INSERT INTO device_notification_settings
+             (relay_origin, user_id, device_id, trusted_by_statement, settings, after_version)
+             VALUES (@origin, @user, @device, @link, @settings,
+                     COALESCE((SELECT version FROM attention_versions WHERE scope_key = ''), 0))
+             ON CONFLICT (relay_origin, user_id, device_id) DO UPDATE SET
+               trusted_by_statement = excluded.trusted_by_statement,
+               settings = excluded.settings, after_version = excluded.after_version",
+                bindings,
+            )])
+            .await?;
+        Ok(())
+    }
+
+    /// Run inside one approved connection scope. A new scope starts at the current
+    /// decision, never replaying notices raised while the computer was disabled.
+    /// Previously delivered waits can still need withdrawal after a restart.
+    pub async fn follow_push(
+        self: &Arc<Self>,
+        owner: &RemoteControlOwner,
+        send: impl AsyncFn(DevicePush) -> bool,
+    ) {
+        let mut changes = self.follow(None);
+        let mut after = *changes.borrow_and_update();
+        if after == 0 {
+            match self
+                .pool
+                .read(ReadLength::Short, |reader| {
+                    Ok::<_, AttentionServiceError>(scope_version(reader, MACHINE_SCOPE_KEY)?)
+                })
+                .await
+            {
+                Ok(version) => after = version,
+                Err(_) => {
+                    tracing::warn!("Couldn't read the starting attention count for push");
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                    after = *changes.borrow_and_update();
+                }
+            }
+        }
+        loop {
+            let through = after.max(*changes.borrow_and_update());
+            if let Err(error) = self.deliver_changes(owner, after, through, &send).await {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "Couldn't read or record push deliveries"
+                );
+            }
+            after = through;
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn deliver_changes(
+        self: &Arc<Self>,
+        owner: &RemoteControlOwner,
+        mut after: u64,
+        through: u64,
+        send: &impl AsyncFn(DevicePush) -> bool,
+    ) -> Result<(), AttentionServiceError> {
+        while after < through {
+            let Some(batch) = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, AttentionServiceError>(Batch::read(reader, after, through)?)
+                })
+                .await?
+            else {
+                break;
+            };
+            after = batch.version;
+            // Keep only one subscription's keys while dispatching a batch. A new
+            // handoff necessarily starts after this version.
+            let mut previous = String::new();
+            loop {
+                let account = owner.account.clone();
+                let next = self
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        let mut query = reader.prepare_cached(
+                            "SELECT device_id, settings FROM device_notification_settings
+                          WHERE relay_origin = ?1 AND user_id = ?2 AND after_version < ?3
+                            AND device_id > ?4 ORDER BY device_id LIMIT 1",
+                        )?;
+                        Ok::<_, AttentionServiceError>(
+                            query
+                                .query_row(
+                                    (
+                                        account.expected_relay_origin.as_str(),
+                                        account.expected_user_id.text().as_str(),
+                                        after,
+                                        previous,
+                                    ),
+                                    |row| {
+                                        Ok((
+                                            text_column::<DeviceId, _>(row, 0, closed_word)?,
+                                            device_settings(row, 1)?,
+                                        ))
+                                    },
+                                )
+                                .optional()?,
+                        )
+                    })
+                    .await?;
+                let Some((device, settings)) = next else {
+                    break;
+                };
+                previous = device.as_str().to_owned();
+                for (entry, kind) in batch.selected(&settings) {
+                    let Some(push) = self
+                        .visible_notice(owner, &device, &settings, entry, kind, after)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let receipt = receipts::record(owner, &push, &entry.id);
+                    if send(push).await {
+                        self.writer.write(receipt).await?;
+                        self.arm_retirement().await;
+                    }
+                }
+            }
+        }
+        self.withdraw_waits(owner, through, send).await
+    }
+}

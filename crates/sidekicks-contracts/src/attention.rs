@@ -8,8 +8,11 @@ use strum::{IntoStaticStr, VariantArray};
 
 use crate::attention::provider_build::{AttentionProviderBuild, AttentionProviderBuildItem};
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
+use crate::machine::id::MachineId;
+use crate::machine::settings::NotificationKind;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::push::PushCollapseId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
@@ -42,6 +45,10 @@ pub use projection::{AttentionProjection, BannerDelivery};
 pub const NOTIFY_MOMENT_PREFIX: &str = "notify:";
 
 ts_constants! {
+    /// HPKE application context for an encrypted push, in UTF-8.
+    pub const PUSH_INFO: &str = "sidekicks.push.v1";
+    /// The X-Wing encapsulated key preceding the authenticated ciphertext.
+    pub const PUSH_ENCAPSULATED_KEY_BYTES: usize = 1120;
     /// The longest id an attention entry carries: its own, its moment's, its run's and its source
     /// event's. The daemon mints each of them.
     pub const ATTENTION_ID_MAX_LEN: usize = 256;
@@ -62,6 +69,80 @@ ts_constants! {
 
 /// An id an attention entry carries, minted by the daemon.
 pub type AttentionId = FreeFormText<ATTENTION_ID_MAX_LEN>;
+
+/// The authenticated JSON inside one sealed push. A device groups its notifications
+/// by machine and replaces the one with the same collapse id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum PushNotice {
+    /// A visible notice, including the machine-local badge count only when requested.
+    Show {
+        /// The machine that owns the moment.
+        machine_id: MachineId,
+        /// Its name when there is more than one machine.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "NonEmptyText")]
+        machine_name: Option<NonEmptyText>,
+        /// The session to open.
+        session_id: SessionId,
+        /// The workflow run to open, when present.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowRunId")]
+        workflow_run_id: Option<WorkflowRunId>,
+        /// The platform replacement tag.
+        collapse_id: PushCollapseId,
+        /// The attention moment on this machine.
+        moment_id: AttentionId,
+        /// The public session or run name.
+        display_name: NonEmptyText,
+        /// The public state or the Notify step's message.
+        state_word: NonEmptyText,
+        /// The recipient's notification kind.
+        kind: NotificationKind,
+        /// Unresolved actionable items on this machine, if enabled.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SafeInt<0>")]
+        waiting_count: Option<SafeInt<0>>,
+        /// When the moment was raised.
+        #[garde(dive)]
+        at: WireInstant,
+    },
+    /// A resolved wait without a replacement. Sent only to the iPhone.
+    Withdraw {
+        /// The machine that owns the moment.
+        machine_id: MachineId,
+        /// The platform replacement tag.
+        collapse_id: PushCollapseId,
+        /// The attention moment on this machine.
+        moment_id: AttentionId,
+        /// Unresolved actionable items on this machine, if enabled.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SafeInt<0>")]
+        waiting_count: Option<SafeInt<0>>,
+    },
+}
 
 /// Every attention trigger: pending approval or user input, run completion, run failure, a
 /// workflow's Notify step, and a provider's new build. The set is closed.
@@ -239,8 +320,8 @@ macro_rules! attention_item {
             /// `plan:<planId>` or `session:<sessionId>`, and for a Notify step, which is also its
             /// entry's id, `notify:` and 32 hex digits of the BLAKE3 hash of its run, node and
             /// execution index. A provider's build, also its entry's id, is `providerBuild:` and 32
-            /// hex digits of the BLAKE3 hash of the installation and build. The daemon mints each
-            /// form within the 64 bytes a banner's tag and a push's collapse id hold.
+            /// hex digits of the BLAKE3 hash of the installation and build. A push derives a 32-character
+            /// collapse id from the machine and this moment.
             pub moment_id: AttentionId,
             /// The session.
             pub session_id: SessionId,
@@ -580,6 +661,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionWebAddressState>(),
         Definition::read::<AttentionProviderBuild>(),
         Definition::read::<AttentionItem>(),
+        Definition::read::<PushNotice>(),
         Definition::read::<BannerDelivery>(),
         Definition::read::<AttentionProjection>(),
         Definition::read::<AttentionSubscribeScope>(),

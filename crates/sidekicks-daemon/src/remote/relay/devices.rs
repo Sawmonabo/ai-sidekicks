@@ -58,6 +58,14 @@ impl RemoteGrant {
 }
 
 impl RelayDevices {
+    /// A live authenticated gateway may already be direct while the relay is away.
+    /// A relay route alone cannot speak for the device before authentication.
+    pub(crate) fn has_gateway(&self, peer: &PeerId) -> bool {
+        lock(&self.devices)
+            .get(peer)
+            .is_some_and(|device| lock(&device.counts).path.is_some())
+    }
+
     pub(super) fn retain(&self, peers: &HashMap<PeerId, Peer>) {
         lock(&self.devices).retain(|_, device| device.peer.authorized(peers));
     }

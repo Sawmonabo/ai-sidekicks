@@ -11,8 +11,6 @@ publish.workspace = true
 ignored = [
   # The statements the machine's identity key signs.
   "ed25519-dalek",
-  # Sealing a push notice to a linked device's push key.
-  "web-push-native",
   "x-wing",
   # A machine's certificate.
   "instant-acme",
@@ -47,6 +45,7 @@ futures.workspace = true
 garde.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
+hpke.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 igd-next.workspace = true
@@ -124,6 +123,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+web-push-native.workspace = true
 x509-parser.workspace = true
 zip.workspace = true
 
@@ -174,11 +174,10 @@ cc.workspace = true
 flate2.workspace = true
 sha3.workspace = true
 
-# Resolve the planned certificate, passkey and push dependencies until used.
+# Resolve the planned certificate and passkey dependencies until used.
 [target."cfg(false)".dependencies]
 instant-acme.workspace = true
 pasetors.workspace = true
-web-push-native.workspace = true
 
 [features]
 test-support = []

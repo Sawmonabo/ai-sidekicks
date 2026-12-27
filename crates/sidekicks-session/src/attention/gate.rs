@@ -11,7 +11,9 @@ use rusqlite::types::Value;
 use sidekicks_contracts::attention::{
     AttentionBannerState, AttentionTrigger, AttentionWebAddressState,
 };
-use sidekicks_contracts::machine::settings::{NotificationKindSwitches, NotificationSettings};
+use sidekicks_contracts::machine::settings::{
+    NotificationKind, NotificationKindSwitches, NotificationSettings,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{WriteStatement, nullable_text_binding, text_binding};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
@@ -34,19 +36,22 @@ static WRITE_DECISION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO attention_deliveries
   (entry_id, banner_state, merged_into, web_address_state, web_address_attempt_count,
-   muted_at_decision)
+   muted_at_decision, push_version)
   SELECT entry.id,
          CASE WHEN {muted_end} THEN '{withheld}' ELSE @banner_state END,
          @merged_into,
          CASE WHEN {muted_end} THEN NULL ELSE @web_address_state END,
          CASE WHEN {muted_end} THEN NULL ELSE @web_address_attempt_count END,
-         COALESCE(@muted_at_decision, session_row.muted_at)
+         COALESCE(@muted_at_decision, session_row.muted_at),
+         CASE WHEN NOT @quiet OR entry.trigger = '{notify}' THEN
+           (SELECT version + 1 FROM attention_versions WHERE scope_key = '') END
     FROM attention_entries AS entry
     LEFT JOIN sessions AS session_row ON session_row.id = entry.session_id
    WHERE entry.id = @entry_id
   ON CONFLICT (entry_id) DO UPDATE
     SET banner_state = excluded.banner_state, merged_into = excluded.merged_into
     WHERE attention_deliveries.banner_state IS NULL",
+        notify = <&'static str>::from(AttentionTrigger::WorkflowNotify),
         muted_end = format!(
             "session_row.muted_at IS NOT NULL AND entry.trigger IN ('{completed}', '{failed}')",
             completed = <&'static str>::from(AttentionTrigger::RunCompleted),
@@ -84,7 +89,7 @@ pub(crate) struct DeliveryDecision {
 }
 
 /// The notification settings as the machine's file stands, or `None` when the file cannot be
-/// read, which withholds every channel of the decisions that read it; the failure is logged.
+/// read, which withholds local delivery. Each linked device owns its own switches.
 pub(crate) async fn read_notification_settings(
     settings: &dyn MachineSettingsReader,
 ) -> Option<NotificationSettings> {
@@ -94,7 +99,7 @@ pub(crate) async fn read_notification_settings(
             tracing::warn!(
                 error = &*error as &(dyn Error + 'static),
                 "the machine's settings were not read, so the attention entries decided now are \
-                 withheld from every channel"
+                 withheld from local delivery"
             );
             None
         }
@@ -118,20 +123,24 @@ pub(crate) fn decide(
             is_web_address_sent: false,
         };
     };
-    let is_muted_end = is_muted
-        && matches!(
-            trigger,
-            AttentionTrigger::RunCompleted | AttentionTrigger::RunFailed
-        );
-    let is_banner_raised = settings.notify_outside_app
-        && is_kind_on(settings.kinds, trigger)
-        && !is_muted_end
-        && !is_resolved;
-    let is_web_address_sent = settings.web_address.enabled
-        && is_kind_on(settings.web_address.kinds, trigger)
-        && !is_muted_end
-        && !is_resolved
-        && (!is_app_in_front || trigger == AttentionTrigger::WorkflowNotify);
+    let is_banner_raised = allowed_kind(
+        settings.notify_outside_app,
+        settings.kinds,
+        trigger,
+        is_muted,
+        is_resolved,
+        false,
+    )
+    .is_some();
+    let is_web_address_sent = allowed_kind(
+        settings.web_address.enabled,
+        settings.web_address.kinds,
+        trigger,
+        is_muted,
+        is_resolved,
+        is_app_in_front,
+    )
+    .is_some();
     Decision {
         banner_state: if is_banner_raised {
             AttentionBannerState::Pending
@@ -147,6 +156,7 @@ pub(crate) fn decide(
 pub(crate) async fn write_decisions(
     writer: &DatabaseWriter,
     decisions: &[DeliveryDecision],
+    quiet: bool,
 ) -> Result<(), WriteError> {
     let bumps = decided_sessions(decisions).into_iter().map(|session_id| {
         statement(
@@ -156,7 +166,7 @@ pub(crate) async fn write_decisions(
     });
     let statements = decisions
         .iter()
-        .map(decision_statement)
+        .map(|decision| decision_statement(decision, quiet))
         .chain(bumps)
         .collect();
     writer.write(statements).await?;
@@ -174,7 +184,7 @@ pub(crate) fn decided_sessions(decisions: &[DeliveryDecision]) -> Vec<SessionId>
     sessions
 }
 
-fn decision_statement(decided: &DeliveryDecision) -> WriteStatement {
+fn decision_statement(decided: &DeliveryDecision, quiet: bool) -> WriteStatement {
     let (web_address_state, web_address_attempt_count) = if decided.decision.is_web_address_sent {
         (
             Value::Text((*PENDING_WEB_ADDRESS_STATE).to_owned()),
@@ -186,6 +196,7 @@ fn decision_statement(decided: &DeliveryDecision) -> WriteStatement {
     statement(
         &WRITE_DECISION_SQL,
         vec![
+            ("@quiet".into(), Value::Integer(i64::from(quiet))),
             text_binding("@entry_id", &decided.entry_id),
             text_binding(
                 "@banner_state",
@@ -202,15 +213,32 @@ fn decision_statement(decided: &DeliveryDecision) -> WriteStatement {
     )
 }
 
-// Whether `kinds` lets `trigger`'s kind through. A provider's build is no notification kind, so
-// nothing lets it through.
-fn is_kind_on(kinds: NotificationKindSwitches, trigger: AttentionTrigger) -> bool {
+/// The same switches, mute and quiet rule for every notification channel.
+pub(crate) fn allowed_kind(
+    enabled: bool,
+    kinds: NotificationKindSwitches,
+    trigger: AttentionTrigger,
+    is_muted: bool,
+    is_resolved: bool,
+    is_app_in_front: bool,
+) -> Option<NotificationKind> {
+    if !enabled || is_resolved || (is_app_in_front && trigger != AttentionTrigger::WorkflowNotify) {
+        return None;
+    }
     match trigger {
-        AttentionTrigger::PendingApproval | AttentionTrigger::PendingInput => kinds.waiting_on_you,
-        AttentionTrigger::RunCompleted => kinds.finished,
-        AttentionTrigger::RunFailed => kinds.failed,
-        AttentionTrigger::WorkflowNotify => kinds.notify_step,
-        AttentionTrigger::ProviderBuild => false,
+        AttentionTrigger::PendingApproval | AttentionTrigger::PendingInput => kinds
+            .waiting_on_you
+            .then_some(NotificationKind::WaitingOnYou),
+        AttentionTrigger::RunCompleted => {
+            (kinds.finished && !is_muted).then_some(NotificationKind::Finished)
+        }
+        AttentionTrigger::RunFailed => {
+            (kinds.failed && !is_muted).then_some(NotificationKind::Failed)
+        }
+        AttentionTrigger::WorkflowNotify => {
+            kinds.notify_step.then_some(NotificationKind::NotifyStep)
+        }
+        AttentionTrigger::ProviderBuild => None,
     }
 }
 

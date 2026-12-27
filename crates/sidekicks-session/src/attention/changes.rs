@@ -20,8 +20,8 @@ use tokio::sync::watch;
 // A scope's version; no row reads as 0.
 const SCOPE_VERSION_SQL: &str = "SELECT version FROM attention_versions WHERE scope_key = ?1";
 
-// The machine-wide row's key.
-const MACHINE_SCOPE_KEY: &str = "";
+/// The machine-wide row's key.
+pub(super) const MACHINE_SCOPE_KEY: &str = "";
 
 /// The attention change counts a follower of the projection waits on.
 #[derive(Clone)]
@@ -137,7 +137,8 @@ fn raise_to(count: &watch::Sender<u64>, version: u64) {
     });
 }
 
-fn scope_version(connection: &Connection, scope_key: &str) -> rusqlite::Result<u64> {
+/// Read a scope's committed starting cursor, including before the first commit.
+pub(super) fn scope_version(connection: &Connection, scope_key: &str) -> rusqlite::Result<u64> {
     let version: Option<i64> = connection
         .prepare_cached(SCOPE_VERSION_SQL)?
         .query_row([scope_key], |row| row.get(0))

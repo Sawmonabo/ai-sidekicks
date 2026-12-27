@@ -65,24 +65,23 @@ use crate::attention::read::{
     ATTENTION_STATEMENT_CAPACITY, AttentionReadError, read_attention_projection,
 };
 use crate::attention::retention::{
-    ENTRY_SEQUENCE, advance_retention_statements, provider_build_retirement_statements,
+    ENTRY_SEQUENCE, advance_retention_statements, due_retirement_statements,
 };
 use crate::attention::seen::write_seen;
-use crate::attention::service::build_retirement::{
-    PROVIDER_BUILD_RETIREMENT_JOB, PROVIDER_BUILD_RETIREMENT_RETRY_JOB,
-};
+use crate::attention::service::build_retirement::{RETIREMENT_JOB, RETIREMENT_RETRY_JOB};
 use crate::directory::lookups::SessionWriteError;
 
 use self::banners::StandingBanners;
 
 mod banners;
 mod build_retirement;
+pub mod push;
 
 /// The statements the service prepares on a read connection: the undecided entries, the sessions
 /// with entries, an entry's session, standing banners, whether a provider build is due to
-/// retire, and the projection
-/// read its follow serves.
-pub const ATTENTION_SERVICE_STATEMENT_CAPACITY: usize = 5 + ATTENTION_STATEMENT_CAPACITY;
+/// retire, the oldest push, and the projection and push reads.
+pub const ATTENTION_SERVICE_STATEMENT_CAPACITY: usize =
+    6 + ATTENTION_STATEMENT_CAPACITY + push::STATEMENT_CAPACITY;
 
 /// How long a subject's first undecided entry waits for the entries that follow it.
 const MERGE_WINDOW: Duration = Duration::from_millis(500);
@@ -186,7 +185,7 @@ pub struct AttentionService {
     launcher: Arc<BannerLauncher>,
     machine_device_id: DeviceId,
     find_descriptor: ProviderDescriptorLookup,
-    // The retirement of the next provider build line, armed on the wall clock.
+    // The next provider build or push retirement, armed on the wall clock.
     retirement: ArmedInstant,
 }
 
@@ -268,6 +267,15 @@ impl UndecidedEntry {
         })
     }
 
+    // Among allowed entries in the same merge window, prefer the newest open wait.
+    fn priority(&self) -> (bool, Option<i64>, &str) {
+        (
+            self.severity == AttentionSeverity::Actionable,
+            self.sequence,
+            self.id.as_str(),
+        )
+    }
+
     /// The gate's decision for this entry, as the settings and presence read now say.
     fn decision(&self, settings: Option<&NotificationSettings>, is_app_in_front: bool) -> Decision {
         decide(
@@ -305,8 +313,8 @@ impl AttentionService {
             find_descriptor: dependencies.find_descriptor,
             retirement: ArmedInstant::new(
                 dependencies.scheduler,
-                PROVIDER_BUILD_RETIREMENT_JOB,
-                PROVIDER_BUILD_RETIREMENT_RETRY_JOB,
+                RETIREMENT_JOB,
+                RETIREMENT_RETRY_JOB,
             ),
         }
     }
@@ -478,7 +486,7 @@ impl AttentionService {
                 entry.delivery(decision, None)
             })
             .collect::<Vec<_>>();
-        write_decisions(&self.writer, &decisions).await?;
+        write_decisions(&self.writer, &decisions, true).await?;
         Ok(())
     }
 
@@ -502,7 +510,7 @@ impl AttentionService {
                 entry.decision(settings.as_ref(), is_app_in_front)
             }));
         }
-        write_decisions(&self.writer, &decisions).await?;
+        write_decisions(&self.writer, &decisions, is_app_in_front).await?;
         if decisions
             .iter()
             .any(|decided| decided.decision.banner_state == AttentionBannerState::Pending)
@@ -533,9 +541,7 @@ impl AttentionService {
         let mut statements = self
             .pool
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, AttentionServiceError>(provider_build_retirement_statements(
-                    connection, now,
-                )?)
+                Ok::<_, AttentionServiceError>(due_retirement_statements(connection, now)?)
             })
             .await?;
         statements.extend(
@@ -546,7 +552,7 @@ impl AttentionService {
         if !statements.is_empty() {
             self.writer.write(statements).await?;
         }
-        self.arm_provider_build_retirement().await;
+        self.arm_retirement().await;
         Ok(())
     }
 
@@ -602,13 +608,7 @@ fn merged_decisions(
     let picked = decided
         .iter()
         .filter(|(_, decision)| decision.banner_state == AttentionBannerState::Pending)
-        .max_by_key(|(entry, _)| {
-            (
-                entry.severity == AttentionSeverity::Actionable,
-                entry.sequence,
-                entry.id.as_str(),
-            )
-        })
+        .max_by_key(|(entry, _)| entry.priority())
         .map(|(entry, _)| entry.id.clone());
     decided
         .into_iter()
@@ -794,7 +794,7 @@ async fn run_decisions(mut task: DecisionTask, mut wakes: DecisionWakes, stop: C
                     return;
                 }
                 is_pass_due = false;
-                task.service.arm_provider_build_retirement().await;
+                task.service.arm_retirement().await;
             }
             () = window_closes => is_pass_due = true,
         }

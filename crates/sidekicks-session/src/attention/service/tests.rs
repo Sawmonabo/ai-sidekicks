@@ -2,7 +2,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use super::build_retirement::{PROVIDER_BUILD_RETIREMENT_JOB, PROVIDER_BUILD_RETIREMENT_RETRY_JOB};
+use super::build_retirement::{RETIREMENT_JOB, RETIREMENT_RETRY_JOB};
 use super::{AttentionService, AttentionServiceDependencies, DecisionTask, MERGE_WINDOW};
 use crate::attention::banner_launcher::counting_starter::CountingStarter;
 use crate::attention::banner_launcher::{BannerLauncher, WindowlessAppStarter};
@@ -195,11 +195,11 @@ async fn a_refused_retirement_is_armed_again_by_its_retry_a_minute_later() {
     tokio::time::pause();
 
     clock.refuse_arms(true);
-    fixture.service.arm_provider_build_retirement().await;
+    fixture.service.arm_retirement().await;
     tokio::time::advance(ARM_RETRY_DELAY.saturating_sub(std::time::Duration::from_secs(1))).await;
     assert_eq!(
         fixture.scheduler.waiting_job_names(),
-        [PROVIDER_BUILD_RETIREMENT_RETRY_JOB],
+        [RETIREMENT_RETRY_JOB],
         "the refused retirement waits for its retry"
     );
     clock.refuse_arms(false);
@@ -212,10 +212,7 @@ async fn a_refused_retirement_is_armed_again_by_its_retry_a_minute_later() {
         ),
     )
     .await;
-    assert_eq!(
-        fixture.scheduler.waiting_job_names(),
-        [PROVIDER_BUILD_RETIREMENT_JOB]
-    );
+    assert_eq!(fixture.scheduler.waiting_job_names(), [RETIREMENT_JOB]);
 }
 
 /// Records `provider`'s build `version` at `recorded_at`, moved to from `from_version` when given,
