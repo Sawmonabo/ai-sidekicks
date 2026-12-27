@@ -342,8 +342,8 @@ pub(crate) enum StepSettlement {
     Canceled {
         /// When the hold the cancel ended began, `None` when the gate was not holding the step.
         hold_started_at: Option<WireInstant>,
-        /// Why its run's stop canceled it, a sibling's failure or a person's cancel of the run;
-        /// `None` for any other cancel.
+        /// A running wave's reason. For a cancel outside a wave the tick keeps the cause
+        /// with the held step until settlement.
         cancellation_reason: Option<WorkflowPhaseCancellationReason>,
     },
 }

@@ -593,6 +593,7 @@ impl EngineTick {
         ReportedStep {
             status: live_step.status,
             wait_cause: live_step.wait_cause,
+            held_cancellation: live_step.held_cancellation,
             readying_sequence: live_step.readying_sequence,
             last_hold_report_at: live_step.last_hold_report_at.as_ref(),
             node,

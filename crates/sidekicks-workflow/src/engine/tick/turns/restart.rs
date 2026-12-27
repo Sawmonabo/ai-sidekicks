@@ -9,7 +9,7 @@
 //! A run without steps ends crashed. An unreadable version or log also ends the run crashed
 //! with the reason and a cancellation event for each step.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -228,17 +228,15 @@ impl EngineTick {
         if is_admitted {
             live.counts.admitted();
         }
-        let winding_down: HashMap<u64, WorkflowPhaseCancellationReason> = waves
+        let winding_down: HashSet<u64> = waves
             .iter()
-            .flat_map(|wave| {
-                let members = wave.members.iter();
-                members.map(|member| (member.execution_index.get(), wave.reason))
-            })
+            .flat_map(|wave| &wave.members)
+            .map(|member| member.execution_index.get())
             .collect();
         let mut stopping: Vec<WorkflowStepKey> = Vec::new();
         let mut canceling: Vec<WorkflowStepKey> = Vec::new();
         let mut held: Vec<WorkflowStepKey> = Vec::new();
-        let mut pending: Vec<WorkflowStepKey> = Vec::new();
+        let mut undispatched: Vec<WorkflowStepKey> = Vec::new();
         let mut canceled_by_park = Vec::new();
         for (ready, row, inputs) in kept {
             let index = ready.step.execution_index.get();
@@ -256,7 +254,7 @@ impl EngineTick {
             live_step.wait_cause = row.wait_cause;
             live_step.wait_id = row.wait_id;
             live_step.wait_deadline_at.clone_from(&row.wait_deadline_at);
-            live_step.is_winding_down = winding_down.contains_key(&index);
+            live_step.is_winding_down = winding_down.contains(&index);
             live.counts.moved(None, (row.status, row.wait_cause));
             match row.status {
                 WorkflowStepStatus::Failed => live.counts.parked(),
@@ -267,15 +265,8 @@ impl EngineTick {
                 WorkflowStepStatus::Running if live.scope.is_mcp_step(&live_step.step) => {
                     // A held loser may have been admitted after the merge won, without
                     // joining a running wave. It must never start again.
-                    let is_lost = merge_losers.contains(&index);
-                    if is_lost || live.ending.is_some() {
-                        live_step.is_merge_canceled = is_lost;
-                        live_step.is_winding_down = true;
-                        live.next_batch.push(canceled_report(
-                            live_step.step.clone(),
-                            WireInstant::now(),
-                            None,
-                        ));
+                    if merge_losers.contains(&index) || live.ending.is_some() {
+                        undispatched.push(live_step.step.clone());
                     } else {
                         live.taken_back.insert(index);
                         live.held.dispatches.push(live_step.step.clone());
@@ -293,7 +284,7 @@ impl EngineTick {
                     live_step.last_hold_report_at = last_hold_reports.get(&index).cloned();
                     held.push(live_step.step.clone());
                 }
-                WorkflowStepStatus::Pending => pending.push(live_step.step.clone()),
+                WorkflowStepStatus::Pending => undispatched.push(live_step.step.clone()),
                 WorkflowStepStatus::Waiting => {
                     let stored = (parked_records.remove(&index), asks.remove(&index));
                     if !self
@@ -316,8 +307,19 @@ impl EngineTick {
             }
         }
         let now = WireInstant::now();
-        let is_stopped = live.stop.is_some() || !stopping.is_empty();
-        let is_parked = is_stopped && live.ending.is_none();
+        // A stop first discovered by the sweep has not yet moved its step to Stopped.
+        let stop_reason = if live.stop.is_some() {
+            Some(live.stop_cancellation_reason())
+        } else {
+            (!stopping.is_empty()).then_some(WorkflowPhaseCancellationReason::SiblingStopped)
+        };
+        let cancellation = |index| {
+            if merge_losers.contains(&index) {
+                Some(WorkflowPhaseCancellationReason::MergeFirstToArrive)
+            } else {
+                stop_reason
+            }
+        };
         stopping.sort_by_key(|step| step.execution_index.get());
         for step in stopping {
             self.dispatch.stop_stored_run(&live.record, &step).await;
@@ -333,30 +335,20 @@ impl EngineTick {
             .collect();
         for step in canceling {
             self.dispatch.stop_stored_run(&live.record, &step).await;
-            let index = step.execution_index.get();
-            let live_step = live.steps.get_mut(&index).expect("a wave's member is live");
-            // A Resume can lift the park while its sibling wave is still winding down.
-            // The wave's cause survives, so its late cancel still readies the next attempt.
-            live_step.is_park_canceled = live.ending.is_none()
-                && matches!(
-                    winding_down[&index],
-                    WorkflowPhaseCancellationReason::SiblingFailure
-                        | WorkflowPhaseCancellationReason::SiblingStopped
-                );
+            // Its wave carries the recorded cause, even if Resume already lifted the park.
             live.next_batch
                 .push(canceled_report(step, now.clone(), None));
         }
         for step in held {
             let index = step.execution_index.get();
-            let is_lost = merge_losers.contains(&index);
-            if is_stopped || is_lost {
+            let reason = cancellation(index);
+            if reason.is_some() {
                 self.dispatch.stop_stored_run(&live.record, &step).await;
             }
             let live_step = live.steps.get_mut(&index).expect("a held step is live");
-            if is_stopped || is_lost {
+            if reason.is_some() {
                 // The cut hold ends at its last report; its queued cancel is the only one.
-                live_step.is_park_canceled = is_parked && !is_lost;
-                live_step.is_merge_canceled = is_lost;
+                live_step.held_cancellation = reason;
                 live_step.is_winding_down = true;
                 let at = live_step
                     .last_hold_report_at
@@ -379,17 +371,21 @@ impl EngineTick {
                 live.held.dispatches.push(step);
             }
         }
-        for step in pending {
+        for step in undispatched {
             let index = step.execution_index.get();
-            let is_lost = merge_losers.contains(&index);
             // A park must not settle an attempt that may already have issued a call.
             // Keep the retry delay too, so Resume cannot release it early.
-            let keep_receipt = is_parked && live.scope.is_mcp_step(&step);
-            if is_lost || (is_stopped && !keep_receipt) {
-                self.dispatch.stop_stored_run(&live.record, &step).await;
-                let live_step = live.steps.get_mut(&index).expect("a pending step is live");
-                live_step.is_park_canceled = is_parked && !is_lost;
-                live_step.is_merge_canceled = is_lost;
+            let is_tool = live.scope.is_mcp_step(&step);
+            let reason = cancellation(index);
+            if reason.is_some() && !(is_tool && live.canceled_by_park(reason)) {
+                if !is_tool {
+                    self.dispatch.stop_stored_run(&live.record, &step).await;
+                }
+                let live_step = live
+                    .steps
+                    .get_mut(&index)
+                    .expect("an undispatched step is live");
+                live_step.held_cancellation = reason;
                 // Its queued cancel is the only one, so a stop the batch decides passes it over.
                 live_step.is_winding_down = true;
                 live.next_batch

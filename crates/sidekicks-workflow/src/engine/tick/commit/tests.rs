@@ -490,6 +490,7 @@ impl TurnHarness {
     ) -> ReportedStep<'tick> {
         ReportedStep {
             readying_sequence,
+            held_cancellation: None,
             last_hold_report_at,
             node: &self.node,
             spec: &self.spec,

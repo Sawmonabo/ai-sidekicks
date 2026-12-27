@@ -184,19 +184,24 @@ pub(crate) struct LiveStep {
     pub(crate) cancel: Option<CancellationToken>,
     /// Whether it was asked to stop and is winding down, or the restart's sweep queued its cancel.
     pub(crate) is_winding_down: bool,
-    /// Whether a park canceled its driver. Resume keeps a recovered tool's receipt keys.
-    pub(crate) is_park_canceled: bool,
+    /// The reason the tick canceled the step outside a running wave. The driver can
+    /// report after Resume has already lifted the park that stopped it.
+    pub(crate) held_cancellation: Option<WorkflowPhaseCancellationReason>,
     /// The agent run it waits on while its account is spent, kept for the account's resume and
     /// stopped when the step is canceled.
     pub(crate) parked_agent_run: Option<ParkedAgentRun>,
     /// When it resumes itself from its spent account's wait, where a resume is armed.
     pub(crate) resume_at: Option<WireInstant>,
-    /// Whether a first-to-arrive merge's win canceled it while the entry line or the memory gate
-    /// held it, so its own cancel, when it settles, records that cause.
-    pub(crate) is_merge_canceled: bool,
 }
 
 impl LiveStep {
+    /// A wave, the restart sweep or a merge has already decided this cancel. A sibling
+    /// park cannot take the step back or change its cause.
+    pub(super) fn has_final_cancel(&self) -> bool {
+        self.is_winding_down
+            || self.held_cancellation == Some(WorkflowPhaseCancellationReason::MergeFirstToArrive)
+    }
+
     /// The step `ready`, `pending` and undispatched, on `inputs`, stored as `input_ref`, readied by
     /// the write of the event at `readying_sequence`.
     pub(crate) fn readied(
@@ -219,10 +224,9 @@ impl LiveStep {
             last_hold_report_at: None,
             cancel: None,
             is_winding_down: false,
-            is_park_canceled: false,
+            held_cancellation: None,
             parked_agent_run: None,
             resume_at: None,
-            is_merge_canceled: false,
         }
     }
 }
@@ -342,6 +346,19 @@ impl LiveRun {
         self.stop == Some(RunStop::Park) && self.ending.is_none()
     }
 
+    /// Only a sibling park owns a rerun. Its cancel may settle after Resume or after
+    /// an ending has superseded the park.
+    pub(super) fn canceled_by_park(&self, reason: Option<WorkflowPhaseCancellationReason>) -> bool {
+        self.ending.is_none()
+            && matches!(
+                reason,
+                Some(
+                    WorkflowPhaseCancellationReason::SiblingFailure
+                        | WorkflowPhaseCancellationReason::SiblingStopped
+                )
+            )
+    }
+
     /// A recovered tool keeps its original execution index until settlement. Finishing its
     /// row on a sibling park would erase its saved answers and let Resume issue a new call.
     pub(super) fn awaits_tool_recovery(&self, step: &WorkflowStepKey) -> bool {
@@ -349,8 +366,7 @@ impl LiveRun {
         self.taken_back.contains(&index)
             && self.scope.is_mcp_step(step)
             && self.steps.get(&index).is_some_and(|attempt| {
-                !attempt.is_winding_down
-                    && !attempt.is_merge_canceled
+                !attempt.has_final_cancel()
                     && matches!(
                         attempt.status,
                         WorkflowStepStatus::Running | WorkflowStepStatus::Pending
@@ -360,7 +376,11 @@ impl LiveRun {
 
     /// Stop a recovered tool's work on a sibling park. Its driver still owns the attempt
     /// until it reports, even if a Resume arrives first. A queued result can still settle.
-    pub(super) fn park_recovering_tool(&mut self, step: &WorkflowStepKey) -> bool {
+    pub(super) fn park_recovering_tool(
+        &mut self,
+        step: &WorkflowStepKey,
+        reason: WorkflowPhaseCancellationReason,
+    ) -> bool {
         if !self.awaits_tool_recovery(step) {
             return false;
         }
@@ -371,7 +391,7 @@ impl LiveRun {
         if let Some(cancel) = &attempt.cancel
             && !cancel.is_cancelled()
         {
-            attempt.is_park_canceled = true;
+            attempt.held_cancellation = Some(reason);
             cancel.cancel();
         }
         true
@@ -380,17 +400,17 @@ impl LiveRun {
     /// Return a driver canceled by the park to the held queue with its receipt keys intact.
     /// Ending the run or losing a merge still settles the cancel.
     pub(super) fn hold_interrupted_tool(&mut self, step: &WorkflowStepKey) -> bool {
-        if self.ending.is_some() || !self.awaits_tool_recovery(step) {
+        let index = step.execution_index.get();
+        if !self.awaits_tool_recovery(step)
+            || !self.canceled_by_park(self.steps[&index].held_cancellation)
+        {
             return false;
         }
         let attempt = self
             .steps
-            .get_mut(&step.execution_index.get())
+            .get_mut(&index)
             .expect("a recovering tool is live");
-        if !attempt.is_park_canceled {
-            return false;
-        }
-        attempt.is_park_canceled = false;
+        attempt.held_cancellation = None;
         attempt.cancel = None;
         self.held.dispatches.push(step.clone());
         true
@@ -430,6 +450,9 @@ impl LiveRun {
             .get_mut(&execution_index)
             .expect("a step the turn moved is live");
         live_step.status = status;
+        if status == WorkflowStepStatus::Waiting {
+            live_step.held_cancellation = None;
+        }
         if matches!(
             status,
             WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped

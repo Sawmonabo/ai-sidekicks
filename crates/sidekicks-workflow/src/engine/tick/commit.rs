@@ -226,6 +226,8 @@ pub(crate) struct ReportedStep<'tick> {
     pub(crate) status: WorkflowStepStatus,
     /// What the step waits on, while it is `waiting`.
     pub(crate) wait_cause: Option<WorkflowWaitCause>,
+    /// The cause of a cancel outside a running wave, when the tick requested one.
+    pub(crate) held_cancellation: Option<WorkflowPhaseCancellationReason>,
 }
 
 /// What a settled step hands back to the tick, moved, never copied: what follows and what the
@@ -290,6 +292,8 @@ pub(crate) enum SettlementAnswer {
     Canceled {
         /// The index of `workflow.step.canceled`, which `readied` takes.
         readying_event: usize,
+        /// The cause recorded on the step row and event.
+        cancellation_reason: Option<WorkflowPhaseCancellationReason>,
     },
 }
 

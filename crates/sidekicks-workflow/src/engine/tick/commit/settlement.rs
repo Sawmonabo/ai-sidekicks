@@ -305,26 +305,32 @@ impl RunTurnCommit {
             }
             StepSettlement::Canceled {
                 hold_started_at,
-                cancellation_reason,
+                cancellation_reason: wave_reason,
             } => {
                 let memory_wait_ms =
                     held_milliseconds(hold_started_at.as_ref(), reported.last_hold_report_at, at);
+                // Only a running wave wrote a canceling phase. A held cancellation
+                // records its cause on the step without failing a phase.
+                let cancellation_reason = wave_reason.or(reported.held_cancellation);
                 let readying_event = self.cancel(
                     step,
                     at,
                     memory_wait_ms,
                     cancellation_reason,
                     reported.standing(),
-                    true,
+                    wave_reason.is_some(),
                 );
-                Ok(SettlementAnswer::Canceled { readying_event })
+                Ok(SettlementAnswer::Canceled {
+                    readying_event,
+                    cancellation_reason,
+                })
             }
         }
     }
 
     /// Writes the cancel of `step` for `cancellation_reason`, standing as `standing` before it, at
     /// `at` with `memory_wait_ms` added to its memory wait: its row, `workflow.phase.failed` where
-    /// it `fails_phase`, a step that was dispatched, and its run's stop canceled it, then
+    /// it `fails_phase` as part of a wave caused by failure or a person's cancel, then
     /// `workflow.step.canceled`, both carrying the cause, and answers the index of the last.
     pub(super) fn cancel(
         &mut self,

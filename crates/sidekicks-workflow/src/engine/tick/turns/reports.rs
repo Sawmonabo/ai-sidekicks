@@ -79,24 +79,12 @@ impl EngineTick {
         let Some(mut report) = offer_to_waves(live, &mut turn.follow_ups, report).await else {
             return;
         };
-        if let StepReportKind::Settled(StepSettlement::Canceled {
-            cancellation_reason,
-            ..
-        }) = &mut report.kind
+        if matches!(
+            report.kind,
+            StepReportKind::Settled(StepSettlement::Canceled { .. })
+        ) && live.hold_interrupted_tool(&report.step)
         {
-            if live.hold_interrupted_tool(&report.step) {
-                return;
-            }
-            let is_merge_canceled = live
-                .steps
-                .get(&report.step.execution_index.get())
-                .is_some_and(|live_step| live_step.is_merge_canceled);
-            if is_merge_canceled {
-                cancellation_reason
-                    .get_or_insert(WorkflowPhaseCancellationReason::MergeFirstToArrive);
-            } else if matches!(live.ending, Some(RunEnding::Canceled { .. })) {
-                cancellation_reason.get_or_insert(WorkflowPhaseCancellationReason::RunCanceled);
-            }
+            return;
         }
         if let StepReportKind::BranchesCanceled { reason, count } = report.kind {
             let tree = match self
@@ -346,13 +334,16 @@ impl EngineTick {
                     next: follows,
                 });
             }
-            SettlementAnswer::Canceled { readying_event } => {
+            SettlementAnswer::Canceled {
+                readying_event,
+                cancellation_reason,
+            } => {
                 let canceled = live
                     .remove_step(step.execution_index.get())
                     .expect("a canceled step is live");
-                if !canceled.is_park_canceled {
+                if !live.canceled_by_park(cancellation_reason) {
                     live.walk.drop_step(step);
-                } else if live.stop.is_some() {
+                } else if live.is_parked() {
                     live.leave_walk(step, &canceled.inputs, &canceled.input_ref);
                 } else {
                     // A Resume lifted the park before this cancel settled, so it runs again now.
@@ -667,7 +658,8 @@ pub(super) async fn stop_steps(
                 .map(|readied| readied.ready.step.clone()),
         )
         .collect();
-    let siblings = sort_losers(dispatch, live, turn, others, at, false).await;
+    let reason = live.stop_cancellation_reason();
+    let siblings = sort_losers(dispatch, live, turn, others, at, reason).await;
     // With no running sibling no wave forms, so the step the key names carries nothing.
     let Some(deciding) = deciding
         .cloned()
@@ -681,7 +673,6 @@ pub(super) async fn stop_steps(
     else {
         return;
     };
-    let reason = live.stop_cancellation_reason();
     let SiblingStop {
         reports,
         wave,
@@ -690,7 +681,7 @@ pub(super) async fn stop_steps(
     turn.follow_ups.extend(reports);
     live.waves.extend(wave);
     for waiting in canceled_waits {
-        cancel_now(dispatch, live, turn, waiting, at, None).await;
+        cancel_now(dispatch, live, turn, waiting, at, reason).await;
     }
 }
 
@@ -703,11 +694,9 @@ pub(super) async fn sort_losers(
     turn: &mut RunTurn,
     steps: Vec<WorkflowStepKey>,
     at: &WireInstant,
-    is_merge_win: bool,
+    reason: WorkflowPhaseCancellationReason,
 ) -> Vec<RunSibling> {
-    let merge_cause = is_merge_win.then_some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
-    // A park's cancels are run again by the person's Resume.
-    let is_parked = !is_merge_win && live.is_parked();
+    let is_parked = live.canceled_by_park(Some(reason));
     let mut siblings = Vec::new();
     for step in steps {
         if let Some(readied) = turn
@@ -717,33 +706,36 @@ pub(super) async fn sort_losers(
         {
             if !matches!(readied.next, ReadiedNext::Canceled) {
                 readied.next = ReadiedNext::Canceled;
-                let reason = merge_cause.unwrap_or_else(|| live.stop_cancellation_reason());
                 turn.commit.canceled_unrun(&step, at, reason);
                 live.leave_walk(&step, &readied.inputs, &readied.input_ref);
             }
             continue;
         }
-        if is_parked && live.park_recovering_tool(&step) {
+        if is_parked && live.park_recovering_tool(&step, reason) {
             continue;
         }
         let Some(live_step) = live.steps.get_mut(&step.execution_index.get()) else {
             continue;
         };
-        if live_step.is_winding_down || live_step.is_merge_canceled {
+        if live_step.has_final_cancel() {
+            continue;
+        }
+        // A park cannot claim an independent cancel or replace an earlier park's cause.
+        if is_parked
+            && let Some(cancel) = &live_step.cancel
+            && cancel.is_cancelled()
+        {
             continue;
         }
         let state = match (live_step.status, &live_step.cancel) {
             (WorkflowStepStatus::Running, Some(cancel)) => {
                 // Marked now, so a second cancel in this turn never puts it in a second wave.
                 live_step.is_winding_down = true;
-                live_step.is_park_canceled = is_parked;
+                live_step.held_cancellation = None;
                 SiblingState::Running(cancel.clone())
             }
             (WorkflowStepStatus::Pending | WorkflowStepStatus::WaitingMemory, Some(cancel)) => {
-                // A second park keeps the first park's cancel until the driver reports.
-                live_step.is_park_canceled =
-                    is_parked && (live_step.is_park_canceled || !cancel.is_cancelled());
-                live_step.is_merge_canceled |= is_merge_win;
+                live_step.held_cancellation = Some(reason);
                 SiblingState::Held(cancel.clone())
             }
             (
@@ -752,8 +744,7 @@ pub(super) async fn sort_losers(
                 | WorkflowStepStatus::Running,
                 None,
             ) => {
-                live_step.is_park_canceled = is_parked;
-                cancel_now(dispatch, live, turn, step, at, merge_cause).await;
+                cancel_now(dispatch, live, turn, step, at, reason).await;
                 continue;
             }
             (WorkflowStepStatus::Waiting, _) => SiblingState::Waiting,
@@ -834,22 +825,22 @@ fn is_step_timeout(error: &WorkflowStepError) -> bool {
         })
 }
 
-/// Cancels the live `step` of `live` at `at` without a driver for `cancellation_reason`, `None`
-/// where the run's stop records none: its cancel queued on the turn's follow-ups, and the agent
-/// run a spent account parked on it, or the restart's take-back left it, stopped.
+/// Cancels `step` without a driver for `reason` at `at`. Queue its cancel and stop any
+/// agent run held for a spent account or taken back on restart.
 pub(super) async fn cancel_now(
     dispatch: &StepDispatch,
     live: &mut LiveRun,
     turn: &mut RunTurn,
     step: WorkflowStepKey,
     at: &WireInstant,
-    cancellation_reason: Option<WorkflowPhaseCancellationReason>,
+    reason: WorkflowPhaseCancellationReason,
 ) {
-    let parked = live
+    let live_step = live
         .steps
         .get_mut(&step.execution_index.get())
-        .and_then(|live_step| live_step.parked_agent_run.take())
-        .map(|parked| parked.run);
+        .expect("a cancel without a driver names a live step");
+    live_step.held_cancellation = Some(reason);
+    let parked = live_step.parked_agent_run.take().map(|parked| parked.run);
     stop_agent_run(&live.record, &step, Ok(parked)).await;
     live.stop_taken_back(dispatch, &step).await;
     turn.follow_ups.push_back(StepReport {
@@ -857,7 +848,7 @@ pub(super) async fn cancel_now(
         at: at.clone(),
         kind: StepReportKind::Settled(StepSettlement::Canceled {
             hold_started_at: None,
-            cancellation_reason,
+            cancellation_reason: None,
         }),
     });
 }

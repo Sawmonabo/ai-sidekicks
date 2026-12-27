@@ -180,8 +180,9 @@ impl EngineTick {
                     continue;
                 }
             }
+            let merge = WorkflowPhaseCancellationReason::MergeFirstToArrive;
             let losers =
-                reports::sort_losers(&self.dispatch, live, turn, win.losers, &at, true).await;
+                reports::sort_losers(&self.dispatch, live, turn, win.losers, &at, merge).await;
             let mut branch_losers = Vec::with_capacity(losers.len());
             for RunSibling { step, state } in losers {
                 match state {
@@ -196,16 +197,11 @@ impl EngineTick {
                         cancel,
                     }),
                     SiblingState::Waiting => {
-                        let merge = Some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
                         reports::cancel_now(&self.dispatch, live, turn, step, &at, merge).await;
                     }
                 }
             }
-            let (cancelings, wave) = cancel_branches(
-                win.deciding,
-                WorkflowPhaseCancellationReason::MergeFirstToArrive,
-                branch_losers,
-            );
+            let (cancelings, wave) = cancel_branches(win.deciding, merge, branch_losers);
             turn.follow_ups.extend(cancelings);
             live.waves.extend(wave);
         }

@@ -307,24 +307,22 @@ impl Replay<'_> {
             SessionEvent::WorkflowStepCanceled(canceled) => {
                 let step = step_key!(canceled);
                 self.forget(&step);
-                let lost_merge = canceled.cancellation_reason
-                    == Some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
                 let live = &mut self.run.live;
                 // A step the walk canceled itself never stayed in it.
                 if live.walk.is_unsettled(&step) {
-                    if live.is_parked() && !lost_merge {
+                    if !live.canceled_by_park(canceled.cancellation_reason) {
+                        live.walk.drop_step(&step);
+                    } else if live.is_parked() {
                         self.run.park_canceled.push(step);
-                    } else if live.stop.is_none()
-                        && !lost_merge
-                        && let [next] = canceled.readied.as_slice()
-                        && next.node_id == step.node_id
-                        && next.attempt.get() == step.attempt.get() + 1
-                    {
+                    } else {
                         // Resume beat the park's cancel. Its next attempt rides this
                         // cancellation instead of the earlier Resume event.
+                        let [next] = canceled.readied.as_slice() else {
+                            return Err(
+                                "a late park cancel did not ready its next attempt".to_owned()
+                            );
+                        };
                         replay_rerun(live, &step, next)?;
-                    } else {
-                        live.walk.drop_step(&step);
                     }
                 }
             }
