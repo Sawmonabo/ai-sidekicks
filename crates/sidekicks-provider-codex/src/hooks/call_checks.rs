@@ -223,7 +223,7 @@ impl CodexCallChecks {
             match answers::ServerGrant::resolve(
                 access,
                 proxy.as_deref(),
-                input.tool_name.as_deref().unwrap_or_default(),
+                input,
                 tool_input.as_ref(),
             ) {
                 Ok(grant) => grant,
@@ -252,17 +252,13 @@ impl CodexCallChecks {
         {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
-        let Some(run) = run else {
+        let (Some(run), Some(turn)) = (run, input.turn_id.as_deref()) else {
             return Ok(None);
         };
         let mut mcp_tool = if let ProviderAskAction::Tool { tool_name } = &action {
-            proxy.as_ref().and_then(|proxy| {
-                proxy.hooked_tool(
-                    input.tool_use_id.as_deref(),
-                    input.turn_id.as_deref(),
-                    tool_name,
-                )
-            })
+            proxy
+                .as_ref()
+                .and_then(|proxy| proxy.hooked_tool(input.tool_use_id.as_deref(), turn, tool_name))
         } else {
             None
         };
@@ -292,8 +288,7 @@ impl CodexCallChecks {
             }
         };
         if let Some(grant) = &mut server
-            && let Err(answer) =
-                grant.check(runs.as_ref(), &run, &input.thread_id, mcp_tool.as_ref())
+            && let Err(answer) = grant.check(runs.as_ref(), &run, &input.thread_id, turn)
         {
             return Ok(Some(answer));
         }

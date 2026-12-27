@@ -351,6 +351,31 @@ impl CodexProxy {
                 .is_some_and(McpBindingLifetime::is_current)
     }
 
+    /// Only the open item in this turn can identify the destination for a helper grant.
+    /// An earlier call can have the same hook spelling, even under the same configuration.
+    fn open_tool(
+        &self,
+        bindings: &HashMap<McpServerName, McpServerBindingRef>,
+        identities: &ToolIdentities,
+        turn: &str,
+        id: Option<&str>,
+    ) -> Option<McpToolAsk> {
+        let call = identities.calls.get(id?).filter(|call| call.turn == turn)?;
+        let binding = tool_binding(bindings, &call.server, call.app.as_ref()).cloned();
+        Some(self.tool_settings(
+            call.app.as_ref().unwrap_or(&call.server).clone(),
+            binding,
+            Some(call.name.clone()),
+        ))
+    }
+
+    /// Read the open item without using any historical spelling or approval.
+    pub(crate) fn call_destination(&self, turn: &str, id: Option<&str>) -> Option<McpToolAsk> {
+        let bindings = lock(&self.bindings);
+        let identities = lock(&self.identities);
+        self.open_tool(&bindings, &identities, turn, id)
+    }
+
     /// The first hook can precede the item that identifies a shortened or colliding name.
     /// Only the authenticated route can enforce a narrower grant after that hook returns.
     pub(crate) fn permits_call(
@@ -380,31 +405,24 @@ impl CodexProxy {
             })
     }
 
-    /// The call id is exact even when Codex abbreviated a long or colliding tool name.
+    /// Join an observed spelling for session rules and approval details. This can include a
+    /// previous tool when Codex has yet to identify the current one.
     pub(crate) fn hooked_tool(
         &self,
         id: Option<&str>,
-        turn: Option<&str>,
+        turn: &str,
         name: &str,
     ) -> Option<McpToolAsk> {
         let bindings = lock(&self.bindings);
         let mut identities = lock(&self.identities);
-        if let Some((id, turn)) = id.zip(turn) {
+        if let Some(id) = id {
             identities
                 .spellings
                 .insert(id.to_owned(), (turn.to_owned(), name.to_owned()));
             identities.join(id, &bindings);
         }
-        if let Some(call) = id
-            .and_then(|id| identities.calls.get(id))
-            .filter(|call| turn.is_none_or(|id| id == call.turn))
-        {
-            let binding = tool_binding(&bindings, &call.server, call.app.as_ref()).cloned();
-            return Some(self.tool_settings(
-                call.app.as_ref().unwrap_or(&call.server).clone(),
-                binding,
-                Some(call.name.clone()),
-            ));
+        if let Some(tool) = self.open_tool(&bindings, &identities, turn, id) {
+            return Some(tool);
         }
         let joined = identities.joined.get(name)?.as_ref()?;
         self.current_tool(&bindings, &joined.tool)

@@ -33,7 +33,10 @@ fn server_denial() -> CodexHookAnswer {
 /// A resource carries its wire name. A tool can reach the hook before its item arrives.
 enum ServerTarget {
     Resource(Option<String>),
-    Tool(Option<Box<McpToolAsk>>),
+    Tool {
+        id: Option<String>,
+        original: Option<Box<McpToolAsk>>,
+    },
 }
 
 /// A held card cannot approve another conversation's alias or a replaced registration.
@@ -43,13 +46,14 @@ pub(super) struct ServerGrant {
 }
 
 impl ServerGrant {
-    /// Built-ins are checked immediately. Server tools may need a recorded identity first.
+    /// Capture any live item before waiting on the session's approval rules.
     pub(super) fn resolve(
         access: &CodexToolAccess,
         proxy: Option<&CodexProxy>,
-        tool: &str,
+        hook: &CodexHookInput,
         input: Option<&HookToolInput>,
     ) -> Result<Option<Self>, CodexHookAnswer> {
+        let tool = hook.tool_name.as_deref().unwrap_or_default();
         let name = match tool {
             CODEX_HOOK_SHELL_TOOL => CODEX_COMMAND_TOOL,
             // Codex flattens the standalone search function's namespace and name at hooks.
@@ -69,7 +73,16 @@ impl ServerGrant {
                 }
                 ServerTarget::Resource(server.map(str::to_owned))
             }
-            _ if name.starts_with(TOOL_SERVER_TOOL_PREFIX) => ServerTarget::Tool(None),
+            _ if name.starts_with(TOOL_SERVER_TOOL_PREFIX) => ServerTarget::Tool {
+                id: hook.tool_use_id.clone(),
+                original: proxy
+                    .ok_or_else(server_denial)?
+                    .call_destination(
+                        hook.turn_id.as_deref().ok_or_else(server_denial)?,
+                        hook.tool_use_id.as_deref(),
+                    )
+                    .map(Box::new),
+            },
             _ if CODEX_BUILT_IN_TOOLS.iter().any(|(tool, _)| *tool == name)
                 && !access.denies(name) =>
             {
@@ -91,34 +104,60 @@ impl ServerGrant {
         }))
     }
 
-    /// Keep the exact tool found by the live call or the session's recorded rule.
+    /// Keep the destination even when the first item arrived during the session rule read.
     pub(super) fn check(
         &mut self,
         runs: &dyn CodexCallRuns,
         run: &CodexHookCallRun,
         thread: &str,
-        tool: Option<&McpToolAsk>,
+        turn: &str,
     ) -> Result<(), CodexHookAnswer> {
-        if let ServerTarget::Tool(current) = &mut self.target {
-            *current = tool.cloned().map(Box::new);
+        let current = self.permitted_tool(runs, run, thread, turn)?;
+        if let ServerTarget::Tool { original, .. } = &mut self.target
+            && original.is_none()
+        {
+            *original = current.map(Box::new);
         }
-        self.is_current(runs, run, thread)
-            .then_some(())
-            .ok_or_else(server_denial)
+        Ok(())
     }
 
-    fn is_current(&self, runs: &dyn CodexCallRuns, run: &CodexHookCallRun, thread: &str) -> bool {
-        let Some(proxy) = runs.proxy(run.session_id, thread) else {
-            return false;
-        };
-        let Some(access) = &run.tools else {
-            return false;
-        };
-        self.generation == proxy.generation()
-            && match &self.target {
-                ServerTarget::Resource(server) => proxy.permits_resource(server.as_deref(), access),
-                ServerTarget::Tool(tool) => proxy.permits_call(tool.as_deref(), access),
+    fn permitted_tool(
+        &self,
+        runs: &dyn CodexCallRuns,
+        run: &CodexHookCallRun,
+        thread: &str,
+        turn: &str,
+    ) -> Result<Option<McpToolAsk>, CodexHookAnswer> {
+        let proxy = runs
+            .proxy(run.session_id, thread)
+            .ok_or_else(server_denial)?;
+        let access = run.tools.as_ref().ok_or_else(server_denial)?;
+        if self.generation != proxy.generation() {
+            return Err(server_denial());
+        }
+        match &self.target {
+            ServerTarget::Resource(server) => proxy
+                .permits_resource(server.as_deref(), access)
+                .then_some(None)
+                .ok_or_else(server_denial),
+            ServerTarget::Tool { id, original } => {
+                let current = proxy.call_destination(turn, id.as_deref());
+                if let Some(original) = original
+                    && !current.as_ref().is_some_and(|tool| {
+                        tool.binding == original.binding
+                            && tool.lifetime == original.lifetime
+                            && tool.server_name == original.server_name
+                            && tool.tool_name == original.tool_name
+                    })
+                {
+                    return Err(server_denial());
+                }
+                proxy
+                    .permits_call(current.as_ref(), access)
+                    .then_some(current)
+                    .ok_or_else(server_denial)
             }
+        }
     }
 }
 
@@ -209,7 +248,9 @@ impl CodexCallChecks {
                 } else if let Some(reason) = runs.read_limit_refusal(&target.run) {
                     Err(reason)
                 } else if target.server.as_ref().is_some_and(|server| {
-                    !server.is_current(runs.as_ref(), &target.run, &target.thread)
+                    server
+                        .permitted_tool(runs.as_ref(), &target.run, &target.thread, &target.turn)
+                        .is_err()
                 }) {
                     Err(SERVER_REFUSAL.to_owned())
                 } else {
