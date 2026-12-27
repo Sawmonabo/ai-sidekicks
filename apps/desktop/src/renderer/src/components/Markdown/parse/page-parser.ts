@@ -10,8 +10,8 @@ import type { Root } from "mdast";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { quietTrim } from "../quiet-trim.js";
 import { BlockCut, MARKDOWN_SETTLE_LAG_BLOCKS } from "./block-cut.js";
 import {
   loadMarkdownParserCalls,

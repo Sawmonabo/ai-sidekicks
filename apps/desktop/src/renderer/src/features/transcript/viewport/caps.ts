@@ -95,14 +95,3 @@ export const TRANSCRIPT_BAND_WIDENING_SCREEN_HEIGHTS = 0.5;
  * that carries their gesture on, is theirs, which is what lets it end following.
  */
 export const TRANSCRIPT_GESTURE_GAP_MS = 150;
-
-/**
- * How long the transcript must have been still for the next activity to trim first, in
- * milliseconds.
- *
- * Compared against the clock, never armed: `idle-trim.ts` runs on the first activity after the
- * gap because an idle frame arms no timer. Two minutes is longer than every pause inside ordinary
- * reading (scrolling back, a long tool result, checking another window) and short enough that
- * the pause after a working session returns what it accumulated.
- */
-export const TRANSCRIPT_IDLE_TRIM_DWELL_MS = 120_000;

@@ -6,8 +6,8 @@
 // drawing. It never ends a worker for being idle: starting again costs a load before the next
 // diagram.
 
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import type { WorkerPort, WorkerStart } from "#renderer/lib/worker-port.js";
-import { quietTrim } from "../../quiet-trim.js";
 import type { LabelMeasurer } from "../label-measurer.js";
 import type { DiagramPalette } from "../palette.js";
 import {

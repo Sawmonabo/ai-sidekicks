@@ -10,11 +10,10 @@
 // it once the render that drops them commits. Every height is read as the virtualizer laid the row
 // out, so the pass and the scroll offset agree about where each edge of the window sits.
 
-import { type Clock } from "#renderer/lib/clock.js";
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type ScrollGeometry } from "#renderer/lib/scroll/geometry/sample.js";
 import { TRANSCRIPT_APPROACH_SCREEN_HEIGHTS, TRANSCRIPT_LET_GO_SCREEN_HEIGHTS } from "./caps.js";
-import { IdleMemoryTrim } from "./idle-trim.js";
 import { ReaderGesture } from "./reader-gesture.js";
 import { type ReadingAnchor, type ReadingAnchorPoint } from "./reading-anchor.js";
 import { type RowMeasurementTable } from "./row-measurement-table.js";
@@ -33,7 +32,6 @@ export interface ViewportPruneCycleOptions {
   readonly measurements: RowMeasurementTable;
   readonly anchor: ReadingAnchor;
   readonly scroll: ScrollController;
-  readonly clock: Clock;
   /** The virtualizer that laid the rows out, once it is bound. */
   readonly virtualizer: () => TranscriptRowVirtualizer | undefined;
   /** The keys the viewport last published, in the order the virtualizer laid them out. */
@@ -73,11 +71,6 @@ export class ViewportPruneCycle {
   readonly #publishedIndexOf: (rowKey: string) => number | undefined;
   readonly #rowStartPx: (rowKey: string) => number | undefined;
   readonly #readBeyondLogEdge: ((side: WindowSide) => boolean) | undefined;
-  /**
-   * Owned here because `run` is called once per pass, the frame's signal that the transcript
-   * moved; the trim measures quiet time against the clock.
-   */
-  readonly #idleTrim: IdleMemoryTrim;
 
   #lastOutcome: PruneOutcome | undefined;
   /**
@@ -99,6 +92,13 @@ export class ViewportPruneCycle {
   readonly #gesture = new ReaderGesture();
   /** Whether the reader's current gesture has had its stretch. */
   #hasGestureAdmitted = false;
+  #pendingTrim: "released" | "activity" | undefined;
+  readonly #trimMeasurements = (): boolean => {
+    // Wait for any pending pass. A landing may have brought released rows back.
+    if (this.#pendingTrim !== undefined) return false;
+    this.#measurements.forgetAllExcept(this.#window.rows().map((row) => row.key));
+    return true;
+  };
 
   public constructor(options: ViewportPruneCycleOptions) {
     this.#window = options.window;
@@ -110,11 +110,6 @@ export class ViewportPruneCycle {
     this.#publishedIndexOf = options.publishedIndexOf;
     this.#rowStartPx = options.rowStartPx;
     this.#readBeyondLogEdge = options.readBeyondLogEdge;
-    this.#idleTrim = new IdleMemoryTrim({
-      clock: options.clock,
-      window: options.window,
-      measurements: options.measurements,
-    });
   }
 
   /** What the last pass produced, or `undefined` before the first one. */
@@ -132,8 +127,6 @@ export class ViewportPruneCycle {
    * let go is summed before the virtualizer re-renders, while it still lays out the rows that left.
    */
   public run(conditions: ViewportConditions, admitSide?: WindowSide): ViewportPruneCycleResult {
-    // The transcript moved: if it was still for a dwell, the idle trim runs now.
-    this.#idleTrim.noteActivity();
     this.#lastConditions = conditions;
     const readingPosition = this.#readingPosition();
     const heldRowKeys = this.#anchor.heldRowKeys();
@@ -144,6 +137,7 @@ export class ViewportPruneCycle {
     // Rebuilds the library's measurement memo when a row measured since it was last read, so the
     // sizes read below are the ones the offset was laid out with.
     this.#virtualizer()?.getTotalSize();
+    const previousRows = this.#window.rows();
     this.#window.ingest(conditions.rows);
     const outcome = this.#window.prune({
       scrollControllerVetoes: this.#scroll.vetoesPrune(),
@@ -155,6 +149,18 @@ export class ViewportPruneCycle {
       heightOf: (rowKey) => this.#laidOutHeightOf(rowKey),
       admitSide,
     });
+    // A fold can remove rows during ingest, before the window itself makes a cut.
+    const rows = this.#window.rows();
+    if (rows !== previousRows) {
+      if (
+        previousRows.length > 0 &&
+        (outcome.prunedKeys.length > 0 || rows.length < previousRows.length)
+      ) {
+        this.#pendingTrim = "released";
+      } else {
+        this.#pendingTrim ??= "activity";
+      }
+    }
     this.#lastOutcome = outcome;
     const isFollowing = readingPosition === "tail";
     const prunedHeightPx = isFollowing
@@ -164,6 +170,16 @@ export class ViewportPruneCycle {
           0,
         );
     return { prunedHeightPx, isFollowing };
+  }
+
+  /** Only committed rows may schedule cleanup. An abandoned render must retain no callback. */
+  public commit(): void {
+    if (this.#pendingTrim === "released") {
+      quietTrim.request(this.#trimMeasurements);
+    } else if (this.#pendingTrim === "activity") {
+      quietTrim.noteActivity();
+    }
+    this.#pendingTrim = undefined;
   }
 
   /**
@@ -290,6 +306,7 @@ export class ViewportPruneCycle {
 
   /** Drops the hold on the last row set on teardown, so a disposed frame keeps nothing alive. */
   public forgetConditions(): void {
+    quietTrim.cancel(this.#trimMeasurements);
     this.#lastConditions = undefined;
     this.#lastHeldRowKeys = [];
     this.#lastOnScreenRowKeys = [];

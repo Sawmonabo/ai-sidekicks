@@ -7,12 +7,11 @@
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import { useEffect } from "react";
 
-import type { MarkdownWorkerConnection } from "#renderer/components/Markdown/worker/connection.js";
-import { quietTrim } from "#renderer/components/Markdown/quiet-trim.js";
 import {
   onceMarkdownWorkerLoads,
   wakeMarkdownWorker,
 } from "#renderer/components/Markdown/worker/wake.js";
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
 import { isLiveRunState, readRunState } from "#renderer/services/daemon/wire/identifiers.js";
 import type { SessionStoreRegistry } from "#renderer/store/session/registry.js";
@@ -28,28 +27,22 @@ export function useMarkdownWorkerWake(
   windows: readonly OpenWindowStore[],
   physicalMemoryBytes: number,
 ): void {
-  useEffect(() => quietTrim.attach(window, physicalMemoryBytes), [physicalMemoryBytes]);
+  useEffect(() => {
+    const detach = quietTrim.attach(window, physicalMemoryBytes);
+    const stop = holdAwakeWhileTurnRuns(sessionStoreRegistry);
+    return () => {
+      stop();
+      detach();
+    };
+  }, [physicalMemoryBytes, sessionStoreRegistry]);
   useEffect(() => {
     wakeMarkdownWorker();
   }, []);
-  useEffect(
-    () =>
-      onceMarkdownWorkerLoads((markdownWorker) =>
-        holdAwakeWhileTurnRuns(markdownWorker, sessionStoreRegistry),
-      ),
-    [sessionStoreRegistry],
-  );
-  useEffect(
-    () => onceMarkdownWorkerLoads((markdownWorker) => wakeOnWindowSigns(markdownWorker, windows)),
-    [windows],
-  );
+  useEffect(() => wakeOnWindowSigns(windows), [windows]);
 }
 
-/** Wake `markdownWorker` whenever one of `windows` comes forward or shows another session. */
-function wakeOnWindowSigns(
-  markdownWorker: MarkdownWorkerConnection,
-  windows: readonly OpenWindowStore[],
-): Unsubscribe {
+/** Wake the worker whenever a window comes forward or shows another session. */
+function wakeOnWindowSigns(windows: readonly OpenWindowStore[]): Unsubscribe {
   const unsubscribes = windows.map(({ store, openWindow }) => {
     const view = openWindow.window;
     const events = ["scroll", "keydown", "pointerdown", "input"] as const;
@@ -62,7 +55,8 @@ function wakeOnWindowSigns(
         (state.isWindowFocused && !previous.isWindowFocused) ||
         (shownSessionId !== undefined && shownSessionId !== routeSessionId(previous.route))
       ) {
-        markdownWorker.wake();
+        quietTrim.noteActivity();
+        wakeMarkdownWorker();
       }
     });
     return () => {
@@ -88,14 +82,11 @@ const TEXT_PRODUCING_RUN_STATES: ReadonlySet<RunState> = new Set<RunState>([
 ]);
 
 /**
- * Hold `worker` awake while any session `registry` has open holds a turn that can still produce
+ * Hold the worker awake while any session `registry` has open holds a turn that can still produce
  * text, waking it as the first such turn appears. Each store is read again only when its runs
  * change, so a streaming reply's text costs one identity check per batch.
  */
-function holdAwakeWhileTurnRuns(
-  worker: MarkdownWorkerConnection,
-  registry: SessionStoreRegistry,
-): Unsubscribe {
+function holdAwakeWhileTurnRuns(registry: SessionStoreRegistry): Unsubscribe {
   const storeWatches = new Map<string, Unsubscribe>();
   let releaseHold: Unsubscribe | undefined;
   const reconcile = (): void => {
@@ -110,8 +101,11 @@ function holdAwakeWhileTurnRuns(
     });
     quietTrim.setLive(hasLiveRun);
     if (isTurnRunning && releaseHold === undefined) {
-      worker.wake();
-      releaseHold = worker.holdAwake();
+      // Observe activity and live turns even before the worker chunk is available.
+      releaseHold = onceMarkdownWorkerLoads((worker) => {
+        worker.wake();
+        return worker.holdAwake();
+      });
     } else if (!isTurnRunning && releaseHold !== undefined) {
       releaseHold();
       releaseHold = undefined;

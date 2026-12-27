@@ -43,7 +43,6 @@ describe("the window's cycle — the cut a reader's scroll asks for", () => {
       measurements,
       anchor,
       scroll,
-      clock,
       virtualizer: () => undefined,
       publishedRowKeys,
       publishedIndexOf,

@@ -22,6 +22,7 @@ import type { Table } from "mdast";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { queueIdleTaskIn } from "#renderer/lib/idle-task.js";
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import type { WorkerPort, WorkerStart } from "#renderer/lib/worker-port.js";
 import { queueTaskIn } from "#renderer/lib/queued-task.js";
 import { appTextCompression, type TextCompression } from "#renderer/lib/text/compression.js";
@@ -36,7 +37,6 @@ import {
 } from "#renderer/lib/text/pieces.js";
 import { drawnTreeLength, drawnTreeText, type CopyFlavor, type DrawnTree } from "../drawn-text.js";
 import { appPageParser, type PageParser } from "../parse/page-parser.js";
-import { quietTrim } from "../quiet-trim.js";
 import { piecedRowsOf } from "../parse/pieced-table.js";
 import { holdTableRows, passTableRows } from "../parse/table-rows.js";
 import { appFuzzyMatcherLoad, appWorkflowChecks, type PageModuleLoad } from "./page-module-load.js";

@@ -1,8 +1,8 @@
 // The console document owns one quiet period across all its windows. Nothing is armed
-// until a parser exceeds its growth allowance or pictures leave the screen.
+// until a parser grows past its allowance, pictures leave the screen or a transcript drops rows.
 
-import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
+import { recordRejectedRequest } from "./diagnostic-capture/rejected-request-record.js";
+import { pictureCacheByteCap } from "./picture-cache-cap.js";
 
 /** Wait out a scroll or quick switch back to a session before returning unused memory. */
 const QUIET_DWELL_MS = 30_000;
@@ -103,7 +103,7 @@ class QuietTrim {
           if (trim()) this.#waiting.delete(trim);
         } catch (error: unknown) {
           this.#waiting.delete(trim);
-          recordRejectedRequest("components/Markdown", "trim-failed", error);
+          recordRejectedRequest("lib/quiet-trim", "trim-failed", error);
         }
       }
       this.noteActivity();
@@ -112,5 +112,5 @@ class QuietTrim {
   }
 }
 
-/** Shared by the page, its two workers and the renderer's decoded picture release. */
+/** Schedules parser replacement, picture release and transcript measurement cleanup together. */
 export const quietTrim = new QuietTrim();

@@ -11,8 +11,8 @@
 import { createContext, type Context } from "react";
 
 import { ByteBoundedCache } from "#renderer/lib/byte-bounded-cache.js";
+import { quietTrim } from "#renderer/lib/quiet-trim.js";
 import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
-import { quietTrim } from "../quiet-trim.js";
 import { defaultLabelFacesFor } from "./default-label-faces.js";
 import type { DiagramPalette } from "./palette.js";
 import { LabelMeasurer } from "./label-measurer.js";

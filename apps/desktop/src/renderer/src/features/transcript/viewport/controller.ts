@@ -230,7 +230,6 @@ export class ViewportController {
       measurements: this.measurements,
       anchor: this.anchor,
       scroll: this.scroll,
-      clock: options.clock,
       virtualizer: () => this.#virtualizer,
       publishedRowKeys: () => this.#rowKeys,
       publishedIndexOf: (rowKey) => this.#indexOfRowKey(rowKey),
@@ -471,6 +470,7 @@ export class ViewportController {
     if (this.#disposed) {
       return;
     }
+    if (drawnRows === this.#rows) this.#pruneCycle.commit();
     this.#deferredHold.commit(drawnRows === this.#rows);
     this.landing.commitPendingLanding();
     if (this.#isNewLogOwedToLandings) {
