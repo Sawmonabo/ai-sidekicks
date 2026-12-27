@@ -1,11 +1,7 @@
-//! Writes a file so that a crash at any moment leaves it whole or as it was, never half written: a
-//! temporary file beside it is written and flushed to disk, then renamed over the target or
-//! moved to an unoccupied name. A write for a record that lives only while
-//! its process does skips the flush, so a process crash still leaves the file whole or as it was,
-//! while a system crash or power loss may leave it empty or partial. In a folder a sweep of
-//! leftovers covers, the temporary file is held locked from its creation until it takes the
-//! target's name, so the sweep never takes a live write's. Flushing the folder, which makes the
-//! rename itself durable, is the caller's.
+//! Publish whole files by staging a sibling, flushing its contents and renaming it.
+//! Process-local records skip the flush and can be lost on a system crash. A sweep
+//! cannot remove live staged files because each holds a lock until publication.
+//! The caller flushes the parent directory to make the rename durable.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -139,8 +135,8 @@ impl RunFile {
         self.replace_while(run, contents, || Ok(true))
     }
 
-    /// As in [Self::replace], but skip a superseded stop before the final rename.
-    pub(crate) fn replace_while(
+    /// As in [Self::replace], but skip a superseded record before the final rename.
+    pub fn replace_while(
         self,
         run: &DaemonRunFolder,
         contents: &[u8],

@@ -44,6 +44,7 @@ pub(crate) mod keychain_tool;
 pub(crate) mod lasting_child;
 pub(crate) mod listening_sockets;
 pub(crate) mod loaded_images;
+pub(crate) mod login_agent;
 pub(crate) mod login_items;
 pub(crate) mod managed_preference;
 pub(crate) mod memory;

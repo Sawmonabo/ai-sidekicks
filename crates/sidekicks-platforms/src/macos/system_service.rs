@@ -217,6 +217,7 @@ struct InstalledSystemServiceList {
     label: Option<String>,
     user_name: Option<String>,
     program_arguments: Option<Vec<PathBuf>>,
+    associated_bundle_identifiers: Option<Vec<String>>,
 }
 
 impl ServiceRegistration {
@@ -240,6 +241,9 @@ impl ServiceRegistration {
         let Some(installed) = installed else {
             return Ok(SystemServiceOwner::NotInstalled);
         };
+        if installed.label.as_deref() != Some(DAEMON_LAUNCHD_LABEL) {
+            return Err(invalid_reply());
+        }
         if installed.user_name != Some(self.account()?.name) {
             return Ok(SystemServiceOwner::OtherAccount);
         }
@@ -257,6 +261,20 @@ impl ServiceRegistration {
                 SystemServiceOwner::ThisAccountOtherProgram
             },
         )
+    }
+
+    /// Whether the system service retained the app's attribution through takeover.
+    pub(crate) fn uses_app_program(&self) -> Result<bool, ServiceRegistrationError> {
+        let Some(list) =
+            read_launchd_list::<InstalledSystemServiceList>(&system_service_list_path())?
+        else {
+            return Ok(false);
+        };
+        Ok(list.label.as_deref() == Some(DAEMON_LAUNCHD_LABEL)
+            && list.user_name == Some(self.account()?.name)
+            && list
+                .associated_bundle_identifiers
+                .is_some_and(|ids| ids.iter().any(|id| id == APP_BUNDLE_IDENTIFIER)))
     }
 
     /// The program the installed system service starts, read from its list; `None` with no list or

@@ -3,6 +3,7 @@ import type {
   ServiceStatusFile,
 } from "@ai-sidekicks/contracts/daemon/service-status";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
+import type { LoginAgent } from "#main/operating-system/contract.js";
 import type { ServiceCannotStop, WhileSignedOut } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 import {
@@ -11,25 +12,71 @@ import {
   type ClientHelperProcess,
 } from "../client/process.js";
 
+/** Where the supervisor is: running a start, waiting to start again, linked, or done trying. */
+export type SupervisorPhase =
+  | "idle"
+  | "starting"
+  | "waiting"
+  | "linked"
+  | "degraded"
+  | "stopped"
+  | "quitting"
+  | "disposed";
+
 /** Read registration and failure evidence through the same service instance as the link. */
 export class ServiceStatus {
   readonly #helper: Pick<ClientHelperProcess, "readServiceStatus" | "whileSignedOut">;
   readonly #logWarning: (message: string) => void;
 
+  readonly #login: LoginAgent | undefined;
+  #setting: WhileSignedOut | undefined;
+
   public constructor(
     helper: Pick<ClientHelperProcess, "readServiceStatus" | "whileSignedOut">,
     logWarning: (message: string) => void,
+    login?: LoginAgent,
   ) {
+    this.#login = login;
     this.#helper = helper;
     this.#logWarning = logWarning;
   }
 
-  public async whileSignedOut(): Promise<WhileSignedOut | undefined> {
+  public get whileSignedOut(): WhileSignedOut | undefined {
+    return this.#login?.whileSignedOut ?? this.#setting;
+  }
+
+  public loginRefusal(): DaemonCannotStart | undefined {
+    return this.#login?.denied ? { reason: "turnedOffInLoginItems" } : undefined;
+  }
+
+  /** Observe the login pane on activation only. A later Stop still blocks a new start. */
+  public watchLogin(
+    current: () => boolean,
+    canStart: () => boolean,
+    changed: () => void,
+  ): (() => void) | undefined {
+    const login = this.#login;
+    return login?.onActive(() => {
+      if (!current()) return;
+      void login
+        .observe(() => current() && canStart())
+        .then(
+          () => {
+            if (current()) changed();
+          },
+          (failure: unknown) =>
+            this.#logWarning("Could not read Login Items. " + describeFailure(failure)),
+        );
+    });
+  }
+
+  public async readSetting(): Promise<void> {
+    if (this.#login) return;
     try {
-      return await this.#helper.whileSignedOut();
+      this.#setting = await this.#helper.whileSignedOut();
     } catch (failure) {
       this.#logWarning(`Could not read the signed-out setting. ${describeFailure(failure)}`);
-      return undefined;
+      this.#setting = undefined;
     }
   }
 
@@ -52,7 +99,9 @@ export class ServiceStatus {
     )
       return;
     const status = await this.#readStatusFile();
-    return status !== undefined && "cannotStart" in status ? status.cannotStart : undefined;
+    return status !== undefined && "cannotStart" in status
+      ? status.cannotStart
+      : this.loginRefusal();
   }
 
   async #readStatusFile(): Promise<ServiceStatusFile | undefined> {

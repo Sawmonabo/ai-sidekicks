@@ -41,6 +41,12 @@ export async function answerServiceAsk(
           askId: ask.askId,
           didStart: await addon.instance.startScheduledService(ask.program, ask.lastStop),
         };
+      case "daemon.loginAgent":
+        return {
+          kind: "daemon.agentState",
+          askId: ask.askId,
+          status: await addon.instance.loginAgent(ask.action, ask.lastStop),
+        };
       case "daemon.whileSignedOut":
         return {
           kind: "daemon.signedOutStatus",

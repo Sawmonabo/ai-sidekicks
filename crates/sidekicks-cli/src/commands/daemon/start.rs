@@ -258,51 +258,56 @@ fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRou
     if has_system_service_to_start(registration)? {
         return Err(CommandFailure::SystemServiceStartNeedsRoot.into());
     }
-    match read_owner(&registration)? {
-        ServiceOwner::None => refuse_app_turned_off().map(|()| StartRoute::LastingChild),
+    if !can_start_login_agent(registration, daemon_path)? {
+        return Ok(StartRoute::LastingChild);
+    }
+    registration.kickstart().map_err(|failure| {
+        registration_failure(failure, "could not start the background service")
+    })?;
+    Ok(StartRoute::Agent(None))
+}
+
+/// Select a login start before a restart stops anything, and again before
+/// kickstart. Refuse a disabled agent or a different explicitly named program.
+pub(super) fn can_start_login_agent(
+    registration: ServiceRegistration,
+    daemon_path: Option<&Path>,
+) -> anyhow::Result<bool> {
+    let owner = read_owner(&registration)?;
+    match owner {
+        ServiceOwner::None => return refuse_app_turned_off().map(|()| false),
         ServiceOwner::CommandLine => {
-            // launchd starts a list turned off in Login Items when asked, so the switch is read
-            // first.
-            let is_turned_off = registration.is_turned_off().map_err(|failure| {
+            if registration.is_turned_off().map_err(|failure| {
                 registration_failure(
                     failure,
                     "could not read whether the background service is turned off in Login Items",
                 )
-            })?;
-            if is_turned_off {
+            })? {
                 return Err(CommandFailure::TurnedOffInLoginItems.into());
             }
-            let has_screen_session = registration.has_screen_session().map_err(|failure| {
+            if !registration.has_screen_session().map_err(|failure| {
                 registration_failure(failure, "could not read whether anyone is at the screen")
-            })?;
-            if !has_screen_session {
-                return refuse_app_turned_off().map(|()| StartRoute::LastingChild);
+            })? {
+                return refuse_app_turned_off().map(|()| false);
             }
-            if let Some(daemon_path) = daemon_path {
-                let agent_program = registration.agent_program().map_err(|failure| {
-                    registration_failure(failure, "could not read the login agent's program")
-                })?;
-                if !names_registered_program(agent_program.as_deref(), daemon_path)? {
-                    return Err(CommandFailure::AgentRunsOtherProgram.into());
-                }
-            }
-            registration.kickstart().map_err(|failure| {
-                registration_failure(failure, "could not start the background service")
-            })?;
-            Ok(StartRoute::Agent(None))
         }
-        ServiceOwner::App => {
-            if daemon_path.is_some() {
-                return Err(CommandFailure::AgentRunsOtherProgram.into());
-            }
-            // The app's switch in Login Items reads from its status file, read here first.
-            refuse_app_turned_off()?;
-            registration.kickstart().map_err(|failure| {
-                registration_failure(failure, "could not start the background service")
-            })?;
-            Ok(StartRoute::Agent(None))
+        ServiceOwner::App => refuse_app_turned_off()?,
+    }
+    if let Some(named) = daemon_path {
+        let program = if owner == ServiceOwner::App {
+            registration
+                .app_agent_program()
+                .context("could not verify the app's background service")?
+        } else {
+            registration.agent_program().map_err(|failure| {
+                registration_failure(failure, "could not read the login agent's program")
+            })?
+        };
+        if !names_registered_program(program.as_deref(), named)? {
+            return Err(CommandFailure::AgentRunsOtherProgram.into());
         }
     }
+    Ok(true)
 }
 
 /// Whether this account's system service, which runs the background service while the person is

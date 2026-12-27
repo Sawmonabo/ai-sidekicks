@@ -24,6 +24,7 @@ import type {
   MainProcessState,
   ServiceCannotStop,
 } from "#shared/daemon/status-topic.js";
+import type { LoginAgent } from "#main/operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import {
@@ -35,7 +36,8 @@ import {
 } from "./client/process.js";
 import type { ClientHelperHandshake, ClientHelperLinkState } from "./client/messages.js";
 import {
-  isConnectionUnavailable,
+  mayHaveLostReply,
+  type CurrentLink,
   isLinkedProcessRunning,
   negotiationOf,
   OpeningLink,
@@ -45,7 +47,7 @@ import {
 } from "./link/handshake.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
 import { flushService } from "./quit-flush.js";
-import { ServiceStatus } from "./service/status.js";
+import { ServiceStatus, type SupervisorPhase } from "./service/status.js";
 import type { OfflineBackups } from "./service/backups.js";
 import { describeExit, type StartedService } from "./service/start.js";
 
@@ -54,6 +56,7 @@ const LOG_SOURCE = "main/services/daemon";
 /** What the supervisor reaches the service through, and where it records what went wrong. */
 export interface DaemonSupervisorOptions {
   readonly backups: OfflineBackups;
+  readonly loginAgent?: LoginAgent | undefined;
   /** Where the supervisor publishes the service's state and the connected client. */
   readonly link: DaemonLink;
   /** The one client connection, process identity reads and shutdown. */
@@ -91,23 +94,6 @@ export interface DaemonSupervisorOptions {
 /** The person's two requests that end the service's work. */
 export type ServiceEndingMethod = "daemon.stop" | "daemon.restart";
 
-/** Where the supervisor is: running a start, waiting to start again, linked, or done trying. */
-type SupervisorPhase =
-  | "idle"
-  | "starting"
-  | "waiting"
-  | "linked"
-  | "degraded"
-  | "stopped"
-  | "quitting"
-  | "disposed";
-
-/** One link and the service process it reaches, when known. */
-interface CurrentLink {
-  readonly identity: ProcessIdentity | undefined;
-  readonly isReconnecting?: true;
-}
-
 /** Main's supervisor of the background service. */
 export class DaemonSupervisor implements ClientHelperListener {
   readonly #status: ServiceStatus;
@@ -130,7 +116,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #isBringingBack = false;
   #isStopRequested = false;
   #isErasing = false;
-  #whileSignedOut: MainProcessState["whileSignedOut"];
+  #unwatchLogin: (() => void) | undefined;
   /** Why the service cannot start, as its status file or the last connect's failure said. */
   #cannotStart: MainProcessState["cannotStart"];
   /** Why the person's last `Stop` did not happen. */
@@ -140,11 +126,14 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#log.write({ level: "warning", source: LOG_SOURCE, message });
   };
 
+  readonly #canRefresh = (): boolean =>
+    !this.#isLettingGo() && !this.#isErasing && !this.#isRestoring && !this.#ending;
+
   public constructor(options: DaemonSupervisorOptions) {
     this.#options = options;
     this.#link = options.link;
     this.#helper = options.helper;
-    this.#status = new ServiceStatus(options.helper, this.#logWarning);
+    this.#status = new ServiceStatus(options.helper, this.#logWarning, options.loginAgent);
     options.helper.listen(this);
     this.#log = options.log;
   }
@@ -154,6 +143,19 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#phase !== "idle") {
       return;
     }
+    this.#unwatchLogin = this.#status.watchLogin(
+      this.#canRefresh,
+      () => !this.#isStopRequested,
+      () => {
+        this.#link.report({ ...this.#link.state, whileSignedOut: this.#status.whileSignedOut });
+        if (
+          this.#phase === "degraded" &&
+          this.#cannotStart?.reason === "turnedOffInLoginItems" &&
+          !this.#options.loginAgent?.denied
+        )
+          this.#startNow(false);
+      },
+    );
     void this.#attemptStart(true);
   }
 
@@ -386,6 +388,7 @@ export class DaemonSupervisor implements ClientHelperListener {
    */
   public dispose(): Promise<void> {
     this.#phase = "disposed";
+    this.#unwatchLogin?.();
     this.#clearRetry();
     this.#current = undefined;
     this.#helper.dispose();
@@ -459,6 +462,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     let handshake: ClientHelperHandshake;
     try {
       if (await this.#helper.wasStopped(freshStart)) return this.#manualStop();
+      if (freshStart) await this.#options.loginAgent?.observe(this.#canRefresh);
       if (this.#isLettingGo()) return;
       const outcome = await this.#connectOrStart();
       if ("error" in outcome) {
@@ -470,12 +474,12 @@ export class DaemonSupervisor implements ClientHelperListener {
       }
       handshake = outcome;
     } catch (failure) {
-      if (!(failure instanceof ClientAddonLoadError))
-        this.#whileSignedOut = await this.#status.whileSignedOut();
+      if (!(failure instanceof ClientAddonLoadError)) await this.#status.readSetting();
+      this.#cannotStart ??= this.#status.loginRefusal();
       this.#startFailed(failure);
       return;
     }
-    this.#whileSignedOut = await this.#status.whileSignedOut();
+    await this.#status.readSetting();
     let linked: LinkedService;
     try {
       linked = await opening.readIdentity(
@@ -810,6 +814,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (
       failure instanceof ClientAddonLoadError ||
       this.#consecutiveFailedStarts >= SERVICE_START_BACKOFF_MS.length ||
+      this.#cannotStart?.reason === "turnedOffInLoginItems" ||
       this.#cannotStart?.reason === "savedSessionsUnrepaired"
     ) {
       this.#phase = "degraded";
@@ -865,7 +870,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #stateOf(connection: DaemonConnection): MainProcessState {
     return {
       ...unlinkedState(connection),
-      whileSignedOut: this.#whileSignedOut,
+      whileSignedOut: this.#status.whileSignedOut,
       cannotStart: this.#cannotStart,
       cannotStop: this.#cannotStop,
     };
@@ -887,10 +892,4 @@ export class DaemonSupervisor implements ClientHelperListener {
   #isLettingGo(): boolean {
     return this.#phase === "quitting" || this.#phase === "disposed";
   }
-}
-
-// Only an explicit failure before sending is proof that a lost connection prevented the erase.
-function mayHaveLostReply(refusal: JsonRpcError): boolean {
-  const reason = refusal.data?.fields?.["reason"];
-  return isConnectionUnavailable(refusal) && (reason === undefined || reason === "unreachable");
 }

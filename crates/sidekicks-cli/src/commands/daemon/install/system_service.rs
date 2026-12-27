@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use sidekicks_client::daemon_ending::{DaemonEnd, DaemonEndingVerb};
+use sidekicks_client::service_status::is_data_folder_held;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::secrets_place::{
     PlaceRecord, RegistrationDecision, SECRETS_MOVE_MODE, SecretsMoveDestination,
@@ -35,9 +36,7 @@ use tokio::runtime::Handle;
 use self::registration_move::RegistrationMove;
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
-use crate::commands::daemon::install::system_service::data_folder_holder::{
-    is_data_folder_held, is_system_service_holding,
-};
+use crate::commands::daemon::install::system_service::data_folder_holder::is_system_service_holding;
 use crate::commands::daemon::install::wait_for_installed_daemon;
 use crate::commands::daemon::registration::{
     LoginRegistration, RootStepFailure, read_home_refusal, read_owner, read_root_step_failure,
@@ -114,6 +113,7 @@ struct Takeover {
     owner: ServiceOwner,
     was_agent_loaded: bool,
     program: PathBuf,
+    attributed_to_app: bool,
 }
 
 /// What the logged-out install found before it changes anything.
@@ -175,6 +175,9 @@ impl fmt::Display for LoggedOutServiceRefusal {
 /// The steps of the service's registration the logged-out install takes, beside the login
 /// agent's, behind one trait so a test can answer for the system's service manager.
 pub(crate) trait LoggedOutServiceRegistration: LoginRegistration {
+    /// The program in the signed app's agent list, including on reinstall.
+    fn app_agent_program(&self) -> io::Result<Option<PathBuf>>;
+
     /// Which account has the system service installed, and whether it starts `daemon_program`
     /// where one is given; fails when it cannot be read.
     fn system_service_owner(
@@ -216,6 +219,10 @@ pub(crate) trait LoggedOutServiceRegistration: LoginRegistration {
 }
 
 impl LoggedOutServiceRegistration for ServiceRegistration {
+    fn app_agent_program(&self) -> io::Result<Option<PathBuf>> {
+        ServiceRegistration::app_agent_program(self)
+    }
+
     fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
         ServiceRegistration::select_login_agent(self)
     }
@@ -293,7 +300,7 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
     if !has_screen_session {
         return Err(refused(LoggedOutServiceRefusal::NoScreenSession, Ok(())));
     }
-    let program = daemon_program(daemon_path)?;
+    let (program, attributed_to_app) = registration_program(&registration, daemon_path)?;
     let (owner, was_agent_loaded) = match read_goal(&registration, &program)? {
         Goal::Holds(owner) => {
             // A root install or an interrupted wait may have kept the old list.
@@ -328,6 +335,7 @@ pub(crate) fn install_while_signed_out<Output: Write, ErrorOutput: Write>(
         owner,
         was_agent_loaded,
         program,
+        attributed_to_app,
     };
     let mut should_suggest_start = false;
     let taken = run_listening_for_ctrl_c(async |ctrl_c| {
@@ -371,7 +379,7 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     daemon_path: Option<&Path>,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let program = daemon_program(daemon_path)?;
+    let (program, attributed_to_app) = registration_program(registration, daemon_path)?;
     let Goal::Takeover {
         system_service_owner,
         owner,
@@ -395,7 +403,7 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     // service started by hand among them, refuses the install.
     let data_folder = home.join(DAEMON_DATA_FOLDER_NAME);
     if !was_agent_loaded
-        && is_data_folder_held(&data_folder).map_err(read_home_refusal)?
+        && is_data_folder_held(&data_folder).map_err(|error| read_home_refusal(error.into()))?
         && (system_service_owner == SystemServiceOwner::NotInstalled
             || !is_system_service_holding(&data_folder, None).map_err(read_home_refusal)?)
     {
@@ -417,7 +425,7 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     }
     let installed = run_listening_for_ctrl_c(async |_ctrl_c| {
         let spawner = start_spawner()?;
-        Ok(install_system_service(registration, &program, owner, &spawner).await)
+        Ok(install_system_service(registration, &program, attributed_to_app, &spawner).await)
     })
     .unwrap_or_else(|failure| Err(InstallFailure::Other(failure)));
     if let Err(failure) = installed {
@@ -431,6 +439,26 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
         return Err(failure.with_recovery(put_back));
     }
     write_line(context, INSTALLED_LINE)
+}
+
+/// Select before the agent is unloaded. A reinstall retains the app's
+/// attribution even when the login agent was removed after takeover.
+pub(crate) fn registration_program(
+    registration: &impl LoggedOutServiceRegistration,
+    requested: Option<&Path>,
+) -> anyhow::Result<(PathBuf, bool)> {
+    let Some(app) = registration
+        .app_agent_program()
+        .context("could not verify the app's background service")?
+    else {
+        return Ok((daemon_program(requested)?, false));
+    };
+    if let Some(requested) = requested
+        && !is_same_program(&app, &daemon_program(Some(requested))?)?
+    {
+        return Err(CommandFailure::AgentRunsOtherProgram.into());
+    }
+    Ok((app, true))
 }
 
 /// Whether the system service already runs `program` for this account through `registration`,
@@ -610,7 +638,13 @@ impl Takeover {
             .await
             .map_err(InstallFailure::Other)?;
         }
-        install_system_service(&self.registration, &self.program, self.owner, spawner).await
+        install_system_service(
+            &self.registration,
+            &self.program,
+            self.attributed_to_app,
+            spawner,
+        )
+        .await
     }
 
     /// Starts the login agent again where it was loaded, as [`restore_agent_steps`] does, and
@@ -640,17 +674,17 @@ fn start_spawner() -> anyhow::Result<Spawner> {
 }
 
 /// Installs the system service starting `program` through `registration`, behind the
-/// administrator password unless the run has root's rights, attributed to the app where the
-/// app's agent was the `owner`, from a spawner thread that ends with the step. Fails with the
+/// administrator password unless the run has root's rights, retaining the selected program's
+/// app attribution, from a spawner thread that ends with the step. Fails with the
 /// refusal the person is told, or any other failure.
 async fn install_system_service(
     registration: &impl LoggedOutServiceRegistration,
     program: &Path,
-    owner: ServiceOwner,
+    attributed_to_app: bool,
     spawner: &Spawner,
 ) -> Result<(), InstallFailure> {
     let installed = registration
-        .install_system_service(spawner, program, owner == ServiceOwner::App)
+        .install_system_service(spawner, program, attributed_to_app)
         .await;
     let failure = match installed {
         Ok(()) => return Ok(()),

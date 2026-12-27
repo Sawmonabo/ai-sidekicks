@@ -7,7 +7,11 @@
 // fails once the helper exits. Once disposed at quit nothing is forked again, and a connect or an
 // ask is refused. Main loads no addon: the helper reports the client's bounds.
 
-import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
+import type {
+  DaemonEndingOutcome,
+  DaemonEndingRequest,
+  LoginAgentAction,
+} from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
@@ -34,6 +38,7 @@ import type {
   ClientHelperHandshake,
   ClientHelperLinkState,
   ClientHelperServiceAsk,
+  LoginAgentState,
   ClientHelperToMainMessage,
   MainToClientHelperMessage,
 } from "./messages.js";
@@ -197,6 +202,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   #linkGeneration = 0;
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
+  readonly #agents = new Map<number, PromiseWithResolvers<LoginAgentState | null>>();
   readonly #scheduledStarts = new Map<number, PromiseWithResolvers<boolean>>();
   readonly #stopReads = new Map<number, PromiseWithResolvers<string | null>>();
   #lastStop: string | undefined;
@@ -266,6 +272,16 @@ export class ClientHelperProcess implements MainDaemonClient {
     if (current === null) return true;
     if (freshStart || this.#lastStop === undefined) this.#lastStop = current;
     return false;
+  }
+
+  /** Observe or change the installed agent against this launch's Stop baseline. */
+  public loginAgent(action: LoginAgentAction): Promise<LoginAgentState | null> {
+    return this.#askService(this.#agents, (askId) => ({
+      kind: "daemon.loginAgent",
+      askId,
+      action,
+      lastStop: this.#lastStop,
+    }));
   }
 
   /** Starts a scheduled account service, returning false when main should start it detached. */
@@ -601,6 +617,9 @@ export class ClientHelperProcess implements MainDaemonClient {
         pending?.resolve(this.#facts);
         return;
       }
+      case "daemon.agentState":
+        takeAsk(this.#agents, message.askId)?.resolve(message.status);
+        return;
       case "daemon.scheduled":
         takeAsk(this.#scheduledStarts, message.askId)?.resolve(message.didStart);
         return;
@@ -627,6 +646,7 @@ export class ClientHelperProcess implements MainDaemonClient {
         return;
       case "service.askFailed":
         (
+          takeAsk(this.#agents, message.askId) ??
           takeAsk(this.#scheduledStarts, message.askId) ??
           takeAsk(this.#stopReads, message.askId) ??
           takeAsk(this.#statusReads, message.askId) ??
@@ -707,6 +727,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     this.#pendingFacts = undefined;
     pendingFacts?.reject(failure ?? new Error("The client helper exited before it started."));
     const asks = [
+      ...this.#agents.values(),
       ...this.#scheduledStarts.values(),
       ...this.#stopReads.values(),
       ...this.#statusReads.values(),
@@ -715,6 +736,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       ...this.#endings.values(),
       ...this.#identityReads.values(),
     ];
+    this.#agents.clear();
     this.#scheduledStarts.clear();
     this.#stopReads.clear();
     this.#statusReads.clear();

@@ -8,7 +8,7 @@
 use std::io;
 use std::ptr::NonNull;
 
-use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL};
 use objc2_security::{
     SecCSFlags, SecCode, SecRequirement, SecStaticCode, errSecCSRemoteSignerFailed,
     errSecCSUnimplemented, kSecCSSigningInformation, kSecCodeInfoTeamIdentifier,
@@ -87,6 +87,40 @@ impl DesktopClientRequirement {
             not_met @ SignatureCheck::NotMet { .. } => Ok(not_met),
         }
     }
+}
+
+/// Verify the installed app before using its embedded property list and daemon.
+/// Refuse unsigned clients and a bundle or executable from a different team.
+pub(crate) fn verify_service_app(
+    bundle: &std::path::Path,
+    identifier: &str,
+    program: &std::path::Path,
+) -> io::Result<()> {
+    let team = read_own_quotable_team()
+        .map_err(io::Error::other)?
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    for (path, requirement) in [
+        (bundle, signed_by_team(identifier, &team)),
+        (program, team_requirement(&team)),
+    ] {
+        let requirement = compile(&requirement).map_err(io::Error::other)?;
+        let url = CFURL::from_file_path(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let mut code = std::ptr::null();
+        // SAFETY: the URL is live and the call fills a new owned code reference.
+        let status = unsafe {
+            SecStaticCode::create_with_path(
+                &url,
+                SecCSFlags::DefaultFlags,
+                NonNull::from(&mut code),
+            )
+        };
+        let code = owned(status, code.cast_mut()).map_err(|_| io::ErrorKind::InvalidData)?;
+        // SAFETY: both the static code and compiled requirement remain live for the check.
+        if unsafe { code.check_validity(SecCSFlags::DefaultFlags, Some(&requirement.0)) } != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
 }
 
 /// The requirement text that a program is signed by `team` under Apple's certificate chain with

@@ -42,6 +42,10 @@ impl LoginRegistration for SudoRegistration {
 }
 
 impl LoggedOutServiceRegistration for SudoRegistration {
+    fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     fn select_login_agent(
         &self,
     ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {

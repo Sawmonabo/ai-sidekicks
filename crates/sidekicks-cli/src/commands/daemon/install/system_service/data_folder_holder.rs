@@ -1,41 +1,16 @@
 //! Whether a background service holds an account's data folder, read without changing it, and
 //! whether the account's system service holds it before and after installation.
 
-use std::fs::{self, File, TryLockError};
+use std::fs;
 use std::io;
 use std::path::Path;
 
 use anyhow::Context as _;
-use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
+use sidekicks_contracts::daemon::data::DAEMON_PROCESS_ID_FILE_NAME;
 use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
 use sidekicks_platforms::read_process_start;
 
 use crate::daemon_program::is_same_program;
-
-/// Whether a service holds the data folder at `data_folder`: its lock file locked, read through a
-/// shared lock tried once on the file opened read only, which neither creates nor changes it. A
-/// folder with no lock file is not held. Fails, naming the file, when it cannot be opened or
-/// locked.
-pub(super) fn is_data_folder_held(data_folder: &Path) -> anyhow::Result<bool> {
-    let path = data_folder.join(DAEMON_LOCK_FILE_NAME);
-    let unreadable = |failure: io::Error| {
-        anyhow::Error::new(failure).context(format!(
-            "could not read whether a background service holds {}",
-            path.display()
-        ))
-    };
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(failure) => return Err(unreadable(failure)),
-    };
-    // The probe's shared lock is freed as the file closes on return.
-    match file.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(failure)) => Err(unreadable(failure)),
-    }
-}
 
 /// Whether the holder of the data folder at `data_folder` is this account's system service: the
 /// recorded process runs only the system service mode, with the installed program

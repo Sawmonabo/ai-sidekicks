@@ -582,8 +582,8 @@ pub use scratch_volume::{ScratchVolume, scratch_volume};
 #[cfg(not(target_os = "macos"))]
 pub use service_registration::{LoginAgentSelection, ServiceRegistration, service_registration};
 pub use service_registration::{
-    ServiceInstall, ServiceOwner, ServiceRegistrationError, SystemServiceInstallError,
-    SystemServiceKickstart, SystemServiceOwner, SystemServiceState,
+    LoginService, ServiceInstall, ServiceOwner, ServiceRegistrationError,
+    SystemServiceInstallError, SystemServiceKickstart, SystemServiceOwner, SystemServiceState,
 };
 pub use session_child::SessionCommand;
 #[cfg(any(test, feature = "test-support"))]

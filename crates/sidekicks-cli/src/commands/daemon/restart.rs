@@ -22,9 +22,9 @@ use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::write_line;
 use crate::commands::daemon::registration::run_as_account;
 use crate::commands::daemon::start::{
-    STARTED_LINE, StartArgs, has_system_service_to_start, is_daemon_answering,
-    kickstart_system_service, refuse_other_system_program, scheduled_start, start_and_report,
-    wait_for_system_service,
+    STARTED_LINE, StartArgs, can_start_login_agent, has_system_service_to_start,
+    is_daemon_answering, kickstart_system_service, refuse_other_system_program, scheduled_start,
+    start_and_report, wait_for_system_service,
 };
 use crate::confirmation::{ConfirmationArgs, confirm};
 use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c, with_cancellation};
@@ -70,9 +70,11 @@ pub(crate) fn restart<Output: Write, ErrorOutput: Write>(
     let instance = &context.instance;
     if instance.isolated_home().is_none()
         && let Some(registration) = service_registration()
-        && has_system_service_to_start(registration)?
     {
-        return Err(CommandFailure::SystemServiceRestartNeedsRoot.into());
+        if has_system_service_to_start(registration)? {
+            return Err(CommandFailure::SystemServiceRestartNeedsRoot.into());
+        }
+        can_start_login_agent(registration, args.start.daemon_path.as_deref())?;
     }
     if instance.isolated_home().is_none()
         && let Some(schedule) = scheduled_service()

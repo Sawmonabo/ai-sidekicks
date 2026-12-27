@@ -2,14 +2,15 @@
 //! removal of a `stopping` record whose service has ended, which a reader would otherwise take as a
 //! stop still under way.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_contracts::daemon::service_status::ServiceStatusFile;
+use sidekicks_contracts::daemon::data::DAEMON_LOCK_FILE_NAME;
+use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_platforms::{
-    DaemonRunFolder, HeldFolder, ManualStopSource, RunFile, open_file_identity,
-    pin_identified_process,
+    DaemonRunFolder, HeldFolder, ManualStopSource, RunFile, create_private_run_folder,
+    open_file_identity, pin_identified_process,
 };
 use sidekicks_std::file::bounded_read::FileSnapshot;
 
@@ -163,6 +164,66 @@ fn read_manual_stop(run: &DaemonRunFolder) -> io::Result<Option<(ManualStopSourc
     Ok(Some((source, uuid::Uuid::from_bytes(nonce).to_string())))
 }
 
+/// Whether a service holds the data folder at `data_folder`: its lock file locked, read through a
+/// shared lock tried once on the file opened read only, which neither creates nor changes it. A
+/// folder with no lock file is not held. Fails, naming the file, when it cannot be opened or
+/// locked.
+pub fn is_data_folder_held(data_folder: &Path) -> io::Result<bool> {
+    let path = data_folder.join(DAEMON_LOCK_FILE_NAME);
+    let unreadable = |failure: io::Error| {
+        io::Error::new(
+            failure.kind(),
+            format!(
+                "could not read whether a background service holds {}: {failure}",
+                path.display()
+            ),
+        )
+    };
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(failure) => return Err(unreadable(failure)),
+    };
+    // The probe's shared lock is freed as the file closes on return.
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(failure)) => Err(unreadable(failure)),
+    }
+}
+
+/// Record revoked login consent only in an empty slot. When consent returns,
+/// clear only this observation, preserving any stop or startup fault that
+/// arrived in the meantime. Refuse an unsafe folder or a failed publication.
+pub fn record_login_consent(run: &DaemonRunFolder, denied: bool) -> io::Result<()> {
+    let refusal = ServiceStatusFile::CannotStart(DaemonCannotStart::TurnedOffInLoginItems {});
+    if let Some((parent, original)) = open_status(run)? {
+        if !denied
+            && matches!(parse_status(&run.status_path, &original.bytes), Ok(status) if status == refusal)
+        {
+            remove_status_snapshot(run, &parent, &original)?;
+        }
+        return Ok(());
+    }
+    if denied {
+        if run
+            .hold_private_if_present()
+            .map_err(io::Error::other)?
+            .is_none()
+        {
+            create_private_run_folder(&run.folder_path)?;
+        }
+        let contents = serde_json::to_vec(&refusal)?;
+        if let Some(publication) = RunFile::Status
+            .replace_while(run, &contents, || Ok(open_status(run)?.is_none()))
+            .map_err(io::Error::other)?
+        {
+            drop(publication.finish(run)?);
+        }
+    }
+    Ok(())
+}
+
 /// Remove only a stale `stopping` record. Leave torn data, a live stop or a new record
 /// alone. Blocks on the filesystem and process lookup. Fails on unsafe files, an
 /// unreadable process or an unsuccessful removal.
@@ -177,16 +238,24 @@ pub(crate) fn remove_stale_stopping(run: &DaemonRunFolder) -> io::Result<()> {
     if pin_identified_process(&stopping.process)?.is_some() {
         return Ok(());
     }
-    // The process lookup can outlast this record. Recheck the name and grants
+    remove_status_snapshot(run, &parent, &original)
+}
+
+fn remove_status_snapshot(
+    run: &DaemonRunFolder,
+    parent: &HeldFolder,
+    original: &FileSnapshot,
+) -> io::Result<()> {
+    // The status check can outlast this record. Recheck the name and grants
     // before starting removal, then compare the contents inside the native operation.
     let removed = run
-        .verify_file(&parent, &run.status_path, original.file())
+        .verify_file(parent, &run.status_path, original.file())
         .and_then(|()| {
             parent.remove_regular_file_while(
                 &run.folder_path,
                 Path::new(DaemonRunFolder::STATUS_FILE_NAME),
                 original.file(),
-                || match read_snapshot(run, &parent)? {
+                || match read_snapshot(run, parent)? {
                     Some(current) => original.still_matches(&current),
                     None => Ok(false),
                 },
@@ -202,7 +271,7 @@ pub(crate) fn remove_stale_stopping(run: &DaemonRunFolder) -> io::Result<()> {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
     ) {
-        let Some(current) = read_snapshot(run, &parent)? else {
+        let Some(current) = read_snapshot(run, parent)? else {
             return Ok(());
         };
         if open_file_identity(original.file())? != open_file_identity(current.file())? {

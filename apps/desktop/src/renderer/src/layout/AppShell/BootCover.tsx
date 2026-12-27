@@ -14,6 +14,7 @@ import { FigureSentence } from "#renderer/components/FigureSentence/FigureSenten
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { OpenLoginItems } from "#renderer/components/OpenLoginItems/OpenLoginItems.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
@@ -114,7 +115,9 @@ function NotAnsweringCard(props: {
           </div>
         )}
       </AnnouncedLine>{" "}
-      {props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null ? (
+      {props.cannotStart?.reason === "turnedOffInLoginItems" ? (
+        <OpenLoginItems />
+      ) : props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null ? (
         props.recovery
       ) : (
         <TryAgainButton

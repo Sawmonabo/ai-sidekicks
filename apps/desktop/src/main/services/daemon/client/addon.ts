@@ -6,11 +6,12 @@ import type {
   DaemonClient,
   DaemonEndingOutcome,
   DaemonEndingRequest,
+  LoginAgentAction,
 } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
-import type { ClientHelperHandshake, ClientHelperLinkState } from "./messages.js";
+import type { ClientHelperHandshake, ClientHelperLinkState, LoginAgentState } from "./messages.js";
 
 /** What the helper uses of the daemon client the addon connects. */
 export type ClientHelperDaemonClient = Pick<
@@ -59,6 +60,7 @@ export interface ClientHelperAddon {
     endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
     startScheduledService(program: string, lastStop?: string): Promise<boolean>;
     readManualStop(previous?: string): Promise<string | null>;
+    loginAgent(action: LoginAgentAction, previous?: string): Promise<LoginAgentState | null>;
     whileSignedOut(): Promise<unknown>;
     withdrawBanner(momentId: string): Promise<void>;
     /** Returns null when no status exists. Rejects unsafe or unreadable records. */

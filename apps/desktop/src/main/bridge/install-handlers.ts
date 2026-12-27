@@ -90,6 +90,7 @@ export interface BridgeHandlerServices {
   readonly operatingSystem: Pick<
     MainOperatingSystem,
     | "microphoneSettings"
+    | "openLoginItems"
     | "installedEditors"
     | "flushesFolderAfterRename"
     | "unobtrusiveWindows"
@@ -338,6 +339,14 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       return pastedImages.save(event.sender, request["bytes"], request["previous"]);
     },
     [BRIDGE_CHANNELS.openExternal]: (_event, url) => {
+      if (
+        isPlainObject(url) &&
+        Object.keys(url).length === 1 &&
+        url["settings"] === "loginItems" &&
+        operatingSystem.openLoginItems
+      ) {
+        return operatingSystem.openLoginItems();
+      }
       if (
         isPlainObject(url) &&
         Object.keys(url).length === 1 &&

@@ -3,6 +3,7 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { OpenLoginItems } from "#renderer/components/OpenLoginItems/OpenLoginItems.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import {
   DAEMON_PASSWORD_OUT_OF_DATE,
@@ -108,7 +109,15 @@ function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode
         {failure !== undefined ? (
           <>
             <div>Could not start.</div>
-            <div>{failure.title}</div>
+            <div>
+              {failure.title}
+              {state.cannotStart?.reason === "turnedOffInLoginItems" ? (
+                <>
+                  {" "}
+                  <OpenLoginItems />
+                </>
+              ) : null}
+            </div>
             {failure.detail === undefined ? null : <div>{failure.detail}</div>}
           </>
         ) : connection.kind === "unreported" ? (
@@ -134,7 +143,7 @@ function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode
           <SettingsFact term="While logged out">
             The background service no longer runs while you are logged out, because it is turned off
             in Login Items &amp; Extensions. Turn it on in System Settings › General › Login Items
-            &amp; Extensions, under App Background Activity.
+            &amp; Extensions, under App Background Activity. <OpenLoginItems />
           </SettingsFact>
           <SettingsFact term={DAEMON_SECRETS_PLAIN}>
             Run sidekicks daemon uninstall to move them to the keychain.

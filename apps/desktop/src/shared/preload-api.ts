@@ -71,14 +71,14 @@ import type { WindowDefaultSizes, WindowSize } from "./window/size.js";
 /** Handle returned by every subscription. Idempotent: a second call does nothing. */
 export type Unsubscribe = () => void;
 
-/**
- * What main asks the console to bring forward: a session or a workflow run's page, named by its id
- * alone, from a `sidekicks://` link, `sidekicks open` or a notification click.
- */
+/** A session or workflow page to bring forward for a link, command or notification. */
 export type NavigationRequest = AppLinkTarget;
 
-/** A web link or a hosted sign-in whose address main reads from the service. */
-export type ExternalTarget = string | { readonly accountSignInAttemptId: AccountSignInAttemptId };
+/** A web link, a hosted sign-in resolved by main or a named system pane. */
+export type ExternalTarget =
+  | string
+  | { readonly settings: "loginItems" }
+  | { readonly accountSignInAttemptId: AccountSignInAttemptId };
 
 /** These actions require a reply before main can release the renderer. */
 export type WindowSaveAction = "flush" | "flushForReload";
@@ -615,7 +615,7 @@ export interface PreloadApi {
      * bytes are refused.
      */
     savePastedImage(bytes: ArrayBuffer, previous?: FilePathRef): Promise<FilePathRef>;
-    /** Open a web address or the current account sign-in page in the system browser. */
+    /** Open a web address, the current sign-in page or the system login settings. */
     openExternal(url: ExternalTarget): Promise<void>;
     /**
      * Open a file or folder, at a line from 1 where one is given, in the editor the machine's

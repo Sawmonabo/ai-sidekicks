@@ -20,6 +20,9 @@ import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
 import type { ClipboardOperatingSystem } from "../bridge/native/clipboard/host.js";
 import type { InstalledEditors } from "../bridge/native/editors/installed.js";
 import type { ProgramRunner } from "../bridge/native/editors/program-runner.js";
+import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
+import type { ClientHelperProcess } from "../services/daemon/client/process.js";
+import type { StartedService } from "../services/daemon/service/start.js";
 import type { OwnerOnlyFileOperatingSystem } from "../services/owner-only-file.js";
 import type { InstallLocation } from "../services/resource-file.js";
 import type { DaemonOperatingSystem } from "./detached.js";
@@ -67,6 +70,15 @@ export const WAKE_HELPER = {
   missing: "The wake helper is missing. Turn this off and on to install it again.",
 } as const;
 
+/** An installed app's service registration, observed on launch and activation. */
+export interface LoginAgent {
+  readonly whileSignedOut: WhileSignedOut | undefined;
+  readonly denied: boolean;
+  observe(canStart: () => boolean): Promise<void>;
+  start(canStart: () => boolean): Promise<StartedService | undefined>;
+  onActive(refresh: () => void): () => void;
+}
+
 /** The facts and readers of one operating system that main's windows, menus and files take. */
 export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
@@ -75,6 +87,15 @@ export interface MainOperatingSystem
   readonly hostWords: AppFacts["hostWords"];
   /** How to locate the daemon and isolate its home before opening the profile. */
   readonly daemon: DaemonOperatingSystem;
+  /** Register only the installed desktop, never an isolated service or development run. */
+  readonly loginAgent?: (
+    helper: Pick<ClientHelperProcess, "loginAgent" | "wasStopped">,
+    program: string,
+    openForPerson: () => boolean,
+    startSession: () => Promise<StartedService>,
+  ) => LoginAgent;
+  /** Open the system's login consent pane. */
+  readonly openLoginItems?: () => Promise<void>;
   /** Whether this installation presents a token to the daemon. */
   readonly isTokenPresented: (isPackaged: boolean) => boolean;
   /** Set the app identity before the first window or notification. */

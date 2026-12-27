@@ -1,11 +1,13 @@
 // What main takes from macOS.
 
 import { systemPreferences } from "electron";
+import { runProgram } from "../bridge/native/editors/program-runner.js";
 import { MacMachineClockReader } from "../bridge/machine-clock/mac.js";
 import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
 import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
 import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
+import { MacLoginAgent } from "./login-agent.js";
 import { frontmostWindow } from "./window-order/mac.js";
 
 /**
@@ -18,6 +20,16 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   hostWords: { device: "Mac", reveal: "Show in Finder" },
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.darwin,
+  loginAgent: (helper, program, openForPerson, startSession) =>
+    new MacLoginAgent(helper, program, openForPerson, startSession),
+  openLoginItems: async () => {
+    await runProgram("/usr/bin/osascript", [
+      "-l",
+      "JavaScript",
+      "-e",
+      'ObjC.import("ServiceManagement"); $.SMAppService.openSystemSettingsLoginItems;',
+    ]);
+  },
   // The daemon admits the packaged app by its code signature.
   isTokenPresented: (isPackaged) => !isPackaged,
   microphoneSettings: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",

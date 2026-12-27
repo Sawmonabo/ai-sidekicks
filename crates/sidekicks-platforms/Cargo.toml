@@ -72,7 +72,14 @@ objc2-core-services = { workspace = true, features = ["LSConstants", "LSOpen", "
 objc2-foundation.workspace = true
 objc2-io-kit = { workspace = true, features = ["dispatch2", "libc", "ps", "pwr_mgt", "std"] }
 objc2-security.workspace = true
-objc2-security.features = ["AuthSession", "CSCommon", "SecCode", "SecRequirement", "std"]
+objc2-security.features = [
+  "AuthSession",
+  "CSCommon",
+  "SecCode",
+  "SecRequirement",
+  "SecStaticCode",
+  "std"
+]
 objc2-service-management.workspace = true
 plist.workspace = true
 subtle.workspace = true

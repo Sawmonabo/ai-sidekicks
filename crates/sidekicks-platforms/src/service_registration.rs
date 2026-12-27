@@ -13,6 +13,20 @@ use std::process::ExitStatus;
 #[cfg(target_os = "macos")]
 use crate::macos::administrator_prompt::AdministratorPromptError;
 
+/// Which startup the installed desktop can use for the account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginService {
+    /// Only the account's login session can run the service.
+    Off,
+    /// A native prerequisite ruled out signed-out service installation.
+    NotOffered,
+    /// This account's system service owns startup.
+    On,
+    /// The system service remains installed but the person revoked consent.
+    TurnedOffInLoginItems,
+}
+
 /// Which registration starts the service at login on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceOwner {
@@ -231,6 +245,21 @@ impl LoginAgentSelection {
 
 #[cfg(not(target_os = "macos"))]
 impl ServiceRegistration {
+    /// Coordinate registration with the desktop. No registration exists here.
+    pub fn hold_registration(&self, _desktop: bool) -> std::io::Result<std::fs::File> {
+        match *self {}
+    }
+
+    /// Read the installed desktop's launch agent. No registration exists here.
+    pub fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
+        match *self {}
+    }
+
+    /// Read signed-out service ownership. No registration exists here.
+    pub fn login_service(&self) -> std::io::Result<LoginService> {
+        match *self {}
+    }
+
     /// Select the command line's login list. No registration exists here.
     pub fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
         match *self {}

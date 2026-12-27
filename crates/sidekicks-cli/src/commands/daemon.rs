@@ -18,7 +18,7 @@ use sidekicks_platforms::{ServiceRegistration, service_registration};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::install::{InstallArgs, install};
-use crate::commands::daemon::registration::{refuse_other_home, run_as_account};
+use crate::commands::daemon::registration::{read_home_refusal, refuse_other_home, run_as_account};
 use crate::commands::daemon::restart::{RestartArgs, restart, restart_system_service};
 use crate::commands::daemon::start::{
     STARTED_LINE, StartArgs, has_system_service_to_start, start_and_report, start_system_service,
@@ -232,19 +232,19 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
                 uninstall::uninstall_scheduled(*tasks, context)
             }
         },
-        DaemonCommand::Registration(
-            ServiceManager::LoginAgent(registration),
-            ServiceRegistrationCommand::Install(args),
-        ) => {
+        DaemonCommand::Registration(ServiceManager::LoginAgent(registration), command) => {
             refuse_other_home(*registration)?;
-            install(args, *registration, context)
-        }
-        DaemonCommand::Registration(
-            ServiceManager::LoginAgent(registration),
-            ServiceRegistrationCommand::Uninstall,
-        ) => {
-            refuse_other_home(*registration)?;
-            uninstall(registration, context)
+            let _hold = registration.hold_registration(false).map_err(|error| {
+                if registration.runs_as_root() {
+                    read_home_refusal(error.into())
+                } else {
+                    anyhow::Error::new(error)
+                }
+            })?;
+            match command {
+                ServiceRegistrationCommand::Install(args) => install(args, *registration, context),
+                ServiceRegistrationCommand::Uninstall => uninstall(registration, context),
+            }
         }
     }
 }

@@ -1,5 +1,4 @@
-// Main owns service lifecycle and file paths. The helper shares one client across windows,
-// checking each port's method allowlist and withdrawing abandoned reads on their own client.
+// Share a client across windows, checking each port's methods and withdrawing abandoned reads.
 // The addon owns the link's timers, reconnection and each shell's input queue.
 
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
@@ -165,6 +164,7 @@ class ClientHelper {
       case "daemon.readStatusFile":
       case "daemon.readManualStop":
       case "daemon.startScheduled":
+      case "daemon.loginAgent":
       case "daemon.whileSignedOut":
       case "banner.withdraw":
       case "daemon.end":

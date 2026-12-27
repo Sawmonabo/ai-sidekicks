@@ -30,6 +30,12 @@ export function isConnectionUnavailable(refusal: JsonRpcError): boolean {
   return refusal.data?.type === CONNECTION_UNAVAILABLE_CODE;
 }
 
+/** Only an explicit failure before sending proves a lost connection prevented the erase. */
+export function mayHaveLostReply(refusal: JsonRpcError): boolean {
+  const reason = refusal.data?.fields?.["reason"];
+  return isConnectionUnavailable(refusal) && (reason === undefined || reason === "unreachable");
+}
+
 /** The count a repairing handshake carries in its refusal. */
 export function repairProgressOf(refusal: JsonRpcError): DaemonRepairProgress | undefined {
   const fields: unknown = refusal.data?.fields;
@@ -68,6 +74,12 @@ export async function isLinkedProcessRunning(
     found.bootId === identity.bootId &&
     found.processStartTime === identity.processStartTime
   );
+}
+
+/** One link and the service process it reaches, when known. */
+export interface CurrentLink {
+  readonly identity: ProcessIdentity | undefined;
+  readonly isReconnecting?: true;
 }
 
 /** One socket's negotiation and the identity of its responder when available. */

@@ -47,7 +47,7 @@ use self::daemon_requests::DaemonRequestOutcome;
 mod daemon_requests;
 mod instance;
 
-pub use instance::DaemonInstance;
+pub use instance::{DaemonInstance, LoginAgentAction};
 
 /// How long a connect waits for the daemon's answer to its handshake, in milliseconds; a start
 /// waits this long for a daemon it started.

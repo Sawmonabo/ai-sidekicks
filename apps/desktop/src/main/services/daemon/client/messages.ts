@@ -3,7 +3,11 @@
 // and state, the service's ending and its process identity, which only main asks for, a window's
 // port, and the file-path asks main answers for a window's call.
 
-import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
+import type {
+  DaemonEndingOutcome,
+  DaemonEndingRequest,
+  LoginAgentAction,
+} from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type {
   DaemonCannotStart,
@@ -47,8 +51,26 @@ export interface ClientHelperFacts {
   readonly flushWaitMs: number;
 }
 
+/** Current system registration and login agent under that hold. */
+export interface LoginAgentState {
+  readonly whileSignedOut: Extract<
+    WhileSignedOut,
+    "off" | "on" | "notOffered" | "turnedOffInLoginItems"
+  > | null;
+  readonly loaded: boolean;
+  readonly running: boolean;
+  readonly commandLine: boolean;
+  readonly disabled: boolean;
+}
+
 /** Main's asks that end the service or read a process's identity, each answered by its `askId`. */
 export type ClientHelperServiceAsk =
+  | {
+      readonly kind: "daemon.loginAgent";
+      readonly askId: number;
+      readonly action: LoginAgentAction;
+      readonly lastStop: string | undefined;
+    }
   | { readonly kind: "daemon.readStatusFile"; readonly askId: number }
   | {
       readonly kind: "daemon.readManualStop";
@@ -81,6 +103,11 @@ export type ClientHelperServiceAsk =
 
 /** The helper's answer to one of main's service asks. */
 export type ClientHelperServiceAnswer =
+  | {
+      readonly kind: "daemon.agentState";
+      readonly askId: number;
+      readonly status: LoginAgentState | null;
+    }
   | {
       readonly kind: "daemon.statusFile";
       readonly askId: number;

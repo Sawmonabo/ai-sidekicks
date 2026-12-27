@@ -3,11 +3,11 @@
 // menu shortcut. On macOS the service and the app are signed with the same identity.
 
 import { spawn } from "node:child_process";
-import { copyFile, mkdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-import { APP_BUNDLE_IDENTIFIER } from "@ai-sidekicks/contracts/app-identity";
+import { APP_BUNDLE_IDENTIFIER, DAEMON_LAUNCHD_LABEL } from "@ai-sidekicks/contracts/app-identity";
 import { build, Platform } from "electron-builder";
 import { writeLauncherIcon } from "./launcher-icon.ts";
 
@@ -77,6 +77,24 @@ async function buildServicePrograms(): Promise<void> {
   }
 }
 
+/** Write the agent before signing. BundleProgram follows the app when it moves. */
+async function loginAgentFiles() {
+  const name = `${DAEMON_LAUNCHD_LABEL}.plist`;
+  const from = path.join(PACKAGE_ROOT, "out", name);
+  const program = path.posix.join("Contents/Resources/service/bin", SERVICE_PROGRAM_NAMES[0]);
+  await writeFile(from, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${DAEMON_LAUNCHD_LABEL}</string>
+  <key>BundleProgram</key><string>${program}</string>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+`);
+  return [{from, to: `Library/LaunchAgents/${name}`}];
+}
+
 if (process.platform === "darwin" && (process.env["CSC_NAME"]?.trim() ?? "") === "") {
   throw new Error(
     "CSC_NAME names no signing identity: set it to the name of the identity to sign with, as " +
@@ -101,6 +119,6 @@ await build({
     appId: APP_BUNDLE_IDENTIFIER,
     forceCodeSigning: process.platform === "darwin",
     extraMetadata: { desktopName: `${APP_BUNDLE_IDENTIFIER}.desktop` },
-    ...(process.platform === "darwin" ? {} : { icon: await writeLauncherIcon() }),
+    ...(process.platform === "darwin" ? { extraFiles: await loginAgentFiles() } : { icon: await writeLauncherIcon() }),
   },
 });

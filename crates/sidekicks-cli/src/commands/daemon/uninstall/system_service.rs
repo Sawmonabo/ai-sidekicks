@@ -209,7 +209,7 @@ pub(crate) fn put_agent_back(
 ) -> anyhow::Result<&'static str> {
     if owner != ServiceOwner::App {
         if registration.runs_as_root() {
-            install_agent_as_account(registration)?;
+            install_agent_as_account(registration, program)?;
         } else {
             let installed = registration.install(program).map_err(|failure| {
                 registration_failure(failure, "could not install the login agent")
@@ -244,11 +244,15 @@ pub(crate) fn put_agent_back(
 /// account through `registration`, its own line dropped for the uninstall's and its failure lines
 /// on this command's error output. Fails when this program or the account cannot be named, the
 /// run cannot start, or the install fails.
-fn install_agent_as_account(registration: &impl LoggedOutServiceUninstall) -> anyhow::Result<()> {
+fn install_agent_as_account(
+    registration: &impl LoggedOutServiceUninstall,
+    daemon: &Path,
+) -> anyhow::Result<()> {
     let (program, mut command) =
         this_program_as_account(|program| registration.account_command(program))?;
     let status = command
-        .args(["daemon", "install"])
+        .args(["daemon", "install", "--daemon-path"])
+        .arg(daemon)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()
@@ -480,6 +484,10 @@ mod tests {
     }
 
     impl LoggedOutServiceRegistration for LockedKeychainRegistration {
+        fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+
         fn select_login_agent(
             &self,
         ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {

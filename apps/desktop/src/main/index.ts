@@ -395,7 +395,17 @@ function startApplication(): void {
         },
       });
       const serviceProgram = resolveServiceProgram(installLocation, operatingSystem.daemon);
+      const loginAgent =
+        installLocation.isPackaged && isolatedService === undefined
+          ? operatingSystem.loginAgent?.(
+              helperProcess,
+              serviceProgram.command,
+              () => !isBannerOnly,
+              () => startServiceDetached(serviceProgram, undefined),
+            )
+          : undefined;
       const supervisor = new DaemonSupervisor({
+        loginAgent,
         backups: offlineBackups(serviceProgram, isolatedService),
         link: daemonLink,
         helper: helperProcess,
@@ -409,6 +419,7 @@ function startApplication(): void {
         startService: isolatedService?.isExternallyManaged
           ? undefined
           : async (canStart) => {
+              if (loginAgent) return loginAgent.start(canStart);
               const scheduled = await helperProcess.startScheduledService(serviceProgram.command);
               if (scheduled || (await helperProcess.wasStopped()) || !canStart()) return undefined;
               return startServiceDetached(serviceProgram, isolatedService);

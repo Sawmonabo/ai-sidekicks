@@ -2,7 +2,7 @@
 //! private folder identity before opening a file or connecting to a socket.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use napi::Env;
 use napi::bindgen_prelude::{AsyncBlock, AsyncBlockBuilder};
@@ -15,11 +15,16 @@ use sidekicks_client::daemon_connection::{
 };
 use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
 use sidekicks_client::error::ClientError;
-use sidekicks_client::service_status::{observe_manual_stop, read_service_status};
+use sidekicks_client::service_status::{
+    is_data_folder_held, observe_manual_stop, read_service_status, record_login_consent,
+};
+use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
-use sidekicks_platforms::DaemonInstance as Instance;
 use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
+use sidekicks_platforms::{
+    DaemonInstance as Instance, ServiceOwner, SystemServiceOwner, service_registration,
+};
 use sidekicks_std::mutex_lock::lock;
 
 use super::{
@@ -27,11 +32,31 @@ use super::{
     connect_failed, connect_refused, connected, ending_error, ending_outcome, wire_value,
 };
 
+/// One step in main's serialized registration of the installed login agent.
+#[napi(string_enum = "camelCase")]
+pub enum LoginAgentAction {
+    /// Hold the account across Electron's synchronous registration calls.
+    Inspect,
+    /// Verify ownership without polling Login Items during a retry.
+    Prepare,
+    /// Retire a verified command-line list before registering the app's.
+    Retire,
+    /// Record that the person turned off the login agent.
+    Denied,
+    /// Clear only a former login refusal.
+    Allowed,
+    /// Start the registered agent, without forcing a restart.
+    Start,
+    /// Release the account for command-line changes.
+    Release,
+}
+
 /// One daemon selected for the lifetime of the helper, including status reads and restarts.
 #[napi]
 pub struct DaemonInstance {
     instance: Result<Instance, String>,
     scheduled_start: Mutex<ScheduledStart>,
+    registration: Arc<Mutex<Option<std::fs::File>>>,
 }
 
 #[napi]
@@ -47,6 +72,7 @@ impl DaemonInstance {
         Self {
             instance,
             scheduled_start: Mutex::default(),
+            registration: Arc::default(),
         }
     }
 
@@ -217,6 +243,108 @@ impl DaemonInstance {
                 .map_err(|error| napi::Error::from_reason(error.to_string()))
         })
         .build(&env)
+    }
+
+    /// Read the account registration and coordinate a change with the command
+    /// line. Never act on an isolated instance, or resume a change after this
+    /// helper exits. Only the signed app can register its bundled agent.
+    #[napi]
+    pub async fn login_agent(
+        &self,
+        action: LoginAgentAction,
+        previous: Option<String>,
+    ) -> napi::Result<Value> {
+        if !self.is_account()? {
+            return Err(napi::Error::from_reason(
+                "A private service has no login agent.",
+            ));
+        }
+        let hold = Arc::clone(&self.registration);
+        blocking(move || {
+            let registration = service_registration().ok_or(io::ErrorKind::Unsupported)?;
+            let mut held = lock(&hold);
+            let installed = || -> io::Result<bool> {
+                Ok(matches!(
+                    registration
+                        .system_service_owner(None)
+                        .map_err(io::Error::other)?,
+                    SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram
+                ))
+            };
+            match action {
+                LoginAgentAction::Release => {
+                    *held = None;
+                    return Ok(Value::Null);
+                }
+                LoginAgentAction::Inspect | LoginAgentAction::Prepare => {
+                    if held.is_some() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    let guard = registration.hold_registration(true)?;
+                    let service = if matches!(action, LoginAgentAction::Inspect) {
+                        Some(registration.login_service()?)
+                    } else {
+                        if installed()? {
+                            return Ok(Value::Null);
+                        }
+                        None
+                    };
+                    let command_line = registration.owner().map_err(io::Error::other)?
+                        == ServiceOwner::CommandLine;
+                    let disabled =
+                        command_line && registration.is_turned_off().map_err(io::Error::other)?;
+                    let loaded = registration.is_agent_loaded().map_err(io::Error::other)?;
+                    let home = registration.account_home().map_err(io::Error::other)?;
+                    let running = is_data_folder_held(&home.join(DAEMON_DATA_FOLDER_NAME))?;
+                    *held = Some(guard);
+                    return Ok(serde_json::json!({
+                        "whileSignedOut": service,
+                        "commandLine": command_line,
+                        "disabled": disabled,
+                        "loaded": loaded,
+                        "running": running,
+                    }));
+                }
+                _ if held.is_none() => return Err(io::ErrorKind::Interrupted.into()),
+                LoginAgentAction::Allowed | LoginAgentAction::Denied => {
+                    record_login_consent(
+                        &Instance::Account.run_folder()?,
+                        matches!(action, LoginAgentAction::Denied),
+                    )?;
+                }
+                LoginAgentAction::Retire | LoginAgentAction::Start => {
+                    let current = || -> io::Result<()> {
+                        let run = Instance::Account.run_folder()?;
+                        if previous.is_none()
+                            || observe_manual_stop(&run, previous.as_deref())?.is_none()
+                            || installed()?
+                        {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        Ok(())
+                    };
+                    if matches!(action, LoginAgentAction::Retire) {
+                        let selected = registration
+                            .select_login_agent()
+                            .map_err(io::Error::other)?;
+                        if registration.is_turned_off().map_err(io::Error::other)? {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        current()?;
+                        registration.boot_out_agent().map_err(io::Error::other)?;
+                        selected.retire().map_err(io::Error::other)?;
+                    } else {
+                        if registration.owner().map_err(io::Error::other)? != ServiceOwner::App {
+                            return Err(io::ErrorKind::NotFound.into());
+                        }
+                        current()?;
+                        registration.kickstart().map_err(io::Error::other)?;
+                    }
+                }
+            }
+            Ok(Value::Null)
+        })
+        .await
     }
 
     /// Reads the scheduler's current signed-out setting, null for a private home or a system

@@ -15,7 +15,9 @@ use sidekicks_platforms::{ServiceOwner, SystemServiceOwner, wsl};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
-use crate::commands::daemon::install::system_service::{read_system_service_owner, write_line};
+use crate::commands::daemon::install::system_service::{
+    read_system_service_owner, registration_program, write_line,
+};
 use crate::commands::daemon::registration::{read_owner, read_schedule, registration_failure};
 use crate::commands::daemon::uninstall::system_service::{
     LoggedOutServiceUninstall, are_secrets_in_files, finish_moving_secrets_back, put_agent_back,
@@ -23,7 +25,6 @@ use crate::commands::daemon::uninstall::system_service::{
 };
 use crate::commands::data::offline_mode::run_offline_mode;
 use crate::connected_command::run_listening_for_ctrl_c;
-use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
 
 pub(crate) mod system_service;
@@ -46,32 +47,31 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
     let owner = read_owner(registration)?;
     match system_service_owner {
         SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram => {
-            let program = daemon_program(None)?;
+            let (program, _) = registration_program(registration, None)?;
             return uninstall_logged_out_service(registration, owner, &program, context);
         }
         SystemServiceOwner::NotInstalled | SystemServiceOwner::OtherAccount => {}
-    }
-    match owner {
-        ServiceOwner::App => return Err(CommandFailure::AppOwnsService.into()),
-        ServiceOwner::None | ServiceOwner::CommandLine => {}
     }
     if are_secrets_in_files(registration)? {
         // An uninstall of the system service stopped after its removal. With no agent loaded it
         // is finished here; a loaded agent's service is ended for the move and the agent removed
         // below, as asked.
-        let is_agent_loaded = owner == ServiceOwner::CommandLine
+        let is_agent_loaded = owner != ServiceOwner::None
             && registration.is_agent_loaded().map_err(|failure| {
                 registration_failure(failure, "could not read whether the login agent is loaded")
             })?;
-        let program = daemon_program(None)?;
+        let (program, _) = registration_program(registration, None)?;
         finish_moving_secrets_back(registration, &program, is_agent_loaded)?;
-        if !is_agent_loaded {
+        if !is_agent_loaded || owner == ServiceOwner::App {
             let line = put_agent_back(registration, owner, &program, &mut context.stderr).context(
                 "moved the secrets back into the login keychain, but could not put the login \
                      agent back",
             )?;
             return write_line(context, line);
         }
+    }
+    if owner == ServiceOwner::App {
+        return Err(CommandFailure::AppOwnsService.into());
     }
     let line = if owner == ServiceOwner::CommandLine {
         // Stopped through the one ending, its flush first, so the removal's own stop finds
