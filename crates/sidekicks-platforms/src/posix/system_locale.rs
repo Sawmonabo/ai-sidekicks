@@ -3,7 +3,8 @@
 //! without calling `setlocale`; `C`, `POSIX` and a value ICU cannot read are the POSIX locale. When
 //! none of the three is set, macOS answers the Region setting the person chose, which a program
 //! the system starts sees with no `LANG`, and Linux the POSIX locale. The hour field is the one the
-//! locale's CLDR time pattern names.
+//! locale's CLDR time pattern names. Linux follows the environment fixed at process start.
+//! Reading the Mac's Region preferences can block while the system refreshes them.
 
 use std::ffi::OsString;
 use std::io;

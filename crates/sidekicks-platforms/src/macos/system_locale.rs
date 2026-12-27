@@ -1,7 +1,6 @@
-//! The person's Region setting on macOS, read through Core Foundation when the environment names
-//! no locale: the current locale's language, script and Numbers choice in the Region the person
-//! chose, and the hour field of its preferred-hour (`j`) time template, which follows their
-//! 24-hour switch.
+//! Read Region and clock preferences afresh when the environment names no locale.
+//! Synchronizing preferences may wait for cfprefsd, so the daemon calls these
+//! readers on its blocking pool.
 
 use std::io;
 
@@ -9,68 +8,97 @@ use icu_locale_core::Locale;
 use icu_locale_core::extensions::unicode::{Value, key};
 use icu_locale_core::preferences::extensions::unicode::keywords::NumberingSystem;
 use icu_locale_core::subtags::Region;
-use objc2_core_foundation::{CFDateFormatter, CFLocale, CFString, kCFLocaleCountryCode};
+use objc2_core_foundation::{
+    CFBoolean, CFDateFormatter, CFLocale, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
+    CFRetained, CFString, kCFPreferencesCurrentApplication,
+};
 
 use crate::posix::system_locale::locale_from_name;
 use crate::system_locale::{HourField, hour_field_in_pattern};
 
-/// The locale of the person's Region setting: the current locale's language and script with the
-/// Region's country, which its identifier carries only as a keyword (`en_US@rg=dkzzzz` is `en-DK`),
-/// and the digits of its Numbers choice (`en_US@numbers=arab` is `en-US-u-nu-arab`); `None` when
-/// Core Foundation names none ICU reads. Custom separators chosen in System Settings
-/// (`AppleICUNumberSymbols`) are not part of the locale.
+/// The person's language and script in their selected region, with their chosen digits.
+/// Returns no locale when preferences cannot be read or ICU cannot read the identifier.
 pub(crate) fn region_locale() -> Option<Locale> {
-    let locale = CFLocale::current()?;
-    let identifier = locale.identifier()?.to_string();
-    // SAFETY: the key is a constant Core Foundation defines for the life of the process.
-    let country_key = unsafe { kCFLocaleCountryCode };
-    let country = locale
-        .value(country_key)
-        .and_then(|value| value.downcast::<CFString>().ok())
-        .map(|country| country.to_string());
-    locale_in_region(&identifier, country.as_deref())
+    let (_, identifier) = read_region().ok()?;
+    locale_in_region(&identifier.to_string())
 }
 
-// The locale Core Foundation's `identifier` names, its region replaced by `country` when ICU reads
-// that as a region, and its `numbers` keyword kept as its numbering system when ICU reads one.
-fn locale_in_region(identifier: &str, country: Option<&str>) -> Option<Locale> {
-    let mut locale = locale_from_name(identifier)?;
-    if let Some(region) = country.and_then(|country| Region::try_from_str(country).ok()) {
-        locale.id.region = Some(region);
+// CFLocaleCopyCurrent can keep the same object for the life of the daemon. Use its
+// identifier only where the person has no AppleLocale preference.
+fn read_region() -> io::Result<(&'static CFString, CFRetained<CFString>)> {
+    // SAFETY: Core Foundation provides this constant for the life of the process.
+    let app = unsafe { kCFPreferencesCurrentApplication };
+    if !CFPreferencesAppSynchronize(app) {
+        return Err(io::Error::other(
+            "Core Foundation could not refresh the region settings",
+        ));
     }
-    if let Some(numbering_system) = numbering_system_in(identifier) {
-        locale
-            .extensions
-            .unicode
-            .keywords
-            .set(key!("nu"), numbering_system.into());
+    let identifier = match CFPreferencesCopyAppValue(&CFString::from_static_str("AppleLocale"), app)
+    {
+        Some(value) => value.downcast::<CFString>().map_err(|_value| {
+            io::Error::new(io::ErrorKind::InvalidData, "AppleLocale is not text")
+        })?,
+        None => CFLocale::current()
+            .and_then(|locale| locale.identifier())
+            .ok_or_else(|| io::Error::other("Core Foundation names no current locale"))?,
+    };
+    Ok((app, identifier))
+}
+
+// Parse the keywords separately because the POSIX reader discards everything after @.
+// For example, en_US@rg=dkzzzz;numbers=arab names en-DK-u-nu-arab.
+fn locale_in_region(identifier: &str) -> Option<Locale> {
+    let mut locale = locale_from_name(identifier)?;
+    let Some((_, keywords)) = identifier.split_once('@') else {
+        return Some(locale);
+    };
+    for keyword in keywords.split(';') {
+        if let Some(value) = keyword.strip_prefix("rg=")
+            && let Some(country) = value.to_ascii_lowercase().strip_suffix("zzzz")
+            && let Ok(region) = Region::try_from_str(country)
+        {
+            locale.id.region = Some(region);
+        }
+        if let Some(numbers) = keyword.strip_prefix("numbers=")
+            && let Ok(value) = Value::try_from_str(numbers)
+            && let Ok(system) = NumberingSystem::try_from(&value)
+        {
+            locale
+                .extensions
+                .unicode
+                .keywords
+                .set(key!("nu"), system.into());
+        }
     }
     Some(locale)
 }
 
-// The numbering system the identifier's `numbers` keyword names (`key=value` pairs after `@`,
-// joined by `;`), when ICU reads it as one.
-fn numbering_system_in(identifier: &str) -> Option<NumberingSystem> {
-    let (_, keywords) = identifier.split_once('@')?;
-    let numbers = keywords
-        .split(';')
-        .find_map(|keyword| keyword.strip_prefix("numbers="))?;
-    let value = Value::try_from_str(numbers).ok()?;
-    NumberingSystem::try_from(&value).ok()
-}
-
-/// The hour field of the person's Region setting, read from the time pattern its `j` template
-/// gives. Fails when Core Foundation answers no locale or pattern, or the pattern names no hour.
+/// The person's preferred hour field. Fails when the preferences, locale or hour
+/// pattern cannot be read.
 pub(crate) fn region_hour_field() -> io::Result<HourField> {
-    let locale = CFLocale::current()
-        .ok_or_else(|| io::Error::other("Core Foundation names no current locale"))?;
-    let template = CFString::from_static_str("j");
-    // SAFETY: `None` asks for the default allocator, and the template and the locale outlive the
-    // call.
+    let (app, identifier) = read_region()?;
+    let locale = CFLocale::new(None, Some(&identifier))
+        .ok_or_else(|| io::Error::other("Core Foundation could not read the region"))?;
+    // A locale built from its identifier lacks the two clock preferences. Apply Core
+    // Foundation's substitution for the preferred-hour template before generating the
+    // pattern, so the region still determines padding. Force24 wins if both are on.
+    let enabled = |key| {
+        CFPreferencesCopyAppValue(&CFString::from_static_str(key), app)
+            .and_then(|value| value.downcast::<CFBoolean>().ok())
+            .is_some_and(|value| value.value())
+    };
+    let template = CFString::from_static_str(if enabled("AppleICUForce24HourTime") {
+        "H"
+    } else if enabled("AppleICUForce12HourTime") {
+        "h"
+    } else {
+        "j"
+    });
+    // SAFETY: None selects the default allocator. The template and locale outlive the call.
     let pattern = unsafe {
         CFDateFormatter::new_date_format_from_template(None, Some(&template), 0, Some(&locale))
     }
-    .ok_or_else(|| io::Error::other("Core Foundation answers no pattern for the `j` template"))?
+    .ok_or_else(|| io::Error::other("Core Foundation returned no hour pattern"))?
     .to_string();
     hour_field_in_pattern(&pattern).ok_or_else(|| {
         io::Error::new(

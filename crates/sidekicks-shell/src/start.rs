@@ -80,6 +80,9 @@ pub(crate) enum ShellStartPlanError {
     /// A startup script or the nonce file could not be written.
     #[error(transparent)]
     Startup(#[from] ShellStartupError),
+    /// The blocking task reading the default shell language ended prematurely.
+    #[error("the shell's language could not be read")]
+    Language(#[from] tokio::task::JoinError),
     /// The shell's start could not be moved off the session's working folder.
     #[error("the shell's start could not be moved off the session's working folder")]
     SpawnFolder(#[from] SpawnCwdError),
@@ -132,7 +135,8 @@ pub(crate) async fn inspect_shell(folder: Option<&Path>) -> ShellInspection {
 }
 
 /// Prepares one launch in the session folder with the mode itself in a stable folder.
-/// Fails if a startup script cannot be written or the folder cannot be translated.
+/// Fails if a startup script cannot be written, the language lookup is interrupted or
+/// the folder cannot be translated.
 pub(crate) async fn plan_shell_start(
     input: ShellStartInput<'_>,
 ) -> Result<SpawnRequest, ShellStartPlanError> {
@@ -171,7 +175,7 @@ fn system_lang() -> String {
 // switch, set while it is on and never carried in from the base while it is off, `LANG` where
 // nothing before names one, then the color depth, the terminal program and its version, the
 // terminal's type and the orphan registry's nonce, each of these last set over any value before.
-async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, ShellStartupError> {
+async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, ShellStartPlanError> {
     let rules = input.environment.rules;
     let launch = prepare_shell_launch(
         input.program,
@@ -204,7 +208,8 @@ async fn shell_command(input: &ShellStartInput<'_>) -> Result<ShellCommand, Shel
         );
     }
     if rules.environment_value(&environment, "LANG").is_none() {
-        environment.push(("LANG".to_owned(), system_lang()));
+        let language = tokio::task::spawn_blocking(system_lang).await?;
+        environment.push(("LANG".to_owned(), language));
     }
     environment.extend([
         ("COLORTERM".to_owned(), SHELL_COLOR_DEPTH.to_owned()),

@@ -71,6 +71,9 @@ pub enum FolderListError {
     /// The folder in view has a path the wire cannot carry.
     #[error("the folder's path is longer than the wire carries")]
     PathNotSendable(#[source] TextError),
+    /// The task sorting names in the person's language was interrupted.
+    #[error("the folder names could not be sorted")]
+    Sort(#[from] tokio::task::JoinError),
     /// git could not check one or more folders: it could not start, was ended, or printed what
     /// cannot be read.
     #[error(transparent)]
@@ -265,7 +268,11 @@ impl FolderListService {
         )
         .await
         .map_err(|error| refused(&error))?;
-        sort_folder_names(&mut candidate_names, &folder_name_collator());
+        let candidate_names = tokio::task::spawn_blocking(move || {
+            sort_folder_names(&mut candidate_names, &folder_name_collator());
+            candidate_names
+        })
+        .await?;
         // Cut to one message before git is asked, so no folder past the cut costs a git call.
         let (candidates, more) =
             read_page_entries(&folder, candidate_names, is_hidden_shown).await?;
@@ -374,14 +381,14 @@ impl FolderListService {
 }
 
 impl From<FolderListError> for HandlerError {
-    /// A refusal is answered with its code; a path the wire cannot carry or a failed repository
-    /// check is a fault.
+    /// A refusal is answered with its code. An unsendable path, interrupted sort or failed
+    /// repository check is a fault.
     fn from(error: FolderListError) -> Self {
         match error {
             FolderListError::Refused(refusal) => Self::Refused(refusal.into()),
-            fault @ (FolderListError::PathNotSendable(_) | FolderListError::RepositoryCheck(_)) => {
-                Self::Internal(Box::new(fault))
-            }
+            fault @ (FolderListError::PathNotSendable(_)
+            | FolderListError::Sort(_)
+            | FolderListError::RepositoryCheck(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

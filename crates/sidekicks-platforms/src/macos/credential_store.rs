@@ -74,12 +74,12 @@ pub(crate) fn search_spec(service: &str) -> Vec<(&'static str, String)> {
     vec![("service", service.to_owned())]
 }
 
-/// Whether the keychain's `failure` says it is locked or its prompt was dismissed; every other
-/// end of the tool means it cannot be used.
+/// A locked keychain, a dismissed prompt and a tool still waiting at the call deadline
+/// all have the same result as a timeout in the store's turn.
 pub(crate) fn is_locked(failure: &(dyn Error + 'static)) -> bool {
     matches!(
         failure.downcast_ref::<KeychainItemRefusal>(),
-        Some(KeychainItemRefusal::Locked)
+        Some(KeychainItemRefusal::Locked | KeychainItemRefusal::Unanswered)
     )
 }
 

@@ -154,12 +154,16 @@ pub(super) async fn raise_chain_card(
     root: WorkflowRunId,
 ) -> Result<(), PortError> {
     if let Some(question) = pending_question(pool, root).await? {
-        let prompt = chain_question_prompt(
-            &question,
-            &TimeZone::try_system()?,
-            sidekicks_platforms::system_hour_field()?,
-        );
-        if let Err(error) = cards.raise(chain_card_request(&question, prompt)).await
+        let card = tokio::task::spawn_blocking(move || {
+            let prompt = chain_question_prompt(
+                &question,
+                &TimeZone::try_system()?,
+                sidekicks_platforms::system_hour_field()?,
+            );
+            Ok::<_, PortError>(chain_card_request(&question, prompt))
+        })
+        .await??;
+        if let Err(error) = cards.raise(card).await
             && pending_question(pool, root).await?.is_some()
         {
             return Err(error);
