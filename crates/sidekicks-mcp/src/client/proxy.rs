@@ -297,6 +297,18 @@ impl McpClient {
             .collect()
     }
 
+    // Resolve the grant selected by this provider, even with identical parallel forks.
+    fn admitted_front(
+        &self,
+        session_id: SessionId,
+        grant: &Arc<dyn FrontedConnection>,
+    ) -> Option<Arc<ConfiguredServer>> {
+        self.fronts(session_id).into_iter().find(|front| {
+            let registered: Arc<dyn FrontedConnection> = front.clone();
+            Arc::ptr_eq(&registered, grant)
+        })
+    }
+
     /// Resolve a saved hook against the exact admitted route, including parallel forks.
     /// Fails if the route was replaced, retired, disabled or cannot open this tool.
     pub(super) async fn hook_connection(
@@ -308,14 +320,8 @@ impl McpClient {
         hook: &HookDispatch,
     ) -> Result<(McpStandingConnection, Arc<McpServerConnection>), ErrorData> {
         let front = self
-            .fronts(session_id)
-            .into_iter()
-            .find(|front| {
-                let registered: Arc<dyn FrontedConnection> = front.clone();
-                front.server.provider_name == *name
-                    && front.server.lifetime.is_some()
-                    && Arc::ptr_eq(&registered, grant)
-            })
+            .admitted_front(session_id, grant)
+            .filter(|front| front.server.provider_name == *name && front.server.lifetime.is_some())
             .ok_or_else(closed)?;
         let connection = front.open_for_tool(tool, Some(hook)).await?;
         Ok((front.standing.clone(), connection))
@@ -327,16 +333,13 @@ impl McpClient {
         session_id: SessionId,
         binding: &McpServerBindingRef,
         reach: &McpServerReach,
-    ) -> Result<Option<Arc<McpServerConnection>>, ErrorData> {
-        let front = self.fronts(session_id).into_iter().find(|front| {
-            front.route.is_current()
-                && front.server.binding == *binding
-                && &front.server.reach == reach
-        });
-        match front {
-            Some(front) => front.open(None, None, None).await.map(Some),
-            None => Ok(None),
-        }
+        grant: &Arc<dyn FrontedConnection>,
+    ) -> Result<Arc<McpServerConnection>, ErrorData> {
+        let front = self
+            .admitted_front(session_id, grant)
+            .filter(|front| front.server.binding == *binding && &front.server.reach == reach)
+            .ok_or_else(closed)?;
+        front.open(None, None, None).await
     }
 }
 

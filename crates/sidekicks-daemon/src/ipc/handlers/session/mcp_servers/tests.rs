@@ -55,7 +55,7 @@ use super::{
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::schema::schema_parts;
 use crate::ipc::handlers::driver::DriverMethodSources;
-use crate::ipc::handlers::session::attachments::resource::read_resource;
+use crate::ipc::handlers::session::attachments::resource::{ResourcePick, read_resource};
 use crate::orchestration::session_directory::SessionDirectory;
 
 /// The statements each read connection of the tests keeps prepared.
@@ -430,8 +430,11 @@ async fn resource_refusal_detail(fixture: &Fixture) -> String {
             .expect("the driver is registered")
             .name,
         fixture.session_id,
-        &fixture.server_name,
-        &uri,
+        ResourcePick {
+            server_name: &fixture.server_name,
+            uri: &uri,
+            origin: None,
+        },
         &tokio_util::sync::CancellationToken::new(),
     )
     .await;

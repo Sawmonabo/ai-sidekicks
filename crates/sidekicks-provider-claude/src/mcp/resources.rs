@@ -12,8 +12,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpResourceTarget, McpServerLaunch, McpServerReach,
-    not_a_session_server,
+    McpResourceAccess, McpResourceReadSource, McpResourceSource, McpResourceTarget,
+    McpServerLaunch, McpServerReach, not_a_session_server,
 };
 
 use crate::lifecycle::ClaudeDriver;
@@ -69,12 +69,8 @@ impl ClaudeDriver {
             .mcp_binding(&server_name)
             .and_then(|(binding, enabled)| enabled.then_some(binding))
             .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
-        if let Some(reach) = live.fronted_reach(&server_name) {
-            return Ok(Some(McpResourceTarget {
-                binding,
-                reach,
-                program: None,
-            }));
+        if let Some(target) = live.fronted_resource(&server_name, &binding)? {
+            return Ok(Some(target));
         }
         let grant = live.resource_program_grant(&server_name, &binding);
         let launch = McpServerLaunch {
@@ -103,7 +99,7 @@ impl ClaudeDriver {
         Ok(Some(McpResourceTarget {
             binding,
             reach,
-            program,
+            access: McpResourceAccess::Private { program },
         }))
     }
 

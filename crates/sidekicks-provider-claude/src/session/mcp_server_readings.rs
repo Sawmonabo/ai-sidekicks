@@ -12,15 +12,19 @@ use std::sync::Arc;
 use serde_json::json;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
-use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
+use sidekicks_provider::driver::mcp_server::resources::{
+    McpResourceAccess, McpResourceTarget, McpServerReach, not_a_session_server,
+};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
     McpServerStatusIngestResult, McpToolOverrides,
 };
+use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
@@ -170,9 +174,26 @@ impl LiveClaudeSession {
         self.read_mcp_status().await;
     }
 
-    /// How the daemon's authenticated connection reaches this server.
-    pub(crate) fn fronted_reach(&self, name: &McpServerName) -> Option<McpServerReach> {
-        lock(&self.mcp_server_readings).fronted.get(name).cloned()
+    /// Keep the exact registration on this process. A retired registration cannot
+    /// turn a shared listing into permission to open a private connection.
+    pub(crate) fn fronted_resource(
+        &self,
+        name: &McpServerName,
+        binding: &McpServerBindingRef,
+    ) -> Result<Option<McpResourceTarget>, DriverError> {
+        let readings = lock(&self.mcp_server_readings);
+        let Some(reach) = readings.fronted.get(name) else {
+            return Ok(None);
+        };
+        let registration = self
+            .fronted_connection(&readings, name)
+            .filter(|_| readings.bindings.get(name) == Some(binding))
+            .ok_or_else(|| DriverError::from(not_a_session_server(name)))?;
+        Ok(Some(McpResourceTarget {
+            binding: binding.clone(),
+            reach: reach.clone(),
+            access: McpResourceAccess::Shared(registration),
+        }))
     }
 
     fn fronted_status(
@@ -180,18 +201,22 @@ impl LiveClaudeSession {
         readings: &ClaudeMcpServerReadings,
         name: &McpServerName,
     ) -> Option<McpServerStatusEmission> {
-        if readings.blocked_for_runs.contains(name)
+        Some(self.fronted_connection(readings, name)?.status())
+    }
+
+    fn fronted_connection(
+        &self,
+        readings: &ClaudeMcpServerReadings,
+        name: &McpServerName,
+    ) -> Option<Arc<dyn FrontedConnection>> {
+        if readings.is_ended
+            || readings.blocked_for_runs.contains(name)
             || !readings.installed.contains(name.as_str())
             || !readings.fronted.contains_key(name)
         {
             return None;
         }
-        Some(
-            self.tool_servers
-                .as_ref()?
-                .connection(name.as_str())?
-                .status(),
-        )
+        self.tool_servers.as_ref()?.connection(name.as_str())
     }
 
     /// Reports one read of the process's servers on its leg, `wire_type` naming the frame or

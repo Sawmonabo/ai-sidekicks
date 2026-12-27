@@ -1,7 +1,5 @@
-//! A working tool server's resource read for staging, in the same order the list reads one: the
-//! server's working reading first, then the source the session's driver answers, then the daemon's
-//! own read over the reach where the driver hands one. A resource's address names it on its server
-//! and is never read as a path.
+//! A selected resource stays on its listing connection. The provider handles its native
+//! resources and authorizes any private copy. A URI is never read as a local path.
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_artifact::staging::StagingSource;
@@ -9,12 +7,13 @@ use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::provider::driver::commands::McpConnectionOrigin;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::draft::{SessionAttachmentRefusalCause, SessionResourcePart};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
-use sidekicks_mcp::client::resources::McpResourceReadError;
+use sidekicks_mcp::client::resources::{McpResourceReadError, McpResourceSelection};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
@@ -57,6 +56,16 @@ pub(crate) fn listed_name(name: &ComposedText, server: &McpServerName) -> Compos
     ComposedText::new(display).expect("a normalized file name has visible text")
 }
 
+/// A resource chosen by the person, including any shared transport that listed it.
+pub(crate) struct ResourcePick<'a> {
+    /// The server as known in this session.
+    pub(crate) server_name: &'a McpServerName,
+    /// The address this server listed.
+    pub(crate) uri: &'a NonEmptyText,
+    /// Absent on a native or private read.
+    pub(crate) origin: Option<&'a McpConnectionOrigin>,
+}
+
 /// The contents `server_name` answers for `uri` in `session_id`, in the server's order, or the
 /// item's refusal: a server not working, one whose sign-in the provider holds, a read that failed,
 /// or one that answered nothing. No connection is opened and the driver is
@@ -66,33 +75,52 @@ pub(crate) async fn read_resource(
     driver: &dyn ProviderDriver,
     provider_name: &str,
     session_id: SessionId,
-    server_name: &McpServerName,
-    uri: &NonEmptyText,
+    pick: ResourcePick<'_>,
     cancel: &CancellationToken,
 ) -> Result<Vec<McpResourceContent>, SessionAttachmentRefusalCause> {
+    let ResourcePick {
+        server_name,
+        uri,
+        origin,
+    } = pick;
     if !is_server_working(&servers.statuses, session_id, server_name) {
         return Err(copy_failed(SERVER_NOT_CONNECTED));
     }
-    let source = cancel
-        .run_until_cancelled(driver.read_mcp_resource(
-            session_id,
-            server_name.clone(),
-            uri.as_str().to_owned(),
-        ))
-        .await
-        .ok_or_else(|| copy_failed(READ_FAILED))?
-        .map_err(|error| copy_failed(driver_failure(&error).1))?;
-    let contents = match source {
-        McpResourceReadSource::Read(contents) => contents,
-        McpResourceReadSource::Reach(target) => servers
-            .client
-            .read_server_resource(session_id, *target, uri.as_str(), &servers.spawner, cancel)
-            .await
-            .map_err(|error| copy_failed(client_failure_cause(&error)))?,
-        McpResourceReadSource::SignedInByProvider => {
-            return Err(copy_failed(provider_sign_in(provider_name)));
+    let selected = match origin {
+        Some(origin) => McpResourceSelection::Listed {
+            server: server_name,
+            origin,
+        },
+        None => {
+            let source = cancel
+                .run_until_cancelled(driver.read_mcp_resource(
+                    session_id,
+                    server_name.clone(),
+                    uri.as_str().to_owned(),
+                ))
+                .await
+                .ok_or_else(|| copy_failed(READ_FAILED))?
+                .map_err(|error| copy_failed(driver_failure(&error).1))?;
+            match source {
+                McpResourceReadSource::Read(contents) => return require_contents(contents),
+                McpResourceReadSource::Reach(target) => McpResourceSelection::Private(target),
+                McpResourceReadSource::SignedInByProvider => {
+                    return Err(copy_failed(provider_sign_in(provider_name)));
+                }
+            }
         }
     };
+    let contents = servers
+        .client
+        .read_server_resource(session_id, selected, uri.as_str(), &servers.spawner, cancel)
+        .await
+        .map_err(|error| copy_failed(client_failure_cause(&error)))?;
+    require_contents(contents)
+}
+
+fn require_contents(
+    contents: Vec<McpResourceContent>,
+) -> Result<Vec<McpResourceContent>, SessionAttachmentRefusalCause> {
     if contents.is_empty() {
         return Err(copy_failed(NO_CONTENT));
     }

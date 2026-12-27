@@ -20,11 +20,13 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::mcp::server::McpServerName;
 use crate::method::methods;
+use crate::provider::driver::commands::McpConnectionOrigin;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
 use crate::run::queue::QueuedSkillPick;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::Never;
 use crate::wire::attachment::Bytes;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
@@ -212,6 +214,14 @@ pub enum SessionAttachmentItem {
         )]
         #[schemars(with = "BoundedText<1, FILE_PATH_MAX_LEN>")]
         file_name: Option<BoundedText<1, FILE_PATH_MAX_LEN>>,
+        /// Never present on a file.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        origin: Option<Never>,
     },
     /// A resource a tool server publishes.
     McpResource {
@@ -221,6 +231,14 @@ pub enum SessionAttachmentItem {
         server_name: McpServerName,
         /// The resource's own address on the server.
         uri: NonEmptyText,
+        /// The listing connection. Absent for a native read or a private copy.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "McpConnectionOrigin")]
+        origin: Option<McpConnectionOrigin>,
         /// Retry only this previously refused content, under a new staging id.
         #[serde(
             default,

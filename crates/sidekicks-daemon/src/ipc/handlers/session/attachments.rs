@@ -44,7 +44,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 use tokio_util::sync::CancellationToken;
 
 use crate::ipc::handlers::session::attachments::resource::{
-    read_resource, resource_files, resource_name,
+    ResourcePick, read_resource, resource_files, resource_name,
 };
 use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
 
@@ -343,6 +343,7 @@ async fn add_attachments(
                 SessionAttachmentItem::McpResource {
                     server_name,
                     uri,
+                    origin,
                     part,
                     ..
                 } => {
@@ -351,8 +352,11 @@ async fn add_attachments(
                         &*driver,
                         provider_name,
                         session_id,
-                        server_name,
-                        uri,
+                        ResourcePick {
+                            server_name,
+                            uri,
+                            origin: origin.as_ref(),
+                        },
                         cancel,
                     )
                     .await?;

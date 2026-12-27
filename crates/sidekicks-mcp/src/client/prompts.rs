@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rmcp::model::{ContentBlock, GetPromptRequestParams, Prompt, ResourceContents};
+use rmcp::service::ServiceError;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBinding, ProviderCommandEntry, ProviderPromptArgument, ProviderPromptInvocation,
-    ProviderPromptOrigin,
+    McpConnectionOrigin, ProviderCommandBinding, ProviderCommandEntry, ProviderPromptArgument,
+    ProviderPromptInvocation,
 };
 use sidekicks_contracts::session::controls::methods::SessionMcpPromptReadRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -77,14 +78,6 @@ impl McpClient {
         &self,
         request: SessionMcpPromptReadRequest,
     ) -> Result<ComposedText, Box<dyn std::error::Error + Send + Sync>> {
-        let connection = self
-            .session_connections(request.session_id)
-            .into_iter()
-            .find(|connection| {
-                connection.scope.connection_id == request.origin.connection_id
-                    && connection.scope.server_name == request.server_name
-            })
-            .ok_or("The tool server is no longer connected")?;
         let mut params = GetPromptRequestParams::new(request.name.as_str());
         if !request.arguments.as_map().is_empty() {
             params = params.with_arguments(
@@ -96,15 +89,20 @@ impl McpClient {
                     .collect(),
             );
         }
-        let expected = Some(&request.origin.registration_id);
-        connection.check_access(expected, None).await?;
-        let result = tokio::time::timeout(
-            super::requests::ORDINARY_REQUEST_TIMEOUT,
-            connection.requests.peer.get_prompt(params),
-        )
-        .await?;
-        connection.check_access(expected, None).await?;
-        let result = result?;
+        let result = self
+            .read_listed(
+                request.session_id,
+                &request.server_name,
+                &request.origin,
+                |_| true,
+                |requests| async move {
+                    let timeout = super::requests::ORDINARY_REQUEST_TIMEOUT;
+                    tokio::time::timeout(timeout, requests.peer.get_prompt(params))
+                        .await
+                        .map_err(|_| ServiceError::Timeout { timeout })?
+                },
+            )
+            .await?;
         let mut blocks = Vec::new();
         for message in result.messages {
             blocks.push(match message.content {
@@ -154,7 +152,7 @@ impl ServerPromptPort for McpClient {
                     continue;
                 }
                 let server = &connection.scope.server_name;
-                let origin = ProviderPromptOrigin {
+                let origin = McpConnectionOrigin {
                     connection_id: connection.scope.connection_id,
                     registration_id: registration.id.clone(),
                 };
@@ -196,7 +194,7 @@ fn prompt_entry(
     prompt: Prompt,
     server: &McpServerName,
     binding: &ProviderCommandBinding,
-    origin: &ProviderPromptOrigin,
+    origin: &McpConnectionOrigin,
 ) -> Option<ProviderCommandEntry> {
     let arguments = prompt
         .arguments

@@ -2,7 +2,7 @@
 
 use crate::mcp::server::McpServerName;
 use crate::provider::driver::commands::{
-    ProviderCommandEntry, ProviderPromptArgument, ProviderPromptInvocation, ProviderPromptOrigin,
+    McpConnectionOrigin, ProviderCommandEntry, ProviderPromptArgument, ProviderPromptInvocation,
 };
 use crate::session::id::SessionId;
 use crate::wire::record::Record;
@@ -18,7 +18,7 @@ pub struct SessionMcpPromptReadRequest {
     /// The session the composer is in.
     pub session_id: SessionId,
     /// The connection and registration the person selected.
-    pub origin: ProviderPromptOrigin,
+    pub origin: McpConnectionOrigin,
     /// The server that published the prompt.
     pub server_name: McpServerName,
     /// Its prompt's name.

@@ -20,6 +20,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::account::methods::ProviderUsageAccount;
 use crate::provider::declaration::ProviderDeclarationText;
+use crate::provider::driver::commands::McpConnectionOrigin;
 use crate::provider::driver::compaction::SessionContextCompactResponse;
 use crate::provider::id::ProviderId;
 use crate::release_manifest::Sha256Hex;
@@ -346,6 +347,14 @@ pub struct McpResourceListRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionMcpResource {
+    /// The listing connection. Absent for a native read or a private copy.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpConnectionOrigin")]
+    pub origin: Option<McpConnectionOrigin>,
     /// The resource's address on its server.
     pub uri: ComposedText,
     /// The resource's name.

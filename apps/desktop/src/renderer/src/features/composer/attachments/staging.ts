@@ -226,14 +226,20 @@ export class ComposerStaging {
       this.#destination.stageResource(serverName, resource);
       return;
     }
-    const { name, uri, size } = resource;
+    const { name, uri, size, origin } = resource;
     this.#stage(
       [
         {
           clientStagingId: this.#newStagingId(),
           name,
           sizeBytes: size,
-          source: () => Promise.resolve<PreparedFile>({ status: "resource", serverName, uri }),
+          source: () =>
+            Promise.resolve<PreparedFile>({
+              status: "resource",
+              serverName,
+              uri,
+              ...(origin ? { origin } : {}),
+            }),
         },
       ],
       [],
@@ -541,6 +547,7 @@ export class ComposerStaging {
             clientStagingId,
             serverName: source.serverName,
             uri: source.uri,
+            ...(source.origin ? { origin: source.origin } : {}),
             ...(file.part ? { part: file.part } : {}),
           });
         } else {
@@ -734,7 +741,7 @@ function isCopyFailure(cause: SessionAttachmentRefusalCause): boolean {
 }
 
 type PreparedFile =
-  | ({ readonly status: "resource" } & Pick<ResourceItem, "uri" | "serverName">)
+  | ({ readonly status: "resource" } & Pick<ResourceItem, "uri" | "serverName" | "origin">)
   | { readonly status: "ready"; readonly ref: FilePathRef }
   | { readonly status: "refused"; readonly cause: StagingRefusalCause; readonly file: OfferedFile };
 

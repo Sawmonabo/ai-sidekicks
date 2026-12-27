@@ -25,16 +25,29 @@ use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
 use crate::driver::contract::error::DriverError;
 use crate::port::agent_hook::HookDispatch;
+use crate::port::tool_server_route::FrontedConnection;
 
-/// The provider process and declaration that authorize a private resource read.
+/// The provider process and declaration that authorize a resource read.
 #[derive(Clone)]
 pub struct McpResourceTarget {
     /// The binding the session serves this name from.
     pub binding: McpServerBindingRef,
     /// The transport and values selected for this read.
     pub reach: McpServerReach,
-    /// Recheck the original provider's grant before starting a private program copy.
-    pub program: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Which server can supply the resource.
+    pub access: McpResourceAccess,
+}
+
+/// The driver selects the route. A missing shared connection cannot open a private copy.
+#[derive(Clone)]
+pub enum McpResourceAccess {
+    /// The registration held by this specific provider process.
+    Shared(Arc<dyn FrontedConnection>),
+    /// A dedicated read. A program also needs the original live grant at launch.
+    Private {
+        /// Recheck the program and provider that authorized this copy.
+        program: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    },
 }
 
 /// The sandbox and child registry for a workflow's local tool server.
@@ -251,6 +264,7 @@ pub fn not_a_session_server(server_name: &McpServerName) -> DomainError {
 pub fn read_listed_mcp_resource(resource: Value) -> Option<SessionMcpResource> {
     let listed: ListedResource = serde_json::from_value(resource).ok()?;
     Some(SessionMcpResource {
+        origin: None,
         uri: ComposedText::new(listed.uri)?,
         name: ComposedText::new(listed.name)?,
         title: listed.title.and_then(ComposedText::new),

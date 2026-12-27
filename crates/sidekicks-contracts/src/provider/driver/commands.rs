@@ -34,10 +34,10 @@ branded_uuid_id! {
     McpConnectionId
 }
 
-/// A connection and the provider registration that owned it when the prompt was listed.
+/// A connection and the provider registration that owned it when a prompt or resource was listed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderPromptOrigin {
+pub struct McpConnectionOrigin {
     /// The transport that answered the listing.
     pub connection_id: McpConnectionId,
     /// The registration allowed to use it.
@@ -64,7 +64,7 @@ pub enum ProviderPromptInvocation {
     /// Read the prompt before inserting its text.
     Read {
         /// The route the server published the prompt on.
-        origin: ProviderPromptOrigin,
+        origin: McpConnectionOrigin,
         /// The text comes from the server.
         #[serde(
             default,
@@ -270,7 +270,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<ProviderCommandBinding>(),
         Definition::read::<McpConnectionId>(),
-        Definition::read::<ProviderPromptOrigin>(),
+        Definition::read::<McpConnectionOrigin>(),
         Definition::read::<ProviderPromptInvocation>(),
         Definition::read::<ProviderPromptArgument>(),
         Definition::read::<ProviderCommandDeclaration>(),

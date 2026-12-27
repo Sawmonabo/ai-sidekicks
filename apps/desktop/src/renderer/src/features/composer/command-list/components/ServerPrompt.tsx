@@ -1,4 +1,4 @@
-import type { ProviderPromptOrigin } from "@ai-sidekicks/contracts/provider/driver/commands";
+import type { McpConnectionOrigin } from "@ai-sidekicks/contracts/provider/driver/commands";
 import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -12,7 +12,7 @@ export function ServerPrompt(props: {
   readonly sessionId: SessionId;
   readonly bridge: PlatformBridge;
   readonly prompt: SessionServerPrompt;
-  readonly origin: ProviderPromptOrigin;
+  readonly origin: McpConnectionOrigin;
   readonly insert: (text: string) => void;
   readonly cancel: () => void;
 }): React.JSX.Element {

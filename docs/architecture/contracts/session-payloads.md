@@ -460,6 +460,7 @@ type SessionAttachmentItem =
       clientStagingId: string;
       serverName: string;
       uri: string;
+      origin?: McpConnectionOrigin; // keep the shared transport and registration on retries
       part?: SessionResourcePart; // retry just this content, refusing a changed result
     };
 interface SessionAttachmentAddResponse {

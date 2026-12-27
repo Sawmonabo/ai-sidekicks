@@ -4,14 +4,60 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rmcp::ErrorData;
+use rmcp::service::ServiceError;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
+use sidekicks_contracts::provider::driver::commands::McpConnectionOrigin;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerRoute, McpServerStatusSink, SessionSwitchOffs,
 };
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 
 use super::{ConfiguredServer, RouteLifetime, closed};
+use crate::client::McpClient;
+use crate::client::requests::ServerRequests;
+
+impl McpClient {
+    /// A picker names the transport and registration that answered the listing.
+    /// Reconnecting or signing in again requires a fresh selection.
+    pub(in crate::client) async fn read_listed<T, F>(
+        &self,
+        session: SessionId,
+        name: &McpServerName,
+        origin: &McpConnectionOrigin,
+        permits: impl Fn(&FrontedServer) -> bool,
+        read: impl FnOnce(ServerRequests) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<T, ServiceError>>,
+    {
+        let (front, connection) = self
+            .fronts(session)
+            .into_iter()
+            .filter(|front| front.server.provider_name == *name && permits(&front.server))
+            .find_map(|front| {
+                let connection = front.standing.current()?;
+                (connection.scope.connection_id == origin.connection_id)
+                    .then_some((front, connection))
+            })
+            .ok_or(ServiceError::TransportClosed)?;
+        let expected = Some(&origin.registration_id);
+        let check = || async {
+            connection.check_access(expected, None).await?;
+            if !matches!(connection.has_current_sign_in().await, Ok(true)) {
+                return Err(ServiceError::TransportClosed);
+            }
+            front
+                .check_reply(&connection, expected)
+                .map_err(ServiceError::McpError)
+        };
+        check().await?;
+        let result = read(connection.requests.clone()).await?;
+        check().await?;
+        Ok(result)
+    }
+}
 
 impl ConfiguredServer {
     /// An unavailable reading blocks reuse without retiring an existing connection.

@@ -340,10 +340,13 @@ impl McpServerConnection {
 
     /// Every resource the server lists, page by page, as [`PageCursors`] bounds the pages, with
     /// whether the list was read to its end. Fails as a page's request fails.
-    pub(super) async fn list_all_resources(&self) -> Result<(Vec<Resource>, bool), ServiceError> {
+    pub(super) async fn list_all_resources(
+        &self,
+        registration: Option<&RuntimeBindingId>,
+    ) -> Result<(Vec<Resource>, bool), ServiceError> {
         self.list_every_page(
             "resources/list",
-            self.registration()?.as_ref(),
+            registration,
             |params| ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(params)),
             |result| {
                 let ServerResult::ListResourcesResult(page) = result else {
