@@ -162,7 +162,7 @@ pub(crate) fn register_session_attachments(
         },
     )?;
     registry.register::<SessionAttachmentRemove, _>(
-        move |request: SessionAttachmentRemoveRequest, _context: HandlerContext| {
+        move |request: SessionAttachmentRemoveRequest, context: HandlerContext| {
             let methods = Arc::clone(&methods);
             let pending = Arc::clone(&pending);
             async move {
@@ -191,7 +191,7 @@ pub(crate) fn register_session_attachments(
                             .await?;
                         let attachments = methods
                             .store
-                            .cancel_pick(session_id, &client_staging_id)
+                            .cancel_pick(session_id, &client_staging_id, &context.origin)
                             .await?;
                         if let Some(earlier) = earlier {
                             for staged in earlier.staged {
@@ -293,6 +293,9 @@ async fn add_attachments(
                 SessionAttachmentItem::File {
                     client_staging_id, ..
                 }
+                | SessionAttachmentItem::Upload {
+                    client_staging_id, ..
+                }
                 | SessionAttachmentItem::McpResource {
                     client_staging_id, ..
                 } => client_staging_id,
@@ -323,6 +326,10 @@ async fn add_attachments(
             continue;
         }
         if let Some(earlier) = methods.store.earlier_answer(session_id, id).await? {
+            methods
+                .store
+                .discard_upload(session_id, item, &context.origin)
+                .await?;
             staged.extend(earlier.staged);
             refused.extend(earlier.refused);
             continue;
@@ -343,6 +350,14 @@ async fn add_attachments(
                     },
                 }]),
                 SessionAttachmentItem::File { .. } => Err(copy_failed(PATH_FROM_ANOTHER_DEVICE)),
+                SessionAttachmentItem::Upload { ingest_id, .. } => Ok(vec![PickContent {
+                    name: item_name(item),
+                    part: None,
+                    source: StagingSource::Upload {
+                        ingest_id: ingest_id.clone(),
+                        caller: context.origin.clone(),
+                    },
+                }]),
                 SessionAttachmentItem::McpResource {
                     server_name,
                     uri,
@@ -383,6 +398,10 @@ async fn add_attachments(
                 methods
                     .store
                     .reserve_pick(session_id, id, std::slice::from_ref(&refusal))
+                    .await?;
+                methods
+                    .store
+                    .discard_upload(session_id, item, &context.origin)
                     .await?;
                 refused.push(refusal);
                 continue;
@@ -545,20 +564,19 @@ fn rule_refusal(rules: &SessionRules, staged_count: u64) -> Option<SessionAttach
 // The name an item's refusal line shows before anything is read: a file's own name, or the last
 // segment of a resource's address.
 fn item_name(item: &SessionAttachmentItem) -> NonEmptyText {
-    match item {
+    let name = match item {
         SessionAttachmentItem::File {
             path, file_name, ..
-        } => {
-            let name = file_name
-                .as_ref()
-                .map_or(path.as_str(), |name| name.as_str());
-            NonEmptyText::new(normalize_file_name(name).as_str().to_owned())
-                .expect("a normalized file name has visible text")
-        }
+        } => file_name
+            .as_ref()
+            .map_or(path.as_str(), |name| name.as_str()),
+        SessionAttachmentItem::Upload { file_name, .. } => file_name.as_str(),
         SessionAttachmentItem::McpResource {
             server_name, uri, ..
-        } => resource_refusal_name(resource_name(uri.as_str(), server_name)),
-    }
+        } => return resource_refusal_name(resource_name(uri.as_str(), server_name)),
+    };
+    NonEmptyText::new(normalize_file_name(name).as_str().to_owned())
+        .expect("a normalized file name has visible text")
 }
 
 // A resource's name, as `resource_name` makes it, as a refusal line's name.

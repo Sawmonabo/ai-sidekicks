@@ -13,7 +13,7 @@ use sidekicks_contracts::artifacts::methods::{
 use sidekicks_contracts::method::Method as _;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 
-/// Registers the three ingest calls, answered by `ingest`. A completion on a connection that
+/// Registers the three ingest calls, answered by `ingest`. A start on a connection that
 /// carries no device is a fault in the daemon, answered as an internal error, since every artifact
 /// a request makes names its device. Fails the start when a method is already registered.
 pub(crate) fn register_artifact_ingest(
@@ -21,22 +21,22 @@ pub(crate) fn register_artifact_ingest(
     ingest: Arc<ArtifactIngestService>,
 ) -> Result<(), RegistrationError> {
     let starting = Arc::clone(&ingest);
-    registry.register::<ArtifactIngestStart, _>(move |request, _context: HandlerContext| {
+    registry.register::<ArtifactIngestStart, _>(move |request, context: HandlerContext| {
         let ingest = Arc::clone(&starting);
-        async move { Ok(ingest.start(request).await?) }.boxed()
+        async move {
+            context.calling_device(ArtifactIngestStart::DESCRIPTOR.method)?;
+            Ok(ingest.start(request, context.origin).await?)
+        }
+        .boxed()
     })?;
     let writing = Arc::clone(&ingest);
-    registry.register::<ArtifactIngestWrite, _>(move |request, _context: HandlerContext| {
+    registry.register::<ArtifactIngestWrite, _>(move |request, context: HandlerContext| {
         let ingest = Arc::clone(&writing);
-        async move { Ok(ingest.write(request).await?) }.boxed()
+        async move { Ok(ingest.write(request, &context.origin).await?) }.boxed()
     })?;
     let completing = ingest;
     registry.register::<ArtifactIngestComplete, _>(move |request, context: HandlerContext| {
         let ingest = Arc::clone(&completing);
-        async move {
-            let created_by = context.calling_device(ArtifactIngestComplete::DESCRIPTOR.method)?;
-            Ok(ingest.complete(request, created_by).await?)
-        }
-        .boxed()
+        async move { Ok(ingest.complete(request, &context.origin).await?) }.boxed()
     })
 }

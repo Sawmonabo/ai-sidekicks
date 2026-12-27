@@ -4,10 +4,13 @@ use std::borrow::Cow;
 
 use rusqlite::{named_params, types::Value};
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::session::draft::{SessionAttachmentRefusal, StagedSessionAttachment};
+use sidekicks_contracts::session::draft::{
+    SessionAttachmentItem, SessionAttachmentRefusal, StagedSessionAttachment,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::registry::CallOrigin;
 use sidekicks_session::directory::lookups::{session_exists_statement, write_while_session_exists};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -53,6 +56,28 @@ pub struct EarlierStaging {
 pub struct StagingPosition(i64);
 
 impl StagedAttachmentStore {
+    /// Release an upload made redundant by an earlier answer or a rule refusal.
+    /// Only an unfinished file under the same caller and pick can be discarded.
+    /// Returns a store error if the spool cannot be removed.
+    pub async fn discard_upload(
+        &self,
+        session: SessionId,
+        item: &SessionAttachmentItem,
+        caller: &CallOrigin,
+    ) -> Result<(), ArtifactError> {
+        if let SessionAttachmentItem::Upload {
+            client_staging_id,
+            ingest_id,
+            ..
+        } = item
+        {
+            self.ingest
+                .discard_pick(session, client_staging_id, caller, Some(ingest_id))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Read the earlier result without contacting the server again. Fails on a store error.
     pub async fn earlier_answer(
         &self,
@@ -109,9 +134,11 @@ impl StagedAttachmentStore {
         &self,
         session: SessionId,
         id: &ClientUuid,
+        caller: &CallOrigin,
     ) -> Result<Vec<sidekicks_contracts::session::draft::SessionAttachmentSummary>, ArtifactError>
     {
         self.write_pick(session, id, None).await?;
+        self.ingest.discard_pick(session, id, caller, None).await?;
         self.staged_set(session).await
     }
 

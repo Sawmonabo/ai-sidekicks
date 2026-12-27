@@ -194,7 +194,7 @@ pub struct SessionAttachmentSummary {
     pub mark_count: Option<SafeInt<1>>,
 }
 
-/// One thing to stage: a file picked, dropped or pasted, by its path, or a resource a tool server
+/// One thing to stage: a local file, an uploaded file or a resource a tool server
 /// publishes. A path reaches the daemon only from the main process or the command line; a
 /// resource's address names it on its server and is never read as a path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -205,6 +205,15 @@ pub struct SessionAttachmentSummary {
     deny_unknown_fields
 )]
 pub enum SessionAttachmentItem {
+    /// A fully written stream. Staging completes it in the transaction that adds the chip.
+    Upload {
+        /// The key used to start the stream on this session.
+        client_staging_id: ClientUuid,
+        /// The authenticated device's uncommitted stream.
+        ingest_id: NonEmptyText,
+        /// The original name for per-item refusals, including an interrupted transfer.
+        file_name: BoundedText<1, FILE_PATH_MAX_LEN>,
+    },
     /// A file, by its path.
     File {
         /// The client's id for this one item, so a retried stage never stages it twice.

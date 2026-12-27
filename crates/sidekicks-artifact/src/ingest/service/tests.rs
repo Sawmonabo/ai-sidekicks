@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+use sidekicks_ipc::registry::CallOrigin;
 use sidekicks_platforms::WallClockTimer;
 
 use super::{ArtifactIngestService, IngestStream};
@@ -170,7 +171,7 @@ async fn concurrent_starts_under_one_key_open_one_stream() {
     let first = tokio::spawn({
         let service = Arc::clone(&service);
         let request = start_request(&store, &key, 10);
-        async move { service.start(request).await }
+        async move { service.start(request, caller()).await }
     });
     paused
         .reached
@@ -179,7 +180,7 @@ async fn concurrent_starts_under_one_key_open_one_stream() {
     let mut second = tokio::spawn({
         let service = Arc::clone(&service);
         let request = start_request(&store, &key, 10);
-        async move { service.start(request).await }
+        async move { service.start(request, caller()).await }
     });
     // While the first start is held, the second does not finish.
     let second_while_held = tokio::time::timeout(Duration::from_secs(1), &mut second).await;
@@ -201,7 +202,7 @@ async fn concurrent_starts_under_one_key_open_one_stream() {
     assert_eq!(service.lock_registry().streams.len(), 1);
 
     let changed = service
-        .start(start_request(&store, &key, 11))
+        .start(start_request(&store, &key, 11), caller())
         .await
         .expect_err("the key with another size is refused");
     assert_eq!(
@@ -317,6 +318,12 @@ fn start_request(
     }
 }
 
+fn caller() -> CallOrigin {
+    CallOrigin::Local(Some(
+        DeviceId::new("device".to_owned()).expect("the id is well formed"),
+    ))
+}
+
 fn fresh_key() -> ClientUuid {
     ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
 }
@@ -328,7 +335,10 @@ async fn start(
     declared_size_bytes: u64,
 ) -> NonEmptyText {
     service
-        .start(start_request(store, &fresh_key(), declared_size_bytes))
+        .start(
+            start_request(store, &fresh_key(), declared_size_bytes),
+            caller(),
+        )
         .await
         .expect("the stream starts")
         .ingest_id
@@ -341,11 +351,15 @@ async fn write(
     chunk: &[u8],
 ) -> Result<ArtifactIngestWriteResponse, ArtifactError> {
     service
-        .write(ArtifactIngestWriteRequest {
-            ingest_id: ingest_id.clone(),
-            sequence_number: SafeInt::new(sequence_number).expect("the number is safe"),
-            chunk: Bytes::new(ByteBuffer::copy_from_slice(chunk)).expect("the chunk is in bounds"),
-        })
+        .write(
+            ArtifactIngestWriteRequest {
+                ingest_id: ingest_id.clone(),
+                sequence_number: SafeInt::new(sequence_number).expect("the number is safe"),
+                chunk: Bytes::new(ByteBuffer::copy_from_slice(chunk))
+                    .expect("the chunk is in bounds"),
+            },
+            &caller(),
+        )
         .await
 }
 
@@ -358,7 +372,7 @@ async fn complete(
             ArtifactIngestCompleteRequest {
                 ingest_id: ingest_id.clone(),
             },
-            DeviceId::new("device".to_owned()).expect("the id is well formed"),
+            &caller(),
         )
         .await
 }

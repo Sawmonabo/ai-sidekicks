@@ -35,10 +35,10 @@ use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+use sidekicks_ipc::registry::CallOrigin;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -49,6 +49,8 @@ use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use tokio::task::JoinError;
 
@@ -71,8 +73,13 @@ use crate::validation::{
 
 pub(crate) mod in_process;
 
-/// A start's key within its session.
-type StartKey = (SessionId, ClientUuid);
+/// Keep retries across transports, never across devices or a new enrollment.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StartKey {
+    session: SessionId,
+    caller: CallOrigin,
+    id: ClientUuid,
+}
 
 /// What a start asked for, kept beside its key so a resend can be told from another request.
 struct StartRecord {
@@ -208,10 +215,15 @@ impl ArtifactIngestService {
     pub async fn start(
         &self,
         request: ArtifactIngestStartRequest,
+        caller: CallOrigin,
     ) -> Result<ArtifactIngestStartResponse, ArtifactError> {
-        check_artifact_owner(&self.reads, request.session_id, request.run_id).await?;
-        let start_key = (request.session_id, request.client_idempotency_key.clone());
+        let start_key = StartKey {
+            session: request.session_id,
+            caller,
+            id: request.client_idempotency_key,
+        };
         let _start_hold = self.start_key_lock.acquire(start_key.clone()).await;
+        check_artifact_owner(&self.reads, request.session_id, request.run_id).await?;
         if let Some(record) = self.lock_registry().start_keys.get(&start_key) {
             let is_same_request = record.run_id == request.run_id
                 && record.file_name == request.file_name
@@ -286,12 +298,13 @@ impl ArtifactIngestService {
     pub async fn write(
         &self,
         request: ArtifactIngestWriteRequest,
+        caller: &CallOrigin,
     ) -> Result<ArtifactIngestWriteResponse, ArtifactError> {
         let ingest_id = request.ingest_id.as_str().to_owned();
         let _stream_hold = self.stream_lock.acquire(ingest_id.clone()).await;
         let taken = {
             let mut registry = self.lock_registry();
-            match self.held_stream(&mut registry, &ingest_id) {
+            match self.held_stream(&mut registry, &ingest_id, caller) {
                 Err(gone) => Err(gone),
                 Ok(IngestStream::Completed(_)) => {
                     return Err(ingest_stream_invalid(
@@ -360,34 +373,81 @@ impl ArtifactIngestService {
     }
 
     /// Completes a stream: runs the pipeline over its spool, then writes the file's manifest,
-    /// attributed to `created_by`, and its payload reference. A resent completion answers the
+    /// attributed to the opening device, and its payload reference. A resent completion answers the
     /// first one's saved result while it is held. Fails with `artifact.ingest.streamInvalid` for a
     /// stream that is unknown or past its lifetime, or whose saved result no longer names the
     /// digest it committed, with `session.notFound` once its session is gone and
     /// `agent.run.notFound` for a run that is not the session's, and as
-    /// `ArtifactError::StreamWriteDropped` after a write dropped mid-chunk; every failure ends
-    /// the stream.
+    /// `ArtifactError::StreamWriteDropped` after a write dropped mid-chunk. A different
+    /// device sees an unknown stream and cannot change it.
     pub async fn complete(
         &self,
         request: ArtifactIngestCompleteRequest,
-        created_by: DeviceId,
+        caller: &CallOrigin,
     ) -> Result<ArtifactIngestCompleteResponse, ArtifactError> {
-        let ingest_id = request.ingest_id.as_str().to_owned();
+        let response = self
+            .finish(request.ingest_id.as_str(), caller, None, None, |_| {
+                Ok::<_, std::convert::Infallible>(None)
+            })
+            .await?;
+        Ok(response.unwrap_or_else(|never| match never {}))
+    }
+
+    /// Complete a file, optionally committing the caller's staged position with it.
+    /// Only a full, uncommitted, run-free upload for this exact pick may become a chip.
+    /// An admission refusal keeps no file. Store failures propagate as for completion.
+    pub(crate) async fn finish<Refusal>(
+        &self,
+        ingest_id: &str,
+        caller: &CallOrigin,
+        pick: Option<(SessionId, &ClientUuid)>,
+        cancel: Option<AppendCancellation>,
+        accept: impl FnOnce(&PublishedManifest) -> Result<Option<WriteStatement>, Refusal> + Send,
+    ) -> Result<Result<ArtifactIngestCompleteResponse, Refusal>, ArtifactError>
+    where
+        Refusal: Send,
+    {
+        let ingest_id = ingest_id.to_owned();
         let _stream_hold = self.stream_lock.acquire(ingest_id.clone()).await;
         let completing = {
             let mut registry = self.lock_registry();
-            match self.held_stream(&mut registry, &ingest_id) {
+            match self.held_stream(&mut registry, &ingest_id, caller) {
                 Err(gone) => Err(gone),
+                Ok(stream)
+                    if pick.is_some_and(|(session, key)| {
+                        stream.start_key().session != session || &stream.start_key().id != key
+                    }) =>
+                {
+                    Err(StreamGone::Unknown)
+                }
                 Ok(IngestStream::Completed(stream)) => {
+                    if pick.is_some() {
+                        return Err(ingest_stream_invalid(
+                            &ingest_id,
+                            IngestStreamInvalidReason::AlreadyCompleted,
+                        )
+                        .into());
+                    }
                     if stream.response.content_hash.as_str()
                         == stream.committed_content_hash.as_str()
                     {
-                        return Ok(stream.response.clone());
+                        return Ok(Ok(stream.response.clone()));
                     }
                     Ok(None)
                 }
                 Ok(IngestStream::Open(stream)) => match stream.progress.as_ref() {
+                    _ if pick.is_some() && stream.run_id.is_some() => Err(StreamGone::Unknown),
                     None => Err(StreamGone::WriteDropped),
+                    Some(progress)
+                        if pick.is_some()
+                            && progress.received_bytes != stream.declared_size_bytes =>
+                    {
+                        return Err(ingest_stream_invalid(
+                            &ingest_id,
+                            IngestStreamInvalidReason::SequenceBroken,
+                        )
+                        .into());
+                    }
                     Some(progress) => {
                         let content_hash =
                             ContentHash::of_sha256(&progress.content_hash.clone().finalize());
@@ -402,7 +462,7 @@ impl ArtifactIngestService {
                                 artifact_id: mint_artifact_id(),
                                 session_id: stream.session_id,
                                 run_id: stream.run_id,
-                                created_by: Some(created_by),
+                                created_by: caller.device_id().cloned(),
                                 client_idempotency_key: None,
                                 artifact_type: ArtifactType::File,
                                 content_hash,
@@ -438,9 +498,19 @@ impl ArtifactIngestService {
         let content_hash = manifest.content_hash.clone();
         let size_bytes = manifest.size_bytes;
         let derived_media_type = manifest.media_type.clone();
+        let staging = match accept(&manifest) {
+            Ok(staging) => staging,
+            Err(refusal) => {
+                let removed = self.lock_registry().remove(&ingest_id);
+                if let Some(stream) = removed {
+                    delete_spool_of(stream).await?;
+                }
+                return Ok(Err(refusal));
+            }
+        };
         if let Err(failure) = self
             .pipeline
-            .validate_and_store(&self.appender, payload, manifest, None, None)
+            .validate_and_store(&self.appender, payload, manifest, cancel, staging)
             .await
         {
             return Err(self.end_with(&ingest_id, failure).await);
@@ -468,7 +538,51 @@ impl ArtifactIngestService {
             );
             hold_completed(&mut registry, ingest_id);
         }
-        Ok(response)
+        Ok(Ok(response))
+    }
+
+    /// Drop the caller's unfinished pick on withdrawal or a refusal before staging.
+    /// A committed file or an unrelated run remains intact. Report spool deletion errors.
+    pub(crate) async fn discard_pick(
+        &self,
+        session: SessionId,
+        id: &ClientUuid,
+        caller: &CallOrigin,
+        expected: Option<&NonEmptyText>,
+    ) -> Result<(), ArtifactError> {
+        let key = StartKey {
+            session,
+            caller: caller.clone(),
+            id: id.clone(),
+        };
+        let _start_hold = self.start_key_lock.acquire(key.clone()).await;
+        let Some(ingest_id) = self
+            .lock_registry()
+            .start_keys
+            .get(&key)
+            .filter(|record| {
+                record.run_id.is_none()
+                    && expected.is_none_or(|handle| handle.as_str() == record.ingest_id)
+            })
+            .map(|record| record.ingest_id.clone())
+        else {
+            return Ok(());
+        };
+        let _stream_hold = self.stream_lock.acquire(ingest_id.clone()).await;
+        let removed = {
+            let mut registry = self.lock_registry();
+            if !matches!(
+                registry.streams.get(&ingest_id),
+                Some(IngestStream::Open(_))
+            ) {
+                return Ok(());
+            }
+            registry.remove(&ingest_id)
+        };
+        if let Some(stream) = removed {
+            delete_spool_of(stream).await?;
+        }
+        Ok(())
     }
 
     /// One pass of the reaper: ends every stream past its lifetime, open or completed, releasing
@@ -531,10 +645,12 @@ impl ArtifactIngestService {
         &self,
         registry: &'registry mut Registry,
         ingest_id: &str,
+        caller: &CallOrigin,
     ) -> Result<&'registry mut IngestStream, StreamGone> {
         let stream = registry
             .streams
             .get_mut(ingest_id)
+            .filter(|stream| &stream.start_key().caller == caller)
             .ok_or(StreamGone::Unknown)?;
         if is_past_lifetime(self.clock.now(), stream.opened_at()) {
             return Err(StreamGone::Expired);

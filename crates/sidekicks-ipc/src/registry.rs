@@ -37,7 +37,7 @@ pub struct TransportId(pub u64);
 
 /// The gateway stamps the source of the connection independently of its device ID.
 /// Only the local gateway can establish that an action came from this computer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CallOrigin {
     /// A local connection. While the database is being repaired its device row is unavailable.
     Local(Option<DeviceId>),

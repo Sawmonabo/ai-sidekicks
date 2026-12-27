@@ -24,7 +24,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::registry::HandlerError;
+use sidekicks_ipc::registry::{CallOrigin, HandlerError};
 use sidekicks_provider::driver::attachments::PictureRefusal;
 use sidekicks_session::directory::lookups::{SessionWriteError, write_while_session_exists};
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
@@ -94,6 +94,13 @@ static STAGED_SET_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// One thing to copy into the store and stage.
 pub enum StagingSource {
+    /// A fully written upload, still held under the pick's opening key.
+    Upload {
+        /// The opaque handle returned by ingest start.
+        ingest_id: NonEmptyText,
+        /// The gateway's authenticated origin, never a request field.
+        caller: CallOrigin,
+    },
     /// A local file, by its path.
     File {
         /// The file's path.
@@ -227,7 +234,57 @@ impl StagedAttachmentStore {
         let mut marks = None;
         let mut mark_count = None;
         let mut replaces = None;
+        let picture_limit = picture_limit.copied();
+        let stage = move |artifact, previous| {
+            target.map(|(id, position)| match position {
+                Some(slot) => slot.settle(session_id, id, Some(artifact), None),
+                None => stage_statement(session_id, id, artifact, previous),
+            })
+        };
         let opened = match source {
+            StagingSource::Upload { ingest_id, caller } => {
+                let Some((id, _)) = target else {
+                    return Ok(Err(copy_failed("Upload needs a draft")));
+                };
+                return match self
+                    .ingest
+                    .finish(
+                        ingest_id.as_str(),
+                        &caller,
+                        Some((session_id, id)),
+                        cancel_before_queue,
+                        |file| {
+                            if let Some(cause) = provider_refusal(
+                                picture_limit,
+                                &file.media_type,
+                                file.size_bytes.get(),
+                            ) {
+                                return Err(cause);
+                            }
+                            Ok(stage(file.artifact_id, None))
+                        },
+                    )
+                    .await
+                {
+                    Ok(Ok(file)) => Ok(Ok(SessionAttachmentSummary {
+                        artifact_id: file.artifact_id,
+                        file_name: file.normalized_name,
+                        mime_type: file.derived_media_type,
+                        size_bytes: file.derived_size_bytes,
+                        mark_count: None,
+                    })),
+                    Ok(Err(cause)) => Ok(Err(cause)),
+                    Err(ArtifactError::Refused(refusal))
+                        if refusal.code == RefusalCode::ArtifactIngestStreamInvalid =>
+                    {
+                        self.ingest
+                            .discard_pick(session_id, id, &caller, Some(&ingest_id))
+                            .await?;
+                        Ok(Err(copy_failed("Upload interrupted")))
+                    }
+                    Err(error) => Err(error),
+                };
+            }
             StagingSource::File { path, file_name } => {
                 match tokio::task::spawn_blocking(move || open_file(&path)).await? {
                     Ok(mut opened) => {
@@ -253,7 +310,6 @@ impl StagedAttachmentStore {
                 OpenedSource::bytes(label, image)
             }
         };
-        let picture_limit = picture_limit.copied();
         let ingested = self
             .ingest
             .ingest_in_process(
@@ -261,12 +317,7 @@ impl StagedAttachmentStore {
                 opened,
                 marks,
                 cancel_before_queue,
-                move |artifact| {
-                    target.map(|(id, position)| match position {
-                        Some(slot) => slot.settle(session_id, id, Some(artifact), None),
-                        None => stage_statement(session_id, id, artifact, replaces),
-                    })
-                },
+                move |artifact| stage(artifact, replaces),
                 move |media_type, size_bytes| {
                     if mark_count.is_some() && !media_type.starts_with("image/") {
                         return Some(copy_failed("The page capture is not a picture"));

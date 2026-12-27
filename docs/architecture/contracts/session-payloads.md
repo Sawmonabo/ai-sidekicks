@@ -425,14 +425,12 @@ interface HeldSessionDraft {
 // SessionAttachmentAdd — session.attachment.add. Staging COPIES each file to the daemon and keeps
 // the copy OUTSIDE the checkout, so a staged file survives a working-folder move and never appears
 // in a diff. Several items at a time, at least one; a file item is a file, never a folder. The
-// renderer holds only the `FilePathRef` token the platform's own chooser, a drop or a paste gave it
-// ([Preload Bridge Contract](preload-bridge-contract.md)), and main's relay turns the token into
-// the `path` the daemon copies, so a path reaches the daemon only from the main process or the
-// command line; a pasted picture is a file too, written by main to a temporary file whose token it
-// mints. Each accepted item is validated by the Plan-011 ingest pipeline — a picture is stored as
-// it came, and that copy is the only one kept, shown and sent — and is addressed by its
-// `ArtifactId` from then on, so the original path is never read again, which is also why a pasted
-// or dropped file stages through this same operation rather than a second one.
+// desktop renderer holds only a FilePathRef for picks, drops and pasted pictures. Main resolves
+// it to a path ([Preload Bridge Contract](preload-bridge-contract.md)). A browser starts an ingest
+// without a run, keyed by clientStagingId, and writes the entire file. Add completes that caller's
+// upload and stages it atomically. Pending removal releases an unfinished upload. Every accepted
+// file goes through Plan-011 validation. Only the original copy addressed by ArtifactId is kept,
+// shown and sent. The source path is never read again.
 interface SessionAttachmentAddRequest {
   sessionId: SessionId;
   items: SessionAttachmentItem[];
@@ -447,6 +445,7 @@ interface SessionResourcePart {
 }
 type SessionAttachmentItem =
   | { kind: "file"; clientStagingId: string; path: string; fileName?: string }
+  | { kind: "upload"; clientStagingId: string; ingestId: string; fileName: string }
   // Preview marks use `preview.mark.send` only (page-host-payloads.md §Page-Host Method Registry).
   // Treat content from `mcp.resource.list` as untrusted. Never use the URI as a path.
   | {
