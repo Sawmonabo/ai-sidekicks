@@ -31,6 +31,7 @@ export interface LeaseLineProps {
   /** The shell's session, whose runs name the agent a run's hold is worded with. */
   readonly sessionStore: SessionStore;
   readonly state: TerminalLeaseState;
+  readonly readOnly?: boolean;
   /** The holding device's name; `undefined` until read. */
   readonly deviceName: string | undefined;
   readonly takeShell: UseTakeShellResult;
@@ -48,8 +49,8 @@ export function LeaseLine(props: LeaseLineProps): React.JSX.Element | null {
   if (!isLeaseLineDrawn(holder) || holderName === undefined) {
     return null;
   }
-  const isTakeOffered = holder === "held-by-another-device";
-  const runStop = holder === "held-by-run" ? stopRun : undefined;
+  const isTakeOffered = !props.readOnly && holder === "held-by-another-device";
+  const runStop = !props.readOnly && holder === "held-by-run" ? stopRun : undefined;
 
   return (
     <div className="meridian-terminal-lease-line" role="group" aria-label="Terminal lease">

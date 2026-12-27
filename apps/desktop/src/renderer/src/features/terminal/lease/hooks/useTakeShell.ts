@@ -67,6 +67,7 @@ export function useTakeShell(
   bridge: PlatformBridge,
   target: TakeShellTarget,
   holderDeviceId: DeviceId | null,
+  reserveFocus?: () => () => void,
 ): UseTakeShellResult {
   const { sessionId, terminalId, outputSubscriptionId } = target;
   const { value: phase, publish } = useSubjectScopedState(
@@ -84,6 +85,7 @@ export function useTakeShell(
     if (dispatch === undefined) {
       return;
     }
+    const accepted = reserveFocus?.();
     publish({ isConfirming: true, isInFlight: true, refusal: undefined });
     const reply = await callDaemon(bridge, "terminal.control.take", {
       sessionId,
@@ -97,7 +99,8 @@ export function useTakeShell(
         : CLOSED_TAKE_SHELL,
     );
     dispatch.release();
-  }, [bridge, dispatches, outputSubscriptionId, publish, sessionId, terminalId]);
+    if (reply.status === "served" && reply.value.terminalId === terminalId) accepted?.();
+  }, [bridge, dispatches, outputSubscriptionId, publish, reserveFocus, sessionId, terminalId]);
 
   const take = useCallback(() => {
     void takeShell();

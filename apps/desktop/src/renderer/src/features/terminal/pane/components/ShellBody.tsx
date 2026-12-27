@@ -34,7 +34,7 @@ import {
   type TerminalLeaseState,
 } from "../../lease/state.js";
 import { useOpenOutputFocused } from "../hooks/useOpenOutputFocused.js";
-import type { TakeShellFocus } from "../hooks/useShellFocus.js";
+import { useShellFocus, type TakeShellFocus } from "../hooks/useShellFocus.js";
 import { usePasteEndedLine } from "../hooks/usePasteEndedLine.js";
 import type { ShellHistory } from "../history.js";
 import { ShellScreen } from "./ShellScreen.js";
@@ -101,7 +101,8 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
   // An unlinked report carries no handshake. Keep typing into the same device's queue until
   // a new link says who it is, including while the service restarts.
-  const negotiatedId = useMainProcessState(frameStore).deviceId;
+  const { deviceId: negotiatedId, remote } = useMainProcessState(frameStore);
+  const readOnly = remote?.state === "machineBehind" || remote?.state === "clientBehind";
   const [thisDeviceId, setThisDeviceId] = useState(negotiatedId);
   if (negotiatedId !== undefined && negotiatedId !== thisDeviceId) {
     setThisDeviceId(negotiatedId);
@@ -132,10 +133,11 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
     props.history,
     terminalId,
   );
-  const isHeldHere = lease.holder === "held-by-this-device";
+  const isHeldHere = !readOnly && lease.holder === "held-by-this-device";
   const exitCode = status.state === "exited" ? status.exitCode : output.exitCode;
   const hasExited = exitCode !== undefined;
-  const isWriteEnabled = canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited;
+  const isWriteEnabled =
+    !readOnly && canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited;
   const appearanceRefusal = useShellAppearance(
     bridge,
     { sessionId, terminalId },
@@ -157,6 +159,11 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
     <>
       {!isShown || hasExited || !output.hasOutput || outputSubscriptionId === undefined ? null : (
         <ShellLeaseLine
+          key={outputSubscriptionId}
+          readOnly={readOnly}
+          focusShell={
+            props.isActive && isWriteEnabled && adapter ? () => adapter.focus() : undefined
+          }
           bridge={bridge}
           sessionId={sessionId}
           sessionStore={sessionStore}
@@ -227,13 +234,31 @@ function ShellLeaseLine(props: {
   readonly shell: TerminalListEntry;
   readonly outputSubscriptionId: SubscriptionId;
   readonly lease: TerminalLeaseState;
+  readonly readOnly: boolean;
+  readonly focusShell: (() => void) | undefined;
 }): React.JSX.Element | null {
   const { bridge, sessionId, sessionStore, shell, outputSubscriptionId, lease } = props;
+  // The forced take and the lease broadcast can arrive in either order. Keep the
+  // original gesture only for this visible shell on this output subscription.
+  const reserve = useShellFocus(sessionId);
+  const [accepted, setAccepted] = useState<{
+    focus: TakeShellFocus;
+    previous: TerminalLeaseState["holderDeviceId"];
+  }>();
   const takeShell = useTakeShell(
     bridge,
     { sessionId, terminalId: shell.terminalId, outputSubscriptionId },
     lease.holderDeviceId,
+    () => {
+      const focus = reserve();
+      return () => setAccepted({ focus, previous: lease.holderDeviceId });
+    },
   );
+  const { focusShell } = props;
+  useEffect(() => {
+    if (!accepted || lease.holderDeviceId === accepted.previous) return;
+    if (accepted.focus() && lease.holder === "held-by-this-device") focusShell?.();
+  }, [accepted, lease.holderDeviceId, lease.holder, focusShell]);
   const stopRun = useStopRun(bridge, sessionId, lease.holderCommandId);
   const deviceName = useDeviceName(
     lease.holder === "held-by-another-device" ? (lease.holderDeviceId ?? undefined) : undefined,
@@ -243,6 +268,7 @@ function ShellLeaseLine(props: {
       bridge={bridge}
       sessionStore={sessionStore}
       state={lease}
+      readOnly={props.readOnly}
       deviceName={deviceName}
       takeShell={takeShell}
       stopRun={stopRun}
