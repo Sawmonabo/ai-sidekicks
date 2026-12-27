@@ -157,11 +157,18 @@ impl TerminalRead {
                     (kind, payload, body)
                 }
             };
-            payload.retain(|name, _| {
-                matches!(
-                    name.as_str(),
-                    "toolName" | OMITTED_PATCHES_PAYLOAD_KEY | PATCH_OUTPUT_PAYLOAD_KEY
-                )
+            // Only the verified family and word can distinguish a session tool from
+            // an ordinary tool with the same name. Never copy its action subject.
+            payload.retain(|name, value| match name.as_str() {
+                "action" => value.as_object_mut().is_some_and(|action| {
+                    action.retain(|key, _| key == "appToolFamily");
+                    !action.is_empty()
+                }),
+                "toolName"
+                | "toolWord"
+                | OMITTED_PATCHES_PAYLOAD_KEY
+                | PATCH_OUTPUT_PAYLOAD_KEY => true,
+                _ => false,
             });
             length += 1
                 + body.as_ref().map_or(0, String::len)

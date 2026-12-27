@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use sidekicks_agent::tools::session::{self, ask, send, start, update, wait};
+use sidekicks_agent::tools::session::{self, ask, read, search, send, start, update, wait};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
@@ -97,6 +97,20 @@ impl SessionToolExecutor {
         row.failed = outcome.is_err();
         let result = match outcome {
             Err(AgentToolError::Failed(_)) => "Failed".into(),
+            // The model's refusal identifies the exact cursor, hit or output.
+            Err(AgentToolError::Refused(_))
+                if tool == search::DESCRIPTION.name && call.arguments.contains_key("cursor") =>
+            {
+                "Couldn't continue the search".into()
+            }
+            Err(AgentToolError::Refused(_))
+                if tool == read::DESCRIPTION.name
+                    && ["cursor", "around", "output"]
+                        .iter()
+                        .any(|field| call.arguments.contains_key(*field)) =>
+            {
+                "Couldn't read this part of the session".into()
+            }
             // An answer's first line can itself be "Waiting". Only the actual wait
             // remains open for the separate wake-up event.
             Ok(_) if tool == ask::DESCRIPTION.name => return self.write_row(call, row).await,
@@ -155,6 +169,7 @@ pub(super) fn record_result(row: &mut SessionToolUpdatedPayload, result: &str) {
         row.body = Some(rest.to_owned());
     } else {
         row.result = Some(result.to_owned());
+        row.body = None;
     }
 }
 

@@ -39,7 +39,7 @@ use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
     index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
 };
-use crate::transcript::tool::{self, Display};
+use crate::transcript::tool::{self, Display, ToolText};
 
 mod pages;
 mod window;
@@ -508,7 +508,7 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                FROM session_events AS creation WHERE creation.session_id = event.session_id
                 AND creation.type = '{created}' AND {creation_readable}
                 AND json_valid(creation.payload) LIMIT 1) END,
-           {output_body}, CASE WHEN output.type = '{session_tool}' THEN output.payload END,
+           {output_body},
            {task_body}, task.type = '{failed}',
            json_extract(coalesce(task.payload, output.payload), '$.endCause'),
            task.content_payload IS NOT NULL OR output.content_payload IS NOT NULL
@@ -518,7 +518,8 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
            CASE WHEN event.type = '{tool_call}' AND json_valid(event.payload)
                 THEN {output}
                 WHEN event.type IN ({output_types}) AND json_valid(event.payload)
-                THEN CASE WHEN {printed} THEN event.rowid END END
+                THEN CASE WHEN json_extract(event.payload, '$.action.appToolFamily') = 'session'
+                          THEN NULL WHEN {printed} THEN event.rowid END END
  LEFT JOIN session_events AS task ON task.rowid =
            CASE WHEN output.type = '{session_tool}'
                 AND json_extract(output.payload, '$.taskAnswerStart') IS NOT NULL
@@ -647,16 +648,24 @@ fn whole_source_row_of(
     let session_last_activity_ms = optional_text_column(row, 6, |text| last_activity_ms(&text))?;
     let mut text = row_text_column(row, 2)?;
     let event_type: Option<String> = row.get(BODY_COLUMN + 5)?;
+    let mut session_call = None;
     let transcript_only = match event_type
         .as_deref()
         .and_then(SessionEventType::from_wire_name)
     {
-        None
-        | Some(
-            SessionEventType::UserMessageSent
-            | SessionEventType::AgentMessageSent
-            | SessionEventType::AgentToolCallInvoked,
-        ) => false,
+        None | Some(SessionEventType::UserMessageSent | SessionEventType::AgentMessageSent) => {
+            false
+        }
+        Some(SessionEventType::AgentToolCallInvoked) => {
+            match event_payload(&text)? {
+                ToolText::Session(call) => {
+                    text = call.heading();
+                    session_call = Some(call);
+                }
+                ToolText::Ordinary(heading) => text = heading,
+            }
+            false
+        }
         Some(
             SessionEventType::AgentThinkingUpdated
             | SessionEventType::AgentToolCallCompleted
@@ -701,7 +710,12 @@ fn whole_source_row_of(
             true
         }
     };
-    let body = StoredBodyPlace::read(row, BODY_COLUMN + 1)?;
+    // A session call's displayed input is complete. Its stored body is routing data.
+    let body = if session_call.is_none() {
+        StoredBodyPlace::read(row, BODY_COLUMN + 1)?
+    } else {
+        None
+    };
     if body.is_some() {
         text.push_str(row.get_ref(BODY_COLUMN)?.as_str()?);
     }
@@ -712,7 +726,7 @@ fn whole_source_row_of(
         text,
         body,
         output: if kind == IndexRowKind::Event {
-            pages::Output::read(row)?
+            pages::Output::read(row, session_call)?
         } else {
             None
         },

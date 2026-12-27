@@ -14,7 +14,7 @@ use sidekicks_contracts::session::peer::send::PeerReceipt;
 use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerFileWrite, SessionPeerList,
     SessionPeerListRequest, SessionPeerListResponse, SessionPeerRead, SessionPeerReadRequest,
-    SessionPeerReceipt, SessionPeerSend,
+    SessionPeerReadResponse, SessionPeerReceipt, SessionPeerSend,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
@@ -136,7 +136,17 @@ pub(crate) fn register(
         }))
     })?;
     peers.method::<SessionPeerRead>(builder, |call, request| {
-        Box::pin(async move { answer(call.executor.read_local(request).await) })
+        Box::pin(async move {
+            peer_result(
+                call.executor.read_local(request).await.map(|page| {
+                    SessionPeerReadResponse::Answer {
+                        words: page.words,
+                        display: page.display,
+                    }
+                }),
+                |words| SessionPeerReadResponse::Refused { words },
+            )
+        })
     })
 }
 
@@ -329,7 +339,7 @@ impl SessionToolExecutor {
         })
     }
 
-    async fn read_local(&self, request: SessionPeerReadRequest) -> ToolResult {
+    async fn read_local(&self, request: SessionPeerReadRequest) -> ToolResult<read::ReadPage> {
         let unavailable = || {
             AgentToolError::Refused("This conversation is unavailable. List sessions again.".into())
         };

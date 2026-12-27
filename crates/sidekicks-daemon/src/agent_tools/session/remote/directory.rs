@@ -14,12 +14,13 @@ use sidekicks_contracts::session::peer::list::SessionListState;
 use sidekicks_contracts::session::peer::read::SessionReadArguments;
 use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerList, SessionPeerListRequest, SessionPeerRead,
-    SessionPeerReadRequest,
+    SessionPeerReadRequest, SessionPeerReadResponse,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout_at;
 
+use super::super::read::ReadPage;
 use super::{
     AgentToolError, Endpoint, RemoteControl, RemoteGrant, SessionToolExecutor, ToolResult,
 };
@@ -377,16 +378,19 @@ impl Choice {
         self.owner.current()
     }
     /// Pin both the verified computer and the directory entry across the read.
-    pub(crate) async fn read(
+    pub(in crate::agent_tools::session) async fn read(
         &self,
         mut arguments: SessionReadArguments,
         standing: Option<&CallbackToolStanding>,
-    ) -> ToolResult {
+    ) -> ToolResult<ReadPage> {
         let target = self.session.target;
         arguments.session =
             SessionReference::new(target.session_id.to_string()).map_err(AgentToolError::failed)?;
-        self.answer::<SessionPeerRead>(&SessionPeerReadRequest { target, arguments }, standing)
-            .await
+        let request = SessionPeerReadRequest { target, arguments };
+        match self.query::<SessionPeerRead>(&request, standing).await? {
+            SessionPeerReadResponse::Answer { words, display } => Ok(ReadPage { words, display }),
+            SessionPeerReadResponse::Refused { words } => Err(AgentToolError::Refused(words)),
+        }
     }
 
     /// Use the current owner and caller standing for one answer.
@@ -395,15 +399,22 @@ impl Choice {
         request: &M::Params,
         standing: Option<&CallbackToolStanding>,
     ) -> ToolResult {
-        let result = tokio::select! {
-            biased;
-            () = until_lost(standing) =>
-                return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
-            result = self.owner.query::<M>(request) => result?,
-        };
-        match result {
+        match self.query::<M>(request, standing).await? {
             SessionPeerAnswer::Answer { words } => Ok(words),
             SessionPeerAnswer::Refused { words } => Err(AgentToolError::Refused(words)),
+        }
+    }
+
+    async fn query<M: Method + 'static>(
+        &self,
+        request: &M::Params,
+        standing: Option<&CallbackToolStanding>,
+    ) -> ToolResult<M::Result> {
+        tokio::select! {
+            biased;
+            () = until_lost(standing) =>
+                Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
+            result = self.owner.query::<M>(request) => result,
         }
     }
 }

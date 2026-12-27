@@ -79,13 +79,17 @@ export function sessionToolReading(
   }
   // A stop or failure can be the only ending of a waiting call. Preserve any actual reply.
   if (!ending || reading.failed || reading.reply) return reading;
-  return { ...reading, failed: ending.failed, result: toolResultLine(ending, output) };
+  return { ...reading, failed: ending.failed, result: toolResultLine(ending, undefined) };
 }
 
 /** An answer can begin or end with a blank line. Only an absent body omits the break. */
 export function sessionToolLines(reading: SessionToolReading, open = true): string[] {
   const { word, result, body, reply } = reading;
-  const answer = word === "SessionAsk" || word === "SessionWait" || reply !== undefined;
+  const answer =
+    word === "SessionAsk" ||
+    word === "SessionWait" ||
+    word === "SessionRead" ||
+    reply !== undefined;
   if (answer && body !== undefined) return open ? [result, body] : [result];
   const lines = result === "" ? [] : [result];
   if (open && body) lines.push(body);
@@ -158,7 +162,9 @@ function deliveryOf(
   const receiving = message.senderOrigin !== "hosted" || message.sourceSessionId !== row.sessionId;
   const name = receiving ? message.sourceName : message.targetName;
   const id = receiving ? message.sourceSessionId : message.targetSessionId;
-  const hosted = receiving ? message.senderOrigin === "hosted" : !message.isTerminalTarget;
+  const hosted = receiving
+    ? message.senderOrigin === "hosted"
+    : message.byPerson || !message.isTerminalTarget;
   const peer = peerLabels([{ name, sessionId: id, hosted }], directory)[0]!;
   const body = wordsOf(message.content, peer);
   const files = message.attachments;
@@ -225,13 +231,17 @@ function peerLabels(
     remember(title, entry.sessionId);
   }
   const labels = peers.map(({ name, sessionId, hosted }) => {
-    // A terminal address is not proof of a local session's identity.
-    const title = hosted ? (titles.get(sessionId) ?? name) : name;
+    // The daemon resolved terminal aliases and same-name peers together.
+    // A transport address cannot distinguish them from a local listing.
+    if (!hosted) return name;
+    const title = titles.get(sessionId) ?? name;
     remember(title, sessionId);
     return title;
   });
   return labels.map((title, index) =>
-    onlyId.get(title) === undefined ? `@${title} · ${peers[index]!.sessionId}` : `@${title}`,
+    peers[index]!.hosted && onlyId.get(title) === undefined
+      ? `@${title} · ${peers[index]!.sessionId}`
+      : `@${title}`,
   );
 }
 

@@ -694,11 +694,11 @@ pub(super) fn prompt_error(
     // the failure displayed below the session title.
     if let Some(row) = row.filter(|row| !row.failed) {
         row.failed = true;
-        row.result = Some("Session created".into());
-        row.body = Some(match &error {
-            AgentToolError::Denied(words) | AgentToolError::Refused(words) => words.clone(),
-            AgentToolError::Failed(_) => "Could not confirm the first message.".into(),
-        });
+        let reason = match &error {
+            AgentToolError::Denied(words) | AgentToolError::Refused(words) => words.as_str(),
+            AgentToolError::Failed(_) => "Couldn't confirm the first message",
+        };
+        super::transcript::record_result(row, &format!("Session created · {reason}"));
     }
     match error {
         AgentToolError::Denied(words) => AgentToolError::Denied(format!("{created}\n{words}")),

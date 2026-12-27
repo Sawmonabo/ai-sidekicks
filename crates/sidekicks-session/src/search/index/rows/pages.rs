@@ -6,7 +6,6 @@ use std::ops::ControlFlow;
 use rusqlite::{Row, named_params};
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
-use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_search::index::find_page_end;
 use sidekicks_std::terminal_text::{ShownText, TerminalTextReader};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
@@ -14,11 +13,12 @@ use sidekicks_store::events::content::codec::StoredBodyPlace;
 
 use super::{
     BODY_COLUMN, CONTINUATIONS_SQL, IndexRowReader, OUTPUT_COLUMN, PageReadError, SourceRow,
-    damage_of, event_payload,
+    damage_of,
 };
 use crate::search::index::columns::{source_rowid_of, sqlite_rowid};
+use crate::transcript::tool::{SessionText, answer_frame};
 
-const TASK_COLUMN: usize = OUTPUT_COLUMN + 4;
+const TASK_COLUMN: usize = OUTPUT_COLUMN + 3;
 
 /// Only printed output has terminal control sequences. A question's answer
 /// uses its recorded line break, or a slice of its handoff's stored output.
@@ -33,26 +33,17 @@ pub(super) enum Output {
 }
 
 impl Output {
-    pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Option<Self>> {
-        let Some(payload) = row.get::<_, Option<String>>(OUTPUT_COLUMN + 3)? else {
+    pub(super) fn read(
+        row: &Row<'_>,
+        session: Option<SessionText>,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(call) = session else {
             return Self::stored(row, None);
         };
-        let call: SessionToolUpdatedPayload = event_payload(&payload)?;
         if let Some(start) = call.task_answer_start {
-            return Self::stored(row, Some(start.get()));
+            return Self::stored(row, Some(start));
         }
-        let mut text = if call.failed {
-            String::from("Failed\n")
-        } else {
-            String::new()
-        };
-        if let Some(first) = call.result {
-            text.push_str(&first);
-        }
-        if let Some(body) = call.body {
-            text.push('\n');
-            text.push_str(&body);
-        }
+        let text = call.output();
         Ok((!text.is_empty()).then_some(Self::Answer(text)))
     }
 
@@ -154,17 +145,9 @@ impl IndexRowReader<'_> {
                 answer_start: Some(start),
                 ..
             } => {
-                // The recorded offset counts UTF-16 units. A name in the
-                // introduction can span frames and contain non-BMP characters.
                 let mut skip = *start;
-                body.stream_column(self.reader, TASK_COLUMN, |mut frame| {
-                    while skip > 0
-                        && let Some(first) = frame.chars().next()
-                    {
-                        skip = skip.saturating_sub(first.len_utf16() as u64);
-                        frame = &frame[first.len_utf8()..];
-                    }
-                    page.append(frame, &mut emit)
+                body.stream_column(self.reader, TASK_COLUMN, |frame| {
+                    page.append(answer_frame(frame, &mut skip), &mut emit)
                 })
                 .map_err(on_error)?
             }

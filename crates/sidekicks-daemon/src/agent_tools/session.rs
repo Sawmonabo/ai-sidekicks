@@ -97,9 +97,15 @@ impl SessionDirectoryListing {
     }
 
     fn sender_label(&self, call: &CallbackToolInvocation) -> String {
-        self.caller(call)
-            .map_or(UNTITLED_PROJECT_NAME, SessionDirectoryEntry::label)
-            .to_owned()
+        let Some(sender) = self.caller(call) else {
+            return UNTITLED_PROJECT_NAME.to_owned();
+        };
+        if call.terminal.is_some() {
+            self.labels(&remote::Reports::default())
+                .label(Selected::Local(sender).title())
+        } else {
+            sender.label().to_owned()
+        }
     }
 
     fn caller(&self, call: &CallbackToolInvocation) -> Option<&SessionDirectoryEntry> {

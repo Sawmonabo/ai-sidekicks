@@ -9,10 +9,10 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
+use sidekicks_agent::tools::session::PageCursor;
 use sidekicks_agent::tools::session::read::{
     LineRange, no_lines_in_range, no_matching_lines, output_not_found, position_unknown,
 };
-use sidekicks_agent::tools::session::{PageCursor, more_trailer};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
@@ -22,8 +22,8 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::{
-    READ_PAGE_MAX_BYTES, SessionReading, changed_files_text, is_patch_body, message_text_of,
-    page_cut,
+    READ_PAGE_MAX_BYTES, ReadPage, SessionReading, changed_files_text, is_patch_body,
+    message_text_of, page_cut,
 };
 use crate::agent_tools::AgentToolError;
 
@@ -155,7 +155,7 @@ impl SessionReading<'_> {
         lines: Option<LineRange>,
         search: Option<&str>,
         cursor: Option<&PageCursor>,
-    ) -> Result<String, AgentToolError> {
+    ) -> Result<ReadPage, AgentToolError> {
         let from = match cursor {
             None => LineCursor {
                 line: 1,
@@ -168,13 +168,33 @@ impl SessionReading<'_> {
             return self.read_changed_files(output, from.offset).await;
         }
         let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
+        let event;
+        let (kind, payload) = if let Some(row) = &self.terminal_output {
+            (row.kind.as_str(), &row.payload)
+        } else {
+            event = self
+                .read_session_event(output)
+                .await?
+                .ok_or_else(not_found)?;
+            (event.event_type.0.as_str(), &event.payload)
+        };
+        if is_patch_body(payload) {
+            return Err(not_found());
+        }
+        let inline = if let Some(row) = &self.terminal_output {
+            Some(row.body.as_deref().ok_or_else(not_found)?)
+        } else if kind == SessionEventType::UserMessageSent.as_str() {
+            Some(message_text_of(payload))
+        } else {
+            None
+        };
         let (first, last) = match lines {
             None => (1, u64::MAX),
             Some(LineRange::Span { first, last }) => (first.get(), last.get()),
             Some(LineRange::Last(count)) => {
                 // The range counts back from the end, so the lines are counted in a read before.
                 let line_count = self
-                    .count_output_lines(output)
+                    .count_output_lines(output, inline)
                     .await?
                     .ok_or_else(not_found)?;
                 (line_count.saturating_sub(count.get()) + 1, line_count)
@@ -221,27 +241,45 @@ impl SessionReading<'_> {
         };
         let mut body_lines = BodyLines::from_cursor(&from, selection);
         let read = self
-            .read_output_parts(output, from.offset, |part| body_lines.take(part, &mut each))
+            .read_output_parts(output, inline, from.offset, |part| {
+                body_lines.take(part, &mut each)
+            })
             .await?;
         match read.ok_or_else(not_found)? {
             ControlFlow::Continue(()) => body_lines.finish(&mut each),
             ControlFlow::Break(()) => {}
         }
-        if let Some(next) = goes_on_at {
-            pieces.push(more_trailer(&self.line_cursor(output, &next)));
-        }
         if pieces.is_empty() {
             return Ok(match search {
-                Some(_) => no_matching_lines(output),
-                None => no_lines_in_range(output),
+                Some(_) => ReadPage {
+                    words: no_matching_lines(output),
+                    display: "No matching lines".into(),
+                },
+                None => ReadPage {
+                    words: no_lines_in_range(output),
+                    display: "No lines in this range".into(),
+                },
             });
         }
-        Ok(pieces.join("\n"))
+        let text = pieces.join("\n");
+        let mut page = match goes_on_at {
+            Some(next) => ReadPage::with_cursor(text, &self.line_cursor(output, &next)),
+            None => ReadPage::plain(text),
+        };
+        if let Some(mut display) = self.visible_session_tool(output, kind, payload).await? {
+            display.truncate(display.floor_char_boundary(READ_PAGE_MAX_BYTES));
+            page.display = display;
+        }
+        Ok(page)
     }
 
     // How many lines an output holds, read part by part; `None` for an output the session holds
     // neither a body nor a message under.
-    async fn count_output_lines(&self, output: &str) -> Result<Option<u64>, AgentToolError> {
+    async fn count_output_lines(
+        &self,
+        output: &str,
+        inline: Option<&str>,
+    ) -> Result<Option<u64>, AgentToolError> {
         let from_start = LineCursor {
             line: 1,
             offset: 0,
@@ -249,7 +287,7 @@ impl SessionReading<'_> {
         };
         let mut lines = BodyLines::from_cursor(&from_start, LineSelection::EVERY_LINE);
         let read = self
-            .read_output_parts(output, 0, |part| {
+            .read_output_parts(output, inline, 0, |part| {
                 lines.take(part, &mut |_: BodyLine<'_>| true)
             })
             .await?;
@@ -263,7 +301,7 @@ impl SessionReading<'_> {
         &self,
         output: &str,
         offset: u64,
-    ) -> Result<String, AgentToolError> {
+    ) -> Result<ReadPage, AgentToolError> {
         let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
         let changed = if let Some(row) = &self.terminal_output {
             changed_files_text(row.kind.as_str(), &row.payload)?
@@ -286,7 +324,7 @@ impl SessionReading<'_> {
             })?;
         let room = READ_PAGE_MAX_BYTES - CHANGED_FILES_GOING_ON.len();
         if rest.len() <= room {
-            return Ok(format!("{CHANGED_FILES_GOING_ON}{rest}"));
+            return Ok(ReadPage::plain(format!("{CHANGED_FILES_GOING_ON}{rest}")));
         }
         let shown = rest.floor_char_boundary(room);
         let next = LineCursor {
@@ -294,10 +332,9 @@ impl SessionReading<'_> {
             offset: offset + byte_count(shown),
             place: LinePlace::ChangedFiles,
         };
-        Ok(format!(
-            "{CHANGED_FILES_GOING_ON}{}\n{}",
-            &rest[..shown],
-            more_trailer(&self.line_cursor(output, &next))
+        Ok(ReadPage::with_cursor(
+            format!("{CHANGED_FILES_GOING_ON}{}", &rest[..shown]),
+            &self.line_cursor(output, &next),
         ))
     }
 
@@ -307,27 +344,12 @@ impl SessionReading<'_> {
     async fn read_output_parts(
         &self,
         output: &str,
+        inline: Option<&str>,
         offset: u64,
         mut each: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Option<ControlFlow<()>>, AgentToolError> {
-        let stored;
-        let text = if let Some(row) = &self.terminal_output {
-            let Some(body) = row.body.as_deref().filter(|_| !is_patch_body(&row.payload)) else {
-                return Ok(None);
-            };
-            body
-        } else {
-            let Some(event) = self.read_session_event(output).await? else {
-                return Ok(None);
-            };
-            if is_patch_body(&event.payload) {
-                return Ok(None);
-            }
-            if event.event_type.0.as_str() != SessionEventType::UserMessageSent.as_str() {
-                return self.read_body_parts(output, offset, each).await;
-            }
-            stored = event;
-            message_text_of(&stored.payload)
+        let Some(text) = inline else {
+            return self.read_body_parts(output, offset, each).await;
         };
         let part = usize::try_from(offset)
             .ok()

@@ -228,7 +228,9 @@ impl SessionToolExecutor {
             source: MessageSource::peer(call.session_id, call.terminal.is_some()),
             target_session_id,
             sender_name: listing.sender_label(call),
-            target_name: target.label().to_owned(),
+            // A terminal route can alias a hosted record or be a distinct session.
+            // Only this selection knows which id, if any, disambiguates the title.
+            target_name: prompt.recipient.clone(),
             selected_conversation: target.reference(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
             terminal_receiver: target.terminal_receiver(),
@@ -267,6 +269,7 @@ impl SessionToolExecutor {
             .as_mut()
             .and_then(|waiting| waiting.ticket.registration.take());
         let terminal = call.terminal.clone();
+        let name = target.label().to_owned();
         // Keep the ticket with the handoff. Even a terminal caller abandoned during
         // delivery can only retire its wait after the receipt has settled.
         let (answer, ticket) = super::settle_action(call, move |cancel| async move {
@@ -277,7 +280,7 @@ impl SessionToolExecutor {
                 wait,
             };
             let answer = messages
-                .send(send, Some(&sender))
+                .send(send, Some((&sender, name)))
                 .await
                 .map_err(send_error)?;
             Ok((answer, ticket))

@@ -321,9 +321,14 @@ impl SessionMessageService {
     pub(crate) async fn send(
         &self,
         send: SessionMessageSend,
-        sender: Option<&ToolSender>,
+        tool: Option<(&ToolSender, String)>,
     ) -> Result<SessionSendAnswer, SessionSendError> {
         let context = send.context;
+        // The protocol prints the address itself, separately from the display label.
+        let (sender, name) = match tool {
+            Some((sender, name)) => (Some(sender), name),
+            None => (None, context.target_name.clone()),
+        };
         let target_id = context.target_session_id;
         let mut attachments = send.files;
         if let Some(path) = first_unreadable(&attachments).await {
@@ -390,7 +395,6 @@ impl SessionMessageService {
         require_sender(sender)?;
         let message_id = send.message_id;
         let id = target_id.to_string();
-        let name = context.target_name.clone();
         let kind = SessionMessageKind::Message {
             body: send.body,
             sender_level: send.sender_level,

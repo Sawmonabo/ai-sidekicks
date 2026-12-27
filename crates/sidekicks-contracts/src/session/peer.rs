@@ -107,6 +107,25 @@ pub struct SessionPeerReadRequest {
     pub arguments: read::SessionReadArguments,
 }
 
+/// A read keeps addresses and continuation tokens out of the visible transcript.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum SessionPeerReadResponse {
+    /// Two views of the same page, cut at the same source position.
+    Answer {
+        /// The full model reply, including its continuation.
+        words: String,
+        /// The visible lines for the transcript and copy.
+        display: String,
+    },
+    /// A domain refusal.
+    Refused {
+        /// The explanation for the caller.
+        words: String,
+    },
+}
+
 /// Words for the calling model. Internal faults do not cross this boundary.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -138,7 +157,7 @@ methods! {
         SessionPeerRead = query "session.peer.read" {
             mutating: false,
             params: SessionPeerReadRequest,
-            result: SessionPeerAnswer,
+            result: SessionPeerReadResponse,
             refusals: [MachinePermissionDenied],
         },
         /// Ask a read-only copy on the computer owning the selected session.
@@ -256,6 +275,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionPeerListRequest>(),
         Definition::read::<SessionPeerListResponse>(),
         Definition::read::<SessionPeerReadRequest>(),
+        Definition::read::<SessionPeerReadResponse>(),
         Definition::read::<SessionPeerAnswer>(),
         Definition::read::<send::PeerRoute>(),
         Definition::read::<send::PeerMessage>(),

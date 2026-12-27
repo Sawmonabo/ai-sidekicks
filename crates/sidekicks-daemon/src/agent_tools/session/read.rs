@@ -25,6 +25,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 pub(super) use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
 use sidekicks_provider::driver::import::terminal::TerminalRow;
 use sidekicks_session::service::SessionService;
+use sidekicks_session::transcript::tool::session_text;
 use sidekicks_session::transcript::window::TranscriptReadError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::SESSION_EVENTS_TABLE;
@@ -48,7 +49,32 @@ struct SessionReading<'read> {
     cursor_key: &'read LineCursorKey,
     session_id: SessionId,
     name: String,
+    terminal: bool,
     terminal_output: Option<TerminalRow>,
+}
+
+/// One bounded read. Only the model receives tool addresses and pagination instructions.
+pub(super) struct ReadPage {
+    /// Original reply with addresses and the cursor for the next page.
+    pub(super) words: String,
+    /// Visible transcript text from the same source rows.
+    pub(super) display: String,
+}
+
+impl ReadPage {
+    fn plain(text: String) -> Self {
+        Self {
+            display: text.clone(),
+            words: text,
+        }
+    }
+
+    fn with_cursor(display: String, cursor: &str) -> Self {
+        Self {
+            words: format!("{display}\n{}", more_trailer(cursor)),
+            display,
+        }
+    }
 }
 
 // Which rows a read shows: the answers alone, or the messages and what `include` names.
@@ -67,6 +93,7 @@ struct Window {
 // One row's text, and the part of it a read by the row's id serves on past a page's cut.
 struct RowPiece {
     text: String,
+    display: Option<String>,
     served: Option<ServedPart>,
 }
 
@@ -119,7 +146,7 @@ pub(in crate::agent_tools) async fn read_session(
     cursor_key: &LineCursorKey,
     caller: &SessionId,
     peers: super::remote::Reports,
-    activity: Option<ReadCall<'_>>,
+    mut activity: Option<ReadCall<'_>>,
     arguments: SessionReadArguments,
 ) -> Result<String, AgentToolError> {
     let listing = directory
@@ -134,12 +161,12 @@ pub(in crate::agent_tools) async fn read_session(
             format!("{name} is this session. Choose another session to read.")
         }),
     )?;
-    let standing = if let Some(activity) = activity {
+    let standing = if let Some(activity) = &mut activity {
         activity
             .executor
             .address_row(
                 activity.call,
-                activity.row,
+                activity.row.as_deref_mut(),
                 listing.labels(&peers).label(selected.title()),
             )
             .await?;
@@ -147,12 +174,18 @@ pub(in crate::agent_tools) async fn read_session(
     } else {
         None
     };
-    match selected {
+    let result = match selected {
         super::Selected::Peer(choice) => choice.read(arguments, standing).await,
         super::Selected::Local(target) => {
             read_selected(directory, sessions, cursor_key, target, arguments).await
         }
+    };
+    if let Ok(page) = &result
+        && let Some(row) = activity.and_then(|activity| activity.row)
+    {
+        super::transcript::record_result(row, &page.display);
     }
+    result.map(|page| page.words)
 }
 
 /// Read only the conversation resolved on its owning machine.
@@ -162,7 +195,7 @@ pub(super) async fn read_selected(
     cursor_key: &LineCursorKey,
     target: &super::SessionDirectoryEntry,
     arguments: SessionReadArguments,
-) -> Result<String, AgentToolError> {
+) -> Result<ReadPage, AgentToolError> {
     let name = target.label().to_owned();
     let include = arguments
         .include
@@ -191,6 +224,7 @@ pub(super) async fn read_selected(
         cursor_key,
         session_id,
         name,
+        terminal,
         terminal_output: None,
     };
     if terminal {
@@ -234,7 +268,7 @@ pub(super) async fn read_selected(
         (reading.read_latest_turns(turns).await?, None)
     };
     if rows.is_empty() {
-        return Ok(nothing_yet(&reading.name));
+        return Ok(ReadPage::plain(nothing_yet(&reading.name)));
     }
     reading
         .render(
@@ -364,43 +398,109 @@ impl SessionReading<'_> {
         rows: impl IntoIterator<Item = (Option<RowParts<'row>>, String)>,
         shown: &ShownRows,
         continues_after: Option<String>,
-    ) -> Result<String, AgentToolError> {
+    ) -> Result<ReadPage, AgentToolError> {
         let mut pieces: Vec<String> = Vec::new();
+        let mut display = String::new();
         let mut length = 0;
         let mut taken: Option<String> = None;
+        let mut next = continues_after;
         for (parts, cursor) in rows {
             let Some(parts) = parts else {
                 taken = Some(cursor);
                 continue;
             };
-            if let Some(piece) = self.piece_of(&parts, shown).await? {
+            if let Some(mut piece) = self.piece_of(&parts, shown).await? {
                 if !pieces.is_empty() && length + piece.text.len() > READ_PAGE_MAX_BYTES {
-                    let cursor = taken.as_deref().unwrap_or_default();
-                    pieces.push(more_trailer(cursor));
-                    return Ok(pieces.join("\n"));
+                    next = taken;
+                    break;
                 }
                 length += piece.text.len();
+                let mut rest = None;
                 if piece.text.len() > READ_PAGE_MAX_BYTES {
-                    // A row no page holds goes on under its own id from where the page cut it.
                     let cut = page_cut(&piece.text, READ_PAGE_MAX_BYTES);
-                    let rest = self.rest_of_cut_row(parts.id, &piece, cut);
-                    let mut text = piece.text;
-                    text.truncate(cut);
-                    pieces.push(text);
-                    pieces.extend(rest);
-                } else {
-                    pieces.push(piece.text);
+                    rest = self.rest_of_cut_row(parts.id, &piece, cut);
+                    piece.text.truncate(cut);
                 }
+                // The protocol page alone determines which rows and bytes were read.
+                // A nested display can be longer than its protocol reply.
+                if display.len() < READ_PAGE_MAX_BYTES {
+                    let session_tool = self
+                        .visible_session_tool(parts.id, parts.event_type, parts.payload)
+                        .await?;
+                    let visible = session_tool
+                        .as_ref()
+                        .or(piece.display.as_ref())
+                        .unwrap_or(&piece.text);
+                    if !display.is_empty() {
+                        display.push('\n');
+                    }
+                    let room = READ_PAGE_MAX_BYTES - display.len();
+                    display.push_str(&visible[..visible.floor_char_boundary(room)]);
+                }
+                pieces.push(piece.text);
+                pieces.extend(rest);
             }
             taken = Some(cursor);
         }
-        if let Some(cursor) = continues_after {
+        if let Some(cursor) = next {
             pieces.push(more_trailer(cursor.as_str()));
         }
         if pieces.is_empty() {
-            return Ok(nothing_yet(&self.name));
+            return Ok(ReadPage::plain(nothing_yet(&self.name)));
         }
-        Ok(pieces.join("\n"))
+        Ok(ReadPage {
+            words: pieces.join("\n"),
+            display,
+        })
+    }
+
+    // Resolve by the stored opening, even when a read starts at the result or a
+    // later handoff supplied the verified session family. Never inspect user text.
+    async fn visible_session_tool(
+        &self,
+        id: &str,
+        kind: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Option<String>, AgentToolError> {
+        if !matches!(
+            SessionEventType::from_wire_name(kind),
+            Some(
+                SessionEventType::AgentToolCallInvoked
+                    | SessionEventType::AgentToolCallCompleted
+                    | SessionEventType::AgentToolCallFailed
+            )
+        ) {
+            return Ok(None);
+        }
+        if !self.terminal {
+            let session = self.session_id;
+            let bound =
+                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+            let id = id.to_owned();
+            let call = self
+                .directory
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    session_text(reader, session, &id, bound, READ_PAGE_MAX_BYTES)
+                        .map_err(AgentToolError::from)
+                })
+                .await?;
+            if call.is_some() {
+                return Ok(call);
+            }
+        }
+        let family = payload
+            .get("action")
+            .and_then(|action| action.get("appToolFamily"));
+        Ok(
+            (family.and_then(Value::as_str) == Some("session")).then(|| {
+                payload
+                    .get("toolWord")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool")
+                    .to_owned()
+            }),
+        )
     }
 
     // The line that ends `piece`, the row `output`'s text cut at its byte `cut`: the id and the
@@ -462,6 +562,7 @@ impl SessionReading<'_> {
         // A text that opens with `label`, its rest served by its lines.
         let lines_after = |label: &str, rest: &str| RowPiece {
             text: format!("{label}{rest}"),
+            display: None,
             served: Some(ServedPart {
                 start: label.len(),
                 text: ServedText::Lines,
@@ -491,6 +592,7 @@ impl SessionReading<'_> {
                 RowContent::Available(body) => lines_after(&format!("tool {tool}: "), body),
                 RowContent::Large(_) | RowContent::Unavailable => RowPiece {
                     text: format!("tool {tool}"),
+                    display: None,
                     served: None,
                 },
             };
@@ -501,25 +603,31 @@ impl SessionReading<'_> {
         if !is_tool_end {
             return Ok(None);
         }
-        let mut text = if includes(Include::Outputs) && !is_patch_body(parts.payload) {
-            match parts.content {
+        // The output address and continuation instructions are for the model only.
+        let (mut text, mut display) = if includes(Include::Outputs) && !is_patch_body(parts.payload)
+        {
+            let id = parts.id;
+            let (text, display) = match parts.content {
                 RowContent::Available(body) => {
-                    format!("output {}: {}", parts.id, body)
+                    (format!("output {id}: {body}"), format!("output: {body}"))
                 }
-                RowContent::Large(content_length) => format!(
-                    "output {}: {} bytes, read it with output \"{}\"",
-                    parts.id, content_length, parts.id
+                RowContent::Large(bytes) => (
+                    format!("output {id}: {bytes} bytes, read it with output \"{id}\""),
+                    format!("output: {bytes} bytes"),
                 ),
-                RowContent::Unavailable => format!("output {}", parts.id),
-            }
+                RowContent::Unavailable => (format!("output {id}"), "Output unavailable".into()),
+            };
+            (text, Some(display))
         } else {
-            String::new()
+            (String::new(), None)
         };
         let mut served = None;
         if includes(Include::Changes)
             && let Some(changed) = changed_files_text(event_type, parts.payload)?
         {
-            if !text.is_empty() {
+            if let Some(visible) = &mut display {
+                visible.push_str("\nchanged: ");
+                visible.push_str(&changed);
                 text.push('\n');
             }
             text.push_str("changed: ");
@@ -529,7 +637,11 @@ impl SessionReading<'_> {
             });
             text.push_str(&changed);
         }
-        Ok((!text.is_empty()).then_some(RowPiece { text, served }))
+        Ok((!text.is_empty()).then_some(RowPiece {
+            text,
+            display,
+            served,
+        }))
     }
 
     // A row's body as far as a page shows it: the one its row carries, or a large one read part

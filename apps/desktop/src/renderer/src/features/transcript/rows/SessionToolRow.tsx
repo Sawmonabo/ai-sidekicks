@@ -40,7 +40,11 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const reading = sessionToolReading(row, directory, clockLocale);
   const { word, subject, result, body = "", failed, files, reply } = reading;
   const webhook = message?.content?.kind === "webhook" ? message.content : undefined;
-  const inlineMessage = !webhook && message !== undefined && message.content?.kind !== "wakeUp";
+  const inlineMessage =
+    !webhook &&
+    message !== undefined &&
+    message.content?.kind !== "wakeUp" &&
+    !(word === "SessionStart" && failed);
   const { subjectLine, clipped } = useClippedSubject(subject, inlineMessage);
   const fullRequest = reply && (clipped || reply.request.includes("\n")) ? reply.request : "";
   const fullReads = useContext(FullBodyReadsContext);
@@ -84,7 +88,8 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
     if (webhook) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
     if (reply)
       return { text: [reply.firstLine, ...(reading.body === undefined ? [] : [body])].join("\n") };
-    if (answer) return { text: [...sessionToolLines(reading), ...files].join("\n") };
+    if (answer || word === "SessionRead")
+      return { text: [...sessionToolLines(reading), ...files].join("\n") };
     return {
       text: [failed || resultWithBody ? result : "", body, ...files].filter(Boolean).join("\n"),
     };

@@ -1,10 +1,18 @@
 //! Display facts paired with a tool opening. The original identifier and action in the log
 //! remain untouched. A later use of the same call id starts another call.
 
+use std::ops::ControlFlow;
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, OptionalExtension, named_params};
+use serde::Deserialize;
 use sidekicks_contracts::event::envelope::SOURCE_EPOCH_PAYLOAD_KEY;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
 use sidekicks_store::database::sql_list::sql_list_of;
+use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
+use sidekicks_store::events::content::codec::{StoredBodyPlace, stored_body_place_sql};
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
@@ -26,14 +34,40 @@ const LABEL_INDEX: &str = "idx_tool_display";
 /// What a caller needs from one call, including facts the driver could only supply later.
 #[derive(Clone, Copy)]
 pub(crate) enum Display {
-    /// The visible label and original name for inspection, before the literal arguments.
+    /// The displayed session call or a label followed by the ordinary tool's arguments.
     Search,
-    /// The printed result or SessionAsk delivery on this opening, for transcript Find alone.
+    /// Printed output or the delivery identifying a background answer, for Find alone.
     Output,
     /// A background answer from the exact task that took this opening.
     Answer,
     /// A child's latest action, or a lead's action frozen at the interruption.
     Activity,
+}
+
+/// A verified session call replaces both protocol arguments and protocol output.
+/// Before approval or for an imported call only its display word may be available.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ToolText {
+    /// The resolved session heading and its visible output.
+    Session(SessionText),
+    /// An ordinary heading still needs the provider arguments.
+    Ordinary(String),
+}
+
+/// Presentation fields from the call update, excluding addresses and event linkage.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionText {
+    word: String,
+    #[serde(default)]
+    subject: String,
+    result: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    failed: bool,
+    /// The deferred reply is held separately in the task's output.
+    pub(crate) task_answer_start: Option<u64>,
 }
 
 /// Results without an opening have a row of their own, visible only inside the session.
@@ -223,12 +257,46 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
                                 json_extract(moved.payload, '$.mcpServerLabel'),
                                 json_extract(first_call.payload, '$.mcpServerLabel')) END";
     let label = format!("{word} || coalesce(' · ' || ({server}), '')");
+    let session_tool = "delivery.rowid IS NOT NULL OR coalesce(
+        json_extract(result.payload, '$.action.appToolFamily'),
+        json_extract(moved.payload, '$.action.appToolFamily'),
+        json_extract(first_call.payload, '$.action.appToolFamily')) = 'session'";
+    let mut message_join = String::new();
     let text = match display {
-        Display::Search => format!(
-            "{label} || coalesce(' ' || json_extract(result.payload, '$.action.notebookCellId'), '')
-             || CASE WHEN {word} = json_extract(first_call.payload, '$.toolName') THEN ''
-                     ELSE ' ' || json_extract(first_call.payload, '$.toolName') END"
-        ),
+        Display::Search => {
+            // Settling a wait replaces the call's subject. Keep the message from
+            // its own delivery, even when the provider later reuses the call id.
+            let message = latest(
+                &format!(
+                    "update_row.type = '{SESSION}'
+                     AND json_extract(update_row.payload, '$.content.kind') = 'message'
+                     AND json_extract(update_row.payload, '$.sourceSessionId')
+                         = first_call.session_id
+                     AND (delivery.correlation_id IS NULL
+                          OR delivery.correlation_id = update_row.correlation_id)"
+                ),
+                before,
+            );
+            message_join = format!(
+                "LEFT JOIN session_events AS sent ON sent.rowid =
+                 CASE WHEN json_extract(delivery.payload, '$.word')
+                           IN ('SessionSend', 'SessionStart')
+                      THEN {message} END"
+            );
+            format!(
+                "CASE WHEN sent.rowid IS NOT NULL THEN
+                     json_set(delivery.payload, '$.subject',
+                       '@' || json_extract(sent.payload, '$.targetName') ||
+                       coalesce(' · ' ||
+                         nullif(json_extract(sent.payload, '$.content.body'), ''), ''))
+                  WHEN {session_tool} THEN coalesce(delivery.payload, json_object('word', {word}))
+                  ELSE json_quote({label}
+                    || coalesce(' ' || json_extract(result.payload, '$.action.notebookCellId'), '')
+                    || CASE WHEN {word} = json_extract(first_call.payload, '$.toolName') THEN ''
+                            ELSE coalesce(' ' || json_extract(first_call.payload, '$.toolName'), '')
+                       END) END"
+            )
+        }
         Display::Output => {
             let printed = printed_output_sql("result");
             // A command's own full output takes precedence over the provider's shortened
@@ -239,8 +307,7 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
             );
             format!(
                 "CASE
-               WHEN json_extract(delivery.payload, '$.word') = 'SessionAsk' THEN delivery.rowid
-               WHEN delivery.rowid IS NOT NULL THEN NULL
+               WHEN {session_tool} THEN delivery.rowid
                ELSE coalesce(
                  CASE WHEN coalesce(json_array_length(result.payload,
                                '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) = 0
@@ -271,6 +338,121 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
             LEFT JOIN session_events AS moved ON moved.rowid = {background}
             LEFT JOIN session_events AS result ON result.rowid = {result}
             LEFT JOIN session_events AS delivery ON delivery.rowid = {session}
+            {message_join}
            WHERE first_call.rowid = {opening}.rowid)"
     )
+}
+
+impl SessionText {
+    /// The displayed tool word and the resolved subject, including any message.
+    pub(crate) fn heading(&self) -> String {
+        if self.subject.is_empty() {
+            self.word.clone()
+        } else {
+            format!("{} {}", self.word, self.subject)
+        }
+    }
+
+    /// Visible result and expanded body, preserving blank lines in the answer.
+    pub(crate) fn output(self) -> String {
+        let mut text = if self.failed {
+            String::from("Failed\n")
+        } else {
+            String::new()
+        };
+        if let Some(first) = self.result {
+            text.push_str(&first);
+        }
+        if let Some(body) = self.body {
+            text.push('\n');
+            text.push_str(&body);
+        }
+        text
+    }
+}
+
+/// Skip the provider introduction across compressed frames. The recorded length
+/// counts UTF-16 code units, including both halves of a non-BMP character.
+pub(crate) fn answer_frame<'a>(mut frame: &'a str, skip: &mut u64) -> &'a str {
+    while *skip > 0
+        && let Some(first) = frame.chars().next()
+    {
+        *skip = skip.saturating_sub(first.len_utf16() as u64);
+        frame = &frame[first.len_utf8()..];
+    }
+    frame
+}
+
+/// Resolve a nested invocation or completion through the same opening used by search.
+/// A background reply must belong to this exact task. Decode at most one read page.
+/// Fails if the readable display data cannot be retrieved or decoded.
+pub fn session_text(
+    reader: &Connection,
+    session: SessionId,
+    event_id: &str,
+    read_bound: i64,
+    limit: usize,
+) -> rusqlite::Result<Option<String>> {
+    static READ: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT {display}, event.type, {body} FROM session_events AS event
+               JOIN session_events AS invocation ON invocation.rowid =
+                 CASE WHEN event.type = '{OPENING}' THEN event.rowid ELSE {opening} END
+               LEFT JOIN session_events AS answer ON answer.rowid = event.rowid
+                 AND CASE WHEN json_extract(event.payload, '$.taskId') IS NOT NULL
+                       AND event.content_payload IS NOT NULL THEN event.rowid = {answer} END
+              WHERE event.session_id = @session AND event.id = @id AND {readable}
+                AND event.type IN ('{OPENING}', '{COMPLETED}', '{FAILED}')",
+            display = display_sql("invocation", Display::Search, "@read_bound"),
+            opening = opening_sql("event"),
+            answer = display_sql("invocation", Display::Answer, "@read_bound"),
+            body = stored_body_place_sql("answer"),
+            readable = readable_event_sql("event"),
+        )
+    });
+    let text = reader
+        .prepare_cached(&READ)?
+        .query_row(
+            named_params! {
+                "@session": session.text().as_str(),
+                "@id": event_id,
+                "@read_bound": read_bound,
+            },
+            |row| {
+                let label = text_column(row, 0, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })?;
+                let ToolText::Session(call) = label else {
+                    return Ok(None);
+                };
+                let kind: String = row.get(1)?;
+                if kind == OPENING {
+                    return Ok(Some(call.heading()));
+                }
+                if let Some(start) = call.task_answer_start
+                    && let Some(body) = StoredBodyPlace::read(row, 2)?
+                {
+                    let mut skip = if kind == FAILED { 0 } else { start };
+                    let mut reply = String::new();
+                    let _ = body.stream_column(reader, 2, |frame| {
+                        let answer = answer_frame(frame, &mut skip);
+                        let room = limit - reply.len();
+                        reply.push_str(&answer[..answer.floor_char_boundary(room)]);
+                        if answer.len() >= room {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })?;
+                    return Ok(Some(reply));
+                }
+                Ok(Some(if call.result.is_none() && call.body.is_none() {
+                    call.heading()
+                } else {
+                    call.output()
+                }))
+            },
+        )
+        .optional()?;
+    Ok(text.flatten())
 }
