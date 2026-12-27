@@ -1,6 +1,6 @@
 //! A single service reading includes the verified head for any subsequent change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::device::{
     ControlPlaneSubscribe, ControlPlaneSubscribeRequest, DeviceListHeldReason, DeviceListReading,
@@ -12,6 +12,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 
 use super::{CommandClient, CommandFailure, on_off, one_line};
 use crate::local::LocalClock;
+
+const DISPLACED: &str = "This computer is connected somewhere else too, so other devices cannot reach it. \
+     Run sidekicks relay reconnect to connect here.";
 
 /// Consume the first complete reading. The service owns both its ongoing account
 /// subscription and the one-shot read when Remote Control is off.
@@ -25,8 +28,13 @@ pub(super) async fn read(client: &CommandClient<'_>) -> anyhow::Result<DeviceLis
         .next(&mut feed)
         .await?
         .ok_or(CommandFailure::DeviceListUnavailable)?;
-    if let DeviceListReading::Unread { reason, .. } = &reading {
-        return Err(unread(*reason).into());
+    if let DeviceListReading::Unread { reason, displaced } = &reading {
+        let error = anyhow::Error::new(unread(*reason));
+        return Err(if *displaced && !client.json {
+            error.context(DISPLACED)
+        } else {
+            error
+        });
     }
     Ok(reading)
 }
@@ -43,13 +51,25 @@ pub(super) fn unread(reason: DeviceListUnreadReason) -> CommandFailure {
 /// label as an identifier when resolving pending revocations or their source.
 pub(super) fn describe(reading: &DeviceListReading, here: &str) -> anyhow::Result<String> {
     let clock = LocalClock::read()?;
-    let (list, as_of) = match reading {
-        DeviceListReading::Live { list, .. } => (list, None),
-        DeviceListReading::Held { list, as_of, .. } => (list, Some(as_of)),
+    let (list, as_of, replacements, displaced) = match reading {
+        DeviceListReading::Live {
+            list,
+            key_replacements,
+            displaced,
+        } => (list, None, key_replacements, *displaced),
+        DeviceListReading::Held {
+            list,
+            as_of,
+            key_replacements,
+            displaced,
+            ..
+        } => (list, Some(as_of), key_replacements, *displaced),
         DeviceListReading::Unread { reason, .. } => return Err(unread(*reason).into()),
     };
     let mut lines = Vec::new();
-    if let DeviceListReading::Held {
+    if displaced {
+        lines.push(DISPLACED.to_owned());
+    } else if let DeviceListReading::Held {
         reason: DeviceListHeldReason::Unreachable,
         as_of,
         ..
@@ -81,6 +101,10 @@ pub(super) fn describe(reading: &DeviceListReading, here: &str) -> anyhow::Resul
     };
     lines.push("Computers".to_owned());
     let mut computers = HashMap::new();
+    let replaced = replacements
+        .iter()
+        .map(|change| change.machine_id.as_str())
+        .collect::<HashSet<_>>();
     for row in &list.machines {
         let id = row.machine_id.as_str();
         let name = one_line(row.name.as_str());
@@ -96,6 +120,11 @@ pub(super) fn describe(reading: &DeviceListReading, here: &str) -> anyhow::Resul
             presence(row.reachable, true, row.last_seen_at.as_ref()),
             on_off(row.remote_control)
         ));
+        if replaced.contains(id) {
+            lines.push(format!(
+                "  The key for {name} changed. The old key no longer works."
+            ));
+        }
         computers.insert(id, name);
     }
     if list.machines.is_empty() {
