@@ -612,12 +612,9 @@ impl PermissionCheck {
         Ok(ToolCallVerdict::CardRaised(card))
     }
 
-    // The daemon's card of the same run, action and call a call made again after its wait was let
-    // go returns to, found by its tool call or else its input: a pending one no one waits on, whose
-    // settlement the call then waits for, or an answered one whose orphaned answer it claims and
-    // settles by. A card answered or canceled between the arm and the read, its answer not kept for
-    // this call, leaves the call to the wait the answer settled, or, canceled, to a card of its
-    // own; `None` where no card is left to return to.
+    // The pending list can predate a resolution. Arm under the settlement lock and read
+    // back before returning a wait, since cancellation can also arrive during reattachment.
+    // A stored decision reaches only the callback that claimed it in the database.
     async fn return_to_daemon_card(
         &self,
         ask: &DaemonCardAsk,
@@ -649,6 +646,7 @@ impl PermissionCheck {
             .await?;
         for card in pending.into_iter().filter(is_same_action) {
             let approval_request_id = card.approval_request_id;
+            let _settling = approvals.settlements.acquire(approval_request_id).await;
             let key = RaisedCardKey {
                 run_id: Some(run_id),
                 approval_request_id,
@@ -678,28 +676,26 @@ impl PermissionCheck {
                 }
                 Err(WaitInUse::Armed | WaitInUse::Settling) => continue,
             };
-            let read_back = approvals.read_request(approval_request_id).await?;
-            let is_canceled = read_back
-                .as_ref()
-                .is_none_or(|card| card.state == ApprovalState::Canceled);
-            if !is_canceled {
-                if let Some(resolution) = read_back.and_then(|card| card.resolution)
-                    && approvals
-                        .orphaned_answers()
-                        .claim_call(approval_request_id)
-                        .await?
-                {
-                    return Ok(Some(ToolCallVerdict::Settled(decided_outcome(
-                        resolution.decision,
-                        resolution.decline_reason,
-                    ))));
-                }
+            let Some(current) = approvals.read_request(approval_request_id).await? else {
+                continue;
+            };
+            if current.state == ApprovalState::Pending {
                 return Ok(Some(ToolCallVerdict::CardRaised(RaisedCard {
                     approval_request_id,
                     settled,
                 })));
             }
-            break;
+            if let Some(resolution) = current.resolution
+                && approvals
+                    .orphaned_answers()
+                    .claim_call(approval_request_id)
+                    .await?
+            {
+                return Ok(Some(ToolCallVerdict::Settled(decided_outcome(
+                    resolution.decision,
+                    resolution.decline_reason,
+                ))));
+            }
         }
         let Some(input_digest) = ask.input_digest.clone() else {
             return Ok(None);
@@ -709,10 +705,16 @@ impl PermissionCheck {
             .read_call_requests(run_id, input_digest)
             .await?
         {
-            if is_same_call(&card)
-                && orphaned_answers
-                    .claim_call(card.approval_request_id)
-                    .await?
+            if !is_same_call(&card) {
+                continue;
+            }
+            let _settling = approvals
+                .settlements
+                .acquire(card.approval_request_id)
+                .await;
+            if orphaned_answers
+                .claim_call(card.approval_request_id)
+                .await?
             {
                 let resolution = card
                     .resolution

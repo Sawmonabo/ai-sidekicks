@@ -262,7 +262,10 @@ impl PermissionAsks {
             if !same_action && (call_id.is_none() || card.tool_call_id != call_id) {
                 continue;
             }
-            let _settling = self.settlements.acquire(card.approval_request_id).await;
+            let _settling = approvals
+                .settlements
+                .acquire(card.approval_request_id)
+                .await;
             if !approvals
                 .read_request(card.approval_request_id)
                 .await?
@@ -302,7 +305,10 @@ impl PermissionAsks {
             if !matches_action(&card, ask) {
                 continue;
             }
-            let _settling = self.settlements.acquire(card.approval_request_id).await;
+            let _settling = approvals
+                .settlements
+                .acquire(card.approval_request_id)
+                .await;
             if !self.can_attach(key, admission, id)
                 || !orphans.claim_call(card.approval_request_id).await?
             {

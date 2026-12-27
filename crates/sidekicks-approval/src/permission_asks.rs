@@ -59,7 +59,6 @@ use sidekicks_provider::port::permission_ask::{
 };
 use sidekicks_session::run::read::{RunProvider, read_run_provider};
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -229,7 +228,6 @@ pub struct PermissionAsks {
     /// The approval and rule stores shared with server removal.
     pub(crate) deps: PermissionAsksDeps,
     held: Mutex<HeldAsks>,
-    settlements: KeyedLock<ApprovalRequestId>,
 }
 
 impl PermissionAsks {
@@ -238,7 +236,6 @@ impl PermissionAsks {
         Self {
             deps,
             held: Mutex::new(HashMap::new()),
-            settlements: KeyedLock::new(),
         }
     }
 
@@ -425,15 +422,17 @@ impl PermissionAsks {
         };
         // Reattachment must observe either a pending card or its committed orphaned
         // answer. Never let a stale pending read bypass the durable call claim.
-        let settlement = self.settlements.acquire(answer.approval_request_id).await;
+        let approvals = &self.deps.approvals;
+        let settlement = approvals
+            .settlements
+            .acquire(answer.approval_request_id)
+            .await;
         self.deps.check.check_edit(&answer).await?;
         let ResolvedAnswer {
             response,
             request: stored,
             is_orphaned,
-        } = self
-            .deps
-            .approvals
+        } = approvals
             .resolve(request, device_id, hold.as_ref(), |run_id, ask_id| {
                 self.lock_held()
                     .iter()

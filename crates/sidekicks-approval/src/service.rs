@@ -41,6 +41,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::keyed_wait::{ArmedWait, KeyedWaits};
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{
@@ -257,6 +258,8 @@ pub struct ApprovalService {
     working_folders: Arc<WorkingFolderWatcher>,
     /// Reconciles a run's hold once its open asks change.
     run_holds: Arc<ApprovalRunHolds>,
+    /// Serializes the answer with reattachment and claims by either kind of caller.
+    pub(crate) settlements: KeyedLock<ApprovalRequestId>,
     /// The answers kept while no live call held their card.
     orphaned_answers: OrphanedAnswers,
     /// Whoever waits on a raised card, until it settles.
@@ -279,6 +282,7 @@ impl ApprovalService {
         run_holds: Arc<ApprovalRunHolds>,
     ) -> Self {
         Self {
+            settlements: KeyedLock::new(),
             orphaned_answers: OrphanedAnswers::new(Arc::clone(&reads), Arc::clone(&writer)),
             reads,
             events,
@@ -540,31 +544,27 @@ impl ApprovalService {
                 Some(_) | None => Err(refusal_of_failed_write(failure).into()),
             };
         }
-        // A call of the app's tools made again since the keep was decided waits on the card, and
-        // the settlement below reaches it, so the orphaned answer's call hand is its.
-        let call_claim =
-            if is_orphaned && stored.ask_id.is_none() && self.raised_cards.is_armed(&raised_key) {
-                Some(self.orphaned_answers.claim_call(approval_request_id).await)
-            } else {
-                None
-            };
         // An approved terminal dispatch must see the run after this hold
         // ends, while any independent holds remain in force.
         if directs_terminal && let Some(run) = run_id {
             self.run_holds.reconcile_or_log(run).await;
         }
-        self.raised_cards.settle_all(
-            &raised_key,
-            match answer.decision {
-                ApprovalDecision::Approved => {
-                    RaisedRequestSettlement::Approved(resolution.terminal.clone())
-                }
-                ApprovalDecision::Rejected => RaisedRequestSettlement::Rejected {
-                    decline_reason: resolution.decline_reason.clone(),
-                    resolved_at: resolved_at.clone(),
+        // Reattachment takes this same card lock. Once a callback has no waiter,
+        // only the durable orphan claim may deliver the decision.
+        if !is_orphaned {
+            self.raised_cards.settle_all(
+                &raised_key,
+                match answer.decision {
+                    ApprovalDecision::Approved => {
+                        RaisedRequestSettlement::Approved(resolution.terminal.clone())
+                    }
+                    ApprovalDecision::Rejected => RaisedRequestSettlement::Rejected {
+                        decline_reason: resolution.decline_reason.clone(),
+                        resolved_at: resolved_at.clone(),
+                    },
                 },
-            },
-        );
+            );
+        }
         if let Some(run_id) = run_id.filter(|_| !directs_terminal) {
             if is_orphaned {
                 self.run_holds.reconcile_or_log(run_id).await;
@@ -574,15 +574,6 @@ impl ApprovalService {
         }
         if answer.decision == ApprovalDecision::Approved {
             self.mark_working_folder_stale(stored.session_id).await;
-        }
-        // The answer is committed and handed to its waiter, so a claim that failed is logged:
-        // its mark left open, the call made again may take the answer once more.
-        if let Some(Err(failure)) = call_claim {
-            tracing::warn!(
-                approval_request_id = %approval_request_id,
-                error = &failure as &(dyn Error + 'static),
-                "the call hand of an orphaned answer could not be claimed"
-            );
         }
         Ok(resolved_answer_of(stored, resolution, is_orphaned))
     }
