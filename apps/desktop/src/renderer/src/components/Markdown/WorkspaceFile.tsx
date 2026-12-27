@@ -36,7 +36,16 @@ export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = cre
 /** Keep the text verbatim until the session confirms the names of files in this passage. */
 export function WorkspaceFile(source: FileSource): React.JSX.Element {
   const links = useContext(WorkspaceFiles);
-  if (!links?.open) return <>{"prose" in source ? source.prose : source.children}</>;
+  if (!links?.open)
+    return (
+      <>
+        {"prose" in source
+          ? source.renderProse
+            ? source.renderProse(source.prose, 0)
+            : source.prose
+          : source.children}
+      </>
+    );
   return <CandidateLinks source={source} links={links} open={links.open} />;
 }
 
@@ -46,7 +55,12 @@ interface WorkspaceFileProps {
   readonly children: React.ReactNode;
 }
 
-type FileSource = WorkspaceFileProps | { readonly prose: string };
+type FileSource =
+  | WorkspaceFileProps
+  | {
+      readonly prose: string;
+      readonly renderProse?: ((value: string, start: number) => React.ReactNode) | undefined;
+    };
 type OpenFile = NonNullable<WorkspaceFileLinks["open"]>;
 
 function CandidateLinks({
@@ -85,7 +99,7 @@ function CandidateLinks({
   }, [links, paths, publish]);
 
   if (isProse) {
-    return <span ref={label}>{drawFiles(text, mentions, files, open)}</span>;
+    return <span ref={label}>{drawFiles(source, mentions, files, open)}</span>;
   }
   const file = files.get(text);
   return (
@@ -218,18 +232,22 @@ function mentionsIn(text: string, isProse: boolean): readonly Mention[] {
 }
 
 function drawFiles(
-  text: string,
+  { prose: text, renderProse }: Extract<FileSource, { prose: string }>,
   mentions: readonly Mention[],
   files: ReadonlyMap<string, CheckedFile>,
   open: OpenFile,
 ): React.ReactNode {
-  if (files.size === 0) return text;
+  const prose = (start: number, end?: number): React.ReactNode => {
+    const part = text.slice(start, end);
+    return renderProse ? renderProse(part, start) : part;
+  };
+  if (files.size === 0) return prose(0);
   const parts: React.ReactNode[] = [];
   let offset = 0;
   for (const { start, path } of mentions) {
     const file = files.get(path);
     if (!file) continue;
-    parts.push(text.slice(offset, start));
+    parts.push(prose(offset, start));
     parts.push(
       <FileLink key={start} path={path} file={file} open={open}>
         {path}
@@ -237,5 +255,5 @@ function drawFiles(
     );
     offset = start + path.length;
   }
-  return [...parts, text.slice(offset)];
+  return [...parts, prose(offset)];
 }

@@ -5,6 +5,7 @@
 
 import type { Nodes, TableCell } from "mdast";
 
+import { scriptRuns } from "#renderer/components/Markdown/parse/inline-script.js";
 import { TABLE_LINE_KINDS, type TableLineKind } from "#renderer/components/Markdown/table-offer.js";
 import { CellLines, type TableLineHeights } from "./cell-lines.js";
 
@@ -462,6 +463,12 @@ function readRuns(nodes: readonly Nodes[], style: RunStyle, reader: CellRunReade
   for (const node of nodes) {
     switch (node.type) {
       case "text":
+        if (node.data?.scripts) readRuns(scriptRuns(node.value, node.data.scripts), style, reader);
+        else reader.readText(node.value, style);
+        break;
+      case "inlineScript":
+        reader.readText(node.value, style | FOOTNOTE);
+        break;
       case "html":
         reader.readText(node.value, style);
         break;

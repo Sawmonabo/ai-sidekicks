@@ -6,6 +6,7 @@
 
 import type { Nodes, Parents, RootContent, Text } from "mdast";
 
+import { markScripts } from "./inline-script.js";
 import type { Point } from "./position.js";
 
 declare module "mdast" {
@@ -35,14 +36,14 @@ export function restoreLiteralText<Tree extends Parents>(
 }
 
 /**
- * Whether `text` may hold a single tilde or a literal autolink: the parse of text that does not
+ * Whether `text` may hold a script marker, a single tilde or a literal autolink: the parse of text that does not
  * has nothing for `restoreLiteralText` to restore but its dollars.
  */
 export function mayHoldLiteralText(text: string): boolean {
   return MAY_HOLD_RESTORABLE.test(text);
 }
 
-const MAY_HOLD_RESTORABLE = /~|www|:\/\/|@|\d[.)]|\[!/iu;
+const MAY_HOLD_RESTORABLE = /[~^]|www|:\/\/|@|\d[.)]|\[!/iu;
 
 /**
  * The characters that may come before a `www.` autolink, as GFM's reference tokenizer allows:
@@ -145,6 +146,10 @@ function restoreChildren(parent: Parents, parsedText: string): void {
   }
   if (children !== undefined) {
     parent.children = children as typeof parent.children;
+  }
+  // A single-tilde deletion has now rejoined the word that contains it.
+  for (const child of parent.children) {
+    if (child.type === "text") markScripts(child, parsedText);
   }
 }
 

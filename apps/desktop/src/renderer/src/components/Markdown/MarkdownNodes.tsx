@@ -16,6 +16,7 @@ import { Fragment } from "react";
 
 import { isFileDestination } from "#renderer/lib/text/printed-address.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { scriptRuns } from "./parse/inline-script.js";
 import { readDeferredFenceKind } from "./rules.js";
 import type { BlockCopyRenderer } from "./block-copy-offer.js";
 import {
@@ -103,10 +104,22 @@ function renderNode(
   context: MarkdownRenderContext,
 ): React.ReactNode {
   switch (node.type) {
-    case "text":
+    case "text": {
+      const scripts = node.data?.scripts;
+      const prose =
+        scripts &&
+        ((text: string, start: number) =>
+          renderChildren(scriptRuns(text, scripts, start), { ...context, isLinkLabel: true }));
       return context.isLinkLabel || context.isReasoning
-        ? node.value
-        : renderPrintedLinks(node.value, false, context.isSettled);
+        ? prose
+          ? prose(node.value, 0)
+          : node.value
+        : renderPrintedLinks(node.value, false, context.isSettled, prose);
+    }
+    case "inlineScript": {
+      const Tag = node.tag;
+      return <Tag data-markdown-script="">{node.value}</Tag>;
+    }
     case "html":
       // Model HTML renders as literal text.
       return node.value;

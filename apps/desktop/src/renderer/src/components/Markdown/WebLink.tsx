@@ -111,9 +111,20 @@ export function renderPrintedLinks(
   text: string,
   isOutput: boolean,
   checksFiles = false,
+  renderProse?: (value: string, start: number) => React.ReactNode,
 ): React.ReactNode {
   const prose = (value: string, start = 0): React.ReactNode =>
-    checksFiles && value ? <WorkspaceFile key={`prose:${start}`} prose={value} /> : value;
+    checksFiles && value ? (
+      <WorkspaceFile
+        key={`prose:${start}`}
+        prose={value}
+        renderProse={renderProse && ((part, offset) => renderProse(part, start + offset))}
+      />
+    ) : renderProse ? (
+      renderProse(value, start)
+    ) : (
+      value
+    );
   if (!text.includes(":")) return prose(text);
   const parts: React.ReactNode[] = [];
   let offset = 0;

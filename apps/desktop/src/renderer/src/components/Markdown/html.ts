@@ -4,9 +4,10 @@
 // rows the same tree.
 
 import { toHtml } from "hast-util-to-html";
-import type { Nodes, Parents, Root, Table, TableRow } from "mdast";
+import type { Nodes, Parents, Root, Table, TableRow, Text } from "mdast";
 import type { InlineMath } from "mdast-util-math";
-import { toHast, type Handlers } from "mdast-util-to-hast";
+import { defaultHandlers, toHast, type Handlers } from "mdast-util-to-hast";
+import { scriptRuns, type InlineScript } from "./parse/inline-script.js";
 
 /** One element of the tree `toHast` makes, below its root. */
 export type MarkdownHastElement = Extract<
@@ -50,6 +51,16 @@ export function screenTableBodyRows(
 
 /** The screen draws a link as its text, an image as its alt text and raw HTML as literal text. */
 const SCREEN_POLICY_HANDLERS: Handlers = {
+  text: (state, node: Text) =>
+    node.data?.scripts
+      ? state.all({ type: "paragraph", children: scriptRuns(node.value, node.data.scripts) })
+      : defaultHandlers.text(state, node),
+  inlineScript: (_state, node: InlineScript) => ({
+    type: "element",
+    tagName: node.tag,
+    properties: { dataMarkdownScript: "" },
+    children: [{ type: "text", value: node.value }],
+  }),
   link: (state, node) => state.all(node),
   linkReference: (state, node) => state.all(node),
   image: (_state, node: { alt?: string | null }) => ({ type: "text", value: node.alt ?? "" }),

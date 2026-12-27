@@ -16,6 +16,7 @@ import { gfmToMarkdown } from "mdast-util-gfm";
 import type { InlineMath } from "mdast-util-math";
 import { toMarkdown, type Handle as MarkdownHandle, type Options } from "mdast-util-to-markdown";
 
+import type { InlineScript } from "./parse/inline-script.js";
 import {
   markdownTreeToHtml,
   screenTableBodyRows,
@@ -463,7 +464,16 @@ function markdownOptions(): Options {
   return {
     bullet: "-",
     extensions: [gfmToMarkdown()],
-    handlers: { inlineMath: (node: InlineMath) => `$${node.value}$` },
+    // A caret inside literal text may have been escaped in the source. Keep a pair
+    // literal when copied back to Markdown, just as GFM does for a text tilde.
+    unsafe: [{ character: "^", after: "[^\\s^]+\\^", inConstruct: "phrasing" }],
+    handlers: {
+      inlineScript: (node: InlineScript) => {
+        const marker = node.tag === "sub" ? "~" : "^";
+        return marker + node.value + marker;
+      },
+      inlineMath: (node: InlineMath) => `$${node.value}$`,
+    },
   };
 }
 
@@ -477,6 +487,8 @@ type RebuiltNodes = ReturnType<Handle>;
  * alignment as `data-align`, which the table's reader takes from `align`.
  */
 const DRAWN_MARKDOWN_HANDLERS: Record<string, Handle> = {
+  sub: scriptOf,
+  sup: scriptOf,
   code: (state, element) =>
     element.properties["dataLanguage"] === "math"
       ? ({ type: "inlineMath", value: toText(element) } as RebuiltNodes)
@@ -501,6 +513,14 @@ const DRAWN_MARKDOWN_HANDLERS: Record<string, Handle> = {
     return defaultHandlers.table(state, element);
   },
 };
+
+/** Copy a script's delimiters without adding carets around a footnote. */
+function scriptOf(state: Parameters<Handle>[0], element: DrawnElement): RebuiltNodes {
+  const tag = element.tagName === "sub" ? "sub" : "sup";
+  return element.properties["dataMarkdownScript"] === undefined
+    ? defaultHandlers[tag](state, element)
+    : { type: "inlineScript", tag, value: toText(element) };
+}
 
 /** Gives each cell of a drawn table, nested tables aside, the `align` its `data-align` names. */
 function alignCellsOf(parent: DrawnElement): void {
