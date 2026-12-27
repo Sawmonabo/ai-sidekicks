@@ -47,6 +47,7 @@ pub(crate) struct SiteData {
 }
 
 struct SignIn {
+    origin: SiteOrigin,
     viewer: Option<Viewer>,
     owner: Option<u64>,
     page: Arc<Mutex<Option<Page>>>,
@@ -144,9 +145,21 @@ pub(crate) async fn carry(
     source: &Arc<Connection>,
     target: &Arc<Connection>,
     store: &Store,
+    origin: Option<&SiteOrigin>,
 ) -> Result<()> {
-    write(target, cookies(source).await?).await?;
-    storage::between_modes(source, target, store).await
+    let mut visits = store.visits().await?;
+    let mut saved = cookies(source).await?;
+    if let Some(origin) = origin {
+        let host = site(origin)?;
+        visits.retain(|(visited, _)| visited == origin);
+        saved.retain(|cookie| {
+            cookie["domain"]
+                .as_str()
+                .is_some_and(|name| domain(name) == host)
+        });
+    }
+    write(target, saved).await?;
+    storage::between_modes(source, target, &visits).await
 }
 
 fn for_main(mut cookie: Value) -> Result<PreviewCookie> {
@@ -275,7 +288,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .write(vec![delete("DELETE FROM preview_pending_clears")])
                 .await?;
         }
-        if let Some(connection) = self.inner.browsers.primary().await? {
+        if let Some(connection) = self.inner.browsers.primary(false).await? {
             let (partitioned, cookies): (Vec<_>, Vec<_>) = cookies(&connection)
                 .await?
                 .into_iter()
@@ -343,17 +356,8 @@ impl<L: PageLink + 'static> Browser<L> {
             .link
             .transport_id()
             .ok_or("The desktop closed.")?;
-        let primary = self.inner.browsers.primary().await?;
-        if !cookies.is_empty() || primary.is_some() || !self.inner.pages.visits().await?.is_empty()
-        {
-            let connection = if let Some(primary) = primary {
-                primary
-            } else {
-                self.inner
-                    .browsers
-                    .connection(self.inner.browsers.sandboxed(), None)
-                    .await?
-            };
+        let needed = !cookies.is_empty() || !self.inner.pages.visits().await?.is_empty();
+        if let Some(connection) = self.inner.browsers.primary(needed).await? {
             connection
                 .call(None, "Storage.clearCookies", json!({}))
                 .await?;
@@ -493,7 +497,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .iter()
                 .map(serde_json::to_value)
                 .collect::<std::result::Result<Vec<_>, _>>()?
-        } else if let Some(connection) = self.inner.browsers.primary().await? {
+        } else if let Some(connection) = self.inner.browsers.primary(false).await? {
             let cookies = cookies(&connection).await?;
             inspector = Some(connection);
             cookies
@@ -583,11 +587,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
             }
         } else {
-            let connection = self
-                .inner
-                .browsers
-                .connection(self.inner.browsers.sandboxed(), None)
-                .await?;
+            let connection = self.inner.browsers.sign_in(&request.origin).await?;
             let target = connection
                 .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
@@ -614,6 +614,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.data.sign_ins.lock().await.insert(
             page_id.clone(),
             SignIn {
+                origin: request.origin.clone(),
                 viewer: viewer.clone(),
                 owner,
                 page: Arc::clone(&entry),
@@ -681,6 +682,11 @@ impl<L: PageLink + 'static> Browser<L> {
                 } else if !page.connection.closed() {
                     page.connection
                         .call(None, "Target.closeTarget", json!({"targetId":page.target}))
+                        .await?;
+                    let _held = self.inner.data.owner.lock().await;
+                    self.inner
+                        .browsers
+                        .finish_sign_in(&page.connection, &entry.origin)
                         .await?;
                 }
                 cleanup?;

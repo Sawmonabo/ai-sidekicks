@@ -11,7 +11,6 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use crate::cdp::{Connection, Page, Result, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
-use crate::pages::Store;
 
 use super::Visits;
 
@@ -149,15 +148,14 @@ async fn transfer(source: &Inspector, target: &Inspector, visits: &Visits) -> Re
 pub(super) async fn between_modes(
     source: &Arc<Connection>,
     target: &Arc<Connection>,
-    store: &Store,
+    visits: &Visits,
 ) -> Result<()> {
-    let visits = store.visits().await?;
     if visits.is_empty() {
         return Ok(());
     }
     let source = Inspector::background(source).await?;
     let target = Inspector::background(target).await?;
-    transfer(&source, &target, &visits).await
+    transfer(&source, &target, visits).await
 }
 
 pub(super) async fn desktop<L: PageLink + 'static>(

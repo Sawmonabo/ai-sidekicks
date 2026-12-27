@@ -11,7 +11,7 @@ use chromiumoxide_cdp::cdp::browser_protocol::browser::GetVersionReturns;
 use serde_json::json;
 use sidekicks_contracts::browser::{
     BrowserChromiumCannotStart, BrowserChromiumReadResponse, BrowserFetchedChromiumSource,
-    BrowserInstalledChromiumSource, FetchedChromiumReading, InstalledChromiumReading,
+    BrowserInstalledChromiumSource, FetchedChromiumReading, InstalledChromiumReading, SiteOrigin,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::MachineSettings;
@@ -203,6 +203,7 @@ impl Browsers {
                             &browser.connection,
                             &primary.connection,
                             &self.pages,
+                            None,
                         )
                         .await
                     {
@@ -277,15 +278,16 @@ impl Browsers {
         Err("A background browser has not started yet.".into())
     }
 
-    /// Reads an existing shared profile without starting a browser on an unused installation.
-    pub(crate) async fn primary(&self) -> Result<Option<Arc<Connection>>> {
+    /// Acquire the shared profile, leaving an unused installation alone for reads.
+    pub(crate) async fn primary(&self, create: bool) -> Result<Option<Arc<Connection>>> {
         let mut active = self.active.lock().await;
-        self.primary_locked(&mut active).await
+        self.primary_locked(&mut active, create).await
     }
 
     async fn primary_locked(
         &self,
         active: &mut [Option<Running>; 2],
+        create: bool,
     ) -> Result<Option<Arc<Connection>>> {
         // Either sandbox mode may have started first. Even after a failed restart,
         // the surviving temporary profile cannot take the shared profile's place.
@@ -302,6 +304,7 @@ impl Browsers {
         if active[index]
             .as_ref()
             .is_none_or(|browser| browser.connection.closed())
+            && !create
             && !tokio::fs::try_exists(self.launch.folder.join("profile")).await?
         {
             return Ok(None);
@@ -311,6 +314,49 @@ impl Browsers {
             .map(Some)
     }
 
+    /// Use the shared profile unless the current sandbox requirement excludes it.
+    pub(crate) async fn sign_in(&self, origin: &SiteOrigin) -> Result<Arc<Connection>> {
+        let mut active = self.active.lock().await;
+        let shared = self
+            .primary_locked(&mut active, true)
+            .await?
+            .expect("created profile");
+        if !self.sandboxed() || active[1].as_ref().is_some_and(|browser| !browser.secondary) {
+            return Ok(shared);
+        }
+        // A newly launched secondary is already initialized from the shared profile.
+        let reused = active[1]
+            .as_ref()
+            .is_some_and(|browser| !browser.connection.closed());
+        let target = self.connection_locked(&mut active, true, None).await?;
+        if reused {
+            crate::site_data::carry(&shared, &target, &self.pages, Some(origin)).await?;
+        }
+        Ok(target)
+    }
+
+    /// Return the selected site before the settings page reads the shared profile again.
+    pub(crate) async fn finish_sign_in(
+        &self,
+        source: &Arc<Connection>,
+        origin: &SiteOrigin,
+    ) -> Result<()> {
+        let mut active = self.active.lock().await;
+        let browser = active
+            .iter()
+            .flatten()
+            .find(|browser| Arc::ptr_eq(&browser.connection, source))
+            .ok_or(crate::pages::Refusal::NoPage)?;
+        if browser.secondary {
+            let shared = self
+                .primary_locked(&mut active, true)
+                .await?
+                .expect("created profile");
+            crate::site_data::carry(source, &shared, &self.pages, Some(origin)).await?;
+        }
+        Ok(())
+    }
+
     /// Excludes profile creation and retirement while clearing site data, so
     /// carrying a temporary profile back cannot restore a just-cleared cookie.
     pub(crate) async fn each_profile(
@@ -318,7 +364,7 @@ impl Browsers {
         clear: impl AsyncFn(Arc<Connection>) -> Result<()>,
     ) -> Result<()> {
         let mut active = self.active.lock().await;
-        if let Some(primary) = self.primary_locked(&mut active).await? {
+        if let Some(primary) = self.primary_locked(&mut active, false).await? {
             clear(primary).await?;
         }
         for browser in active
@@ -419,7 +465,8 @@ impl Browsers {
             }
         };
         if let Some(shared) = primary {
-            crate::site_data::carry(&shared.connection, &browser.connection, &self.pages).await?;
+            crate::site_data::carry(&shared.connection, &browser.connection, &self.pages, None)
+                .await?;
         }
         let connection = Arc::clone(&browser.connection);
         active[index] = Some(browser);
