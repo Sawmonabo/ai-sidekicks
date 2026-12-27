@@ -25,3 +25,12 @@
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-surface-raised);
 }
+
+.meridian-web-start--devices {
+  justify-content: flex-start;
+}
+
+.meridian-web-start--devices > .meridian-settings-page {
+  inline-size: min(100%, var(--meridian-settings-description-measure, 62ch));
+  text-align: start;
+}

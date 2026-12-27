@@ -90,6 +90,10 @@ interface SessionCreatedPayload {
   place?: Place;
 }
 
+interface SessionExistsResponse {
+  exists: boolean;
+}
+
 // SessionRead
 interface SessionReadRequest {
   sessionId: SessionId;
@@ -523,17 +527,14 @@ interface SessionAttachmentRemoveResponse {
 // message, no email-digest line — and withdraws those of its banners still standing. `Waiting on you`, a
 // workflow's Notify step, the bell's list and its count are untouched, so a mute never hides what waits
 // on the person ([Plan-016](../../plans/016-notifications-and-attention-model.md#invariants) I-016-3).
-// The daemon holds the mute, so every device sees it, and it has no timer. Muting a muted session appends
-// nothing, and likewise unmuting an unmuted one.
-// The request of every verb that acts on one session and takes nothing else: `session.archive`,
+// The daemon holds the mute for all devices until someone unmutes the session.
+// Mutations taking SessionTargetRequest and returning EmptyPayload ({}) include `session.archive`,
 // `session.reactivate`, `session.close`, `session.pin`, `session.unpin`, `session.mute`,
 // `session.unmute`, `session.restart`, `session.recovery.continue` and `session.recovery.delete`.
 interface SessionTargetRequest {
   sessionId: SessionId;
 }
-// Each answers `EmptyPayload`, `{}`: the change is read from the event the verb appends, which
-// every device folds. A verb that finds the session already in the state it asks for appends
-// nothing and answers the same.
+// Every device folds the appended event. An unchanged state produces no event and the same reply.
 
 // SessionConvert — session.convert. Converts a chat to a project in place: attaches the repository
 // at the typed `path`, copies the chat's files in, skipping each it cannot copy safely, keeps the

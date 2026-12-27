@@ -71,7 +71,7 @@ export function WebSignIn({
               failed
                 ? {
                     kind: "start",
-                    message: "Signed out here. Couldn’t confirm sign-out with the account.",
+                    message: "Couldn’t clear this browser’s saved sign-in.",
                   }
                 : { kind: "start" },
             ),

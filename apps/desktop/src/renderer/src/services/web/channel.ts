@@ -14,6 +14,11 @@ import {
   PRESENCE_METHOD_DESCRIPTORS,
   type PresenceHeartbeatSendRequest,
 } from "@ai-sidekicks/contracts/presence";
+import {
+  SESSION_METHOD_DESCRIPTORS,
+  validateSessionExistsResponse,
+} from "@ai-sidekicks/contracts/session/methods";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalOutputSubscribeRequest } from "@ai-sidekicks/contracts/terminal";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import {
@@ -29,6 +34,7 @@ import {
 } from "#shared/daemon/status-topic.js";
 import { TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
 import type { DaemonWire, PreloadApi } from "#shared/preload-api.js";
+import { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { WebAccount } from "./account.js";
 import { MachineLink } from "./channel/link.js";
 import { ShellInputs } from "./channel/shell.js";
@@ -37,6 +43,7 @@ import { ShellInputs } from "./channel/shell.js";
  * account authority and the service supervisor stay outside that wire. */
 export class WebMachine {
   public readonly machineId: MachineId;
+  public readonly transportReconnect: TransportReconnectSignal = new TransportReconnectSignal();
   public readonly daemon: Pick<
     DaemonWire,
     "call" | "subscribe" | "openShellInput" | "requestStart"
@@ -95,6 +102,18 @@ export class WebMachine {
           onEnded,
         ),
     };
+  }
+
+  /** Resolve an address without retrieving the session's draft or history. */
+  public async holdsSession(sessionId: SessionId, signal: AbortSignal): Promise<boolean> {
+    const response = await this.#link.call<unknown>(
+      SESSION_METHOD_DESCRIPTORS["session.exists"],
+      { sessionId },
+      signal,
+    );
+    if (!validateSessionExistsResponse(response.value))
+      throw new Error("Invalid session lookup result");
+    return response.value.exists;
   }
 
   /** The catalog as read by the selected computer's desktop host. */

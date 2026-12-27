@@ -61,7 +61,11 @@ export class UnsettledClone {
       return undefined;
     }
     const parentFolder =
-      preview.status === "served" ? preview.fileRefs?.[preview.value.folder] : undefined;
+      preview.status === "served"
+        ? bridge.web
+          ? preview.value.folder
+          : preview.fileRefs?.[preview.value.folder]
+        : undefined;
     if (preview.status === "refused" || parentFolder === undefined) {
       return reportFailure("Couldn't read the clone folder");
     }

@@ -1,3 +1,4 @@
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useId, useState } from "react";
 import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
@@ -157,6 +158,7 @@ function LibraryRunForm(
 
 function RunForm(props: RunFormProps): React.JSX.Element {
   const { definition, execution, bridge, start, repositoryParam } = props;
+  const picker = useFolderPicker(bridge);
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
   const asksRepository = execution === undefined || repositoryParam === undefined;
@@ -193,7 +195,11 @@ function RunForm(props: RunFormProps): React.JSX.Element {
         const picked = field.type === "path" ? readPickedFolder(answer) : undefined;
         return [
           field.name,
-          picked === undefined || picked === null ? answer : { workflowFolderRef: picked.ref },
+          picked === undefined
+            ? answer
+            : "ref" in picked
+              ? { workflowFolderRef: picked.ref }
+              : picked.path,
         ];
       }),
     );
@@ -264,7 +270,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
                   : undefined
               }
               isDisabled={busy}
-              pickFolder={() => bridge.native.showOpenDialog({ purpose: "pickFolder" })}
+              pickFolder={picker.choose}
               onAnswerChange={(value) => {
                 setReuse(false);
                 start.reset();

@@ -15,7 +15,11 @@ import type {
   TrustStatementHash,
 } from "@ai-sidekicks/contracts/trust-statement";
 
+import type { BrowserSettings } from "./account/settings.js";
+
 export interface WebAccount {
+  readonly settings: BrowserSettings;
+  retry(): void;
   readonly issuer: SiteOrigin;
   readonly justLinked: boolean;
   statementsAfter(head: TrustStatementHash | null): readonly TrustStatement[] | undefined;
@@ -29,10 +33,9 @@ export interface WebAccount {
   negotiate(machineId: MachineId, signal: AbortSignal): Promise<RelayNegotiationResponse>;
   subscribe(listener: () => void): () => void;
   snapshot(): DeviceListSnapshot;
-  reading(): DeviceListReading;
+  reading(displaced?: boolean): DeviceListReading;
   statementHead(): TrustStatementHash | null;
   feed(): "online" | "offline" | "unverified";
-  signOut(): Promise<void>;
   pushKey(): Promise<DevicePushKeyReadResponse>;
   pushAddress(request: DevicePushAddressUpdateRequest): Promise<void>;
 }

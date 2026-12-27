@@ -7,14 +7,14 @@ import {
 } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { isEditableTarget, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
-import type { AttentionReading } from "#renderer/store/attention/summary.js";
+import type { BellReading } from "#renderer/store/attention/bell.js";
 
 /**
  * The two groups share a cursor. Keep its entry through a reorder, or its place if
  * that entry goes away. A read may replace the focused control without firing blur.
  */
 export function useNotificationCursor(
-  reading: AttentionReading,
+  reading: BellReading,
   canOpen: boolean,
   firstEntryRef: React.RefObject<HTMLElement | null> | undefined,
   close: () => void,
@@ -31,7 +31,10 @@ export function useNotificationCursor(
     if (!box) return;
     const visible = isVisibleKeyTarget(box);
     let primary: HTMLElement | undefined;
-    const retry = reading.phase === "failed" ? box.querySelector("button") : null;
+    const retry =
+      reading.phase === "failed" || (reading.phase === "read" && reading.failures?.length)
+        ? box.querySelector("button")
+        : null;
     const rows = entryActions(box, visible);
     if (firstEntryRef) firstEntryRef.current = rows[0] ?? retry ?? box;
     // A retry can temporarily replace both groups. Only a settled list can

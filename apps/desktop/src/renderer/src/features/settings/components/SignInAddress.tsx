@@ -1,17 +1,40 @@
-import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
-import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { copyContent } from "#renderer/services/web/bridge/clipboard.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { CopyButton, type ClipboardCopy } from "#renderer/components/CopyButton/CopyButton.js";
+import {
+  useClipboardCopy,
+  useClipboardWrite,
+} from "#renderer/services/platform/hooks/useClipboardCopy.js";
 
 /** The browser address for a pending sign-in or link, selectable and copyable in one press. */
-export function SignInAddress({
-  address,
-  label = "Sign-in address",
-  copyLabel = "Copy",
-}: {
+export function SignInAddress(props: AddressProps): React.JSX.Element {
+  const clipboardCopy = useClipboardCopy({ text: props.address });
+  return <Address {...props} clipboardCopy={clipboardCopy} />;
+}
+
+export function BrowserAddress({
+  clock,
+  ...props
+}: AddressProps & { readonly clock: Clock }): React.JSX.Element {
+  const clipboardCopy = useClipboardWrite(clock, async () => {
+    await copyContent({ text: props.address });
+    return true;
+  });
+  return <Address {...props} clipboardCopy={clipboardCopy} />;
+}
+
+interface AddressProps {
   readonly address: string;
   readonly label?: string;
   readonly copyLabel?: string;
-}): React.JSX.Element {
-  const clipboardCopy = useClipboardCopy({ text: address });
+}
+
+function Address({
+  address,
+  label = "Sign-in address",
+  copyLabel = "Copy",
+  clipboardCopy,
+}: AddressProps & { readonly clipboardCopy: ClipboardCopy }): React.JSX.Element {
   return (
     <>
       <input

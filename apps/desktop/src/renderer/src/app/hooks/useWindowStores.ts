@@ -29,14 +29,7 @@ export interface AppWindowStores {
 export function useWindowStores(openWindows: OpenWindows, bridge: PlatformBridge): AppWindowStores {
   const [windowStores] = useState(() => new WindowStores(openWindows));
   useEffect(() => {
-    let connected = false;
     return subscribeDaemonStatus(bridge, (report) => {
-      if (bridge.web) {
-        bridge.web.presence.follow(report);
-        const up = report.connection.kind === "connected";
-        if (up && !connected) bridge.webNotifications?.connected(bridge.web.machine);
-        connected = up;
-      }
       windowStores.publishMainProcessReport(report);
     });
   }, [bridge, windowStores]);

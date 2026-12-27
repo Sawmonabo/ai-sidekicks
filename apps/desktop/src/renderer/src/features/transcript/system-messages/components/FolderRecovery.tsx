@@ -1,3 +1,4 @@
+import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -85,6 +86,7 @@ export function FolderRecovery(props: {
     setIsActing(false);
   }
 
+  if (chooser.request) return <MachineFolderPicker request={chooser.request} />;
   return (
     <>
       {repoMountId !== undefined && isRepository === true ? (

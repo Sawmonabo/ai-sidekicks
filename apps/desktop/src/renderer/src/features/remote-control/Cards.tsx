@@ -1,3 +1,4 @@
+import { callDevice } from "#renderer/services/daemon/devices.js";
 import { useState, type ReactNode } from "react";
 import type { DeviceEntry, MachineEntry } from "@ai-sidekicks/contracts/device";
 import { MACHINE_OR_DEVICE_NAME_MAX_LEN } from "@ai-sidekicks/contracts/trust-statement";
@@ -9,9 +10,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { formatDate, formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { DevicesPageProps } from "#renderer/registries/devices.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /** The local switches are settings on this machine. Another machine can only be switched off. */
 export function MachineCard({
@@ -34,11 +33,11 @@ export function MachineCard({
         <strong>
           <bdi>{name}</bdi>
         </strong>
-        {local && <span>This computer</span>}
+        {local && "daemon" in page.source && <span>This computer</span>}
       </div>
       <p className="meridian-settings-page__state">
         <bdi>{machine.platform}</bdi> · version <WireFigure value={machine.serviceVersion} /> ·{" "}
-        <Presence row={machine} now={now} historical={historical} />
+        <Presence locale={page.locale} row={machine} now={now} historical={historical} />
       </p>
       {replacement !== undefined && (
         <AnnouncedLine
@@ -78,7 +77,6 @@ export function DeviceCard({
   readonly revoked: ReadonlyMap<DeviceEntry["deviceId"], string>;
   readonly names: ReadonlyMap<MachineEntry["machineId"], string>;
 }): ReactNode {
-  const locale = useClockLocale();
   const { deviceId, name, linkedAt, linkedBy } = device;
   const active = device.revokedAt === null;
   const source = linkedBy.signer === "device" ? revoked.get(linkedBy.deviceId) : undefined;
@@ -87,6 +85,7 @@ export function DeviceCard({
       <strong>
         <bdi>{name}</bdi>
       </strong>
+      {!("daemon" in page.source) && deviceId === page.source.deviceId && <span> This device</span>}
       <p className="meridian-settings-page__state">
         <bdi>{device.platform}</bdi>
         {device.appVersion !== null && (
@@ -98,13 +97,13 @@ export function DeviceCard({
         {active && (
           <>
             {" "}
-            · <Presence row={device} now={now} historical={historical} />
+            · <Presence locale={page.locale} row={device} now={now} historical={historical} />
           </>
         )}
         {" · Linked "}
         <WireFigure
-          value={formatDate(linkedAt, locale, "monthDay")}
-          hoverLabel={formatZonedDateTime(linkedAt, locale)}
+          value={formatDate(linkedAt, page.locale, "monthDay")}
+          hoverLabel={formatZonedDateTime(linkedAt, page.locale)}
         />
       </p>
       {active && device.seenInTwoPlaces && (
@@ -156,13 +155,14 @@ interface CardProps {
 }
 
 function Presence({
+  locale,
   row,
   now,
   historical,
 }: Pick<CardProps, "now" | "historical"> & {
   readonly row: MachineEntry | DeviceEntry;
+  readonly locale: string;
 }): ReactNode {
-  const locale = useClockLocale();
   const machine = "machineId" in row;
   if (machine ? row.reachable : row.connected) {
     if (historical !== undefined)
@@ -195,7 +195,6 @@ function Actions({
   readonly row: MachineEntry | DeviceEntry;
   readonly statementHead: string;
 }): ReactNode {
-  const bridge = usePlatformBridge();
   const [confirming, ask] = useState(false);
   const edit = useRowEdit();
   const { Rename } = page;
@@ -208,11 +207,11 @@ function Actions({
 
   async function rename(name: string): Promise<DaemonReply<unknown>> {
     const result = machine
-      ? await callDaemon(bridge, "controlPlane.call", {
+      ? await callDevice(page.source, {
           procedure: "machine.rename",
           input: { machineId: row.machineId, statementHead, name },
         })
-      : await callDaemon(bridge, "controlPlane.call", {
+      : await callDevice(page.source, {
           procedure: "device.rename",
           input: { deviceId: row.deviceId, statementHead, name },
         });
@@ -224,11 +223,11 @@ function Actions({
     edit.submit(
       async () => {
         const result = machine
-          ? await callDaemon(bridge, "controlPlane.call", {
+          ? await callDevice(page.source, {
               procedure: "machine.remove",
               input: { machineId: row.machineId, statementHead },
             })
-          : await callDaemon(bridge, "controlPlane.call", {
+          : await callDevice(page.source, {
               procedure: revoked ? "device.forget" : "device.revoke",
               input: { deviceId: row.deviceId, statementHead },
             });
@@ -240,13 +239,15 @@ function Actions({
   }
 
   const other =
-    machine && page.here !== undefined && row.machineId !== page.here && row.remoteControl;
+    machine &&
+    (!("daemon" in page.source) || (page.here !== undefined && row.machineId !== page.here)) &&
+    row.remoteControl;
   return (
     <>
       {other &&
         page.renderRemoteOff(row.machineId, edit.pending || confirming, () =>
           edit.submit(async () => {
-            const result = await callDaemon(bridge, "controlPlane.call", {
+            const result = await callDevice(page.source, {
               procedure: "machine.remoteControl.update",
               input: { machineId: row.machineId, statementHead },
             });

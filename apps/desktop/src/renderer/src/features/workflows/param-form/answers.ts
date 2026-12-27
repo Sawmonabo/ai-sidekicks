@@ -11,7 +11,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import { parse as parseWithErrors, type ParseError } from "jsonc-parser";
 
-import type { PickedFolder } from "#shared/preload-api.js";
+import { folderPathInput, type FolderSelection } from "#renderer/services/daemon/folder.js";
 
 /** The answers a form holds, keyed by field id. */
 export type ParamAnswers = Readonly<Record<string, unknown>>;
@@ -37,7 +37,7 @@ export type ParamAnswerCheck =
 export function seedParamAnswers(
   fields: readonly WorkflowParamSpec[],
   saved?: Readonly<Record<string, unknown>>,
-  folders?: ReadonlyMap<string, PickedFolder>,
+  folders?: ReadonlyMap<string, FolderSelection>,
   prefix = "",
 ): ParamAnswers {
   const answers: Record<string, unknown> = {};
@@ -108,7 +108,7 @@ export function isParamFieldShown(
 
 /**
  * Checks every shown field's answer. Valid answers carry the values to send, with empty
- * optional fields and hidden fields left out, and each `path` field's picked token apart in
+ * optional fields and hidden fields left out, and each `path` field's picked folder apart in
  * `paths`; otherwise one sentence per refused field. Both are keyed by the field's dotted place
  * (`parent.child`, or `parent.0.child` inside a repeating collection).
  */
@@ -124,15 +124,20 @@ export function checkParamAnswers(
 }
 
 /**
- * The folder a `path` field's answer holds, its token and its name, or `undefined` before a pick.
+ * The folder a `path` field's answer holds, its path or token and its name, or `undefined` before a pick.
  */
-export function readPickedFolder(answer: unknown): PickedFolder | undefined {
-  return typeof answer === "object" && answer !== null && "ref" in answer && "name" in answer
-    ? (answer as PickedFolder)
+export function readPickedFolder(answer: unknown): FolderSelection | undefined {
+  return typeof answer === "object" &&
+    answer !== null &&
+    "name" in answer &&
+    typeof answer.name === "string" &&
+    (("ref" in answer && typeof answer.ref === "string") ||
+      ("path" in answer && typeof answer.path === "string"))
+    ? (answer as FolderSelection)
     : undefined;
 }
 
-/** Save even unfinished text, omit secrets, and carry folder tokens apart for the relay. */
+/** Save even unfinished text, omit secrets, and keep selected folders separate. */
 export function draftParamAnswers(
   fields: readonly WorkflowParamSpec[],
   answers: ParamAnswers,
@@ -158,7 +163,7 @@ function draftFieldList(
     if (field.type === "path") {
       const folder = readPickedFolder(answer);
       if (folder !== undefined) {
-        paths.push({ field: place, path: folder.ref });
+        paths.push({ field: place, path: folderPathInput(folder) });
       }
     } else if (field.type !== "collection") {
       draft[field.id] = answer;
@@ -192,7 +197,7 @@ type LeafOutcome =
 function seedCollection(
   field: CollectionParamSpec,
   savedAnswer: unknown,
-  folders: ReadonlyMap<string, PickedFolder> | undefined,
+  folders: ReadonlyMap<string, FolderSelection> | undefined,
   place: string,
 ): unknown {
   if (field.multiple === true) {
@@ -257,8 +262,8 @@ function checkFieldList(
     if (outcome.kind === "refused") {
       found.issues[place] = outcome.issue;
     } else if (outcome.kind === "answered" && field.type === "path") {
-      // The picker's token, which main swaps for the path at this one member.
-      found.paths.push({ field: place, path: (outcome.value as PickedFolder).ref });
+      // Desktop redeems a token here. A browser sends the selected machine path.
+      found.paths.push({ field: place, path: folderPathInput(outcome.value as FolderSelection) });
     } else if (outcome.kind === "answered") {
       values[field.id] = outcome.value;
     }
@@ -317,10 +322,11 @@ function sentValueOf(sibling: WorkflowParamSpec | undefined, answer: unknown): u
   return outcome.kind === "answered" ? outcome.value : answer;
 }
 
-// A picked folder's token is sent where the path goes, so it fills the field only when it is a
+// A picked folder's path or token is sent where the path goes, so it fills the field only when it is a
 // path the wire carries: 1 to `FILE_PATH_MAX_LEN` code points, none of them NUL.
 function isPickedPath(answer: unknown): boolean {
-  const ref = readPickedFolder(answer)?.ref;
+  const folder = readPickedFolder(answer);
+  const ref = folder === undefined ? undefined : folderPathInput(folder);
   return (
     ref !== undefined && ref !== "" && !ref.includes("\0") && [...ref].length <= FILE_PATH_MAX_LEN
   );

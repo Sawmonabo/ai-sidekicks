@@ -14,7 +14,6 @@ import {
   validateWebAuthnAuthenticationVerifyResponse,
 } from "@ai-sidekicks/contracts/webauthn/ceremony";
 
-import { RealClock } from "#renderer/lib/clock.js";
 import {
   base64,
   canonical,
@@ -26,7 +25,7 @@ import {
   urlText,
 } from "../encoding.js";
 import type { BrowserKeys } from "#renderer/store/persistence/web-account.js";
-import { newKeys, thumbprint } from "./keys.js";
+import { issuedAt, newKeys, thumbprint } from "./keys.js";
 import { checked, Expired, startRequest } from "./request.js";
 import { type Enrollment, Unverified } from "./trust.js";
 
@@ -66,11 +65,7 @@ export async function redeem(
     false,
     ["sign"],
   );
-  const bytes = await crypto.subtle.sign(
-    "HMAC",
-    auth,
-    canonical({ proposal, proofKeyThumbprint: await thumbprint(keys) }),
-  );
+  const bytes = await crypto.subtle.sign("HMAC", auth, macInput(proposal, await thumbprint(keys)));
   const response = await startRequest(
     "device.link.redeem",
     { ...proposal, mac: base64(new Uint8Array(bytes)) },
@@ -111,7 +106,7 @@ export async function byPasskey(registration: Registration, signal: AbortSignal)
   const body = {
     ...identity,
     deviceId: keys.deviceId,
-    issuedAt: new Date(new RealClock().now()).toISOString(),
+    issuedAt: issuedAt(),
   };
   const link = { ...body, kind, appVersion, proofKeyThumbprint: await thumbprint(keys) };
   const issued = await checked(
@@ -151,7 +146,15 @@ export async function byPasskey(registration: Registration, signal: AbortSignal)
   };
 }
 
-/** The host and recipient hash exactly the same unsigned proposal and machine keys. */
+/** Cover exactly the submitted fields and the proof key that will take the grant. */
+export function macInput(
+  proposal: Omit<DeviceLinkRedeemRequest, "mac">,
+  proofKeyThumbprint: string,
+): Uint8Array<ArrayBuffer> {
+  return canonical({ proposal, proofKeyThumbprint });
+}
+
+/** Both devices compare the same keys in the same byte order. */
 export async function comparisonDigits(
   secret: Uint8Array<ArrayBuffer>,
   linking: IdentityPublicKey,

@@ -17,12 +17,13 @@ import type { TransportReachability } from "../transport/reconnect.js";
  * the signal has not.
  */
 export function subscribeDaemonStatus(
-  bridge: PlatformBridge,
+  bridge: Pick<PlatformBridge, "daemon" | "transportReconnect" | "web">,
   onReport: (state: MainProcessState) => void,
 ): Unsubscribe {
   return bridge.daemon.subscribe(DAEMON_STATUS_TOPIC, {}, (state) => {
     const reachability = reachabilityOf(state.connection);
-    if (reachability !== undefined) {
+    // The web connection owns reachability even when no window is displaying it.
+    if (!bridge.web && reachability !== undefined) {
       bridge.transportReconnect.reportService(reachability);
     }
     onReport(state);

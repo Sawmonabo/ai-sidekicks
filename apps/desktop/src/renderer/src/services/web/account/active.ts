@@ -9,13 +9,14 @@ import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { validateDevicePushKeyReadResponse } from "@ai-sidekicks/contracts/push";
 import { validateRelayNegotiationResponse } from "@ai-sidekicks/contracts/relay/negotiation";
 
-import { RealClock } from "#renderer/lib/clock.js";
+import { issuedAt } from "./keys.js";
+import { BrowserSettings } from "./settings.js";
 import type { WebAccount } from "../account.js";
 import { follow } from "./feed.js";
 import type { Identity } from "#renderer/store/persistence/web-account.js";
 import { Access, forget, remember, watchIdentity } from "./identity.js";
 import type { Link } from "./link.js";
-import { Refused, SignedOut } from "./request.js";
+import { empty, Refused, SignedOut } from "./request.js";
 import { Trust, Unverified } from "./trust.js";
 
 export interface SessionEvents {
@@ -44,11 +45,12 @@ export function connect(
   const session = new AbortController();
   const ended = new AbortController();
   const bound = AbortSignal.any([session.signal, lifetime]);
-  const access = new Access(keys, bound, () => end(false), fresh?.grant.accessToken);
+  const access = new Access(keys, bound, end, fresh?.grant.accessToken);
   const listeners = new Set<() => void>();
   let trust = new Trust();
   let state: ReturnType<WebAccount["feed"]> = "offline";
   let latest: DeviceListSnapshot | undefined;
+  let reading: ReturnType<WebAccount["reading"]> | undefined;
 
   let asOf = "";
   let updating = Promise.resolve();
@@ -60,23 +62,45 @@ export function connect(
     key: keys.channel,
     signal: ended.signal,
     justLinked: !!fresh,
+    settings: new BrowserSettings(
+      access,
+      keys,
+      () => {
+        if (
+          !latest ||
+          bound.aborted ||
+          state === "unverified" ||
+          latest.statementHead !== trust.head
+        )
+          throw new Unverified();
+        return trust;
+      },
+      () => account.snapshot().userHandle,
+      bound,
+    ),
+    retry: () => retry(),
     snapshot: () => {
       if (!latest) throw new Unverified();
       return latest;
     },
     feed: () => state,
-    reading: () => {
+    reading: (displaced = false) => {
+      if (reading && reading.displaced === displaced) return reading;
       const list = account.snapshot();
-      if (state === "unverified")
-        return { type: "unread", reason: "unreachable", displaced: false };
+      if (state === "unverified") {
+        reading = { type: "unread", reason: "unreachable", displaced };
+        return reading;
+      }
       const keyReplacements = Array.from(trust.replacements, ([machineId, statement]) => ({
         machineId,
         statement,
       }));
-      const base = { list, displaced: false, keyReplacements };
-      return state === "online"
-        ? { type: "live", ...base }
-        : { type: "held", reason: "unreachable", asOf, ...base };
+      const base = { list, displaced, keyReplacements };
+      reading =
+        state === "online" && !displaced
+          ? { type: "live", ...base }
+          : { type: "held", reason: "unreachable", asOf, ...base };
+      return reading;
     },
     statementHead: () => (bound.aborted || state === "unverified" ? null : trust.head),
     subscribe: (listener) => {
@@ -125,7 +149,6 @@ export function connect(
         throw new RelayError("lost");
       }
     },
-    signOut: () => end(true),
     pushKey: () => access.call("device.pushKey.read", {}, validateDevicePushKeyReadResponse),
     pushAddress: async (request: DevicePushAddressUpdateRequest) => {
       await access.call("device.pushAddress.update", request, empty);
@@ -144,17 +167,18 @@ export function connect(
   }
 
   function publish() {
+    reading = undefined;
     for (const listener of listeners) listener();
   }
 
-  async function end(signOut: boolean) {
+  async function end() {
     if (ended.signal.aborted) return;
     session.abort();
     ended.abort();
     publish();
     let failed = false;
     try {
-      await forget(deviceId, signOut);
+      await forget(deviceId);
     } catch {
       failed = true;
     }
@@ -199,7 +223,7 @@ export function connect(
         await work();
       })
       .catch(async (error: unknown) => {
-        if (error instanceof SignedOut) await end(false);
+        if (error instanceof SignedOut) await end();
         if (error instanceof Unverified) interrupted("unverified");
         throw error;
       });
@@ -228,7 +252,7 @@ export function connect(
       latest.passkeys.length !== list.passkeys.length ||
       latest.passkeys.some((row, i) => row.passkeyId !== list.passkeys[i]?.passkeyId);
     const renamed = latest?.account.displayName !== list.account.displayName;
-    asOf = new Date(new RealClock().now()).toISOString();
+    asOf = issuedAt();
     latest = list;
     state = "online";
     if (
@@ -262,18 +286,12 @@ export function connect(
     publish();
   }
   const close = watchIdentity((id) => {
-    if (id === deviceId) void end(false);
+    if (id === deviceId) void end();
   });
   bound.addEventListener("abort", close, { once: true });
-  follow(access, bound, {
+  const retry = follow(access, bound, {
     snapshot: (list) => serialized(() => snapshot(list)),
     interrupted,
-    revoked: () => end(false),
+    revoked: end,
   });
-}
-
-function empty(value: unknown): value is Record<string, never> {
-  return (
-    !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0
-  );
 }

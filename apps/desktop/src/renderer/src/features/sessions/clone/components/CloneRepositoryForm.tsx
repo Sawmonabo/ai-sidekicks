@@ -1,3 +1,4 @@
+import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
 import { useId, useLayoutEffect, useRef } from "react";
 import { AttachWarning } from "#renderer/components/AttachConfirm/AttachWarning.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -12,7 +13,8 @@ export function CloneRepositoryForm(props: CloneRepositoryOptions): React.JSX.El
   const field = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
     field.current?.focus();
-  }, []);
+  }, [clone.request]);
+  if (clone.request) return <MachineFolderPicker request={clone.request} />;
   return (
     <form
       className="meridian-clone-form"

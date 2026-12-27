@@ -5,7 +5,8 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { placedFolderInput } from "#renderer/services/daemon/folder.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
@@ -22,6 +23,7 @@ export function CloneFolder(props: {
   readonly projectCount: number;
 }): ReactNode {
   const { bridge, preferences } = props;
+  const picker = useFolderPicker(bridge, "preference");
   const clock = useClock();
   const { submit, pending, refusal } = useRowEdit();
   const saved = preferences.settings.cloneFolder;
@@ -63,12 +65,9 @@ export function CloneFolder(props: {
               className="meridian-clickable-word"
               disabled={pending || preferences.isPending("cloneFolder")}
               onClick={() => {
-                submit(
-                  () => pickFolder(bridge),
-                  (picked) => {
-                    if (picked !== null) preferences.choose("cloneFolder", { path: picked.ref });
-                  },
-                );
+                submit(picker.pick, (picked) => {
+                  if (picked !== null) preferences.choose("cloneFolder", placedFolderInput(picked));
+                });
               }}
             >
               Change…

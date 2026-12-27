@@ -82,6 +82,16 @@ export class AttentionSummary {
   }
 }
 
+/** Only a spent automatic retry presents a manual retry, on the same stream. */
+export function withAttentionRetry(
+  feed: AttentionFeed,
+  reading: AttentionReading,
+): AttentionReading {
+  return reading.phase === "failed" && reading.retryStanding === "spent"
+    ? { ...reading, readAgain: () => attentionProjections.reread(feed) }
+    : reading;
+}
+
 /** A failed read cannot turn a filled dot hollow. Only the service can mark an entry seen. */
 export function unseenCompletionsOf(reading: AttentionReading): ReadonlySet<string> | undefined {
   if (reading.phase === "read") return reading.summary.unseenCompletions;

@@ -1,17 +1,17 @@
 import { useRef, useState } from "react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
-import type { PickedFolder } from "#shared/preload-api.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { folderPathInput, type FolderSelection } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PluginRefusal } from "../components/PluginRefusal.js";
 
-/** Repository text and a folder token are separate choices. Only main can supply a folder path. */
+/** A repository address and a folder chosen on the machine are separate choices. */
 export function AddMarketplace({
   terminals,
   onSettled,
@@ -22,11 +22,12 @@ export function AddMarketplace({
   readonly onCancel: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const picker = useFolderPicker(bridge);
   const sections = useProviderSections();
   const [provider, setProvider] = useState(sections[0]?.provider);
   const address = useRef<HTMLInputElement>(null);
   const [hasAddress, setHasAddress] = useState(false);
-  const [folder, setFolder] = useState<PickedFolder>();
+  const [folder, setFolder] = useState<FolderSelection>();
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const [reviewed, setReviewed] = useState<string>();
@@ -46,7 +47,7 @@ export function AddMarketplace({
     if (pending || !terminal) return;
     setFailure(undefined);
     setPending(true);
-    const chosen = await pickFolder(bridge);
+    const chosen = await picker.pick();
     setPending(false);
     if (chosen.status === "refused") setFailure(chosen.refusal);
     else if (chosen.value !== null) {
@@ -65,7 +66,7 @@ export function AddMarketplace({
       provider,
       terminal,
       source: folder
-        ? { kind: "folder", folderPath: folder.ref }
+        ? { kind: "folder", folderPath: folderPathInput(folder) }
         : { kind: "repository", address: takeWriteOnlyValue(address.current).trim() },
     });
     setPending(false);

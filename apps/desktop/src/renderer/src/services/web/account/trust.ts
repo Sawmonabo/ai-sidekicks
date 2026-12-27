@@ -1,6 +1,11 @@
 // Walk the issuer's append-only account history from its signed opening. The
 // current installation pins its own enrollment and then the last accepted head.
-import type { DeviceLinkRedeemResponse, DeviceListSnapshot } from "@ai-sidekicks/contracts/device";
+import type { AccountPasskeyListResponse } from "@ai-sidekicks/contracts/account/sign-in";
+import type {
+  DeviceLinkRedeemResponse,
+  DeviceListSnapshot,
+  TrustedMachineKey,
+} from "@ai-sidekicks/contracts/device";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type {
   DeviceId,
@@ -8,6 +13,7 @@ import type {
   IdentityPublicKey,
   MachineAddedStatement,
   PasskeyPublicKey,
+  AccountPasskeyAddedStatement,
   TrustStatement,
   TrustStatementSignature,
 } from "@ai-sidekicks/contracts/trust-statement";
@@ -27,7 +33,11 @@ export class Unverified extends Error {}
 export class Trust {
   readonly machines: Map<MachineId, MachineAddedStatement>;
   readonly devices: Map<DeviceId, DeviceLinkedStatement>;
-  readonly passkeys: Map<string, PasskeyPublicKey>;
+  readonly passkeys: Map<
+    string,
+    { statement: AccountPasskeyAddedStatement; addition: string; deviceKeys: string[] }
+  >;
+  readonly #revoked: Map<string, string>;
   readonly replacements: Map<MachineId, string>;
   readonly #seen: Set<string>;
   readonly #positions: Map<string, number>;
@@ -40,6 +50,7 @@ export class Trust {
     this.replacements = new Map(prior?.replacements);
     this.devices = new Map(prior?.devices);
     this.passkeys = new Map(prior?.passkeys);
+    this.#revoked = new Map(prior ? prior.#revoked : []);
     this.#seen = new Set(prior ? prior.#seen : []);
     this.#positions = new Map(prior ? prior.#positions : []);
     this.#statements = prior ? [...prior.#statements] : [];
@@ -77,6 +88,34 @@ export class Trust {
     )
       throw new SignedOut();
     return next;
+  }
+
+  passkeyList(): AccountPasskeyListResponse {
+    if (!this.head) throw new Unverified();
+    return {
+      head: this.head,
+      passkeys: Array.from(this.passkeys.values(), ({ statement, addition, deviceKeys }) => {
+        const revokedDevice = deviceKeys
+          .map((key) => this.#revoked.get(key))
+          .find((name) => name !== undefined);
+        return {
+          addition,
+          platform: statement.platform,
+          addedAt: statement.issuedAt,
+          ...(revokedDevice ? { revokedDevice } : {}),
+        };
+      }),
+    };
+  }
+
+  checkMachines(keys: readonly TrustedMachineKey[]): void {
+    const ids = new Set(this.machines.keys());
+    for (const { machineId, identityKey } of keys)
+      requireMatch(
+        ids.delete(machineId) &&
+          this.machines.get(machineId)?.identityKey.publicKey === identityKey.publicKey,
+      );
+    requireMatch(ids.size === 0);
   }
 
   checkList(list: DeviceListSnapshot): void {
@@ -125,7 +164,11 @@ export class Trust {
           throw new Unverified();
         await verifyKey(statement.identityKey, signature.signature, bytes);
       } else if (signature.signer === "passkey") {
-        await verifyPasskey(this.passkeys.get(signature.passkeyId), signature, hash);
+        await verifyPasskey(
+          this.passkeys.get(signature.passkeyId)?.statement.publicKey,
+          signature,
+          hash,
+        );
       } else {
         const key =
           signature.signer === "machine"
@@ -161,15 +204,7 @@ export class Trust {
             requireMatch(
               signers.length === 1 && signers.some((key) => sameKey(key, comparison.linkingKey)),
             );
-            const ids = new Set(this.machines.keys());
-            for (const machine of comparison.machineKeys) {
-              requireMatch(
-                ids.delete(machine.machineId) &&
-                  this.machines.get(machine.machineId)?.identityKey.publicKey ===
-                    machine.identityKey.publicKey,
-              );
-            }
-            requireMatch(ids.size === 0);
+            this.checkMachines(comparison.machineKeys);
           } else if (enrollment?.type === "passkey") {
             const [signature] = signatures;
             requireMatch(
@@ -199,11 +234,23 @@ export class Trust {
       case "account.passkey.added":
         requireMatch(!this.passkeys.has(statement.passkeyId));
         this.#add(base64(utf8(statement.publicKey.coseKey)));
-        this.passkeys.set(statement.passkeyId, statement.publicKey);
+        this.passkeys.set(statement.passkeyId, {
+          statement,
+          addition: head,
+          deviceKeys: signatures.flatMap((signature) => {
+            if (signature.signer !== "device") return [];
+            const signer = this.devices.get(signature.deviceId);
+            return signer ? [signer.identityKey.publicKey] : [];
+          }),
+        });
         break;
-      case "device.revoked":
-        requireMatch(this.devices.delete(statement.deviceId));
+      case "device.revoked": {
+        const device = this.devices.get(statement.deviceId);
+        if (!device) throw new Unverified();
+        this.#revoked.set(device.identityKey.publicKey, device.name);
+        this.devices.delete(statement.deviceId);
         break;
+      }
       case "machine.removed":
         this.replacements.delete(statement.machineId);
         requireMatch(this.machines.delete(statement.machineId));

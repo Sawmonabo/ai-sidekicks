@@ -17,7 +17,6 @@ import {
   type Check,
   type Procedures,
   refresh,
-  revoke,
   SignedOut,
   startRequest,
 } from "./request.js";
@@ -122,8 +121,8 @@ export async function whileLinked<T>(
   });
 }
 
-export async function forget(id: DeviceId, endFamily: boolean): Promise<void> {
-  const removed = await navigator.locks.request(DATABASE, async () => {
+export async function forget(id: DeviceId): Promise<void> {
+  await navigator.locks.request(DATABASE, async () => {
     const identity = await saved();
     if (identity?.keys.deviceId !== id) return;
     await save(undefined);
@@ -131,7 +130,5 @@ export async function forget(id: DeviceId, endFamily: boolean): Promise<void> {
     notify.postMessage(id);
     notify.close();
     await forgetNotifications(id);
-    return identity;
   });
-  if (removed && endFamily) await revoke(removed.refreshToken);
 }

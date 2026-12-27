@@ -53,6 +53,7 @@ use sidekicks_store::events::session::read::{
 };
 
 use crate::console_state::{read_session_max_steps_per_turn, read_session_mode};
+use crate::directory::lookups::session_exists;
 use crate::permission_level::{SessionPermission, read_session_permission};
 use crate::projector::{SessionRebuildError, rebuild_session};
 use crate::records::DaemonSessionRecord;
@@ -67,13 +68,13 @@ use crate::transcript::reasoning::read_reasoning;
 use crate::transcript::run_facts::TranscriptRunFactsReader;
 use crate::transcript::window::{TranscriptReadError, read_transcript_window};
 
-/// The statements the service's reads run: its own seven (the row, the tags, the live runs, the
+/// The statements the service's reads run: its own eight (the row, its existence, the tags, the live runs, the
 /// standing sequences, the level and the console's two reads), the run facts' three, the five
 /// shared event reads (the head, the rows after a position of every type and of named types, a
 /// sequence window and the rows at named sequences), and the transcript reads' eight (the rows
 /// before a position, a stored row, a window's bodies, the turn attribution's three seeds and its
 /// read of a sent message's move, and a hand-over brief page).
-pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 8;
+pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 8 + 3 + 5 + 8;
 
 /// A negative limit reads every event.
 pub(crate) const NO_LIMIT: i64 = -1;
@@ -316,6 +317,15 @@ impl SessionService {
     /// is purged.
     pub fn forget_session_block_cuts(&self, session_id: &SessionId) {
         self.block_cuts.forget_session_block_cuts(session_id);
+    }
+
+    /// Resolve an address against the same directory row as `session.read`.
+    /// A database failure is distinct from an absent session.
+    pub async fn holds_session(&self, session_id: SessionId) -> Result<bool, SessionServiceError> {
+        self.run_read(ReadLength::Short, move |reader, _| {
+            Ok(session_exists(reader, &session_id)?)
+        })
+        .await
     }
 
     /// The session's record, its transcript cursors, its runs not yet ended and its standing

@@ -190,7 +190,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineRegisterRequest>(),
         Definition::read::<MachineRemoteControlReadRequest>(),
         Definition::read::<MachineRemoteControlUpdateRequest>(),
-        Definition::read::<MachineRemoteControlResponse>(),
+        Definition::read::<MachineRemoteControlResponse>().checked(),
         Definition::read::<MachineStatementAcknowledgeRequest>(),
         Definition::read::<MachineRenameRequest>(),
         Definition::read::<MachineRemoveRequest>(),

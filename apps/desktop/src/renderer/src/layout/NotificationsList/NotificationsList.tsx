@@ -7,7 +7,8 @@ import { ListActionButton } from "#renderer/components/ListActionButton/ListActi
 import { useAgesNow } from "#renderer/hooks/useAgesNow.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { type AttentionReading } from "#renderer/store/attention/summary.js";
+import type { BellReading } from "#renderer/store/attention/bell.js";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { useNotificationCursor } from "./hooks/useNotificationCursor.js";
 import { NotificationsListBody } from "./NotificationsListBody.js";
 
@@ -21,12 +22,12 @@ export interface NotificationsListProps {
   readonly firstEntryRef?: React.RefObject<HTMLElement | null>;
   readonly onClose: () => void;
   /** The projection read's result; the destination performs it and the session list shares it. */
-  readonly reading: AttentionReading;
+  readonly reading: BellReading;
   /**
    * Opens the entry's session, workflow run or provider section in Settings › Providers.
    * The destination is already resolved.
    */
-  readonly onOpen?: (place: AppRoute) => void;
+  readonly onOpen?: (place: AppRoute, machineId?: MachineId) => void;
 }
 
 /**

@@ -2,7 +2,8 @@
 // browser. Device capabilities belong to the linked browser, never to the selected machine.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { ClipboardContent, DaemonWire, PreloadApi } from "#shared/preload-api.js";
-import type { WebPresence } from "../web/bridge/presence.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
+import type { MachineBell } from "#renderer/store/attention/bell.js";
 import type { WebAccount } from "../web/account.js";
 import type { WebMachine } from "../web/channel.js";
 import type { WebFiles } from "../web/files.js";
@@ -14,12 +15,22 @@ import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 /** The selected desktop, fixture or browser host. Rendered, never inferred. */
 export type PlatformBridgeSource = "live" | "fixture" | "web";
 
+/** A known notification target already names its computer. A pasted address does not. */
+export interface MachineNavigation {
+  readonly current: MachineId;
+  readonly bell: MachineBell;
+  openOn(id: MachineId, route: AppRoute): void;
+  openAddress(route: Extract<AppRoute, { kind: "session" }>, here: () => void): void;
+  cancelAddress(): void;
+}
+
 /** The bridge a window holds: the host's capabilities and the signals every host answers. */
 export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "keyboardMap"> {
+  readonly machines?: MachineNavigation;
   readonly web?: {
     readonly account: WebAccount;
     readonly machine: WebMachine;
-    readonly presence: WebPresence;
+    readonly view: AbortSignal;
     select(id: MachineId): void;
     guardSwitch(guard: (commit: () => void) => void): () => void;
   };

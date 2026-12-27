@@ -7,11 +7,30 @@ import { machineSettingsHolder } from "../machine-settings/holder.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { BridgeFeeds } from "./bridge-feeds.js";
 import { openLatestFrame } from "./latest-frame.js";
-import type { DaemonReply } from "./reply.js";
+import type { ControlPlaneResult } from "#shared/daemon/method-bindings.js";
+import type { WebAccount } from "../web/account.js";
+import type { Selection } from "../web/account/settings.js";
+import { callDaemon, type DaemonReply } from "./reply.js";
+
+/** Signed-in authority chosen by the host. A browser never acts through a computer. */
+export type DeviceSource = PlatformBridge | WebAccount;
 
 /** The Devices page and attribution follow the same account. SharedFeed forgets its
  * reading on last release. A different sign-in or transport gets a fresh list. */
 export const deviceAccountFor: typeof accountFeed = new BridgeFeeds(accountFeed).feedFor;
+
+/** Desktop delegates to its service. The browser only uses its own signed account. */
+export function callDevice<M extends Selection["procedure"]>(
+  source: DeviceSource,
+  request: Selection & { readonly procedure: M },
+): Promise<DaemonReply<ControlPlaneResult<M>>> {
+  if ("daemon" in source) {
+    if (!source.web) return callDaemon<M>(source, "controlPlane.call", request);
+    source = source.web.account;
+  }
+  const { settings } = source;
+  return settings.reply(() => settings.call<M>(request));
+}
 
 type Account = DaemonReply<AccountSignInState>;
 type Devices = DaemonReply<DeviceListReading>;
@@ -25,7 +44,19 @@ interface AccountState {
 function accountFeed(bridge: PlatformBridge) {
   const clock = new RealClock();
   return new SharedFeed<Account, AccountState | undefined>(
-    (publish) => openLatestFrame(bridge, clock, ACCOUNT_SIGN_IN_STREAM, {}, publish),
+    (publish) => {
+      const account = bridge.web?.account;
+      if (!account) return openLatestFrame(bridge, clock, ACCOUNT_SIGN_IN_STREAM, {}, publish);
+      const update = () => {
+        const { userId, displayName } = account.snapshot().account;
+        publish({
+          status: "served",
+          value: { state: "signedIn", userId, displayName, relayOrigin: account.issuer },
+        });
+      };
+      update();
+      return account.subscribe(update);
+    },
     {
       initial: undefined,
       open: () => (previous, reply) => {
@@ -35,7 +66,8 @@ function accountFeed(bridge: PlatformBridge) {
         let devices: AccountState["devices"];
         if (state?.state === "signedIn" && state.relayOrigin !== null) {
           const same =
-            previous?.connection === connection &&
+            previous !== undefined &&
+            (bridge.web !== undefined || previous.connection === connection) &&
             before?.state === "signedIn" &&
             before.relayOrigin === state.relayOrigin &&
             before.userId === state.userId;
@@ -50,6 +82,12 @@ function accountFeed(bridge: PlatformBridge) {
 function deviceFeed(bridge: PlatformBridge, clock: RealClock, connection: symbol) {
   const feed = new SharedFeed<Devices, Devices | undefined>(
     (publish) => {
+      const account = bridge.web?.account;
+      if (account) {
+        const update = () => publish({ status: "served", value: account.reading() });
+        update();
+        return account.subscribe(update);
+      }
       const enabled = (): boolean | undefined =>
         machineSettingsHolder.valueIfCurrent(bridge)?.snapshot().reading?.settings.remoteControl;
       return openLatestFrame(

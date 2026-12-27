@@ -1,11 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { ProjectCloneFolderReadResponse } from "@ai-sidekicks/contracts/repo/clone";
-import type { PickedFolder } from "#shared/preload-api.js";
+import {
+  useFolderPicker,
+  type FolderRequest,
+} from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { placedPath } from "#renderer/lib/place.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { MemoizedLoad } from "#renderer/lib/memoized-load.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { folderPathInput, type FolderSelection } from "#renderer/services/daemon/folder.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { UnsettledClone, type CloneSubmission } from "../submit.js";
@@ -23,7 +27,8 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
   const { bridge, projectId } = options;
   const clock = useClock();
   const [input, setInput] = useState<string>();
-  const [chosen, setChosen] = useState<PickedFolder>();
+  const picker = useFolderPicker(bridge, "clone");
+  const [chosen, setChosen] = useState<FolderSelection>();
   const [isBusy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [revision, setRevision] = useState(0);
@@ -42,7 +47,7 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
       new MemoizedLoad(() =>
         callDaemon(bridge, "project.clone.folder.read", {
           ...(projectId === undefined ? {} : { projectId }),
-          ...(chosen === undefined ? {} : { parentFolder: chosen.ref }),
+          ...(chosen === undefined ? {} : { parentFolder: folderPathInput(chosen) }),
           ...(input ? { url: input } : {}),
         }),
       ),
@@ -76,7 +81,7 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
     }
     setBusy(true);
     try {
-      const reply = await pickFolder(bridge);
+      const reply = await picker.pick();
       claim.settle(() => {
         setBusy(false);
         if (reply.status === "refused") {
@@ -123,6 +128,8 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
     }
   }
 
+  const destination =
+    url.length === 0 ? current?.folder : (current?.destination ?? current?.folder);
   const folderFailed = folder?.status === "refused";
   return {
     url,
@@ -130,7 +137,8 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
       setInput(input);
       setFailure(undefined);
     },
-    destination: url.length === 0 ? current?.folder : (current?.destination ?? current?.folder),
+    request: picker.request,
+    destination: destination === undefined ? undefined : placedPath(destination, current?.place),
     isBusy,
     failure: folderFailed ? "Couldn't read the clone folder" : failure,
     readAgain: folderFailed
@@ -154,6 +162,7 @@ export function useCloneRepository(options: CloneRepositoryOptions): CloneReposi
 }
 
 interface CloneRepository {
+  readonly request: FolderRequest | undefined;
   readonly url: string;
   readonly changeUrl: (url: string) => void;
   readonly destination: string | undefined;

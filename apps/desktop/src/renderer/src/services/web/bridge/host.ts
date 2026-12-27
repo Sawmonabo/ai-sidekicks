@@ -1,7 +1,7 @@
 // Browser capabilities live on the device. No URL or clipboard action is sent to the machine.
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import type { MachineClock } from "#shared/app-facts.js";
-import type { ClipboardContent } from "#shared/preload-api.js";
+import { copyContent } from "./clipboard.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { HOST_PLATFORM } from "../../platform/live-bridge.js";
 import type { WebNotifications } from "../notifications.js";
@@ -87,20 +87,4 @@ function machineClock(): MachineClock {
     hour: "numeric",
   }).resolvedOptions();
   return { regionLocale: locale, hourCycle: hour12 ? "h12" : "h23" };
-}
-
-/** Browser clipboard writes are atomic. Pass all available flavors to one ClipboardItem. */
-async function copyContent(content: ClipboardContent): Promise<void> {
-  if ("text" in content && content.html === undefined) {
-    await navigator.clipboard.writeText(content.text);
-    return;
-  }
-  const flavors: Record<string, Blob> = {};
-  if ("png" in content) flavors["image/png"] = new Blob([content.png], { type: "image/png" });
-  else {
-    flavors["text/plain"] = new Blob([content.text], { type: "text/plain" });
-    if (content.html !== undefined)
-      flavors["text/html"] = new Blob([content.html], { type: "text/html" });
-  }
-  await navigator.clipboard.write([new ClipboardItem(flavors)]);
 }

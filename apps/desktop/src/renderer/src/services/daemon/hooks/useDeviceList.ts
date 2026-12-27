@@ -31,14 +31,15 @@ export function useDeviceList(remoteControl: boolean | undefined) {
       devices?.reread();
     previous.current = remoteControl;
   }, [remoteControl, devices]);
-  return { reply, retry: () => devices?.reread() };
+  return { reply, retry: bridge.web?.account.retry ?? (() => devices?.reread()) };
 }
 
 /** A local-only session never dials the account in order to label a row. */
 export function useDeviceName(deviceId: string | undefined): string | undefined {
   const bridge = usePlatformBridge();
   const settings = useMachineSettingsStore(bridge, false);
-  const readEnabled = () => settings.value?.snapshot().reading?.settings.remoteControl === true;
+  const readEnabled = () =>
+    bridge.web !== undefined || settings.value?.snapshot().reading?.settings.remoteControl === true;
   const enabled = useSyncExternalStore(settings.subscribe, readEnabled, readEnabled);
   const account = enabled && deviceId !== undefined ? deviceAccountFor(bridge) : undefined;
   const devices = useSharedFeedState(account, undefined, (state) => state?.devices);

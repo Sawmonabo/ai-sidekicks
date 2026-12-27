@@ -5,8 +5,11 @@
 // from its three producers: the boot cover, the palette's open state and the window store's
 // `isModalDialogOpen`.
 
-import { useId, useLayoutEffect, useRef } from "react";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import type { BellReading } from "#renderer/store/attention/bell.js";
+import { useId, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
+import { MachineFolderDialog } from "#renderer/components/MachineFolderPicker/MachineFolderDialog.js";
 import { WindowToasts } from "./WindowToasts.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { isScreenBehindList } from "#renderer/store/window/store.js";
@@ -69,6 +72,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const { context, screenRegistry, palette, lastSettingsPage } = props;
   const { frameStore } = context;
   const { reading } = useAttention();
+  const { machines } = context.bridge;
+  const bell = machines?.bell;
+  const notices = useSyncExternalStore<BellReading>(
+    bell?.subscribe ?? subscribeToNothing,
+    bell?.snapshot ?? (() => reading),
+  );
   const route = useWindowStore(frameStore, (state) => state.route);
   const banners = useWindowStore(frameStore, (state) => state.banners);
   // A boolean, so a window with no card up re-renders on nothing.
@@ -157,7 +166,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     frameStore,
   ]);
 
-  function openNotification(place: AppRoute): void {
+  function openNotification(place: AppRoute, id?: MachineId): void {
+    if (id && machines && machines.current !== id) {
+      machines.openOn(id, place);
+      return;
+    }
     frameStore.navigate(place, {
       fromNotifications: true,
       afterCommit: (destination) => {
@@ -218,7 +231,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           isExpanded: sessionsTrackList === "notifications",
           controlsId: notificationsListId,
           buttonRef: notificationsButton,
-          ...(reading.phase === "read" ? { count: reading.summary.waiting.length } : {}),
+          ...(notices.phase === "read" ? { count: notices.summary.waiting.length } : {}),
           onToggle: toggleNotifications,
         },
         isUpdateStaged: props.isUpdateStaged,
@@ -236,7 +249,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
             id={notificationsListId}
             firstEntryRef={firstEntry}
             onClose={toggleNotifications}
-            reading={reading}
+            reading={notices}
             onOpen={openNotification}
           />
         ) : undefined
@@ -256,6 +269,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       }}
       overlays={
         <>
+          <MachineFolderDialog />
           <SessionSearch bridge={context.bridge} frameStore={frameStore} />
           <CommandPalette
             {...palette}
@@ -270,4 +284,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       {props.children}
     </AppFrame>
   );
+}
+
+function subscribeToNothing(): () => void {
+  return () => undefined;
 }

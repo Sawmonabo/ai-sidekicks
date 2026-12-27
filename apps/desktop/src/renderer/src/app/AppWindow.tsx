@@ -12,6 +12,7 @@
 import { createPortal, flushSync } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
+import { FolderPickerProvider } from "#renderer/components/MachineFolderPicker/FolderPickerProvider.js";
 import { OwnerWindowProvider } from "#renderer/components/OwnerWindow/OwnerWindowProvider.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useLocationHash } from "#renderer/routing/hooks/useLocationHash.js";
@@ -130,7 +131,9 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
         clock={clock}
       >
         <ModalClaimsContext value={frameStore.modalDialogClaims}>
-          <WindowContents {...props} />
+          <FolderPickerProvider bridge={props.bridge}>
+            <WindowContents {...props} />
+          </FolderPickerProvider>
         </ModalClaimsContext>
       </AttentionProvider>
       {cover === undefined ? null : (
@@ -166,7 +169,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   const route = useWindowStore(frameStore, (state) => state.route);
   const lastOpenedSessionId = useWindowStore(frameStore, (state) => state.lastOpenedSessionId);
 
-  useHashRouteBinding(frameStore, hash, ownerWindow, bridge.source === "web");
+  useHashRouteBinding(frameStore, hash, ownerWindow, bridge.source === "web", bridge.machines);
 
   useGoneSessionReturn(frameStore, appStores.sessionStoreRegistry);
 

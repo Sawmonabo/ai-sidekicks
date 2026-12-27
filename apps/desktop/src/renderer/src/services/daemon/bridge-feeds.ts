@@ -11,12 +11,12 @@ import { openReopeningSubscription } from "../transport/reopening-subscription.j
 import type { PlatformBridge } from "../platform/bridge.js";
 
 /** Every view of a bridge shares the same feed identity, including across a manual retry. */
-export class BridgeFeeds<Feed> {
-  readonly #create: (bridge: PlatformBridge) => Feed;
-  readonly #feeds = new WeakMap<PlatformBridge, Feed>();
+export class BridgeFeeds<Feed, Bridge extends object = PlatformBridge> {
+  readonly #create: (bridge: Bridge) => Feed;
+  readonly #feeds = new WeakMap<Bridge, Feed>();
 
   /** The feed for this bridge, made on first use. Making a feed opens no subscription. */
-  public readonly feedFor = (bridge: PlatformBridge): Feed => {
+  public readonly feedFor = (bridge: Bridge): Feed => {
     const held = this.#feeds.get(bridge);
     if (held !== undefined) {
       return held;
@@ -26,14 +26,14 @@ export class BridgeFeeds<Feed> {
     return feed;
   };
 
-  public constructor(create: (bridge: PlatformBridge) => Feed) {
+  public constructor(create: (bridge: Bridge) => Feed) {
     this.#create = create;
   }
 }
 
 /** A list can stay visible during reconnect. Only its current stream can authorize an action. */
 export function currentListFeed<Frame>(
-  bridge: PlatformBridge,
+  bridge: Pick<PlatformBridge, "daemon" | "transportReconnect">,
   subject: typeof PROJECT_LIST_STREAM | typeof SESSION_LIST_STREAM | typeof ATTENTION_STREAM,
   readers: { reread(feed: ListFeed<Frame>): void },
   received: (payload: unknown, isCurrent: () => boolean) => Frame,

@@ -1,3 +1,4 @@
+import { MachineFolderPicker } from "#renderer/components/MachineFolderPicker/MachineFolderPicker.js";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
@@ -101,6 +102,7 @@ export function NewSessionChoices(
     buttons[movedRowIndex(direction, from, buttons.length, false)]?.focus();
   }
 
+  if (folder.request) return <MachineFolderPicker request={folder.request} />;
   return (
     <div
       className="meridian-new-session__picker"

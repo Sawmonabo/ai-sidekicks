@@ -10,10 +10,12 @@ import { formatDate, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
-import { DEVICES_CONTROLS } from "./controls.js";
-import { usePasskeys } from "./hooks/usePasskeys.js";
+import { ADD_PASSKEY, DEVICES_CONTROLS } from "./controls.js";
+import type { BrowserSettings } from "#renderer/services/web/account/settings.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { usePasskeys, useWebPasskeys } from "./hooks/usePasskeys.js";
 
-/** This app can remove a passkey. Registration belongs to the browser or phone. */
+/** Registration belongs to the browser or phone that will hold the new passkey. */
 export function Passkeys({
   account,
   head,
@@ -24,9 +26,36 @@ export function Passkeys({
   readonly changed?: () => void;
 }): ReactNode {
   const keys = usePasskeys(account, head, changed);
-  const { state, selected, removed } = keys;
   const locale = useClockLocale();
   const clock = useClock();
+  return <Rows keys={keys} clock={clock} locale={locale} />;
+}
+
+export function WebPasskeys({
+  settings,
+  clock,
+  locale,
+  changed,
+}: {
+  readonly settings: BrowserSettings;
+  readonly clock: Clock;
+  readonly locale: string;
+  readonly changed: () => void;
+}): ReactNode {
+  const keys = useWebPasskeys(settings, changed);
+  return <Rows keys={keys} clock={clock} locale={locale} />;
+}
+
+function Rows({
+  keys,
+  clock,
+  locale,
+}: {
+  readonly keys: ReturnType<typeof usePasskeys>;
+  readonly clock: Clock;
+  readonly locale: string;
+}): ReactNode {
+  const { state, selected, removed } = keys;
   return (
     <section
       className="meridian-settings-page__block"
@@ -37,6 +66,24 @@ export function Passkeys({
         Sign in on a new phone or browser with a face scan, fingerprint or screen lock, with no
         other device needed.
       </p>
+      {keys.canAdd && (
+        <div className="meridian-settings-page__actions" {...settingsControlAnchor(ADD_PASSKEY)}>
+          <button
+            type="button"
+            className="meridian-settings-page__action meridian-action-button"
+            disabled={state.kind !== "loaded" || selected !== undefined || keys.pending}
+            onClick={keys.add}
+          >
+            {keys.adding ? "Adding…" : ADD_PASSKEY.label}
+          </button>
+          {keys.addRefusal && (
+            <InlineRefusal
+              code={keys.addRefusal.code}
+              detail={refusedActWords("add passkey", keys.addRefusal)}
+            />
+          )}
+        </div>
+      )}
       {state.kind === "not-loaded" ? (
         <LoadingNotice clock={clock} title="Loading…" />
       ) : state.kind === "failed" ? (

@@ -1,0 +1,59 @@
+.meridian-machine-folders {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding: var(--meridian-space-3);
+  border-radius: var(--meridian-radius-md);
+  color: var(--meridian-text);
+  background: var(--meridian-surface-raised);
+  font-size: var(--meridian-text-md);
+}
+.meridian-machine-folders__line,
+.meridian-machine-folders__path {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+}
+.meridian-machine-folders__line {
+  justify-content: space-between;
+}
+.meridian-machine-folders__path {
+  color: var(--meridian-text-muted);
+}
+.meridian-machine-folders__list {
+  min-inline-size: 0;
+  max-block-size: var(--meridian-enumeration-max-height);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.meridian-machine-folders__rows {
+  position: relative;
+}
+.meridian-machine-folders__row {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+  width: 100%;
+  padding: var(--meridian-space-2);
+  border: none;
+  border-radius: var(--meridian-radius-sm);
+  font: inherit;
+  color: inherit;
+  background: none;
+  cursor: pointer;
+}
+.meridian-machine-folders__row:hover,
+.meridian-machine-folders__row[aria-selected="true"] {
+  background: var(--meridian-hover);
+}
+.meridian-machine-folders__row > span + span {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}

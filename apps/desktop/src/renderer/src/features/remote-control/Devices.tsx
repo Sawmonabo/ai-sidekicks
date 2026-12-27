@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import type { DeviceListReading } from "@ai-sidekicks/contracts/device";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -12,7 +12,7 @@ import type { DevicesPageProps } from "#renderer/registries/devices.js";
 import { useDeviceList } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { WebAccount } from "#renderer/services/web/account.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { DeviceCard, MachineCard } from "./Cards.js";
@@ -21,13 +21,47 @@ import { SharedPorts } from "./SharedPorts.js";
 
 /** The service follows changes only while enabled. Off gives one dated read per request. */
 export function Devices(props: DevicesPageProps): ReactNode {
-  const clock = useClock();
+  if (props.standalone && !("daemon" in props.source))
+    return <AccountList page={props} account={props.source} />;
+  return <Connected {...props} />;
+}
+
+function AccountList({
+  page,
+  account,
+}: {
+  readonly page: DevicesPageProps;
+  readonly account: WebAccount;
+}): ReactNode {
+  const reading = useSyncExternalStore(account.subscribe, account.reading);
+  if (reading.type === "unread")
+    return (
+      <InlineRefusal
+        code="devices-unread"
+        detail="Couldn't load devices"
+        isQuiet
+        onTryAgain={account.retry}
+      />
+    );
+  return <List {...page} reading={reading} refresh={account.retry} />;
+}
+
+function Connected(props: DevicesPageProps): ReactNode {
+  const clock = props.clock;
   const { reply, retry } = useDeviceList(props.remoteControl);
+  const bridge = usePlatformBridge();
   if (!reply) return <LoadingNotice clock={clock} title="Loading…" />;
-  const reading = reply.status === "served" ? reply.value : undefined;
+  const reading =
+    bridge.web && props.browserDisplaced
+      ? bridge.web.account.reading(true)
+      : reply.status === "served"
+        ? reply.value
+        : undefined;
   return (
     <>
-      {reading?.displaced && <Reconnect />}
+      {reading?.displaced && (
+        <Reconnect asOf={reading.type === "held" ? reading.asOf : undefined} />
+      )}
       {reading === undefined || reading.type === "unread" ? (
         <InlineRefusal
           code={reply.status === "refused" ? reply.refusal.code : "devices-unread"}
@@ -42,21 +76,39 @@ export function Devices(props: DevicesPageProps): ReactNode {
   );
 }
 
-function Reconnect(): ReactNode {
+function Reconnect({ asOf }: { readonly asOf: string | undefined }): ReactNode {
   const bridge = usePlatformBridge();
   const edit = useRowEdit();
+  const locale = useClockLocale();
+  const web = bridge.web;
+  const at = asOf ? formatClockTime(asOf, locale, "minute") : undefined;
+  const words = web
+    ? "This device is connected somewhere else too."
+    : "This computer is connected somewhere else too, so other devices cannot reach it.";
   return (
     <div className="meridian-settings-page__actions">
       <AnnouncedLine
         element="span"
-        words="This computer is connected somewhere else too, so other devices cannot reach it."
+        words={web && at ? `${words} Last updated ${at}.` : words}
         politeness="polite"
-      />
+      >
+        {words}
+        {web && at && asOf && (
+          <>
+            {" "}
+            Last updated <WireFigure value={at} hoverLabel={formatZonedDateTime(asOf, locale)} />.
+          </>
+        )}
+      </AnnouncedLine>
       <button
         className="meridian-action-button"
         type="button"
         disabled={edit.pending}
-        onClick={() => edit.submit(() => callDaemon(bridge, "relay.reconnect", {}))}
+        onClick={() =>
+          web
+            ? web.machine.reconnect()
+            : edit.submit(() => callDaemon(bridge, "relay.reconnect", {}))
+        }
       >
         Connect here
       </button>
@@ -79,8 +131,7 @@ function List({
   readonly reading: Exclude<DeviceListReading, { type: "unread" }>;
   readonly refresh: () => void;
 }): ReactNode {
-  const clock = useClock();
-  const locale = useClockLocale();
+  const { clock, locale } = page;
   const { machines, devices, statementHead } = reading.list;
   const local = machines.find((entry) => entry.machineId === page.here);
   const now = useRelativeTimesNow(
@@ -95,7 +146,7 @@ function List({
       <WireFigure value={at} hoverLabel={formatZonedDateTime(reading.asOf, locale)} />
     ) : undefined;
   const changed = (): void => {
-    if (reading.type === "held") refresh();
+    if (reading.type === "held" && !page.browserDisplaced) refresh();
   };
   const common = { page, statementHead, now, historical, changed };
   const revoked = new Map(
@@ -137,6 +188,8 @@ function List({
           Phones and browsers you've linked to reach sessions remotely.
         </p>
         <DeviceLink
+          clock={clock}
+          source={page.source}
           Address={page.Address}
           anchor={page.anchor}
           link={page.link}

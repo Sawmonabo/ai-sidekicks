@@ -2,6 +2,7 @@ import { ChatArtifacts } from "#renderer/services/artifacts/hooks/useSessionArti
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useMemo } from "react";
 
+import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
 import { WebLinkProvider } from "#renderer/components/Markdown/WebLink.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
@@ -53,6 +54,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
   const isServiceUnreachable =
     connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
   const { bridge } = context;
+  const navigation = useLinkNavigation(context);
   const openLink = useOpenWebLink(bridge, context.frameStore, context.sessionStore);
   const readTranscriptPage = useMemo(() => transcriptPageReadThroughDaemon(bridge), [bridge]);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
@@ -62,7 +64,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       kind="transcript"
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
-      <WebLinkProvider open={openLink} navigation={context.frameStore}>
+      <WebLinkProvider open={openLink} navigation={navigation}>
         <ConversationFiles session={context.sessionStore} frameStore={context.frameStore}>
           <WorkflowWindow value={context.frameStore}>
             <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
@@ -88,11 +90,12 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
 /** The same feed at pane scale. Only the child expansion can page this log. */
 export function ChildTranscript(props: ChildConversationProps): React.JSX.Element {
   const { frameStore, bridge } = props.context;
+  const navigation = useLinkNavigation(props.context);
   const openLink = useOpenWebLink(bridge, frameStore, props.sessionStore);
   const { connection } = useMainProcessState(frameStore);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
-    <WebLinkProvider open={openLink} navigation={frameStore}>
+    <WebLinkProvider open={openLink} navigation={navigation}>
       <ConversationFiles session={props.context.sessionStore} frameStore={frameStore}>
         <ChatArtifacts value={undefined}>
           <WorkflowWindow value={frameStore}>
@@ -130,4 +133,24 @@ function registeredTranscriptRowRenderer(): TranscriptRowRenderer {
     );
   }
   return renderer;
+}
+
+function useLinkNavigation({
+  bridge,
+  frameStore,
+}: Pick<TranscriptPaneContext, "bridge" | "frameStore">): RouteNavigation {
+  const { machines } = bridge;
+  return useMemo<RouteNavigation>(
+    () =>
+      machines
+        ? {
+            navigate(target) {
+              if (target.kind === "session")
+                machines.openAddress(target, () => frameStore.navigate(target));
+              else frameStore.navigate(target);
+            },
+          }
+        : frameStore,
+    [machines, frameStore],
+  );
 }

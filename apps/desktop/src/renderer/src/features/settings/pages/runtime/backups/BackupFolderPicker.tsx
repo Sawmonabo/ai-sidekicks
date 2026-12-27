@@ -4,7 +4,7 @@ import { useState } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { desktopFolder, pickFolder } from "#renderer/services/daemon/folder.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 
@@ -24,7 +24,7 @@ export function BackupFolderPicker(props: {
     if (claim === undefined) return;
     setPicking(true);
     setFailure(undefined);
-    void pickFolder(bridge).then((reply) => {
+    void pickFolder(() => desktopFolder(bridge)).then((reply) => {
       claim.settle(() => {
         setPicking(false);
         if (reply.status === "refused") setFailure(reply.refusal);

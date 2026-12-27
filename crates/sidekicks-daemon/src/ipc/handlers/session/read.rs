@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::session::methods::{
-    SessionRead, SessionReadRequest, SessionReadResponse, SessionRecord,
+    SessionExists, SessionExistsResponse, SessionRead, SessionReadRequest, SessionReadResponse,
+    SessionRecord, SessionTargetRequest,
 };
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -27,7 +28,8 @@ struct SessionReadSources {
     addresses: Arc<SessionInboxAddresses>,
 }
 
-/// Registers `session.read`, refusing a session the daemon does not hold `session.notFound`.
+/// Registers `session.exists` and `session.read`. The latter refuses an absent session
+/// with `session.notFound`.
 /// Fails the start when the method is already registered.
 pub(crate) fn register_session_read(
     registry: &mut MethodRegistryBuilder,
@@ -37,6 +39,17 @@ pub(crate) fn register_session_read(
     attachments: Arc<dyn StagedAttachments>,
     addresses: Arc<SessionInboxAddresses>,
 ) -> Result<(), RegistrationError> {
+    let directory = Arc::clone(&sessions);
+    registry.register::<SessionExists, _>(
+        move |request: SessionTargetRequest, _context: HandlerContext| {
+            let directory = Arc::clone(&directory);
+            async move {
+                let exists = directory.holds_session(request.session_id).await?;
+                Ok(SessionExistsResponse { exists })
+            }
+            .boxed()
+        },
+    )?;
     let sources = Arc::new(SessionReadSources {
         sessions,
         list,

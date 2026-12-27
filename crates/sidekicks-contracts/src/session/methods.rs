@@ -233,6 +233,15 @@ pub struct SessionReadRequest {
     pub session_id: SessionId,
 }
 
+/// Whether this machine holds the session named in an address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionExistsResponse {
+    /// The session has a row on this machine.
+    pub exists: bool,
+}
+
 /// One event of the session's log a `session.read` carries whole, at the position the stream
 /// delivers it at.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -699,6 +708,13 @@ pub struct SessionFileSearchResponse {
 methods! {
     /// The `session.*` methods on one session, its searches and its conversion's skipped files.
     pub const SESSION_METHOD_DESCRIPTORS = [
+        /// Checks a session address without reading its contents.
+        SessionExists = query "session.exists" {
+            mutating: false,
+            params: SessionTargetRequest,
+            result: SessionExistsResponse,
+            refusals: [],
+        },
         /// Reads one session.
         SessionRead = query "session.read" {
             mutating: false,
@@ -841,6 +857,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionAddress>(),
         Definition::read::<SessionRecord>(),
         Definition::read::<SessionReadRequest>(),
+        Definition::read::<SessionExistsResponse>().checked(),
         Definition::read::<SessionLiveRun>(),
         Definition::read::<SessionStandingEvent>(),
         Definition::read::<SessionReadResponse>(),

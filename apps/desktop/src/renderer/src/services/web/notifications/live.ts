@@ -3,9 +3,13 @@
 // browser banner, and a browser never claims the local desktop role.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { attentionTarget, isWaiting } from "#shared/attention.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { WebMachine } from "../channel.js";
 import { attentionFeedFor } from "#renderer/services/daemon/attention.js";
-import { attentionProjections, type AttentionReading } from "#renderer/store/attention/summary.js";
+import {
+  attentionProjections,
+  withAttentionRetry,
+  type AttentionReading,
+} from "#renderer/store/attention/summary.js";
 import type { WebAccount } from "../account.js";
 import { isAppVisible } from "../bridge/presence.js";
 import { closeResolved, setCount, show } from "./display.js";
@@ -21,20 +25,33 @@ export interface LiveHost {
   settings(): NotificationSwitches | undefined;
   registration(): ServiceWorkerRegistration | undefined;
   failed(): void;
+  project(reading: AttentionReading): void;
 }
 
-export function followAttention(host: LiveHost, bridge: PlatformBridge): () => void {
+export interface AttentionObserver {
+  ready(): void;
+  detach(): void;
+}
+
+export function followAttention(host: LiveHost, bridge: WebMachine): AttentionObserver {
   const feed = attentionFeedFor(bridge);
   const live = new LiveBanners(host);
   const changed = (): void => {
     const current = attentionProjections.stateOf(feed);
-    if (current.phase === "read" && current.isCurrent()) live.receive(current);
+    if (current.phase === "read") {
+      if (!current.isCurrent()) return;
+      live.receive(current);
+    }
+    host.project(withAttentionRetry(feed, current));
   };
   const detach = attentionProjections.watch(feed, changed);
   changed();
-  return () => {
-    detach();
-    live.stop();
+  return {
+    ready: () => live.ready(),
+    detach: () => {
+      detach();
+      live.stop();
+    },
   };
 }
 
@@ -43,6 +60,7 @@ type Frame = Extract<AttentionReading, { phase: "read" }>;
 class LiveBanners {
   readonly #host: LiveHost;
   #active = true;
+  #ready = false;
   #previous?: Frame;
   #latest?: Frame;
   #running = false;
@@ -53,7 +71,15 @@ class LiveBanners {
   receive(frame: Frame): void {
     if (this.#latest === frame || this.#previous === frame) return;
     this.#latest = frame;
-    if (!this.#running) void this.#drain();
+    if (this.#ready && !this.#running) void this.#drain();
+  }
+
+  /** The bell may have read a frame before its first settings and count record.
+   * Reconcile the newest baseline once, without posting historical banners. */
+  ready(): void {
+    if (this.#ready) return;
+    this.#ready = true;
+    if (this.#latest) void this.#drain();
   }
 
   stop(): void {

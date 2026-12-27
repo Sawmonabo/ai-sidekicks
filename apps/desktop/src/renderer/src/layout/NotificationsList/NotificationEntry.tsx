@@ -4,7 +4,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import { moveWithinRow } from "#renderer/components/WindowedListRow/move-within-row.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatAge, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { formatAge, formatZonedDateTime, formatWireString } from "#renderer/lib/wire/figures.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -20,6 +20,7 @@ import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/Rele
  */
 export function NotificationEntry(props: {
   readonly item: AttentionItem;
+  readonly machineName?: string | undefined;
   readonly tabIndex: number;
   readonly nowMilliseconds: number;
   readonly onOpen: ((place: AppRoute) => void) | undefined;
@@ -27,6 +28,7 @@ export function NotificationEntry(props: {
   const { item, onOpen } = props;
   const bridge = usePlatformBridge();
   const clockLocale = useClockLocale();
+  const name = props.machineName && formatWireString(props.machineName);
   const body = (
     <>
       <StatusDot state={entryState(item)} />
@@ -40,6 +42,11 @@ export function NotificationEntry(props: {
         value={formatAge(item.createdAt, props.nowMilliseconds)}
         hoverLabel={formatZonedDateTime(item.createdAt, clockLocale)}
       />
+      {name ? (
+        <HoverLabel text={name} textRole="visible-text">
+          <span className="meridian-attention__state">{name}</span>
+        </HoverLabel>
+      ) : null}
     </>
   );
   const place = attentionEntryPlace(item);

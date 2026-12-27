@@ -4,7 +4,7 @@ import type {
   ClipboardCopy,
   ClipboardCopyStatus,
 } from "#renderer/components/CopyButton/CopyButton.js";
-import type { ScheduledHandle } from "#renderer/lib/clock.js";
+import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { TRANSIENT_STATUS_DURATION_MS } from "#renderer/lib/transient-status.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -35,6 +35,30 @@ export function useClipboardCopy(
   const bridge = usePlatformBridge();
   const ownerWindow = useOwnerWindow();
   const clock = useClock();
+  const write = async (onReplaced: () => void): Promise<boolean> => {
+    const built = typeof content === "function" ? content() : content;
+    // Content ready now is written at once; content still being built is written once it is.
+    return built instanceof Promise
+      ? await copyOnceBuilt(
+          bridge,
+          ownerWindow,
+          async (send) => send(await built),
+          undefined,
+          undefined,
+          onReplaced,
+        )
+      : await copyReadyContent(bridge, ownerWindow, built, undefined, onReplaced);
+  };
+
+  return useClipboardWrite(clock, write, onSettled);
+}
+
+/** Keep the same transient outcome for local text copied before a machine is selected. */
+export function useClipboardWrite(
+  clock: Clock,
+  write: (onReplaced: () => void) => Promise<boolean>,
+  onSettled?: (outcome: Exclude<ClipboardCopyStatus, "rest">) => void,
+): ClipboardCopy {
   const [status, setStatus] = useState<ClipboardCopyStatus>("rest");
   const resetHandle = useRef<ScheduledHandle | undefined>(undefined);
   const mounted = useRef(true);
@@ -66,21 +90,6 @@ export function useClipboardCopy(
       resetHandle.current = undefined;
       setStatus("rest");
     }, TRANSIENT_STATUS_DURATION_MS);
-  };
-
-  const write = async (onReplaced: () => void): Promise<boolean> => {
-    const built = typeof content === "function" ? content() : content;
-    // Content ready now is written at once; content still being built is written once it is.
-    return built instanceof Promise
-      ? await copyOnceBuilt(
-          bridge,
-          ownerWindow,
-          async (send) => send(await built),
-          undefined,
-          undefined,
-          onReplaced,
-        )
-      : await copyReadyContent(bridge, ownerWindow, built, undefined, onReplaced);
   };
 
   const copy = (): void => {

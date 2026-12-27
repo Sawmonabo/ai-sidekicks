@@ -4,10 +4,10 @@ import { useMachineSettings } from "#renderer/services/machine-settings/hooks/us
 import { MachineSettingSwitchRow } from "../../components/MachineSettingSwitchRow.js";
 import { PreferenceToggleRow } from "../../components/PreferenceToggleRow.js";
 import { Rename } from "../../components/Rename.js";
-import { SignInAddress } from "../../components/SignInAddress.js";
+import { SignInAddress, BrowserAddress } from "../../components/SignInAddress.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
-import { DEVICES_CONTROLS, deviceAwakeControl } from "./controls.js";
+import { DEVICES_CONTROLS, deviceAwakeControl, remoteOffControl } from "./controls.js";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
@@ -21,13 +21,48 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SettingsPageContext } from "../../types.js";
 import { findSettingsPageBody } from "../body-registry.js";
 import { AccountSignIn } from "./AccountSignIn.js";
-import { Passkeys } from "./Passkeys.js";
+import type { WebAccount } from "#renderer/services/web/account.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import type { DevicesPageProps } from "#renderer/registries/devices.js";
+import { Passkeys, WebPasskeys } from "./Passkeys.js";
 
-/** Devices follows this computer's account only while the background service answers. */
+/** Browsers follow their own account even during a computer reconnect. */
 export function Body({ mainProcessState, bridge }: SettingsPageContext): ReactNode {
-  return mainProcessState.connection.kind === "connected" ? (
+  return bridge.web || mainProcessState.connection.kind === "connected" ? (
     <Account bridge={bridge} mainProcessState={mainProcessState} />
   ) : null;
+}
+
+/** The same account actions remain available when all computers are turned off. */
+export function AccountDevices({
+  account,
+  clock,
+  locale,
+}: {
+  readonly account: WebAccount;
+  readonly clock: Clock;
+  readonly locale: string;
+}): ReactNode {
+  const profile = account.snapshot().account;
+  return (
+    <StandingContent>
+      <div className="meridian-settings-page">
+        <p className="meridian-settings-page__state">
+          Signed in as <WireFigure value={profile.displayName} />
+        </p>
+        <Directory
+          source={account}
+          clock={clock}
+          locale={locale}
+          standalone
+          here={undefined}
+          remoteControl={undefined}
+          localControls={null}
+        />
+      </div>
+    </StandingContent>
+  );
 }
 
 function Account({
@@ -65,7 +100,12 @@ function Account({
             {state.relayOrigin !== null && (
               <SignedIn
                 bridge={bridge}
-                here={mainProcessState.deviceId}
+                here={bridge.web?.machine.machineId ?? mainProcessState.deviceId}
+                browserDisplaced={
+                  bridge.web !== undefined &&
+                  mainProcessState.remote?.machineId === bridge.web.machine.machineId &&
+                  mainProcessState.remote.state === "displaced"
+                }
                 key={structuralKey([state.relayOrigin, state.userId])}
                 account={{ expectedRelayOrigin: state.relayOrigin, expectedUserId: state.userId }}
               />
@@ -82,33 +122,31 @@ function Account({
 function SignedIn({
   bridge,
   here,
+  browserDisplaced,
   account,
 }: Pick<SettingsPageContext, "bridge"> & {
   readonly here: string | undefined;
+  readonly browserDisplaced: boolean;
   readonly account: AccountSelection;
 }): ReactNode {
   const preferences = useMachineSettings(bridge);
   const clock = useClock();
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
-  const Devices = findSettingsPageBody("devices");
-  if (Devices === undefined) return <Passkeys account={account} />;
+  const locale = useClockLocale();
   const awake = deviceAwakeControl(bridge);
-  const { remote, link, ports } = DEVICES_CONTROLS;
+  const { remote } = DEVICES_CONTROLS;
   return (
-    <Suspense fallback={<LoadingNotice clock={clock} title="Loading…" />}>
-      <Devices
-        here={here}
-        remoteControl={preferences.snapshot.reading?.settings.remoteControl}
-        link={link}
-        ports={ports}
-        Rename={Rename}
-        Address={SignInAddress}
-        anchor={(id) => settingsControlAnchor({ id, label: id }, "self")}
-        renderPasskeys={(head, changed) => (
-          <Passkeys account={account} head={head} changed={changed} />
-        )}
-        localControls={
-          <>
+    <Directory
+      source={bridge.web?.account ?? bridge}
+      selection={account}
+      clock={clock}
+      locale={locale}
+      here={here}
+      browserDisplaced={browserDisplaced}
+      remoteControl={preferences.snapshot.reading?.settings.remoteControl}
+      localControls={
+        <>
+          {!bridge.web && (
             <MachineSettingSwitchRow
               member="remoteControl"
               control={remote}
@@ -116,27 +154,86 @@ function SignedIn({
               isPastLoadingDelay={isPastLoadingDelay}
               descriptionLines={[remote.hint]}
             />
-            <MachineSettingSwitchRow
-              member="keepAwakeForOtherDevices"
-              control={awake}
-              preferences={preferences}
-              isPastLoadingDelay={isPastLoadingDelay}
-              descriptionLines={[awake.hint]}
-            />
-          </>
-        }
-        renderRemoteOff={(id, pending, turnOff) => (
-          <PreferenceToggleRow
-            control={{ ...remote, id: `${remote.id}-${id}` }}
-            checked
-            checkedByDefault={false}
-            isPending={pending}
-            descriptionLines={[remote.hint]}
-            onCheckedChange={(enabled) => {
-              if (!enabled) turnOff();
-            }}
+          )}
+          <MachineSettingSwitchRow
+            member="keepAwakeForOtherDevices"
+            control={awake}
+            preferences={preferences}
+            isPastLoadingDelay={isPastLoadingDelay}
+            descriptionLines={[awake.hint]}
           />
-        )}
+        </>
+      }
+    />
+  );
+}
+
+function Directory({
+  selection,
+  ...props
+}: Pick<
+  DevicesPageProps,
+  | "source"
+  | "clock"
+  | "locale"
+  | "here"
+  | "remoteControl"
+  | "localControls"
+  | "standalone"
+  | "browserDisplaced"
+> & { readonly selection?: AccountSelection }): ReactNode {
+  const { source, clock, locale } = props;
+  const account = "daemon" in source ? undefined : source;
+  const Devices = findSettingsPageBody("devices");
+  if (!Devices) {
+    if (account)
+      return (
+        <WebPasskeys
+          settings={account.settings}
+          clock={clock}
+          locale={locale}
+          changed={account.retry}
+        />
+      );
+    return selection ? <Passkeys account={selection} /> : null;
+  }
+  const { link, ports } = DEVICES_CONTROLS;
+  return (
+    <Suspense fallback={<LoadingNotice clock={clock} title="Loading…" />}>
+      <Devices
+        {...props}
+        Rename={Rename}
+        link={link}
+        ports={ports}
+        Address={props.standalone ? BrowserAddress : SignInAddress}
+        anchor={(id) => settingsControlAnchor({ id, label: id }, "self")}
+        renderPasskeys={(head, changed) =>
+          account ? (
+            <WebPasskeys
+              settings={account.settings}
+              clock={clock}
+              locale={locale}
+              changed={changed}
+            />
+          ) : selection ? (
+            <Passkeys account={selection} head={head} changed={changed} />
+          ) : null
+        }
+        renderRemoteOff={(id, pending, turnOff) => {
+          const control = remoteOffControl(account, id);
+          return (
+            <PreferenceToggleRow
+              control={control}
+              checked
+              checkedByDefault={false}
+              isPending={pending}
+              descriptionLines={[control.hint]}
+              onCheckedChange={(enabled) => {
+                if (!enabled) turnOff();
+              }}
+            />
+          );
+        }}
       />
     </Suspense>
   );

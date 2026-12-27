@@ -14,7 +14,8 @@ import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { folderPathInput } from "#renderer/services/daemon/folder.js";
 import { importDefinitions } from "#renderer/services/daemon/definitions.js";
 import { toolLabels } from "#renderer/lib/tool-labels.js";
 import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
@@ -43,6 +44,7 @@ export function AgentLibrary(props: {
   const { state } = reading;
   const clock = useClock();
   const bridge = usePlatformBridge();
+  const picker = useFolderPicker(bridge);
   const sections = useProviderSections();
   const grid = useRef<HTMLUListElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -188,13 +190,13 @@ export function AgentLibrary(props: {
     setBusy(true);
     setFailure(undefined);
     try {
-      const choice = await pickFolder(bridge);
+      const choice = await picker.pick();
       if (choice.status === "refused") {
         setFailure(refusedActWords("choose a folder", choice.refusal));
         return;
       }
       if (choice.value === null) return;
-      const folder = choice.value.ref;
+      const folder = folderPathInput(choice.value);
       let title: string;
       if (ids === undefined) {
         const reply = await importDefinitions(bridge, { folder });

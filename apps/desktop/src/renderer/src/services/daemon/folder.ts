@@ -1,4 +1,5 @@
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { PlacedPath } from "@ai-sidekicks/contracts/place";
 import type { ExecutionMode, RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -31,16 +32,42 @@ export type FolderDestination =
   | { readonly kind: "session"; readonly sessionId: SessionId }
   | ({ readonly kind: "project" } & ProjectDestination);
 
-/** Ask for a folder without exposing its path. Cancel is a successful choice of nothing. */
-export async function pickFolder(
-  bridge: PlatformBridge,
-): Promise<DaemonReply<PickedFolder | null>> {
+/** Desktop paths stay in main. A remote choice is a path the machine itself listed. */
+export type FolderSelection = PickedFolder | ListedFolder;
+
+export interface ListedFolder extends PlacedPath {
+  readonly name: string;
+}
+
+/** Cancel is a successful choice of nothing. */
+export async function pickFolder<T extends FolderSelection>(
+  choose: () => Promise<T | null>,
+): Promise<DaemonReply<T | null>> {
   try {
-    const value = await bridge.native.showOpenDialog({ purpose: "pickFolder" });
+    const value = await choose();
     return { status: "served", value };
   } catch (error) {
     return { status: "refused", refusal: normalizeWireRejection("folder-chooser", error) };
   }
+}
+
+/** Only desktop callers have file tokens. No local token is minted from a remote path. */
+export function desktopFolder(bridge: PlatformBridge): Promise<PickedFolder | null> {
+  const show = bridge.native.showOpenDialog;
+  if (!show) return Promise.reject(new Error("The desktop folder chooser is unavailable."));
+  return show({ purpose: "pickFolder" });
+}
+
+/** A folder field takes the returned native path or a token main redeems for one. */
+export function folderPathInput(folder: FolderSelection): string {
+  return "ref" in folder ? folder.ref : folder.path;
+}
+
+/** A place travels with a Linux path when the receiving method accepts both. */
+export function placedFolderInput(folder: FolderSelection): PlacedPath {
+  return "ref" in folder
+    ? { path: folder.ref }
+    : { path: folder.path, ...(folder.place ? { place: folder.place } : {}) };
 }
 
 /** A plain folder always runs in place, even when new sessions normally create worktrees. */
@@ -58,14 +85,15 @@ export function projectDestinationOf(project: ProjectFolder): ProjectDestination
  */
 export async function openPickedFolder(
   bridge: PlatformBridge,
-  folder: PickedFolder,
+  folder: FolderSelection,
   lostMountId?: string,
 ): Promise<DaemonReply<FolderDestination>> {
-  const localPath = folder.ref;
+  const { path: localPath, ...place } = placedFolderInput(folder);
+  const target = { localPath, ...place };
   if (lostMountId !== undefined) {
     const move = await callDaemon(bridge, "repoMount.move", {
       repoMountId: heldIdAsWireId<RepoMountId>(lostMountId),
-      localPath,
+      ...target,
     });
     if (move.status === "served") {
       return { status: "served", value: { kind: "moved" } };
@@ -74,14 +102,14 @@ export async function openPickedFolder(
       return resolveFolder(bridge, folder, move);
     }
   }
-  return resolveFolder(bridge, folder, await callDaemon(bridge, "repoMount.attach", { localPath }));
+  return resolveFolder(bridge, folder, await callDaemon(bridge, "repoMount.attach", target));
 }
 
 // The project stream and the attach reply can arrive in either order. Read just this mount
 // when its project has not arrived yet or the folder belongs to a chat.
 async function resolveFolder(
   bridge: PlatformBridge,
-  folder: PickedFolder,
+  folder: FolderSelection,
   reply: DaemonReply<{ readonly repoMountId: RepoMountId }>,
 ): Promise<DaemonReply<FolderDestination>> {
   const projects = projectLists.stateOf(projectListFeedFor(bridge));
@@ -113,6 +141,7 @@ async function resolveFolder(
     name: displayName ?? folder.name,
     folderPath: canonicalRoot,
     vcsType,
+    ...(mount.value.place === undefined ? {} : { place: mount.value.place }),
   });
   return { status: "served", value: { kind: "project", ...project } };
 }

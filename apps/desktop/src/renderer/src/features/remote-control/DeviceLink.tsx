@@ -12,14 +12,16 @@ import { useDeviceLink } from "./hooks/useDeviceLink.js";
 
 /** Only the explicit linking screen receives the secret. Both representations are local. */
 export function DeviceLink({
+  source,
+  clock,
   Address,
   link,
   anchor,
   changed,
-}: Pick<DevicesPageProps, "Address" | "link" | "anchor"> & {
+}: Pick<DevicesPageProps, "source" | "clock" | "Address" | "link" | "anchor"> & {
   readonly changed: () => void;
 }): ReactNode {
-  const { state, remaining, start, stop, confirm } = useDeviceLink(changed);
+  const { state, remaining, start, stop, confirm } = useDeviceLink({ source, clock }, changed);
   return (
     <div {...anchor(link.id)}>
       {state.kind === "active" ? (
@@ -36,6 +38,7 @@ export function DeviceLink({
             />
             <div className="meridian-settings-page__actions">
               <Address
+                clock={clock}
                 address={state.step.url}
                 label="Link for the new device"
                 copyLabel="Copy link"

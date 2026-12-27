@@ -1,8 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
-import { WebDevices } from "#renderer/features/remote-control/index.js";
+import { WebDevices } from "#renderer/features/settings/index.js";
 import { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
 import type { WebAccount } from "#renderer/services/web/account.js";
 import {
@@ -42,7 +43,21 @@ export function WebConsole({ account }: { readonly account: WebAccount }): React
       ) : (
         <MachineRequired account={account} host={host} selection={selection} />
       )}
-      {offer ? (
+      {selection.addressIssue ? (
+        <div className="meridian-web-install" role="status">
+          {selection.addressIssue.retry ? (
+            <>
+              Couldn't check the session address.{" "}
+              <TryAgainButton onPress={selection.addressIssue.retry} />
+            </>
+          ) : (
+            "That session is not here."
+          )}{" "}
+          <button type="button" className="meridian-clickable-word" onClick={host.dismissAddress}>
+            Dismiss
+          </button>
+        </div>
+      ) : offer ? (
         <div className="meridian-web-install" role="status">
           For notifications, tap Share, then Add to Home Screen.{" "}
           <button type="button" className="meridian-clickable-word" onClick={() => dismiss(false)}>
@@ -67,7 +82,7 @@ function MachineRequired({
   const { machines } = useSyncExternalStore(account.subscribe, account.snapshot);
   const current = machines.find((entry) => entry.machineId === selection.machineId);
   return (
-    <main className="meridian-web-start">
+    <main className="meridian-web-start meridian-web-start--devices">
       {current ? (
         <MachineSwitch directory={account} machineId={current.machineId} select={host.select} />
       ) : null}
@@ -76,7 +91,7 @@ function MachineRequired({
           ? `Turn on Remote Control in Settings › Devices on ${formatWireString(current.name)}.`
           : "Sign in on a computer and turn on Remote Control in Settings › Devices."}
       </p>
-      <WebDevices account={account} />
+      <WebDevices account={account} clockLocale={host.clockLocale} />
     </main>
   );
 }

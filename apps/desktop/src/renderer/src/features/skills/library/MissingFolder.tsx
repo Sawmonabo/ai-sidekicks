@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
-import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { folderPathInput } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -14,6 +15,7 @@ import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailu
 export function MissingFolder({ skill }: { readonly skill: SkillListEntry }): React.JSX.Element {
   const sections = useProviderSections();
   const bridge = usePlatformBridge();
+  const picker = useFolderPicker(bridge);
   const [isAsking, setAsking] = useState(false);
   const [isBusy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -22,12 +24,12 @@ export function MissingFolder({ skill }: { readonly skill: SkillListEntry }): Re
   async function reattach(): Promise<void> {
     setBusy(true);
     setFailure(undefined);
-    const picked = await pickFolder(bridge);
+    const picked = await picker.pick();
     if (picked.status === "refused") setFailure(picked.refusal.detail);
     else if (picked.value !== null) {
       const result = await callDaemon(bridge, "skill.record.reattach", {
         skillId,
-        folderPath: picked.value.ref,
+        folderPath: folderPathInput(picked.value),
       });
       if (result.status === "refused") setFailure(result.refusal.detail);
     }

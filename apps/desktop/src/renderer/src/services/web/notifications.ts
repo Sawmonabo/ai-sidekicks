@@ -16,7 +16,7 @@ import {
   ownedBy,
   type NotificationSwitches,
 } from "#renderer/store/persistence/web-notifications.js";
-import type { PlatformBridge } from "../platform/bridge.js";
+import type { AttentionReading } from "#renderer/store/attention/summary.js";
 import type { WebAccount } from "./account.js";
 import { whileLinked } from "./account/identity.js";
 import type { WebMachine } from "./channel.js";
@@ -29,7 +29,7 @@ import {
   type Destination,
 } from "./notifications/display.js";
 import { eligibleMachines, linkedNotifications } from "./notifications/preferences.js";
-import { followAttention } from "./notifications/live.js";
+import { followAttention, type AttentionObserver } from "./notifications/live.js";
 import { BrowserSubscription, permission } from "./notifications/subscription.js";
 
 export type DeviceSwitch = Exclude<keyof NotificationSwitches, "kinds"> | NotificationKind;
@@ -48,7 +48,6 @@ export class WebNotifications {
   readonly #updates = new Emitter<void>("browser notification switches");
   readonly #changes = new BroadcastChannel("sidekicks-notification-settings");
   readonly #machines = new Map<WebMachine, Observer>();
-  readonly #connected = new WeakSet<WebMachine>();
   readonly #clock = new RealClock();
   readonly #retry = new ReadRetries(this.#clock);
   readonly #refresh = new RefreshScheduler({
@@ -105,22 +104,31 @@ export class WebNotifications {
     return Promise.resolve({ state: permission() });
   }
 
-  observe(machine: WebMachine, bridge: PlatformBridge): () => void {
-    const observer: Observer = { bridge, detach: undefined, last: undefined };
-    this.#machines.set(machine, observer);
-    this.#refresh.request("subscribe");
-    return () => {
-      observer.detach?.();
-      this.#machines.delete(machine);
-      this.#connected.delete(machine);
-    };
-  }
-
-  connected(machine: WebMachine): void {
-    this.#connected.add(machine);
+  /** Start at the first authenticated connection. Reconnects reopen the same
+   * feed and require a fresh settings handoff, even if nothing changed. */
+  connected(machine: WebMachine, project: (reading: AttentionReading) => void): void {
     const observer = this.#machines.get(machine);
     if (observer) observer.last = undefined;
+    else {
+      const live = followAttention(
+        {
+          account: this.#account,
+          machineId: machine.machineId,
+          project,
+          settings: () => this.#state.settings,
+          registration: () => this.#subscription.registration,
+          failed: () => this.#failed(),
+        },
+        machine,
+      );
+      this.#machines.set(machine, { ...live, last: undefined });
+    }
     this.#refresh.request("reconnect");
+  }
+
+  release(machine: WebMachine): void {
+    this.#machines.get(machine)?.detach();
+    this.#machines.delete(machine);
   }
 
   choose(field: DeviceSwitch, value: boolean): void {
@@ -166,7 +174,7 @@ export class WebNotifications {
     window.removeEventListener("focus", this.#onFocus);
     this.#refresh.dispose();
     this.#retry.cancel();
-    for (const observer of this.#machines.values()) observer.detach?.();
+    for (const observer of this.#machines.values()) observer.detach();
     this.#machines.clear();
     this.#updates.clear();
   }
@@ -227,18 +235,8 @@ export class WebNotifications {
     // live delivery, badge updates or turning a machine's last copy off.
     const [worker, icon] = await Promise.allSettled([this.#subscription.register(), badge(record)]);
     signal.throwIfAborted();
-    for (const [machine, observer] of this.#machines) {
-      observer.detach ??= followAttention(
-        {
-          account,
-          machineId: machine.machineId,
-          settings: () => this.#state.settings,
-          registration: () => this.#subscription.registration,
-          failed: () => this.#failed(),
-        },
-        observer.bridge,
-      );
-    }
+    for (const [machine, observer] of this.#machines)
+      if (record.counts.has(machine.machineId)) observer.ready();
     const registration = this.#subscription.registration;
     let failed = worker.status === "rejected" || icon.status === "rejected";
     let keys: WebPushKeys | undefined;
@@ -258,14 +256,10 @@ export class WebNotifications {
     };
     const results = await Promise.allSettled(
       Array.from(this.#machines, async ([machine, observer]) => {
-        if (
-          !this.#connected.has(machine) ||
-          observer.bridge.transportReconnect.reachability === "unreachable"
-        )
-          return;
+        if (machine.transportReconnect.reachability !== "reachable") return;
         const prior = observer.last;
         if (prior && JSON.stringify(prior) === JSON.stringify(handoff)) return;
-        const { transportReconnect } = observer.bridge;
+        const { transportReconnect } = machine;
         const generation = transportReconnect.connection;
         await machine.updateNotificationSettings(handoff);
         if (generation === transportReconnect.connection) observer.last = handoff;
@@ -293,8 +287,6 @@ export class WebNotifications {
   }
 }
 
-interface Observer {
-  readonly bridge: PlatformBridge;
-  detach: (() => void) | undefined;
+interface Observer extends AttentionObserver {
   last: DeviceNotificationSettingsUpdateRequest | undefined;
 }

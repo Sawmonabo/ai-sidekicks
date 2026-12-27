@@ -18,7 +18,9 @@
 
 import { useContext, useEffect, useRef } from "react";
 
-import { formatRoute } from "#renderer/routing/routes.js";
+import type { MachineNavigation } from "#renderer/services/platform/bridge.js";
+import { routesAreEqual } from "#renderer/routing/readers.js";
+import { formatRoute, parseRoute } from "#renderer/routing/routes.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
 import { BrowserBackContext } from "#renderer/hooks/useBrowserBack.js";
@@ -35,6 +37,7 @@ export function useHashRouteBinding(
   hash: string,
   ownerWindow: Window,
   web = false,
+  machines?: MachineNavigation,
 ): void {
   // The hash this binding wrote and has not yet heard back; a ref, since nothing renders from it.
   const unheardWrite = useRef<string | undefined>(undefined);
@@ -44,6 +47,8 @@ export function useHashRouteBinding(
 
   const route = useWindowStore(frameStore, (state) => state.route);
   const back = useContext(BrowserBackContext);
+  // A delayed lookup must not take a later navigation away from the user.
+  useEffect(() => () => machines?.cancelAddress(), [route, machines]);
   useEffect(
     () => (web && back ? bindBrowserBack(ownerWindow, frameStore, back) : undefined),
     [web, ownerWindow, frameStore, back],
@@ -57,11 +62,26 @@ export function useHashRouteBinding(
     const stepBackOverRestored = (): void => {
       restoredEntry.current = putBack.hash;
     };
-    if (hash === echo || frameStore.adoptHash(hash, stepBackOverRestored)) {
+    if (hash === echo) return;
+    const shown = frameStore.getState().route;
+    if (machines) {
+      const target = parseRoute(hash);
+      if (!routesAreEqual(shown, target)) {
+        if (target.kind === "session") {
+          // Leave the current address in place while the owner answers.
+          // A positive answer still goes through the ordinary leave guard.
+          if (web && shown.kind !== "not-found")
+            replaceBrowserAddress(ownerWindow, formatRoute(shown));
+          machines.openAddress(target, () => frameStore.adoptHash(hash));
+          return;
+        }
+        machines.cancelAddress();
+      }
+    }
+    if (frameStore.adoptHash(hash, stepBackOverRestored)) {
       return;
     }
     // The route did not move, so the route → hash effect below will not run for it.
-    const shown = frameStore.getState().route;
     if (shown.kind === "not-found") {
       return;
     }
@@ -69,7 +89,7 @@ export function useHashRouteBinding(
     unheardWrite.current = putBack.hash;
     if (web) replaceBrowserAddress(ownerWindow, putBack.hash);
     else ownerWindow.location.hash = putBack.hash;
-  }, [frameStore, hash, ownerWindow, web]);
+  }, [frameStore, hash, ownerWindow, web, machines]);
 
   // Route → hash. A `not-found` route is left unpublished: formatting it back would destroy
   // the text the person typed before they could fix it.

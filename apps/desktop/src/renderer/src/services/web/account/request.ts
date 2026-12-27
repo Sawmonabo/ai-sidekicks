@@ -1,13 +1,12 @@
 // There is one issuer on this origin. Proofs are single-use, even on the same POST after refresh.
-import type { AccountMethodTypes } from "@ai-sidekicks/contracts/account/methods";
 import {
   OAUTH_CLIENT_ID,
   type OAuthRefreshTokenRequest,
-  type OAuthRevokeRequest,
   validateOAuthErrorResponse,
   validateOAuthRefreshTokenResponse,
 } from "@ai-sidekicks/contracts/account/oauth";
 import type { DeviceControlPlaneMethodTypes } from "@ai-sidekicks/contracts/device";
+import type { MachineMethodTypes } from "@ai-sidekicks/contracts/machine/registration";
 import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
 import type { PushMethodTypes } from "@ai-sidekicks/contracts/push";
 import type { RelayControlPlaneMethodTypes } from "@ai-sidekicks/contracts/relay/negotiation";
@@ -17,8 +16,8 @@ import type { WebauthnCredentialMethodTypes } from "@ai-sidekicks/contracts/weba
 import type { BrowserKeys } from "#renderer/store/persistence/web-account.js";
 import { proof } from "./keys.js";
 
-export type Procedures = AccountMethodTypes &
-  DeviceControlPlaneMethodTypes &
+export type Procedures = DeviceControlPlaneMethodTypes &
+  MachineMethodTypes &
   PushMethodTypes &
   RelayControlPlaneMethodTypes &
   WebauthnCeremonyMethodTypes &
@@ -78,20 +77,10 @@ export async function refresh(keys: BrowserKeys, token: string, signal: AbortSig
   return value;
 }
 
-export async function revoke(token: string): Promise<void> {
-  const body: OAuthRevokeRequest = {
-    client_id: OAUTH_CLIENT_ID,
-    token,
-    token_type_hint: "refresh_token",
-  };
-  const response = await post(
-    location.origin + "/oauth/revoke",
-    new Headers(),
-    new URLSearchParams({ ...body }),
-    AbortSignal.timeout(15_000),
+export function empty(value: unknown): value is Record<string, never> {
+  return (
+    !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0
   );
-  await response.body?.cancel();
-  if (!response.ok) throw new Refused(response.status);
 }
 
 async function post(

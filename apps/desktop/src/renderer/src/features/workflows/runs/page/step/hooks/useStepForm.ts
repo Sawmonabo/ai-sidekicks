@@ -12,7 +12,7 @@ import type {
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
-import type { PickedFolder } from "#shared/preload-api.js";
+import type { FolderSelection } from "#renderer/services/daemon/folder.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -94,8 +94,12 @@ export function useStepForm(
         return { kind: "failed", refusal: reply.refusal };
       }
       const form = reply.value;
-      const folders = new Map<string, PickedFolder>();
+      const folders = new Map<string, FolderSelection>();
       for (const { field, path } of form.draft?.paths ?? []) {
+        if (bridge.web) {
+          folders.set(field, { path, name: lastPathSegment(path) || path });
+          continue;
+        }
         const ref = reply.fileRefs?.[path];
         if (ref === undefined) {
           return {

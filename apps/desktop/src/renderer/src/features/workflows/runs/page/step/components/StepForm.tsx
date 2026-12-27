@@ -1,3 +1,4 @@
+import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
 import { useContext, useId } from "react";
 
 import type {
@@ -31,6 +32,7 @@ export function StepForm(props: {
   readonly onAnswered: (answer: WorkflowStepResolution) => void;
 }): React.JSX.Element {
   const idPrefix = useId();
+  const picker = useFolderPicker(props.bridge);
   const clock = useClock();
   const form = useStepForm(props.bridge, props.stepKey, props.onAnswered);
   const { read } = form;
@@ -73,7 +75,7 @@ export function StepForm(props: {
         issues={form.issues}
         isDisabled={isSending}
         idPrefix={idPrefix}
-        pickFolder={() => props.bridge.native.showOpenDialog({ purpose: "pickFolder" })}
+        pickFolder={picker.choose}
       />
       {form.draftRefusal === undefined ? null : (
         <WorkflowRefusal action="save draft" refusal={form.draftRefusal} />

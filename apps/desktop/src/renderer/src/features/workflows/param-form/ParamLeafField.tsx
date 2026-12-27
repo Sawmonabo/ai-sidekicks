@@ -12,7 +12,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refuse, RefusalError, type Refusal } from "#renderer/lib/refusal/contract.js";
-import type { PickedFolder } from "#shared/preload-api.js";
+import type { FolderSelection } from "#renderer/services/daemon/folder.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { readPickedFolder } from "./answers.js";
 
@@ -30,7 +30,7 @@ export interface ParamLeafFieldProps {
    * Open the platform's folder chooser: the picked folder's token and name, or `null` when the
    * person canceled. A path field's `Browse…` presses it.
    */
-  readonly pickFolder: () => Promise<PickedFolder | null>;
+  readonly pickFolder: () => Promise<FolderSelection | null>;
 }
 
 /** A labeled control for one leaf parameter, its help under it and any issue below that. */

@@ -49,6 +49,7 @@ The grammar rejects:
 | --- | --- | --- |
 | `session.create` | `mutation` | Materialize new session row + emit `session.created`. |
 | `session.create.read` | `query` | Look up the session made by an unanswered create key, or return null. |
+| `session.exists` | `query` | Send `SessionTargetRequest` to each reachable machine. Each returns `SessionExistsResponse` without opening the session. Open it only on the machine that holds it. |
 | `session.read` | `query` | Resolve session by id. |
 | `session.event.subscribe` | `subscription` (`SubscribeAcknowledgmentResponse`, then `SessionStreamFrame` notifications) | Event stream that catches up, then follows. |
 

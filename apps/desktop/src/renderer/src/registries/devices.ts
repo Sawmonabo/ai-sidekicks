@@ -1,8 +1,15 @@
 import type { ComponentType, HTMLAttributes, ReactNode } from "react";
+import type { Clock } from "#renderer/lib/clock.js";
+import type { DeviceSource } from "#renderer/services/daemon/devices.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /** Settings supplies its usual row controls to the Devices page contributed by Remote Control. */
 export interface DevicesPageProps {
+  readonly source: DeviceSource;
+  readonly clock: Clock;
+  readonly locale: string;
+  readonly standalone?: boolean;
+  readonly browserDisplaced?: boolean;
   readonly here: string | undefined;
   readonly remoteControl: boolean | undefined;
   readonly localControls: ReactNode;
@@ -18,6 +25,7 @@ export interface DevicesPageProps {
     readonly canSubmit: (draft: string) => boolean;
   }>;
   readonly Address: ComponentType<{
+    readonly clock: Clock;
     readonly address: string;
     readonly label: string;
     readonly copyLabel: string;

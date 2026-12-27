@@ -51,6 +51,11 @@ export async function proof(keys: BrowserKeys, htu: string, token?: string): Pro
   return input + "." + urlText(await sign(keys.proof, utf8(input)));
 }
 
+export function issuedAt(): string {
+  const nowMs = new RealClock().now();
+  return new Date(nowMs).toISOString();
+}
+
 async function exported(key: CryptoKey): Promise<string> {
   return base64(new Uint8Array(await crypto.subtle.exportKey("raw", key)));
 }

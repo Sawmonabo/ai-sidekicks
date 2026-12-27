@@ -7,12 +7,12 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import type { PlatformBridge } from "../platform/bridge.js";
 import { ClockLocale } from "../platform/clock-locale.js";
 import { PendingClipboardCopies } from "../platform/clipboard/pending-copies.js";
-import { TransportReconnectSignal } from "../transport/reconnect.js";
+import { formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { WebAccount } from "./account.js";
-import { WebMachine } from "./channel.js";
+import type { WebMachine } from "./channel.js";
 import { createWebFiles } from "./files.js";
 import { WebNotifications } from "./notifications.js";
-import { WebPresence } from "./bridge/presence.js";
+import { LinkedMachines } from "./bridge/machines.js";
 import { DevicePreferences } from "./bridge/device.js";
 import { webApp, webNative } from "./bridge/host.js";
 
@@ -22,6 +22,7 @@ export const BROWSER_WINDOW_ID: string = consoleWindowId("web");
 export interface MachineSelection {
   readonly machineId: MachineId | undefined;
   readonly bridge?: PlatformBridge;
+  readonly addressIssue?: { readonly retry?: () => void };
 }
 
 /** Revalidates every selection against the account's signed list before opening a channel. */
@@ -33,6 +34,8 @@ export class WebHost {
   readonly #app = webApp(this.#lifetime.signal);
   readonly #clock = new ClockLocale(this.#app);
   readonly #notifications: WebNotifications;
+  readonly #machines: LinkedMachines;
+  #intent: AbortController | undefined;
   readonly #publish: (selection: MachineSelection) => void;
   readonly #stopFollowing: () => void;
   #current: MachineSelection | undefined;
@@ -40,6 +43,17 @@ export class WebHost {
   #navigate: ((request: NavigationRequest) => void) | undefined;
   #pending: { id: MachineId; request: NavigationRequest } | undefined;
   #guard: ((commit: () => void) => void) | undefined;
+
+  readonly dismissAddress = (): void => {
+    const current = this.#current;
+    if (!current?.addressIssue) return;
+    const selection = {
+      machineId: current.machineId,
+      ...(current.bridge && { bridge: current.bridge }),
+    };
+    this.#current = selection;
+    this.#publish(selection);
+  };
 
   /** Selecting a row never authorizes a notification held for another machine. */
   readonly select = (id: MachineId): void => this.#request(id);
@@ -50,6 +64,7 @@ export class WebHost {
     this.#account.signal.removeEventListener("abort", this.close);
     this.#stopFollowing();
     this.#disconnect();
+    this.#machines.close();
     this.#notifications.dispose();
     this.#device.close();
     this.#pending = undefined;
@@ -67,17 +82,102 @@ export class WebHost {
       if (!this.#current) this.#pending = { id, request };
       else this.#request(id, request);
     });
+    this.#machines = new LinkedMachines(account, this.#notifications);
     this.#stopFollowing = account.subscribe(() => {
+      this.#machines.sync();
       if (this.#current) this.#activate(this.#current.machineId);
     });
     account.signal.addEventListener("abort", this.close, { once: true });
-    void this.#device.load().then((last) => this.#activate(this.#pending?.id ?? last));
+    void this.#device.load().then((last) => this.#start(last));
   }
 
-  #request(id: MachineId, request?: NavigationRequest): void {
+  get clockLocale(): ClockLocale {
+    return this.#clock;
+  }
+
+  #start(last: string | undefined): void {
+    if (this.#lifetime.signal.aborted) return;
+    const hash = location.hash;
+    const route = parseRoute(hash);
+    if (this.#pending || route.kind !== "session") {
+      if (this.#pending && route.kind === "session")
+        history.replaceState(history.state, "", location.pathname + location.search);
+      this.#activate(this.#pending?.id ?? last);
+      return;
+    }
+    // No frame may read the session until the owner answers. A new address
+    // or a notification arriving during boot takes precedence.
+    this.#find(route, (id, failed) => {
+      if (this.#pending || location.hash !== hash) {
+        this.#start(last);
+        return;
+      }
+      if (id) {
+        this.#activate(id, route);
+        return;
+      }
+      history.replaceState(history.state, "", location.pathname + location.search);
+      this.#activate(last);
+      this.#issue(
+        failed
+          ? () => {
+              location.hash = formatRoute(route);
+            }
+          : undefined,
+      );
+    });
+  }
+
+  #address(route: Extract<AppRoute, { kind: "session" }>, here: () => void): void {
+    this.#find(route, (id, failed) => {
+      if (!id) this.#issue(failed ? () => this.#address(route, here) : undefined);
+      else if (id === this.#current?.machineId) here();
+      else this.#request(id, undefined, route);
+    });
+  }
+
+  #find(
+    route: Extract<AppRoute, { kind: "session" }>,
+    show: (id: MachineId | undefined, failed: boolean) => void,
+  ): void {
+    this.#cancel();
+    const lookup = new AbortController();
+    this.#intent = lookup;
+    void this.#machines.locate(route.sessionId, lookup.signal).then(
+      (id) => {
+        if (!lookup.signal.aborted) {
+          if (id && (!this.#machines.get(id) || !this.#account.links(id))) show(undefined, true);
+          else show(id, false);
+        }
+      },
+      () => {
+        if (!lookup.signal.aborted) show(undefined, true);
+      },
+    );
+  }
+
+  #issue(retry: (() => void) | undefined): void {
+    if (!this.#current) return;
+    this.#current = { ...this.#current, addressIssue: retry ? { retry } : {} };
+    this.#publish(this.#current);
+  }
+
+  #cancel(): void {
+    this.#intent?.abort();
+    this.#intent = undefined;
+    if (!this.#lifetime.signal.aborted) this.dismissAddress();
+  }
+
+  #request(id: MachineId, request?: NavigationRequest, route?: AppRoute): void {
+    this.#cancel();
+    const intent = new AbortController();
+    this.#intent = intent;
+    const target = this.#machines.get(id);
     const move = (): void => {
       if (
         this.#lifetime.signal.aborted ||
+        intent.signal.aborted ||
+        ((request || route) && (!target || this.#machines.get(id) !== target)) ||
         !this.#account.snapshot().machines.some((machine) => machine.machineId === id)
       )
         return;
@@ -86,13 +186,13 @@ export class WebHost {
         return;
       }
       this.#pending = request && { id, request };
-      this.#activate(id);
+      this.#activate(id, route);
     };
     if (id !== this.#current?.machineId && this.#guard) this.#guard(move);
     else move();
   }
 
-  #activate(preferred: string | undefined): void {
+  #activate(preferred: string | undefined, route?: AppRoute): void {
     const account = this.#account;
     if (this.#lifetime.signal.aborted || account.signal.aborted) return;
     const { machines } = account.snapshot();
@@ -110,7 +210,8 @@ export class WebHost {
     )
       return;
     if (this.#pending?.id !== machineId) this.#pending = undefined;
-    if (this.#current || (preferred && preferred !== machineId))
+    if (route) history.replaceState(history.state, "", formatRoute(route));
+    else if (this.#current || (preferred && preferred !== machineId))
       history.replaceState(history.state, "", location.pathname + location.search);
     this.#disconnect();
     if (machineId) {
@@ -120,23 +221,39 @@ export class WebHost {
           recordRejectedRequest("services/web/bridge", "machine-choice-not-saved", error),
         );
     }
-    this.#current =
-      allowed && machineId ? { machineId, bridge: this.#open(machineId) } : { machineId };
+    const machine = machineId && this.#machines.get(machineId);
+    this.#current = machine ? { machineId, bridge: this.#open(machine) } : { machineId };
     this.#publish(this.#current);
   }
 
-  #open(machineId: MachineId): PlatformBridge {
-    const machine = new WebMachine(this.#account, machineId);
-    const presence = new WebPresence(machine);
+  #open(machine: WebMachine): PlatformBridge {
+    const { machineId } = machine;
+    const view = new AbortController();
     const files = createWebFiles();
     const bridge: PlatformBridge = {
       source: "web",
+      machines: {
+        current: machineId,
+        bell: this.#machines,
+        openOn: (id, route) => {
+          if (!view.signal.aborted) this.#request(id, undefined, route);
+        },
+        openAddress: (route, here) => {
+          if (!view.signal.aborted) this.#address(route, here);
+        },
+        cancelAddress: () => {
+          if (!view.signal.aborted) this.#cancel();
+        },
+      },
       web: {
         account: this.#account,
         machine,
-        presence,
-        select: this.select,
+        view: view.signal,
+        select: (id) => {
+          if (!view.signal.aborted) this.select(id);
+        },
         guardSwitch: (guard) => {
+          if (view.signal.aborted) return () => undefined;
           this.#guard = guard;
           return () => {
             if (this.#guard === guard) this.#guard = undefined;
@@ -148,7 +265,7 @@ export class WebHost {
       app: this.#app,
       clockLocale: this.#clock,
       pendingClipboardCopies: new PendingClipboardCopies(),
-      transportReconnect: new TransportReconnectSignal(),
+      transportReconnect: machine.transportReconnect,
       keyboardMap: this.#device.keyboardMap,
       machineSettings: this.#device.settings(machine.machineSettings),
       native: {
@@ -161,6 +278,7 @@ export class WebHost {
         ...this.#device.appearance,
         bringForward: async () => window.focus(),
         subscribeToNavigationRequest: (handler) => {
+          if (view.signal.aborted) return () => undefined;
           this.#navigate = handler;
           if (this.#pending?.id === machineId) {
             const { request } = this.#pending;
@@ -173,17 +291,15 @@ export class WebHost {
         },
       },
     };
-    const stop = this.#notifications.observe(machine, bridge);
     this.#release = () => {
-      stop();
-      presence.close();
+      view.abort();
       files.close();
-      machine.close();
     };
     return bridge;
   }
 
   #disconnect(): void {
+    this.#cancel();
     this.#release?.();
     document.title = this.#appTitle;
     this.#release = undefined;

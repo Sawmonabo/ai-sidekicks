@@ -1,22 +1,24 @@
+import { callDevice } from "#renderer/services/daemon/devices.js";
 import { useEffect, useRef, useState } from "react";
 import type { LinkComparison, StartedLink } from "@ai-sidekicks/contracts/device";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useTimeLeft } from "#renderer/services/platform/hooks/useTimeLeft.js";
+import type { DevicesPageProps } from "#renderer/registries/devices.js";
+import { useTimeLeftOn } from "#renderer/services/platform/hooks/useTimeLeft.js";
 
 /** One deliberate start. Only the bounded proposal read repeats, never a decision. */
-export function useDeviceLink(changed: () => void) {
-  const bridge = usePlatformBridge();
+export function useDeviceLink(
+  { source, clock }: Pick<DevicesPageProps, "source" | "clock">,
+  changed: () => void,
+) {
   const current = useRef<AbortController | undefined>(undefined);
   const [state, setState] = useState<Link>({ kind: "idle" });
-  const remaining = useTimeLeft(state.kind === "active" ? state.expiresAt : undefined);
+  const remaining = useTimeLeftOn(clock, state.kind === "active" ? state.expiresAt : undefined);
   useEffect(
     () => () => {
       current.current?.abort();
       current.current = undefined;
     },
-    [bridge],
+    [source],
   );
   useEffect(() => {
     if (remaining === 0 && state.kind === "active") {
@@ -31,7 +33,7 @@ export function useDeviceLink(changed: () => void) {
     const turn = new AbortController();
     current.current = turn;
     setState({ kind: "starting" });
-    const opened = await callDaemon(bridge, "controlPlane.call", {
+    const opened = await callDevice(source, {
       procedure: "device.link.start",
       input: {},
     });
@@ -45,7 +47,7 @@ export function useDeviceLink(changed: () => void) {
     const { pairingId, expiresAt, url } = opened.value;
     // If the view left during start, abandon only the pairing that start actually created.
     const cancel = (): void => {
-      void callDaemon(bridge, "controlPlane.call", {
+      void callDevice(source, {
         procedure: "device.link.cancel",
         input: { pairingId },
       });
@@ -57,7 +59,7 @@ export function useDeviceLink(changed: () => void) {
     turn.signal.addEventListener("abort", cancel, { once: true });
     setState({ kind: "active", pairingId, expiresAt, step: { type: "scan", url } });
     while (!turn.signal.aborted) {
-      const read = await callDaemon(bridge, "controlPlane.call", {
+      const read = await callDevice(source, {
         procedure: "device.link.read",
         input: { pairingId },
       });
@@ -93,7 +95,7 @@ export function useDeviceLink(changed: () => void) {
     // Once handed to the service, a confirmation outlives this screen. Never cancel or replay it.
     current.current = undefined;
     setState({ kind: "confirming" });
-    const reply = await callDaemon(bridge, "controlPlane.call", {
+    const reply = await callDevice(source, {
       procedure: "device.link.confirm",
       input: { pairingId: state.pairingId, digits: state.step.digits },
     });

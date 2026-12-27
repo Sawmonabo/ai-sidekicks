@@ -6,7 +6,7 @@
 
 import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
 
-import type { PickedFolder } from "#shared/preload-api.js";
+import type { FolderSelection } from "#renderer/services/daemon/folder.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -34,7 +34,7 @@ export interface ParamFormProps {
   /** Prefix for the ids tying labels and issue text to their controls; unique per mounted form. */
   readonly idPrefix: string;
   /** Open the platform's folder chooser for a path field: the folder, `null` on cancel. */
-  readonly pickFolder: () => Promise<PickedFolder | null>;
+  readonly pickFolder: () => Promise<FolderSelection | null>;
 }
 
 /**
@@ -83,7 +83,7 @@ interface ParamFieldListProps {
   readonly idPrefix: string;
   /** The dotted path this level's field ids extend, empty at the top. */
   readonly pathPrefix: string;
-  readonly pickFolder: () => Promise<PickedFolder | null>;
+  readonly pickFolder: () => Promise<FolderSelection | null>;
   /** Whether the checks answer, so a field with a `showWhen` can be read; until then it waits. */
   readonly areConditionsRead: boolean;
 }
@@ -142,7 +142,7 @@ interface ParamCollectionFieldProps {
   readonly isDisabled: boolean;
   readonly idPrefix: string;
   readonly path: string;
-  readonly pickFolder: () => Promise<PickedFolder | null>;
+  readonly pickFolder: () => Promise<FolderSelection | null>;
   readonly areConditionsRead: boolean;
 }
 
