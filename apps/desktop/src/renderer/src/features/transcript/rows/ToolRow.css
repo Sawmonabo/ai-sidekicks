@@ -74,13 +74,6 @@ button.meridian-tool-card__path:is(:hover, :focus-visible) {
   font-size: var(--meridian-text-xs);
 }
 
-.meridian-transcript-tool__actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-1) var(--meridian-space-3);
-}
-
 .meridian-transcript-tool__tail {
   white-space: pre-wrap;
   margin: 0;

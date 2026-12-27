@@ -1,4 +1,4 @@
-import { useContext, useSyncExternalStore } from "react";
+import { useContext, useMemo, useSyncExternalStore } from "react";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
@@ -26,15 +26,16 @@ import { ToolOutput } from "./bodies/ToolOutput.js";
 import type { ToolRowProps } from "./card-props.js";
 import { RowToggleContext } from "./RowToggleProvider.js";
 import { FullBodyReadsContext } from "./full-body-reads.js";
+import { useClippedSubject } from "./hooks/useClippedSubject.js";
 import { hasToolBody } from "./kind.js";
 import { SessionToolRow } from "./SessionToolRow.js";
 import {
   allowsToolOutput,
-  holdsToolInput,
   isShortToolOutput,
   toolResultLine,
   toolRowHeadingOf,
 } from "./tool-heading.js";
+import { toolArguments } from "./tool-arguments.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
 import { ReviewerDecision } from "./ReviewerDecision.js";
@@ -58,8 +59,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const toggles = useContext(RowToggleContext);
   const patchCall = workspace?.isProject ? heading.patchCall : undefined;
   const originalName = heading.originalName === word ? undefined : heading.originalName;
-  const inputOnly = holdsToolInput(row);
-  const input = inputOnly ? row.content : row.toolResult?.arguments;
+  const invocation = useInvocation(props, argument);
   const hasOutput =
     allowsToolOutput(row) &&
     (liveText !== undefined || (heading.outputId !== undefined && hasToolBody(row)));
@@ -86,20 +86,11 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     });
   });
 
-  const open = props.density === "expanded";
-  const moreInput =
-    row.editedAction !== undefined
-      ? undefined
-      : input?.status === "large"
-        ? { rowId: row.id, contentLength: input.contentLength }
-        : input?.status === "available" &&
-            input.body.length > 0 &&
-            (input.body.length !== argument.length || input.body.slice(0) !== argument)
-          ? input.body
-          : undefined;
   const short = output !== undefined && !liveText && isShortToolOutput(output);
-  const hasDetails = (hasOutput && (!short || !!outcome)) || !!patchCall || !!moreInput;
-  const summary = failed || !open || outcome !== undefined ? toolResultLine(heading, output) : "";
+  const hasDetails = (hasOutput && (!short || !!outcome)) || !!patchCall;
+  const open = !hasDetails || props.density === "expanded";
+  const summary =
+    failed || !open || outcome !== undefined || !hasOutput ? toolResultLine(heading, output) : "";
   const body =
     open && hasOutput && !(failed && short && !outcome) ? (
       <ToolOutput
@@ -157,16 +148,12 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       failed={failed}
       open={open}
       onToggle={hasDetails ? props.onDensityToggle : undefined}
+      {...invocation}
       patches={changes}
       result={reason ?? body}
     >
       {hasReason ? body : null}
-      {canCopy || moreInput ? (
-        <div className="meridian-transcript-tool__actions">
-          {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
-          {moreInput ? <ToolInput name={originalName} input={moreInput} /> : null}
-        </div>
-      ) : null}
+      {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
     </ToolLine>
   );
   if (!patchCall) return renderChanges(null);
@@ -181,6 +168,22 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     row.id,
   );
   return <>{patches ?? renderChanges(null)}</>;
+}
+
+// An invocation identical to its heading still needs the whole line if the heading clips it.
+function useInvocation(props: ToolRowProps, argument: string) {
+  const { row } = props;
+  const input = useMemo(() => toolArguments(row), [row]);
+  const { subjectLine, clipped } = useClippedSubject(
+    argument,
+    input?.kind === "text" && input.text === argument,
+  );
+  return {
+    subjectRef: subjectLine,
+    input: input && (
+      <ToolInput input={input} subject={clipped ? undefined : argument} row={props} />
+    ),
+  };
 }
 
 function ToolFile({
@@ -253,6 +256,7 @@ function RunningTool({
   readonly row: ToolRowProps;
 }): React.JSX.Element {
   const heading = toolRowHeadingOf(row.row);
+  const invocation = useInvocation(row, heading.argument);
   const canFold = useSyncExternalStore(
     command.tail.subscribe,
     () => !command.command.outputHeld && !isShortToolOutput(command.tail.snapshot()),
@@ -276,6 +280,7 @@ function RunningTool({
           elapsed={undefined}
           failed={heading.failed}
           onToggle={canFold ? row.onDensityToggle : undefined}
+          {...invocation}
           result={blocked ? <ReviewerLines row={row.row} /> : null}
           controls={controls}
           open={!canFold || open}
@@ -304,5 +309,7 @@ function RunningOutput({
     >
       {withoutResidualEscapes(output)}
     </OutputHeightCut>
-  ) : null;
+  ) : (
+    <span>Waiting for output…</span>
+  );
 }

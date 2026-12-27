@@ -99,6 +99,9 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             </span>
           </div>
         </div>
+        {open && props.input ? (
+          <div className="meridian-transcript-tool__details">{props.input}</div>
+        ) : null}
         {open && props.patches ? (
           <div className="meridian-transcript-tool__details">{props.patches}</div>
         ) : null}
@@ -126,6 +129,7 @@ interface ToolLineProps extends ToolLabel {
   readonly isSession?: boolean;
   readonly isQuiet?: boolean;
   readonly changes?: React.ReactNode;
+  readonly input?: React.ReactNode;
   readonly patches?: React.ReactNode;
   readonly elapsed: string | undefined;
   readonly startedAt?: string | undefined;

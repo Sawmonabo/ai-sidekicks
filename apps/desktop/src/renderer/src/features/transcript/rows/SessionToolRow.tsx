@@ -94,6 +94,11 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       startedAt={startedAt}
       failed={failed}
       open={open}
+      input={
+        fullRequest === "" ? null : (
+          <ToolInput input={{ kind: "text", text: fullRequest }} row={props} />
+        )
+      }
       onToggle={expandable ? props.onDensityToggle : undefined}
       result={
         resultWithBody ? (
@@ -129,7 +134,6 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
           {body}
         </OutputHeightCut>
       )}
-      {fullRequest === "" ? null : <ToolInput input={fullRequest} />}
       {files.length === 0 ? null : (
         <div className="meridian-transcript-session-tool__files">
           {files.map((path, index) => (

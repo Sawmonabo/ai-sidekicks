@@ -10,7 +10,7 @@ import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import type { PatchLocation, PatchProjection } from "#renderer/registries/inline-cards/registry.js";
-import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
+import { formatByteQuantity, formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type {
   ProjectedTranscriptRow,
   ReviewerBlock,
@@ -91,6 +91,10 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
       holdsToolInput(row)
         ? undefined
         : bodyId,
+    outputSize:
+      row.content?.status === "large" && !holdsToolInput(row)
+        ? row.content.contentLength
+        : undefined,
     elapsed: duration === undefined ? undefined : formatToolDuration(duration),
     startedAt:
       isChanging &&
@@ -168,13 +172,25 @@ export function isShortToolOutput(output: Pick<PublishedText, "length" | "indexO
 /** The one-line result left when a call closes, or the reason above a failed command. */
 export function toolResultLine(heading: ToolRowHeading, output: PublishedText | undefined): string {
   if (heading.outcome !== undefined) return heading.outcome;
-  if (!output?.length) return "";
+  if (!output?.length) {
+    if (heading.outputId && heading.outputSize !== undefined) {
+      return `Output (${formatByteQuantity(heading.outputSize).text})`;
+    }
+    if (heading.failed) return heading.exit === undefined ? "No error details" : "";
+    return heading.startedAt === undefined ? "" : "Waiting for output…";
+  }
   const limit = RESULT_PREVIEW_LENGTH;
   if (heading.failed) {
     const tail = withoutResidualEscapes(output.slice(Math.max(0, output.length - limit))).trimEnd();
+    const lines = tail.split(/\r?\n/u).filter((line) => line.trim() !== "");
+    const count = heading.exit === undefined ? 1 : 2;
+    if (!lines.length) return heading.exit === undefined ? "No error details" : "";
     return (
-      (output.length > limit && !tail.includes("\n") ? "…" : "") +
-      tail.slice(tail.lastIndexOf("\n") + 1)
+      (output.length > limit && lines.length <= count ? "…" : "") +
+      lines
+        .slice(-count)
+        .map((line) => line.trim())
+        .join(" · ")
     );
   }
   const first = withoutResidualEscapes(output.slice(0, limit));
@@ -191,6 +207,7 @@ interface ToolRowHeading extends ToolLabel {
   readonly patchCall: PatchLocation | undefined;
   /** The event holding the printed result. A file list and call input are not output. */
   readonly outputId: string | undefined;
+  readonly outputSize: number | undefined;
   readonly elapsed: string | undefined;
   readonly startedAt: string | undefined;
   readonly failed: boolean;

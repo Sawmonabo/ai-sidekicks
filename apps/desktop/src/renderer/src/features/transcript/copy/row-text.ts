@@ -17,6 +17,7 @@ import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { formatClockTime } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import { argumentBody, toolArguments } from "../rows/tool-arguments.js";
 import { type RowRevealContextValue } from "../reveal/components/RowRevealProvider.js";
 import { publishedTextOf, type PublishedText } from "#renderer/lib/text/published.js";
 import { withoutResidualEscapesInPieces } from "../rows/ansi/escape-sequences.js";
@@ -279,12 +280,14 @@ function readToolResult(
       ? toolResultLine(reading, live ?? stored)
       : "";
   const result = [reading.exit, summary].filter(Boolean).join(" ");
-  const heading = result ? line + "\n" + result : line;
+  const input = sources.densityOf(row.id) === "collapsed" ? undefined : toolArguments(row);
+  const argumentsText = argumentBody(input, reading.argument);
   const partOf = (output?: PiecedText): SelectedPart => ({
     flavor: "text",
     ...(patch ? { preformatted: true } : {}),
     ...joinIntoPieces([
       line,
+      ...(argumentsText ? ["\n", argumentsText] : []),
       ...(patch?.changes.text.length ? ["\n", ...patch.changes.pieces] : []),
       ...(result ? ["\n", result] : []),
       ...(output ? ["\n", ...output.pieces] : []),
@@ -294,7 +297,7 @@ function readToolResult(
     body === undefined ||
     (reading.failed && !reading.outcome && !live && stored && isShortToolOutput(stored))
   ) {
-    return patch ? partOf() : { flavor: "text", text: heading };
+    return partOf();
   }
   const output = withoutResidualEscapesInPieces(toolOutputOf(body, row, sources), sources.view);
   return output instanceof Promise ? output.then(partOf) : partOf(output);

@@ -104,22 +104,11 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
   );
 }
 
-/** What a large body's control reads and asks through. */
-interface LargeBodyProps {
-  readonly rowId: string;
-  /** The whole body's UTF-8 byte length. */
-  readonly contentLength: number;
-  readonly fullBodyReads: FullBodyReads;
-  /** A call's output's opening, which the press opens too, so the body draws whole once read. */
-  readonly opening: OutputOpening | undefined;
-  readonly holdRowInPlace: (() => void) | undefined;
-}
-
 /**
  * A body its row carries as its size alone: the control that reads it in full, in the place a
  * selection copies as the body read in full.
  */
-function LargeBody(props: LargeBodyProps): React.JSX.Element {
+export function LargeBody(props: LargeBodyProps): React.JSX.Element {
   const { fullBodyReads, rowId } = props;
   const reading = useSyncExternalStore(fullBodyReads.subscribe, () =>
     fullBodyReads.readingOf(rowId),
@@ -129,8 +118,9 @@ function LargeBody(props: LargeBodyProps): React.JSX.Element {
     fullBodyReads.readOpenedBody(rowId);
   }, [fullBodyReads, rowId]);
   return (
-    <div {...{ [LARGE_BODY_ATTRIBUTE]: "" }}>
+    <div {...{ [LARGE_BODY_ATTRIBUTE]: props.input ? undefined : "" }}>
       <FullOutputControl
+        input={props.input}
         measure={byteFigurePart("wire", props.contentLength)}
         reading={reading}
         onPress={() => {
@@ -145,6 +135,18 @@ function LargeBody(props: LargeBodyProps): React.JSX.Element {
       />
     </div>
   );
+}
+
+/** What a large body's control reads and asks through. */
+interface LargeBodyProps {
+  readonly input?: boolean;
+  readonly rowId: string;
+  /** The whole body's UTF-8 byte length. */
+  readonly contentLength: number;
+  readonly fullBodyReads: FullBodyReads;
+  /** A call's output's opening, which the press opens too, so the body draws whole once read. */
+  readonly opening: OutputOpening | undefined;
+  readonly holdRowInPlace: (() => void) | undefined;
 }
 
 /**

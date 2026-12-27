@@ -14,6 +14,8 @@ export type FullOutputReading = "rest" | "reading" | "refused";
 
 /** What the control says and does. */
 export interface FullOutputControlProps {
+  /** A tool invocation is read from the opening event. */
+  readonly input?: boolean | undefined;
   /**
    * What a body read when pressed measures, drawn as the figure in `Show full output (<measure>)`;
    * absent for an output already held, which reads `Show all`.
@@ -47,12 +49,17 @@ export function FullOutputControl(props: FullOutputControlProps): React.JSX.Elem
       {reading === "reading" ? (
         "Loading…"
       ) : reading === "refused" ? (
-        "Couldn't load full output · Retry"
+        props.input ? (
+          "Couldn't load input · Retry"
+        ) : (
+          "Couldn't load output · Retry"
+        )
       ) : props.measure === undefined ? (
         "Show all"
       ) : (
         <>
-          Show full output (<FigureSentence parts={[props.measure]} />)
+          {props.input ? "Show full input" : "Show full output"} (
+          <FigureSentence parts={[props.measure]} />)
         </>
       )}
     </button>
