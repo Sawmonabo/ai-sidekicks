@@ -19,6 +19,7 @@ use sidekicks_platforms::wsl::{self, InstalledRuntime};
 use sidekicks_provider::left_conversations::BINDING_SESSION_SQL;
 use sidekicks_recovery::database_file::restore::source::original_home;
 use sidekicks_recovery::database_file::restore::{LiveDatabase, RestoreAccount};
+use sidekicks_session::checkpoints::store::shadows::restore_local_folders;
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_workflow::runs::deletion::restore_local_removals;
@@ -63,7 +64,6 @@ const PATHS: &[(&str, &[&str], &str)] = &[
     ),
     ("checkpoint_shadows", &["path", "clone_path"], SESSION),
     ("checkpoint_volume_folders", &["folder"], SESSION),
-    ("checkpoint_owed_folders", &["folder"], PLACE),
     ("checkpoint_commands", &["git_common_dir"], MOUNT),
     ("agent_definitions", &["source_path"], "distro"),
     ("skill_records", &["source_path"], "place"),
@@ -150,9 +150,10 @@ pub(super) fn restore(
     )?;
     let (accounts, guests) = accounts::prepare(&transaction, &data_folder(home), &live)?;
     if matches!(&live, LiveDatabase::Damaged) {
-        tracing::warn!("the damaged local registry cannot supply pending workflow removals");
+        tracing::warn!("the damaged local registry cannot supply pending removals");
     }
     restore_local_removals(&transaction, live.reader())?;
+    restore_local_folders(&transaction, live.reader())?;
     if let LiveDatabase::Open(reader) = live {
         reader.close().map_err(|(_, error)| error)?;
     }

@@ -7,7 +7,7 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rusqlite::ErrorCode;
+use rusqlite::{Connection, ErrorCode, Row};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically};
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -35,6 +35,38 @@ pub fn is_database_damage_error(error: &(dyn Error + 'static)) -> bool {
         sqlite_error_code(error),
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
     )
+}
+
+/// Stream the destination's pending removals into a staged restore. Stop at
+/// the first damaged local read. Propagate other failures and every staging
+/// error, including corruption in the backup itself.
+pub fn read_local_removals(
+    local: &Connection,
+    query: &str,
+    mut keep: impl FnMut(&Row<'_>) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    fn read_local<T>(result: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
+        match result {
+            Err(error) if is_database_damage_error(&error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "some local removals could not be read from the damaged registry"
+                );
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+    let Some(mut statement) = read_local(local.prepare(query))? else {
+        return Ok(());
+    };
+    let Some(mut rows) = read_local(statement.query([]))? else {
+        return Ok(());
+    };
+    while let Some(Some(row)) = read_local(rows.next())? {
+        keep(row)?;
+    }
+    Ok(())
 }
 
 impl DatabaseDamageWatch {

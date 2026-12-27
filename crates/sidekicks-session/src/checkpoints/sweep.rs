@@ -58,6 +58,7 @@ use crate::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_fold
 use crate::run::checkout::read_workflow_run_session;
 use crate::run::turn_capture::TurnCapture;
 
+pub(super) mod forks;
 pub(super) mod orphans;
 
 /// How often the sweep runs after its first pass at the daemon's start.
@@ -416,6 +417,7 @@ impl CheckpointSweep {
     ) -> (CheckpointSweepCounts, Option<CheckpointSweepError>) {
         let mut counts = CheckpointSweepCounts::default();
         let owed = self.remove_owed_folders(stop, &mut counts).await;
+        let forks = self.remove_forks(stop, &mut counts).await;
         let runs = retry_run_removals(
             &self.deps.reads,
             &self.deps.writer,
@@ -431,7 +433,12 @@ impl CheckpointSweep {
         let orphans = self.walk_orphans(stop, &mut counts).await;
         (
             counts,
-            owed.and(runs).and(shadows).and(pairs).and(orphans).err(),
+            owed.and(forks)
+                .and(runs)
+                .and(shadows)
+                .and(pairs)
+                .and(orphans)
+                .err(),
         )
     }
 

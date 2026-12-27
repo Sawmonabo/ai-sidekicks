@@ -22,7 +22,7 @@ use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::damage::is_database_damage_error;
+use sidekicks_store::database::damage::read_local_removals;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, place_value};
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -267,18 +267,6 @@ pub fn restore_local_removals(
     staged: &Transaction<'_>,
     local: Option<&Connection>,
 ) -> rusqlite::Result<()> {
-    fn read_local<T>(result: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
-        match result {
-            Err(error) if is_database_damage_error(&error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "some local workflow removals could not be read from the damaged registry"
-                );
-                Ok(None)
-            }
-            other => other.map(Some),
-        }
-    }
     staged.execute("DELETE FROM workflow_run_removals", [])?;
     let Some(local) = local else { return Ok(()) };
     let mut insert = staged.prepare(
@@ -286,26 +274,21 @@ pub fn restore_local_removals(
         (workflow_run_id, session_id, definition_id, storage)
         SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = ?1)",
     )?;
-    let Some(mut statement) = read_local(local.prepare(
+    read_local_removals(
+        local,
         "SELECT workflow_run_id, session_id, definition_id, storage
             FROM workflow_run_removals AS owed WHERE NOT EXISTS (
                 SELECT 1 FROM workflow_runs WHERE id = owed.workflow_run_id)",
-    ))?
-    else {
-        return Ok(());
-    };
-    let Some(mut rows) = read_local(statement.query([]))? else {
-        return Ok(());
-    };
-    while let Some(Some(row)) = read_local(rows.next())? {
-        insert.execute((
-            row.get_ref(0)?.as_str()?,
-            row.get_ref(1)?.as_str()?,
-            row.get_ref(2)?.as_str()?,
-            row.get_ref(3)?.as_str()?,
-        ))?;
-    }
-    Ok(())
+        |row| {
+            insert.execute((
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str()?,
+            ))?;
+            Ok(())
+        },
+    )
 }
 
 /// Retry each owed run once per checkpoint pass without starting a distribution.

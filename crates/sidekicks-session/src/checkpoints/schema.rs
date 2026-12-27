@@ -292,15 +292,24 @@ CREATE TABLE checkpoint_volume_folders (
   PRIMARY KEY (session_id, folder)
 ) STRICT;
 
--- A purged session's folder on another volume that was absent when the purge ran; removed,
--- and its row deleted, once that volume is back.
+-- A purge can leave an offline volume. A fork registers its private capture
+-- tree and any external clones before use, then takes ownership at birth in
+-- the same transaction as the checkpoints. Only this computer's outstanding
+-- removals survive restore, and only for sessions absent in both generations.
 CREATE TABLE checkpoint_owed_folders (
-  session_id TEXT NOT NULL,      -- original owner, retained after its session is gone
-  folder_id  TEXT NOT NULL COLLATE NOCASE UNIQUE,
-  folder     TEXT PRIMARY KEY,   -- `<user folder>/<session id>`, as the session's row held it
-  volume_id  TEXT NOT NULL,
-  place      TEXT
+  session_id       TEXT NOT NULL,
+  folder_id        TEXT NOT NULL COLLATE NOCASE PRIMARY KEY,
+  folder           TEXT UNIQUE, -- original session folder on another volume
+  volume_id        TEXT,
+  place            TEXT,
+  capture_identity TEXT, -- data root, ancestors and private captures directory
+  CHECK((capture_identity IS NULL AND folder IS NOT NULL AND volume_id IS NOT NULL)
+     OR (capture_identity IS NOT NULL AND json_valid(capture_identity)
+         AND folder IS NULL AND volume_id IS NULL AND place IS NULL))
 ) STRICT;
+
+CREATE UNIQUE INDEX idx_checkpoint_owed_capture ON checkpoint_owed_folders(session_id)
+  WHERE capture_identity IS NOT NULL;
 
 -- Keep one row per write, even for repeated edits in the same checkpoint. Undo reads
 -- the first original and checks continuity through every subsequent result.

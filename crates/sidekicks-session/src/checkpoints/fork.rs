@@ -20,6 +20,7 @@ use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_fol
 use super::copies::{COPIES_LOCK, PendingCopy};
 use super::put_back::{CheckpointFiles, PutBackError};
 use super::store::Checkpoint;
+use super::sweep::forks::PendingFolder;
 use crate::run::checkout::RunCheckout;
 
 pub(super) mod originals;
@@ -39,6 +40,7 @@ pub(crate) struct ForkStorage {
     session: SessionId,
     writer: Arc<DatabaseWriter>,
     selected: StoredTree,
+    owed: PendingFolder,
     pending: PendingCopy,
     _hold: Arc<CaptureHold>,
 }
@@ -62,17 +64,9 @@ impl ForkStorage {
             Some(&session_storage_folder(Path::new(""), &self.session)),
         )
         .await?;
-        self.selected
-            .remove_run()
+        self.owed
+            .remove(self.selected, &files.reads, &self.writer, packing)
             .await
-            .map_err(|(_, error)| error)?;
-        packing
-            .forget_owner(&session_storage_folder(
-                files.windows.storage().path(),
-                &self.session,
-            ))
-            .await;
-        Ok(())
     }
 }
 
@@ -88,10 +82,27 @@ impl CheckpointFiles {
         let pending = PendingCopy::start(session).await;
         let captures = session_storage_folder(data.path(), &session).join(CAPTURES_SEGMENT);
         let selected = data.create_run(captures).await?;
+        let owed = match PendingFolder::record(
+            session,
+            selected.clone(),
+            &self.folder_work,
+            &writer,
+        )
+        .await
+        {
+            Ok(owed) => owed,
+            Err(error) => {
+                if let Err((_, cleanup)) = selected.remove_run().await {
+                    tracing::warn!(%session, %cleanup, "the fork's empty capture folder could not be removed");
+                }
+                return Err(error);
+            }
+        };
         Ok(ForkStorage {
             session,
             writer,
             selected,
+            owed,
             pending,
             _hold: hold,
         })
@@ -171,6 +182,7 @@ impl CheckpointFiles {
             .source
             .verify_bound(git, selected.place.as_ref())
             .await?;
+        saved.statements.push(kept.owed.release());
         Ok(saved.statements)
     }
 }

@@ -1,7 +1,7 @@
 //! The shadow rows of files over 10 MiB, which are never hashed: each shadow's clone or why none
 //! was kept with the facts a later capture compares, the shadows an open window's before-capture
 //! stood on, the retired shadows nothing uses any more, the session's own folders on other volumes,
-//! and the folders a purge owes on volumes that were absent. Each write is a statement for the
+//! and removals a purge or unpublished fork still owes. Each write is a statement for the
 //! caller's own write; the clones' bytes sit on disk, never in a row.
 
 use std::borrow::Cow;
@@ -10,13 +10,14 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use rusqlite::types::{Type, Value as SqlValue};
-use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{IdError, UuidText, UuidTextForm, mint_uuid_v7};
 use sidekicks_platforms::{EntryIdentity, FileFacts, PathRules, VolumeId};
+use sidekicks_store::database::damage::read_local_removals;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
@@ -138,7 +139,14 @@ const EVERY_VOLUME_FOLDER_SQL: &str =
   ORDER BY volumes.session_id, volumes.folder";
 
 const OWED_FOLDERS_SQL: &str = "SELECT folder, volume_id, place, session_id, folder_id
-       FROM checkpoint_owed_folders ORDER BY folder";
+       FROM checkpoint_owed_folders WHERE capture_identity IS NULL ORDER BY folder";
+
+/// An owed folder can outlive a purge or precede a fork. Live ownership
+/// always wins, including when an older backup brings a session back.
+pub(in crate::checkpoints) const UNOWNED: &str =
+    "NOT EXISTS (SELECT 1 FROM sessions WHERE id = owed.session_id)
+ AND NOT EXISTS (SELECT 1 FROM checkpoint_volume_folders WHERE session_id = owed.session_id)
+ AND NOT EXISTS (SELECT 1 FROM session_checkpoints WHERE session_id = owed.session_id)";
 
 /// The daemon-minted id of one shadow, which its row, the versions and windows naming it, and its
 /// clone's file name carry.
@@ -369,9 +377,8 @@ pub fn insert_volume_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     }
 }
 
-/// The row of `folder`, owed by its purged session until its volume is back, written in the write
-/// that deletes the folder's row in its session. Refused by SQLite when the folder is already
-/// owed, which no purge meets, since a folder is named for its one session.
+/// Register an external volume before a fork uses it or while purging its
+/// session. An existing obligation prevents another owner taking its place.
 pub fn insert_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     let volume_id = folder.volume_id.to_string();
     WriteStatement {
@@ -554,7 +561,7 @@ pub fn registered_clone_names(
     Ok(names)
 }
 
-/// The folders purges still owe on volumes that were absent, by folder. Fails as SQLite does, or
+/// External folders still owed by a purge or fork. Fails as SQLite does, or
 /// when a stored column does not read.
 pub fn owed_folders(connection: &Connection) -> rusqlite::Result<Vec<VolumeFolder>> {
     connection
@@ -585,13 +592,50 @@ pub(in crate::checkpoints) fn still_owed(
     folder: &VolumeFolder,
 ) -> rusqlite::Result<bool> {
     let listed = reader
-        .prepare(
+        .prepare(&format!(
             "SELECT folder, volume_id, place, session_id, folder_id
-            FROM checkpoint_owed_folders WHERE folder_id = ?",
-        )?
+            FROM checkpoint_owed_folders AS owed
+            WHERE folder_id = ? AND capture_identity IS NULL AND {UNOWNED}"
+        ))?
         .query_row([folder.folder_id.text().as_str()], volume_folder_of)
         .optional()?;
     Ok(listed.as_ref() == Some(folder))
+}
+
+/// A backup cannot grant removal authority. Keep only outstanding local
+/// obligations for owners absent in both generations. Preserve their exact
+/// paths and proof bytes, including any volumes still awaiting reconnection.
+/// Fail on a staging error or an unexpected local read failure.
+pub fn restore_local_folders(
+    staged: &Transaction<'_>,
+    local: Option<&Connection>,
+) -> rusqlite::Result<()> {
+    staged.execute("DELETE FROM checkpoint_owed_folders", [])?;
+    let Some(local) = local else { return Ok(()) };
+    let mut insert = staged.prepare(&format!(
+        "INSERT INTO checkpoint_owed_folders
+          (session_id, folder_id, folder, volume_id, place, capture_identity)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM (SELECT ?1 AS session_id) AS owed
+         WHERE {UNOWNED}"
+    ))?;
+    read_local_removals(
+        local,
+        &format!(
+            "SELECT session_id, folder_id, folder, volume_id, place, capture_identity
+             FROM checkpoint_owed_folders AS owed WHERE {UNOWNED}"
+        ),
+        |row| {
+            insert.execute((
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str_or_null()?,
+                row.get_ref(3)?.as_str_or_null()?,
+                row.get_ref(4)?.as_str_or_null()?,
+                row.get_ref(5)?.as_str_or_null()?,
+            ))?;
+            Ok(())
+        },
+    )
 }
 
 // Read ownership from the recorded session, never from a path supplied by a volume.
