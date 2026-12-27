@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::session::convert::SessionConvertSkipReason as Skip;
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, HeldTemporary, RegularFileOpen,
-    entry_identity, file_facts_of, file_mode_of, flush_open_file, is_regular_write_stage,
-    open_file_identity, open_regular_file, retain_file_attributes,
+    entry_identity, file_facts_of, file_mode_of, is_regular_write_stage, open_file_identity,
+    open_regular_file, retain_file_attributes,
 };
+use sidekicks_std::file::same_prefix;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_workspace::git::is_checkout_path;
 
@@ -77,7 +78,7 @@ impl PreparedCopy {
         {
             return Ok(Preparation::Skip(Skip::RepositoryHasFile));
         }
-        let copy = HeldTemporary::create_copy(&parent, &folder)?;
+        let copy = HeldTemporary::create_copy(&parent, &folder, None)?;
         let stage = Stage::new(relative, &copy, &source)?;
         if stage.original != original {
             return Err(io::ErrorKind::InvalidData.into());
@@ -109,10 +110,10 @@ impl PreparedCopy {
         }
         // Permission changes always address the locked temporary, before its real
         // name becomes visible. A restart never chmods any project entry.
-        self.copy
-            .file()
-            .set_permissions(self.source.metadata()?.permissions())?;
-        flush_open_file(self.copy.file())?;
+        if file_mode_of(&self.source)? != self.stage.mode {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.copy.finish_copy(self.stage.mode, None)?;
         let held = retain_file_attributes(self.copy.file())?;
         let ready = file_facts_of(&held)?;
         if ready.size != copied || file_mode_of(&held)? != self.stage.mode {
@@ -254,29 +255,18 @@ impl Stage {
     fn verify_contents(
         &self,
         folders: &SelectedFolders,
-        mut copy: &File,
+        copy: &File,
         facts: FileFacts,
     ) -> io::Result<()> {
         if facts.size > self.original.size {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let relative = self.relative();
-        let mut source = verify_source(folders, &relative, self.original)?;
-        if creation_time(&source)? != self.source_created {
+        let source = verify_source(folders, &relative, self.original)?;
+        if creation_time(&source)? != self.source_created
+            || !same_prefix(&source, copy, facts.size)?
+        {
             return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut from = [0; 8192];
-        let mut to = [0; 8192];
-        let mut remaining = facts.size;
-        while remaining > 0 {
-            let size = remaining.min(from.len() as u64);
-            let count = usize::try_from(size).expect("a slice of the buffer");
-            source.read_exact(&mut from[..count])?;
-            copy.read_exact(&mut to[..count])?;
-            if from[..count] != to[..count] {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            remaining -= size;
         }
         verify_source(folders, &relative, self.original)?;
         if file_facts_of(copy)? != facts {

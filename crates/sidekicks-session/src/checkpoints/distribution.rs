@@ -26,6 +26,7 @@ use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volume};
 use super::copies::{CopyStore, FileCopyOutcome};
 use super::fork::originals::{CloneOriginal, Reservations};
+use super::put_back::progress::{Batch, Change, Reporter};
 use super::restore_cuts::FilesPutBack;
 use super::shadows::{CaptureRoot, ShadowPlaces};
 use super::store::files::FilePlan;
@@ -45,7 +46,9 @@ impl Operation for Request {
 #[derive(Serialize, Deserialize)]
 enum Work {
     Keep(SessionId),
-    Restore,
+    Prepare,
+    Apply,
+    RestoreFork,
     Inspect,
     AfterImages,
     ListClones(SessionId, KeptNames, SystemTime),
@@ -254,16 +257,57 @@ pub(super) async fn after_images(
     stream.read_reply().await
 }
 
-/// Applies the same plan and file safeguards as a native restore, with both locks held by Windows.
-pub(super) async fn restore(
+/// Read the entire proposal on the recorded disk before admitting a cut.
+pub(super) async fn prepare(
     git: &GitRunner,
     place: &WslPlace,
     plan: &FilePlan,
-    fork: Option<ForkRestore>,
-) -> io::Result<FilesPutBack> {
-    let mut stream = wsl::open(git.spawner(), place, &Request(Work::Restore)).await?;
-    stream.reply(&(plan, fork)).await?;
+) -> io::Result<Batch> {
+    let owner = session_storage_folder(Path::new(""), &plan.session_id);
+    wsl::confirm_writes(git.spawner(), Some(&owner)).await?;
+    let mut stream = wsl::open(git.spawner(), place, &Request(Work::Prepare)).await?;
+    stream.reply(plan).await?;
     stream.read_reply().await
+}
+
+/// A timed-out guest may still be writing. Settle it before examining any receipt.
+pub(super) async fn apply(
+    git: &GitRunner,
+    place: &WslPlace,
+    plan: &FilePlan,
+    batch: &Batch,
+    reporter: Reporter,
+) -> io::Result<Vec<String>> {
+    let owner = session_storage_folder(Path::new(""), &plan.session_id);
+    wsl::confirm_writes(git.spawner(), Some(&owner)).await?;
+    wsl::write_with_checks(
+        git.spawner(),
+        place,
+        &owner,
+        &Request(Work::Apply),
+        (&(plan, batch), None),
+        wsl::WritePolicy::AllowBoot,
+        move |change: Change| reporter.clone().confirm(change),
+    )
+    .await
+}
+
+/// A fork targets a new worktree and has no session restore receipt.
+pub(super) async fn restore_fork(
+    git: &GitRunner,
+    place: &WslPlace,
+    plan: &FilePlan,
+    fork: ForkRestore,
+) -> io::Result<FilesPutBack> {
+    wsl::write_request(
+        git.spawner(),
+        place,
+        &session_storage_folder(Path::new(""), &plan.session_id),
+        &Request(Work::RestoreFork),
+        Some(&(plan, fork)),
+        wsl::WritePolicy::AllowBoot,
+    )
+    .await
 }
 
 fn absolute(path: &Path) -> io::Result<()> {
@@ -358,10 +402,55 @@ pub async fn serve(
             .await??;
             stream.reply(&copied).await
         }
-        Work::Restore => {
-            let (plan, fork): (FilePlan, Option<ForkRestore>) = stream.read_reply().await?;
+        Work::Prepare => {
+            let plan: FilePlan = stream.read_reply().await?;
+            let batch = plan
+                .preflight(git, data, &OwnerFolderWork::default())
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&batch).await
+        }
+        Work::Apply => {
+            let (mut plan, mut batch): (FilePlan, Batch) = stream.read_reply().await?;
+            let work = OwnerFolderWork::default();
+            if let Err(error) = plan.verify_pending(git, &batch, &work).await {
+                return stream
+                    .finish_write::<Change, Vec<String>>(Err(io::Error::other(error)))
+                    .await;
+            }
+            let (mut stream, result) = work
+                .run_blocking(move || {
+                    let mut lost = false;
+                    let result = plan.publish(&data, None, &mut batch, |change| {
+                        lost = true;
+                        let allowed = tokio::runtime::Handle::current().block_on(async {
+                            tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                                stream
+                                    .reply(&WriteStep::<_, Vec<String>>::Check(change))
+                                    .await?;
+                                stream.read_reply::<bool>().await
+                            })
+                            .await?
+                        })?;
+                        lost = false;
+                        if !allowed {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        Ok(())
+                    });
+                    // A lost check may have written only part of a frame.
+                    if lost {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    Ok::<_, io::Error>((stream, result))
+                })
+                .await??;
+            stream.finish_write::<Change, _>(result).await
+        }
+        Work::RestoreFork => {
+            let (plan, fork): (FilePlan, ForkRestore) = stream.read_reply().await?;
             let restored = plan
-                .restore_here(git, data, fork, &OwnerFolderWork::default())
+                .restore_fork(git, data, fork, &OwnerFolderWork::default())
                 .await
                 .map_err(io::Error::other)?;
             stream.reply(&restored).await

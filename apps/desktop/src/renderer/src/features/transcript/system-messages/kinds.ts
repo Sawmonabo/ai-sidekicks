@@ -245,10 +245,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   },
   restore: {
     wireType: "session.restore.completed",
-    read: (row) => {
-      const label = readRestoreResult(row.payload as unknown as SessionRestoreCompletedPayload);
-      return label === undefined ? undefined : { label };
-    },
+    read: (row) => readRestoreResult(row.payload as unknown as SessionRestoreCompletedPayload),
   },
   "step-limit": {
     wireType: "agent.run.stepLimit.reached",

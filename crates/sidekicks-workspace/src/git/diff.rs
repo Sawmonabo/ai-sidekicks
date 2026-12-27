@@ -283,7 +283,9 @@ async fn one_id(
         .ok_or(DiffError::Incomplete)
 }
 
-async fn checkout_head(
+/// Read the checkout's current commit under the same replacement policy as
+/// the diff. Only an unresolved HEAD returns no commit. Other failures propagate.
+pub async fn checkout_head(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,

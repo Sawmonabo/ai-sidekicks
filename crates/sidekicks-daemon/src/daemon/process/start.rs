@@ -738,8 +738,7 @@ impl DaemonProcess {
             .expect("the session services are built before their follows begin");
         // Attached before the recovery pass, whose resumes end runs on the bindings they open.
         let binding_cursors = follow_binding_cursors(session, &followers);
-        // Before the recovery pass, whose resumes and the socket's first writes are the first calls
-        // that can run a command, so every open window it reads is the last run's.
+        // Close old windows before the recovery pass or socket can start new commands.
         session.settle_command_windows().await;
         // Capture turns ended during resume. Wait for recovery to mark damaged sessions
         // before listing turn ends left by the last run.
@@ -757,8 +756,7 @@ impl DaemonProcess {
             .expect("the recovery pass is built with the start's inputs")
             .run(&self.work_stop)
             .await;
-        // An incomplete pass can leave damaged sessions unmarked. Defer capture and
-        // interrupted cloud patches to the next start in that case.
+        // An incomplete pass can leave damaged sessions unmarked. Defer dependent work.
         if has_recovery_run {
             recovery_ran.notify_one();
             inputs.cloud.recover(&self.work_stop).await;
@@ -836,12 +834,14 @@ impl DaemonProcess {
                 .attach_notice(),
             self.work_stop.clone(),
         ));
-        // Recovery has settled the interrupted runs and the catalogs can now recheck each move.
+        // Resume accepted file work before any new lead can take the checkout.
+        if has_recovery_run {
+            inputs.run_recovery.recover_files(&self.work_stop).await;
+        }
         inputs
             .switches
             .rearm(&session.interventions, &queue.admission())
             .await;
-        // Once the drivers are read, the runs a stop left waiting are delivered again.
         for (session_id, error) in queue
             .recover()
             .await

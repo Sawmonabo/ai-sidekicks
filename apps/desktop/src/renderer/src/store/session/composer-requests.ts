@@ -175,7 +175,8 @@ export type DraftEdit = MessageEdit & {
   /** Temporary text, settings and copies shared only by views editing this row. */
   readonly held: HeldValues;
   readonly finish: (discard: boolean) => void;
-  readonly sent: (message: SessionRestoreResend) => void;
+  /** Defer a view's hand-back until the service identifies the submitted edit's owner. */
+  readonly beginResend: (message: SessionRestoreResend) => (serviceOwnsEdit: boolean) => void;
   readonly hasChanges: () => boolean;
   readonly discardRequested?: boolean;
 };

@@ -177,11 +177,15 @@ impl SessionDraftStore {
     ) -> Self {
         let followers = Arc::new(SessionFollowerWakes::default());
         let returned_to = Arc::clone(&followers);
-        // A return to the draft commits with each returned message's `agent.queueItem.canceled`.
-        // This runs on the writer's pump, so it only raises wakes; a person's own removal of a
-        // waiting message raises them too, and the read it costs sends nothing.
+        // An undo returns the original messages with the rollback or an unsent edit
+        // with completion. Only wake here; an unchanged revision sends nothing.
         let returns = log_followers.follow_all(move |event| {
-            if event.envelope.event_type() == SessionEventType::AgentQueueItemCanceled {
+            if matches!(
+                event.envelope.event_type(),
+                SessionEventType::AgentQueueItemCanceled
+                    | SessionEventType::AgentRunRolledBack
+                    | SessionEventType::SessionRestoreCompleted
+            ) {
                 returned_to.wake(event.envelope.session_id());
             }
             Ok(())
@@ -393,6 +397,7 @@ pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
     let text = messages
         .iter()
         .map(|message| message.content.as_str())
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
     let attachments: Vec<_> = messages

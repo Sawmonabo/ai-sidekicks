@@ -426,11 +426,7 @@ impl SessionForks {
                 Some((tree, _)) => {
                     tree.require_current(&self.git).await?;
                     let (files, failure) = if let Some(files) = files {
-                        match self
-                            .files
-                            .put_back(&source.opening, Some((tree, files)), &[], &[])
-                            .await
-                        {
+                        match self.files.put_back(&source.opening, tree, files).await {
                             FilesPutBack::Restored(files) => (Some(files), None),
                             FilesPutBack::Partial { outcome, failure } => {
                                 (Some(outcome), Some(failure))

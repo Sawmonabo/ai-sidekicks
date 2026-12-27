@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::restore::{
-    SessionRestore, SessionRestorePreview, SessionRestorePreviewRequest, SessionRestoreRequest,
+    SessionRestore, SessionRestorePreview, SessionRestorePreviewRequest, SessionRestoreReceipt,
+    SessionRestoreRequest,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
@@ -14,7 +16,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_queue::service::undo::order::{UndoError, UndoService};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 
-/// Both calls use the same queue, captures and checkout locks.
+/// The restore methods share the queue, captures and checkout locks.
 pub(crate) struct RestoreMethods {
     /// Serializes restore attempts per session.
     pub(crate) undo: Arc<UndoService>,
@@ -22,7 +24,7 @@ pub(crate) struct RestoreMethods {
     pub(crate) files: Arc<CheckpointFiles>,
 }
 
-/// Registers the dry run and the undo. A duplicate method fails the start.
+/// Registers the dry run, undo and receipt. A duplicate method fails the start.
 pub(crate) fn register_restore(
     registry: &mut MethodRegistryBuilder,
     methods: RestoreMethods,
@@ -38,6 +40,29 @@ pub(crate) fn register_restore(
                     .preview(request, &preview.files)
                     .await
                     .map_err(refusal)
+            }
+            .boxed()
+        },
+    )?;
+    let receipt = Arc::clone(&restore);
+    registry.register::<SessionRestoreReceipt, _>(
+        move |request: SessionRestoreRequest, context: HandlerContext| {
+            let receipt = Arc::clone(&receipt);
+            async move {
+                let device = context.calling_device(SessionRestoreReceipt::DESCRIPTOR.method)?;
+                receipt
+                    .undo
+                    .receipt(&request, &device)
+                    .await
+                    .map_err(|error| {
+                        let code = match error.refusal_code() {
+                            RefusalCode::SessionNotFound => RefusalCode::SessionNotFound,
+                            _ => RefusalCode::SessionRestoreFailed,
+                        };
+                        HandlerError::Refused(
+                            DomainError::new(error.to_string(), code).with_source(error),
+                        )
+                    })
             }
             .boxed()
         },

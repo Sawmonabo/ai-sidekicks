@@ -213,7 +213,7 @@ impl HeldFilePlan {
 }
 
 /// A file restore's before-images and the windows and other sessions that can rule them out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::checkpoints) struct FilePlan {
     /// The place where the checked paths have meaning.
     pub(in crate::checkpoints) place: Option<sidekicks_contracts::place::Place>,
@@ -264,6 +264,41 @@ pub(in crate::checkpoints) struct FilePlan {
 }
 
 impl FilePlan {
+    /// A retry may lose permission to write a path but cannot gain any. Keep
+    /// the accepted source order, including intervening writers of the same file.
+    pub(in crate::checkpoints) fn limit_to_frozen_writes(&mut self, fresh: Self) {
+        let later = fresh
+            .versions
+            .iter()
+            .map(|stored| (&stored.version.path, stored))
+            .collect::<HashMap<_, _>>();
+        for stored in &self.versions {
+            let path = &stored.version.path;
+            let same_origins = self
+                .origins
+                .get(path)
+                .zip(fresh.origins.get(path))
+                .is_some_and(|(first, now)| {
+                    first.len() == now.len()
+                        && first.iter().zip(now).all(|(before, after)| {
+                            self.sources
+                                .get(*before)
+                                .is_some_and(|source| Some(source) == fresh.sources.get(*after))
+                        })
+                });
+            if later.get(path).copied() != Some(stored)
+                || fresh.after_images.get(path) != self.after_images.get(path)
+                || !same_origins
+            {
+                self.after_images
+                    .insert(path.clone(), AfterImage::Unverified);
+            }
+        }
+        self.branch_moved.extend(fresh.branch_moved);
+        self.head_moves = fresh.head_moves;
+        self.also_changed_by.extend(fresh.also_changed_by);
+    }
+
     // A normal session uses its stored after-images. A recovery compares the live
     // folder, and another session may have written the same path again since preview.
     pub(in crate::checkpoints) fn comparisons<'plan>(
@@ -271,11 +306,7 @@ impl FilePlan {
         point: &'plan Checkpoint,
     ) -> impl Iterator<Item = (&'plan FilesystemPath, Sha256Hex)> {
         let recovery = point.compares_live_files();
-        let shared: HashSet<_> = self
-            .also_changed_by
-            .iter()
-            .flat_map(|row| &row.paths)
-            .collect();
+        let shared = self.excluded_paths();
         self.versions.iter().filter_map(move |stored| {
             let path = &stored.version.path;
             if !recovery && !shared.contains(path) {

@@ -533,8 +533,8 @@ pub struct SessionRestoreFailure {
     pub reason: NonEmptyText,
 }
 
-/// The daemon's reason for each asked-for part that did not go back.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The daemon's unresolved reasons, including a partial file restore and a failed resend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRestoreFailures {
     /// Why the conversation did not go back.
@@ -545,7 +545,7 @@ pub struct SessionRestoreFailures {
     )]
     #[schemars(with = "SessionRestoreFailure")]
     pub conversation: Option<SessionRestoreFailure>,
-    /// Why the files did not go back.
+    /// Why some or all files did not go back, even when a file outcome is present.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -553,6 +553,24 @@ pub struct SessionRestoreFailures {
     )]
     #[schemars(with = "SessionRestoreFailure")]
     pub files: Option<SessionRestoreFailure>,
+    /// Why the edited message could not be sent after a cut.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionRestoreFailure")]
+    pub resend: Option<SessionRestoreFailure>,
+}
+
+/// Once the service takes an edit, only the service can send it or return it to the draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionRestoreResendState {
+    /// The edit was saved in the session draft.
+    Returned,
+    /// The original resend was accepted.
+    Sent,
 }
 
 /// What the files part of an undo actually did: the files it put back, the lines across them, and
@@ -569,8 +587,7 @@ pub struct SessionRestoreFileOutcome {
     pub skipped: Vec<SessionRestoreSkippedFile>,
 }
 
-/// Holds a finished undo to its account: `files` is present exactly when the files went back,
-/// and every asked-for part that did not go back carries the daemon's reason.
+/// A file outcome includes verified partial results. A failure can accompany those figures.
 fn require_every_part_accounted(
     requested: SessionRestoreScope,
     restored: SessionRestoredScope,
@@ -579,7 +596,7 @@ fn require_every_part_accounted(
 ) -> garde::Result {
     if files.is_some() != restored.has_files() {
         return Err(garde::Error::new(
-            "the files outcome is present exactly when the files went back",
+            "the files outcome is present exactly when a files result was recorded",
         ));
     }
     let requested = SessionRestoredScope::from(requested);
@@ -598,10 +615,7 @@ fn require_every_part_accounted(
     }
 }
 
-/// What an undo, or an edit and resend, reports, split on `outcome`: a finished undo with what
-/// was asked, what went back and the daemon's reason for every asked-for part that did not, an
-/// edit and resend whose undo applied and whose send failed, or an undo that moved nothing because
-/// more runs after its point than the person agreed to stop.
+/// The combined result of a restore and any resend, or a request for further consent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "outcome",
@@ -612,7 +626,7 @@ fn require_every_part_accounted(
 #[garde(allow_unvalidated)]
 #[garde(custom(|result: &Self, (): &()| result.accounts_for_every_part()))]
 pub enum SessionRestoreOutcome {
-    /// A finished undo. `files` is present exactly when the files went back.
+    /// A finished undo. Read the file figures and failures together for a partial restore.
     #[schemars(extend("allOf" = [
         {
             "if": { "properties": { "restored": { "enum": ["conversationAndFiles", "files"] } } },
@@ -666,7 +680,7 @@ pub enum SessionRestoreOutcome {
         requested: SessionRestoreScope,
         /// What went back.
         restored: SessionRestoredScope,
-        /// What the files part did, present exactly when the files went back.
+        /// What the files part did, including verified replacements and skipped paths.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -682,14 +696,14 @@ pub enum SessionRestoreOutcome {
         )]
         #[schemars(with = "SessionRestoreFailures")]
         failures: Option<SessionRestoreFailures>,
-    },
-    /// An edit and resend whose undo applied and whose send failed.
-    ResendUnapplied {
-        /// The refusal of the edited send.
-        #[schemars(with = "String")]
-        code: RefusalCode,
-        /// The send's reason.
-        reason: NonEmptyText,
+        /// Where the submitted edit went. Absent if the service never took it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SessionRestoreResendState")]
+        resend: Option<SessionRestoreResendState>,
     },
     /// An in-place cut was refused. A restart needs consent for every affected command and agent.
     RestartRequired {
@@ -707,8 +721,7 @@ pub enum SessionRestoreOutcome {
 }
 
 impl SessionRestoreOutcome {
-    /// Holds a finished undo to its account; a failed resend and a changed set of stops carry only
-    /// what they name.
+    /// Consent requests have no finished result yet.
     fn accounts_for_every_part(&self) -> garde::Result {
         match self {
             Self::RestoreFinished {
@@ -723,11 +736,26 @@ impl SessionRestoreOutcome {
                 files.as_ref(),
                 failures.as_ref(),
             ),
-            Self::ResendUnapplied { .. }
-            | Self::RestartRequired { .. }
-            | Self::StopsChanged { .. } => Ok(()),
+            Self::RestartRequired { .. } | Self::StopsChanged { .. } => Ok(()),
         }
     }
+}
+
+/// A read of the original request after losing its reply. Only the service resumes work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum SessionRestoreReceiptResponse {
+    /// No matching undo was accepted.
+    Absent,
+    /// The service owns the accepted request, including any submitted edit.
+    Pending,
+    /// The service settled every part of the request.
+    Finished {
+        /// The saved outcome, including any unresolved failures.
+        #[garde(dive)]
+        result: Box<SessionRestoreOutcome>,
+    },
 }
 
 /// The payload of `session.restore.completed`: one stored record per undo, carrying its result. The
@@ -780,6 +808,13 @@ methods! {
                 SessionRestoreFailed,
             ],
         },
+        /// Reads a matching restore without repeating the cut, file changes or resend.
+        SessionRestoreReceipt = query "session.restore.receipt" {
+            mutating: false,
+            params: SessionRestoreRequest,
+            result: SessionRestoreReceiptResponse,
+            refusals: [SessionNotFound, SessionRestoreFailed],
+        },
         /// Lists a session's snapshots.
         SessionSnapshotList = query "session.snapshot.list" {
             mutating: false,
@@ -815,8 +850,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionRestoreRequest>(),
         Definition::read::<SessionRestoreFailure>(),
         Definition::read::<SessionRestoreFailures>(),
+        Definition::read::<SessionRestoreResendState>(),
         Definition::read::<SessionRestoreFileOutcome>(),
         Definition::read::<SessionRestoreOutcome>(),
+        Definition::read::<SessionRestoreReceiptResponse>(),
         Definition::read::<SessionRestoreCompletedPayload>(),
     ],
     constants: TS_CONSTANTS,

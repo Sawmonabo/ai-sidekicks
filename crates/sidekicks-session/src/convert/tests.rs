@@ -386,7 +386,7 @@ impl Fixture {
         let folder = self.roots.repository.join("sub");
         fs::create_dir_all(&folder).expect("the destination folder");
         let parent = HeldFolder::open(&folder).expect("the copy's folder opens");
-        let copy = HeldTemporary::create_copy(&parent, &folder).expect("the copy starts");
+        let copy = HeldTemporary::create_copy(&parent, &folder, None).expect("the copy starts");
         let path = copy.path().to_owned();
         let target = Path::new("sub/b.txt");
         let source = fs::File::open(self.workspace.join(target)).expect("the original file");

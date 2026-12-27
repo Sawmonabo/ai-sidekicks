@@ -34,13 +34,17 @@ export interface RestoreReading extends RestorePoint {
   readonly phase: "previewing" | "editing" | "asking" | "restoring" | "failed";
   readonly question?: RestoreQuestion;
   readonly failure?: string;
+  /** Checks an unconfirmed press without submitting the restore a second time. */
+  readonly checkReceipt?: () => void;
   readonly edit?: boolean;
 }
 
 /** When neither part ran, the same underlying failure can account for both. Show it once. */
 export function undoFailureWords(failures: SessionRestoreFailures | undefined): string {
-  const reasons = [failures?.conversation?.reason, failures?.files?.reason].filter(
-    (reason) => reason !== undefined,
-  );
+  const reasons = [
+    failures?.conversation?.reason,
+    failures?.files?.reason,
+    failures?.resend?.reason,
+  ].filter((reason) => reason !== undefined);
   return ["Undo failed", ...new Set(reasons)].join(" · ");
 }

@@ -140,7 +140,10 @@ impl UndoService {
             let Some(candidate) = self.candidate(session, &stop).await? else {
                 return Ok(None);
             };
-            let mut hold = self.hold(session, identity.key.clone()).await;
+            let mut hold = self
+                .queue
+                .hold_for_undo(session, identity.key.clone())
+                .await;
             let cut = self.take_back(&mut hold, &identity, candidate, files).await;
             if let Err(error) = self.release(hold, None, stop.device).await {
                 tracing::error!(%session, %error, "could not open the next turn after Stop");

@@ -38,7 +38,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
-use super::{UndoFiles, UndoPoint, UndoSteps, run_undo};
+use super::{UndoFiles, UndoPoint, UndoSource, UndoSteps, run_undo};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::service::undo::reach::UndoReach;
@@ -132,12 +132,26 @@ async fn an_undo_takes_its_steps_in_the_one_order() {
 
     let first = request();
     let undos = KeyedLock::new();
-    let original = run_undo(&steps, &undos, &first, device(), &files, None)
-        .await
-        .expect("every step succeeds");
-    let repeated = run_undo(&steps, &undos, &first, device(), &files, None)
-        .await
-        .expect("a saved result");
+    let original = run_undo(
+        &steps,
+        &undos,
+        &first,
+        device(),
+        &files,
+        UndoSource::Control(None),
+    )
+    .await
+    .expect("every step succeeds");
+    let repeated = run_undo(
+        &steps,
+        &undos,
+        &first,
+        device(),
+        &files,
+        UndoSource::Control(None),
+    )
+    .await
+    .expect("a saved result");
     assert_eq!(original, repeated);
     assert_eq!(lock(&steps.released_resends).len(), 1, "one edited send");
 
@@ -162,8 +176,22 @@ async fn two_undos_of_one_session_run_one_after_the_other() {
     };
 
     let (first, second) = tokio::join!(
-        run_undo(&steps, &undos, &first_request, device(), &files, None),
-        run_undo(&steps, &undos, &second_request, device(), &files, None),
+        run_undo(
+            &steps,
+            &undos,
+            &first_request,
+            device(),
+            &files,
+            UndoSource::Control(None)
+        ),
+        run_undo(
+            &steps,
+            &undos,
+            &second_request,
+            device(),
+            &files,
+            UndoSource::Control(None)
+        ),
     );
 
     first.expect("the first undo applies");
@@ -173,16 +201,8 @@ async fn two_undos_of_one_session_run_one_after_the_other() {
     assert_eq!(steps.taken(), expected);
 }
 
-// A retry under the key of an undo whose cut applied, the outcome lost with the process, cuts
-// nothing again and sends the resend the key recorded, which goes under the key: with its files
-// recorded all put back it answers both applied and moves nothing; with no put-back recorded it
-// finishes them to the checkpoint the key kept, its stops and captures first, and records them,
-// unless a lead turn started since the cut, where it stops nothing, puts nothing back and answers
-// the partial put-back it recorded, its paths kept and its reason led by that turn. Killed by the
-// recorded cut not looked for, where the retry reads its own cut's point as superseded or cuts a
-// second time, by the files answered failed or left unfinished, by files recorded put back run
-// again, by files finished over a later turn, by a partial put-back answered as no file back, and
-// by the recorded resend dropped.
+// A retry uses only the saved file selection. A later turn protects its checkout
+// and prevents the stale edit from being sent. The verified partial result remains.
 #[rstest]
 #[case::files_recorded(Some(FilesPutBack::Restored(file_outcome())), false)]
 #[case::files_not_recorded(None, false)]
@@ -212,7 +232,7 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
         &request(),
         device(),
         &files,
-        None,
+        UndoSource::Control(None),
     )
     .await;
 
@@ -221,14 +241,16 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
         undone,
         SessionRestoreOutcome::RestoreFinished {
             draft_files: Vec::new(),
+            resend: None,
             draft: vec![edited()],
             requested: SessionRestoreScope::ConversationAndFiles,
             restored: SessionRestoredScope::ConversationAndFiles,
             files: Some(file_outcome()),
             failures: is_lead_turn_started_since.then(|| SessionRestoreFailures {
                 conversation: None,
+                resend: None,
                 files: Some(failure(
-                    "a turn started after the undo's cut, so its files were not all put back: \
+                    "The session changed before Undo could finish restoring these files. \
                      one file failed"
                 )),
             }),
@@ -237,19 +259,7 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
     let finished: &[Step] = if is_files_recorded || is_lead_turn_started_since {
         &[]
     } else {
-        &[
-            Step::ReadLead,
-            Step::WaitOutPause,
-            Step::ReadLead,
-            Step::CloseFork,
-            Step::MakeLive,
-            Step::Stop,
-            Step::Settle,
-            Step::Interrupt,
-            Step::CaptureAfter,
-            Step::PutBack,
-            Step::RecordFiles,
-        ]
+        &[Step::PutBack, Step::RecordFiles]
     };
     assert_eq!(
         steps.taken(),
@@ -260,7 +270,10 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
         ]
         .concat()
     );
-    assert_eq!(*lock(&steps.released_resends), [Some(edited())]);
+    assert_eq!(
+        *lock(&steps.released_resends),
+        [(!is_lead_turn_started_since).then(edited)]
+    );
 }
 
 // More running after the point than the person agreed to stop answers what would stop now, with
@@ -282,7 +295,7 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
         &request(),
         device(),
         &files,
-        None,
+        UndoSource::Control(None),
     )
     .await;
 
@@ -317,7 +330,15 @@ async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() 
         ..request()
     };
 
-    let undone = run_undo(&steps, &KeyedLock::new(), &request, device(), &files, None).await;
+    let undone = run_undo(
+        &steps,
+        &KeyedLock::new(),
+        &request,
+        device(),
+        &files,
+        UndoSource::Control(None),
+    )
+    .await;
 
     assert_eq!(
         undone.expect("a substituted command asks for new consent"),
@@ -424,10 +445,9 @@ impl UndoSteps for RecordingSteps {
         } else {
             Ok(UndoPoint {
                 checkpoint: reach_at_point(self.run_id).checkpoint,
-                draft: Vec::new(),
                 resend: edited.clone(),
                 edited,
-                reach: Some(()),
+                reach: (),
             })
         };
         async move { answer }.boxed()
@@ -629,23 +649,46 @@ impl UndoSteps for RecordingSteps {
 }
 
 impl UndoFiles for RecordingFiles<'_> {
-    fn capture_after<'a>(
+    fn resume<'a>(
         &'a self,
-        checkpoint: &'a Checkpoint,
-    ) -> BoxFuture<'a, Result<(), SessionRestoreFailure>> {
-        assert_eq!(checkpoint.message_sequence.get(), POINT.unsigned_abs());
-        let answer = if self.steps.take(Step::CaptureAfter) {
-            Err(failure("the capture failed"))
-        } else {
-            Ok(())
-        };
-        async move { answer }.boxed()
+        _identity: &'a RestoreIdentity,
+        cut: Option<&'a RecordedCut>,
+    ) -> BoxFuture<'a, Result<Option<super::recovery::ResumedFiles>, super::UndoError>> {
+        async move {
+            let Some(cut) = cut else { return Ok(None) };
+            let result = cut.files.clone().unwrap_or_else(|| {
+                self.steps.take(Step::PutBack);
+                self.steps.take(Step::RecordFiles);
+                FilesPutBack::Restored(file_outcome())
+            });
+            Ok(Some(super::recovery::ResumedFiles {
+                sequence: cut.checkpoint.stop_sequence(),
+                result,
+                changed: cut.is_lead_turn_started_since,
+                may_resend: true,
+            }))
+        }
+        .boxed()
     }
 
-    fn put_back<'a>(&'a self, checkpoint: &'a Checkpoint) -> BoxFuture<'a, FilesPutBack> {
-        assert_eq!(checkpoint.message_sequence.get(), POINT.unsigned_abs());
-        self.steps.take(Step::PutBack);
-        async { FilesPutBack::Restored(file_outcome()) }.boxed()
+    fn prepare<'a>(
+        &'a self,
+        checkpoint: &'a Checkpoint,
+        _identity: &'a RestoreIdentity,
+    ) -> BoxFuture<'a, Result<super::restore::PreparedUndo<'a>, SessionRestoreFailure>> {
+        async move {
+            assert_eq!(checkpoint.message_sequence.get(), POINT.unsigned_abs());
+            if self.steps.take(Step::CaptureAfter) {
+                return Err(failure("the capture failed"));
+            }
+            let apply = async move {
+                self.steps.take(Step::PutBack);
+                Ok(FilesPutBack::Restored(file_outcome()))
+            }
+            .boxed();
+            Ok((None, apply))
+        }
+        .boxed()
     }
 }
 

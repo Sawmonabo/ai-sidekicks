@@ -159,7 +159,7 @@ pub(super) async fn publish(
         let directory_id = DirectoryIdentity::read(&directory)?;
         root.require_identity(&source.home, root_id)?;
         parent.require_identity(&directory, directory_id)?;
-        let mut copy = HeldTemporary::create_copy(&parent, &directory)?;
+        let mut copy = HeldTemporary::create_copy(&parent, &directory, None)?;
         let (entry, stage) = copy.copy_entry()?;
         let temporary = PathBuf::from(entry.file_name().ok_or_else(invalid)?);
         let output = copy.file();

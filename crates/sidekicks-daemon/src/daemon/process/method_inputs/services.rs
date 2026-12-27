@@ -150,6 +150,8 @@ pub(crate) struct MethodInputsStart<'start> {
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
 pub(crate) struct MethodInputs {
+    /// The same undo service and run locks as the recovery controls.
+    pub(crate) run_recovery: crate::ipc::handlers::run::recovery::RunRecovery,
     /// Held until shutdown to drain grants and any credential cleanup they start.
     pub(crate) hosted_account: Arc<crate::hosted_account::HostedSignIn>,
     /// Owns only the current machine's Remote Control permission and connections.

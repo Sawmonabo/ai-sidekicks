@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{SessionRestoreResend, SessionRestoreTarget};
 use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::rewind::{
@@ -27,7 +28,7 @@ use sidekicks_provider::left_conversations::{
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStoreError, compose_relaunch_statements,
 };
-use sidekicks_session::checkpoints::resends::compose_resend_statement;
+use sidekicks_session::checkpoints::resends::{compose_resend_statement, returned_draft};
 use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
@@ -75,6 +76,8 @@ pub struct UndoHold {
     // Whether the person agreed to restart the provider at the message, for a cut it cannot make
     // in place.
     is_restart_agreed: bool,
+    // Only ordinary Undo persists the cut messages. Stop returns its prompt directly.
+    return_draft: bool,
 }
 
 /// What a conversation cut did.
@@ -226,6 +229,7 @@ impl RunQueue {
             hold_id,
             queue: self.this.clone(),
             is_restart_agreed: false,
+            return_draft: false,
         };
         let compactions = self.delivery.hold_lead(&hold, hold_id).await;
         // The lead hold keeps every send and start back, so the queue lock is let go before the
@@ -453,17 +457,24 @@ impl RunQueue {
         // A retry under the undo's key reads the cut as applied and never cuts again, and a
         // restart puts back the resend as the cut composed it.
         if let Some(undo_key) = undo_key {
+            let draft = cut_reach_messages.draft();
             companion_write.statements.push(record_cut_statement(
                 session_id,
                 undo_key,
                 &reach.reach.checkpoint,
-                &cut_reach_messages.draft(),
+                &draft,
                 resend.as_ref(),
             ));
             if let Some(resend) = &resend {
                 companion_write
                     .statements
                     .push(compose_resend_statement(session_id, undo_key, resend));
+            } else if undo.is_some_and(|hold| hold.return_draft) {
+                companion_write.statements.extend(returned_draft(
+                    session_id,
+                    &draft,
+                    &WireInstant::now(),
+                ));
             }
         }
         // A fork is taken up in the rollback's own write: the conversation the session left for it

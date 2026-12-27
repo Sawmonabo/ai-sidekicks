@@ -1,34 +1,58 @@
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
+import { skippedFileWords } from "#renderer/components/RestorePrompt/preview.js";
+import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
+import type { SystemMessageContent } from "./system-messages/content.js";
 
-/** A cut is its own disclosure in the transcript. Only other results need a separate line. */
+/** The fold shows the cut. The original action shows a refusal where nothing moved. */
 export function readRestoreResult({
   result,
   snapshotName,
-}: Pick<SessionRestoreCompletedPayload, "result" | "snapshotName">): string | undefined {
-  switch (result.outcome) {
-    case "restartRequired":
-    case "stopsChanged":
-      return undefined;
-    case "resendUnapplied":
-      return `Resend failed · ${result.reason} · conversation and files restored`;
-    case "restoreFinished": {
-      const { failures } = result;
-      switch (result.restored) {
-        // A refusal stays where the person asked, and a cut draws its own disclosure.
-        case "nothing":
-        case "conversationAndFiles":
-          return undefined;
-        case "conversation":
-          return failures?.files === undefined
-            ? undefined
-            : `Files not restored · ${failures.files.reason}`;
-        case "files": {
-          const restored = `Files restored to ${snapshotName.replace(/^(Before|After)\b/u, (word) => word.toLowerCase())}`;
-          return failures?.conversation === undefined
-            ? restored
-            : `${restored} · conversation not restored · ${failures.conversation.reason}`;
-        }
-      }
+}: Pick<SessionRestoreCompletedPayload, "result" | "snapshotName">):
+  | SystemMessageContent
+  | undefined {
+  if (result.outcome !== "restoreFinished" || result.restored === "nothing") return undefined;
+
+  const { failures, files, resend, restored } = result;
+  const parts: string[] = [];
+  const skipped = files?.skipped ?? [];
+  const incomplete = failures?.files !== undefined || skipped.length > 0;
+  if (failures?.resend !== undefined) {
+    parts.push("Resend failed", failures.resend.reason);
+    if (restored === "conversationAndFiles" && files?.restoredFileCount && !incomplete) {
+      parts.push("conversation and files restored");
+    } else if (restored !== "files") {
+      parts.push("conversation restored");
     }
+  } else if (resend === "returned") {
+    parts.push("Edited message returned to draft");
   }
+
+  if (files !== undefined && incomplete) {
+    if (files.restoredFileCount > 0) {
+      parts.push(
+        `Put back ${quantity(files.restoredFileCount, "file")}`,
+        quantity(files.restoredLineCount, "line"),
+      );
+    }
+    if (skipped.length > 0) parts.push(`${formatCount(skipped.length)} skipped`);
+  } else if (restored === "files") {
+    const point = snapshotName.replace(/^(Before|After)\b/u, (word) => word.toLowerCase());
+    parts.push(
+      files?.restoredFileCount === 0 ? "No files to restore" : `Files restored to ${point}`,
+    );
+  }
+  if (failures?.files !== undefined) {
+    parts.push(
+      files?.restoredFileCount ? "Files not fully restored" : "Files not restored",
+      failures.files.reason,
+    );
+  }
+  if (failures?.conversation !== undefined) {
+    parts.push("conversation not restored", failures.conversation.reason);
+  }
+  if (!parts.length) return undefined;
+  return {
+    label: parts.join(" · "),
+    summary: skipped.length > 0 ? skipped.map(skippedFileWords).join("\n") : undefined,
+  };
 }

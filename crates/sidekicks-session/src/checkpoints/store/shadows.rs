@@ -50,7 +50,11 @@ macro_rules! unused_shadow {
    AND NOT EXISTS (SELECT 1 FROM checkpoint_window_shadows AS links
                     WHERE links.shadow_id = shadows.shadow_id)
    AND NOT EXISTS (SELECT 1 FROM checkpoint_versions AS versions
-                    WHERE versions.shadow_id = shadows.shadow_id)"
+                    WHERE versions.shadow_id = shadows.shadow_id)
+   AND NOT EXISTS (SELECT 1 FROM session_restores AS pending,
+                           json_each(pending.files_plan, '$.plan.shadows') AS held
+                    WHERE pending.session_id = shadows.session_id AND pending.files_plan IS NOT NULL
+                      AND held.key = shadows.shadow_id)"
     };
 }
 

@@ -26,6 +26,7 @@ use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use crate::orchestration::provider_switch::ProviderSwitches;
 
 /// Session controls used to answer a recovery question.
+#[derive(Clone)]
 pub(crate) struct RunRecovery {
     /// The shared question reader and settlement writer.
     pub(crate) decisions: Arc<RecoveryDecisions>,
@@ -40,6 +41,45 @@ pub(crate) struct RunRecovery {
 }
 
 impl RunRecovery {
+    /// Resume only a committed authorization, before the queue releases later work.
+    pub(crate) async fn recover_files(&self, stop: &tokio_util::sync::CancellationToken) {
+        let grants = match self.undo.pending_restores().await {
+            Ok(grants) => grants,
+            Err(error) => {
+                tracing::warn!(%error, "could not read interrupted restores");
+                return;
+            }
+        };
+        for grant in grants {
+            if stop.is_cancelled() {
+                break;
+            }
+            let session = grant.request.session_id;
+            let _hold = if let Some((run, _)) = &grant.recovery {
+                match self
+                    .decisions
+                    .recorded_undo(*run, grant.request.client_idempotency_key.clone())
+                    .await
+                {
+                    Ok((hold, request)) if request == grant.request => Some(hold),
+                    Ok(_) => {
+                        tracing::warn!(%session, "the saved restore does not match the recovery answer");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%session, %error, "could not verify the recovery answer");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Err(error) = self.undo.recover_files(&grant, &self.files).await {
+                tracing::warn!(%session, %error, "could not finish the interrupted restore");
+            }
+        }
+    }
+
     /// Preview the point named by this specific open question, without ending its turn.
     pub(super) async fn preview(
         &self,

@@ -353,7 +353,12 @@ CREATE TABLE session_restores (
   client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   request_digest          TEXT NOT NULL,        -- request, device and any recovery run and consent
   recovery_request        TEXT,                 -- reviewed inputs on a committed recovery cut only
-  outcome                 TEXT,                 -- JSON result, NULL while the cut awaits completion
+  accepted                TEXT,                 -- typed request, writer and any consent while pending
+  files_checkpoint        TEXT,                 -- selected point, even for a files-only restore
+  files_plan              TEXT,                 -- prepared sources, eligibility and verified progress
+  files_sequence          INTEGER,              -- last event before accepting the plan
+  files_result            TEXT,                 -- verified results retained while work remains
+  outcome                 TEXT,                 -- final result only
   created_at              TEXT NOT NULL,
   PRIMARY KEY (session_id, client_idempotency_key)
 ) STRICT;

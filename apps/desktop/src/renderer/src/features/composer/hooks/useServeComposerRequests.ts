@@ -7,6 +7,7 @@ import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { DraftStore } from "#renderer/store/drafts.js";
+import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { MessageEdit } from "#renderer/store/session/composer-requests.js";
 import { HeldValueKey, HeldValues } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -69,34 +70,56 @@ export function useServeComposerRequests(
         const held = new HeldValues();
         const editor = editComposition(held, draftKey, edit, staging);
         const original = { content: edit.content, ...editor.heldDraft.snapshot().extras };
+        const retainedFiles = new Set(original.attachments);
         const pending = (): boolean =>
           (editor.staging?.snapshot().pending.length ?? 0) > 0 ||
           editor.staging?.picking !== undefined;
-        let sent = false;
+        let submitting = false;
+        let left: boolean | undefined;
+        let claimed = false;
+        const finish = (discard: boolean): void => {
+          // A view can leave before the service commits its cut. Releasing staged files or
+          // restoring a copy here would race the service's own draft return.
+          if (submitting) {
+            left = discard;
+            return;
+          }
+          if (discard) {
+            if (staging !== undefined) editor.staging?.discardEdit(retainedFiles, staging);
+            return;
+          }
+          if (staging !== undefined) {
+            editor.staging?.transferTo(staging, edit.resend !== undefined && !claimed);
+          }
+          if (edit.resend !== undefined && !claimed) {
+            const words = editor.draftStore.read(draftKey)?.text ?? "";
+            const extras = editor.heldDraft.extrasFor(words);
+            const saving = heldDraft
+              .restoreMessage({ words, sent: editor.heldDraft.clearSent(extras) })
+              .then((refusal) => {
+                if (refusal) throw new UnsavedDraft(refusal.code);
+              });
+            void pendingSaves.writing(saving).catch(() => {
+              // The draft owner keeps the unsaved words and its refusal for the next mount.
+            });
+          }
+        };
         composerRequests.publishEdit({
           ...edit,
           held,
           hasChanges: () => pending() || !editor.heldDraft.matches(original),
-          sent: (message) => {
-            sent = !pending() && editor.heldDraft.matches(message);
-          },
-          finish: (discard) => {
-            if (discard) {
-              if (staging !== undefined) {
-                editor.staging?.discardEdit(new Set(original.attachments), staging);
+          beginResend: (message) => {
+            submitting = true;
+            return (serviceOwnsEdit) => {
+              submitting = false;
+              if (serviceOwnsEdit) {
+                for (const id of message.attachments ?? []) retainedFiles.add(id);
               }
-              return;
-            }
-            if (staging !== undefined) {
-              editor.staging?.transferTo(staging, edit.resend !== undefined && !sent);
-            }
-            // A failed resend or a switch of sessions keeps what was typed in the real draft.
-            if (edit.resend !== undefined && !sent) {
-              const words = editor.draftStore.read(draftKey)?.text ?? "";
-              const extras = editor.heldDraft.extrasFor(words);
-              void heldDraft.restoreMessage({ words, sent: editor.heldDraft.clearSent(extras) });
-            }
+              claimed = serviceOwnsEdit && !pending() && editor.heldDraft.matches(message);
+              if (left !== undefined) finish(left);
+            };
           },
+          finish,
         });
         const end = edit.content.length;
         lineCaret?.place({ selectionStart: end, selectionEnd: end, textLength: end });

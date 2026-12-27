@@ -221,6 +221,10 @@ const RETIRED_CHECKPOINTS: &str = "SELECT checkpoints.checkpoint_id
       AND checkpoints.message_sequence <= cut.cut_sequence
       AND NOT EXISTS (SELECT 1 FROM session_restore_cuts AS pending
         WHERE pending.session_id = cut.session_id AND pending.client_idempotency_key <> @key)
+      AND NOT EXISTS (SELECT 1 FROM session_restores AS files,
+                        json_each(files.files_plan, '$.plan.versions') AS saved
+        WHERE files.session_id = cut.session_id AND files.files_plan IS NOT NULL
+          AND json_extract(saved.value, '$.checkpoint_id') = checkpoints.checkpoint_id)
       AND NOT EXISTS (SELECT 1 FROM checkpoint_commands AS running
         WHERE running.checkpoint_id = checkpoints.checkpoint_id AND running.ended_at IS NULL)";
 

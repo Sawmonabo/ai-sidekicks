@@ -17,7 +17,7 @@ describe("the result beside an undo fold", () => {
         draftFiles: [],
       },
     });
-    expect(result).toBe("Files not restored · The disk is full");
+    expect(result?.label).toBe("Files not restored · The disk is full");
   });
 
   it("reports the same cause only once when neither part went back", () => {
@@ -30,11 +30,16 @@ describe("the result beside an undo fold", () => {
     const result = readRestoreResult({
       snapshotName,
       result: {
-        outcome: "resendUnapplied",
-        code: "session.restore.failed",
-        reason: "Connection lost",
+        outcome: "restoreFinished",
+        requested: "conversationAndFiles",
+        restored: "conversationAndFiles",
+        resend: "returned",
+        failures: { resend: { code: "session.restore.failed", reason: "Connection lost" } },
+        files: { restoredFileCount: 1, restoredLineCount: 2, skipped: [] },
+        draft: [],
+        draftFiles: [],
       },
     });
-    expect(result).toBe("Resend failed · Connection lost · conversation and files restored");
+    expect(result?.label).toBe("Resend failed · Connection lost · conversation and files restored");
   });
 });

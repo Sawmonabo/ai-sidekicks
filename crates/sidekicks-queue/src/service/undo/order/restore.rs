@@ -10,69 +10,128 @@ use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSumma
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreAlsoChanged, SessionRestoreFailure, SessionRestoreOutcome,
-    SessionRestorePreviewRequest, SessionRestorePreviewResponse, SessionRestoreRequest,
-    SessionRestoreResend, SessionRestoreScope,
+    SessionRestoreFailure, SessionRestoreOutcome, SessionRestorePreviewRequest,
+    SessionRestorePreviewResponse, SessionRestoreRequest, SessionRestoreResend,
+    SessionRestoreScope,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
-use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
+use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::read::{
     SessionEventReads, readable_event_sql, session_read_bound,
 };
 use tokio::time::timeout;
 
+use super::UndoSource;
 use super::outcome::{queue_refusal, reason_of};
-use super::{RecoveryUndo, UndoError, UndoFiles, UndoService, UndoSteps, live_turn, run_undo};
+use super::recovery::ResumedFiles;
+use super::{RecoveryUndo, UndoError, UndoService, UndoSteps, live_turn, run_undo};
 use crate::error::QueueError;
 use crate::service::undo::reach::{QueuedOpeningKind, ReachRead, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
 
+/// A plan is pinned in the rollback write before its application can begin.
+pub(super) type PreparedUndo<'a> = (
+    Option<WriteStatement>,
+    BoxFuture<'a, Result<FilesPutBack, QueueError>>,
+);
+
+/// A file restore can resume only its own accepted selection. A new restore prepares
+/// its sources after the stops and before any rollback or checkout write.
+pub(super) trait UndoFiles: Send + Sync {
+    /// Complete a previously accepted plan without touching the provider.
+    fn resume<'a>(
+        &'a self,
+        identity: &'a RestoreIdentity,
+        cut: Option<&'a RecordedCut>,
+    ) -> BoxFuture<'a, Result<Option<ResumedFiles>, UndoError>>;
+    /// Return the rollback companion and the work it authorizes.
+    fn prepare<'a>(
+        &'a self,
+        point: &'a Checkpoint,
+        identity: &'a RestoreIdentity,
+    ) -> BoxFuture<'a, Result<PreparedUndo<'a>, SessionRestoreFailure>>;
+}
+
 struct RestoreFiles<'request> {
-    queue: &'request crate::service::RunQueue,
+    service: &'request UndoService,
     files: &'request CheckpointFiles,
-    include_also_changed: &'request [SessionRestoreAlsoChanged],
-    compared_files: &'request [Sha256Hex],
+    request: &'request SessionRestoreRequest,
 }
 
 impl UndoFiles for RestoreFiles<'_> {
-    fn capture_after<'a>(
+    fn resume<'a>(
         &'a self,
-        point: &'a Checkpoint,
-    ) -> BoxFuture<'a, Result<(), SessionRestoreFailure>> {
-        async move {
-            let reason = match timeout(UNDO_STOP_END_BOUND, self.files.capture_after(point)).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => reason_of(&error),
-                Err(error) => reason_of(&error),
-            };
-            Err(SessionRestoreFailure {
-                code: RefusalCode::SessionRestoreFailed,
-                reason,
-            })
-        }
-        .boxed()
+        identity: &'a RestoreIdentity,
+        cut: Option<&'a RecordedCut>,
+    ) -> BoxFuture<'a, Result<Option<ResumedFiles>, UndoError>> {
+        self.service
+            .resume_files(identity, self.request, self.files, cut)
+            .boxed()
     }
 
-    fn put_back<'a>(&'a self, point: &'a Checkpoint) -> BoxFuture<'a, FilesPutBack> {
+    fn prepare<'a>(
+        &'a self,
+        point: &'a Checkpoint,
+        identity: &'a RestoreIdentity,
+    ) -> BoxFuture<'a, Result<PreparedUndo<'a>, SessionRestoreFailure>> {
         async move {
-            if let Err(error) = self.queue.admission.require_writer(point.session_id).await {
-                return FilesPutBack::Failed(SessionRestoreFailure {
+            let failed = |error: &dyn std::error::Error| SessionRestoreFailure {
+                code: RefusalCode::SessionRestoreFailed,
+                reason: reason_of(error),
+            };
+            timeout(UNDO_STOP_END_BOUND, self.files.capture_after(point))
+                .await
+                .map_err(|error| failed(&error))?
+                .map_err(|error| failed(&error))?;
+            let queue = &self.service.queue;
+            queue
+                .admission
+                .require_writer(point.session_id)
+                .await
+                .map_err(|error| SessionRestoreFailure {
                     code: queue_refusal(&error),
                     reason: reason_of(&error),
-                });
-            }
-            self.files
-                .put_back(point, None, self.include_also_changed, self.compared_files)
+                })?;
+            let mut plan = self
+                .files
+                .prepare_files(
+                    point,
+                    &self.request.include_also_changed,
+                    &self.request.compared_files,
+                )
                 .await
+                .map_err(|error| failed(&error))?;
+            let freeze = identity
+                .freeze_files(point, &plan)
+                .map_err(|error| failed(&error))?;
+            let files_only = self.request.scope == SessionRestoreScope::Files;
+            let statement = if files_only {
+                queue
+                    .writer
+                    .write(vec![identity.record(None), freeze])
+                    .await
+                    .map_err(|error| failed(&error))?;
+                None
+            } else {
+                Some(freeze)
+            };
+            let apply = async move {
+                self.service
+                    .apply_files(self.files, identity, point, &mut plan, files_only)
+                    .await
+            }
+            .boxed();
+            Ok((statement, apply))
         }
         .boxed()
     }
@@ -174,17 +233,16 @@ impl UndoService {
         request: SessionRestoreRequest,
         device_id: DeviceId,
         files: Arc<CheckpointFiles>,
-        recovery: Option<RecoveryUndo>,
+        mut recovery: Option<RecoveryUndo>,
     ) -> Result<SessionRestoreOutcome, UndoError> {
         let service = Arc::clone(self);
         self.queue
             .releases
             .spawn(async move {
                 let files = RestoreFiles {
-                    queue: &service.queue,
+                    service: &service,
                     files: &files,
-                    include_also_changed: &request.include_also_changed,
-                    compared_files: &request.compared_files,
+                    request: &request,
                 };
                 run_undo(
                     &*service,
@@ -192,11 +250,34 @@ impl UndoService {
                     &request,
                     device_id,
                     &files,
-                    recovery,
+                    UndoSource::Control(recovery.as_mut()),
                 )
                 .await
             })
             .await?
+    }
+
+    /// Finish only a previously accepted selection. The caller retains the
+    /// recovery question lock until the result and any draft are durable.
+    pub async fn recover_files(
+        &self,
+        grant: &sidekicks_session::checkpoints::store::restores::AcceptedRestore,
+        files: &CheckpointFiles,
+    ) -> Result<SessionRestoreOutcome, UndoError> {
+        let work = RestoreFiles {
+            service: self,
+            request: &grant.request,
+            files,
+        };
+        run_undo(
+            self,
+            &self.undos,
+            &grant.request,
+            grant.device.clone(),
+            &work,
+            UndoSource::Interrupted(grant),
+        )
+        .await
     }
 
     /// Resolves the files of a preview or completed draft in one call.

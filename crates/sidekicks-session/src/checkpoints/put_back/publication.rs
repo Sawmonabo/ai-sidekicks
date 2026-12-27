@@ -1,0 +1,482 @@
+//! A replacement first moves the exact original to a reserved sibling. Publication and
+//! return both require a vacant name. A restart reconciles that reservation before
+//! attempting another copy, so a lost reply cannot turn a subsequent edit into a target.
+
+use std::cell::Cell;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::session::restore::SessionRestoreSkipReason as Skip;
+use sidekicks_platforms::{
+    DirectoryIdentity, HeldFolder, HeldTemporary, entry_identity, file_mode_of,
+    is_regular_write_stage, retain_file_attributes,
+};
+use sidekicks_std::file::{checked_file_digest, same_contents, same_prefix};
+use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_std::random_hex::random_hex;
+
+use super::preparation::{Eligible, PathWork, Proof, RETRY_BUDGET, retry_busy};
+use super::progress::{Batch, Change, PathState, Step};
+use super::{CaptureRoot, CheckpointVersionContent, FilePlan, ForkChanges, ForkRestore};
+
+const CLAIM_PREFIX: &str = ".sidekicks-undo-";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Stage {
+    parent: DirectoryIdentity,
+    claim: Option<String>,
+    copy: Option<Payload>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Payload {
+    name: String,
+    directory: Option<DirectoryIdentity>,
+    initial: Proof,
+}
+
+impl FilePlan {
+    pub(in crate::checkpoints) fn publish(
+        &self,
+        data: &CaptureRoot,
+        fork: Option<&(ForkRestore, ForkChanges)>,
+        batch: &mut Batch,
+        mut record: impl FnMut(Change) -> io::Result<()>,
+    ) -> io::Result<Vec<String>> {
+        if self.versions.len() != batch.paths.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        data.verify()?;
+        let mut failures = Vec::new();
+        let excluded = self.excluded_paths();
+        let mut budget = RETRY_BUDGET;
+        for (index, (stored, state)) in self.versions.iter().zip(&mut batch.paths).enumerate() {
+            if !matches!(state, PathState::Pending(..)) {
+                continue;
+            }
+            let refused = Cell::new(false);
+            let mut update = |state: &mut PathState, step: Step| {
+                if let Err(error) = record(Change {
+                    index,
+                    step: step.clone(),
+                }) {
+                    refused.set(true);
+                    return Err(io::Error::other(error));
+                }
+                state.advance(step)
+            };
+            let result = retry_busy(&mut budget, || {
+                let PathState::Pending(eligible, pending) = state else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                let work = match self.select_path(data, &stored.version, fork, &excluded)? {
+                    Ok(work) => work,
+                    Err(reason) if pending.is_none() => return Ok(Step::Skipped(reason)),
+                    Err(reason) => return Err(io::Error::other(reason.label())),
+                };
+                if let Some(stage) = pending {
+                    match work.reconcile(eligible, stage)? {
+                        release @ Step::Released(_) => update(state, release)?,
+                        final_step => return Ok(final_step),
+                    }
+                }
+                let PathState::Pending(eligible, None) = state else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                let eligible = eligible.clone();
+                let result = work.replace(&eligible, |stage| {
+                    update(state, Step::Reserved(Box::new(stage)))
+                });
+                // On a failed write return a claimed file now, even when there
+                // will be no retry. A lost completion can already be a success.
+                if result.is_err()
+                    && !refused.get()
+                    && let PathState::Pending(_, Some(stage)) = state
+                {
+                    match work.reconcile(&eligible, stage)? {
+                        release @ Step::Released(_) => update(state, release)?,
+                        final_step => return Ok(final_step),
+                    }
+                }
+                result
+            });
+            match result {
+                Ok(step) => update(state, step)?,
+                Err(error) if refused.get() => return Err(error),
+                Err(error) => {
+                    failures.push(format!("{:?} ({error})", stored.version.path.as_str()))
+                }
+            }
+        }
+        data.verify()?;
+        Ok(failures)
+    }
+}
+
+impl PathWork<'_> {
+    fn replace(
+        &self,
+        eligible: &Eligible,
+        reserve: impl FnOnce(Stage) -> io::Result<()>,
+    ) -> io::Result<Step> {
+        if !self.matches_original(eligible, self.name, false)? {
+            return Ok(Step::Skipped(Skip::ChangedSinceCapture));
+        }
+        if eligible.saved.is_none() && eligible.original.is_none() {
+            self.require_original()?;
+            return Ok(Step::Restored);
+        }
+        let parent = self.destination(eligible)?;
+        if eligible.satisfied {
+            self.verify_published(&parent, eligible, None)?;
+            return Ok(Step::Restored);
+        }
+        let original = parent.open_isolated_file(&self.folder, self.name)?;
+        if original.as_ref().map(|(_, facts)| *facts) != eligible.original.map(|proof| proof.facts)
+        {
+            return Ok(Step::Skipped(Skip::ChangedSinceCapture));
+        }
+        let original = original.as_ref().map(|(file, _)| file);
+        let mut copy = eligible
+            .saved
+            .map(|_| HeldTemporary::create_copy(&parent, &self.folder, original))
+            .transpose()?;
+        let stage = Stage {
+            parent: DirectoryIdentity::read(&self.folder)?,
+            claim: original
+                .map(|_| random_hex(16).map(|id| format!("{CLAIM_PREFIX}{id}")))
+                .transpose()
+                .map_err(io::Error::other)?,
+            copy: copy.as_ref().map(Payload::new).transpose()?,
+        };
+        stage.verify(self, &parent, eligible)?;
+        reserve(stage.clone())?;
+        let mut ready = None;
+        if let Some(copy) = &mut copy {
+            let mut writer = copy.begin_copy()?;
+            let source = self.saved(eligible)?;
+            let expected = eligible.saved.ok_or(io::ErrorKind::InvalidData)?;
+            if io::copy(&mut (&source).take(expected.facts.size), &mut writer)?
+                != expected.facts.size
+                || Proof::read(&source)? != expected
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            copy.finish_copy(eligible.mode, original)?;
+            let held = retain_file_attributes(copy.file())?;
+            let proof = Proof::read(&held)?;
+            let mut staged = copy.file();
+            staged.rewind()?;
+            self.verify_saved(staged, proof, eligible)?;
+            ready = Some((held, proof));
+        }
+        parent.flush(&self.folder)?;
+        let check = || {
+            self.require_original()?;
+            parent.require_identity(&self.folder, stage.parent)?;
+            if let Some((file, observed)) = &ready {
+                if Proof::read(file)? != *observed {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if matches!(
+                    self.version.content,
+                    CheckpointVersionContent::Shadow { .. }
+                ) {
+                    self.saved(eligible)?;
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        check()?;
+        if !self.matches_original(eligible, self.name, false)? {
+            return Err(io::Error::other(Skip::ChangedSinceCapture.label()));
+        }
+        if let (Some(file), Some(claim)) = (original, stage.claim.as_deref()) {
+            parent.claim_regular_file_while(
+                &self.folder,
+                self.name,
+                file,
+                Path::new(claim),
+                || {
+                    check()?;
+                    if Proof::read(file)? != eligible.original.ok_or(io::ErrorKind::InvalidData)? {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok(())
+                },
+            )?;
+            parent.flush(&self.folder)?;
+        }
+        if let Some(copy) = copy {
+            copy.publish_copy_while(&parent, self.name, || {
+                check()?;
+                stage.check_claim(self, eligible)
+            })?;
+        }
+        drop(ready);
+        self.complete(&parent, eligible, &stage)
+    }
+
+    fn saved(&self, eligible: &Eligible) -> io::Result<File> {
+        let file = self.saved_file()?;
+        if Some(Proof::read(&file)?) != eligible.saved {
+            return Err(io::Error::other("The saved file changed."));
+        }
+        Ok(file)
+    }
+
+    // A saved copy has its own digest. A large shadow is compared by streaming
+    // the clone itself and checking its selected handle again after the read.
+    fn verify_saved(&self, file: &File, proof: Proof, eligible: &Eligible) -> io::Result<()> {
+        let saved = eligible.saved.ok_or(io::ErrorKind::InvalidData)?;
+        if proof.facts.size != saved.facts.size || file_mode_of(file)? != eligible.mode {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let matches = match &self.version.content {
+            CheckpointVersionContent::Copy { hash, .. } => {
+                checked_file_digest(file, proof.facts, eligible.mode)?.as_deref()
+                    == Some(hash.as_str())
+            }
+            CheckpointVersionContent::Shadow { shadow_id, .. } => {
+                let clone = self.plan.open_clone(self.data, *shadow_id)?;
+                let same = Proof::read(&clone.file)? == saved && same_contents(file, &clone.file)?;
+                clone.verify()?;
+                same
+            }
+            _ => false,
+        };
+        if !matches || Proof::read(file)? != proof {
+            return Err(io::Error::other("The restored file changed."));
+        }
+        Ok(())
+    }
+
+    // The visible target is authoritative. Prove both the exact stage and
+    // its intended result before releasing the original.
+    fn verify_published(
+        &self,
+        parent: &HeldFolder,
+        eligible: &Eligible,
+        payload: Option<&Payload>,
+    ) -> io::Result<()> {
+        self.require_original()?;
+        parent.flush(&self.folder)?;
+        match (
+            parent.open_isolated_file(&self.folder, self.name)?,
+            eligible.saved,
+        ) {
+            (None, None) => {}
+            (Some((file, facts)), Some(_)) => {
+                let proof = Proof::read(&file)?;
+                self.verify_saved(&file, proof, eligible)?;
+                if payload.is_some_and(|copy| !copy.owns(proof))
+                    || proof.facts != facts
+                    || entry_identity(&self.folder.join(self.name))?.identity != facts.identity
+                {
+                    return Err(io::Error::other("The restored file changed."));
+                }
+            }
+            _ => return Err(io::Error::other("The restored path changed.")),
+        }
+        self.require_original()?;
+        parent.require_named_entry(&self.folder)
+    }
+
+    fn complete(
+        &self,
+        parent: &HeldFolder,
+        eligible: &Eligible,
+        stage: &Stage,
+    ) -> io::Result<Step> {
+        self.verify_published(parent, eligible, stage.copy.as_ref())?;
+        if let Some(claim) = stage.claim.as_deref() {
+            let claim = Path::new(claim);
+            if let Some((file, facts)) = parent.open_isolated_file(&self.folder, claim)? {
+                if !parent.remove_regular_file_while(&self.folder, claim, &file, || {
+                    self.require_original()?;
+                    stage.check_claim(self, eligible)?;
+                    Ok(Proof::read(&file)?.facts == facts)
+                })? {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                drop(file);
+            }
+        }
+        self.verify_published(parent, eligible, stage.copy.as_ref())?;
+        Ok(Step::Restored)
+    }
+
+    fn reconcile(&self, eligible: &Eligible, stage: &Stage) -> io::Result<Step> {
+        let parent = HeldFolder::open_stored(self.target, &self.folder)?;
+        stage.verify(self, &parent, eligible)?;
+        let target = parent.open_isolated_file(&self.folder, self.name)?;
+        let published = match (&stage.copy, &target) {
+            (None, None) => true,
+            (Some(copy), Some((file, _))) => copy.owns(Proof::read(file)?),
+            _ => false,
+        };
+        let claimed = if let Some(name) = &stage.claim {
+            parent
+                .open_isolated_file(&self.folder, Path::new(name))?
+                .is_some()
+        } else {
+            false
+        };
+        if published {
+            stage.retire_payload(self, &parent, eligible, false)?;
+            return self.complete(&parent, eligible, stage);
+        }
+        // Never recreate a file the user removed after publication. Only an
+        // unpublished payload can authorize returning the claim to a vacant name.
+        if claimed && target.is_some() {
+            return Err(stage.conflict());
+        }
+        let payload = stage.retire_payload(self, &parent, eligible, claimed)?;
+        if claimed && !payload {
+            return Err(stage.conflict());
+        }
+        parent.flush(&self.folder)?;
+        if (eligible.original.is_none() && !payload)
+            || !self.matches_original(eligible, self.name, true)?
+        {
+            return Ok(Step::Skipped(Skip::ChangedSinceCapture));
+        }
+        let returned = parent
+            .open_isolated_file(&self.folder, self.name)?
+            .map(|(file, _)| Proof::read(&file))
+            .transpose()?;
+        Ok(Step::Released(returned))
+    }
+}
+
+impl Stage {
+    fn verify(
+        &self,
+        work: &PathWork<'_>,
+        parent: &HeldFolder,
+        eligible: &Eligible,
+    ) -> io::Result<()> {
+        parent.require_identity(&work.folder, self.parent)?;
+        if self.claim.is_some() != eligible.original.is_some()
+            || self.copy.is_some() != eligible.saved.is_some()
+            || self.claim.as_deref().is_some_and(|name| {
+                Path::new(name) == work.name
+                    || !name.strip_prefix(CLAIM_PREFIX).is_some_and(|id| {
+                        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            })
+            || self.copy.as_ref().is_some_and(|copy| {
+                !is_regular_write_stage(&copy.name) || Path::new(&copy.name) == work.name
+            })
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn conflict(&self) -> io::Error {
+        io::Error::other(format!(
+            "The file changed. Check {:?} before continuing.",
+            self.claim.as_deref().unwrap_or_default()
+        ))
+    }
+
+    fn check_claim(&self, work: &PathWork<'_>, eligible: &Eligible) -> io::Result<()> {
+        if let Some(name) = &self.claim
+            && !work.matches_original(eligible, Path::new(name), true)?
+        {
+            return Err(self.conflict());
+        }
+        Ok(())
+    }
+
+    fn retire_payload(
+        &self,
+        work: &PathWork<'_>,
+        parent: &HeldFolder,
+        eligible: &Eligible,
+        return_claim: bool,
+    ) -> io::Result<bool> {
+        let Some(copy) = &self.copy else {
+            return Ok(false);
+        };
+        let name = Path::new(&copy.name);
+        let Some(entry) = entry_identity(&work.folder.join(name)).none_if_missing()? else {
+            return Ok(false);
+        };
+        if entry.identity
+            != copy
+                .directory
+                .map_or(copy.initial.facts.identity, |id| id.identity)
+            || self.parent.is_ambiguous()
+            || copy.initial.created.is_none()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut found = false;
+        parent.retire_copy_while(&work.folder, name, copy.directory, |file, facts| {
+            work.require_original()?;
+            let proof = Proof::read(file)?;
+            if !copy.owns(proof) || proof.facts != facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let source = work.saved(eligible)?;
+            if facts.size > eligible.saved.ok_or(io::ErrorKind::InvalidData)?.facts.size
+                || !same_prefix(&source, file, facts.size)?
+                || Proof::read(file)? != proof
+                || Some(Proof::read(&source)?) != eligible.saved
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if return_claim {
+                let claim = Path::new(self.claim.as_deref().ok_or(io::ErrorKind::InvalidData)?);
+                let (original, _) = parent
+                    .open_isolated_file(&work.folder, claim)?
+                    .ok_or_else(|| self.conflict())?;
+                parent.rename_regular_file_while(
+                    &work.folder,
+                    claim,
+                    &original,
+                    work.name,
+                    || {
+                        work.require_original()?;
+                        // Return even an in-place edit to the exact claimed file.
+                        // A later replacement at either name cannot be moved.
+                        let expected = eligible.original.ok_or(io::ErrorKind::InvalidData)?;
+                        let current = Proof::read(&original)?;
+                        if expected.facts.identity != current.facts.identity
+                            || expected.created != current.created
+                        {
+                            return Err(self.conflict());
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            found = true;
+            Ok(())
+        })?;
+        Ok(found)
+    }
+}
+
+impl Payload {
+    fn new(copy: &HeldTemporary) -> io::Result<Self> {
+        let (entry, directory) = copy.copy_entry()?;
+        let name = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self {
+            name: name.to_owned(),
+            directory,
+            initial: Proof::read(copy.file())?,
+        })
+    }
+
+    fn owns(&self, proof: Proof) -> bool {
+        proof.facts.identity == self.initial.facts.identity && proof.created == self.initial.created
+    }
+}

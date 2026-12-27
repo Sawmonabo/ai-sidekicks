@@ -8,9 +8,7 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
 
-use super::{
-    ConversationCutError, HeldUndo, QueueError, RecordedConversation, UndoScope, UndoStepFailure,
-};
+use super::{ConversationCutError, HeldUndo, QueueError, UndoScope, UndoStepFailure};
 
 /// Keeps a classified refusal when a queue step fails.
 pub(super) fn queue_refusal(error: &QueueError) -> RefusalCode {
@@ -45,58 +43,38 @@ pub(super) fn cut_refusal(error: &ConversationCutError) -> RefusalCode {
 }
 
 /// Answers a retry from its recorded file results once a newer turn could own those paths.
-pub(super) fn recorded_files_answer(
-    files: Option<FilesPutBack>,
-    is_lead_turn_started_since: bool,
-) -> Option<FilesPutBack> {
-    let turn_since = |earlier: Option<SessionRestoreFailure>| SessionRestoreFailure {
+pub(super) fn recorded_files_answer(files: FilesPutBack) -> FilesPutBack {
+    let turn_since = |earlier: SessionRestoreFailure| SessionRestoreFailure {
         code: RefusalCode::SessionRestoreFailed,
-        reason: match earlier {
-            Some(earlier) => NonEmptyText::new(format!(
-                "{}: {}",
-                UndoStepFailure::TurnSinceCut,
-                earlier.reason.as_str()
-            ))
-            .expect("a reason led by another has words"),
-            None => reason_of(&UndoStepFailure::TurnSinceCut),
-        },
+        reason: NonEmptyText::new(format!(
+            "{} {}",
+            UndoStepFailure::SessionChanged,
+            earlier.reason.as_str()
+        ))
+        .expect("a reason led by another has words"),
     };
-    match (files, is_lead_turn_started_since) {
-        (Some(restored @ FilesPutBack::Restored(_)), _) => Some(restored),
-        (_, false) => None,
-        (Some(FilesPutBack::Partial { outcome, failure }), true) => Some(FilesPutBack::Partial {
+    match files {
+        restored @ FilesPutBack::Restored(_) => restored,
+        FilesPutBack::Partial { outcome, failure } => FilesPutBack::Partial {
             outcome,
-            failure: turn_since(Some(failure)),
-        }),
-        (Some(FilesPutBack::Failed(failure)), true) => {
-            Some(FilesPutBack::Failed(turn_since(Some(failure))))
-        }
-        (None, true) => Some(FilesPutBack::Failed(turn_since(None))),
+            failure: turn_since(failure),
+        },
+        FilesPutBack::Failed(failure) => FilesPutBack::Failed(turn_since(failure)),
     }
 }
 
-/// Reports a failed step without losing the draft of a completed conversation cut.
-pub(super) fn failed_after_stops(
-    scope: UndoScope<'_>,
-    failure: &UndoStepFailure,
-    recorded: Option<RecordedConversation>,
-) -> HeldUndo {
+/// A failed stop prevents the cut and its file changes.
+pub(super) fn failed_after_stops(scope: UndoScope<'_>, failure: &UndoStepFailure) -> HeldUndo {
     let failure = SessionRestoreFailure {
         code: RefusalCode::SessionRestoreFailed,
         reason: reason_of(failure),
     };
     let requested = scope.requested();
-    let conversation = (requested != SessionRestoreScope::Files).then(|| {
-        if let Some(recorded) = &recorded {
-            Ok(recorded.draft.clone())
-        } else {
-            Err(failure.clone())
-        }
-    });
+    let conversation = (requested != SessionRestoreScope::Files).then(|| Err(failure.clone()));
     let files = scope.files().map(|_| FilesPutBack::Failed(failure));
     HeldUndo {
         outcome: restore_outcome(requested, conversation, files),
-        resend: recorded.and_then(|recorded| recorded.resend),
+        resend: None,
     }
 }
 
@@ -127,11 +105,13 @@ pub(super) fn restore_outcome(
         SessionRestoreFailures {
             conversation: conversation_failure,
             files: files_failure,
+            resend: None,
         },
     );
     SessionRestoreOutcome::RestoreFinished {
         draft: draft.unwrap_or_default(),
         draft_files: Vec::new(),
+        resend: None,
         requested,
         restored,
         files,

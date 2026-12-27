@@ -35,6 +35,20 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
   if (question === undefined || phase === "failed") {
     return failed;
   }
+  if (reading.checkReceipt !== undefined) {
+    return (
+      <div className="meridian-restore__actions">
+        {failed}
+        <button
+          type="button"
+          className="meridian-disclosure-trigger"
+          onClick={reading.checkReceipt}
+        >
+          Check undo
+        </button>
+      </div>
+    );
+  }
   const { preview, request } = question;
   const editing = phase === "editing";
   const busy = phase === "restoring";

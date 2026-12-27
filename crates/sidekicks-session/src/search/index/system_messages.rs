@@ -4,6 +4,7 @@
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_contracts::transcript::search as words;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_std::number::LocalNumberFormat;
@@ -35,7 +36,7 @@ pub(super) fn message_text(
         SessionEventType::SessionContextCompacted => {
             with_detail(words::COMPACTION_LABEL, text("summary"))
         }
-        SessionEventType::SessionRestoreCompleted => restore(event)?,
+        SessionEventType::SessionRestoreCompleted => restore(event, numbers)?,
         SessionEventType::AgentRunStepLimitReached
         | SessionEventType::SessionSpendLimitReached
         | SessionEventType::SessionExchangeEnded
@@ -492,25 +493,79 @@ fn git(event: &Value) -> Option<String> {
     })
 }
 
-fn restore(event: &Value) -> Option<String> {
+// Keep the transcript's single completion line and its disclosed skips searchable. Never
+// index a folded message's words, the returned draft, or a refusal shown only at the action.
+fn restore(event: &Value, numbers: &LocalNumberFormat) -> Option<String> {
     let result = &event["result"];
+    if result["outcome"] != "restoreFinished" || result["restored"] == "nothing" {
+        return None;
+    }
+    let restored = result["restored"].as_str()?;
+    let files = &result["files"];
+    let count = files["restoredFileCount"].as_u64().unwrap_or_default();
+    let skipped = files["skipped"].as_array().map_or(&[][..], Vec::as_slice);
     let failures = &result["failures"];
-    Some(match result["outcome"].as_str()? {
-        "resendUnapplied" => format!(
-            "Resend failed · {} · conversation and files restored",
-            result["reason"].as_str()?
-        ),
-        "restoreFinished" if result["restored"] == "conversation" => format!(
-            "Files not restored · {}",
-            failures["files"]["reason"].as_str()?
-        ),
-        "restoreFinished" if result["restored"] == "files" => {
-            let restored = format!("Files restored to {}", event["snapshotName"].as_str()?);
-            match failures["conversation"]["reason"].as_str() {
-                Some(reason) => format!("{restored} · conversation not restored · {reason}"),
-                None => restored,
-            }
+    let failure = failures["files"]["reason"].as_str();
+    let incomplete = failure.is_some() || !skipped.is_empty();
+    let mut parts = Vec::new();
+    if let Some(reason) = failures["resend"]["reason"].as_str() {
+        parts.push(format!("Resend failed · {reason}"));
+        if restored == "conversationAndFiles" && count > 0 && !incomplete {
+            parts.push("conversation and files restored".into());
+        } else if restored != "files" {
+            parts.push("conversation restored".into());
         }
-        _ => return None,
-    })
+    } else if result["resend"] == "returned" {
+        parts.push("Edited message returned to draft".into());
+    }
+    if incomplete {
+        if count > 0 {
+            let lines = files["restoredLineCount"].as_u64()?;
+            let file = if count == 1 { "file" } else { "files" };
+            let line = if lines == 1 { "line" } else { "lines" };
+            parts.push(format!(
+                "Put back {} {file} · {} {line}",
+                numbers.count(count),
+                numbers.count(lines)
+            ));
+        }
+        if !skipped.is_empty() {
+            parts.push(format!("{} skipped", numbers.count(skipped.len() as u64)));
+        }
+    } else if restored == "files" {
+        if count == 0 {
+            parts.push("No files to restore".into());
+        } else {
+            let mut point = event["snapshotName"].as_str()?.to_owned();
+            if point.starts_with("Before ") || point.starts_with("After ") {
+                point[..1].make_ascii_lowercase();
+            }
+            parts.push(format!("Files restored to {point}"));
+        }
+    }
+    if let Some(reason) = failure {
+        let label = if count > 0 {
+            "Files not fully restored"
+        } else {
+            "Files not restored"
+        };
+        parts.push(format!("{label} · {reason}"));
+    }
+    if let Some(reason) = failures["conversation"]["reason"].as_str() {
+        parts.push(format!("conversation not restored · {reason}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut text = parts.join(" · ");
+    for file in skipped {
+        let reason: SessionRestoreSkipReason =
+            serde_json::from_value(file["reason"].clone()).ok()?;
+        text.push_str(&format!(
+            "\n{} · {}",
+            file["path"].as_str()?,
+            reason.label()
+        ));
+    }
+    Some(text)
 }

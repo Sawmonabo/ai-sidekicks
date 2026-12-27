@@ -61,7 +61,17 @@ pub fn same_contents(left: &File, right: &File) -> io::Result<bool> {
     if size != right.metadata()?.len() {
         return Ok(false);
     }
-    let bound = size.saturating_add(1);
+    compare_bytes(left, right, size, size.saturating_add(1))
+}
+
+/// Check exactly the bytes a partial copy should have received, without
+/// reading past that bound. Both files must start at offset zero. Callers
+/// recheck identity, size and timestamps on both handles after the read.
+pub fn same_prefix(left: &File, right: &File, size: u64) -> io::Result<bool> {
+    compare_bytes(left, right, size, size)
+}
+
+fn compare_bytes(left: &File, right: &File, size: u64, bound: u64) -> io::Result<bool> {
     let mut left = BufReader::new(left.take(bound));
     let mut right = BufReader::new(right.take(bound));
     let mut compared = 0;

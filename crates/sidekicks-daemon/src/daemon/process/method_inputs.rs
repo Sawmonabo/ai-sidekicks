@@ -25,23 +25,21 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
+use self::mcp::{McpGovernanceStart, McpSignInStart, build_sign_ins, open_mcp_status};
+use self::recovery::{RecoveryServiceStart, RecoveryServices, build_recovery_services};
 use self::worktree::{WorktreeServiceStart, WorktreeServices, build_worktree_services};
+use self::{
+    clones::{CloneServiceStart, start_clone_service},
+    data::{DataMethodsStart, build_data_methods},
+    error::MethodInputsError,
+};
 use super::provider_accounts::{ProviderAccountPlaneStart, build_provider_account_plane};
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::machine_settings::methods::{
     MachineSettingsMethodsDeps, machine_pattern_refusal,
 };
-use crate::daemon::process::method_inputs::clones::{CloneServiceStart, start_clone_service};
-use crate::daemon::process::method_inputs::data::{DataMethodsStart, build_data_methods};
-use crate::daemon::process::method_inputs::error::MethodInputsError;
-use crate::daemon::process::method_inputs::mcp::{
-    McpGovernanceStart, McpSignInStart, build_sign_ins, open_mcp_status,
-};
 use crate::daemon::process::method_inputs::plan_hand_off::build_plan_hand_off;
-use crate::daemon::process::method_inputs::recovery::{
-    RecoveryServiceStart, RecoveryServices, build_recovery_services,
-};
 use crate::daemon::process::method_inputs::wire_forms::filesystem_path;
 use crate::daemon::process::method_tables::{MethodTableServices, register_method_tables};
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
@@ -679,6 +677,13 @@ pub(crate) async fn register_method_inputs(
         accept_stop,
     });
     let files = session.checkpoint_files(&reads, repo);
+    let run_recovery = crate::ipc::handlers::run::recovery::RunRecovery {
+        decisions,
+        switches: Arc::clone(&switches),
+        admission: session.queue.admission(),
+        undo: Arc::clone(&session.undo),
+        files: Arc::clone(&files),
+    };
     let groups = Arc::new(SessionGroupService::new(
         Arc::clone(&database.writer),
         list_feed,
@@ -744,13 +749,7 @@ pub(crate) async fn register_method_inputs(
                 &registry,
                 &session_messages,
                 artifacts,
-                crate::ipc::handlers::run::recovery::RunRecovery {
-                    decisions,
-                    switches: Arc::clone(&switches),
-                    admission: session.queue.admission(),
-                    undo: Arc::clone(&session.undo),
-                    files: Arc::clone(&files),
-                },
+                run_recovery.clone(),
             ),
             definitions,
             switches: Arc::clone(&switches),
@@ -863,6 +862,7 @@ pub(crate) async fn register_method_inputs(
         },
     )?;
     Ok(Some(MethodInputs {
+        run_recovery,
         hosted_account: hosted,
         remote_control: control,
         folders: roots.session_working_folders,

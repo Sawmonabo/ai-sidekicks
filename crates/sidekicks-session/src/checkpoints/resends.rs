@@ -17,7 +17,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::text_column;
 
-use super::store::restores::RestoreIdentity;
+use super::store::restores::{RestoreIdentity, SUPERSEDED};
 use crate::draft_store::returned_messages_statement;
 use crate::queue_store::QueueMessageBody;
 
@@ -33,7 +33,7 @@ static STAGE_RESEND_SQL: LazyLock<String> = LazyLock::new(|| {
     AND NOT EXISTS (SELECT 1 FROM session_local_receipts
       WHERE source_session_id = @sessionId AND message_id = @key)
   ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET restore_digest = excluded.restore_digest
-  WHERE restore_digest = excluded.restore_digest"
+  WHERE restore_digest = excluded.restore_digest AND returned_at IS NULL"
     )
 });
 
@@ -136,12 +136,25 @@ pub fn bind_resend_statement(
     device: &DeviceId,
     digest: &Sha256Hex,
 ) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(
-            "UPDATE session_restore_resends SET request_digest=@digest
+    // Recheck at admission, including when a crash left a digest before
+    // creating the queue item. A changed destination cannot receive the edit.
+    static BIND: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "UPDATE session_restore_resends AS kept SET request_digest=@digest
           WHERE session_id=@session AND client_idempotency_key=@key
-            AND device_id=@device AND resend=@edit AND returned_at IS NULL AND request_digest IS NULL",
-        ),
+            AND device_id=@device AND resend=@edit AND returned_at IS NULL
+            AND (request_digest IS NULL OR request_digest=@digest)
+            AND EXISTS (SELECT 1 FROM session_restores AS pending
+              WHERE pending.session_id=kept.session_id
+                AND pending.client_idempotency_key=kept.client_idempotency_key
+                AND pending.request_digest=kept.restore_digest
+                AND pending.outcome IS NULL AND pending.files_plan IS NOT NULL
+                AND NOT ({}))",
+            *SUPERSEDED
+        )
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(BIND.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@session", session.text().as_str()),
             text_binding("@key", key.as_str()),
@@ -152,7 +165,7 @@ pub fn bind_resend_statement(
             text_binding("@device", device.as_str()),
             text_binding("@digest", digest.as_str()),
         ]),
-        expected_row_count: None,
+        expected_row_count: Some(1),
     }
 }
 
@@ -264,23 +277,35 @@ pub fn return_staged_resend_statements(
         ]),
         expected_row_count: Some(1),
     };
-    let resend = &staged.resend;
-    let body = QueueMessageBody {
-        followup: None,
-        bridge_task: None,
-        agent_message: None,
-        content: resend.content.clone(),
-        attachments: resend.attachments.clone(),
-        skills: None,
-        skill_picks: resend.skills.clone(),
-        file_mentions: resend.file_mentions.clone(),
-        agent_picks: Vec::new(),
-        answers_question_id: None,
-        output_speed_for_turn: resend.output_speed_for_turn.clone(),
-        workspace_id: None,
-    };
-    returned_messages_statement(&staged.session_id, &[&body], now)
+    returned_draft(staged.session_id, std::slice::from_ref(&staged.resend), now)
         .into_iter()
         .chain([returned])
         .collect()
+}
+
+/// Merge the cut's original messages or a failed edit with the current draft.
+/// The owner appends this statement once with the corresponding receipt.
+pub fn returned_draft(
+    session_id: SessionId,
+    messages: &[SessionRestoreResend],
+    now: &WireInstant,
+) -> Option<WriteStatement> {
+    let bodies = messages
+        .iter()
+        .map(|resend| QueueMessageBody {
+            followup: None,
+            bridge_task: None,
+            agent_message: None,
+            content: resend.content.clone(),
+            attachments: resend.attachments.clone(),
+            skills: None,
+            skill_picks: resend.skills.clone(),
+            file_mentions: resend.file_mentions.clone(),
+            agent_picks: Vec::new(),
+            answers_question_id: None,
+            output_speed_for_turn: resend.output_speed_for_turn.clone(),
+            workspace_id: None,
+        })
+        .collect::<Vec<_>>();
+    returned_messages_statement(&session_id, &bodies.iter().collect::<Vec<_>>(), now)
 }

@@ -7,9 +7,53 @@ use std::path::Path;
 use super::{StageAccess, discard_open_file, hold_parents, rename_open_file};
 use crate::held_file::TemporaryAccess;
 use crate::regular_write::verify_parent;
-use crate::{HeldFolder, RegularFileChange};
+use crate::windows::folder_security::FolderSecurity;
+use crate::{HeldFolder, HeldTemporary, RegularFileChange};
+
+impl HeldTemporary {
+    pub(crate) fn set_copy_permissions(
+        &self,
+        bits: u32,
+        original: Option<&File>,
+    ) -> io::Result<()> {
+        if let Some(original) = original
+            && !FolderSecurity::read(original)?.matches_file(self.file())?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if bits & 0o222 == 0 {
+            let mut permissions = self.file().metadata()?.permissions();
+            permissions.set_readonly(true);
+            self.file().set_permissions(permissions)?;
+        }
+        Ok(())
+    }
+}
 
 impl HeldFolder {
+    /// Pin a new payload against deletion. Inherit on creation or preserve
+    /// the original DACL under an exclusive handle for replacement.
+    pub(crate) fn create_copy_child(
+        &self,
+        folder: &Path,
+        name: &Path,
+        original: Option<&File>,
+    ) -> io::Result<File> {
+        let Some(original) = original else {
+            return self.create_temporary(folder, name, TemporaryAccess::Mode(0o600), true);
+        };
+        let parents = hold_parents(folder, name, false)?;
+        let opened = parents.last().expect("the open includes the root folder");
+        verify_parent(Some(self), folder, opened)?;
+        let security = FolderSecurity::read(original)?;
+        let file = StageAccess::Private.create(&folder.join(name), true)?;
+        if let Err(error) = security.copy_to_stage(&file) {
+            discard_open_file(&file, None, 0)?;
+            return Err(error);
+        }
+        Ok(file)
+    }
+
     /// Create a fresh child under the pinned parent. Refuse an occupied name
     /// or a displaced directory.
     pub(crate) fn create_temporary_child(

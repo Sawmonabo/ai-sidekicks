@@ -191,7 +191,12 @@ const VERSIONS_AFTER_SQL: &str = concat!(
 const COPY_HASHES_SQL: &str = "SELECT DISTINCT versions.copy_hash
   FROM checkpoint_versions AS versions
   JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = versions.checkpoint_id
- WHERE checkpoints.session_id = @sessionId AND versions.copy_hash IS NOT NULL";
+ WHERE checkpoints.session_id = @sessionId AND versions.copy_hash IS NOT NULL
+ UNION
+ SELECT json_extract(saved.value, '$.version.content.Copy.hash')
+   FROM session_restores AS pending, json_each(pending.files_plan, '$.plan.versions') AS saved
+  WHERE pending.session_id = @sessionId AND pending.files_plan IS NOT NULL
+    AND json_extract(saved.value, '$.version.content.Copy.hash') IS NOT NULL";
 
 // The edits whose copy failed, including calls the provider did not name.
 static FAILED_EDITS_SQL: LazyLock<String> = LazyLock::new(|| {
