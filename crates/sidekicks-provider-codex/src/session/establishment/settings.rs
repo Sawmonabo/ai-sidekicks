@@ -398,7 +398,16 @@ impl CodexSessionRecord {
         )
         .await?;
         call.check()?;
-        Ok(requested.cloned().or(reported))
+        if !restore {
+            return Ok(reported);
+        }
+        // The empty update reply acknowledges the request. Only thread/settings/updated
+        // confirms its effect. Keep a prior native reading when restoring an implicit level.
+        Ok(if settings.effort.is_none() {
+            settings.applied_effort.clone()
+        } else {
+            None
+        })
     }
 }
 
