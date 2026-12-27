@@ -485,7 +485,7 @@ async fn read_result(
                 method: "tasks/result".to_owned(),
             })
         }
-        Ok(result) => Ok(McpToolCallEnd::Answered { result }),
+        Ok(result) => Ok(McpToolCallEnd::task_result(result)),
         Err(McpRequestError::Refused { code, error })
             if !has_ended && code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>
         {

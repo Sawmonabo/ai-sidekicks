@@ -708,6 +708,7 @@ fn has_server_answer(end: &Result<McpToolCallEnd, McpToolCallError>) -> bool {
             | McpToolCallEnd::Failed { .. }
             | McpToolCallEnd::Canceled
             | McpToolCallEnd::TaskUnknown { .. }
+            | McpToolCallEnd::InvalidResult
             | McpToolCallEnd::InputLost,
         ) => true,
         Err(error) => !matches!(
@@ -722,7 +723,13 @@ fn has_server_answer(end: &Result<McpToolCallEnd, McpToolCallError>) -> bool {
 // cannot give; unknown otherwise, the call never run again.
 fn outcome_of(end: &Result<McpToolCallEnd, McpToolCallError>) -> CommandOutcome {
     match end {
-        Ok(McpToolCallEnd::Answered { .. }) => CommandOutcome::Completed,
+        Ok(McpToolCallEnd::Answered { result }) => {
+            if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+                CommandOutcome::Failed
+            } else {
+                CommandOutcome::Completed
+            }
+        }
         Ok(McpToolCallEnd::Failed { .. } | McpToolCallEnd::Canceled)
         | Err(
             McpToolCallError::Request(McpRequestError::Refused { .. })
@@ -732,6 +739,7 @@ fn outcome_of(end: &Result<McpToolCallEnd, McpToolCallError>) -> CommandOutcome 
         ) => CommandOutcome::Failed,
         Ok(
             McpToolCallEnd::TaskUnknown { .. }
+            | McpToolCallEnd::InvalidResult
             | McpToolCallEnd::ConnectionClosed
             | McpToolCallEnd::InputLost,
         )

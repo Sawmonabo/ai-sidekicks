@@ -295,7 +295,7 @@ fn empty_roots() -> Value {
 )]
 fn read_terminal_payload(payload: TaskPayload) -> Result<McpToolCallEnd, TaskPayload> {
     match payload {
-        TaskPayload::Completed { result } => Ok(McpToolCallEnd::Answered { result }),
+        TaskPayload::Completed { result } => Ok(McpToolCallEnd::task_result(result)),
         TaskPayload::Failed { error } => Ok(McpToolCallEnd::Failed { error }),
         TaskPayload::Cancelled => Ok(McpToolCallEnd::Canceled),
         open => Err(open),

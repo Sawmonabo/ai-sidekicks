@@ -520,6 +520,7 @@ impl From<McpToolCallEnd> for StepToolCallEnd {
             McpToolCallEnd::Failed { error } => Self::Failed { error },
             McpToolCallEnd::Canceled => Self::Canceled,
             McpToolCallEnd::TaskUnknown { .. }
+            | McpToolCallEnd::InvalidResult
             | McpToolCallEnd::ConnectionClosed
             | McpToolCallEnd::InputLost => Self::Unknown,
         }

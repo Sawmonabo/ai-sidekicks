@@ -18,8 +18,9 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
-use rmcp::model::ErrorCode;
+use rmcp::model::{CallToolResult, ErrorCode};
 use rmcp::service::ServiceError;
+use serde::Deserialize as _;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::run::id::RunId;
@@ -148,12 +149,27 @@ pub(crate) enum McpToolCallEnd {
         /// The JSON-RPC error object that said so, as sent.
         error: Map<String, Value>,
     },
+    /// The server ended the task but its result did not decode as a tool result.
+    InvalidResult,
     /// The connection closed under the follow, and the task may run on, so the dispatch binds it
     /// to a new connection or reads its end unknown.
     ConnectionClosed,
     /// The task waited on input its server did not ask for again in the 300 s after a re-bind, or
     /// that the daemon's restart withdrew, and was canceled, so its outcome is unknown.
     InputLost,
+}
+
+impl McpToolCallEnd {
+    // Both task protocols return an untyped object. Check it before a receipt can be
+    // completed, retaining every original field for workflow steps. A bad final answer
+    // ends the follow without claiming the tool failed or asking the server again.
+    fn task_result(result: Map<String, Value>) -> Self {
+        if CallToolResult::deserialize(&result).is_ok() {
+            Self::Answered { result }
+        } else {
+            Self::InvalidResult
+        }
+    }
 }
 
 /// What a server did with a request to cancel a task.

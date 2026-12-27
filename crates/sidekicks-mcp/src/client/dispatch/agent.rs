@@ -305,10 +305,9 @@ impl AgentCallReceipt {
         }
         match dispatched.end {
             Ok(McpToolCallEnd::Answered { result }) => {
-                serde_json::from_value(Value::Object(result)).map_err(|_| {
-                    ErrorData::internal_error("The server returned an invalid tool result", None)
-                })
+                serde_json::from_value(Value::Object(result)).map_err(|_| invalid_result())
             }
+            Ok(McpToolCallEnd::InvalidResult) => Err(invalid_result()),
             // A dropped request sends a one-way cancellation. Only a confirmed task
             // cancellation has a known outcome and can be reported as stopped.
             Ok(McpToolCallEnd::Canceled) if dispatched.outcome == CommandOutcome::Failed => {
@@ -339,6 +338,10 @@ impl AgentCallReceipt {
 
 fn canceled() -> ErrorData {
     ErrorData::new(ErrorCode(-32800), "The call was canceled", None)
+}
+
+fn invalid_result() -> ErrorData {
+    ErrorData::internal_error("The server returned an invalid tool result", None)
 }
 
 fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorData {
