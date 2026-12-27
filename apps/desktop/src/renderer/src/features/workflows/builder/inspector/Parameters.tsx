@@ -14,6 +14,7 @@ import { CallbackToolField } from "./CallbackToolField.js";
 import { ExpressionPreview } from "./ExpressionPreview.js";
 import { McpToolField } from "./McpToolField.js";
 import { SecretField } from "./SecretField.js";
+import { isSecretField, type WorkflowSecrets } from "../hooks/useWorkflowSecrets.js";
 
 /** Conditional parameters are checked against their current siblings, including nested rows. */
 export function Parameters(props: ParameterProps): React.JSX.Element {
@@ -46,6 +47,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               {rows.map((row, i) => (
                 <div key={i} className="meridian-workflow-fields">
                   <Parameters
+                    secrets={props.secrets}
                     bindings={props.bindings}
                     inspection={inspection}
                     path={`${path}/${i}`}
@@ -100,9 +102,10 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               set={set}
             />
           );
-        if (field.sensitive === true || field.type === "secret")
+        if (isSecretField(field))
           return (
             <SecretField
+              secrets={props.secrets}
               key={field.id}
               inspection={inspection}
               label={field.label}
@@ -127,6 +130,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
 type Params = Record<string, unknown>;
 
 interface ParameterProps {
+  readonly secrets: WorkflowSecrets;
   readonly bindings: BindingCatalog;
   readonly inspection: Inspection;
   readonly path?: string;

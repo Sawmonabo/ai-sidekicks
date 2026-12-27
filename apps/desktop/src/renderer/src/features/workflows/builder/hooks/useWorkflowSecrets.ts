@@ -1,0 +1,100 @@
+import { useMemo } from "react";
+import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type {
+  WorkflowLeafParamSpec,
+  WorkflowParamSpec,
+} from "@ai-sidekicks/contracts/workflow/kind";
+import type { WorkflowSecretSummary } from "@ai-sidekicks/contracts/workflow/secret";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import { projectLists } from "#renderer/store/projects/list.js";
+import { useWorkflowQuery } from "../../hooks/useWorkflowQuery.js";
+
+/** One listing for an inspector, including all collection rows. */
+export type WorkflowSecrets = ReturnType<typeof useWorkflowSecrets>;
+
+/** The same metadata supplies the credential field and every nested sensitive parameter. */
+export function useWorkflowSecrets(
+  bridge: PlatformBridge,
+  specs: readonly WorkflowParamSpec[] | undefined,
+) {
+  const enabled = specs?.some(hasSecret) === true;
+  const feed = projectListFeedFor(bridge);
+  const projects = useProjectList(feed, enabled);
+  const { state, retry } = useWorkflowQuery(
+    bridge,
+    enabled ? "workflow.secret.list" : undefined,
+    async (signal) =>
+      unwrapDaemonReply(await callDaemon(bridge, "workflow.secret.list", {}, { signal })),
+  );
+  const owners = useMemo(
+    () => projectLabels(projects.status === "served" ? projects.projects : []),
+    [projects],
+  );
+  const choices = useMemo(
+    () => groupSecrets(state.kind === "loaded" ? state.value.secrets : [], owners),
+    [state, owners],
+  );
+  return {
+    state,
+    retry,
+    projects,
+    owners,
+    choices,
+    retryProjects: () => projectLists.reread(feed),
+  };
+}
+
+/** Only leaf fields declared by the node kind may offer a credential. */
+export function isSecretField(field: WorkflowLeafParamSpec): boolean {
+  return field.sensitive === true || field.type === "secret";
+}
+
+/** The only part of a listed or newly created secret written to the document. */
+export function secretReference(row: WorkflowSecretSummary): string {
+  return `secret://${row.scope}/${row.name}`;
+}
+
+interface SecretChoice {
+  readonly name: string;
+  readonly records: { readonly secret: WorkflowSecretSummary; readonly owner: string }[];
+}
+
+function hasSecret(field: WorkflowParamSpec): boolean {
+  return field.type === "collection" ? field.fields.some(hasSecret) : isSecretField(field);
+}
+
+// Distinguish two projects with the same name without exposing an internal id.
+function projectLabels(projects: readonly ProjectListEntry[]): ReadonlyMap<ProjectId, string> {
+  const counts = new Map<string, number>();
+  for (const project of projects) counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
+  const labels = new Map<ProjectId, string>();
+  for (const project of projects) {
+    const { name, folderPath, place } = project;
+    const suffix = typeof place === "object" ? ` · ${place.distro}` : "";
+    labels.set(
+      project.projectId,
+      counts.get(name) === 1 && name !== "Shared" ? name : `${name} · ${folderPath}${suffix}`,
+    );
+  }
+  return labels;
+}
+
+// Project records sharing a reference remain separately addressable for management.
+function groupSecrets(
+  rows: readonly WorkflowSecretSummary[],
+  owners: ReadonlyMap<ProjectId, string>,
+): ReadonlyMap<string, SecretChoice> {
+  const choices = new Map<string, SecretChoice>();
+  for (const secret of rows) {
+    const ref = secretReference(secret);
+    const group: SecretChoice = choices.get(ref) ?? { name: secret.name, records: [] };
+    const owner =
+      secret.scope === "shared" ? "Shared" : (owners.get(secret.scopeRef) ?? "Unavailable project");
+    group.records.push({ secret, owner });
+    choices.set(ref, group);
+  }
+  return choices;
+}

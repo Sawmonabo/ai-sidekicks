@@ -14,7 +14,8 @@ use rusqlite::{Connection, OptionalExtension as _, named_params};
 use secrecy::SecretString;
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::keychain::KeychainRefusalCause;
+use sidekicks_contracts::project::{ProjectId, ProjectName};
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
@@ -29,13 +30,13 @@ use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::stored_column::text_column;
 
 use crate::kinds::{coded_step_error, uncoded_step_error};
 use crate::secrets::store::WorkflowSecretStore;
 
-/// The statements [`find_step_secrets`] runs on a read connection: the live record of one
-/// reference.
-pub(crate) const STEP_SECRET_STATEMENT_CAPACITY: usize = 1;
+/// The live record of a reference and the project name for a missing project credential.
+pub(crate) const STEP_SECRET_STATEMENT_CAPACITY: usize = 2;
 
 // A record being deleted no longer resolves, so a value its delete is removing is never handed out.
 const LIVE_SECRET_RECORD_SQL: &str = "SELECT id FROM workflow_secrets
@@ -189,26 +190,78 @@ impl From<StepSecretRefusal> for HandlerError {
     }
 }
 
-impl From<StepSecretRefusal> for WorkflowStepError {
-    /// A reference that did not resolve and a keychain that could not be used fail the step with
-    /// their own codes, and a failed read fails it with no code; the step's driver sets the node
-    /// and, before this, records the failure underneath with its causes in the engine's record.
-    fn from(refusal: StepSecretRefusal) -> Self {
-        let message = refusal.to_string();
-        match coded_refusal(refusal) {
+impl StepSecretRefusal {
+    /// Name the run's actual repository before recording the error. The trigger and
+    /// session may name different projects, and neither determines a later replay.
+    pub(crate) async fn into_step_error(
+        self,
+        pool: &DatabaseReadPool,
+        project: Option<ProjectId>,
+    ) -> WorkflowStepError {
+        let message = match &self {
+            Self::NotFound { reference } => {
+                let name = reference.name.as_str();
+                match (reference.scope, project) {
+                    (WorkflowSecretScope::Shared, _) => {
+                        format!("The secret shared/{name} is not on this computer.")
+                    }
+                    (WorkflowSecretScope::Project, None) => format!(
+                        "This run has no repository, so project/{name} can’t be found. \
+                         Pick a repository, or use a shared secret."
+                    ),
+                    (WorkflowSecretScope::Project, Some(id)) => {
+                        let owner = project_name(pool, id).await;
+                        let owner = owner.as_ref().map_or("this project", ProjectName::as_str);
+                        format!("The secret project/{name} is not in {owner}.")
+                    }
+                }
+            }
+            Self::StoreUnavailable(failure) => match failure.cause() {
+                KeychainRefusalCause::Locked => "The credential store is locked.".to_owned(),
+                KeychainRefusalCause::Unavailable => {
+                    "The credential store is unavailable.".to_owned()
+                }
+            },
+            Self::Database(_) | Self::Pool(_) => self.to_string(),
+        };
+        match coded_refusal(self) {
             Ok(CodedSecretRefusal { code, details, .. }) => {
                 coded_step_error(code, message, details, None)
             }
-            Err(fault) => uncoded_step_error(fault.to_string()),
+            Err(_) => uncoded_step_error(message),
         }
     }
-}
 
-impl StepSecretRefusal {
     /// Whether a failure lies under the refusal: the keychain's, or a failed read's; a reference
     /// that did not resolve has none.
     pub(crate) fn has_failure_underneath(&self) -> bool {
         !matches!(self, Self::NotFound { .. })
+    }
+}
+
+// A name lookup failure cannot change a known missing credential into a different refusal.
+async fn project_name(pool: &DatabaseReadPool, project: ProjectId) -> Option<ProjectName> {
+    let name = pool
+        .read(ReadLength::Short, move |connection| {
+            Ok::<_, StepSecretRefusal>(
+                connection
+                    .prepare_cached("SELECT name FROM projects WHERE id = ?1")?
+                    .query_row([project.text().as_str()], |row| {
+                        text_column(row, 0, ProjectName::new)
+                    })
+                    .optional()?,
+            )
+        })
+        .await;
+    match name {
+        Ok(name) => name,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "could not read the project name for a missing workflow credential"
+            );
+            None
+        }
     }
 }
 

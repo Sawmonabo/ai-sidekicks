@@ -23,10 +23,7 @@ import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks
 import { costFigures } from "#renderer/features/workflows/runs/cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
-import {
-  retryAvailability,
-  type RunControlAvailability,
-} from "#renderer/features/workflows/runs/controls.js";
+import type { RunControlAvailability } from "#renderer/features/workflows/runs/controls.js";
 import {
   isPersonWaitCause,
   nodePasses,
@@ -48,6 +45,7 @@ import type { RunDocumentRead } from "../../hooks/useRunDocument.js";
 import { StepBlocker } from "./StepBlocker.js";
 import type { RunArtifacts } from "../../hooks/useRunArtifacts.js";
 import { StepError } from "./StepError.js";
+import { RetryStep } from "./RetryStep.js";
 import type { StepPayloadView } from "./StepPayload.js";
 import { StepPayloadTab } from "./StepPayloadTab.js";
 import { StepRecordTab } from "./StepRecordTab.js";
@@ -295,19 +293,6 @@ function StepActs(
   const { run, step, bridge } = props;
   const checks = useWorkflowChecks(step !== undefined);
   const goneFixSessionLine = useGoneSessionLine("step-fix-session");
-  // Each press is a new retry, so each carries a key of its own.
-  const retry = useWorkflowCall(
-    (source: WorkflowStep) =>
-      callDaemon(bridge, "workflow.run.retry", {
-        workflowRunId: run.workflowRunId,
-        fromNodeId: source.nodeId,
-        clientIdempotencyKey: crypto.randomUUID(),
-      }),
-    (retried) => {
-      props.onOpenRun(retried.workflowRunId);
-    },
-    props.onOpenRun,
-  );
   const fix = useWorkflowCall(
     (failed: WorkflowStep) =>
       callDaemon(bridge, "workflow.fixSession.create", {
@@ -337,16 +322,7 @@ function StepActs(
   const fixSessionId = run.fixSessionId;
   return (
     <div className="meridian-workflow-step__acts" ref={goneFixSessionLine.controlRef}>
-      <RunControl
-        label="Retry from this step"
-        availability={step === undefined ? RETRY_NOT_REACHED : retryAvailability(run, step)}
-        act={retry.state}
-        onPress={() => {
-          if (step !== undefined) {
-            retry.take(step);
-          }
-        }}
-      />
+      <RetryStep run={run} step={step} bridge={bridge} onOpenRun={props.onOpenRun} />
       <span className="meridian-workflow-run__control">
         <label className="meridian-workflow-run__keep">
           <input
@@ -407,10 +383,6 @@ function StepActs(
 }
 
 /** What the step's acts refuse with on a node the run never reached. */
-const RETRY_NOT_REACHED: RunControlAvailability = {
-  kind: "refused",
-  reason: "Retry · this step was not reached",
-};
 const PIN_NOT_REACHED: RunControlAvailability = {
   kind: "refused",
   reason: "Pin · this step was not reached",

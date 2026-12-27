@@ -78,7 +78,8 @@ impl StepDispatch {
                     self.record_fault(scope, &ready.step, EngineFault::SecretReadFailed, &refusal)
                         .await;
                 }
-                return Err(StepFailure::Failed(Box::new(refusal.into())));
+                let error = refusal.into_step_error(&self.reads, scope.project).await;
+                return Err(StepFailure::Failed(Box::new(error)));
             }
         };
         let (params, templates) = StepParams::read(

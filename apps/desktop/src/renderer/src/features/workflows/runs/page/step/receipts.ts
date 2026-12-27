@@ -2,6 +2,8 @@
 // `Timeout`, leaves where its controls stood, read from the record the daemon keeps, so a receipt
 // reads the same after a reload. There is no way back from one.
 
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
+import type { KeychainRefusalCause } from "@ai-sidekicks/contracts/keychain";
 import type { WorkflowNodeKindId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { WORKFLOW_PERSON_WAIT_KINDS } from "@ai-sidekicks/contracts/workflow/kind";
 import {
@@ -30,6 +32,20 @@ export interface StepReceipt {
   readonly words: string;
   /** The instant, as a stamp the day clock reads. */
   readonly at: string;
+}
+
+/** The daemon's scrubbed message identifies the affected scope and project at launch. */
+export function credentialRemedy(step: WorkflowStep): string | undefined {
+  switch (step.error?.code) {
+    case "workflow.secret.notFound" satisfies RefusalCode:
+      return "Add it in the step’s Credential field, then press Retry from this step.";
+    case "workflow.secret.storeUnavailable" satisfies RefusalCode:
+      return step.error.details?.["cause"] === ("locked" satisfies KeychainRefusalCause)
+        ? "Unlock the credential store, then press Retry from this step."
+        : "When the credential store is available, press Retry from this step.";
+    default:
+      return undefined;
+  }
 }
 
 /** A step's receipt from the record of how it was answered: `Approved at` and when. */

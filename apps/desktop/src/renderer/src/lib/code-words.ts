@@ -19,6 +19,8 @@ import {
   type ApprovalRuleSaveFailure,
 } from "@ai-sidekicks/contracts/approval";
 import { refuse, type Refusal } from "./refusal/contract.js";
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
+import type { KeychainRefusalCause } from "@ai-sidekicks/contracts/keychain";
 import {
   CONNECTION_UNAVAILABLE_CODE,
   type ConnectionUnavailableReason,
@@ -37,6 +39,7 @@ import {
 } from "@ai-sidekicks/contracts/run/queue";
 import {
   WORKFLOW_RUN_NOT_CANCELABLE_CODE,
+  WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE,
   WORKFLOW_RUN_RESUME_NOT_PARKED_CODE,
   WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE,
   WORKFLOW_RUN_STILL_RUNNING_CODE,
@@ -91,6 +94,12 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_STEP_NOT_WAITING_CODE]: "This step is no longer waiting",
   [WORKFLOW_HUMAN_FORM_REVISION_STALE_CODE]: "The form changed",
   [WORKFLOW_RUN_NOT_CANCELABLE_CODE]: "This run has already finished",
+  [WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE]: "Choose a repository for this run",
+  ["workflow.secret.nameInvalid" satisfies RefusalCode]:
+    "Use up to 64 lowercase letters, numbers and hyphens. Start with a letter or number.",
+  ["workflow.secret.nameTaken" satisfies RefusalCode]: "This name is already in use here",
+  ["workflow.secret.notFound" satisfies RefusalCode]: "Secret not found",
+  ["workflow.secret.storeUnavailable" satisfies RefusalCode]: "Credential store unavailable",
   [WORKFLOW_RUN_NOT_DELETABLE_CODE]: "Cancel this run first",
   [WORKFLOW_RUN_RESUME_NOT_PARKED_CODE]: "This run is not parked",
   [WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE]: "This run is waiting for an answer",
@@ -227,6 +236,7 @@ export function refusalCause(code: string, reason: string | undefined, message: 
 /** One cause suitable for a short refusal, without a service message or raw identifier. */
 export function refusedActCause(refusal: {
   readonly code: string;
+  readonly cause?: string | undefined;
   readonly origin?: string | undefined;
   readonly detail?: string | undefined;
   readonly reason?: string | undefined;
@@ -234,6 +244,12 @@ export function refusedActCause(refusal: {
   readonly fallbackAction?: string | undefined;
 }): string | undefined {
   const { code, reason, providerFailureDetail } = refusal;
+  if (
+    code === "workflow.secret.storeUnavailable" &&
+    refusal.cause === ("locked" satisfies KeychainRefusalCause)
+  ) {
+    return "Credential store locked";
+  }
   if (code === "memory-unavailable" && refusal.origin === "inspector") return refusal.detail;
   const words = providerFailureDetail === undefined ? "" : providerSentences(providerFailureDetail);
   const fallback = refusal.fallbackAction?.trim();

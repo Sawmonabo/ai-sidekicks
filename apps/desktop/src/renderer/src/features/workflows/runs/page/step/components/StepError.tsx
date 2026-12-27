@@ -4,6 +4,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { codeWords } from "#renderer/lib/code-words.js";
 import { processEndLine } from "#shared/signal-words.js";
+import { credentialRemedy } from "../receipts.js";
 
 /**
  * The Error tab's table view: the failure's code in words with its reason, the item it failed on,
@@ -12,12 +13,13 @@ import { processEndLine } from "#shared/signal-words.js";
  */
 export function StepError(props: { readonly step: WorkflowStep }): React.JSX.Element {
   const { error, processExit } = props.step;
+  const remedy = credentialRemedy(props.step);
   if (error === undefined) {
     return <p className="meridian-workflow-step__note">This step did not fail.</p>;
   }
   return (
     <div className="meridian-workflow-step__error">
-      {error.code === undefined ? null : (
+      {error.code === undefined || remedy !== undefined ? null : (
         <p className="meridian-workflow-step__error-label">
           {failureLabel(error.code, error.details)}
         </p>
@@ -28,6 +30,7 @@ export function StepError(props: { readonly step: WorkflowStep }): React.JSX.Ele
         </p>
       )}
       <p className="meridian-workflow-step__error-message">{error.message}</p>
+      {remedy !== undefined && <p className="meridian-workflow-step__note">{remedy}</p>}
       {processExit === undefined ? null : (
         <>
           <p className="meridian-workflow-step__error-item">{exitWords(processExit)}</p>

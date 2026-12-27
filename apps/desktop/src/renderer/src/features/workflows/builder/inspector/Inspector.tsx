@@ -11,6 +11,9 @@ import { StepPermission } from "../../components/StepPermission.js";
 import { SkippedFire } from "../../definitions/components/SkippedFire.js";
 import { latestStepByNode } from "../../runs/page/graph/node-views.js";
 import { StepError } from "../../runs/page/step/components/StepError.js";
+import { RetryStep } from "../../runs/page/step/components/RetryStep.js";
+import { credentialRemedy } from "../../runs/page/step/receipts.js";
+import { useWorkflowSecrets } from "../hooks/useWorkflowSecrets.js";
 import { nodeKindWords } from "../../words.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { workflowNodes } from "../../canvas/nodes.js";
@@ -54,6 +57,10 @@ export function Inspector(props: Inspection): React.JSX.Element {
         ? "Output"
         : (selectedTab ?? (step?.error === undefined ? "Parameters" : "Error"));
   const bindings = useBindingCatalog(tab === "Parameters" && kind?.category === "agent");
+  const secrets = useWorkflowSecrets(
+    props.location.sources.bridge,
+    tab === "Parameters" ? kind?.params : undefined,
+  );
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
     editing.change(
@@ -132,6 +139,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
             )}
             {kind !== undefined ? (
               <Parameters
+                secrets={secrets}
                 bindings={bindings}
                 inspection={props}
                 specs={kind.params}
@@ -276,7 +284,20 @@ export function Inspector(props: Inspection): React.JSX.Element {
             </label>
           </>
         ) : tab === "Error" ? (
-          step !== undefined && <StepError step={step} />
+          step !== undefined && (
+            <>
+              <StepError step={step} />
+              {run !== undefined && credentialRemedy(step) !== undefined && (
+                <RetryStep
+                  key={run.workflowRunId}
+                  run={run}
+                  step={step}
+                  bridge={props.location.sources.bridge}
+                  onOpenRun={props.location.openRun}
+                />
+              )}
+            </>
+          )
         ) : (
           <NodeData key={tab} inspection={props} step={step} which={tab} canPin={canPin} />
         )}

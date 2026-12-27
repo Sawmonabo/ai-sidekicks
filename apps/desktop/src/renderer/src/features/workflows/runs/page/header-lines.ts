@@ -14,7 +14,7 @@ import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "
 import { hasQuietWait, isGoing } from "../controls.js";
 import { currentStep, isPersonWaitCause, latestStepWith } from "../steps.js";
 import { liveStepWords } from "../row.js";
-import { isPersonWaitTimeout } from "./step/receipts.js";
+import { credentialRemedy, isPersonWaitTimeout } from "./step/receipts.js";
 
 /** One stretch of the live line; `isAttention` marks the one blocker that needs a person. */
 export interface RunLiveLinePart {
@@ -173,6 +173,10 @@ function failedLines(
 ): RunHeaderLines {
   if (step === undefined) {
     return { happened: [run.error?.message ?? "This run failed"], needs: FIX_AND_RESUME };
+  }
+  const remedy = credentialRemedy(step);
+  if (remedy !== undefined && step.error !== undefined) {
+    return { happened: [step.error.message], needs: remedy };
   }
   const kind = names.nodeKind(step.nodeId);
   const subject = stepSubject(kind);
