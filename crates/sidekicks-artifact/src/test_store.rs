@@ -95,8 +95,12 @@ impl ArtifactTestStore {
                 ARTIFACT_STATEMENT_CAPACITY,
             )),
             payloads: Arc::new(
-                PayloadStore::new(folder.path().join("objects"))
-                    .expect("the test makes the payload store"),
+                PayloadStore::new(
+                    sidekicks_store::data_folder::removal::RemovalRoot::open(folder.path())
+                        .expect("the store folder opens"),
+                    folder.path(),
+                )
+                .expect("the test makes the payload store"),
             ),
             admission: Arc::new(UploadAdmission::new(
                 folder.path().join("spool"),
@@ -131,6 +135,21 @@ impl ArtifactTestStore {
             self.pipeline(Arc::clone(&self.admission)),
             Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
         )
+    }
+
+    /// Stores `bytes` with no reference and answers their hash.
+    #[cfg(test)]
+    pub(crate) async fn store_unreferenced(&self, bytes: &[u8], name: &str) -> ContentHash {
+        use sha2::{Digest as _, Sha256};
+        let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
+        let spool = self.spool_folder().join(name);
+        std::fs::create_dir_all(self.spool_folder()).expect("the test makes the spool folder");
+        std::fs::write(&spool, bytes).expect("the test writes a spool");
+        self.payloads
+            .admit(spool, &content_hash, async { Ok(()) })
+            .await
+            .expect("the bytes are stored");
+        content_hash
     }
 
     /// The folder the admission spools into.

@@ -27,7 +27,7 @@ use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{check_artifact_owner, published_manifest_write};
-use crate::payload_store::ContentHash;
+use crate::payload_store::{ContentHash, changed_payload};
 use crate::publish::{ArtifactPublishService, DaemonPayload, open_spool, produced_media_type};
 use crate::read::read_step_attachment;
 use crate::validation::{FILE_NAME_MEMBER, keep_leading_bytes, normalize_file_name};
@@ -69,13 +69,6 @@ impl AsyncRead for CheckedPayload {
     }
 }
 
-fn changed_payload() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "The stored artifact does not match its manifest.",
-    )
-}
-
 impl ArtifactPublishService {
     /// Opens this session's exact artifact version and checks its digest as the caller reads.
     pub(super) async fn open_attachment(
@@ -84,7 +77,12 @@ impl ArtifactPublishService {
         artifact_id: ArtifactId,
     ) -> Result<ArtifactStream, PortError> {
         let (hash, size, _) = read_step_attachment(&self.reads, session_id, artifact_id).await?;
-        let file = File::open(self.pipeline.payloads.object_path_of(&hash)).await?;
+        let file = File::from_std(
+            self.pipeline
+                .payloads
+                .open_file(&hash, size.get(), None)
+                .await?,
+        );
         Ok(ArtifactStream {
             size: size.get(),
             reader: Box::new(CheckedPayload {

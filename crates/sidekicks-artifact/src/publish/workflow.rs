@@ -4,13 +4,11 @@
 mod stream;
 
 use std::borrow::Cow;
-use std::io::{self, Read as _};
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
 use rusqlite::Connection;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::session::id::SessionId;
@@ -281,23 +279,12 @@ impl StepPayloadArtifacts for WorkflowPayloads {
                     )),
                 )?)
             }).await?;
-            let path = self.publisher.pipeline.payloads.object_path_of(&hash);
-            Ok(tokio::task::spawn_blocking(move || {
-                let mut bytes = Vec::new();
-                std::fs::File::open(path)?
-                    .take(size.saturating_add(1))
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 != size
-                    || ContentHash::of_sha256(&Sha256::digest(&bytes)) != hash
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "The stored step payload does not match its manifest.",
-                    ));
-                }
-                Ok(bytes)
-            })
-            .await??)
+            Ok(self
+                .publisher
+                .pipeline
+                .payloads
+                .read_bytes(&hash, size, None)
+                .await?)
         })
     }
 

@@ -328,7 +328,7 @@ impl DaemonProcess {
                 event_log: Arc::clone(&event_log),
                 reads: Arc::clone(&reads),
                 writer: Arc::clone(&writer),
-                data_folder: data_folder.clone(),
+                data_folder: removal_root.clone(),
                 clock: Arc::clone(&wall_clock),
             },
         )

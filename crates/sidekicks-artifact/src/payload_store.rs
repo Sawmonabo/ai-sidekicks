@@ -15,17 +15,21 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
 use std::future::Future;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::HeldFolder;
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::{MissingEntry as _, is_missing_entry};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -68,31 +72,30 @@ pub struct ContentHash(String);
 #[error("the stored text is not a sha256 content hash")]
 pub struct NotAContentHash;
 
+// A disk task must keep the key even if its async caller is canceled. Keying by the
+// complete path also excludes other holders of this same store.
+static OBJECTS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
+
 /// The content-addressed payload store under one folder.
+#[derive(Clone)]
 pub struct PayloadStore {
-    objects_folder: PathBuf,
-    storage_key_lock: KeyedLock<ContentHash>,
+    data: RemovalRoot,
+    objects: StoredTree,
 }
 
 impl PayloadStore {
-    /// A store under `objects_folder`, made private here with any missing folder above it, and its
-    /// entry flushed into its parent. Blocks on the file system; fails with its failure.
-    pub fn new(objects_folder: PathBuf) -> io::Result<Self> {
-        sidekicks_platforms::create_private_folder(&objects_folder)?;
-        sidekicks_platforms::flush_folder(
-            objects_folder
-                .parent()
-                .expect("the store's folder is never a file system root"),
-        )?;
-        Ok(Self {
-            objects_folder,
-            storage_key_lock: KeyedLock::new(),
-        })
+    /// Open the private objects directory under `store_folder`. Blocks and fails when
+    /// storage leaves the selected data tree or the directory cannot be made durable.
+    pub fn new(data: RemovalRoot, store_folder: &Path) -> io::Result<Self> {
+        let objects = data.ensure_private_folder(&store_folder.join("objects"))?;
+        HeldFolder::open_stored(data.path(), store_folder)?.flush(store_folder)?;
+        data.held()?.flush(data.path())?;
+        Ok(Self { data, objects })
     }
 
     /// Stores the file at `source_path` under `content_hash`, moving it in place, or deleting it
     /// when the same bytes are already stored, then awaits `record_reference` while still holding
-    /// the key, and returns what it answers. `source_path` must be on the store's volume. Fails
+    /// the key, and returns what it answers. `source_path` must lie under the same data root. Fails
     /// with the file system's failure or `record_reference`'s; a failed record deletes the bytes
     /// this call moved in, and bytes stored before it stay for the references they have.
     pub async fn admit<Recorded>(
@@ -101,24 +104,28 @@ impl PayloadStore {
         content_hash: &ContentHash,
         record_reference: impl Future<Output = Result<Recorded, ArtifactError>>,
     ) -> Result<Recorded, ArtifactError> {
-        let _key_hold = self.storage_key_lock.acquire(content_hash.clone()).await;
-        let object_path = self.object_path_of(content_hash);
-        let objects_folder = self.objects_folder.clone();
-        let moved_into = object_path.clone();
-        let was_stored = tokio::task::spawn_blocking(move || {
-            move_into_store(&source_path, &moved_into, &objects_folder)
+        let hold = OBJECTS.acquire(self.object_path_of(content_hash)).await;
+        let store = self.clone();
+        let hash = content_hash.clone();
+        let (hold, moved) = tokio::task::spawn_blocking(move || {
+            store
+                .move_into_store(&source_path, &hash)
+                .map(|moved| (hold, moved))
         })
         .await??;
         let failure = match record_reference.await {
             Ok(recorded) => return Ok(recorded),
             Err(failure) => failure,
         };
-        if was_stored {
+        let Some(moved) = moved else {
             return Err(failure);
-        }
-        // Nothing can have referenced these bytes yet: every reference is recorded under this key.
+        };
+        // Roll back only the very file this call moved, never an earlier or replacement copy.
+        let store = self.clone();
+        let hash = content_hash.clone();
         let removal = tokio::task::spawn_blocking(move || {
-            std::fs::remove_file(&object_path).none_if_missing()
+            let _hold = hold;
+            store.remove(&hash, Some(&moved))
         })
         .await;
         let cleanup_failures = match removal {
@@ -137,11 +144,8 @@ impl PayloadStore {
         size: u64,
         record_reference: impl Future<Output = Result<Recorded, ArtifactError>>,
     ) -> Result<Recorded, ArtifactError> {
-        let _key_hold = self.storage_key_lock.acquire(content_hash.clone()).await;
-        let file = tokio::fs::metadata(self.object_path_of(content_hash)).await?;
-        if !file.is_file() || file.len() != size {
-            return Err(changed_payload().into());
-        }
+        let _hold = OBJECTS.acquire(self.object_path_of(content_hash)).await;
+        self.open_file(content_hash, size, None).await?;
         record_reference.await
     }
 
@@ -174,8 +178,8 @@ impl PayloadStore {
         &self,
         reads: &DatabaseReadPool,
     ) -> Result<u64, PayloadReclaimError> {
-        let algorithm_folder = self.objects_folder.join(CONTENT_HASH_ALGORITHM);
-        let stored = run_blocking(move || list_stored(&algorithm_folder))
+        let store = self.clone();
+        let stored = run_blocking(move || store.list_stored())
             .await
             .map_err(io::Error::other)??;
         let referenced = reads
@@ -202,7 +206,7 @@ impl PayloadStore {
         reads: &DatabaseReadPool,
         content_hash: ContentHash,
     ) -> Result<(), PayloadReclaimError> {
-        let _key_hold = self.storage_key_lock.acquire(content_hash.clone()).await;
+        let hold = OBJECTS.acquire(self.object_path_of(&content_hash)).await;
         let key = content_hash.as_str().to_owned();
         let is_referenced = reads
             .read(ReadLength::Short, move |connection| {
@@ -217,10 +221,13 @@ impl PayloadStore {
         if is_referenced {
             return Ok(());
         }
-        let object_path = self.object_path_of(&content_hash);
-        run_blocking(move || std::fs::remove_file(&object_path).none_if_missing())
-            .await
-            .map_err(io::Error::other)??;
+        let store = self.clone();
+        run_blocking(move || {
+            let _hold = hold;
+            store.remove(&content_hash, None)
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(())
     }
 
@@ -231,17 +238,50 @@ impl PayloadStore {
         content_hash: &ContentHash,
         size: SafeInt<0>,
     ) -> Result<String, ArtifactError> {
-        let root = self.objects_folder.clone();
-        let expected = content_hash.clone();
-        run_blocking(move || {
-            let mut bytes = Vec::new();
-            if !copy_verified(&root, &expected, size.get(), &mut bytes, || false)? {
-                return Err(io::ErrorKind::NotFound.into());
+        let bytes = self.read_bytes(content_hash, size.get(), None).await?;
+        String::from_utf8(bytes).map_err(|_| changed_payload().into())
+    }
+
+    /// Read only the requested window. Check the digest whenever the entire object is read.
+    /// Fail on missing or unsafe storage, changed length, short reads and digest mismatches.
+    pub(crate) async fn read_bytes(
+        &self,
+        hash: &ContentHash,
+        size: u64,
+        window: Option<(u64, usize)>,
+    ) -> Result<Vec<u8>, ArtifactError> {
+        let store = self.clone();
+        let hash = hash.clone();
+        Ok(run_blocking(move || -> io::Result<_> {
+            let mut file = store.open(&hash, Some(size))?;
+            if let Some((start, length)) = window
+                && (start != 0 || length as u64 != size)
+            {
+                file.seek(SeekFrom::Start(start))?;
+                let mut bytes = vec![0; length];
+                file.read_exact(&mut bytes)?;
+                return Ok(bytes);
             }
-            String::from_utf8(bytes).map_err(|_| changed_payload())
+            let mut bytes = Vec::new();
+            copy_checked(file, &hash, size, &mut bytes, || false)?;
+            Ok(bytes)
         })
-        .await?
-        .map_err(ArtifactError::from)
+        .await??)
+    }
+
+    /// Open the private spool while publishing, otherwise the stored object. Refuse
+    /// absent, redirected, shared, non-regular or incorrectly sized entries.
+    pub(crate) async fn open_file(
+        &self,
+        hash: &ContentHash,
+        size: u64,
+        spool: Option<&Path>,
+    ) -> io::Result<File> {
+        let store = self.clone();
+        let path = spool.map_or_else(|| self.object_path_of(hash), Path::to_owned);
+        run_on_blocking_thread(move || store.open_entry(&path, Some(size)))
+            .await
+            .map_err(io::Error::from)
     }
 
     /// Stream a stored payload into an unpublished destination. Return false
@@ -255,41 +295,59 @@ impl PayloadStore {
         output: &mut impl io::Write,
         canceled: impl Fn() -> bool,
     ) -> io::Result<bool> {
-        copy_verified(&self.objects_folder, content_hash, size, output, canceled)
+        let Some(file) = self.open(content_hash, Some(size)).none_if_missing()? else {
+            return Ok(false);
+        };
+        copy_checked(file, content_hash, size, output, canceled)?;
+        Ok(true)
     }
 
     /// Where the payload stored under `content_hash` sits, `sha256/ab/abcd…` under the store's
     /// folder: the first two hex digits fan the payloads out over 256 folders.
     pub fn object_path_of(&self, content_hash: &ContentHash) -> PathBuf {
-        object_path(&self.objects_folder, content_hash)
+        let hex = content_hash.hex();
+        self.objects
+            .path()
+            .join(CONTENT_HASH_ALGORITHM)
+            .join(&hex[..2])
+            .join(hex)
+    }
+
+    /// Block to open the isolated object under its original data folder. Fail on
+    /// absence, redirection or a mismatch with any supplied manifest length.
+    pub(crate) fn open(&self, hash: &ContentHash, size: Option<u64>) -> io::Result<File> {
+        self.open_entry(&self.object_path_of(hash), size)
+    }
+
+    fn open_entry(&self, path: &Path, size: Option<u64>) -> io::Result<File> {
+        let (parent, folder, name) = self.parent(path)?;
+        let (file, facts) = parent
+            .open_isolated_file(folder, name)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.objects.verify()?;
+        if size.is_some_and(|expected| facts.size != expected) {
+            return Err(changed_payload());
+        }
+        Ok(file)
+    }
+
+    fn parent<'a>(&self, path: &'a Path) -> io::Result<(HeldFolder, &'a Path, &'a Path)> {
+        let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        self.objects.verify()?;
+        let parent = HeldFolder::open_stored(self.data.path(), folder)?;
+        Ok((parent, folder, name))
     }
 }
 
-fn object_path(root: &Path, hash: &ContentHash) -> PathBuf {
-    let hex = hash.hex();
-    root.join(CONTENT_HASH_ALGORITHM).join(&hex[..2]).join(hex)
-}
-
-fn copy_verified(
-    root: &Path,
+/// Copy at most the recorded length, failing on cancellation, growth, truncation or corruption.
+pub(crate) fn copy_checked(
+    file: File,
     expected: &ContentHash,
     size: u64,
     output: &mut impl io::Write,
     canceled: impl Fn() -> bool,
-) -> io::Result<bool> {
-    let path = object_path(root, expected);
-    let folder = path.parent().expect("each payload has a fan-out folder");
-    let parent = match HeldFolder::open_stored(root, folder) {
-        Ok(parent) => parent,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let Some((file, facts)) = parent.open_isolated_file(folder, Path::new(expected.hex()))? else {
-        return Ok(false);
-    };
-    if facts.size != size {
-        return Err(changed_payload());
-    }
+) -> io::Result<()> {
     let mut input = file.take(size.checked_add(1).ok_or_else(changed_payload)?);
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
@@ -311,10 +369,11 @@ fn copy_verified(
     if remaining != 0 || ContentHash::of_sha256(&hash.finalize()) != *expected {
         return Err(changed_payload());
     }
-    Ok(true)
+    Ok(())
 }
 
-fn changed_payload() -> io::Error {
+/// Failure for a stored payload whose size or bytes no longer match the reference.
+pub(crate) fn changed_payload() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "The stored artifact has changed.",
@@ -336,12 +395,7 @@ impl ContentHash {
         let is_content_hash = text
             .strip_prefix(CONTENT_HASH_ALGORITHM)
             .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|hex| {
-                hex.len() == SHA256_HEX_LEN
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
+            .is_some_and(|hex| hex.len() == SHA256_HEX_LEN && is_lower_hex(hex));
         if is_content_hash {
             Ok(Self(text))
         } else {
@@ -366,50 +420,104 @@ impl fmt::Display for ContentHash {
     }
 }
 
-// Every payload under the algorithm's folder, by the names of its fan-out folders' files; an
-// entry not named as a payload is no payload of the store's and is passed over.
-fn list_stored(algorithm_folder: &Path) -> io::Result<Vec<ContentHash>> {
-    let fan_out_folders = match std::fs::read_dir(algorithm_folder) {
-        Ok(entries) => entries,
-        Err(error) if is_missing_entry(&error) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut stored = Vec::new();
-    for fan_out_folder in fan_out_folders {
-        for entry in std::fs::read_dir(fan_out_folder?.path())? {
-            let name = entry?.file_name();
-            if let Some(hex) = name.to_str()
-                && let Ok(content_hash) =
-                    ContentHash::from_stored(format!("{CONTENT_HASH_ALGORITHM}:{hex}"))
-            {
-                stored.push(content_hash);
+impl PayloadStore {
+    // A name is a stored key only at its canonical fan-out location. Never descend
+    // into arbitrary directory entries, or follow links to a different store.
+    fn list_stored(&self) -> io::Result<Vec<ContentHash>> {
+        let algorithm = self.objects.path().join(CONTENT_HASH_ALGORITHM);
+        self.objects.verify()?;
+        let Some(parent) =
+            HeldFolder::open_stored(self.data.path(), &algorithm).none_if_missing()?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut stored = Vec::new();
+        for folder in parent.entry_names()? {
+            let folder = folder?;
+            let Some(prefix) = folder.to_str().filter(|s| s.len() == 2 && is_lower_hex(s)) else {
+                continue;
+            };
+            let child = HeldFolder::open_stored(self.data.path(), &algorithm.join(prefix))?;
+            for entry in child.entry_names()? {
+                if let Some(hex) = entry?.to_str()
+                    && hex.starts_with(prefix)
+                    && let Ok(hash) =
+                        ContentHash::from_stored(format!("{CONTENT_HASH_ALGORITHM}:{hex}"))
+                {
+                    stored.push(hash);
+                }
             }
         }
+        self.objects.verify()?;
+        Ok(stored)
     }
-    Ok(stored)
+
+    fn remove(&self, hash: &ContentHash, original: Option<&File>) -> io::Result<()> {
+        let path = self.object_path_of(hash);
+        let Some((parent, folder, name)) = self.parent(&path).none_if_missing()? else {
+            return Ok(());
+        };
+        let Some((file, facts)) = parent.open_isolated_file(folder, name)? else {
+            return Ok(());
+        };
+        if let Some(original) = original
+            && sidekicks_platforms::open_file_identity(original)? != facts.identity
+        {
+            return Err(changed_payload());
+        }
+        parent.remove_regular_file_while(folder, name, &file, || {
+            self.objects.verify().map(|()| true)
+        })?;
+        Ok(())
+    }
+
+    // Keep a handle for rollback only when this move claimed the destination.
+    fn move_into_store(&self, source: &Path, hash: &ContentHash) -> io::Result<Option<File>> {
+        let object = self.object_path_of(hash);
+        let (parent, folder, name) = self.parent(source)?;
+        let (file, facts) = parent
+            .open_isolated_file(folder, name)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if let Some(stored) = self.open(hash, Some(facts.size)).none_if_missing()? {
+            if sidekicks_platforms::open_file_identity(&stored)? == facts.identity {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            copy_checked(stored, hash, facts.size, &mut io::sink(), || false)?;
+            parent.remove_regular_file_while(folder, name, &file, || {
+                self.objects.verify().map(|()| true)
+            })?;
+            return Ok(None);
+        }
+        let fan_out = object.parent().expect("a payload has a fan-out folder");
+        let algorithm = fan_out.parent().expect("a fan-out has an algorithm folder");
+        // Distinct hashes can create the same fan-out concurrently.
+        let selected = match self.data.ensure_private_folder(fan_out) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.objects.descendant(fan_out)?
+            }
+            result => result?,
+        };
+        self.objects.verify()?;
+        selected.verify()?;
+        parent.flush_regular_file(folder, name, facts.identity)?;
+        sidekicks_platforms::rename_without_replacing(source, &object)?;
+        let destination = selected.held()?;
+        let (_, published) = destination
+            .open_isolated_file(fan_out, Path::new(hash.hex()))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if published.identity != facts.identity || published.size != facts.size {
+            return Err(changed_payload());
+        }
+        destination.flush(fan_out)?;
+        HeldFolder::open_stored(self.data.path(), algorithm)?.flush(algorithm)?;
+        self.objects.held()?.flush(self.objects.path())?;
+        Ok(Some(file))
+    }
 }
 
-// Moves `source` to `object` and flushes it and each folder entry the move may have made, or
-// deletes `source` when `object` is already stored; answers whether it was.
-fn move_into_store(source: &Path, object: &Path, objects_folder: &Path) -> io::Result<bool> {
-    if object.try_exists()? {
-        std::fs::remove_file(source)?;
-        return Ok(true);
-    }
-    let fan_out_folder = object
-        .parent()
-        .expect("a stored payload sits in its fan-out folder");
-    let algorithm_folder = fan_out_folder
-        .parent()
-        .expect("a fan-out folder sits in the algorithm's folder");
-    sidekicks_platforms::flush_file(source)?;
-    sidekicks_platforms::create_private_folder(fan_out_folder)?;
-    sidekicks_platforms::rename_replacing(source, object)?;
-    // Each folder holds the entry of what is below it, any of which this move may have made.
-    sidekicks_platforms::flush_folder(fan_out_folder)?;
-    sidekicks_platforms::flush_folder(algorithm_folder)?;
-    sidekicks_platforms::flush_folder(objects_folder)?;
-    Ok(false)
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]
@@ -428,34 +536,16 @@ mod tests {
         ContentHash::of_sha256(&Sha256::digest(bytes))
     }
 
-    // Stores `bytes` with no reference and answers their hash.
-    async fn store_unreferenced(
-        store: &ArtifactTestStore,
-        bytes: &[u8],
-        name: &str,
-    ) -> ContentHash {
-        let content_hash = content_hash_of(bytes);
-        let spool = store.spool_folder().join(name);
-        std::fs::create_dir_all(store.spool_folder()).expect("the test makes the spool folder");
-        std::fs::write(&spool, bytes).expect("the test writes a spool");
-        store
-            .payloads
-            .admit(spool, &content_hash, async { Ok(()) })
-            .await
-            .expect("the bytes are stored");
-        content_hash
-    }
-
     // Catches an unlink without the reference count read again under the payload's key: a payload
     // a manifest names stays, one nothing names goes, and the bytes an admit is referencing while
     // it holds their key stay though their reclaim was asked first.
     #[tokio::test]
     async fn a_reclaim_removes_only_bytes_no_reference_names_under_their_key() {
         let store = ArtifactTestStore::open().await;
-        let named = store_unreferenced(&store, b"named", "named").await;
+        let named = store.store_unreferenced(b"named", "named").await;
         write_payload_reference(&store.writer, store.session_id, &named).await;
-        let unnamed = store_unreferenced(&store, b"unnamed", "unnamed").await;
-        let admitted = store_unreferenced(&store, b"admitted", "admitted").await;
+        let unnamed = store.store_unreferenced(b"unnamed", "unnamed").await;
+        let admitted = store.store_unreferenced(b"admitted", "admitted").await;
 
         let spool = store.spool_folder().join("admitted again");
         std::fs::write(&spool, b"admitted").expect("the test writes a spool");
@@ -528,8 +618,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_record_takes_back_only_the_bytes_its_own_call_moved_in() {
         let folder = tempfile::tempdir().expect("the test makes a folder");
-        let store =
-            PayloadStore::new(folder.path().join("objects")).expect("the test makes the store");
+        let store = PayloadStore::new(
+            super::RemovalRoot::open(folder.path()).expect("the store folder opens"),
+            folder.path(),
+        )
+        .expect("the test makes the store");
         let stored_hash = content_hash_of(b"kept");
         let source = folder.path().join("first");
         std::fs::write(&source, b"kept").expect("the test writes a spool");

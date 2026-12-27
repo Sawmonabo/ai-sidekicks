@@ -319,8 +319,14 @@ async fn fixture() -> Fixture {
         Arc::clone(&log.service),
         SESSION_EVENT_VERSION.clone(),
     ));
-    let payloads =
-        Arc::new(PayloadStore::new(home.path().join("objects")).expect("the payload store opens"));
+    let payloads = Arc::new(
+        PayloadStore::new(
+            sidekicks_store::data_folder::removal::RemovalRoot::open(home.path())
+                .expect("the store folder opens"),
+            home.path(),
+        )
+        .expect("the payload store opens"),
+    );
     let attachments = Arc::new(ArtifactAttachmentResolver::new(
         Arc::clone(&reads),
         Arc::clone(&payloads),

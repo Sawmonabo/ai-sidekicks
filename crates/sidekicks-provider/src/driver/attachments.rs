@@ -93,6 +93,15 @@ pub trait AttachmentResolver: Send + Sync {
         session_id: SessionId,
         artifact_ids: Vec<ArtifactId>,
     ) -> BoxFuture<'_, Result<Vec<ProviderAttachment>, AttachmentReadError>>;
+
+    /// Reads a bounded inline attachment after the provider has accepted its declared size.
+    /// Verify the same session, manifest and stored bytes. Never reopen the provider-facing
+    /// path for inline data. A missing or changed copy fails as an attachment read error.
+    fn read_inline<'a>(
+        &'a self,
+        session_id: SessionId,
+        file: &'a ResolvedAttachment,
+    ) -> BoxFuture<'a, Result<Vec<u8>, AttachmentReadError>>;
 }
 
 /// Binds a message's attachments in staging order; one with none asks the resolver nothing. An

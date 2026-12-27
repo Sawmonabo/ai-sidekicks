@@ -268,8 +268,12 @@ async fn store_version(
     version_number: i64,
     bytes: &[u8],
 ) -> (String, PathBuf) {
-    let payloads =
-        PayloadStore::new(fixture.home.path().join("objects")).expect("the payload store opens");
+    let payloads = PayloadStore::new(
+        sidekicks_store::data_folder::removal::RemovalRoot::open(fixture.home.path())
+            .expect("the store folder opens"),
+        fixture.home.path(),
+    )
+    .expect("the payload store opens");
     let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
     let spool = fixture.home.path().join(format!("spool-{version_number}"));
     std::fs::write(&spool, bytes).expect("the spool is written");
@@ -333,8 +337,12 @@ async fn read_version(
     manifest_id: &str,
     version: u64,
 ) -> (SessionId, Vec<u8>) {
-    let payloads =
-        PayloadStore::new(fixture.home.path().join("objects")).expect("the payload store opens");
+    let payloads = PayloadStore::new(
+        sidekicks_store::data_folder::removal::RemovalRoot::open(fixture.home.path())
+            .expect("the store folder opens"),
+        fixture.home.path(),
+    )
+    .expect("the payload store opens");
     let ArtifactReadResponse::Inline(inline) = read_artifact(
         reads,
         &payloads,

@@ -30,6 +30,7 @@ use sidekicks_std::scheduler::budget::{
 use sidekicks_std::scheduler::{
     JobCadence, JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -87,7 +88,7 @@ pub(crate) struct ArtifactMethodsDeps {
     /// The daemon's one writer, which each session's staged set is written through.
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The daemon's data folder; the store lives in its `artifacts` folder.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The daemon's child process spawner.
     pub(crate) spawner: Spawner,
     /// The executable to start in ingest mode.
@@ -174,10 +175,11 @@ pub(crate) async fn register_artifact_methods(
     registry: &mut MethodRegistryBuilder,
     deps: ArtifactMethodsDeps,
 ) -> Result<ArtifactMethods, ArtifactMethodsError> {
-    let store_folder = deps.data_folder.join(ARTIFACTS_FOLDER_NAME);
-    let objects_folder = store_folder.join("objects");
+    let store_folder = deps.data_folder.path().join(ARTIFACTS_FOLDER_NAME);
+    let spool_folder = store_folder.join("spool");
+    let data_folder = deps.data_folder.path().to_owned();
     let payloads = Arc::new(
-        tokio::task::spawn_blocking(move || PayloadStore::new(objects_folder))
+        tokio::task::spawn_blocking(move || PayloadStore::new(deps.data_folder, &store_folder))
             .await
             .map_err(ArtifactMethodsError::Interrupted)?
             .map_err(ArtifactMethodsError::PayloadStore)?,
@@ -185,10 +187,7 @@ pub(crate) async fn register_artifact_methods(
     let memory_gate = memory_gate();
     let pipeline = Arc::new(ArtifactPipeline::new(
         Arc::clone(&payloads),
-        Arc::new(UploadAdmission::new(
-            store_folder.join("spool"),
-            volume_free_bytes,
-        )),
+        Arc::new(UploadAdmission::new(spool_folder, volume_free_bytes)),
         IngestWorker::new(
             deps.spawner,
             deps.daemon_program,
@@ -219,7 +218,7 @@ pub(crate) async fn register_artifact_methods(
         registry,
         Arc::clone(&deps.reads),
         Arc::clone(&payloads),
-        deps.data_folder,
+        data_folder,
         deps.machine_device_id,
     )?;
     let staged_attachments = Arc::new(StagedAttachmentStore::new(
@@ -299,7 +298,8 @@ mod tests {
                 event_log: Arc::clone(&store.event_log),
                 reads: Arc::clone(&store.reads),
                 writer: Arc::clone(&store.writer),
-                data_folder: data_folder.path().to_path_buf(),
+                data_folder: super::RemovalRoot::open(data_folder.path())
+                    .expect("the data folder opens"),
                 spawner: Spawner::new(tokio::runtime::Handle::current())
                     .expect("the spawner starts"),
                 daemon_program: std::env::current_exe().expect("the test's program is named"),

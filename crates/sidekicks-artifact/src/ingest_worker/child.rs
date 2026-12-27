@@ -2,8 +2,9 @@
 //! and its memory until the child has been stopped and reaped.
 
 use std::error::Error;
-use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Seek as _};
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,10 +29,10 @@ use super::first_page::pixel_length;
 use super::webp;
 use super::{COVER_STEP, DRAW_STEP, INGEST_MODE, MEASURE_STEP};
 use crate::admission::UploadAdmission;
-use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
+use crate::detection::detect_media_type;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
-use crate::payload_store::ContentHash;
-use crate::picture_size::{PictureFormat, PictureHeader, read_generated_png, read_picture_header};
+use crate::payload_store::{ContentHash, copy_checked};
+use crate::picture_size::{PictureFormat, inspect_header, read_generated_png, read_picture_header};
 use crate::publish::open_spool;
 use crate::refusals::ArtifactError;
 use crate::validation::keep_leading_bytes;
@@ -134,7 +135,7 @@ impl IngestWorker {
     /// Write a new picture without modifying the source. An incomplete output is discarded.
     pub(crate) async fn cover(
         self: &Arc<Self>,
-        source: PathBuf,
+        source: impl Future<Output = io::Result<File>> + Send,
         file_bytes: u64,
         size: ArtifactPictureSize,
         expected: ContentHash,
@@ -149,11 +150,18 @@ impl IngestWorker {
         let worker = Arc::clone(self);
         let stop = self.stop.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
+        let source = source.await;
         tokio::spawn(async move {
             let _permit = permit;
-            let path = source.clone();
-            let (format, header) =
-                tokio::task::spawn_blocking(move || cover_header(&path)).await??;
+            let source = source?;
+            let (source, format, header) = tokio::task::spawn_blocking(move || {
+                let mut source = source;
+                let (format, header) =
+                    inspect_header(&mut source)?.ok_or(IngestChildError::UnreadableAnswer)?;
+                source.rewind()?;
+                Ok::<_, IngestChildError>((source, format, header))
+            })
+            .await??;
             if header.size != size {
                 return Err(IngestChildError::UnreadableAnswer);
             }
@@ -171,7 +179,7 @@ impl IngestWorker {
                 .saturating_mul(planes);
             let answer = worker
                 .run(
-                    &source,
+                    source,
                     file_bytes,
                     Step::Cover(expected, boxes),
                     pixels,
@@ -183,7 +191,7 @@ impl IngestWorker {
                 if detect_media_type(&answer.leading_bytes)
                     .and_then(PictureFormat::from_file_format)
                     != Some(format)
-                    || read_picture_header(&answer.spool, format)? != Some(header)
+                    || read_picture_header(File::open(&answer.spool)?, format)? != Some(header)
                 {
                     return Err(IngestChildError::UnreadableAnswer);
                 }
@@ -198,7 +206,7 @@ impl IngestWorker {
     /// Returns no preview on a failed step. The caller still stores the original PDF.
     pub(crate) async fn first_page(
         self: &Arc<Self>,
-        source: &Path,
+        source: impl Future<Output = io::Result<File>> + Send,
         file_bytes: u64,
         admission: Arc<UploadAdmission>,
     ) -> Option<DrawnFirstPage> {
@@ -208,12 +216,12 @@ impl IngestWorker {
                 permit.expect("the ingest semaphore never closes"),
         };
         let worker = Arc::clone(self);
-        let source = source.to_owned();
+        let source = source.await;
         let stop = self.stop.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
         let answer = tokio::spawn(async move {
             let _permit = permit;
-            worker.draw(&source, file_bytes, &admission, &stop).await
+            worker.draw(source?, file_bytes, &admission, &stop).await
         })
         .await
         .map_err(IngestChildError::from)
@@ -232,24 +240,33 @@ impl IngestWorker {
 
     async fn draw(
         &self,
-        source: &Path,
+        source: File,
         file_bytes: u64,
         admission: &UploadAdmission,
         stop: &CancellationToken,
     ) -> Result<DrawnFirstPage, IngestChildError> {
+        // Measure and draw the same open file. A duplicate shares its offset.
+        let mut source = tokio::fs::File::from_std(source);
+        let input = source.try_clone().await?.into_std().await;
         let measure = self
-            .run(source, file_bytes, Step::Measure, 0, stop, read_measure)
+            .run(input, file_bytes, Step::Measure, 0, stop, read_measure)
             .await?;
         let pixels = measure.size.width.get() * measure.size.height.get();
-        self.run(source, file_bytes, Step::Draw, pixels, stop, |output| {
-            read_draw(output, admission, measure)
-        })
+        tokio::io::AsyncSeekExt::rewind(&mut source).await?;
+        self.run(
+            source.into_std().await,
+            file_bytes,
+            Step::Draw,
+            pixels,
+            stop,
+            |output| read_draw(output, admission, measure),
+        )
         .await
     }
 
     async fn run<Answer, Reading>(
         &self,
-        source: &Path,
+        input: File,
         file_bytes: u64,
         step: Step,
         pixels: u64,
@@ -267,7 +284,6 @@ impl IngestWorker {
                 admitted.map_err(|_elapsed| IngestChildError::TimedOut)?.ok_or(IngestChildError::TooLarge)?,
         };
         // Neither the file name nor selection coordinates appear in the command line.
-        let input = tokio::fs::File::open(source).await?.into_std().await;
         let (name, stdin, sending) = match step {
             Step::Measure => (MEASURE_STEP, Stdio::from(input), None),
             Step::Draw => (DRAW_STEP, Stdio::from(input), None),
@@ -275,20 +291,7 @@ impl IngestWorker {
                 let (read, mut write) = io::pipe()?;
                 let sending = tokio::task::spawn_blocking(move || {
                     // Send coordinates only after checking the exact bytes the worker will decode.
-                    let mut input = input.take(file_bytes);
-                    let mut hash = Sha256::new();
-                    let mut buffer = vec![0; COPY_BUFFER_BYTES];
-                    while input.limit() > 0 {
-                        let count = input.read(&mut buffer)?;
-                        if count == 0 {
-                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-                        }
-                        hash.update(&buffer[..count]);
-                        write.write_all(&buffer[..count])?;
-                    }
-                    if ContentHash::of_sha256(&hash.finalize()) != expected {
-                        return Err(io::Error::from(io::ErrorKind::InvalidData));
-                    }
+                    copy_checked(input, &expected, file_bytes, &mut write, || false)?;
                     serde_json::to_writer(write, &boxes).map_err(io::Error::other)
                 });
                 (COVER_STEP, Stdio::from(read), Some(sending))
@@ -361,18 +364,6 @@ fn cover_failure(error: IngestChildError) -> ArtifactError {
         .with_source(cause)
         .into(),
     }
-}
-
-fn cover_header(path: &Path) -> Result<(PictureFormat, PictureHeader), IngestChildError> {
-    let mut prefix = Vec::new();
-    std::fs::File::open(path)?
-        .take(DETECTION_PREFIX_BYTES as u64)
-        .read_to_end(&mut prefix)?;
-    let format = detect_media_type(&prefix)
-        .and_then(PictureFormat::from_file_format)
-        .ok_or(IngestChildError::UnreadableAnswer)?;
-    let header = read_picture_header(path, format)?.ok_or(IngestChildError::UnreadableAnswer)?;
-    Ok((format, header))
 }
 
 async fn stop_worker(child: &mut ChildTree) -> io::Result<()> {

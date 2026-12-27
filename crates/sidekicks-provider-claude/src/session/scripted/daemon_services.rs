@@ -38,7 +38,7 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::attachments::{
-    AttachmentReadError, AttachmentResolver, ProviderAttachment,
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -544,6 +544,14 @@ impl AttachmentResolver for ScriptedAttachments {
                 .collect())
         }
         .boxed()
+    }
+
+    fn read_inline<'a>(
+        &'a self,
+        _session_id: SessionId,
+        _file: &'a ResolvedAttachment,
+    ) -> BoxFuture<'a, Result<Vec<u8>, AttachmentReadError>> {
+        async { Err(AttachmentReadError::Failed("no stored picture".into())) }.boxed()
     }
 }
 

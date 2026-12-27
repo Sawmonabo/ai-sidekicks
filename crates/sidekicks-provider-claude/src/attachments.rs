@@ -3,7 +3,6 @@
 //! the message's words, which the agent opens itself. A picture past Claude Code's size limit is
 //! refused before it is read, in Claude Code's own words.
 
-use std::io;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -37,6 +36,10 @@ pub(crate) const CLAUDE_PICTURE_REFUSAL: PictureRefusal = PictureRefusal {
 /// size is known from the file's length. The one check staging and a run's start both make.
 pub(crate) fn refuse_claude_picture(media_type: &str, byte_length: u64) -> Option<String> {
     claude_picture_media_type(media_type)?;
+    picture_size_refusal(byte_length)
+}
+
+fn picture_size_refusal(byte_length: u64) -> Option<String> {
     let base64_size = byte_length.div_ceil(3).saturating_mul(4);
     (base64_size > CLAUDE_PICTURE_BASE64_LIMIT).then(|| {
         format!(
@@ -65,9 +68,9 @@ pub(crate) enum ClaudeAttachmentError {
     PictureUnreadable {
         /// The stored copy.
         path: PathBuf,
-        /// The system's failure.
+        /// The stored copy could not be verified or read.
         #[source]
-        failure: io::Error,
+        failure: AttachmentReadError,
     },
 }
 
@@ -82,7 +85,12 @@ pub(crate) async fn compose_claude_attachment_blocks(
     let attachments = resolve_message_attachments(resolver, session_id, artifact_ids)
         .await
         .map_err(ClaudeAttachmentError::Unbound)?;
-    let blocks = try_join_all(attachments.iter().map(compose_attachment_block)).await?;
+    let blocks = try_join_all(
+        attachments
+            .iter()
+            .map(|attachment| compose_attachment_block(resolver, *session_id, attachment)),
+    )
+    .await?;
     Ok(blocks
         .into_iter()
         .zip(&attachments)
@@ -108,6 +116,8 @@ impl ClaudeAttachmentError {
 // One attachment's block: a picture Claude Code's image block takes as that block, anything else
 // as its line of words.
 async fn compose_attachment_block(
+    resolver: &dyn AttachmentResolver,
+    session_id: SessionId,
     attachment: &ProviderAttachment,
 ) -> Result<ClaudeUserContentBlock, ClaudeAttachmentError> {
     let picture = match attachment {
@@ -122,23 +132,24 @@ async fn compose_attachment_block(
             text: compose_attachment_text(attachment),
         });
     };
-    let unreadable = |failure| ClaudeAttachmentError::PictureUnreadable {
-        path: resolved.path.clone(),
-        failure,
-    };
-    let byte_length = tokio::fs::metadata(&resolved.path)
-        .await
-        .map_err(unreadable)?
-        .len();
-    if let Some(refusal) = refuse_claude_picture(resolved.media_type.as_str(), byte_length) {
+    if let Some(refusal) = picture_size_refusal(resolved.size_bytes.get()) {
         return Err(ClaudeAttachmentError::PictureTooLarge {
             file_name: resolved.file_name.as_str().to_owned(),
             refusal,
         });
     }
-    let data = STANDARD.encode(tokio::fs::read(&resolved.path).await.map_err(unreadable)?);
+    let bytes = resolver
+        .read_inline(session_id, resolved)
+        .await
+        .map_err(|failure| ClaudeAttachmentError::PictureUnreadable {
+            path: resolved.path.clone(),
+            failure,
+        })?;
     Ok(ClaudeUserContentBlock::Image {
-        source: ClaudePictureSource::Base64 { media_type, data },
+        source: ClaudePictureSource::Base64 {
+            media_type,
+            data: STANDARD.encode(bytes),
+        },
     })
 }
 

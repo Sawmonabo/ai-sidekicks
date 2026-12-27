@@ -179,11 +179,9 @@ impl ArtifactPipeline {
         let bytes = manifest.size_bytes.get();
         // Never hold a storage key while waiting for admission or running a child.
         let page = if manifest.media_type == FileFormat::PortableDocumentFormat.media_type() {
-            let source = spool
-                .clone()
-                .unwrap_or_else(|| self.payloads.object_path_of(&hash));
+            let source = self.payloads.open_file(&hash, bytes, spool.as_deref());
             self.worker
-                .first_page(&source, bytes, Arc::clone(&self.admission))
+                .first_page(source, bytes, Arc::clone(&self.admission))
                 .await
         } else {
             None

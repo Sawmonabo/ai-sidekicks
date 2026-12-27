@@ -241,6 +241,8 @@ mod tests {
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let data = data_folder.path().to_path_buf();
         fs::write(data.join("daemon.db"), "kept").expect("the store file is written");
+        let root = sidekicks_store::data_folder::removal::RemovalRoot::open(&data)
+            .expect("the test folder opens");
         let exports = Arc::new(DataExports::new(DataExportDeps {
             hosted_account: Arc::new(|| None),
             reads: Arc::new(DatabaseReadPool::new(
@@ -249,10 +251,9 @@ mod tests {
             )),
             read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
             payloads: Arc::new(
-                PayloadStore::new(data.join("objects")).expect("the payload store opens"),
+                PayloadStore::new(root.clone(), &data).expect("the payload store opens"),
             ),
-            data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&data)
-                .expect("the test folder opens"),
+            data_folder: root.clone(),
         }));
         fs::write(
             data.join(SECRETS_PLACE_RECORD_FILE_NAME),
@@ -279,8 +280,7 @@ mod tests {
             jobs: Arc::clone(&exports.jobs),
             spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
                 .expect("spawner"),
-            data_folder: sidekicks_store::data_folder::removal::RemovalRoot::open(&data)
-                .expect("the test folder opens"),
+            data_folder: root,
             secret_items,
             providers: Arc::new(registry_of_first_provider(Arc::new(
                 MockProviderDriver::new(),

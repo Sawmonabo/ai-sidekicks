@@ -590,6 +590,19 @@ mod tests {
                 .collect();
             async move { Ok(answers) }.boxed()
         }
+
+        fn read_inline<'a>(
+            &'a self,
+            _session_id: SessionId,
+            _file: &'a ResolvedAttachment,
+        ) -> BoxFuture<'a, Result<Vec<u8>, AttachmentReadError>> {
+            async {
+                Err(AttachmentReadError::Failed(
+                    "queue summaries read only metadata".into(),
+                ))
+            }
+            .boxed()
+        }
     }
 
     /// An edit resends the files this list names, so a file dropped, repeated or moved changes the

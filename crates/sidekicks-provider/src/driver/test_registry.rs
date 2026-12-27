@@ -53,7 +53,9 @@ use crate::background_work::BackgroundWorkForms;
 use crate::command::waiting_checks::SystemInputWaitReader;
 use crate::command_search::ProviderCommandSearch;
 use crate::compaction_wait::PendingCompactionRegistry;
-use crate::driver::attachments::{AttachmentReadError, AttachmentResolver, ProviderAttachment};
+use crate::driver::attachments::{
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+};
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
@@ -169,6 +171,19 @@ impl AttachmentResolver for NothingServed {
         async {
             Err(AttachmentReadError::Failed(
                 NotServedInTest("attachment").into(),
+            ))
+        }
+        .boxed()
+    }
+
+    fn read_inline<'a>(
+        &'a self,
+        _session_id: SessionId,
+        _file: &'a ResolvedAttachment,
+    ) -> BoxFuture<'a, Result<Vec<u8>, AttachmentReadError>> {
+        async {
+            Err(AttachmentReadError::Failed(
+                NotServedInTest("inline attachment").into(),
             ))
         }
         .boxed()

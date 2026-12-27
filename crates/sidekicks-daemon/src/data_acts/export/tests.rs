@@ -62,7 +62,11 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
     seed_rows(&log, &home);
     let store_folder = tempfile::tempdir().expect("the store folder is made");
     let payloads = Arc::new(
-        PayloadStore::new(store_folder.path().join("objects")).expect("the payload store opens"),
+        PayloadStore::new(
+            RemovalRoot::open(store_folder.path()).expect("the store folder opens"),
+            store_folder.path(),
+        )
+        .expect("the payload store opens"),
     );
     let manifest_id = store_file(
         &log,
@@ -314,8 +318,11 @@ async fn a_failed_export_leaves_no_folder_and_the_same_folder_starts_again() {
         None,
     );
     let store_folder = tempfile::tempdir().expect("the store folder is made");
-    let payloads =
-        PayloadStore::new(store_folder.path().join("objects")).expect("the payload store opens");
+    let payloads = PayloadStore::new(
+        RemovalRoot::open(store_folder.path()).expect("the store folder opens"),
+        store_folder.path(),
+    )
+    .expect("the payload store opens");
     let bytes = b"the file's own bytes";
     store_file(
         &log,
@@ -423,8 +430,11 @@ async fn a_chats_export_carries_every_version_of_its_folder_once() {
         )
         .expect("the fresh chat's hold is admitted");
     let store_folder = tempfile::tempdir().expect("the store folder is made");
-    let payloads =
-        PayloadStore::new(store_folder.path().join("objects")).expect("the payload store opens");
+    let payloads = PayloadStore::new(
+        RemovalRoot::open(store_folder.path()).expect("the store folder opens"),
+        store_folder.path(),
+    )
+    .expect("the payload store opens");
     let mut version_ids = Vec::new();
     for (version_number, session_id) in [(1, &planning), (2, &fresh)] {
         let manifest_id = store_file(
@@ -496,7 +506,11 @@ fn exports_of(log: &TranscriptTestLog, store_folder: &Path) -> DataExports {
         )),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         payloads: Arc::new(
-            PayloadStore::new(store_folder.join("objects")).expect("the payload store opens"),
+            PayloadStore::new(
+                RemovalRoot::open(store_folder).expect("the store folder opens"),
+                store_folder,
+            )
+            .expect("the payload store opens"),
         ),
         data_folder: RemovalRoot::open(store_folder).expect("the test folder opens"),
     })

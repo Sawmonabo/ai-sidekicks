@@ -101,10 +101,12 @@ impl StagedAttachmentStore {
             let result = pipeline
                 .worker
                 .cover(
-                    spool.to_path_buf(),
+                    pipeline
+                        .payloads
+                        .open_file(&content_hash, size_bytes, Some(&spool)),
                     size_bytes,
                     natural_size.ok_or_else(refused)?,
-                    content_hash,
+                    content_hash.clone(),
                     cover.boxes.into_vec(),
                     Arc::clone(&pipeline.admission),
                 )
@@ -115,7 +117,13 @@ impl StagedAttachmentStore {
         } else if mime_type == "application/pdf" {
             if let Some(page) = pipeline
                 .worker
-                .first_page(&spool, size_bytes, Arc::clone(&pipeline.admission))
+                .first_page(
+                    pipeline
+                        .payloads
+                        .open_file(&content_hash, size_bytes, Some(&spool)),
+                    size_bytes,
+                    Arc::clone(&pipeline.admission),
+                )
                 .await
             {
                 page_count = SafeInt::new(u64::from(page.page_count));

@@ -26,6 +26,7 @@ use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{PublishedManifest, manifest_created_at, published_manifest_write};
 use crate::payload_store::ContentHash;
+use crate::read::PAYLOAD_MATCH;
 use crate::refusals::{ArtifactError, artifact_not_found};
 use crate::validation::{MANIFEST_FILE_NAME_SQL, attachment_metadata};
 
@@ -37,6 +38,7 @@ static PICTURE_SQL: LazyLock<String> = LazyLock::new(|| {
      JOIN artifact_manifests AS manifests ON manifests.id = staged.artifact_id
         AND manifests.session_id = staged.session_id
      JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+        AND {PAYLOAD_MATCH}
      WHERE manifests.id = ?1 AND manifests.session_id = ?2
         AND refs.pixel_width IS NOT NULL AND refs.pixel_height IS NOT NULL"
     )
@@ -99,7 +101,7 @@ impl StagedAttachmentStore {
         let covered = pipeline
             .worker
             .cover(
-                pipeline.payloads.object_path_of(&source),
+                pipeline.payloads.open_file(&source, length.get(), None),
                 length.get(),
                 size,
                 source.clone(),

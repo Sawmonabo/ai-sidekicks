@@ -66,7 +66,7 @@ use sidekicks_workspace::wsl::distribution_place;
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{ChatFolderPath, PublishedManifest, manifest_created_at};
-use crate::payload_store::ContentHash;
+use crate::payload_store::{ContentHash, PayloadStore, copy_checked};
 use crate::publish::{SPOOL_FILE_MODE, new_spool_path, remove_spool};
 use crate::refusals::ArtifactError;
 use crate::validation::{ArtifactPipeline, SpooledPayload, file_name_metadata, keep_leading_bytes};
@@ -179,9 +179,9 @@ pub struct ChatFileVersions {
 enum ResolvedClaim {
     /// The file's whole text after the call.
     Text(String),
-    /// A unified diff over the stored bytes at `base_file`.
+    /// A unified diff over the stored bytes at `base_hash`.
     Patch {
-        base_file: PathBuf,
+        base_hash: ContentHash,
         unified_diff: String,
         reconstruction_bytes: usize,
     },
@@ -380,7 +380,7 @@ impl ChatFileVersions {
             .await?
             .filter(|(_, kind)| *kind == ManagedWorkspaceWriteKind::File)
             .map(|(base_hash, _)| ResolvedClaim::Patch {
-                base_file: self.pipeline.payloads.object_path_of(&base_hash),
+                base_hash,
                 unified_diff,
                 reconstruction_bytes,
             }))
@@ -394,7 +394,8 @@ impl ChatFileVersions {
         claim: ResolvedClaim,
         is_explained: bool,
     ) -> Result<Option<PathWrite>, ArtifactError> {
-        let Some(text) = tokio::task::spawn_blocking(move || claim.text()).await?? else {
+        let payloads = Arc::clone(&self.pipeline.payloads);
+        let Some(text) = tokio::task::spawn_blocking(move || claim.text(&payloads)).await?? else {
             return Ok(None);
         };
         let guest = if let Some(distribution) = distribution_place(key.0.place.as_ref()) {
@@ -414,7 +415,7 @@ impl ChatFileVersions {
         let relative = PathBuf::from(key.1.as_str());
         let checked = tokio::task::spawn_blocking(move || {
             if let Some(copy) = guest {
-                let file = open_stored(&checked_path)?;
+                let file = open_guest_spool(&checked_path)?;
                 let version = claimed_version(text, file, is_explained, compare_only)?;
                 return Ok::<_, io::Error>((version, Some(copy)));
             }
@@ -667,18 +668,18 @@ impl FileToolWritePort for ChatFileVersions {
 impl ResolvedClaim {
     // Reconstruct before reading any working bytes. Patches outside the driver's
     // budget or without a matching UTF-8 base have no claim to check.
-    fn text(self) -> io::Result<Option<String>> {
+    fn text(self, payloads: &PayloadStore) -> io::Result<Option<String>> {
         let text = match self {
             Self::Text(text) => text,
             Self::Patch {
-                base_file,
+                base_hash,
                 unified_diff,
                 reconstruction_bytes,
             } => {
-                let mut source = open_stored(&base_file)?;
+                let source = payloads.open(&base_hash, None)?;
                 // Only a claim needs reconstruction. Outside the driver's budget the watch
                 // still streams the complete file, just as for an unreadable tool result.
-                let Ok(size) = usize::try_from(source.size()) else {
+                let Ok(size) = usize::try_from(source.metadata()?.len()) else {
                     return Ok(None);
                 };
                 // Budget the input, parsed names, growing output and encoding conversion.
@@ -689,7 +690,7 @@ impl ResolvedClaim {
                     return Ok(None);
                 }
                 let mut bytes = Vec::with_capacity(size);
-                source.read_to_end(&mut bytes)?;
+                copy_checked(source, &base_hash, size as u64, &mut bytes, || false)?;
                 let Ok(base) = String::from_utf8(bytes) else {
                     return Ok(None);
                 };
@@ -744,8 +745,8 @@ impl SpoolCopy {
     }
 }
 
-// The store or spool supplied this name. Losing its bytes is a storage error.
-fn open_stored(path: &Path) -> io::Result<ManagedFile> {
+// The spool supplied this name. Losing its bytes is a storage error.
+fn open_guest_spool(path: &Path) -> io::Result<ManagedFile> {
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     ManagedFile::open(folder, Path::new(name))?.ok_or_else(|| io::ErrorKind::NotFound.into())

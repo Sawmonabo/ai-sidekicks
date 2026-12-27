@@ -275,7 +275,7 @@ pub(crate) async fn test_purge(
         mcp_client: Arc::clone(&mcp_client),
         conversations,
         managed_workspaces,
-        data_folder: storage,
+        data_folder: storage.clone(),
         packing,
         command_windows,
         project_rules,
@@ -286,7 +286,7 @@ pub(crate) async fn test_purge(
             Arc::clone(&log.writer),
         )),
         payloads: Arc::new(
-            PayloadStore::new(home.path().join("objects")).expect("the payload store opens"),
+            PayloadStore::new(storage, home.path()).expect("the payload store opens"),
         ),
         truncation: Arc::clone(&truncation),
         recovery,

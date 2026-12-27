@@ -5,9 +5,6 @@
 //! group; a read with no version answers the newest. A plan or any artifact no chat wrote is
 //! version 1 of 1.
 
-use std::fs::File;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::path::Path;
 use std::sync::LazyLock;
 
 use bytes::Bytes as ByteBuffer;
@@ -51,36 +48,39 @@ const VERSION_COUNT_SQL: &str = "SELECT MAX(version_number)
 const PDF_PREVIEW_SQL: &str = "SELECT id, page_count
   FROM artifact_manifests WHERE first_page_of = @artifactId";
 
+/// A reference must name the bytes selected by its manifest, including their length.
+pub(crate) const PAYLOAD_MATCH: &str =
+    "refs.storage_path = manifests.content_hash AND refs.size_bytes = manifests.size_bytes";
+
 // Steps open the original version directly. A generated page is only for the quick look.
-const STEP_ATTACHMENT_SQL: &str =
-    "SELECT manifests.content_hash, manifests.size_bytes, refs.media_type
+static STEP_ATTACHMENT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT manifests.content_hash, manifests.size_bytes, refs.media_type
   FROM artifact_manifests AS manifests
-  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id AND {PAYLOAD_MATCH}
   WHERE manifests.id = @artifactId AND manifests.session_id = @sessionId
-    AND manifests.first_page_of IS NULL";
+    AND manifests.first_page_of IS NULL"
+    )
+});
 
-// One version of a path's group, with its payload reference and the chat that recorded it.
 static VERSION_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {MANIFEST_COLUMNS}, refs.storage_path, refs.pixel_width, refs.pixel_height,
-       manifests.session_id
-  FROM artifact_manifests AS manifests
-  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
-  WHERE manifests.repo_mount_id = @repoMountId AND manifests.workspace_path = @workspacePath
-    AND manifests.version_number = @versionNumber"
+    version_sql(
+        "manifests.repo_mount_id = @repoMountId AND manifests.workspace_path = @workspacePath
+    AND manifests.version_number = @versionNumber",
     )
 });
 
-// One artifact no chat wrote, with its payload reference and its session.
-static ARTIFACT_SQL: LazyLock<String> = LazyLock::new(|| {
+static ARTIFACT_SQL: LazyLock<String> = LazyLock::new(|| version_sql("manifests.id = @artifactId"));
+
+fn version_sql(predicate: &str) -> String {
     format!(
         "SELECT {MANIFEST_COLUMNS}, refs.storage_path, refs.pixel_width, refs.pixel_height,
        manifests.session_id
   FROM artifact_manifests AS manifests
-  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
-  WHERE manifests.id = @artifactId"
+  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id AND {PAYLOAD_MATCH}
+  WHERE {predicate}"
     )
-});
+}
 
 /// The version a read lands on, as its rows hold it.
 struct StoredVersion {
@@ -111,7 +111,6 @@ pub async fn read_artifact(
             Ok::<_, ArtifactError>(stored)
         })
         .await?;
-    let payload_path = payloads.object_path_of(&stored.content_hash);
     let size = stored.manifest.size.get();
     let window = match request.payload_selection {
         ArtifactPayloadSelection::None {} => None,
@@ -143,10 +142,10 @@ pub async fn read_artifact(
             payload_handle,
             payload: None,
         }),
-        Some((start, length)) => {
-            let bytes =
-                tokio::task::spawn_blocking(move || read_window(&payload_path, start, length))
-                    .await??;
+        Some(window) => {
+            let bytes = payloads
+                .read_bytes(&stored.content_hash, size, Some(window))
+                .await?;
             ArtifactReadResponse::Inline(ArtifactReadInline {
                 manifest: stored.manifest,
                 workspace_path: stored.workspace_path,
@@ -173,7 +172,7 @@ pub(crate) async fn read_step_attachment(
     reads
         .read(ReadLength::Short, move |connection| {
             connection
-                .prepare_cached(STEP_ATTACHMENT_SQL)?
+                .prepare_cached(&STEP_ATTACHMENT_SQL)?
                 .query_row(
                     named_params! {
                         "@artifactId": artifact_id.text().as_str(),
@@ -337,14 +336,4 @@ fn optional_safe_int(
         None => Ok(None),
         Some(_) => safe_int_column(row, index).map(Some),
     }
-}
-
-// `length` bytes of the payload at `path` from `start`, or up to its end.
-fn read_window(path: &Path, start: u64, length: usize) -> io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity(length);
-    file.take(u64::try_from(length).expect("a window fits a u64"))
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
 }

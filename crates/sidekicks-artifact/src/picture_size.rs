@@ -55,7 +55,14 @@ pub fn picture_name(name: &str) -> bool {
 
 /// Inspect a checked byte source without publishing it. Returns no size for
 /// unsupported or damaged headers. The caller owns the blocking disk read.
-pub fn inspect_picture(mut file: impl Read + Seek) -> io::Result<Option<ArtifactPictureSize>> {
+pub fn inspect_picture(file: impl Read + Seek) -> io::Result<Option<ArtifactPictureSize>> {
+    Ok(inspect_header(file)?.map(|(_, header)| header.size))
+}
+
+/// Identify a checked picture and its header together. Fail on a read or seek error.
+pub(crate) fn inspect_header(
+    mut file: impl Read + Seek,
+) -> io::Result<Option<(PictureFormat, PictureHeader)>> {
     let mut prefix = Vec::new();
     file.by_ref()
         .take(crate::detection::DETECTION_PREFIX_BYTES as u64)
@@ -66,7 +73,7 @@ pub fn inspect_picture(mut file: impl Read + Seek) -> io::Result<Option<Artifact
         return Ok(None);
     };
     file.rewind()?;
-    Ok(header(file, format)?.map(|picture| picture.size))
+    Ok(read_picture_header(file, format)?.map(|picture| (format, picture)))
 }
 
 /// A picture format whose header the size read takes.
@@ -106,18 +113,14 @@ pub(crate) fn read_picture_size(
     path: &Path,
     format: PictureFormat,
 ) -> io::Result<Option<ArtifactPictureSize>> {
-    Ok(read_picture_header(path, format)?.map(|header| header.size))
+    Ok(read_picture_header(File::open(path)?, format)?.map(|header| header.size))
 }
 
 /// Reads the header once, including the animation data needed by the cover worker.
 pub(crate) fn read_picture_header(
-    path: &Path,
+    file: impl Read + Seek,
     format: PictureFormat,
 ) -> io::Result<Option<PictureHeader>> {
-    header(File::open(path)?, format)
-}
-
-fn header(file: impl Read + Seek, format: PictureFormat) -> io::Result<Option<PictureHeader>> {
     let size = match format {
         PictureFormat::Png => read_png_size(read_prefix(file)?),
         PictureFormat::Gif => read_gif_size(read_prefix(file)?),

@@ -26,7 +26,7 @@ use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::attachments::{
-    AttachmentReadError, AttachmentResolver, ProviderAttachment,
+    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
@@ -798,6 +798,14 @@ impl AttachmentResolver for NoAttachments {
             })
             .collect();
         async move { Ok(deleted) }.boxed()
+    }
+
+    fn read_inline<'a>(
+        &'a self,
+        _session_id: SessionId,
+        _file: &'a ResolvedAttachment,
+    ) -> BoxFuture<'a, Result<Vec<u8>, AttachmentReadError>> {
+        async { Err(AttachmentReadError::Failed("no stored picture".into())) }.boxed()
     }
 }
 
