@@ -9,7 +9,7 @@ use sidekicks_contracts::mcp::server::policy::McpProviderPolicyKind;
 use sidekicks_contracts::mcp::server::requests::{
     McpConfigFile, McpServerListRequest, McpServerListResponse,
 };
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
+use sidekicks_contracts::mcp::server::{McpServerBindingId, McpServerBindingRef, McpServerStatus};
 use sidekicks_contracts::place::WslPlace;
 
 use super::CommandClient;
@@ -17,12 +17,16 @@ use crate::commands::one_line;
 
 /// List the provider readings. Propagate service and encoding failures.
 pub(super) async fn list(client: &CommandClient<'_>, refresh: bool) -> anyhow::Result<String> {
-    let result = client
+    let result = read(client, refresh).await?;
+    client.render(&result, |reply| Ok(inventory(reply)))
+}
+
+async fn read(client: &CommandClient<'_>, refresh: bool) -> anyhow::Result<McpServerListResponse> {
+    client
         .call::<McpServerList>(&McpServerListRequest {
             refresh: refresh.then_some(true),
         })
-        .await?;
-    client.render(&result, |reply| Ok(inventory(reply)))
+        .await
 }
 
 fn inventory(reply: &McpServerListResponse) -> String {
@@ -81,54 +85,67 @@ fn inventory(reply: &McpServerListResponse) -> String {
     lines.join("\n")
 }
 
+// Both response shapes have six scope arms. Only the store's version
+// guarantees a switch reading.
+macro_rules! reading {
+    ($entry:expr, $($field:ident),+) => {
+        match $entry {
+            McpServerInventoryEntry::Answered(row) =>
+                reading!(@row row, Answered, Some, $($field),+),
+            McpServerInventoryEntry::StoreUnavailable(row) =>
+                reading!(@row row, Unavailable, std::convert::identity, $($field),+),
+        }
+    };
+    (@row $row:ident, $kind:ident, $switch:path, $($field:ident),+) => {
+        match $row {
+            $kind::User { $($field,)+ enabled, .. }
+            | $kind::Project { $($field,)+ enabled, .. }
+            | $kind::Local { $($field,)+ enabled, .. }
+            | $kind::Plugin { $($field,)+ enabled, .. }
+            | $kind::Connector { $($field,)+ enabled, .. }
+            | $kind::Managed { $($field,)+ enabled, .. } =>
+                ($switch(*enabled), $($field),+),
+        }
+    };
+}
+
+/// Resolve an opaque list ID to its full address. Propagate the service's read failure.
+pub(super) async fn lookup(
+    client: &CommandClient<'_>,
+    selected: &McpServerBindingId,
+) -> anyhow::Result<Option<McpServerBindingRef>> {
+    let inventory = read(client, false).await?;
+    Ok(inventory.servers.iter().find_map(|entry| {
+        let (_, id) = reading!(entry, server_binding_id);
+        (id == selected).then(|| address(entry))
+    }))
+}
+
+fn address(entry: &McpServerInventoryEntry) -> McpServerBindingRef {
+    match entry {
+        McpServerInventoryEntry::Answered(row) => row.binding(),
+        McpServerInventoryEntry::StoreUnavailable(row) => row.binding(),
+    }
+}
+
 /// Show only the binding and the service's verdicts. Never infer a disabled
 /// switch or an empty tool list from an unavailable store.
 pub(super) fn server(entry: &McpServerInventoryEntry) -> String {
-    // Both response shapes have six scope arms. Only the store's version
-    // guarantees a switch reading.
-    macro_rules! reading {
-        ($row:ident, $kind:ident, $switch:path, $($field:ident),+) => {
-            match $row {
-                $kind::User { $($field,)+ enabled, .. }
-                | $kind::Project { $($field,)+ enabled, .. }
-                | $kind::Local { $($field,)+ enabled, .. }
-                | $kind::Plugin { $($field,)+ enabled, .. }
-                | $kind::Connector { $($field,)+ enabled, .. }
-                | $kind::Managed { $($field,)+ enabled, .. } =>
-                    ($row.binding(), $switch(*enabled), $($field),+),
-            }
-        };
-    }
-    let (address, enabled, status, failure_reason, kept_out_by, disabled_in, superseded_in) =
-        match entry {
-            McpServerInventoryEntry::Answered(row) => reading!(
-                row,
-                Answered,
-                Some,
-                status,
-                failure_reason,
-                kept_out_by,
-                disabled_in,
-                superseded_in
-            ),
-            McpServerInventoryEntry::StoreUnavailable(row) => reading!(
-                row,
-                Unavailable,
-                std::convert::identity,
-                status,
-                failure_reason,
-                kept_out_by,
-                disabled_in,
-                superseded_in
-            ),
-        };
+    let (enabled, status, failure_reason, kept_out_by, disabled_in, superseded_in) = reading!(
+        entry,
+        status,
+        failure_reason,
+        kept_out_by,
+        disabled_in,
+        superseded_in
+    );
     let switch = match enabled {
         Some(true) => "on",
         Some(false) => "off",
         None => "switch unknown",
     };
     let mut parts = vec![
-        binding(&address),
+        binding(&address(entry)),
         switch.to_owned(),
         status_text(*status).to_owned(),
     ];

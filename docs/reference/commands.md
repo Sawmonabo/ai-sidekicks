@@ -34,6 +34,7 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks workflow list` · `show` · `export` · `import` | Lists, shows, exports and imports workflow definitions, the same operations as the builder. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
 | `sidekicks workflow start` · `status` · `cancel` · `resume` | Starts a workflow run, reads it, cancels it or resumes it. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
 | `sidekicks mcp list [--refresh]` · `watch` | [Lists MCP servers](#mcp-servers) or follows live changes. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
+| `sidekicks mcp login <server-binding-id>` | Prints a private [sign-in link](#mcp-servers) and waits for confirmation. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
 | `sidekicks mcp add <file>` · `remove <file>` · `override <file>` | Adds, updates or removes a server, switches it on or off, or changes tool settings from a [JSON request](#mcp-servers). | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
 | `sidekicks provider account list` · `register` · `correct` · `remove` · `switch` · `probe` | Lists, registers, corrects and removes Claude Code and Codex accounts; `switch` makes one the provider's current account; `probe` checks one. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks provider account login` · `code` · `cancel` | Starts an account's sign-in, hands in the sign-in page's code, or cancels a sign-in under way. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
@@ -61,8 +62,16 @@ Run `sidekicks mcp list` for the service's latest readings or add `--refresh` to
 Check any sources it could not read. Use `--json` for the complete response, including
 the binding fields, tool names and settings. Start `sidekicks mcp watch` to follow changes
 as they happen. It writes one notice per line with `--json`. Press Ctrl-C to stop. If the
-connection drops, start the watch again and read the list to catch up. To sign in,
-open MCP servers in Settings.
+connection drops, start the watch again and read the list to catch up.
+
+To sign in, copy the server's `serverBindingId` from `sidekicks mcp list --json` and run
+`sidekicks mcp login <server-binding-id>`. Open the link it prints and keep it private.
+The command writes the link once to standard output, then waits for the service to confirm
+the result. With `--json`, the link (`authorizationUrl`) and result appear on separate lines.
+A confirmed result has an `outcome` of `success` or `failure`. A missing entry gives
+`"reason": "notListed"`. If the service returns a saved acknowledgment without a link or
+a completion, the command reports `"reason": "unconfirmed"`.
+Ctrl-C stops waiting. Running the command again starts a new sign-in.
 
 For a change, supply a private JSON file or use `-` with piped input. Keep credentials out
 of command arguments. Use the [request fields](../architecture/contracts/mcp-governance-payloads.md)

@@ -8,6 +8,7 @@ use clap::{Args, Subcommand};
 use sidekicks_contracts::mcp::governance::{
     McpServerEnabledUpdate, McpServerUpsert, McpToolOverrideClear, McpToolOverrideUpdate,
 };
+use sidekicks_contracts::mcp::server::McpServerBindingId;
 use sidekicks_platforms::wsl::GuestCli;
 
 use super::CommandClient;
@@ -17,13 +18,14 @@ use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 
 mod list;
+mod login;
 mod mutation;
 mod watch;
 
 /// Manage the background service's MCP inventory.
 #[derive(Debug, Args)]
 pub(crate) struct McpArgs {
-    /// Write the service result as JSON. Watch writes one object per line.
+    /// Write the service result as JSON. Login and watch write one object per line.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -63,6 +65,12 @@ enum McpCommand {
         #[arg(long)]
         server: bool,
     },
+    /// Print a private sign-in link once. Open it and wait for the service to confirm.
+    Login {
+        /// Copy `serverBindingId` from `sidekicks mcp list --json`.
+        #[arg(value_parser = binding_id)]
+        server_binding_id: McpServerBindingId,
+    },
     /// Follow changes as they happen. Press Ctrl-C to stop.
     Watch,
 }
@@ -96,7 +104,7 @@ pub(crate) fn run_mcp_command<Output: Write, ErrorOutput: Write>(
                     let Some(result) =
                         mutation::remove(&client, file, confirmation, prompt).await?
                     else {
-                        return Ok(());
+                        return Ok(ExitCode::Success);
                     };
                     result
                 }
@@ -116,12 +124,23 @@ pub(crate) fn run_mcp_command<Output: Write, ErrorOutput: Write>(
                     mutation::apply::<McpToolOverrideUpdate>(&client, file, mutation::tool_result)
                         .await?
                 }
-                McpCommand::Watch => return watch::watch(&client, output).await,
+                McpCommand::Login { server_binding_id } => {
+                    return login::login(&client, server_binding_id, output).await;
+                }
+                McpCommand::Watch => {
+                    watch::watch(&client, output).await?;
+                    return Ok(ExitCode::Success);
+                }
             };
-            write_line(output, &result)
+            write_line(output, &result)?;
+            Ok(ExitCode::Success)
         },
-    )?;
-    Ok(ExitCode::Success)
+    )
+}
+
+fn binding_id(value: &str) -> Result<McpServerBindingId, &'static str> {
+    McpServerBindingId::new(value.to_owned())
+        .ok_or("Use a serverBindingId from sidekicks mcp list --json")
 }
 
 fn write_line(output: &mut impl Write, result: &str) -> anyhow::Result<()> {
