@@ -42,12 +42,13 @@ export interface ScrollGeometry {
 /**
  * Whether two samples report the same box at the same offset.
  *
- * Compared within the geometry epsilon over the three sampled numbers only; `inputAt` and the
- * cause are provenance, and the derived facts follow from the three. A publisher uses this to
+ * A text-size change can move the tail band without moving the box. Compare that state and
+ * the three numbers within the geometry epsilon. `inputAt` and the cause are provenance. A publisher uses this to
  * skip waking subscribers, each of which re-renders when woken.
  */
 export function sameSampledGeometry(left: ScrollGeometry, right: ScrollGeometry): boolean {
   return (
+    left.isAtTail === right.isAtTail &&
     Math.abs(left.scrollTop - right.scrollTop) < SCROLL_GEOMETRY_EPSILON_PX &&
     Math.abs(left.viewportHeight - right.viewportHeight) < SCROLL_GEOMETRY_EPSILON_PX &&
     Math.abs(left.contentHeight - right.contentHeight) < SCROLL_GEOMETRY_EPSILON_PX

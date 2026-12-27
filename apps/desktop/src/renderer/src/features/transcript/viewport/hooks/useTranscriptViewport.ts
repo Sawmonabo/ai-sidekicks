@@ -473,6 +473,7 @@ export function useTranscriptViewport(
     noteShown: useCallback(
       (isShown: boolean) => {
         controller.logFocus.noteShown(isShown);
+        controller.landing.noteShown(isShown);
       },
       [controller],
     ),

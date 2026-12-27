@@ -136,7 +136,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .meridian-child-runs__row[data-state="waitingForApproval"] {
-    animation: meridian-child-approval 900ms var(--meridian-ease-settle);
+    animation: meridian-child-approval var(--meridian-motion-flash) var(--meridian-ease-settle);
   }
 }
 

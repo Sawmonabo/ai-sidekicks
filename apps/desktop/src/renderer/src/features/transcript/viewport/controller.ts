@@ -155,7 +155,10 @@ export class ViewportController {
   #disposed = false;
 
   public constructor(options: ViewportControllerOptions) {
-    this.scroll = new ScrollController({ clock: options.clock });
+    this.scroll = new ScrollController({
+      clock: options.clock,
+      tailTolerancePx: () => this.measurements.tailBandPx,
+    });
     this.historyLine = new ViewportHistoryLine({
       scroll: this.scroll,
       publish: () => {
@@ -336,6 +339,7 @@ export class ViewportController {
         if (this.landing.isPending) {
           return;
         }
+        if (geometry.inputAt !== undefined) this.landing.clearFlash();
         this.anchor.observeGeometry(geometry);
         if (this.anchor.state.mode === "following" && !geometry.isAtTail) {
           this.#tailFollow.queueTailLanding();
@@ -421,6 +425,7 @@ export class ViewportController {
 
   /** Let go of the scroll container, for an unmount or a container about to be replaced. */
   public detach(): void {
+    this.landing.clearFlash();
     this.scroll.detach();
     this.virtualizerOptions.bindScrollContainer(undefined);
     this.selection.detach();
@@ -554,6 +559,7 @@ export class ViewportController {
    */
   public observeDisplaySettings(devicePixelRatio: number, rootFontSizePx: number): void {
     if (this.measurements.setDisplaySettings({ devicePixelRatio, rootFontSizePx })) {
+      if (this.#scrollContainer) this.scroll.requestOverflowMeasurement();
       this.#virtualizer?.measure();
       this.#publication.publish();
     }
@@ -591,6 +597,7 @@ export class ViewportController {
    * page read in place of the log first where the log does not reach it.
    */
   public jumpToTail(): void {
+    this.landing.clearFlash();
     this.#edgeJump.jump("tail");
   }
 

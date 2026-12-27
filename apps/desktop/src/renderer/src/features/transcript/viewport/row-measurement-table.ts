@@ -16,6 +16,7 @@
 //   - Duplicate keys: its caches are keyed by item key, so two rows sharing one would displace
 //     each other; a distinct virtual key per row keeps every row and counts the defect.
 
+import { TRANSCRIPT_ROW_GAP_REM } from "#renderer/styles/palette.js";
 import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import {
@@ -164,6 +165,11 @@ export class RowMeasurementTable {
     }
     this.publishEstimates();
     return true;
+  }
+
+  /** Two reading lines, each twice the transcript's half-line gap. */
+  public get tailBandPx(): number {
+    return 4 * TRANSCRIPT_ROW_GAP_REM * this.#rootFontSizePx();
   }
 
   /** The width rows are laid out at, in pixels, as a row last declared it; `undefined` before. */

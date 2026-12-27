@@ -28,7 +28,6 @@ import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type ScrollCaller } from "#renderer/lib/scroll/callers.js";
 import { type GlideMotion } from "#renderer/lib/scroll/eased-glide.js";
-import { SCROLL_TAIL_TOLERANCE_PX } from "#renderer/lib/scroll/geometry/publisher.js";
 import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
 import { widenRangeByPixels } from "#renderer/lib/scroll/item-band.js";
 import { MOTION_DURATIONS_MS, settleEasingAt } from "#renderer/styles/motion.js";
@@ -101,14 +100,6 @@ export class VirtualizerOptions {
   #drawnRowKeys: ReadonlySet<string> = new Set();
   /** The row the library last measured, whose size change its next adjustment answers. */
   #measuredIndex: number | undefined;
-
-  /**
-   * How near its end, in pixels, the library counts the reader as at it: the reading anchor's
-   * tail band, so a reader the anchor calls following is one the library follows on an append
-   * and as rows measure.
-   */
-  public readonly scrollEndThreshold: number =
-    SCROLL_TAIL_TOLERANCE_PX + SCROLL_GEOMETRY_EPSILON_PX;
 
   /** The scroll container the library and the chokepoint both address. */
   public readonly getScrollElement = (): HTMLElement | null => this.#scrollContainer ?? null;
@@ -216,6 +207,15 @@ export class VirtualizerOptions {
     this.#landingTargetPx = options.landingTargetPx;
     this.#drawnBandScreenHeights = options.drawnBandScreenHeights;
     this.#rowReach = options.rowReach;
+  }
+
+  /**
+   * How near its end, in pixels, the library counts the reader as at it: the reading anchor's
+   * tail band, so a reader the anchor calls following is one the library follows on an append
+   * and as rows measure.
+   */
+  public get scrollEndThreshold(): number {
+    return this.#measurements.tailBandPx + SCROLL_GEOMETRY_EPSILON_PX;
   }
 
   /**

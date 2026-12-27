@@ -8,7 +8,6 @@
 
 import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type ScrollCaller } from "#renderer/lib/scroll/callers.js";
-import { SCROLL_TAIL_TOLERANCE_PX } from "#renderer/lib/scroll/geometry/publisher.js";
 import { type ReadingAnchor, type ReadingMode } from "./reading-anchor.js";
 import { type RowMeasurementTable } from "./row-measurement-table.js";
 import { type TranscriptRowVirtualizer, type VirtualizerOptions } from "./virtualizer-options.js";
@@ -147,7 +146,7 @@ export class ViewportTailFollow {
       return undefined;
     }
     const tailPx = this.#scroll.maximumScrollTop();
-    return tailPx !== undefined && geometry.scrollTop < tailPx - SCROLL_TAIL_TOLERANCE_PX
+    return tailPx !== undefined && geometry.scrollTop < tailPx - this.#measurements.tailBandPx
       ? tailPx
       : undefined;
   }

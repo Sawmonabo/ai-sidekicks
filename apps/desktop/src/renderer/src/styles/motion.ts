@@ -20,11 +20,12 @@ type MotionDurationToken =
   | "motion-settle"
   | "motion-thread"
   | "motion-step"
+  | "motion-flash"
   | "motion-breath";
 
 /**
  * Motion durations, in milliseconds: 120-180 ms for chrome, 240 ms for a settings page settling
- * in, 750 ms for one round of the working indicator's three stepped bars, and 1200 ms for one half
+ * in, 750 ms for one round of the working indicator's three stepped bars, 900 ms for a landing or approval flash, and 1200 ms for one half
  * of the breath a running thing's mark takes, slow enough to read as alive rather than as an alarm.
  * Here rather than in `palette.ts`, which answers "what color is this?".
  */
@@ -33,6 +34,7 @@ export const MOTION_DURATIONS_MS: Readonly<Record<MotionDurationToken, number>> 
   "motion-settle": 180,
   "motion-thread": 240,
   "motion-step": 750,
+  "motion-flash": 900,
   "motion-breath": 1200,
 };
 

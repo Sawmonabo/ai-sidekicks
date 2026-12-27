@@ -11,6 +11,7 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { type ScrollCaller } from "#renderer/lib/scroll/callers.js";
+import { MOTION_DURATIONS_MS } from "#renderer/styles/motion.js";
 import { TRANSCRIPT_DRAWN_BAND_SCREEN_HEIGHTS } from "./caps.js";
 import { type ReadingAnchor } from "./reading-anchor.js";
 import { type ViewportRowReach } from "./row-reach.js";
@@ -131,6 +132,9 @@ export class ViewportLanding {
   #restoredRowKey: string | undefined;
   /** Whether following ended for a linked message still being read back. */
   #isReadingBackToMessage = false;
+  #isShown = true;
+  #pendingFlash: string | undefined;
+  #cancelFlash: (() => void) | undefined;
   #disposed = false;
 
   public constructor(options: ViewportLandingOptions) {
@@ -277,7 +281,9 @@ export class ViewportLanding {
   public commitPendingLanding(): void {
     const landing = this.#pendingLanding;
     const virtualizer = this.#virtualizer();
-    if (this.#disposed || landing === undefined || virtualizer === undefined) {
+    if (this.#disposed || !virtualizer) return;
+    if (!landing) {
+      this.#flashVisibleRow();
       return;
     }
     const index = this.#indexOfRowKey(landing.rowKey);
@@ -285,16 +291,34 @@ export class ViewportLanding {
       return;
     }
     this.#pendingLanding = undefined;
+    this.clearFlash();
     this.#virtualizerOptions.scrollFor(landing.caller, () => {
       virtualizer.scrollToIndex(index, { align: alignmentOf(landing.caller) });
     });
-    if (landing.caller === "message-anchor" && landing.rowKey !== this.#restoredRowKey) {
-      this.#focusLog();
+    const link = landing.caller === "message-anchor" && landing.rowKey !== this.#restoredRowKey;
+    if (link) this.#focusLog();
+    if (link || landing.caller === "find-match") {
+      this.#pendingFlash = landing.rowKey;
+      this.#flashVisibleRow();
     }
+  }
+
+  /** A hidden landing owes its mark until the log becomes visible. */
+  public noteShown(shown: boolean): void {
+    this.#isShown = shown;
+    if (shown) this.#flashVisibleRow();
+    else this.#cancelFlash?.();
+  }
+
+  /** The reader moved on, or the container went away. */
+  public clearFlash(): void {
+    this.#pendingFlash = undefined;
+    this.#cancelFlash?.();
   }
 
   /** Terminal: no landing commits or waits after it. */
   public dispose(): void {
+    this.clearFlash();
     this.#disposed = true;
     this.#stopWaiting();
   }
@@ -376,6 +400,49 @@ export class ViewportLanding {
         (screenRowKey) => this.#isRowPrepared(screenRowKey) && !this.#holdsRowAfter(screenRowKey),
       )
     );
+  }
+
+  // A jump can commit before its virtual row mounts. Its next commit supplies
+  // the measured element. Size the tint to the visible slice, even on a huge reply.
+  #flashVisibleRow(): void {
+    const key = this.#pendingFlash;
+    if (!this.#isShown || !key) return;
+    const virtualizer = this.#virtualizer();
+    if (!virtualizer) return;
+    const index = this.#indexOfRowKey(key);
+    if (index === undefined) {
+      this.#pendingFlash = undefined;
+      return;
+    }
+    const item = virtualizer.measurementsCache[index];
+    const offset = virtualizer.scrollOffset;
+    if (!item || offset === null) return;
+    const element = virtualizer.elementsCache.get(item.key);
+    if (!element) return;
+    const top = Math.max(0, offset - item.start);
+    const bottom = Math.max(0, item.end - offset - this.#viewportHeightPx());
+    if (top + bottom >= item.size) return;
+    this.#pendingFlash = undefined;
+    // This landing mark fades even under reduced motion. No row moves.
+    if (typeof element.animate !== "function") return;
+    element.style.setProperty("--meridian-landing-inset", `${String(top)}px ${String(bottom)}px`);
+    const flash = element.animate([{ opacity: 1 }, { opacity: 0 }], {
+      pseudoElement: "::after",
+      duration: MOTION_DURATIONS_MS["motion-flash"],
+      easing: "ease-out",
+    });
+    const cancel = (): void => {
+      flash.cancel();
+      release();
+    };
+    const release = (): void => {
+      if (this.#cancelFlash === cancel) {
+        this.#cancelFlash = undefined;
+        element.style.removeProperty("--meridian-landing-inset");
+      }
+    };
+    this.#cancelFlash = cancel;
+    void flash.finished.then(release, release);
   }
 
   #stopWaiting(): void {

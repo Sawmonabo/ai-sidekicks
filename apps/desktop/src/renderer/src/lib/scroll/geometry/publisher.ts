@@ -13,7 +13,7 @@ import {
 } from "./sample.js";
 
 /**
- * Tolerance, in pixels, within which the viewport counts as sitting at the tail.
+ * Default tolerance in pixels for scroll surfaces without a text measure.
  *
  * An exact test flickers between following and reading on every frame of a stream, because of
  * sub-pixel scroll positions and fractional row heights. One line's leading is the smallest band
@@ -40,7 +40,7 @@ export interface ScrollGeometryPublisherOptions {
    * Explicitly `| undefined` so the controller can forward its own optional under
    * `exactOptionalPropertyTypes`.
    */
-  readonly tailTolerancePx?: number | undefined;
+  readonly tailTolerancePx?: (() => number) | undefined;
 }
 
 /**
@@ -48,7 +48,7 @@ export interface ScrollGeometryPublisherOptions {
  * One per scroll controller.
  */
 export class ScrollGeometryPublisher {
-  readonly #tailTolerancePx: number;
+  readonly #tailTolerancePx: () => number;
   readonly #emitter = new Emitter<ScrollGeometry>("scroll geometry");
 
   #lastGeometry: ScrollGeometry | undefined;
@@ -56,7 +56,7 @@ export class ScrollGeometryPublisher {
   #lastEmittedGeometry: ScrollGeometry | undefined;
 
   public constructor(options: ScrollGeometryPublisherOptions) {
-    this.#tailTolerancePx = options.tailTolerancePx ?? SCROLL_TAIL_TOLERANCE_PX;
+    this.#tailTolerancePx = options.tailTolerancePx ?? (() => SCROLL_TAIL_TOLERANCE_PX);
   }
 
   /** The last published sample, or `undefined` before the first publication. */
@@ -86,7 +86,7 @@ export class ScrollGeometryPublisher {
 
   /**
    * Derive a sample from one reading, record it, and emit it if it says anything new.
-   * A sample equal to the held one (three numbers within the epsilon; `inputAt` and cause
+   * A sample equal to the held one (same tail state and three numbers within the epsilon; `inputAt` and cause
    * are provenance) must not wake the anchor and the virtualizer observers. Returns the
    * sample either way.
    */
@@ -104,7 +104,7 @@ export class ScrollGeometryPublisher {
       viewportHeight: reading.viewportHeight,
       contentHeight: reading.contentHeight,
       distanceFromTailPx,
-      isAtTail: distanceFromTailPx <= this.#tailTolerancePx + SCROLL_GEOMETRY_EPSILON_PX,
+      isAtTail: distanceFromTailPx <= this.#tailTolerancePx() + SCROLL_GEOMETRY_EPSILON_PX,
       inputAt,
       cause,
     };

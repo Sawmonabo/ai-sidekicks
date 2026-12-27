@@ -46,7 +46,7 @@ export type OverflowMeasurementSink = (geometry: ScrollGeometry) => void;
 export interface ScrollControllerOptions {
   readonly clock: Clock;
   /** Within this many pixels of the bottom counts as the tail. */
-  readonly tailTolerancePx?: number;
+  readonly tailTolerancePx?: () => number;
 }
 
 /** Drives one scroll container; every programmatic write to it goes through here. */

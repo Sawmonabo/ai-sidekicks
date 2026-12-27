@@ -24,7 +24,13 @@
  * its open command list scrolls in what is left.
  */
 .meridian-session-screen__conversation {
-  --meridian-conversation-gap: var(--meridian-space-4);
+  /* Release the outer space before shortening a line. The composer and the log
+     resolve this measure against the same track. */
+  --meridian-conversation-gap: clamp(
+    var(--meridian-space-2),
+    (100% - var(--meridian-transcript-width)) / 2,
+    var(--meridian-space-4)
+  );
   --meridian-conversation-width: min(
     var(--meridian-transcript-width),
     100% - 2 * var(--meridian-conversation-gap)
@@ -72,7 +78,7 @@
   inline-size: var(--meridian-conversation-width);
   min-inline-size: 0;
   min-block-size: 0;
-  margin-block: var(--meridian-space-2) var(--meridian-conversation-gap);
+  margin-block: var(--meridian-space-2) var(--meridian-space-4);
   background: color-mix(
     in oklab,
     var(--meridian-surface-raised) var(--meridian-glass),
