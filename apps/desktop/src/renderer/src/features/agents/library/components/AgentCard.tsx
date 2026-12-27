@@ -14,7 +14,11 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { definitionSelection } from "../../definitions/selection.js";
 import { DeleteQuestion } from "../../components/DeleteQuestion.js";
-import { definitionPath, explicitModelOf } from "../view.js";
+import {
+  explicitModelOf,
+  nativeProviderOf,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
+import { definitionPath } from "../view.js";
 
 /** The editor opens from the entire card, except the actions and export checkbox. */
 export function AgentCard(props: {
@@ -137,7 +141,7 @@ export function AgentCard(props: {
               {label}
               {binding.providerName === undefined
                 ? null
-                : " · " + (explicitModelOf(entry, binding) ?? "Default")}
+                : " · " + (explicitModelOf(binding, nativeProviderOf(entry)) ?? "Default")}
               {binding.providerName !== undefined && binding.largerWindow !== undefined
                 ? " · " + formatCompactCount(binding.largerWindow)
                 : null}

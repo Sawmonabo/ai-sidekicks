@@ -4,6 +4,11 @@
 // a different answer from an empty one. A model lists its own supported speed levels.
 
 import {
+  INHERIT_MODEL,
+  type AgentListedProviderBinding,
+  type AgentDefinitionListEntry,
+} from "@ai-sidekicks/contracts/agent/definition";
+import {
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   PROVIDER_ACCOUNT_NOT_REGISTERED_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
@@ -62,17 +67,44 @@ export function modelsFor(
   );
 }
 
-/** A larger window with its own id stays selected when its token figure arrives after the pick. */
+/** The provider that can supply a model omitted from its own role file. */
+export function nativeProviderOf(
+  entry: AgentDefinitionListEntry | undefined,
+): ProviderId | undefined {
+  return entry?.nativeProvider ?? entry?.originProvider;
+}
+
+/** Only the source provider can supply a model omitted from a native role or its copy.
+ * Null means Default. A missing binding stays undefined and selects nothing. */
+export function explicitModelOf(
+  binding: AgentListedProviderBinding | undefined,
+  nativeProvider: ProviderId | undefined,
+): string | null | undefined {
+  return nativeProvider !== undefined &&
+    binding?.providerName === nativeProvider &&
+    binding.modelId === INHERIT_MODEL
+    ? null
+    : binding?.modelId;
+}
+
+/** A null model follows this provider's reported default. A larger window with its own
+ * id stays selected when its token figure arrives after the pick. */
 export function modelForBinding(
   catalog: DriverCatalogReading | undefined,
   driverName: ProviderId | undefined,
-  modelId: string | undefined,
+  modelId: string | null | undefined,
   largerWindow: number | undefined,
 ): ProviderModel | undefined {
   if (catalog === undefined || modelId === undefined) {
     return undefined;
   }
   const rows = modelsFor(catalog, driverName);
+  if (modelId === null) {
+    const current = rows.find((row) => row.isDefault);
+    return current === undefined || largerWindow === undefined
+      ? current
+      : findProviderModelRow(rows, nativeModelId(current), true);
+  }
   if (largerWindow === undefined) {
     const standard = findProviderModelRow(rows, modelId, false);
     if (standard !== undefined) return standard;

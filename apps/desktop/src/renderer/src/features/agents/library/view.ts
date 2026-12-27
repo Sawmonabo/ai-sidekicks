@@ -1,35 +1,18 @@
-import {
-  INHERIT_MODEL,
-  type AgentDefinitionListEntry,
-  type AgentDefinitionId,
+import type {
+  AgentDefinitionListEntry,
+  AgentDefinitionId,
 } from "@ai-sidekicks/contracts/agent/definition";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
-import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import {
+  explicitModelOf,
+  nativeProviderOf,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
 import { placedPath } from "#renderer/lib/place.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
-
-/** The provider that can supply a model omitted from its own role file. */
-export function nativeProviderOf(
-  entry: AgentDefinitionListEntry | undefined,
-): ProviderId | undefined {
-  return entry?.nativeProvider ?? entry?.originProvider;
-}
-
-/** A native file may omit the model. Only that provider can supply its default at launch. */
-export function explicitModelOf(
-  entry: AgentDefinitionListEntry,
-  binding: AgentDefinitionListEntry["bindings"]["default"],
-): string | undefined {
-  return binding.providerName !== undefined &&
-    binding.providerName === nativeProviderOf(entry) &&
-    binding.modelId === INHERIT_MODEL
-    ? undefined
-    : binding.modelId;
-}
 
 /** Index each spelling once per catalog reading. The same text can name an unrelated server
  * in a definition whose provider uses a different selector grammar. */
@@ -89,7 +72,7 @@ export function matchesDefinition(
       binding.providerName === undefined
         ? binding.unsupportedProviderName
         : providerNameOf(providers, binding.providerName),
-      explicitModelOf(entry, binding) ?? "Default",
+      explicitModelOf(binding, nativeProviderOf(entry)) ?? "Default",
     ]),
   ].some((word) => foldName(word).includes(needle));
 }

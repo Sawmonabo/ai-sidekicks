@@ -20,7 +20,7 @@ import {
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CallbackTools } from "../../definitions/callback-tools/components/CallbackTools.js";
-import { nativeProviderOf } from "../../library/view.js";
+import { nativeProviderOf } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { DefinitionDraft } from "../draft.js";
 
 /** The provider's defaults and an explicit empty allowlist have different meanings at spawn. */

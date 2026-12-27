@@ -8,6 +8,7 @@ import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailu
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import {
+  explicitModelOf,
   modelForBinding,
   modelKeyOf,
   modelLabel,
@@ -138,7 +139,7 @@ export function ProviderBindings(props: {
                     binding={binding}
                     reading={reading}
                     change={change}
-                    canInherit={props.nativeProvider === binding.providerName}
+                    nativeProvider={props.nativeProvider}
                   />
                 )}
               </div>
@@ -168,10 +169,10 @@ export function BindingAxes({
   binding,
   reading,
   change,
-  canInherit = false,
+  nativeProvider,
 }: {
   readonly binding: Extract<AgentListedProviderBinding, { providerName: string }>;
-  readonly canInherit?: boolean;
+  readonly nativeProvider?: ProviderId | undefined;
   readonly reading: BindingCatalog;
   readonly change: ((binding: AgentListedProviderBinding) => void) | undefined;
 }): React.JSX.Element {
@@ -179,10 +180,10 @@ export function BindingAxes({
   const { providerName, modelId, largerWindow, effort, providerAccountId } = binding;
   const report = catalog?.models.providers.find((entry) => entry.providerName === providerName);
   const models = catalog === undefined ? [] : modelsFor(catalog, providerName);
-  const inherited = canInherit && modelId === INHERIT_MODEL;
-  const current = inherited
-    ? models.find((model) => model.isDefault)
-    : modelForBinding(catalog, providerName, modelId, largerWindow);
+  const canInherit = nativeProvider === providerName;
+  const explicit = explicitModelOf(binding, nativeProvider);
+  const inherited = explicit === null;
+  const current = modelForBinding(catalog, providerName, explicit, largerWindow);
   const ids = models.map((model) => modelKeyOf(providerName, model.id, model.largerWindow));
   const levels = current?.effortLevels ?? [];
   const accounts = reading.accounts?.filter((account) => account.provider === providerName) ?? [];

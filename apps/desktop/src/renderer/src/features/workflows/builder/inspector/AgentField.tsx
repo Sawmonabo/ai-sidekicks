@@ -18,11 +18,13 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { BILLING_MODE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import {
+  explicitModelOf,
   modelForBinding,
   modelKeyOf,
   modelLabel,
   modelsFor,
   nativeModelId,
+  nativeProviderOf,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
@@ -104,11 +106,10 @@ export function AgentField(props: {
     provider === undefined
       ? []
       : models.map((model) => modelKeyOf(provider, model.id, model.largerWindow));
-  const inherited = general
-    ? models.find((model) => model.isDefault)
-    : modelForBinding(catalog, provider, saved?.modelId, saved?.largerWindow);
+  const savedModel = general ? null : explicitModelOf(saved, nativeProviderOf(selected));
+  const inherited = modelForBinding(catalog, provider, savedModel, saved?.largerWindow);
   const changedModel = Object.hasOwn(binding, "modelId") || Object.hasOwn(binding, "largerWindow");
-  const modelId = binding["modelId"] ?? saved?.modelId;
+  const modelId = binding["modelId"] ?? savedModel;
   const windowSize = Object.hasOwn(binding, "largerWindow")
     ? binding["largerWindow"]
     : saved?.largerWindow;
