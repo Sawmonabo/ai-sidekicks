@@ -215,7 +215,9 @@ export function QuestionOptions({
 function answerText(answer: QuestionAnswer): string {
   switch (answer.kind) {
     case "picked":
-      return answer.labels.join(", ");
+      return (answer.text === undefined ? answer.labels : [...answer.labels, answer.text]).join(
+        ", ",
+      );
     case "typed":
       return answer.text;
     case "skipped":

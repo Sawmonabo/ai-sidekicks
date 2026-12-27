@@ -30,7 +30,7 @@ use sidekicks_contracts::run::queue::UserMessageSentPayload;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -321,6 +321,7 @@ impl QuestionsService {
                 mentions: Vec::new(),
                 file_mentions: Vec::new(),
                 session_id,
+                provider_prompt_digest: None,
                 queue_item_id: None,
                 client_idempotency_key: None,
                 run_id: Some(run_id),
@@ -498,9 +499,7 @@ fn answer_invalid(
 // Why `prompt` cannot take `answer`, if it cannot: a skip fits any question but one whose form
 // requires it, as the asker's own schema says; a secret question takes only a secret or a skip,
 // and only it takes a secret; a path question takes only a path or a skip, and only it takes a
-// path; picked labels must be offered, one unless several are; typed text fits any question but a
-// form field whose options are its only values, and on a number or yes-or-no question it must
-// spell a value of its kind.
+// path. Only open multiple-choice questions allow text alongside offered labels.
 fn refused_answer(
     prompt: &QuestionPrompt,
     answer: &QuestionAnswer,
@@ -521,47 +520,52 @@ fn refused_answer(
         QuestionAnswer::Picked { .. } | QuestionAnswer::Typed { .. } if prompt.path => {
             Some(QuestionAnswerInvalidReason::PathOnPlain)
         }
-        QuestionAnswer::Picked { labels } => {
+        QuestionAnswer::Picked { labels, text } => {
             let labels = labels.as_slice();
             if labels
                 .iter()
                 .any(|label| !prompt.options.iter().any(|option| option.label == *label))
             {
                 Some(QuestionAnswerInvalidReason::LabelNotOffered)
-            } else if labels.len() > 1 && !prompt.several_answers {
+            } else if !matches!(prompt.kind, QuestionKind::Choice | QuestionKind::Text) {
+                Some(QuestionAnswerInvalidReason::FieldValueInvalid)
+            } else if !prompt.several_answers && (labels.len() > 1 || text.is_some()) {
                 Some(QuestionAnswerInvalidReason::SeveralOnSingle)
             } else {
-                None
+                text.as_ref()
+                    .and_then(|text| refused_typed_text(prompt, text.as_str()))
             }
         }
-        QuestionAnswer::Typed { .. } if !prompt.options.is_empty() && prompt.required.is_some() => {
-            Some(QuestionAnswerInvalidReason::TextOnChoice)
-        }
-        QuestionAnswer::Typed { text } => refused_typed_text(prompt.kind, text.as_str()),
+        QuestionAnswer::Typed { text } => refused_typed_text(prompt, text.as_str()),
     }
 }
 
-// Why typed `text` is no value of a question of `kind`, by the kind's own refusal; `None` where it
-// is one, and for a kind that takes any text.
-fn refused_typed_text(kind: QuestionKind, text: &str) -> Option<QuestionAnswerInvalidReason> {
-    match kind {
-        QuestionKind::Number => read_typed_number(text)
-            .is_none()
-            .then_some(QuestionAnswerInvalidReason::NotANumber),
-        QuestionKind::Integer => match read_typed_number(text) {
-            None => Some(QuestionAnswerInvalidReason::NotANumber),
-            Some(number) if number.fract() != 0.0 => {
-                Some(QuestionAnswerInvalidReason::NotAWholeNumber)
+// Check the kind before the limits. A workflow then checks its remaining schema rules.
+fn refused_typed_text(prompt: &QuestionPrompt, text: &str) -> Option<QuestionAnswerInvalidReason> {
+    if !prompt.options.is_empty() && prompt.required.is_some() {
+        return Some(QuestionAnswerInvalidReason::TextOnChoice);
+    }
+    match prompt.kind {
+        QuestionKind::Number | QuestionKind::Integer => {
+            let Some(number) = read_typed_number(text) else {
+                return Some(QuestionAnswerInvalidReason::NotANumber);
+            };
+            if prompt.kind == QuestionKind::Integer && number.fract() != 0.0 {
+                return Some(QuestionAnswerInvalidReason::NotAWholeNumber);
             }
-            Some(_) => None,
-        },
+            (prompt.minimum.is_some_and(|min| number < min.get())
+                || prompt.maximum.is_some_and(|max| number > max.get()))
+            .then_some(QuestionAnswerInvalidReason::FieldValueInvalid)
+        }
         QuestionKind::Flag => read_typed_flag(text)
             .is_none()
             .then_some(QuestionAnswerInvalidReason::NotAFlag),
         QuestionKind::Url => {
             (text != "Done").then_some(QuestionAnswerInvalidReason::FieldValueInvalid)
         }
-        QuestionKind::Choice | QuestionKind::Text => None,
+        QuestionKind::Choice | QuestionKind::Text => (prompt.required == Some(true)
+            && is_blank(text))
+        .then_some(QuestionAnswerInvalidReason::FieldValueInvalid),
     }
 }
 

@@ -5,40 +5,36 @@
 
 import { useId, useState } from "react";
 
+import type { QuestionDraft } from "./hooks/useQuestionDrafts.js";
 import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
 
 /** What the card hands one number question's field. */
 export interface NumberAnswerFieldProps {
   readonly prompt: QuestionPrompt;
   readonly attempts: number;
-  /** The number the card holds for this question, empty while the field holds none it reads. */
-  readonly draft: string;
-  readonly onDraftChange: (draft: string) => void;
+  readonly draft: QuestionDraft;
+  readonly issue: string | undefined;
+  readonly onDraftChange: (draft: string, unreadable: boolean) => void;
 }
 
 /** The number field under a number question, named by the question for screen readers. */
 export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Element {
-  const { prompt } = props;
+  const { prompt, draft, issue } = props;
   // Minted per mount, as the typed field's is: one question can be drawn in two panes.
   const fieldId = useId();
   const issueId = `${fieldId}-issue`;
-  // The platform's field gives an empty value for text it cannot read and says so on each input,
-  // which a change of value alone would miss.
-  const [isUnreadable, setIsUnreadable] = useState(false);
   // Only an edit of this field masks its warning. Blur ends the edit, and another
   // submit shows every invalid field again, including the one that kept focus.
   const [editingSince, setEditingSince] = useState<number | undefined>(props.attempts);
   const integer = prompt.kind === "integer";
-  const issue = isUnreadable
-    ? "That is not a number."
-    : integer && !Number.isInteger(Number(props.draft))
-      ? "That is not a whole number"
-      : prompt.required === true && props.draft === "" && props.attempts > 0
-        ? "Fill in this field"
-        : undefined;
-  // Bad input leaves the answer empty, so there may be no enabled submit button to press.
   const showIssue =
-    issue !== undefined && ((!integer && isUnreadable) || editingSince !== props.attempts);
+    issue !== undefined &&
+    (draft.unreadableNumber ||
+      (editingSince !== props.attempts && (draft.typedText !== "" || props.attempts > 0)));
+  function edit(input: HTMLInputElement): void {
+    setEditingSince(props.attempts);
+    props.onDraftChange(input.value, input.validity.badInput);
+  }
   return (
     <div className="meridian-input-ask__number meridian-form__field">
       <label htmlFor={fieldId} className="meridian-visually-hidden">
@@ -52,21 +48,15 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
           min={prompt.minimum}
           max={prompt.maximum}
           step={prompt.step ?? (integer ? 1 : "any")}
-          value={props.draft}
-          data-number-issue={issue}
+          value={draft.typedText}
           aria-invalid={showIssue ? true : undefined}
           aria-describedby={showIssue ? issueId : undefined}
           onBlur={() => setEditingSince(undefined)}
-          onFocus={() => setEditingSince(props.attempts)}
           onInput={(event) => {
-            const unreadable = event.currentTarget.validity.badInput;
-            if (unreadable) setEditingSince(props.attempts);
-            setIsUnreadable(unreadable);
+            // The browser can change badInput without changing its empty value.
+            if (event.currentTarget.value === draft.typedText) edit(event.currentTarget);
           }}
-          onChange={(event) => {
-            setEditingSince(props.attempts);
-            props.onDraftChange(event.currentTarget.value);
-          }}
+          onChange={(event) => edit(event.currentTarget)}
         />
         {prompt.unit === undefined ? null : (
           <span className="meridian-input-ask__unit">{prompt.unit}</span>

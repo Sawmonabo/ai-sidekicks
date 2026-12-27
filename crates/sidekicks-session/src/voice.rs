@@ -48,6 +48,7 @@ pub fn spoken_message(
             origin: Some(MessageOrigin::Value),
             first_words: message_first_words(text.as_str(), &[]),
             message: text,
+            provider_prompt_digest: None,
             queue_item_id: None,
             client_idempotency_key: None,
             run_id: None,

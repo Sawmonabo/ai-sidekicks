@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::cloud::{CloudSession, CloudTaskUpdatedPayload, CloudWork};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
@@ -32,7 +33,7 @@ use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_provider::account::resolver::{credential_guard, current_registered_account};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::{
-    ConversationRead, ConversationSource, ImportedRow, ImportedTurn,
+    ConversationRead, ConversationSource, ImportedRow, ImportedTurn, RecordedPrompt,
 };
 use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::left_conversations::claim_import;
@@ -236,7 +237,7 @@ impl SessionCreation {
                 .iter()
                 .flat_map(|turn| &turn.rows)
                 .find_map(|row| match row {
-                    ImportedRow::Prompt(text, _) => Some(first_words_of(text.as_str())),
+                    ImportedRow::Prompt(prompt) => Some(first_words_of(prompt.message.as_str())),
                     ImportedRow::Spoken(spoken, _) => spoken
                         .answer_id
                         .is_none()
@@ -324,10 +325,17 @@ impl ImportedLead<'_> {
         let session_id = self.session_id;
         let run_id = turn.run_id;
         if !turn.rows.is_empty()
-            && turn
-                .rows
-                .iter()
-                .all(|row| matches!(row, ImportedRow::Spoken(..)))
+            && turn.rows.iter().all(|row| match row {
+                ImportedRow::Spoken(..) => true,
+                // A terminal can finish an existing run's foreground
+                // call without creating a new turn or sending a prompt.
+                ImportedRow::Event(draft) => matches!(
+                    draft.event_type(),
+                    SessionEventType::AgentToolCallCompleted
+                        | SessionEventType::AgentToolCallFailed
+                ),
+                ImportedRow::Prompt(_) => false,
+            })
         {
             return self.append_rows(run_id, turn.rows, appends);
         }
@@ -413,35 +421,52 @@ impl ImportedLead<'_> {
                     },
                 )),
                 ImportedRow::Event(draft) => appends.push((*draft, SessionEventLinkage::default())),
-                ImportedRow::Prompt(message, occurred_at) => {
-                    let sent = UserMessageSentPayload {
-                        attachments: Vec::new(),
-                        mentions: Vec::new(),
-                        file_mentions: Vec::new(),
-                        session_id,
-                        queue_item_id: None,
-                        client_idempotency_key: None,
-                        run_id: Some(run_id),
-                        actor: FreeFormText::new("person".to_owned()).expect("a short actor name"),
-                        device_id: None,
-                        first_words: message_first_words(message.as_str(), &[]),
-                        message,
-                        origin: None,
-                        answers_question_id: None,
-                        answer_pages: None,
-                        plan_message: None,
-                        cloud_task: None,
-                    };
-                    appends.push((
-                        SessionEventDraft::new(sent, SessionEvent::UserMessageSent)?,
-                        SessionEventLinkage {
-                            occurred_at,
-                            ..SessionEventLinkage::default()
-                        },
-                    ));
-                }
+                ImportedRow::Prompt(prompt) => appends.push((
+                    recorded_prompt(session_id, run_id, prompt)?,
+                    SessionEventLinkage::default(),
+                )),
             }
         }
         Ok(())
     }
+}
+
+/// Record an imported prompt under its original owner without dispatching it.
+/// Fails when the stored words or their identity break the event contract.
+pub fn recorded_prompt(
+    session_id: SessionId,
+    run_id: RunId,
+    prompt: RecordedPrompt,
+) -> Result<SessionEventDraft, SessionEventDraftError> {
+    let RecordedPrompt {
+        digest,
+        message,
+        at,
+    } = prompt;
+    let sent = UserMessageSentPayload {
+        attachments: Vec::new(),
+        mentions: Vec::new(),
+        file_mentions: Vec::new(),
+        session_id,
+        provider_prompt_digest: Some(digest),
+        queue_item_id: None,
+        client_idempotency_key: None,
+        run_id: Some(run_id),
+        actor: FreeFormText::new("person".to_owned()).expect("a short actor name"),
+        device_id: None,
+        first_words: message_first_words(message.as_str(), &[]),
+        message,
+        origin: None,
+        answers_question_id: None,
+        answer_pages: None,
+        plan_message: None,
+        cloud_task: None,
+    };
+
+    let mut row = SessionEventDraft::new(sent, SessionEvent::UserMessageSent)?;
+    row.mark_historical();
+    Ok(match at {
+        Some(at) => row.with_occurred_at(at),
+        None => row,
+    })
 }

@@ -756,15 +756,15 @@ type QuestionReceipt =
   | { kind: "chain"; workflowRunId: WorkflowRunId };
 
 // question.resolve — one call answers every page, or closes a tool server's form unanswered.
-// Per question the answer is exactly one of: the
-// picked labels, typed text, a secret, a picked folder's path, or a skip — which is why the arms
-// are a closed union rather than five optional members. A path page's answer leaves the page as the
+// Each question takes one answer. Only an open multi-select permits text alongside the
+// offered labels. The text follows the picks in provider replies and in the transcript.
+// A path page's answer leaves the page as the
 // folder chooser's file token, and the desktop's main process puts the path it stands for in its
 // place before the call reaches the daemon, so no typed path stands for one. A secret is delivered
 // to the provider and NEVER stored: it reaches no event payload, no artifact and no projection. The
 // person's turn is written as an ordinary message record with the secret masked.
 type QuestionAnswer =
-  | { kind: "picked"; labels: string[] } // at least one
+  | { kind: "picked"; labels: string[]; text?: string } // at least one offered label
   | { kind: "typed"; text: string }
   | { kind: "secret"; value: string }
   | { kind: "path"; path: string }

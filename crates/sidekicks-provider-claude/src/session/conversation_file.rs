@@ -120,6 +120,10 @@ struct ConversationEntry {
     sidechain: Option<bool>,
     #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
     is_meta: Option<bool>,
+    #[serde(rename = "turnOrigin", default, deserialize_with = "read_lenient")]
+    turn_origin: Option<String>,
+    #[serde(rename = "promptSource", default, deserialize_with = "read_lenient")]
+    prompt_source: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     uuid: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -723,11 +727,18 @@ impl ConversationEntry {
         self.timestamp.as_deref()?.parse().ok()
     }
 
+    fn is_system_prompt(&self) -> bool {
+        self.entry_type.as_deref() == Some("user")
+            && (self.turn_origin.as_deref() == Some("peer")
+                || self.prompt_source.as_deref() == Some("system"))
+    }
+
     // A person's prompt: a user entry that is no tool result and no entry Claude Code wrote itself.
     fn is_person_prompt(&self) -> bool {
         self.entry_type.as_deref() == Some("user")
             && self.links.is_compact_summary != Some(true)
             && self.is_meta != Some(true)
+            && !self.is_system_prompt()
             && self
                 .message
                 .as_ref()

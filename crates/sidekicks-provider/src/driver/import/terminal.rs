@@ -125,10 +125,10 @@ impl TerminalRead {
         let mut length = 0;
         for (index, row) in turn.rows.into_iter().enumerate().skip(self.start) {
             let (kind, mut payload, body) = match row {
-                ImportedRow::Prompt(message, _) if !self.answer_only => (
+                ImportedRow::Prompt(prompt) if !self.answer_only => (
                     SessionEventType::UserMessageSent,
                     Map::new(),
-                    Some(message.into_string()),
+                    Some(prompt.message.into_string()),
                 ),
                 ImportedRow::Prompt(..) => continue,
                 ImportedRow::Spoken(spoken, _) => {

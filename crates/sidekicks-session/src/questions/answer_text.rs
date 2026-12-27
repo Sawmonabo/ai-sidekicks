@@ -5,8 +5,8 @@ use sidekicks_contracts::question::QuestionPrompt;
 use sidekicks_contracts::question::{QuestionAnswer, QuestionClose};
 use sidekicks_contracts::run::queue::{MessageContent, QuestionAnswerPage};
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::wire::text::TextError;
+use sidekicks_provider::driver::question_answers::read_question_answer_texts;
 
 /// The line a secret answer writes, its value never stored.
 const SECRET_ANSWER_LINE: &str = "Answered (secret)";
@@ -30,8 +30,7 @@ pub(crate) fn compose_close_text(close: QuestionClose) -> String {
     .to_owned()
 }
 
-/// The person's turn for `answers`: the picked labels joined with `", "`, the typed text, the
-/// picked folder's path, `Skipped` or `Answered (secret)`, one line each.
+/// Each page contributes its picks and text, picked path, skip or masked answer.
 pub(crate) fn compose_answer_text(answers: &[QuestionAnswer]) -> String {
     answers
         .iter()
@@ -42,14 +41,9 @@ pub(crate) fn compose_answer_text(answers: &[QuestionAnswer]) -> String {
 
 fn answer_text(answer: &QuestionAnswer) -> String {
     match answer {
-        QuestionAnswer::Picked { labels } => labels
-            .as_slice()
-            .iter()
-            .map(NonEmptyText::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        QuestionAnswer::Typed { text } => text.as_str().to_owned(),
-        QuestionAnswer::Path { path } => path.as_str().to_owned(),
+        QuestionAnswer::Picked { .. }
+        | QuestionAnswer::Typed { .. }
+        | QuestionAnswer::Path { .. } => read_question_answer_texts(Some(answer)).join(", "),
         QuestionAnswer::Secret { .. } => SECRET_ANSWER_LINE.to_owned(),
         QuestionAnswer::Skipped {} => SKIPPED_ANSWER_LINE.to_owned(),
     }

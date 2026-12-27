@@ -10,11 +10,13 @@ use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::RecordedPrompt;
 use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
 };
@@ -35,10 +37,13 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::rows::{
     CODEX_FAILED_ITEM_STATUSES, CodexItemRow, CodexRow, CodexRowRun, compose_codex_prose_piece,
-    item_type, read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
-    read_duration_ms, read_tool_failure_status,
+    is_codex_tool_item, item_key, item_type, read_codex_item_completed_row, read_codex_item_prose,
+    read_codex_tool_start_row, read_duration_ms, read_tool_failure_status, recorded_server,
 };
-use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
+use crate::thread::view::request_thread_reading;
+use crate::transport::connection::{
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexPageCursors,
+};
 
 // A history read needs the output and both timestamps. Header-only lookups
 // elsewhere can accept deferred outputs but these rows will be imported.
@@ -73,6 +78,17 @@ pub(crate) async fn read_codex_record_after(
     shell_lines: &ShellLineReadingBound,
     shells: &Arc<[PathBuf]>,
 ) -> Result<RecordReading, DriverError> {
+    // Codex serializes thread/read with thread/revert on this thread. Its
+    // listings run concurrently. Never let Keep or a resumed Undo decide
+    // from a listing that raced an earlier cut whose reply was lost.
+    if let Some(helper) = &params.subagent_id
+        && (helper.as_str() != thread_id
+            || !request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
+                .await?
+                .is_some_and(|thread| thread.id.as_deref() == Some(thread_id)))
+    {
+        return Err(incomplete());
+    }
     let run = CodexRowRun {
         session_id: params.session_id,
         run_id: params.run_id,
@@ -81,6 +97,7 @@ pub(crate) async fn read_codex_record_after(
     };
     let mut comparison = RecordComparison::new(&params.anchors);
     let mut steps = Vec::new();
+    let mut results = Vec::new();
     visit_turns(connection, thread_id, async |turn: RecordedItems| {
         // A helper may have no queued opener. Only its first unmatched item can
         // authorize removing this turn, and never after a shared item in it.
@@ -108,25 +125,74 @@ pub(crate) async fn read_codex_record_after(
                 opened = false;
                 continue;
             }
+            let mut key = item_key(run.run_id, id, &item);
             if kind == USER_MESSAGE_ITEM_TYPE {
-                let prompt = read_non_empty_string(&item, "clientId").unwrap_or_default();
-                opened = comparison.opening(prompt).is_some();
+                let client = read_non_empty_string(&item, "clientId");
+                // A helper's native assignment and a delivered peer message
+                // belong to their own lifecycles. A client id alone proves neither.
+                if (params.subagent_id.is_some() && client.is_none())
+                    || client.is_some_and(|id| params.received.contains(id))
+                {
+                    opened = false;
+                    continue;
+                }
+                opened = comparison.expected_opening().is_some()
+                    && comparison.opening(client.unwrap_or_default()).is_some();
                 if opened {
                     cut_before_turn = None;
                     steps.clear();
+                    continue;
                 }
+                let prompt = recorded_prompt(&item, None)?.ok_or_else(incomplete)?;
+                if comparison.imported_prompt(&prompt) {
+                    cut_before_turn = None;
+                    steps.clear();
+                    continue;
+                }
+                steps.push(ProviderStep {
+                    cut_before_turn: cut_before_turn.take(),
+                    item: key,
+                    effect: StepEffect::Changes,
+                    is_opened_by_daemon_message: false,
+                    prompt: Some(prompt),
+                    rows: Vec::new(),
+                });
                 continue;
             }
-            // Live reasoning deltas do not prove that the reply was delivered.
-            // Only those fragments can be dropped by a later exact match.
-            let rows: Vec<_> = recorded_codex_item(&item, &run, shells)?
+            let tool = is_codex_tool_item(&item);
+            let shared = if tool {
+                comparison.tool(id, recorded_server(&item))
+            } else {
+                None
+            };
+            if let Some(call) = shared {
+                cut_before_turn = None;
+                steps.clear();
+                key.run_id = call.run_id;
+                if call.settled {
+                    continue;
+                }
+            }
+            let owner = CodexRowRun {
+                run_id: key.run_id,
+                ..run.clone()
+            };
+            let mut rows: Vec<_> = recorded_codex_item(&item, &owner, shells)?
                 .into_iter()
                 .map(|(row, at)| match at {
                     Some(at) => row.with_occurred_at(at),
                     None => row,
                 })
                 .collect();
-            if comparison.step(id, rows.first().map(SessionEventDraft::event_type)) {
+            if shared.is_some() {
+                if rows.len() < 2 {
+                    continue;
+                }
+                // A complete native item carries both halves. Only the result
+                // was missing, even if other parallel calls already agreed.
+                rows.remove(0);
+            } else if !tool && comparison.step(id, rows.first().map(SessionEventDraft::event_type))
+            {
                 cut_before_turn = None;
                 steps.clear();
                 continue;
@@ -138,9 +204,15 @@ pub(crate) async fn read_codex_record_after(
             } else {
                 step_effect(&item, shell_lines, shells).await?
             };
-            steps.push(ProviderStep {
+            let destination = if shared.is_some() {
+                &mut results
+            } else {
+                &mut steps
+            };
+            destination.push(ProviderStep {
                 cut_before_turn: cut_before_turn.take(),
-                provider_id: id.to_owned(),
+                item: key,
+                prompt: None,
                 effect,
                 is_opened_by_daemon_message: opened,
                 rows,
@@ -150,7 +222,8 @@ pub(crate) async fn read_codex_record_after(
         Ok(())
     })
     .await?;
-    Ok(comparison.finish(steps))
+    results.extend(steps);
+    Ok(comparison.finish(results))
 }
 
 /// Read the complete native history for a helper cut. Bind the payload of every
@@ -307,6 +380,35 @@ impl RecordedItems {
     }
 }
 
+/// One native prompt shared by full imports and restart comparisons.
+pub(super) fn recorded_prompt(
+    item: &Map<String, Value>,
+    occurred_at: Option<WireInstant>,
+) -> Result<Option<RecordedPrompt>, DriverError> {
+    let id = read_non_empty_string(item, "id").ok_or_else(incomplete)?;
+    let Some(inputs) = item.get("content").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let words = inputs
+        .iter()
+        .filter_map(|input| input.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at = recorded_time(item, "startedAtMs").or(occurred_at);
+    Ok(RecordedPrompt::new(
+        id,
+        MessageText::new(words).map_err(internal)?,
+        at,
+    ))
+}
+
+fn recorded_time(item: &Map<String, Value>, key: &str) -> Option<WireInstant> {
+    item.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
+        .and_then(WireInstant::from_timestamp)
+}
+
 /// Maps a stored item using the same readers as the live frame stream.
 pub(super) fn recorded_codex_item(
     item: &Map<String, Value>,
@@ -317,12 +419,7 @@ pub(super) fn recorded_codex_item(
     let mut rows = Vec::new();
     let dated = |row, key: &str| -> Result<_, DriverError> {
         let draft = draft(row).map_err(internal)?;
-        let at = item
-            .get(key)
-            .and_then(Value::as_i64)
-            .and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
-            .and_then(WireInstant::from_timestamp);
-        Ok((draft, at))
+        Ok((draft, recorded_time(item, key)))
     };
     if let Some(prose) = read_codex_item_prose(item) {
         if let Some(piece) =

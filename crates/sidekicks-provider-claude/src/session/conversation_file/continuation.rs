@@ -17,14 +17,12 @@ use tokio::io::AsyncReadExt as _;
 
 use super::chain::{ChainLinks, OrderedRead, scan};
 use super::import::append_entry;
-use super::record::{ClaudeRecordRows, Prompt, Step};
+use super::record::Positions;
 use super::{ConversationEntry, find_claude_conversation_file};
 use crate::DESCRIPTOR;
-use crate::delivery::messages::ClaudeMessageFrame;
 use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
-use crate::run::routes::ClaudeBoundRun;
 use crate::session::frame_observation::ClaudeStreamFrameRead;
 
 struct Source<'a> {
@@ -101,45 +99,6 @@ impl Source<'_> {
     }
 }
 
-// Retain only the positions. A match on a rewound branch cannot
-// authorize an import or suppress turns on the surviving one.
-enum Positions {
-    Prompt(Prompt),
-    Assistant(Vec<Step>),
-}
-
-fn positions(
-    entry: &ConversationEntry,
-    text: &str,
-    request: &ReturnRead<'_>,
-) -> Result<Option<Positions>, DriverError> {
-    if let Some(prompt) = Prompt::of(entry) {
-        return Ok(Some(Positions::Prompt(prompt)));
-    }
-    if entry.entry_type.as_deref() != Some("assistant")
-        || entry.links.is_compact_summary == Some(true)
-    {
-        return Ok(None);
-    }
-    let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
-    if frame.is_synthetic() || frame.is_meta() {
-        return Ok(None);
-    }
-    let mut mapper = ClaudeRecordRows::new(
-        request.session_id,
-        ClaudeBoundRun {
-            run_id: request.binding.run_id,
-            binding_id: request.binding.id.clone(),
-        },
-    );
-    let rows = mapper.read(&mut frame, entry, entry.timestamp())?;
-    let steps = rows
-        .iter()
-        .filter_map(|row| Step::of(row, &frame))
-        .collect();
-    Ok(Some(Positions::Assistant(steps)))
-}
-
 impl ReturnedHistory for ClaudeDriver {
     fn read_return<'a>(
         &'a self,
@@ -172,111 +131,80 @@ impl ReturnedHistory for ClaudeDriver {
                     spawner: self.sources.spawner.clone(),
                 }),
             };
-            let mut claims = HashMap::new();
             let mut links = ChainLinks::default();
             let before = source
                 .scan(|entry, text| {
                     if entry.belongs_to_another_session(session) {
                         return Err(damaged());
                     }
-                    if let Some(positions) = positions(&entry, text, &request)? {
-                        claims.insert(blake3::hash(text.as_bytes()), positions);
-                    }
                     links.record(entry, text);
                     Ok(())
                 })
                 .await?;
             let active = links.active().map_err(internal)?;
-            let last = &active.rows.last().ok_or_else(damaged)?.id;
-            let mut comparison = RecordComparison::new(request.anchors);
-            let mut messages = HashSet::new();
+            if active.rows.is_empty() {
+                return Err(damaged());
+            }
             let mut hash = blake3::Hasher::new();
             hash.update(reference.text().as_str().as_bytes());
-            let mut through = 0;
             let mut kept_previous = request.previous.is_none();
-            let mut boundary = None;
             for row in &active.rows {
                 hash.update(row.digest.as_bytes());
-                let previous = !kept_previous
-                    && request
-                        .previous
-                        .is_some_and(|saved| hash.finalize().to_hex().as_str() == saved);
-                kept_previous |= previous;
-                if comparison.diverged() {
-                    continue;
-                }
-                let matched = match claims.remove(&row.digest) {
-                    Some(Positions::Prompt(prompt)) => {
-                        messages.clear();
-                        prompt.compare(&mut comparison).is_some()
-                    }
-                    Some(Positions::Assistant(steps)) => {
-                        let mut matched = false;
-                        for step in steps {
-                            matched |= step.shared(&mut comparison, &mut messages);
-                        }
-                        matched
-                    }
-                    None => false,
-                };
-                // Imports consume whole entries. A partly matched frame stays
-                // on the disputed side with all of its blocks in original order.
-                if (previous || matched) && !comparison.diverged() {
-                    boundary = Some(row.id.as_str());
-                    through = comparison.through();
-                }
+                kept_previous |= request
+                    .previous
+                    .is_some_and(|saved| hash.finalize().to_hex().as_str() == saved);
             }
             let tip = hash.finalize().to_hex().to_string();
+            let mut positions = Positions::new(RecordComparison::new(request.anchors));
             let mut turns = Vec::new();
             let mut rows = None;
             let mut usage = HashMap::<String, UsageAxisCounts>::new();
             let mut prefix = HashSet::new();
-            if boundary != Some(last.as_str()) {
-                let mut ordered = OrderedRead::default();
-                let after = source
-                    .scan(|entry, text| {
-                        let mut error = None;
-                        ordered
-                            .take(&active, entry, text, |entry, text| {
-                                let id = entry.uuid.as_deref().ok_or(io::ErrorKind::InvalidData)?;
-                                // A terminal can finish the desktop's last prompt without
-                                // another user message. Keep everything after the matched entry.
-                                let known = boundary.is_some();
-                                if boundary == Some(id) {
-                                    boundary = None;
+            // Map the complete surviving chain in order. The terminal can
+            // finish an existing call in a user frame or an assistant block.
+            let mut ordered = OrderedRead::default();
+            let after = source
+                .scan(|entry, text| {
+                    let mut error = None;
+                    ordered
+                        .take(&active, entry, text, |entry, text| {
+                            let added = match append_entry(
+                                &entry,
+                                text,
+                                request.session_id,
+                                &mut turns,
+                                &mut rows,
+                                Some(&mut positions),
+                            ) {
+                                Ok(added) => added,
+                                Err(cause) => {
+                                    error = Some(cause);
+                                    return Ok(false);
                                 }
-                                if entry.forked_from.is_none()
-                                    && entry.entry_type.as_deref() == Some("assistant")
-                                    && let Some(reading) = ClaudeStreamFrameRead::read(text)
-                                        .and_then(|frame| frame.message_usage())
-                                {
-                                    if known {
-                                        prefix.insert(reading.message_id);
-                                    } else if !prefix.contains(&reading.message_id) {
-                                        let count = usage.entry(reading.message_id).or_default();
-                                        *count = count.larger(reading.counts);
-                                    }
+                            };
+                            if entry.forked_from.is_none()
+                                && entry.entry_type.as_deref() == Some("assistant")
+                                && let Some(reading) = ClaudeStreamFrameRead::read(text)
+                                    .and_then(|frame| frame.message_usage())
+                            {
+                                if !added {
+                                    usage.remove(&reading.message_id);
+                                    prefix.insert(reading.message_id);
+                                } else if !prefix.contains(&reading.message_id) {
+                                    let count = usage.entry(reading.message_id).or_default();
+                                    *count = count.larger(reading.counts);
                                 }
-                                if !known {
-                                    error = append_entry(
-                                        &entry,
-                                        text,
-                                        request.session_id,
-                                        &mut turns,
-                                        &mut rows,
-                                    )
-                                    .err();
-                                }
-                                Ok::<_, io::Error>(error.is_none())
-                            })
-                            .map_err(internal)?;
-                        error.map_or(Ok(()), Err)
-                    })
-                    .await?;
-                if before != after || !ordered.complete(&active) || boundary.is_some() {
-                    return Err(damaged());
-                }
+                            }
+                            Ok(true)
+                        })
+                        .map_err(internal)?;
+                    error.map_or(Ok(()), Err)
+                })
+                .await?;
+            if before != after || !ordered.complete(&active) {
+                return Err(damaged());
             }
+            let through = positions.comparison.through();
             if let Some(held) = held {
                 run_on_blocking_thread(move || held.verify_entry())
                     .await

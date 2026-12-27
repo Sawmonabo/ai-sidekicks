@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
@@ -82,10 +84,44 @@ pub struct ImportedConversation {
     pub turns: Vec<ImportedTurn>,
 }
 
+/// The identity and words of one external prompt. It never enters the send queue.
+pub struct RecordedPrompt {
+    /// Identifies a specific native prompt, including edits in place.
+    pub digest: Sha256Hex,
+    /// The text the person sent.
+    pub message: MessageText,
+    /// The time recorded by the provider.
+    pub at: Option<WireInstant>,
+}
+
+impl RecordedPrompt {
+    /// Missing identifiers and blank content cannot establish a comparable prompt.
+    pub fn new(id: &str, message: MessageText, at: Option<WireInstant>) -> Option<Self> {
+        if is_blank(id) || is_blank(message.as_str()) {
+            return None;
+        }
+        let digest = digest_canonical_json(&serde_json::json!([id, message.as_str()]))
+            .expect("a pair of strings is canonical");
+        Some(Self {
+            digest,
+            message,
+            at,
+        })
+    }
+}
+
+impl std::fmt::Debug for RecordedPrompt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecordedPrompt")
+            .finish_non_exhaustive()
+    }
+}
+
 /// One prompt or provider event in delivery order. A prompt can also arrive mid-turn.
 pub enum ImportedRow {
     /// A prompt the person sent and its timestamp, where recorded.
-    Prompt(MessageText, Option<WireInstant>),
+    Prompt(RecordedPrompt),
     /// A spoken exchange has no run of its own, even between two tool events.
     Spoken(SpokenMessage, Option<WireInstant>),
     /// An assistant or tool event, with its stored body.
@@ -119,13 +155,6 @@ impl ImportedTurn {
                     structured_output: None,
                 },
             ),
-        }
-    }
-
-    /// Record a text prompt at the position the provider received it.
-    pub fn prompt(&mut self, message: MessageText, at: Option<WireInstant>) {
-        if !is_blank(message.as_str()) {
-            self.rows.push(ImportedRow::Prompt(message, at));
         }
     }
 

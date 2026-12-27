@@ -442,6 +442,7 @@ mod tests {
 
     fn picked(label: &str) -> QuestionAnswer {
         QuestionAnswer::Picked {
+            text: None,
             labels: BoundedVec::new(vec![NonEmptyText::new(label.to_owned()).unwrap()]).unwrap(),
         }
     }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -28,7 +29,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::{
-    ReadRecordParams, RecordAnchor, RecordReading, ReorderItemId, StepEffect, WrittenItems,
+    ReadRecordParams, RecordAnchor, RecordReading, StepEffect, WrittenItems,
 };
 use sidekicks_provider::driver::session_control::{
     ProviderTurnAnswer, ResumedBinding, ResumedRunHalt,
@@ -419,7 +420,7 @@ impl RecoveryDecisions {
                 } else {
                     ConversationRuns::lead(reader, session_id, &leg.id, head)?
                 };
-                let (anchors, prefix) = read_conversation_anchors(
+                let (anchors, mut prefix) = read_conversation_anchors(
                     reader,
                     &session_id,
                     head,
@@ -446,6 +447,7 @@ impl RecoveryDecisions {
                         binding_id: bound.binding_id,
                         subagent_id,
                         anchors: anchors.into(),
+                        received: Arc::new(std::mem::take(&mut prefix.received)),
                     },
                     prefix,
                     guard: match &helper {
@@ -476,6 +478,19 @@ impl RecoveryDecisions {
         open: Option<&OpenQuestion>,
         prefix: RecoveryPrefix,
     ) -> Result<Outcome, RecoveryDecisionError> {
+        for step in &mut reading.provider_steps {
+            if let Some(prompt) = step.prompt.take() {
+                step.rows
+                    .push(sidekicks_session::create::import::recorded_prompt(
+                        params.session_id,
+                        step.item.run_id,
+                        prompt,
+                    )?);
+            }
+            for row in &mut step.rows {
+                row.mark_historical();
+            }
+        }
         // Earlier runs of the same native helper must already agree before any
         // provider rows can be attributed to its latest run, kept or removed.
         if params.subagent_id.is_some()
@@ -672,13 +687,23 @@ impl RecoveryDecisions {
         };
         write.statements.push(guard);
         let mut imported = WrittenItems::new();
-        if !same_question {
-            for step in &outcome.read_only {
-                imported
-                    .entry(ReorderItemId::new(run_id, step.provider_id.clone()))
-                    .or_default()
-                    .extend(step.rows.iter().map(SessionEventDraft::event_type));
+        // A held echo of the exact item under review would settle it
+        // before the person answers. Keep reads it again from native history.
+        // Release these keys only after the question or import is durable.
+        for step in outcome.read_only.iter().chain(&outcome.surplus) {
+            if step.rows.is_empty() {
+                continue;
             }
+            let written = imported.entry(step.item.clone()).or_default();
+            written.extend(step.rows.iter().map(SessionEventDraft::event_type));
+            if written.contains(&SessionEventType::AgentToolCallCompleted)
+                || written.contains(&SessionEventType::AgentToolCallFailed)
+            {
+                // A result-only import also proves the opening was on disk.
+                written.insert(SessionEventType::AgentToolCallInvoked);
+            }
+        }
+        if !same_question {
             let start = write.preceding_events.len();
             outcome.append_rows(&params, &provider, &mut write)?;
             let mut end = write.preceding_events.len();
@@ -754,20 +779,31 @@ fn command_prefix(
     } else if params.subagent_id.is_none() {
         return calls;
     }
-    let mut seen: HashSet<_> = params
-        .anchors
-        .iter()
-        .filter_map(|anchor| match &anchor.anchor {
-            RecordAnchor::Step { id, .. } if anchor.run_id == params.run_id => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    let repeated: HashSet<_> = reading
-        .provider_steps
-        .iter()
-        .map(|step| step.provider_id.as_str())
-        .filter(|id| !seen.insert(*id))
-        .collect();
+    let mut seen = HashSet::new();
+    let mut repeated = HashSet::new();
+    for anchor in params.anchors.iter() {
+        if let RecordAnchor::Tool { id, .. } | RecordAnchor::Step { id, .. } = &anchor.anchor
+            && anchor.run_id == params.run_id
+            && !seen.insert(id.as_str())
+        {
+            repeated.insert(id.as_str());
+        }
+    }
+    for step in &reading.provider_steps {
+        // A result recovered for an agreed invocation still names that
+        // single command. A second opening under the id is ambiguous.
+        if step.rows.first().is_some_and(|row| {
+            matches!(
+                row.event_type(),
+                SessionEventType::AgentToolCallCompleted | SessionEventType::AgentToolCallFailed
+            )
+        }) {
+            continue;
+        }
+        if !seen.insert(step.item.provider_id.as_str()) {
+            repeated.insert(step.item.provider_id.as_str());
+        }
+    }
     for step in &reading.provider_steps {
         if step.rows.is_empty() {
             break;
@@ -778,10 +814,13 @@ fn command_prefix(
         let StepEffect::ReadOnlyCommand(line) = &step.effect else {
             break;
         };
-        if !step.is_opened_by_daemon_message || repeated.contains(step.provider_id.as_str()) {
+        if !step.is_opened_by_daemon_message
+            || step.item.run_id != params.run_id
+            || repeated.contains(step.item.provider_id.as_str())
+        {
             break;
         }
-        let Ok(call) = ToolCallId::new(step.provider_id.clone()) else {
+        let Ok(call) = ToolCallId::new(step.item.provider_id.clone()) else {
             break;
         };
         calls.push((call, Arc::clone(line)));

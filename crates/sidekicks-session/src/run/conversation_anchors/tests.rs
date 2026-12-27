@@ -123,9 +123,10 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
         vec![
             anchor(RecordAnchor::TurnOpening(first_item), first_sent),
             anchor(
-                RecordAnchor::Step {
-                    kind: SessionEventType::AgentToolCallInvoked,
-                    id: "call-1".to_owned()
+                RecordAnchor::Tool {
+                    id: "call-1".to_owned(),
+                    server: None,
+                    ending: None,
                 },
                 first_call
             ),

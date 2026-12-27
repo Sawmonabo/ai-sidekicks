@@ -850,6 +850,7 @@ fn sent_message_draft(
         mentions: body.map_or_else(Vec::new, |body| body.mentions.clone()),
         file_mentions: body.map_or_else(Vec::new, |body| body.file_mentions.clone()),
         session_id: item.session_id,
+        provider_prompt_digest: None,
         queue_item_id: Some(item.id),
         client_idempotency_key: item
             .body

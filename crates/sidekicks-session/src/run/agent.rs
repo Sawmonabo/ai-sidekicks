@@ -604,7 +604,8 @@ impl<'connection> RunAgentReader<'connection> {
             .map(|(agent, _)| agent)
     }
 
-    fn read_conversation(
+    /// The run’s durable agent and native child handle from its queued event.
+    pub(crate) fn read_conversation(
         &self,
         session_id: &SessionId,
         run_id: &RunId,

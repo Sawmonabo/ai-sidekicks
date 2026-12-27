@@ -17,6 +17,8 @@ use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
     TOOL_CALL_OPENING_EVENT_TYPE, TURN_STARTED_EVENT_TYPE,
@@ -39,7 +41,9 @@ use sidekicks_store::events::session::read::{
 
 use crate::agent_tree::read::{AgentTreeReadError, SessionTree};
 use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
+use crate::run::agent::RunAgentReader;
 use crate::run::read::read_run_provider;
+use crate::transcript::tool::opening_sql;
 use crate::transcript::turn_attribution::{
     RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
@@ -49,6 +53,10 @@ const QUEUE_ITEM_ADMITTED_EVENT_TYPE: &str = SessionEventType::AgentQueueItemAdm
 const QUEUE_ITEM_CANCELED_EVENT_TYPE: &str = SessionEventType::AgentQueueItemCanceled.as_str();
 const TURN_STEERED_EVENT_TYPE: &str = SessionEventType::AgentTurnSteered.as_str();
 const AGENT_MESSAGE_SENT_EVENT_TYPE: &str = SessionEventType::AgentMessageSent.as_str();
+const SESSION_TOOL: &str = SessionEventType::SessionToolUpdated.as_str();
+const COMPLETED: &str = SessionEventType::AgentToolCallCompleted.as_str();
+const FAILED: &str = SessionEventType::AgentToolCallFailed.as_str();
+const BACKGROUNDED: &str = SessionEventType::AgentToolCallBackgrounded.as_str();
 const THINKING_EVENT_TYPE: &str = SessionEventType::AgentThinkingUpdated.as_str();
 const UNSEEN_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryStepsUnseen.as_str();
 const ADDED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryStepsAdded.as_str();
@@ -58,7 +66,7 @@ const RESOLVED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryResolved.as_
 // The events an anchor or a turn's position comes from: the person's messages, the run that took
 // each and the ones canceled before delivery, the turn starts and steers that place them, the
 // rollbacks that cut them, and the steps.
-const ANCHOR_EVENT_TYPES: [&str; 9] = [
+const ANCHOR_EVENT_TYPES: [&str; 13] = [
     USER_MESSAGE_SENT_EVENT_TYPE,
     QUEUE_ITEM_ADMITTED_EVENT_TYPE,
     QUEUE_ITEM_CANCELED_EVENT_TYPE,
@@ -66,6 +74,10 @@ const ANCHOR_EVENT_TYPES: [&str; 9] = [
     TURN_STEERED_EVENT_TYPE,
     TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
     TOOL_CALL_OPENING_EVENT_TYPE,
+    COMPLETED,
+    FAILED,
+    BACKGROUNDED,
+    SESSION_TOOL,
     AGENT_MESSAGE_SENT_EVENT_TYPE,
     THINKING_EVENT_TYPE,
 ];
@@ -101,16 +113,29 @@ impl ConversationRuns {
             return Ok(None);
         }
         let mut owners = Self::only(target.run_id);
-        for (&run, &index) in &tree.node_of_run {
-            if index != place {
+        let agents = RunAgentReader::new(reader);
+        // The queued event and node are durable together. The later start
+        // notice can be absent after a crash, even for a completed earlier run.
+        for (&run, row) in &tree.runs {
+            let notice = tree.node_of_run.get(&run);
+            if row.reached_by != Some(ChildRunProvenance::ProviderSubagent) {
+                if notice == Some(&place) {
+                    return Ok(None);
+                }
                 continue;
             }
-            let row = tree.run(run)?;
+            let (_, handle) = agents.read_conversation(&target.session_id, &run)?;
+            let same = handle.as_ref() == Some(&node.child_handle);
+            if notice.is_some_and(|&index| (index == place) != same) {
+                return Ok(None);
+            }
+            if !same {
+                continue;
+            }
             let Some(bound) = read_run_provider(reader, &run)? else {
                 return Ok(None);
             };
-            if row.reached_by != Some(ChildRunProvenance::ProviderSubagent)
-                || row.parent_run_id.is_none()
+            if row.parent_run_id.is_none()
                 || (run != target.run_id && !row.state.is_terminal())
                 || bound.independent_owner.is_some()
                 || bound.provider != node.provider_name
@@ -245,7 +270,7 @@ impl ActivePrompts {
                 .into_iter()
                 .filter_map(|anchor| match anchor.anchor {
                     RecordAnchor::TurnOpening(id) => Some(id),
-                    RecordAnchor::Step { .. } => None,
+                    RecordAnchor::Step { .. } | RecordAnchor::Tool { .. } => None,
                 })
                 .collect(),
         ))
@@ -292,9 +317,11 @@ impl ActivePrompts {
 /// the original local record and keep newly imported rows out of that agreement.
 #[derive(Default)]
 pub struct RecoveryPrefix {
+    /// Hosted deliveries already represented by a receipt on this exact leg.
+    pub received: HashSet<String>,
     added_steps: u64,
     terminal_tip: Option<String>,
-    imported: Vec<(SessionEventType, String)>,
+    imported: Vec<(RunId, SessionEventType, String)>,
     unseen: HashMap<RunId, Vec<std::ops::Range<i64>>>,
 }
 
@@ -327,10 +354,10 @@ impl RecoveryPrefix {
                 if step_id_key(kind.as_str()).is_none() {
                     continue;
                 }
-                let Some((stored, id)) = rows.next() else {
+                let Some((run_id, stored, id)) = rows.next() else {
                     return false;
                 };
-                if *stored != kind || *id != step.provider_id {
+                if *run_id != step.item.run_id || *stored != kind || *id != step.item.provider_id {
                     return false;
                 }
                 matched = true;
@@ -413,6 +440,27 @@ fn visit(
         }
     }
     Ok(())
+}
+
+// Resolve by the same occurrence as the transcript. A result can arrive
+// after another server reuses the call id or after a move to the background.
+fn opening_sequence(
+    reader: &Connection,
+    session: &SessionId,
+    sequence: i64,
+) -> rusqlite::Result<Option<i64>> {
+    static OPENING: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT invocation.sequence FROM session_events AS event
+             JOIN session_events AS invocation ON invocation.rowid = {}
+             WHERE event.session_id = ? AND event.sequence = ?",
+            opening_sql("event")
+        )
+    });
+    reader
+        .prepare_cached(&OPENING)?
+        .query_row((session.text().as_str(), sequence), |row| row.get(0))
+        .optional()
 }
 
 /// Read this conversation's anchors through the snapshot's last readable sequence, retaining
@@ -524,7 +572,8 @@ pub fn read_conversation_anchors(
     })?;
     let reads = RunTurnReads::new(reader, move |_| Some(head + 1));
     let mut attribution = SessionTurnAttribution::new(*session_id);
-    let mut anchors = Vec::new();
+    let mut anchors = Vec::<ConversationAnchor>::new();
+    let mut calls = HashMap::new();
     let mut openings = TurnOpenings::default();
     let mut seen_provider_message_ids = HashSet::new();
     visit(reader, session_id, head, &ANCHOR_EVENT_TYPES, |event| {
@@ -534,13 +583,15 @@ pub fn read_conversation_anchors(
                 let SessionEvent::UserMessageSent(sent) = strict_event_of(event, sequence)? else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
-                // A message sent outside the queue opens no turn the provider stamped with its id.
                 if let Some(queue_item_id) = sent.queue_item_id {
                     openings
                         .sent_sequence_by_item
                         .insert(queue_item_id, sequence);
+                    return Ok(());
                 }
-                return Ok(());
+                if sent.provider_prompt_digest.is_none() {
+                    return Ok(());
+                }
             }
             QUEUE_ITEM_ADMITTED_EVENT_TYPE => {
                 let SessionEvent::AgentQueueItemAdmitted(admitted) =
@@ -600,6 +651,23 @@ pub fn read_conversation_anchors(
         if outside_record {
             return Ok(());
         }
+        if event_type == SESSION_TOOL {
+            if let SessionEvent::SessionToolUpdated(SessionToolUpdate::Message(message)) =
+                strict_event_of(event, sequence)?
+                && message.target_session_id == *session_id
+                && message.run_id == Some(stamp.run_id)
+                && message
+                    .receiver_run_id
+                    .is_none_or(|owner| owner == stamp.run_id)
+                && matches!(
+                    message.state,
+                    SessionMessageState::Delivered | SessionMessageState::Replied
+                )
+            {
+                prefix.received.insert(message.message_id);
+            }
+            return Ok(());
+        }
         let Some(provider_id) =
             step_id_key(event_type).and_then(|key| event.payload.get(key)?.as_str())
         else {
@@ -608,7 +676,48 @@ pub fn read_conversation_anchors(
         let kind = SessionEventType::from_wire_name(event_type)
             .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
         if belongs(event) {
-            prefix.imported.push((kind, provider_id.to_owned()));
+            prefix
+                .imported
+                .push((stamp.run_id, kind, provider_id.to_owned()));
+            return Ok(());
+        }
+        if matches!(
+            event_type,
+            TOOL_CALL_OPENING_EVENT_TYPE | COMPLETED | FAILED | BACKGROUNDED
+        ) {
+            let server = event
+                .payload
+                .get("mcpServerLabel")
+                .and_then(|label| label.as_str())
+                .map(str::to_owned);
+            if event_type == TOOL_CALL_OPENING_EVENT_TYPE {
+                calls.insert(sequence, anchors.len());
+                anchors.push(ConversationAnchor {
+                    anchor: RecordAnchor::Tool {
+                        id: provider_id.to_owned(),
+                        server,
+                        ending: None,
+                    },
+                    run_id: stamp.run_id,
+                    sequence,
+                });
+            } else if !event.payload.contains_key("endCause")
+                && (event_type == BACKGROUNDED || !event.payload.contains_key("taskId"))
+                && let Some(opening) = opening_sequence(reader, session_id, sequence)?
+                && let Some(index) = calls.remove(&opening)
+                && let RecordAnchor::Tool {
+                    ending,
+                    server: label,
+                    ..
+                } = &mut anchors[index].anchor
+            {
+                // Results update their own opening. A background task owns
+                // its later completion, including one after daemon settlement.
+                if label.is_none() {
+                    *label = server;
+                }
+                *ending = Some(kind);
+            }
             return Ok(());
         }
         // Only a committed import can account for a thought on its own. Live fragments
@@ -749,11 +858,13 @@ fn strict_event_of(
         .map_err(|cause| ConversationAnchorsReadError::StoredEvent { sequence, cause })
 }
 
-// The provider's id of the step an event records: a tool call's id on its opening, the message's
-// id on an agent message's piece.
+// The provider identity retained on the prompt, invocation, result or message piece.
 fn step_id_key(event_type: &str) -> Option<&'static str> {
     match event_type {
-        TOOL_CALL_OPENING_EVENT_TYPE => Some(TOOL_CALL_ID_PAYLOAD_KEY),
+        USER_MESSAGE_SENT_EVENT_TYPE => Some("providerPromptDigest"),
+        TOOL_CALL_OPENING_EVENT_TYPE | COMPLETED | FAILED | BACKGROUNDED => {
+            Some(TOOL_CALL_ID_PAYLOAD_KEY)
+        }
         AGENT_MESSAGE_SENT_EVENT_TYPE | THINKING_EVENT_TYPE => {
             Some(PROVIDER_MESSAGE_ID_PAYLOAD_KEY)
         }

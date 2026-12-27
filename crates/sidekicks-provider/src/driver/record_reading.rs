@@ -1,7 +1,7 @@
 //! The provider-neutral shapes a record compare reads on its two sides: the daemon's anchors, read
 //! from the session's own log, and the reading a driver answers from the provider's active record.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -14,6 +14,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
+use crate::driver::import::RecordedPrompt;
 use crate::run::delivery::LateAppendableRow;
 
 /// The resumed run and the anchors in its own conversation.
@@ -29,6 +30,8 @@ pub struct ReadRecordParams {
     pub binding_id: RuntimeBindingId,
     /// The provider's helper conversation, absent on the lead.
     pub subagent_id: Option<SubagentId>,
+    /// Exact peer receipts already recorded on this conversation.
+    pub received: Arc<HashSet<String>>,
     /// The session's anchors, oldest first.
     pub anchors: Arc<[ConversationAnchor]>,
 }
@@ -62,7 +65,8 @@ impl ReorderItemId {
     }
 }
 
-/// The rows imported for each item on resume, so live delivery can skip only those same rows.
+/// Exact rows accounted for on resume, by import or by a pending recovery decision.
+/// Live delivery skips only those same rows.
 pub type WrittenItems = BTreeMap<ReorderItemId, BTreeSet<SessionEventType>>;
 
 /// A point both the daemon's log and the provider's record name by the same id.
@@ -71,13 +75,31 @@ pub enum RecordAnchor {
     /// A turn's opening, by the daemon's queued message id the provider keeps as its own prompt
     /// id.
     TurnOpening(QueueItemId),
-    /// A step, by the provider's own id of it: a tool call's id or a message's.
+    /// A call and its own ending. Parallel calls may finish in either order.
+    Tool {
+        /// The provider's original tool use id.
+        id: String,
+        /// The server label if the provider scopes calls by server.
+        server: Option<String>,
+        /// A background transfer leaves settlement to the held task.
+        ending: Option<SessionEventType>,
+    },
+    /// A message or committed thought by its native identity.
     Step {
         /// The same message id can occur on both a thought and its reply.
         kind: SessionEventType,
         /// The native id associated with this event.
         id: String,
     },
+}
+
+/// The original owner and local settlement of an agreed call.
+#[derive(Clone, Copy)]
+pub struct SharedCall {
+    /// The run that recorded the invocation, even after another run resumed.
+    pub run_id: RunId,
+    /// The daemon already recorded a result or transferred it to the background.
+    pub settled: bool,
 }
 
 /// One of the daemon's anchors in the session's log, where the log holds it.
@@ -121,8 +143,10 @@ impl std::fmt::Debug for StepEffect {
 pub struct ProviderStep {
     /// A native cut immediately before this step, absent inside a partly retained turn.
     pub cut_before_turn: Option<ProviderTurnId>,
-    /// The provider's own id of the step: a tool call's id or a message's.
-    pub provider_id: String,
+    /// Original owner and provider identity, also used to suppress live echoes.
+    pub item: ReorderItemId,
+    /// An external prompt awaiting the session's historical row mapper.
+    pub prompt: Option<RecordedPrompt>,
     /// What the step did.
     pub effect: StepEffect,
     /// Whether one of the daemon's queued messages opened the step's turn.
@@ -178,28 +202,53 @@ impl<'a> RecordComparison<'a> {
         }
     }
 
-    /// A native import can have prompts without queue items. Only a daemon
-    /// opening has a stored prompt id to check.
+    /// Match a daemon opening only by its physical queue identity.
     pub fn opening(&mut self, id: &str) -> Option<RunId> {
-        let Some(expected) = self.expected_opening() else {
-            // A new prompt cannot intervene between the opening and an
-            // outstanding step in the same run. Imported turns have their own run.
-            if let (Some(previous), Some(next)) = (
-                self.anchors[..self.through].last(),
-                self.anchors.get(self.through),
-            ) && previous.run_id == next.run_id
-            {
-                self.diverged = true;
-            }
-            return None;
-        };
-        if QueueItemId::new(id).ok() != Some(expected) {
+        let expected = self.expected_opening();
+        if expected.is_none() || QueueItemId::new(id).ok() != expected {
             self.diverged = true;
             return None;
         }
         let owner = self.anchors[self.through].run_id;
         self.through += 1;
         Some(owner)
+    }
+
+    /// A non-queued prompt remains external on later reads. Matching it
+    /// cannot authorize automatic recovery of the activity it opened.
+    pub fn imported_prompt(&mut self, prompt: &RecordedPrompt) -> bool {
+        self.step(
+            prompt.digest.as_str(),
+            Some(SessionEventType::UserMessageSent),
+        )
+    }
+
+    /// Match the invocation in order, retaining its original delivery owner
+    /// for a result that may appear several frames later.
+    pub fn tool(&mut self, id: &str, server: Option<&str>) -> Option<SharedCall> {
+        if !self.diverged
+            && !id.is_empty()
+            && let Some(ConversationAnchor {
+                anchor:
+                    RecordAnchor::Tool {
+                        id: expected,
+                        server: label,
+                        ending,
+                    },
+                run_id,
+                ..
+            }) = self.anchors.get(self.through)
+            && expected == id
+            && label.as_deref() == server
+        {
+            self.through += 1;
+            return Some(SharedCall {
+                run_id: *run_id,
+                settled: ending.is_some(),
+            });
+        }
+        self.diverged = true;
+        None
     }
 
     /// Whether the next position names this step. Live thinking fragments are
@@ -211,7 +260,8 @@ impl<'a> RecordComparison<'a> {
         if !id.is_empty()
             && matches!(
                 self.anchors.get(self.through).map(|item| &item.anchor),
-                Some(RecordAnchor::Step { id: expected, kind: event }) if expected == id && Some(*event) == kind
+                Some(RecordAnchor::Step { id: expected, kind: event })
+                    if expected == id && Some(*event) == kind
             )
         {
             self.through += 1;
@@ -230,7 +280,7 @@ impl<'a> RecordComparison<'a> {
                 .iter()
                 .filter_map(|a| match a.anchor {
                     RecordAnchor::TurnOpening(id) => Some(id),
-                    RecordAnchor::Step { .. } => None,
+                    RecordAnchor::Step { .. } | RecordAnchor::Tool { .. } => None,
                 })
                 .collect(),
         }

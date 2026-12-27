@@ -259,7 +259,7 @@ pub(crate) fn compose_claude_ask_answer(
 }
 
 // The question tool's `answers`, keyed by each question's own text, as Claude Code reads them; a
-// key by header loses the answer. Several picks join with a comma; a skipped question has no key.
+// key by header loses the answer. Picks and typed text join with a comma. Skips have no key.
 fn compose_question_answers(
     questions: &[QuestionPrompt],
     answers: &[QuestionAnswer],
@@ -290,7 +290,7 @@ fn compose_question_annotations(
         .iter()
         .zip(answers)
         .filter_map(|(question, answer)| {
-            let QuestionAnswer::Picked { labels } = answer else {
+            let QuestionAnswer::Picked { labels, .. } = answer else {
                 return None;
             };
             let preview = labels.as_slice().iter().find_map(|label| {

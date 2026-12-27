@@ -525,7 +525,7 @@ fn tool_activity(
 }
 
 /// Pair start, completion and timing by the same provider identity.
-pub(super) fn item_key(run: RunId, id: &str, item: &Map<String, Value>) -> ReorderItemId {
+pub(crate) fn item_key(run: RunId, id: &str, item: &Map<String, Value>) -> ReorderItemId {
     ReorderItemId::new(run, id).on_server(item_server(item))
 }
 
@@ -537,6 +537,11 @@ fn item_server(item: &Map<String, Value>) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// The server label retained by an invocation in the session log.
+pub(crate) fn recorded_server(item: &Map<String, Value>) -> Option<&str> {
+    read_tool_name(item).server_label
 }
 
 /// Only a daemon call needs qualification. Never form another qualified ID from an existing

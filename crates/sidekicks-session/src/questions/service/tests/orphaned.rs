@@ -73,7 +73,7 @@ async fn an_answer_no_held_request_takes_is_orphaned_and_answers_the_question_as
         &handed[0].1,
         QuestionReply::Answers(answers) if matches!(
             &answers[..],
-            [QuestionAnswer::Picked { labels }] if labels.as_slice()[0].as_str() == "Beta"
+            [QuestionAnswer::Picked { labels, text: None }] if labels.as_slice()[0].as_str() == "Beta"
         )
     ));
     assert_eq!(fixture.run_state(), "running");

@@ -290,21 +290,21 @@ impl RunRecoveryAnswer<'_> {
         }
         let mut seen = std::collections::HashSet::new();
         for anchor in params.anchors.iter() {
-            if let RecordAnchor::Step { id, .. } = &anchor.anchor {
+            if let RecordAnchor::Step { id, .. } | RecordAnchor::Tool { id, .. } = &anchor.anchor {
                 seen.insert(id.as_str());
             }
         }
         let mut repeated = std::collections::HashSet::new();
         let mut calls = Vec::new();
         for step in &outcome.surplus {
-            if !seen.insert(step.provider_id.as_str()) {
-                repeated.insert(step.provider_id.as_str());
+            if !seen.insert(step.item.provider_id.as_str()) {
+                repeated.insert(step.item.provider_id.as_str());
             }
             if step
                 .rows
                 .iter()
                 .any(|row| row.event_type() == SessionEventType::AgentToolCallInvoked)
-                && let Ok(id) = ToolCallId::new(step.provider_id.clone())
+                && let Ok(id) = ToolCallId::new(step.item.provider_id.clone())
             {
                 calls.push(id);
             }

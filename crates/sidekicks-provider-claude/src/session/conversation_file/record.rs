@@ -10,14 +10,16 @@ use sidekicks_contracts::event::declared_variants::{AdvisorOutcome, AgentOutputP
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::RecordedPrompt;
 use sidekicks_provider::driver::record_reading::{
-    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
+    ProviderStep, ReadRecordParams, RecordComparison, RecordReading, ReorderItemId, SharedCall,
+    StepEffect, recorded_row,
 };
 use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
 use sidekicks_provider::run::delivery::LateAppendableRow;
@@ -43,6 +45,9 @@ pub(super) struct ClaudeRecordRows {
 pub(super) struct RecordedRow {
     call: Option<String>,
     role: ReorderPairingRole,
+    /// The same occurrence already exists in the session log.
+    pub(super) shared: bool,
+    previous: Option<RunId>,
     advisor_outcome: Option<AdvisorOutcome>,
     /// The row ready for import.
     pub(super) draft: SessionEventDraft,
@@ -58,12 +63,18 @@ impl ClaudeRecordRows {
         }
     }
 
+    /// Keep calls open over a new prompt, including a prompt sent mid-call.
+    pub(super) fn continue_on(&mut self, run: ClaudeBoundRun) {
+        self.run = run;
+    }
+
     /// Reuses the live row mapping, without keeping tool arguments or settling live file writes.
     pub(super) fn read(
         &mut self,
         frame: &mut ClaudeMessageFrame,
         entry: &ConversationEntry,
         at: Option<Timestamp>,
+        mut positions: Option<&mut Positions<'_>>,
     ) -> Result<Vec<RecordedRow>, DriverError> {
         let rows = if entry.entry_type.as_deref() == Some("assistant") {
             let names = mcp_tool_calls(
@@ -84,7 +95,38 @@ impl ClaudeRecordRows {
         };
         rows.into_iter()
             .map(|row| {
-                let delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
+                let mut delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
+                let mut previous = None;
+                let mut shared = false;
+                let call = delivery.tool_call_id.map(|id| id.provider_id);
+                if let Some(positions) = positions.as_deref_mut()
+                    && let Some(id) = call.as_deref()
+                {
+                    match &mut delivery.event.row {
+                        ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(open)) => {
+                            let server = open.mcp_server_label.as_ref().map(|label| label.as_str());
+                            if let Some(owner) = positions.comparison.tool(id, server) {
+                                positions.calls.insert(id.to_owned(), owner);
+                                shared = true;
+                            }
+                        }
+                        ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(result)) => {
+                            if let Some(owner) = positions.calls.remove(id) {
+                                result.run_id = owner.run_id;
+                                previous = Some(owner.run_id);
+                                shared = owner.settled;
+                            }
+                        }
+                        ClaudeRow::Late(LateAppendableRow::AgentToolCallFailed(result)) => {
+                            if let Some(owner) = positions.calls.remove(id) {
+                                result.run_id = owner.run_id;
+                                previous = Some(owner.run_id);
+                                shared = owner.settled;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let advisor_outcome = match &delivery.event.row {
                     ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) => {
                         activity.advisor.as_ref().and_then(|call| call.outcome)
@@ -103,8 +145,18 @@ impl ClaudeRecordRows {
                     .map_err(internal)?
                     .with_content_body(body.unwrap_or_default()),
                 };
+                if call.is_none()
+                    && let Some(positions) = positions.as_deref_mut()
+                {
+                    shared = positions.message(
+                        frame.provider_message_id().unwrap_or_default(),
+                        draft.event_type(),
+                    );
+                }
                 Ok(RecordedRow {
-                    call: delivery.tool_call_id.map(|id| id.provider_id),
+                    call,
+                    shared,
+                    previous,
                     role: delivery.pairing_role,
                     advisor_outcome,
                     draft,
@@ -114,95 +166,142 @@ impl ClaudeRecordRows {
     }
 }
 
-/// Claude writes one prompt under its last submitted id. The preceding
-/// members are listed in delivery order. A copied entry also names its parent.
-pub(super) struct Prompt {
-    earlier: Vec<String>,
-    id: String,
-    copied: Option<String>,
+/// One ordered comparison shared by restart and terminal continuation.
+pub(super) struct Positions<'a> {
+    /// The shared prefix of this branch.
+    pub(super) comparison: RecordComparison<'a>,
+    calls: HashMap<String, SharedCall>,
+    messages: HashSet<(SessionEventType, String)>,
 }
 
-impl Prompt {
-    pub(super) fn of(entry: &ConversationEntry) -> Option<Self> {
-        if !entry.is_person_prompt() && entry.queued_command_id().is_none() {
-            return None;
+impl<'a> Positions<'a> {
+    /// Begin matching the selected active branch.
+    pub(super) fn new(comparison: RecordComparison<'a>) -> Self {
+        Self {
+            comparison,
+            calls: HashMap::new(),
+            messages: HashSet::new(),
         }
-        Some(Self {
-            earlier: entry
-                .merged_send_uuids
-                .as_ref()
-                .map(|ids| ids.0.clone())
-                .unwrap_or_default(),
-            id: entry.message_id()?.to_owned(),
-            copied: entry
-                .forked_from
-                .as_ref()
-                .and_then(|fork| fork.message_uuid.clone()),
-        })
     }
 
-    pub(super) fn compare(&self, comparison: &mut RecordComparison<'_>) -> Option<RunId> {
-        let mut owner = None;
-        for id in &self.earlier {
-            owner = comparison.opening(id);
+    fn message(&mut self, id: &str, kind: SessionEventType) -> bool {
+        let key = (kind, id.to_owned());
+        if !self.comparison.diverged() && self.messages.contains(&key) {
+            return true;
         }
-        let id = self
-            .copied
-            .as_deref()
+        if !self.comparison.step(id, Some(kind)) {
+            return false;
+        }
+        self.messages.insert(key);
+        true
+    }
+
+    /// A system or peer input separates otherwise repeated message ids.
+    pub(super) fn new_message(&mut self) {
+        self.messages.clear();
+    }
+
+    /// Claude stores merged sends under the last id and names the parent of a copy.
+    pub(super) fn opening(&mut self, entry: &ConversationEntry) -> Option<RunId> {
+        self.new_message();
+        self.comparison.expected_opening()?;
+        let mut owner = None;
+        if let Some(earlier) = &entry.merged_send_uuids {
+            for id in &earlier.0 {
+                owner = self.comparison.opening(id);
+            }
+        }
+        let id = original(entry)
             .filter(|id| {
-                comparison
+                self.comparison
                     .expected_opening()
                     .is_some_and(|expected| QueueItemId::new(id).ok() == Some(expected))
             })
-            .unwrap_or(&self.id);
-        let current = comparison.opening(id)?;
+            .or_else(|| entry.message_id())?;
+        let current = self.comparison.opening(id)?;
         owner
             .is_none_or(|earlier| earlier == current)
             .then_some(current)
     }
 }
 
-/// A response can span entries on either side of a call. The daemon
-/// records one position per message within the turn, and one per call.
-pub(super) struct Step {
-    id: String,
-    call: bool,
-    kind: SessionEventType,
+fn original(entry: &ConversationEntry) -> Option<&str> {
+    entry
+        .forked_from
+        .as_ref()
+        .and_then(|fork| fork.message_uuid.as_deref())
 }
 
-impl Step {
-    pub(super) fn of(row: &RecordedRow, frame: &ClaudeMessageFrame) -> Option<Self> {
-        if row.role == ReorderPairingRole::Completion {
-            return None;
-        }
-        Some(Self {
-            id: row
-                .call
-                .as_deref()
-                .or_else(|| frame.provider_message_id())
-                .unwrap_or_default()
-                .to_owned(),
-            call: row.call.is_some(),
-            kind: row.draft.event_type(),
-        })
-    }
+/// A queued command can lack a source UUID but still have an entry UUID.
+pub(super) fn is_command(entry: &ConversationEntry) -> bool {
+    entry
+        .attachment
+        .as_ref()
+        .is_some_and(|attachment| attachment.attachment_type.as_deref() == Some("queued_command"))
+}
 
-    pub(super) fn shared(
-        &self,
-        comparison: &mut RecordComparison<'_>,
-        messages: &mut HashSet<(SessionEventType, String)>,
-    ) -> bool {
-        if !comparison.diverged() && !self.call && messages.contains(&(self.kind, self.id.clone()))
-        {
-            return true;
+/// Read words only from an actual prompt or an admitted mid-turn command.
+pub(super) fn recorded_prompt(
+    entry: &ConversationEntry,
+    text: &str,
+) -> Result<Option<RecordedPrompt>, DriverError> {
+    let words = if entry.is_person_prompt() {
+        let frame = serde_json::from_str::<ClaudeMessageFrame>(text).map_err(internal)?;
+        if frame.is_synthetic() || frame.is_meta() {
+            return Ok(None);
         }
-        if !comparison.step(&self.id, Some(self.kind)) {
-            return false;
+        frame.prompt_text()
+    } else if is_command(entry) {
+        entry
+            .attachment
+            .as_ref()
+            .and_then(|command| command.prompt.clone())
+            .unwrap_or_default()
+    } else {
+        return Ok(None);
+    };
+    let id = original(entry)
+        .or_else(|| entry.message_id())
+        .unwrap_or_default();
+    let at = entry.timestamp().and_then(WireInstant::from_timestamp);
+    Ok(RecordedPrompt::new(
+        id,
+        MessageText::new(words).map_err(internal)?,
+        at,
+    ))
+}
+
+struct Call {
+    opened: bool,
+    effect: StepEffect,
+    command: Option<String>,
+}
+
+impl Call {
+    fn read(frame: &ClaudeMessageFrame, id: &str, opened: bool) -> Self {
+        let mut command = None;
+        let effect = if !opened {
+            StepEffect::Changes
+        } else {
+            match frame.tool_uses().find(|(tool_id, _, _)| *tool_id == id) {
+                Some((_, "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "LSP", _)) => {
+                    StepEffect::ReadOnly
+                }
+                Some((_, "Bash", Some(input))) => {
+                    command = serde_json::from_str::<Command>(input.get())
+                        .ok()
+                        .map(|command| command.command);
+                    StepEffect::Changes
+                }
+                Some(_) => StepEffect::Changes,
+                None => StepEffect::Unreadable,
+            }
+        };
+        Self {
+            opened,
+            effect,
+            command,
         }
-        if !self.call {
-            messages.insert((self.kind, self.id.clone()));
-        }
-        true
     }
 }
 
@@ -220,10 +319,11 @@ pub(crate) async fn read_claude_record_after(
         binding_id: params.binding_id,
     };
     let mut mapper = ClaudeRecordRows::new(params.session_id, run);
-    let mut comparison = RecordComparison::new(&params.anchors);
-    let mut opened = params.subagent_id.is_some();
+    let mut positions = Positions::new(RecordComparison::new(&params.anchors));
+    let mut opened = false;
     let mut on_current_run = opened;
-    let mut messages = HashSet::new();
+    let mut shared = HashMap::<String, Call>::new();
+    let mut committed = 0;
     let mut failure = None;
     let mut calls = HashMap::<String, usize>::new();
     let mut steps = Vec::<ProviderStep>::new();
@@ -233,19 +333,51 @@ pub(crate) async fn read_claude_record_after(
             if entry.links.is_compact_summary == Some(true) {
                 return ControlFlow::Continue(());
             }
-            if let Some(prompt) = Prompt::of(&entry) {
-                messages.clear();
-                let owner = if params.subagent_id.is_some() {
-                    Some(params.run_id)
-                } else {
-                    prompt.compare(&mut comparison)
-                };
-                if owner.is_some() && params.subagent_id.is_none() {
-                    // Only provisional thinking fragments can precede another match.
-                    steps.clear();
+            if entry.is_system_prompt() {
+                positions.new_message();
+                opened = false;
+                on_current_run = false;
+            }
+            if entry.is_person_prompt() || is_command(&entry) {
+                if params.subagent_id.is_some()
+                    && entry.is_person_prompt()
+                    && positions.comparison.expected_opening().is_none()
+                {
+                    // The assignment is sent by the spawning agent.
+                    positions.new_message();
+                    opened = false;
+                    on_current_run = false;
+                    return ControlFlow::Continue(());
                 }
-                opened = owner.is_some();
-                on_current_run = owner == Some(params.run_id);
+                let owner = positions.opening(&entry);
+                if owner.is_some() {
+                    steps.truncate(committed);
+                    opened = true;
+                    on_current_run = owner == Some(params.run_id);
+                    return ControlFlow::Continue(());
+                }
+                let prompt = match recorded_prompt(&entry, text) {
+                    Ok(Some(prompt)) => prompt,
+                    Ok(None) => return ControlFlow::Continue(()),
+                    Err(error) => {
+                        failure = Some(error);
+                        return ControlFlow::Break(());
+                    }
+                };
+                opened = false;
+                on_current_run = false;
+                if positions.comparison.imported_prompt(&prompt) {
+                    steps.truncate(committed);
+                } else {
+                    steps.push(ProviderStep {
+                        cut_before_turn: None,
+                        item: ReorderItemId::new(params.run_id, prompt.digest.as_str()),
+                        effect: StepEffect::Changes,
+                        is_opened_by_daemon_message: false,
+                        prompt: Some(prompt),
+                        rows: Vec::new(),
+                    });
+                }
                 return ControlFlow::Continue(());
             }
             if !matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
@@ -261,82 +393,114 @@ pub(crate) async fn read_claude_record_after(
             if frame.is_synthetic() || frame.is_meta() {
                 return ControlFlow::Continue(());
             }
-            let rows = match mapper.read(&mut frame, &entry, entry.timestamp()) {
-                Ok(rows) => rows,
-                Err(error) => {
-                    failure = Some(error);
-                    return ControlFlow::Break(());
-                }
-            };
+            let rows =
+                match mapper.read(&mut frame, &entry, entry.timestamp(), Some(&mut positions)) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        failure = Some(error);
+                        return ControlFlow::Break(());
+                    }
+                };
             let at = entry.timestamp().and_then(WireInstant::from_timestamp);
             for row in rows {
-                let step = Step::of(&row, &frame);
-                let RecordedRow {
-                    call,
-                    advisor_outcome,
-                    draft,
-                    ..
-                } = row;
-                let row = match &at {
-                    Some(time) => draft.with_occurred_at(time.clone()),
-                    None => draft,
-                };
-                let Some(step) = step else {
-                    if let Some(index) = call.and_then(|id| calls.remove(&id)) {
-                        let step = &mut steps[index];
-                        // Only an actual native result confirms that the paired server call was
-                        // a consultation. An unresolved or foreign call keeps its original effect.
-                        if advisor_outcome.is_some()
-                            && on_current_run
-                            && step.is_opened_by_daemon_message
-                        {
-                            step.effect = StepEffect::ReadOnly;
-                        }
-                        step.rows.push(row);
+                let id = row
+                    .call
+                    .as_deref()
+                    .or_else(|| frame.provider_message_id())
+                    .unwrap_or_default();
+                if row.shared {
+                    if row.role == ReorderPairingRole::Initiation {
+                        shared.insert(id.to_owned(), Call::read(&frame, id, opened));
+                    } else if row.role == ReorderPairingRole::Completion {
+                        shared.remove(id);
                     }
-                    continue;
-                };
-                if step.shared(&mut comparison, &mut messages) {
-                    steps.clear();
+                    if !positions.comparison.diverged() {
+                        steps.truncate(committed);
+                    }
                     continue;
                 }
-                let id = step.id.as_str();
-                let effect = if id.is_empty() {
-                    StepEffect::Unreadable
-                } else if !opened {
-                    StepEffect::Changes
-                } else if call.is_none() {
-                    StepEffect::ReadOnly
-                } else {
-                    match frame.tool_uses().find(|(tool_id, _, _)| *tool_id == id) {
-                        Some((
-                            _,
-                            "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "LSP",
-                            _,
-                        )) => StepEffect::ReadOnly,
-                        Some((_, "Bash", Some(input))) => {
-                            if let Ok(command) = serde_json::from_str::<Command>(input.get()) {
-                                commands.insert(steps.len(), command.command);
+                let draft = match &at {
+                    Some(time) => row.draft.with_occurred_at(time.clone()),
+                    None => row.draft,
+                };
+                let mut call = match row.role {
+                    ReorderPairingRole::Completion => {
+                        if let Some(index) = calls.remove(id) {
+                            let adjacent = index + 1 == steps.len();
+                            let step = &mut steps[index];
+                            if row.advisor_outcome.is_some()
+                                && on_current_run
+                                && step.is_opened_by_daemon_message
+                            {
+                                step.effect = StepEffect::ReadOnly;
                             }
-                            StepEffect::Changes
+                            if adjacent {
+                                step.rows.push(draft);
+                                continue;
+                            }
+                            // A prompt or another call arrived between these
+                            // frames. Keep the result in its actual position.
+                            Call {
+                                opened: step.is_opened_by_daemon_message,
+                                effect: step.effect.clone(),
+                                command: None,
+                            }
+                        } else if let Some(call) = shared.remove(id) {
+                            call
+                        } else {
+                            continue;
                         }
-                        Some(_) => StepEffect::Changes,
-                        None => StepEffect::Unreadable,
+                    }
+                    ReorderPairingRole::Initiation => {
+                        calls.insert(id.to_owned(), steps.len());
+                        Call::read(&frame, id, opened)
+                    }
+                    ReorderPairingRole::Unpaired => {
+                        if let Some(last) = steps.last_mut().filter(|step| {
+                            step.item.provider_id == id
+                                && step
+                                    .rows
+                                    .last()
+                                    .is_some_and(|prior| prior.event_type() == draft.event_type())
+                        }) {
+                            last.rows.push(draft);
+                            continue;
+                        }
+                        Call {
+                            opened,
+                            effect: if id.is_empty() {
+                                StepEffect::Unreadable
+                            } else if opened {
+                                StepEffect::ReadOnly
+                            } else {
+                                StepEffect::Changes
+                            },
+                            command: None,
+                        }
                     }
                 };
-                if call.is_some() {
-                    calls.insert(id.to_owned(), steps.len());
-                } else if let Some(last) = steps.last_mut().filter(|last| last.provider_id == id) {
-                    last.rows.push(row);
-                    continue;
+                if let Some(command) = call.command {
+                    commands.insert(steps.len(), command);
+                }
+                if row.advisor_outcome.is_some()
+                    && call.opened
+                    && row.previous == Some(params.run_id)
+                {
+                    call.effect = StepEffect::ReadOnly;
                 }
                 steps.push(ProviderStep {
                     cut_before_turn: None,
-                    provider_id: id.to_owned(),
-                    effect,
-                    is_opened_by_daemon_message: opened,
-                    rows: vec![row],
+                    item: ReorderItemId::new(row.previous.unwrap_or(params.run_id), id),
+                    prompt: None,
+                    effect: call.effect,
+                    is_opened_by_daemon_message: call.opened,
+                    rows: vec![draft],
                 });
+                if row.previous.is_some() {
+                    // A later matching reply may discard provisional thinking,
+                    // but it cannot erase a result missing from the log.
+                    committed = steps.len();
+                }
             }
             ControlFlow::Continue(())
         })
@@ -345,7 +509,7 @@ pub(crate) async fn read_claude_record_after(
     if let Some(error) = failure {
         return Err(error);
     }
-    let mut reading = comparison.finish(steps);
+    let mut reading = positions.comparison.finish(steps);
     for (index, step) in reading.provider_steps.iter_mut().enumerate() {
         if let Some(line) = commands.remove(&index) {
             step.effect = shell_lines
@@ -359,7 +523,7 @@ pub(crate) async fn read_claude_record_after(
                 .await
                 .map_err(internal)?;
         }
-        if calls.get(&step.provider_id) == Some(&index) {
+        if calls.get(&step.item.provider_id) == Some(&index) {
             step.effect = StepEffect::Unreadable;
         }
     }

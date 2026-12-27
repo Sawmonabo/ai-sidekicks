@@ -313,6 +313,7 @@ fn insert_completed_session(
         mentions: Vec::new(),
         file_mentions: Vec::new(),
         session_id,
+        provider_prompt_digest: None,
         queue_item_id: None,
         client_idempotency_key: None,
         run_id: None,

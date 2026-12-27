@@ -636,8 +636,7 @@ pub struct QuestionWaitSettledPayload {
     pub device_id: Option<DeviceId>,
 }
 
-/// The answer to one question: the picked labels, typed text, a secret, a picked folder's path, or
-/// a skip; each question takes exactly one.
+/// Each question takes one answer. A multi-select may combine picks and free text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -650,6 +649,14 @@ pub enum QuestionAnswer {
     Picked {
         /// Their labels.
         labels: BoundedVec<NonEmptyText, 1, { usize::MAX }>,
+        /// A further answer on an open multi-select, after the picked labels.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "NonEmptyText")]
+        text: Option<NonEmptyText>,
     },
     /// Typed text.
     Typed {
@@ -783,12 +790,7 @@ pub struct QuestionResolveResponse {
     pub state: QuestionResolveState,
 }
 
-/// Why `question.answerInvalid` refused one answer, carried as its `reason`: a secret for a plain
-/// question, a path for a question that takes none, a label the question does not offer, several
-/// labels for a question that takes one, typed text for a question that takes only its options,
-/// typed text that is not a value of the question's kind (a number, a whole number or a flag), a
-/// skip of a field its form requires (a workflow wait's required question or a tool server's
-/// required field), or a value its workflow form field does not take.
+/// The reason an answer failed validation against its question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum QuestionAnswerInvalidReason {
@@ -800,7 +802,7 @@ pub enum QuestionAnswerInvalidReason {
     PathOnPlain,
     /// A label the question does not offer.
     LabelNotOffered,
-    /// Several labels for a question that takes one.
+    /// Several picks or a pick with free text for a question that takes one answer.
     SeveralOnSingle,
     /// Typed text for a question that takes only its options.
     TextOnChoice,
@@ -813,9 +815,8 @@ pub enum QuestionAnswerInvalidReason {
     /// A skip of a field its form requires: a workflow wait's required question or a tool
     /// server's required field.
     SkipOnRequired,
-    /// A value its workflow form field's schema does not take once the kind check passed it: out
-    /// of its bounds or another limit the field sets, or a required field left out. Typed text that
-    /// is no value of the field's kind is refused by the kind first.
+    /// An out-of-range number, empty required text, wrong field value or refused workflow field.
+    /// The field's kind is checked first.
     FieldValueInvalid,
 }
 

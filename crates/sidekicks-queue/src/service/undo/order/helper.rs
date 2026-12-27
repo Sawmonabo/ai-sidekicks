@@ -94,7 +94,14 @@ pub fn record_proof(
         for row in &step.rows {
             rows.push((row.event_type(), row.clone().into_read_content().ok()?));
         }
-        steps.push((&step.provider_id, &step.cut_before_turn, rows));
+        steps.push((
+            step.item.run_id,
+            &step.item.provider_id,
+            &step.item.server,
+            step.prompt.as_ref().map(|prompt| &prompt.digest),
+            &step.cut_before_turn,
+            rows,
+        ));
     }
     let agreement = agreement_proof(params, target, reading)?;
     digest_canonical_json(&serde_json::to_value((agreement, steps)).ok()?).ok()

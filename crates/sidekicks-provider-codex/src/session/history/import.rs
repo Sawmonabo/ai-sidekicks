@@ -12,7 +12,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -26,7 +25,7 @@ use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_workspace::wsl::{distribution_place, placed_path};
 
-use super::record::{RecordedItems, recorded_codex_item};
+use super::record::{RecordedItems, recorded_codex_item, recorded_prompt};
 use super::{CODEX_TURNS_PAGE_LIMIT, read_turns_page};
 use crate::app_server_protocol::{
     THREAD_LIST_METHOD, THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
@@ -350,16 +349,10 @@ fn map_item(
     shells: &Arc<[PathBuf]>,
 ) -> Result<(), CodexError> {
     if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) {
-        if let Some(inputs) = item.get("content").and_then(Value::as_array) {
-            let words = inputs
-                .iter()
-                .filter_map(|input| input.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n");
-            turn.prompt(
-                MessageText::new(words).map_err(internal)?,
-                turn.occurred_at.clone(),
-            );
+        if let Some(prompt) =
+            recorded_prompt(item, turn.occurred_at.clone()).map_err(CodexError::Driver)?
+        {
+            turn.rows.push(ImportedRow::Prompt(prompt));
         }
     } else {
         let rows = recorded_codex_item(item, run, shells).map_err(CodexError::Driver)?;

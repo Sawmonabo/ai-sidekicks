@@ -31,6 +31,7 @@ use crate::plan::PlanId;
 use crate::provider::driver::compaction::CompactionNotApplied;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::question::QuestionId;
+use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
 use crate::run::id::RunId;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
@@ -484,6 +485,14 @@ pub struct UserMessageSentPayload {
     /// Relative paths picked in the text, for display only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
+    /// Identity of a prompt read from native history, without exposing its original id.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub provider_prompt_digest: Option<Sha256Hex>,
     /// The queued message, where the send went through the queue.
     #[serde(
         default,

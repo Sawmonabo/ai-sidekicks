@@ -164,16 +164,23 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const current = questions[page] ?? questions[0];
   const isLast = page === questions.length - 1;
   const canSkip = !isTool && current.required !== true;
-  const canContinue = isTool || drafts.answers[page] !== undefined;
+  const canContinue = isTool || !drafts.results[page]?.missing;
   const advance = (skip: boolean): void => {
     if (disabled) return;
-    const invalid = form.current?.querySelector<HTMLInputElement>("input[data-number-issue]");
-    if (!skip && invalid) {
-      invalid.focus();
+    const invalid = isTool
+      ? drafts.results.findIndex((result) => result.issue !== undefined)
+      : drafts.results[page]?.issue === undefined
+        ? -1
+        : 0;
+    if (!skip && invalid >= 0) {
+      form.current
+        ?.querySelectorAll("section")
+        .item(invalid)
+        ?.querySelector<HTMLElement>("input,button,textarea")
+        ?.focus();
       setAttempts((count) => count + 1);
       return;
     }
-    if (!skip && !canContinue) return;
     if (!isTool && !isLast) {
       if (skip) drafts.skip(page);
       setAttempts(0);
@@ -182,15 +189,6 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
     }
     const answers = drafts.complete(skip ? page : undefined);
     if (answers !== undefined) props.onAnswer(answers);
-    else if (isTool) {
-      const index = drafts.answers.findIndex((answer) => answer === undefined);
-      form.current
-        ?.querySelectorAll("section")
-        .item(index)
-        ?.querySelector<HTMLElement>("input,button,textarea")
-        ?.focus();
-      setAttempts((count) => count + 1);
-    }
   };
   const keyDown = (event: React.KeyboardEvent<HTMLFormElement>): void => {
     if (disabled || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey)
@@ -264,6 +262,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
       >
         {questions.map((prompt, index) => {
           const draft = drafts.drafts[index];
+          const result = drafts.results[index];
           if (draft === undefined || (!isTool && index !== page)) return null;
           return (
             <section key={index} className="meridian-input-ask__question">
@@ -289,9 +288,10 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
               attempts > 0 &&
               prompt.kind !== "integer" &&
               prompt.kind !== "number" &&
-              draft.typedText === "" &&
-              drafts.answers[index] === undefined ? (
-                <p className="meridian-input-ask__issue">Fill in this field</p>
+              result?.issue !== undefined ? (
+                <p role="alert" className="meridian-input-ask__issue">
+                  {result.issue}
+                </p>
               ) : null}
             </section>
           );
@@ -364,7 +364,8 @@ function AnswerFields(props: {
   readonly attempts: number;
 }): React.JSX.Element {
   const { prompt, draft, questionIndex, questionDrafts } = props;
-  const typeAnswer = (text: string): void => questionDrafts.typeAnswer(questionIndex, text);
+  const typeAnswer = (text: string, unreadableNumber?: boolean): void =>
+    questionDrafts.typeAnswer(questionIndex, text, unreadableNumber);
   if (prompt.secret)
     return (
       <SecretAnswerField
@@ -381,7 +382,8 @@ function AnswerFields(props: {
       return (
         <NumberAnswerField
           prompt={prompt}
-          draft={draft.typedText}
+          draft={draft}
+          issue={questionDrafts.results[questionIndex]?.issue}
           onDraftChange={typeAnswer}
           attempts={props.attempts}
         />

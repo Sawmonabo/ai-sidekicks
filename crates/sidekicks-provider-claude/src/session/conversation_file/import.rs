@@ -9,7 +9,6 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
@@ -21,7 +20,7 @@ use sidekicks_provider::driver::import::terminal::{
 };
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource,
-    ImportedConversation, ImportedTurn, ReturnedHistory, StoredConversation,
+    ImportedConversation, ImportedRow, ImportedTurn, ReturnedHistory, StoredConversation,
 };
 use sidekicks_provider::installation::import_places;
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
@@ -31,7 +30,7 @@ use sidekicks_provider::wsl::{GuestHome, account_guest};
 use sidekicks_workspace::wsl::placed_path;
 
 use super::chain::{ActiveChain, active_chain};
-use super::record::ClaudeRecordRows;
+use super::record::{ClaudeRecordRows, Positions, is_command, recorded_prompt};
 use super::{
     ConversationEntry, find_claude_conversation_file, list_project_folders, read_conversation_lines,
 };
@@ -337,7 +336,7 @@ async fn mapped_turns(
             if !inside {
                 return ControlFlow::Continue(());
             }
-            let result = append_entry(&entry, text, session_id, &mut turns, &mut rows);
+            let result = append_entry(&entry, text, session_id, &mut turns, &mut rows, None);
             if let Err(error) = result {
                 failure = Some(error);
                 return ControlFlow::Break(());
@@ -491,52 +490,111 @@ pub(super) fn append_entry(
     session_id: SessionId,
     turns: &mut Vec<ImportedTurn>,
     mapper: &mut Option<ClaudeRecordRows>,
-) -> Result<(), DriverError> {
+    mut positions: Option<&mut Positions<'_>>,
+) -> Result<bool, DriverError> {
     let timestamp = entry.timestamp();
     let at = timestamp.and_then(WireInstant::from_timestamp);
-    match entry.entry_type.as_deref() {
-        Some("assistant" | "user") => {}
-        Some("attachment") => {
-            if let Some(attachment) = &entry.attachment
-                && attachment.attachment_type.as_deref() == Some("queued_command")
-                && let Some(prompt) = &attachment.prompt
-                && let Some(turn) = turns.last_mut()
-            {
-                turn.prompt(MessageText::new(prompt.clone()).map_err(internal)?, at);
-            }
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
-    let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
-    if entry.links.is_compact_summary == Some(true) || frame.is_synthetic() || frame.is_meta() {
-        return Ok(());
+    if entry.links.is_compact_summary == Some(true) {
+        return Ok(false);
+    }
+    if entry.is_system_prompt()
+        && let Some(positions) = positions.as_deref_mut()
+    {
+        positions.new_message();
     }
     let prompt = entry.is_person_prompt();
-    if prompt || turns.is_empty() {
-        let turn = ImportedTurn::new(at.clone());
-        *mapper = Some(ClaudeRecordRows::new(
-            session_id,
-            ClaudeBoundRun {
-                run_id: turn.run_id,
-                binding_id: mint_runtime_binding_id(),
-            },
-        ));
-        turns.push(turn);
+    let command = is_command(entry);
+    if prompt || command {
+        if let Some(positions) = positions.as_deref_mut()
+            && positions.opening(entry).is_some()
+        {
+            discard_fragments(turns);
+            return Ok(false);
+        }
+        let Some(recorded) = recorded_prompt(entry, text)? else {
+            return Ok(false);
+        };
+        if let Some(positions) = positions
+            && positions.comparison.imported_prompt(&recorded)
+        {
+            discard_fragments(turns);
+            return Ok(false);
+        }
+        if prompt || turns.is_empty() {
+            open_turn(session_id, turns, mapper, at);
+        }
+        turns
+            .last_mut()
+            .expect("the turn has been opened")
+            .rows
+            .push(ImportedRow::Prompt(recorded));
+        return Ok(true);
     }
-    let turn = turns.last_mut().expect("the turn has been opened");
-    if prompt {
-        turn.prompt(MessageText::new(frame.prompt_text()).map_err(internal)?, at);
-    } else {
-        let rows = mapper
-            .as_mut()
-            .expect("the turn has a mapper")
-            .read(&mut frame, entry, timestamp)?;
-        for row in rows {
+    if !matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
+        return Ok(false);
+    }
+    let mut frame: ClaudeMessageFrame = serde_json::from_str(text).map_err(internal)?;
+    if frame.is_synthetic() || frame.is_meta() {
+        return Ok(false);
+    }
+    if turns.is_empty() {
+        open_turn(session_id, turns, mapper, at.clone());
+    }
+    let rows = mapper.as_mut().expect("the turn has a mapper").read(
+        &mut frame,
+        entry,
+        timestamp,
+        positions.as_deref_mut(),
+    )?;
+    let mut added = false;
+    for row in rows {
+        if row.shared {
+            if positions
+                .as_ref()
+                .is_some_and(|positions| !positions.comparison.diverged())
+            {
+                discard_fragments(turns);
+            }
+        } else {
+            let turn = turns.last_mut().expect("the turn has been opened");
+            if turn.rows.is_empty() {
+                turn.occurred_at.clone_from(&at);
+            }
             turn.record(row.draft, at.clone());
+            added = true;
         }
     }
-    Ok(())
+    Ok(added)
+}
+
+// An agreed entry retires only provisional thinking. Never discard
+// a newly observed result when a later message also matches.
+fn discard_fragments(turns: &mut [ImportedTurn]) {
+    if let Some(turn) = turns.last_mut() {
+        while matches!(turn.rows.last(), Some(ImportedRow::Event(row))
+            if row.event_type() == SessionEventType::AgentThinkingUpdated)
+        {
+            turn.rows.pop();
+        }
+    }
+}
+
+fn open_turn(
+    session_id: SessionId,
+    turns: &mut Vec<ImportedTurn>,
+    mapper: &mut Option<ClaudeRecordRows>,
+    at: Option<WireInstant>,
+) {
+    let turn = ImportedTurn::new(at);
+    let run = ClaudeBoundRun {
+        run_id: turn.run_id,
+        binding_id: mint_runtime_binding_id(),
+    };
+    match mapper {
+        Some(rows) => rows.continue_on(run),
+        None => *mapper = Some(ClaudeRecordRows::new(session_id, run)),
+    }
+    turns.push(turn);
 }
 
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {

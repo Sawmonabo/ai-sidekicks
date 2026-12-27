@@ -12,21 +12,28 @@ export interface QuestionDraft {
   readonly picks: readonly string[];
   readonly typedText: string;
   readonly secretValue: string;
+  readonly unreadableNumber: boolean;
   readonly isSkipped: boolean;
 }
 
 /** The record's drafts in page order. Skipping never leaks the draft to the wire. */
 export interface QuestionDraftsHandle {
   readonly drafts: readonly QuestionDraft[];
-  readonly answers: readonly (QuestionAnswer | undefined)[];
+  readonly results: readonly DraftResult[];
   readonly complete: (skip?: number) => NonNullable<QuestionResolveRequest["answers"]> | undefined;
   readonly pickOption: (index: number, label: string) => void;
-  readonly typeAnswer: (index: number, text: string) => void;
+  readonly typeAnswer: (index: number, text: string, unreadableNumber?: boolean) => void;
   readonly enterSecret: (index: number, value: string) => void;
   readonly skip: (index: number) => void;
 }
 
-const EMPTY_DRAFT: QuestionDraft = { picks: [], typedText: "", secretValue: "", isSkipped: false };
+const EMPTY_DRAFT: QuestionDraft = {
+  picks: [],
+  typedText: "",
+  secretValue: "",
+  unreadableNumber: false,
+  isSkipped: false,
+};
 
 /** Holds one draft per page in a component keyed by question id. */
 export function useQuestionDrafts(
@@ -42,12 +49,12 @@ export function useQuestionDrafts(
       current.map((draft, i) => (i === index ? { ...draft, isSkipped: false, ...change } : draft)),
     );
   };
-  const answers = questions.map((prompt, index) => answerOf(drafts[index] ?? EMPTY_DRAFT, prompt));
+  const results = questions.map((prompt, index) => answerOf(drafts[index] ?? EMPTY_DRAFT, prompt));
   return {
     drafts,
-    answers,
+    results,
     complete: (skip) => {
-      const [first, ...rest] = answers.map((answer, index): QuestionAnswer | undefined =>
+      const [first, ...rest] = results.map(({ answer }, index): QuestionAnswer | undefined =>
         index === skip ? { kind: "skipped" } : answer,
       );
       if (first === undefined || !rest.every((answer) => answer !== undefined)) return undefined;
@@ -55,15 +62,20 @@ export function useQuestionDrafts(
     },
     pickOption: (index, label) => {
       const picked = drafts[index]?.picks ?? [];
-      const picks =
-        questions[index]?.severalAnswers === true
-          ? picked.includes(label)
-            ? picked.filter((item) => item !== label)
-            : [...picked, label]
-          : [label];
-      update(index, { picks, typedText: "" });
+      const several = questions[index]?.severalAnswers === true;
+      const picks = several
+        ? picked.includes(label)
+          ? picked.filter((item) => item !== label)
+          : [...picked, label]
+        : [label];
+      update(index, several ? { picks } : { picks, typedText: "" });
     },
-    typeAnswer: (index, typedText) => update(index, { picks: [], typedText }),
+    typeAnswer: (index, typedText, unreadableNumber = false) =>
+      update(index, {
+        typedText,
+        unreadableNumber,
+        ...(questions[index]?.severalAnswers === true ? {} : { picks: [] }),
+      }),
     enterSecret: (index, secretValue) => update(index, { secretValue }),
     skip: (index) => update(index, { ...EMPTY_DRAFT, isSkipped: true }),
   };
@@ -78,14 +90,44 @@ function initialDraft(prompt: QuestionPrompt): QuestionDraft {
   return { ...EMPTY_DRAFT, typedText: String(value) };
 }
 
-function answerOf(draft: QuestionDraft, prompt: QuestionPrompt): QuestionAnswer | undefined {
-  if (draft.isSkipped) return { kind: "skipped" };
+type DraftResult =
+  | { readonly answer: QuestionAnswer; readonly issue?: never; readonly missing?: never }
+  | { readonly issue: string; readonly missing?: true; readonly answer?: never };
+
+function answerOf(draft: QuestionDraft, prompt: QuestionPrompt): DraftResult {
+  if (draft.isSkipped) return { answer: { kind: "skipped" } };
+  const empty: DraftResult =
+    prompt.required === false
+      ? { answer: { kind: "skipped" } }
+      : { issue: "Fill in this field", missing: true };
   if (prompt.secret)
     return draft.secretValue.trim().length > 0
-      ? { kind: "secret", value: draft.secretValue }
-      : undefined;
+      ? { answer: { kind: "secret", value: draft.secretValue } }
+      : empty;
   const [first, ...others] = draft.picks;
-  if (first !== undefined) return { kind: "picked", labels: [first, ...others] };
-  if (draft.typedText.trim().length > 0) return { kind: "typed", text: draft.typedText };
-  return prompt.required === false ? { kind: "skipped" } : undefined;
+  const text = draft.typedText.trim().length > 0 ? draft.typedText : undefined;
+  if (first !== undefined)
+    return {
+      answer: {
+        kind: "picked",
+        labels: [first, ...others],
+        ...(text !== undefined && prompt.severalAnswers && prompt.required === undefined
+          ? { text }
+          : {}),
+      },
+    };
+  // An unreadable number and a deliberately empty optional field both have an empty DOM value.
+  if (draft.unreadableNumber) return { issue: "That is not a number." };
+  if (text === undefined) return empty;
+  if (prompt.kind === "number" || prompt.kind === "integer") {
+    const number = Number(text);
+    if (!Number.isFinite(number)) return { issue: "That is not a number." };
+    if (prompt.kind === "integer" && !Number.isInteger(number))
+      return { issue: "That is not a whole number" };
+    if (prompt.minimum !== undefined && number < prompt.minimum)
+      return { issue: `Enter ${String(prompt.minimum)} or more` };
+    if (prompt.maximum !== undefined && number > prompt.maximum)
+      return { issue: `Enter ${String(prompt.maximum)} or less` };
+  }
+  return { answer: { kind: "typed", text } };
 }

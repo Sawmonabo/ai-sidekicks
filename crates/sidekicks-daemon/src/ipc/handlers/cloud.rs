@@ -741,6 +741,7 @@ impl CloudMethods {
                 mentions: Vec::new(),
                 file_mentions: Vec::new(),
                 session_id: session,
+                provider_prompt_digest: None,
                 queue_item_id: None,
                 client_idempotency_key: None,
                 run_id: None,
