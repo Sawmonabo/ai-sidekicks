@@ -63,6 +63,8 @@ pub fn run() -> Result<()> {
     let settings = volume.settings(&config)?;
     let store = Arc::new(Mutex::new(database::open(&volume)?));
     let admission = AccountFileAdmission::new(Arc::clone(&store), read_wall_clock);
+    let mut stateless = build_stateless_routers(|name| config.public_setting(name));
+    stateless.push(super::web::routes(Ok(settings.origin.clone())));
     let routes = AccountRoutes::new(
         Arc::clone(&store),
         Verifier,
@@ -72,7 +74,6 @@ pub fn run() -> Result<()> {
     )
     .with_delegated_zone(config.dns_bind().is_some());
     let sockets = routes.sockets();
-    let stateless = build_stateless_routers(|name| config.public_setting(name));
     let router = build_router(build_account_router(routes, admission), stateless)
         .layer(from_fn_with_state(config.proxy(), identify));
     // Drop the runtime, including any blocking tasks still finishing, before the volume lock.

@@ -62,7 +62,7 @@ sidekicks-platforms = { workspace = true, optional = true }
 sidekicks-std = { workspace = true, features = ["outbound-http"] }
 stun-types = { workspace = true, optional = true }
 tokio.workspace = true
-tokio-util = { workspace = true, optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 

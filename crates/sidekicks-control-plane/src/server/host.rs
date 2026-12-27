@@ -18,6 +18,7 @@ use tower_service::Service;
 use worker::send::{SendFuture, SendWrapper};
 use worker::{Delay, Env, HttpRequest};
 
+use crate::account::settings::read_origin;
 use crate::account::{build_stateless_routers, list_account_route_paths};
 use crate::server::gate::{BOOTSTRAP_ENABLED_KEY, ENVIRONMENT_KEY, check_request_gates};
 use crate::server::log_internal_failure;
@@ -113,7 +114,9 @@ pub(crate) async fn serve(mut request: HttpRequest, env: Env) -> Response<Body> 
 // The routes that read no store, served here, and the account's routes, each forwarded to the
 // account object, with the edge's own 404 and 405 for a path or a method none of them serves.
 fn build_router(env: &Env) -> Router {
-    let stateless = build_stateless_routers(|name| read_setting(env, name));
+    let read = |name| read_setting(env, name);
+    let mut stateless = build_stateless_routers(read);
+    stateless.push(super::web::routes(read_origin(read), env));
     let env = SendWrapper::new(env.clone());
     let forward = move |request: Request| forward_to_account_object(env.clone(), request);
     let account = list_account_route_paths()

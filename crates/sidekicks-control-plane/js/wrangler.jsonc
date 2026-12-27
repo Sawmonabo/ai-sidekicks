@@ -9,6 +9,13 @@
     "command": "worker-build --release --out-dir js/dist",
     "watch_dir": ["../src", "passkey.mjs", "push.mjs"],
   },
+  "assets": {
+    "directory": "../../../apps/desktop/out/web",
+    "binding": "WEB",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none",
+  },
   "durable_objects": {
     "bindings": [
       { "name": "ACCOUNT", "class_name": "AccountObject" },
@@ -40,6 +47,13 @@
       "workers_dev": false,
       "preview_urls": false,
       "vars": { "ENVIRONMENT": "production" },
+      "assets": {
+        "directory": "../../../apps/desktop/out/web",
+        "binding": "WEB",
+        "run_worker_first": true,
+        "html_handling": "none",
+        "not_found_handling": "none",
+      },
       "durable_objects": {
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountObject" },

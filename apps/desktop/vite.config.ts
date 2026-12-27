@@ -9,6 +9,12 @@ import { overlayScrollbarBundlePlugin } from "./vitest/overlay-scrollbar-bundle.
 import manifest from "./package.json" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "src/renderer/web");
+// A single flat asset namespace keeps source paths and font names out of request paths.
+// Worker entries have a distinct name so only their responses allow WebAssembly compilation.
+const assets = {
+  assetFileNames: "assets/a-[hash][extname]",
+  chunkFileNames: "assets/c-[hash].js",
+};
 const webConfig: UserConfig = defineConfig({
   root,
   publicDir: false,
@@ -30,6 +36,7 @@ const webConfig: UserConfig = defineConfig({
   ],
   worker: {
     format: "es",
+    rolldownOptions: { output: { ...assets, entryFileNames: "assets/worker-[hash].js" } },
     plugins: () => [workerPackageBuildsPlugin(), parserThreadWorkerPlugin()],
   },
   build: {
@@ -41,8 +48,8 @@ const webConfig: UserConfig = defineConfig({
         worker: resolve(root, "../src/services/web/worker.ts"),
       },
       output: {
-        entryFileNames: (chunk) =>
-          chunk.name === "worker" ? "worker.js" : "assets/[name]-[hash].js",
+        ...assets,
+        entryFileNames: (chunk) => (chunk.name === "worker" ? "worker.js" : "assets/e-[hash].js"),
       },
     },
   },

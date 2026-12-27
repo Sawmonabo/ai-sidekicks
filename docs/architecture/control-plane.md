@@ -39,6 +39,12 @@ The Control Plane exists so a user's devices can reach the machine a session run
 - Shared contracts consumed here: `crates/sidekicks-contracts/` (its generated TypeScript in `crates/sidekicks-contracts/js/`)
 - Shared client-facing transport types consumed here: `crates/sidekicks-client/` (its addon crate `crates/sidekicks-client-addon/` and that addon's Node-API package `crates/sidekicks-client-addon/js/`)
 
+## Browser client
+
+The issuer serves the standalone web build from `apps/desktop/out/web/`. The Worker reads that directory through its `WEB` static asset binding after the request gates. The native relay reads the same artifact from a read-only `web/` directory beside its private `data/` directory. Neither Rust build needs the web artifact at compile time.
+
+The root request returns the application document directly. Device-link fragments stay in the browser. Only the document, icon, push worker and bundled assets use these routes. An unknown path never receives the application document.
+
 ## Data Flow
 
 1. The person's first machine signs in and opens the account's statement chain with a `machine.added` statement it signs itself. Its registration carries its id, public key, name, platform and service version.

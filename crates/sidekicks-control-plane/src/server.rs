@@ -12,6 +12,8 @@ pub(crate) mod host;
 pub mod native;
 pub mod received_json;
 pub mod router;
+#[cfg(any(target_arch = "wasm32", feature = "self-host"))]
+mod web;
 
 /// Only ordinary public unicast addresses. In particular, reject transition
 /// prefixes carrying embedded destinations, local metadata and test networks.
