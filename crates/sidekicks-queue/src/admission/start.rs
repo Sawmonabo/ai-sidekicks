@@ -13,6 +13,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ProviderDriver, SessionLaunch};
 use sidekicks_provider::driver::session_control::SessionAccountPin;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::driver_resolution::{
@@ -125,6 +126,12 @@ impl QueueAdmission {
             committed,
             leg,
         } = route;
+        if let Some(target) = &leg {
+            self.deps
+                .provider_sessions
+                .require_leg_writer(session_id, target, WriterRead::Current)
+                .await?;
+        }
         let account_pin = SessionAccountPin::for_binding(pin.as_ref());
         let (provider_account_id, runtime_metadata) = match leg {
             Some(leg) => (
@@ -147,6 +154,16 @@ impl QueueAdmission {
                 runtime_metadata,
             },
         })
+    }
+
+    /// Check the committed session under the queue hold as well as the route
+    /// selected earlier. No mutation or driver launch is performed.
+    pub(crate) async fn require_writer(&self, session_id: SessionId) -> Result<(), QueueError> {
+        Ok(self
+            .deps
+            .provider_sessions
+            .require_writer(session_id, WriterRead::Current)
+            .await?)
     }
 
     /// No queue hold crosses a launch check or wait. A dispatched recovery

@@ -7,6 +7,7 @@ use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::checkpoints::resends::is_resend_returned;
 use sidekicks_session::queue_store::{QueueItemRecord, placement_statements};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -107,7 +108,10 @@ impl RunQueue {
                 answers_question_id: None,
                 output_speed_for_turn: resend.output_speed_for_turn,
             };
-            if let Err(error) = self.create(request, device_id).await {
+            if let Err(error) = self
+                .create_message(request, device_id, WriterRead::Current)
+                .await
+            {
                 first_failure = Some(error);
             }
         }

@@ -1,4 +1,4 @@
-//! A session at its spend limit keeps its messages. A raise wakes only this session's starts.
+//! A session waiting for its writer or spend limit keeps its messages.
 
 use std::sync::{Arc, LazyLock};
 
@@ -9,6 +9,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::run::read::read_run_through;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -17,6 +19,7 @@ use tokio::sync::watch;
 
 use super::QueueAdmission;
 use crate::error::QueueError;
+use crate::memory_gate::MemoryAdmissionState;
 
 /// The accountant's admission check. A hold never consumes a queue item.
 pub trait SpendHold: Send + Sync {
@@ -106,6 +109,87 @@ impl QueueAdmission {
         changes
     }
 
+    async fn still_waiting(&self, run_id: RunId) -> Result<bool, QueueError> {
+        if self.lock().released_before_enqueue.contains(&run_id) {
+            return Ok(false);
+        }
+        Ok(read_run_through::<QueueError>(&self.deps.pool, run_id)
+            .await?
+            .is_some_and(|run| matches!(run.state, RunState::Queued | RunState::Interrupted)))
+    }
+
+    /// Lead work already accepted remains queued while the provider has an
+    /// external writer. Follow its process exit, cancellation and shutdown
+    /// without holding the queue lock or treating a wait as failed delivery.
+    pub(super) async fn wait_for_lead(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        spend: &mut watch::Receiver<()>,
+    ) -> Result<bool, QueueError> {
+        let mut changes = self.run_changes.follow(session_id);
+        let mut stopping = self.stopping.subscribe();
+        let mut parked = false;
+        loop {
+            if !self.wait_for_spend(session_id, run_id, spend).await? {
+                return Ok(false);
+            }
+            let sessions = &self.deps.provider_sessions;
+            let writer = sessions
+                .conversation_writer(session_id, WriterRead::Current)
+                .await?;
+            if writer == ConversationWriter::Available {
+                if !parked {
+                    return Ok(true);
+                }
+                let Some(mut admitted) = self.rejoin_after_writer(run_id)? else {
+                    return Ok(false);
+                };
+                parked = false;
+                tokio::select! {
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                    result = admitted.wait_for(Option::is_some) => if result.is_err() {
+                        return Ok(false);
+                    },
+                }
+                // A replacement could have opened while we waited for memory.
+                continue;
+            }
+
+            if !self.still_waiting(run_id).await? {
+                return Ok(false);
+            }
+            // Leave an interruption's existing parked place for its usual continue.
+            if !parked
+                && let Some(place) = self.lock().places.get(&run_id)
+                && place.state() == MemoryAdmissionState::Admitted
+            {
+                place.park()?;
+                parked = true;
+            }
+            let released = async {
+                if writer == ConversationWriter::External
+                    && sessions
+                        .conversation_writer(session_id, WriterRead::AfterExit)
+                        .await?
+                        == ConversationWriter::Available
+                {
+                    return Ok::<_, QueueError>(());
+                }
+                // Without a reliable process pin, retry only on a session change.
+                std::future::pending().await
+            };
+            tokio::select! {
+                _ = stopping.wait_for(|stop| *stop) => return Ok(false),
+                changed = changes.changed() => if changed.is_err() { return Ok(false); },
+                result = released => result?,
+            }
+            if !self.still_waiting(run_id).await? {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Subscribes before the check so a concurrent raise cannot be missed. Closing or canceling
     /// a held run ends its wait without starting it or timing its messages out.
     pub(super) async fn wait_for_spend(
@@ -124,13 +208,7 @@ impl QueueAdmission {
         let mut changes = self.run_changes.follow(session_id);
         let mut stopping = self.stopping.subscribe();
         while self.reached_limit(session_id).await?.is_some() {
-            if self.lock().released_before_enqueue.contains(&run_id)
-                || read_run_through::<QueueError>(&self.deps.pool, run_id)
-                    .await?
-                    .is_none_or(|run| {
-                        !matches!(run.state, RunState::Queued | RunState::Interrupted)
-                    })
-            {
+            if !self.still_waiting(run_id).await? {
                 return Ok(false);
             }
             tokio::select! {

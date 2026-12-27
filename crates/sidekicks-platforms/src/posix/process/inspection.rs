@@ -57,6 +57,20 @@ pub fn read_process_arguments(process: &PinnedProcess) -> io::Result<Option<Vec<
     Ok(arguments)
 }
 
+/// Pin a live process for a writer check. A child may have exited but still
+/// occupy its id until reaped. Inaccessible processes fail the check.
+pub fn pin_live_process(id: u32) -> io::Result<Option<PinnedProcess>> {
+    let Some(process) = pin_running_process(id)? else {
+        return Ok(None);
+    };
+    // The descriptor reports a pending exit even on the first zero-time wait.
+    #[cfg(target_os = "linux")]
+    if process.wait_for_exit(std::time::Duration::ZERO)? {
+        return Ok(None);
+    }
+    Ok(Some(process))
+}
+
 /// Pins a running process for identity reads. Returns `None` if the process is gone or hidden,
 /// and fails with the system's error if the read is otherwise refused.
 pub fn pin_process_for_inspection(id: u32) -> io::Result<Option<PinnedProcess>> {

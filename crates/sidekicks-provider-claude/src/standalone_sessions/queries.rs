@@ -7,6 +7,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
@@ -20,7 +22,7 @@ use sidekicks_provider::driver::import::terminal::{
     READ_PAGE_MAX_BYTES, TerminalPage, TerminalRead,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionWaitEnd, TerminalSessionQueries, TerminalTurn, conversation_reference,
+    SessionWaitEnd, TerminalSessionQueries, TerminalTurn, WriterRead, conversation_reference,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
@@ -57,6 +59,23 @@ impl TerminalSessionQueries for ClaudeDriver {
                 .bound_home(&binding.spawn_config.provider_account_id, None)
                 .ok(),
         }
+    }
+
+    fn conversation_writer<'read>(
+        &'read self,
+        session_id: SessionId,
+        binding: &'read RuntimeBinding,
+        read: WriterRead,
+    ) -> BoxFuture<'read, ConversationWriter> {
+        Box::pin(async move {
+            match self.saved_writer(session_id, binding, read).await {
+                Ok(writer) => writer,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "could not verify the conversation writer");
+                    ConversationWriter::Unverified
+                }
+            }
+        })
     }
 
     fn ask_terminal_session(

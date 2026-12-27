@@ -198,6 +198,7 @@ impl ClaudeSessionEstablishment {
         let began_at = Timestamp::now();
         let answer = match self.try_resume(params, began_at, conversation).await {
             Ok(answer) => answer,
+            Err(error @ ClaudeEstablishmentError::Writer(_)) => return Err(error.into()),
             Err(
                 error @ ClaudeEstablishmentError::Session(ClaudeSessionError::Unavailable {
                     reason: ClaudeSessionUnavailableReason::AgentFolderChanged,
@@ -331,6 +332,14 @@ impl ClaudeSessionEstablishment {
                         }
                         checked.map_err(|error| unreadable(std::io::Error::other(error)))?;
                     }
+                    self.sources
+                        .check_writer(
+                            &live.spawn_bound_legs,
+                            &live.provider_session_id,
+                            Some(&live),
+                        )
+                        .await
+                        .map_err(ClaudeEstablishmentError::Writer)?;
                     let reuse = self.reuse_admission(&live, &params).await;
                     if self
                         .slots

@@ -135,8 +135,10 @@ pub fn pin_process_for_inspection(id: u32) -> io::Result<Option<PinnedProcess>> 
     }
 }
 
-// A socket query must distinguish a listener we cannot inspect from an absent one.
-fn pin_live_process(id: u32) -> io::Result<Option<PinnedProcess>> {
+/// Pin with query and synchronization rights only. Returns no pin for a
+/// process that has exited. Inaccessible processes and other OS errors fail
+/// the check so a missing pin cannot authorize a competing writer.
+pub fn pin_live_process(id: u32) -> io::Result<Option<PinnedProcess>> {
     let handle = match open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
         Ok(handle) => handle,
         Err(error) if win32_code(&error) == Some(ERROR_INVALID_PARAMETER) => return Ok(None),

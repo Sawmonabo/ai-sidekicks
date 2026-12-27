@@ -1,5 +1,5 @@
 //! Claude Code's live-session registry: the `sessions/<pid>.json` file each running Claude Code
-//! session keeps in its config folder, read only where a session's inbox socket is needed, which no
+//! session keeps in its config folder, read to verify a writer or find an inbox socket, which no
 //! supported answer gives: delivery to a session typed in a terminal finds its socket by its
 //! `sessionId`, and the send hook judges a target by the `name`, socket and `hostSessionId` each
 //! running session's entry holds. The list of those sessions is Claude Code's own
@@ -17,15 +17,17 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_platforms::{
-    LocalSocketAddress, PathRules, ProcessRecord, local_socket_address, pin_process_for_inspection,
+    LocalSocketAddress, PathRules, PinnedProcess, ProcessRecord, local_socket_address,
+    pin_live_process, pin_process_for_inspection,
 };
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_messages::conversation_reference;
+use sidekicks_provider::driver::session_messages::{WriterRead, conversation_reference};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::lenient_json::read_lenient;
@@ -79,6 +81,80 @@ pub(crate) struct TerminalSession {
     pub(crate) session: ClaudeLiveSession,
     /// Its identity, to compare with the connected peer on each write.
     pub(crate) process: ProcessRecord,
+}
+
+/// Check only entries that could represent this conversation. A stale registry
+/// file without a living process cannot keep the conversation locked. Compare an
+/// app process using its launch pin, since a PID by itself can be reused.
+pub(crate) async fn conversation_writer(
+    folder: &Path,
+    native: &str,
+    app: Option<PinnedProcess>,
+    read: WriterRead,
+) -> io::Result<ConversationWriter> {
+    let mut ended: Option<ProcessRecord> = None;
+    loop {
+        let files = match list_registry_files(&folder.join(REGISTRY_FOLDER)).await {
+            Ok(files) => files,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ConversationWriter::Available);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut external = None;
+        for (process_id, file) in files {
+            let session = read_registry_file(process_id, file.clone()).await;
+            if session.session_id.as_deref().is_some_and(|id| id != native) {
+                continue;
+            }
+            let Some(candidate) = run_on_blocking_thread(move || pin_live_process(process_id))
+                .await
+                .map_err(io::Error::from)?
+            else {
+                continue;
+            };
+            let Some(process) = candidate.record()? else {
+                continue;
+            };
+            if ended
+                .as_ref()
+                .is_some_and(|previous| previous.same_process(&process))
+            {
+                continue;
+            }
+            if let Some(pin) = &app
+                && pin
+                    .record()?
+                    .is_some_and(|owner| owner.same_process(&process))
+            {
+                continue;
+            }
+            // A registry update may have been in progress. Require the same entry
+            // after verifying the process and refuse an undecidable match.
+            let confirmed = read_registry_file(process_id, file).await;
+            if confirmed
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id != native)
+            {
+                continue;
+            }
+            if confirmed.session_id.as_deref() != Some(native) || external.is_some() {
+                return Ok(ConversationWriter::Unverified);
+            }
+            external = Some((candidate, process));
+        }
+        let Some((owner, record)) = external else {
+            return Ok(ConversationWriter::Available);
+        };
+        if read != WriterRead::AfterExit {
+            return Ok(ConversationWriter::External);
+        }
+        owner.wait_for_end().await?;
+        // The child may still have an unreaped entry with the very same
+        // start mark. A new process with that PID must be checked again.
+        ended = Some(record);
+    }
 }
 
 /// Only a unique entry in the original home can receive a message or idle request.

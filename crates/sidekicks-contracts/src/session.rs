@@ -19,6 +19,7 @@ pub mod live_run;
 pub mod messaging;
 pub mod methods;
 pub mod name;
+pub mod ownership;
 pub mod recovery;
 pub mod restore;
 pub mod search;
@@ -41,6 +42,7 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &links::TYPESCRIPT_MODULE,
     &messaging::TYPESCRIPT_MODULE,
     &methods::TYPESCRIPT_MODULE,
+    &ownership::TYPESCRIPT_MODULE,
     &recovery::TYPESCRIPT_MODULE,
     &restore::TYPESCRIPT_MODULE,
     &tags::TYPESCRIPT_MODULE,

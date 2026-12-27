@@ -608,7 +608,7 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let session_id = live.session_id;
         lock(&self.table).pending_build_moves.remove(&session_id);
-        let Some((relaunching, answer)) = self.relaunch(live, ClaudeRelaunch::Build).await else {
+        let Some((relaunching, answer)) = self.relaunch(live, ClaudeRelaunch::Build).await? else {
             return Ok(());
         };
         let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });

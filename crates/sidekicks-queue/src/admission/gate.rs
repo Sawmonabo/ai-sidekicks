@@ -104,11 +104,15 @@ impl QueueAdmission {
             Placed::TimedOut => return Ok(LeadAdmission::TimedOut),
             Placed::Admitted => {}
         }
+        if !self.wait_for_lead(session_id, run_id, spend).await? {
+            self.release(run_id);
+            return Ok(LeadAdmission::Released);
+        }
         self.deps
             .refused_turn_cuts
             .cut_refused_turn(session_id, None)
             .await;
-        if !self.wait_for_spend(session_id, run_id, spend).await? {
+        if !self.wait_for_lead(session_id, run_id, spend).await? {
             self.release(run_id);
             return Ok(LeadAdmission::Released);
         }
@@ -212,6 +216,22 @@ impl QueueAdmission {
             }
             Some(MemoryAdmissionState::Parked) | None => Placed::Released,
         })
+    }
+
+    /// Rejoin only if the queued run kept its place during the writer wait.
+    /// A cancellation releases the entry and closes its outcome subscription.
+    pub(super) fn rejoin_after_writer(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<watch::Receiver<Option<AdmissionOutcome>>>, QueueError> {
+        let state = self.lock();
+        let Some(place) = state.places.get(&run_id) else {
+            return Ok(None);
+        };
+        if place.state() == MemoryAdmissionState::Parked {
+            place.resume()?;
+        }
+        Ok(Some(place.admitted()))
     }
 
     /// Enters the FIFO line before a sibling can overtake the run. A release racing the driver's

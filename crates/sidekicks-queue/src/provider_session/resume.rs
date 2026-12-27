@@ -20,6 +20,7 @@ use sidekicks_provider::driver::run_control::ReattachHelpersParams;
 use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, ResumeSessionParams, ResumedRunAnswer,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::{
     ResumeFunctionLegs, compose_resume_session_params,
@@ -95,7 +96,7 @@ pub(crate) enum ContinueOutcome {
 #[derive(Clone, Copy)]
 pub(super) enum Relaunch<'a> {
     Resume,
-    Restart,
+    Restart(WriterRead),
     Continue(&'a ContinuedWords<'a>),
 }
 
@@ -212,7 +213,7 @@ impl ProviderSessions {
     /// Restarts a process that stayed down, unless the provider defers every run.
     /// Fails if the session cannot resume, its runs cannot settle or its binding cannot be stored.
     pub async fn restart(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Restart)
+        self.relaunch_stored_leg(session_id, Relaunch::Restart(WriterRead::Launch))
             .await?;
         Ok(())
     }
@@ -330,7 +331,12 @@ impl ProviderSessions {
         relaunch: Relaunch<'_>,
         lead: SessionLead,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        if matches!(relaunch, Relaunch::Restart)
+        let read = match relaunch {
+            Relaunch::Restart(read) => read,
+            Relaunch::Resume | Relaunch::Continue(_) => WriterRead::Current,
+        };
+        self.require_leg_writer(session_id, &leg, read).await?;
+        if matches!(relaunch, Relaunch::Restart(_))
             && let Err(refusal) = self
                 .deps
                 .providers
@@ -364,7 +370,7 @@ impl ProviderSessions {
         };
         let continued_words = match relaunch {
             Relaunch::Continue(words) => Some(words),
-            Relaunch::Resume | Relaunch::Restart => None,
+            Relaunch::Resume | Relaunch::Restart(_) => None,
         };
         let mut claimed = self
             .claim_held_run_continue(
@@ -428,7 +434,7 @@ impl ProviderSessions {
             .collect();
         let answered = match relaunch {
             Relaunch::Resume | Relaunch::Continue(_) => driver.resume_session(params).await,
-            Relaunch::Restart => driver.restart_session(params).await,
+            Relaunch::Restart(_) => driver.restart_session(params).await,
         };
         // A leg a failed follow left on a removed account has the follow asked again.
         if !matches!(
@@ -773,6 +779,8 @@ impl ProviderSessions {
                 continue;
             }
             if self.is_opened(session_id) {
+                self.require_leg_writer(session_id, &leg, WriterRead::Current)
+                    .await?;
                 let driver = self.deps.providers.lookup(&leg.provider_name)?;
                 return Ok(driver.wake_session(session_id).await?);
             }

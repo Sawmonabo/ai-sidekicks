@@ -10,6 +10,7 @@
 //! each ended past 10 s and none left running.
 
 mod distribution;
+mod ownership;
 mod queries;
 
 use std::collections::HashSet;

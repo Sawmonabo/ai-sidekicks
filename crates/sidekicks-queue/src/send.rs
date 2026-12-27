@@ -692,6 +692,11 @@ impl QueueSends {
     // unavailable.
     async fn record(&self, send: RecordedSend) -> Result<QueueItemRecord, SendFailure> {
         let session_id = send.item.session_id;
+        self.deps
+            .admission
+            .require_writer(session_id)
+            .await
+            .map_err(|error| SendFailure::Error(Box::new(error)))?;
         let key = send.item.client_idempotency_key.clone();
         let from_device = send.item.device_id.is_some();
         let child = send.item.child_handle.clone();

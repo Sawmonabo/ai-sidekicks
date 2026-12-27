@@ -24,6 +24,9 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The session refused the operation, or its process failed a request.
     #[error(transparent)]
     Session(#[from] ClaudeSessionError),
+    /// The same conversation is held externally or cannot be verified.
+    #[error(transparent)]
+    Writer(DomainError),
     /// The new process did not identify the model it chose.
     #[error(transparent)]
     Model(#[from] ModelCatalogUnreadable),
@@ -109,6 +112,7 @@ impl ClaudeEstablishmentError {
             | Self::Rebind(_)
             | Self::ConversationUnreadable { .. }
             | Self::Closed
+            | Self::Writer(_)
             | Self::LevelNotOffered(_)
             | Self::CommandChannel(_)
             | Self::RepositoryUnreadable(_)
@@ -125,7 +129,8 @@ impl From<ClaudeEstablishmentError> for DriverError {
             ClaudeEstablishmentError::Session(error) => error.into(),
             ClaudeEstablishmentError::Model(error) => error.into(),
             ClaudeEstablishmentError::Launch(error) => error.into(),
-            ClaudeEstablishmentError::LevelNotOffered(refusal)
+            ClaudeEstablishmentError::Writer(refusal)
+            | ClaudeEstablishmentError::LevelNotOffered(refusal)
             | ClaudeEstablishmentError::RepositoryUnreadable(refusal) => Self::from(refusal),
             error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)) => {
                 Self::from(provider_failure_refusal(

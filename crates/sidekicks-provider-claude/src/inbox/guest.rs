@@ -17,14 +17,15 @@ use sidekicks_platforms::{
     connect_socket, current_user_id,
 };
 use sidekicks_provider::driver::import::terminal::TerminalRead;
-use sidekicks_provider::wsl::GuestRoots;
+use sidekicks_provider::driver::session_messages::WriterRead;
+use sidekicks_provider::wsl::{GuestRoots, guest_child_process};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
 use uuid::Uuid;
 
 use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket_name};
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
-use crate::live_sessions::terminal_session;
+use crate::live_sessions::{conversation_writer, terminal_session};
 use crate::session::conversation_file::{
     find_claude_conversation_file, peer_replies, terminal_page,
 };
@@ -60,6 +61,17 @@ pub(crate) enum TerminalOperation {
         place: WslPlace,
         /// The daemon's scoped reference.
         reference: String,
+    },
+    /// Check a saved conversation against this login's own process registry.
+    Writer {
+        /// Configuration home on the distribution's disk.
+        folder: PathBuf,
+        /// The saved provider conversation.
+        session: String,
+        /// The daemon's live child on this conversation when present.
+        child: Option<Uuid>,
+        /// Follow an already admitted turn until the writer exits.
+        read: WriterRead,
     },
     /// Write to the exact process selected before preparing the exchange.
     Write {
@@ -140,6 +152,19 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                     } => {
                         let session = terminal_session(&folder, Some(&place), &reference).await?;
                         stream.reply(&session).await
+                    }
+                    TerminalOperation::Writer {
+                        folder,
+                        session,
+                        child,
+                        read,
+                    } => {
+                        let app = child.map(guest_child_process).transpose()?;
+                        let answer = tokio::select! {
+                            owner = conversation_writer(&folder, &session, app, read) => owner?,
+                            closed = wait_for_release(&mut stream) => return closed,
+                        };
+                        stream.reply(&answer).await
                     }
                     TerminalOperation::Write { address, expected } => {
                         if !is_peer_socket(&address) {

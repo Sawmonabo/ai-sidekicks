@@ -265,6 +265,12 @@ impl ClaudeSessionEstablishment {
                 return Err(ClaudeEstablishmentError::ToolServerSecret(error));
             }
         };
+        if let ClaudeConversationStart::Resume { resume_handle, .. } = &conversation
+            && let Err(error) = sources.check_writer(&legs, resume_handle, None).await
+        {
+            callback_tools.roll_back();
+            return Err(ClaudeEstablishmentError::Writer(error));
+        }
         let messaging_socket = self
             .task_services
             .inboxes

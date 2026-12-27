@@ -1,0 +1,142 @@
+//! Check a single Claude conversation at admission and again on the process that
+//! will write. The native registry supplies the process, never an activity guess.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest, session_distribution};
+
+use crate::DESCRIPTOR;
+use crate::inbox::distribution::GuestTerminal;
+use crate::inbox::guest::TerminalOperation;
+use crate::lifecycle::{ClaudeDriver, internal};
+use crate::live_sessions::conversation_writer;
+use crate::session::conversation_home::read_claude_conversation_home;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+
+impl ClaudeDriver {
+    /// Resolve the original home, including a retained home after a sign-in change.
+    pub(super) async fn saved_writer(
+        &self,
+        session_id: SessionId,
+        binding: &RuntimeBinding,
+        read: WriterRead,
+    ) -> Result<ConversationWriter, DriverError> {
+        let Some(native) = &binding.resume_handle else {
+            return Ok(ConversationWriter::Available);
+        };
+        let sources = &self.sources;
+        let place = session_distribution(&sources.spawner, &sources.pool, session_id).await?;
+        let guest = match &place {
+            None => None,
+            Some(place) => Some(
+                account_guest(
+                    &sources.spawner,
+                    &sources.command_search,
+                    &DESCRIPTOR,
+                    match read {
+                        WriterRead::Launch => GuestTarget::Current(place),
+                        WriterRead::Current | WriterRead::AfterExit => GuestTarget::Running(place),
+                    },
+                    None,
+                )
+                .await?,
+            ),
+        };
+        let home =
+            match read_claude_conversation_home(&binding.runtime_metadata).map_err(internal)? {
+                Some(home) => home,
+                None => sources
+                    .bound_home(&binding.spawn_config.provider_account_id, guest.as_deref())?,
+            };
+        sources
+            .check_conversation_home(&home, guest.as_deref())
+            .await?;
+        let app = self.slots().live_session(session_id);
+        if let Some(live) = &app {
+            let legs = &live.spawn_bound_legs;
+            if live.provider_session_id != *native
+                || legs.config_folder().as_ref() != Some(&home)
+                || legs.guest.as_ref().map(|guest| &guest.place) != place.as_ref()
+            {
+                return Ok(ConversationWriter::Unverified);
+            }
+        }
+        sources
+            .writer(home, native, guest, app.as_deref(), read)
+            .await
+            .map_err(internal)
+    }
+}
+
+impl ClaudeSpawnSources {
+    /// A live input or process launch already has an exact configuration and execution place.
+    pub(crate) async fn check_writer(
+        &self,
+        legs: &ClaudeSpawnBoundLegs,
+        native: &str,
+        app: Option<&LiveClaudeSession>,
+    ) -> Result<(), DomainError> {
+        let writer = match legs.config_folder() {
+            Some(folder) => {
+                let result = self
+                    .writer(folder, native, legs.guest.clone(), app, WriterRead::Current)
+                    .await;
+                result.unwrap_or_else(|error| {
+                    tracing::warn!(session_id = %legs.session_id, %error, "could not verify the conversation writer");
+                    ConversationWriter::Unverified
+                })
+            }
+            None => ConversationWriter::Unverified,
+        };
+        require_desktop_writer(legs.session_id, writer)
+    }
+
+    async fn writer(
+        &self,
+        folder: PathBuf,
+        native: &str,
+        guest: Option<Arc<GuestHome>>,
+        app: Option<&LiveClaudeSession>,
+        read: WriterRead,
+    ) -> std::io::Result<ConversationWriter> {
+        if native.trim().is_empty() {
+            return Ok(ConversationWriter::Unverified);
+        }
+        match guest {
+            Some(home) => {
+                let guest = GuestTerminal {
+                    home,
+                    spawner: self.spawner.clone(),
+                };
+                let operation = TerminalOperation::Writer {
+                    folder,
+                    session: native.to_owned(),
+                    child: app.and_then(|live| live.channel.guest_key()),
+                    read,
+                };
+                match read {
+                    WriterRead::AfterExit => guest.open(operation).await?.read_reply().await,
+                    WriterRead::Current | WriterRead::Launch => guest.request(operation).await,
+                }
+            }
+            None => {
+                conversation_writer(
+                    &folder,
+                    native,
+                    app.and_then(|live| live.channel.pinned_process()),
+                    read,
+                )
+                .await
+            }
+        }
+    }
+}

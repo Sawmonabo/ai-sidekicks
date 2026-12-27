@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 pub use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::domain_error::DomainError;
 
 use crate::driver::contract::error::DriverError;
 use crate::runtime_binding::store::RuntimeBinding;
@@ -183,11 +186,50 @@ impl TerminalTurn {
     }
 }
 
+/// Admission may follow a live owner's exit. A new request must answer immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriterRead {
+    /// A person requested a launch in this conversation's original place.
+    Launch,
+    /// Return the current owner without starting a stopped guest.
+    Current,
+    /// Wait for an external process to exit, then check again.
+    AfterExit,
+}
+
+/// Only the desktop writer may change a hosted conversation. A peer reaching a
+/// terminal uses its verified live route instead.
+pub fn require_desktop_writer(
+    session_id: SessionId,
+    writer: ConversationWriter,
+) -> Result<(), DomainError> {
+    let message = match writer {
+        ConversationWriter::Available => return Ok(()),
+        ConversationWriter::External => "Close this conversation in the terminal to resume here.",
+        ConversationWriter::Unverified => {
+            "The app can’t verify who has this conversation open. Try again when the original session is available."
+        }
+    };
+    Err(DomainError::new(message, RefusalCode::SessionChangeRefused)
+        .with_detail(serde_json::json!({"sessionId":session_id,"writer":writer})))
+}
+
 /// A question on a copy of a terminal conversation and a read of its turn after a restart.
 pub trait TerminalSessionQueries {
     /// The configuration folder that holds a saved conversation. A binding with unreadable
     /// recovery data cannot be matched to a terminal by its native id alone.
     fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf>;
+
+    /// Check for a writer independent of the app's session. Shared-service drivers
+    /// serialize writes inside that service.
+    fn conversation_writer<'read>(
+        &'read self,
+        _session_id: SessionId,
+        _binding: &'read RuntimeBinding,
+        _read: WriterRead,
+    ) -> BoxFuture<'read, ConversationWriter> {
+        Box::pin(async { ConversationWriter::Available })
+    }
 
     /// Asks once on a read-only copy. A failure to open the copy or run its turn fails the call.
     fn ask_terminal_session(

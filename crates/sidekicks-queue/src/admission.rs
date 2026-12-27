@@ -453,7 +453,7 @@ impl QueueAdmission {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         let mut spend = self.watch_spend(session_id);
-        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+        if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
             return Ok(());
         }
         let mut has_ended_compaction = false;
@@ -522,7 +522,9 @@ impl QueueAdmission {
                     // The run stays queued for the daemon's next start.
                     CompactionsRun::Stopped => return Ok(()),
                 }
-                // Taken under the lock, so a removal either lands first or finds the opening taken.
+                if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
+                    return Ok(());
+                }
                 let hold = self.hold_session_for_opening(session_id, run_id).await?;
                 if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                     return self.yield_queued_run(&hold, run_id).await;

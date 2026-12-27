@@ -35,6 +35,7 @@ use sidekicks_provider::driver::run_control::DaemonTurnProcess;
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, SessionAccountPin, SessionCloseCause,
 };
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::run::posture::{
     ExecutionPostureRejection, ExecutionPostureService, StoredSessionPosture,
     compose_execution_posture, compose_folderless_posture,
@@ -78,6 +79,7 @@ pub mod errors;
 pub mod held_run_continue;
 pub mod held_tool_calls;
 mod kept_turns;
+mod ownership;
 mod provider_missing;
 mod provider_move;
 pub mod resume;
@@ -313,6 +315,7 @@ impl ProviderSessions {
             let provider = &lead.binding.provider_name;
             let opened_provider = self.opened_provider(session_id);
             let is_fresh = target.is_some_and(|target| target.is_fresh);
+            self.require_writer(session_id, WriterRead::Current).await?;
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
                 return self.check_reviewed(session_id, None).await;
             }
@@ -348,6 +351,10 @@ impl ProviderSessions {
                         .await?,
                 );
                 continue;
+            }
+            if let Some(target) = &leg {
+                self.require_leg_writer(session_id, target, WriterRead::Current)
+                    .await?;
             }
             if let Some(opened_provider) = opened_provider {
                 self.close_moved_process(session_id, &opened_provider)

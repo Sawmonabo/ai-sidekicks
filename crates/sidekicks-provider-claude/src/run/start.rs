@@ -553,6 +553,9 @@ impl ClaudeRunStart {
         delivery: Option<&RunDelivery>,
         authority: ClaudeTurnAuthority<'_>,
     ) -> Result<ExecutionPosture, DriverError> {
+        if !matches!(authority, ClaudeTurnAuthority::Started(_)) {
+            self.restarts.check_live_writer(live).await?;
+        }
         let posture = match &authority {
             ClaudeTurnAuthority::Started(actual) => Some(actual.clone()),
             ClaudeTurnAuthority::Live => lock(&live.settings).execution_posture.clone(),

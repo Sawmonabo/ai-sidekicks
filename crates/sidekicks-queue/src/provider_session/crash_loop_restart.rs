@@ -10,6 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ProviderDriver, ServiceWake};
 use sidekicks_provider::driver::error_causes::provider_process_ended;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use tokio_util::sync::CancellationToken;
 
 use super::ProviderSessions;
@@ -37,7 +38,12 @@ impl ProviderSessions {
             return Err(run_changed(session_id).into());
         }
         let Err(failed) = self
-            .relaunch(session_id, leg, Relaunch::Restart, lead)
+            .relaunch(
+                session_id,
+                leg,
+                Relaunch::Restart(WriterRead::Current),
+                lead,
+            )
             .await
         else {
             return Ok(());

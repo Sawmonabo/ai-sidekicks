@@ -34,6 +34,7 @@ use sidekicks_provider::driver::ports::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::PermissionCheck;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::checkpoints::resends::{
@@ -436,8 +437,22 @@ impl RunQueue {
     /// lead leaves the run's resume to the release.
     pub async fn create(
         &self,
+        request: AgentQueueItemCreateRequest,
+        device_id: DeviceId,
+    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        let read = if request.replaces_queue_item_id.is_some() || request.retry_turn.is_some() {
+            WriterRead::Current
+        } else {
+            WriterRead::Launch
+        };
+        self.create_message(request, device_id, read).await
+    }
+
+    async fn create_message(
+        &self,
         mut request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
+        read: WriterRead,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let session_id = request.session_id;
         let key = request.client_idempotency_key.clone();
@@ -446,9 +461,12 @@ impl RunQueue {
             return Ok(created_response_of(saved));
         }
         self.check_mentions(&request.mentions).await?;
-        self.refuse_unchangeable(session_id).await?;
+        self.check_session_state(session_id).await?;
         self.lost_folders
             .refuse_lost_folder(session_id, request.workspace_id)
+            .await?;
+        self.provider_sessions
+            .require_writer(session_id, read)
             .await?;
         let (provider, provider_account_id, driver) =
             self.admission.admit_new_work(session_id).await?;
@@ -617,9 +635,14 @@ impl RunQueue {
         }
     }
 
-    // Refuses a send to a session that takes no change before admission reads its provider, so a
-    // closed or purged session gets no notice in its history.
-    async fn refuse_unchangeable(&self, session_id: SessionId) -> Result<(), QueueError> {
+    /// Refuse desktop work on a closed, purged or externally owned conversation.
+    /// Fails on a session or binding read error.
+    pub async fn refuse_unchangeable(&self, session_id: SessionId) -> Result<(), QueueError> {
+        self.check_session_state(session_id).await?;
+        self.admission.require_writer(session_id).await
+    }
+
+    async fn check_session_state(&self, session_id: SessionId) -> Result<(), QueueError> {
         if let Some(state) =
             read_session_state_through::<QueueError>(&self.pool, session_id).await?
         {

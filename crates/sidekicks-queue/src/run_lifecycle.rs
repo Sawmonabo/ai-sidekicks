@@ -30,7 +30,9 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_provider::driver::ports::ProcessGoneListener;
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
@@ -833,6 +835,15 @@ impl InterruptedRunContinuation for Weak<QueueRunLifecycle> {
             let Some(lifecycle) = self.upgrade() else {
                 return Ok(false);
             };
+            if lifecycle
+                .deps
+                .provider_sessions
+                .conversation_writer(session_id, WriterRead::Current)
+                .await?
+                != ConversationWriter::Available
+            {
+                return Ok(false);
+            }
             Ok(lifecycle
                 .deps
                 .admission

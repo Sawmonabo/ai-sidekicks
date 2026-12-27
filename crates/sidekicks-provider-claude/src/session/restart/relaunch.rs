@@ -48,6 +48,32 @@ pub(super) enum ClaudeRelaunch {
 }
 
 impl ClaudeSessionRestarts {
+    /// Check the still-live launch before handing over the next input or moving
+    /// it to a different build. A replacement must establish its own authority.
+    pub(crate) async fn check_live_writer(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Result<(), DriverError> {
+        let gone = || session_process_unavailable(live.session_id);
+        let establishment = self.establishment.upgrade().ok_or_else(gone)?;
+        establishment
+            .sources
+            .check_writer(
+                &live.spawn_bound_legs,
+                &live.provider_session_id,
+                Some(live),
+            )
+            .await?;
+        if self
+            .slots
+            .live_session(live.session_id)
+            .is_none_or(|current| !Arc::ptr_eq(&current, live))
+        {
+            return Err(gone().into());
+        }
+        Ok(())
+    }
+
     /// Select the model at launch only when its memory decision changes the agent prompt.
     /// No turn has been bound or message prepared. A live switch still reads its own dialog.
     pub(crate) async fn select_opening_model(
@@ -85,7 +111,10 @@ impl ClaudeSessionRestarts {
             admission,
             turn,
         };
-        let (_, answer) = self.relaunch(&live, reason).await.ok_or_else(unavailable)?;
+        let (_, answer) = self
+            .relaunch(&live, reason)
+            .await?
+            .ok_or_else(unavailable)?;
         let binding = self
             .check_start_resume(session_id, answer.result)
             .await?
@@ -109,7 +138,7 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let session_id = live.session_id;
         // The runs keep their binding, so the session directory records no new one.
-        let Some((_, answer)) = self.relaunch(live, ClaudeRelaunch::StartChange).await else {
+        let Some((_, answer)) = self.relaunch(live, ClaudeRelaunch::StartChange).await? else {
             return Ok(());
         };
         self.check_start_resume(session_id, answer.result)
@@ -148,15 +177,16 @@ impl ClaudeSessionRestarts {
 
     /// Resumes the conversation after closing its process, opening a binding for a build move.
     /// Keep the mark until the new binding is recorded. Returns `None` if the process was
-    /// replaced or the daemon is stopping.
+    /// replaced or the daemon is stopping. Refuses a competing writer.
     pub(super) async fn relaunch(
         &self,
         live: &Arc<LiveClaudeSession>,
         reason: ClaudeRelaunch,
-    ) -> Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)> {
+    ) -> Result<Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)>, DriverError> {
+        self.check_live_writer(live).await?;
         let is_recorded = matches!(reason, ClaudeRelaunch::Build);
         // Installation can make the slot live before the stream and binding are registered.
-        let (stream, relaunching, close) = self
+        let Some((stream, relaunching, close)) = self
             .after_settlement(live.session_id, |table, _| {
                 let stream = self.live_stream(live);
                 let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
@@ -176,7 +206,10 @@ impl ClaudeSessionRestarts {
                 };
                 Some((stream, mark, close))
             })
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         // Drain the original process first. Its last frames can settle the watch.
         let mut relaunch = self.retire_for_relaunch(close, live).await;
         if let Some(params) = &mut relaunch {
@@ -191,7 +224,7 @@ impl ClaudeSessionRestarts {
         let answer = self
             .resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
             .await;
-        Some((relaunching, answer))
+        Ok(Some((relaunching, answer)))
     }
 
     /// Keep the next move replaceable until the prior restart settles. Reserve the next

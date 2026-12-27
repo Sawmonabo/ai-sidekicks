@@ -49,6 +49,7 @@ impl SessionMessageService {
         {
             saved
         } else {
+            queue.refuse_unchangeable(sender).await?;
             if sender == target {
                 return Err(refused(
                     "Address the message to another session.".to_owned(),

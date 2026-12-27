@@ -460,7 +460,7 @@ pub use posix::process::exit::wait_for_exit;
 pub use posix::process::inspection::this_process;
 #[cfg(unix)]
 pub use posix::process::inspection::{
-    pin_process_for_inspection, read_parent_process, read_process_arguments,
+    pin_live_process, pin_process_for_inspection, read_parent_process, read_process_arguments,
 };
 #[cfg(unix)]
 pub use posix::real_path::real_path;
@@ -667,7 +667,8 @@ pub use windows::allocator::{
 pub use windows::askpass::askpass_listener;
 #[cfg(target_os = "windows")]
 pub use windows::caller_process::{
-    pin_process_for_inspection, read_parent_process, read_peer_process, read_program_path,
+    pin_live_process, pin_process_for_inspection, read_parent_process, read_peer_process,
+    read_program_path,
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{
