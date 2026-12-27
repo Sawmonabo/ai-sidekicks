@@ -7,28 +7,27 @@
 use std::sync::{Arc, Mutex};
 
 use futures::future::try_join_all;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RespondToRequestParams;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::native_helpers::HelperMessage;
 use sidekicks_provider::driver::run_control::{
-    AnswerProviderChoiceParams, AnswerProviderChoiceResult, PauseRunParams, ResumeRunOutcome,
-    ResumeRunParams, SteerRank, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+    AnswerProviderChoiceParams, AnswerProviderChoiceResult, InterventionResultStatus,
+    PauseRunParams, ResumeRunOutcome, ResumeRunParams, SteerRank, WithdrawQueuedMessageParams,
+    WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::session_control::{ResumedRequests, ResumedRunHalt};
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
-use sidekicks_provider::port::running_command_publisher::{
-    CommandStopCause, RunningCommandStart, StopCommandParams,
-};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -44,7 +43,6 @@ use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::{
     ClaudeInterventions, interrupt_claude_turn, no_live_run, request_claude_background_task,
-    stop_on_cut_write,
 };
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute, ClaudeTurnOpener};
 use crate::run::start::{
@@ -62,6 +60,7 @@ use crate::session::transport::user_message::{
 };
 
 mod approval;
+mod commands;
 mod lead_writes;
 
 #[derive(Default, serde::Deserialize)]
@@ -238,7 +237,7 @@ impl ClaudeRunControls {
                         && child.agent_id == id
                         && owns(&child.binding_id) =>
                 {
-                    self.interventions.interrupt_helper(run_id, &child).await?;
+                    self.require_helper_interrupt(run_id, &child).await?;
                 }
                 _ => return Err(no_live_run(run_id).into()),
             }
@@ -262,11 +261,32 @@ impl ClaudeRunControls {
         }
         let route = self.start.routes.route_of(run_id);
         if let Some(ClaudeRunRoute::Child(child)) = &route {
-            self.interventions.interrupt_helper(run_id, child).await?;
-            return Ok(());
+            return self.require_helper_interrupt(run_id, child).await;
         }
         let live = self.start.live_session_for_run(run_id)?;
         self.interrupt_lead(&live, run_id).await
+    }
+
+    // Recovery and resume have no degraded verdict. Only an applied interrupt
+    // (including a command that ended during the stop) can clear their hold.
+    async fn require_helper_interrupt(
+        &self,
+        run_id: RunId,
+        child: &ClaudeChildRunRoute,
+    ) -> Result<(), DriverError> {
+        match self
+            .interventions
+            .interrupt_helper(run_id, child)
+            .await?
+            .status
+        {
+            InterventionResultStatus::Applied => Ok(()),
+            InterventionResultStatus::Degraded => Err(DomainError::new(
+                "Claude Code couldn’t confirm that the commands stopped.",
+                RefusalCode::AgentCommandNotStopped,
+            )
+            .into()),
+        }
     }
 
     async fn interrupt_lead(
@@ -585,119 +605,6 @@ impl ClaudeRunControls {
         self.dialogs
             .answer(&claude_dialog_session(&live, &running_model), params)
             .await
-    }
-
-    /// Stops a running command with Claude Code's `stop_task` to the process that runs it, the
-    /// session's own or one apart from it such as a staged review's, then through its wrapper's
-    /// channel to the wrapper and every party under it, answering once Claude Code acknowledged
-    /// the stop, with the parties the wrapper's stop reached. The command's row ends on the task's
-    /// own notification; for the person's stop the run that started it is then told the person
-    /// stopped it, and an undo's tells no run, since the undo cuts its turns. Fails
-    /// `NoLiveSession`, as Claude Code refuses or the request fails, and as the wrapper's stop
-    /// cannot be written; a request whose write was cut stops that process first.
-    pub(crate) async fn stop_command(
-        &self,
-        params: &StopCommandParams,
-    ) -> Result<StoppedCommandParties, DriverError> {
-        let StopCommandParams { command, cause } = params;
-        let task_id = command.command_id.as_str();
-        let stop = || ClaudeControlRequest::StopTask {
-            task_id: task_id.to_owned(),
-        };
-        // Read before the stop, whose notification ends the row and lets its wrapper go, so the
-        // processes of the wrapper and of each party under it are pinned while they still run.
-        let wrapper = self
-            .command_channels
-            .command_output
-            .port()
-            .and_then(|sets| sets.command_wrapper(command));
-        let wrapper = match wrapper {
-            Some((channel, party)) => channel
-                .prepare_stop(party)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?,
-            None => None,
-        };
-        let (process, held) = self.command_target(command).ok_or_else(|| {
-            claude_session_unavailable(
-                ClaudeSessionUnavailableReason::NoLiveRun,
-                command.session_id,
-                Some(command.run_id),
-            )
-        })?;
-        if let Err(error) = process.send_control_request(stop()).await {
-            stop_on_cut_write(&*process, &error).await;
-            return Err(error.into());
-        }
-        // After the stop Claude Code answered, so the task is marked stopped before its shell ends.
-        let parties = match wrapper {
-            Some(parties) => parties
-                .stop(COMMAND_STOP_WAIT)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?,
-            None => StoppedCommandParties::default(),
-        };
-        if *cause == CommandStopCause::Person {
-            self.tell_command_stopped(command.session_id, &held, &process)
-                .await;
-        }
-        Ok(parties)
-    }
-
-    // Resolve the process that owns this exact task, including a staged review.
-    fn command_target(
-        &self,
-        params: &RunningCommandStart,
-    ) -> Option<(Arc<dyn ClaudeProcessChannel>, ClaudeHeldCommand)> {
-        let task_id = params.command_id.as_str();
-        let matches_start = |held: &ClaudeHeldCommand| params.identifies(&held.start);
-        if let Some(apart) =
-            self.command_channels
-                .apart_command(params.session_id, task_id, matches_start)
-        {
-            return Some((apart.process, apart.command));
-        }
-        let live = self.start.slots.live_session(params.session_id)?;
-        let held = self
-            .start
-            .streams
-            .get(params.session_id)?
-            .held_command(task_id)
-            .filter(matches_start)?;
-        let (ClaudeTaskOwner::Lead(account) | ClaudeTaskOwner::Helper(account, _)) = &held.owner
-        else {
-            return None;
-        };
-        live.account
-            .admission()
-            .filter(|(_, current)| current.ptr_eq(account))?;
-        self.start
-            .is_live(&live)
-            .then(|| (Arc::clone(&live.channel), held))
-    }
-
-    /// Move a foreground command through the process running its tool call. A provider task
-    /// update can confirm a missing receipt only while that exact command is still running.
-    pub(crate) async fn move_command_to_background(
-        &self,
-        params: &RunningCommandStart,
-    ) -> Result<bool, DriverError> {
-        let target = || self.command_target(params);
-        let Some((process, command)) = target() else {
-            return Ok(false);
-        };
-        let Some(call) = command.start.tool_call_id.as_ref() else {
-            return Ok(false);
-        };
-        if !command.start.can_move_to_background {
-            return Ok(false);
-        }
-        let moved = request_claude_background_task(&*process, call.as_str(), None, None).await;
-        confirmed_move(moved, || {
-            target().is_some_and(|(current, held)| {
-                Arc::ptr_eq(&process, &current) && command.moved(&held)
-            })
-        })
     }
 
     /// Moves a helper a thread of the session waits on to the background through the tool call that

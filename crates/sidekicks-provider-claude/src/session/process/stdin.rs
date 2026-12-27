@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::session::transport::channel::ClaudeControlGuard;
+use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::user_message::{
     ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
@@ -32,6 +33,8 @@ const ABANDONED: u8 = 2;
 pub(super) enum LineGuard {
     /// A process-wide request must still name the same work on a blocked pipe.
     Control(ClaudeControlGuard, CancellationToken),
+    /// A targeted task operation is admitted once, before the first byte.
+    Task(ClaudeControlGuard, CancellationToken),
     /// A guarded turn message can be withdrawn until the pipe accepts it.
     Continue(ClaudeContinueWrite, tokio::time::Instant),
     /// The provider withdrew its control request. Even a partial reply must stop.
@@ -41,6 +44,18 @@ pub(super) enum LineGuard {
 }
 
 impl LineGuard {
+    pub(super) fn request(current: ClaudeControlGuard, request: &ClaudeControlRequest) -> Self {
+        let token = CancellationToken::new();
+        if matches!(
+            request,
+            ClaudeControlRequest::StopTask { .. } | ClaudeControlRequest::BackgroundTasks { .. }
+        ) {
+            Self::Task(current, token)
+        } else {
+            Self::Control(current, token)
+        }
+    }
+
     fn refusal(&self) -> Option<io::Error> {
         match self {
             Self::Continue(hand, _) if !hand.is_current() => Some(input_closed()),
@@ -50,7 +65,9 @@ impl LineGuard {
             Self::Control(current, token) => {
                 (token.is_cancelled() || !current()).then(|| io::ErrorKind::Interrupted.into())
             }
-            Self::Inbound(token, _) => token.is_cancelled().then(input_closed),
+            Self::Task(_, token) | Self::Inbound(token, _) => {
+                token.is_cancelled().then(input_closed)
+            }
             Self::Hook(dispatch) => dispatch.check().err().map(io::Error::other),
         }
     }
@@ -134,7 +151,9 @@ impl ClaudeInputWriter {
     ) -> ClaudeWriteAttempt {
         let state = Arc::new(AtomicU8::new(QUEUED));
         let withdraw = match &guard {
-            Some(LineGuard::Control(_, token)) => Some(token.clone().drop_guard()),
+            Some(LineGuard::Control(_, token) | LineGuard::Task(_, token)) => {
+                Some(token.clone().drop_guard())
+            }
             _ => None,
         };
         let take_back_on_drop = TakeBackOnDrop {
@@ -253,9 +272,11 @@ async fn write_lines<Input>(
         let mut accepted = 0;
         let lost = async {
             match guard {
-                Some(LineGuard::Inbound(token, _) | LineGuard::Control(_, token)) => {
-                    token.cancelled().await
-                }
+                Some(
+                    LineGuard::Inbound(token, _)
+                    | LineGuard::Control(_, token)
+                    | LineGuard::Task(_, token),
+                ) => token.cancelled().await,
                 Some(LineGuard::Hook(dispatch)) => tokio::select! {
                     () = dispatch.cancel.cancelled() => {},
                     () = tokio::time::sleep_until(dispatch.deadline) => {},
@@ -270,7 +291,7 @@ async fn write_lines<Input>(
         let written = tokio::select! {
             biased;
             () = closed.cancelled() => {
-                let delivery = if matches!(guard, Some(LineGuard::Continue(..) | LineGuard::Control(..))) {
+                let delivery = if matches!(guard, Some(LineGuard::Continue(..) | LineGuard::Control(..) | LineGuard::Task(..))) {
                     delivery_after(accepted)
                 } else {
                     ClaudeWriteDelivery::Indeterminate
@@ -337,10 +358,11 @@ where
             if let Some(cause) = guard.and_then(LineGuard::refusal) {
                 return Poll::Ready(Some(Err(LineFailure::Withdrawn(cause))));
             }
-            // A policy change may withhold an unsent approval. Once Claude
+            // A changed task or policy may withdraw an unsent line. Once Claude
             // has a prefix of this reply only its own withdrawal may cut it.
             if *written == 0
-                && let Some(LineGuard::Inbound(_, Some(current))) = guard
+                && let Some(LineGuard::Inbound(_, Some(current)) | LineGuard::Task(current, _)) =
+                    guard
                 && !current()
             {
                 return Poll::Ready(Some(Err(LineFailure::Withdrawn(

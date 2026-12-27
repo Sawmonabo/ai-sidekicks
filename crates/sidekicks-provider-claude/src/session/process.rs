@@ -721,7 +721,7 @@ impl ClaudeCodeProcess {
             request_id: &pending.request_id(),
             request: &request,
         });
-        let guard = current.map(|check| LineGuard::Control(check, Default::default()));
+        let guard = current.map(|check| LineGuard::request(check, &request));
         let remaining = || {
             answer_by.map_or(deadline, |end| {
                 end.saturating_duration_since(Instant::now())
