@@ -61,6 +61,15 @@ pub enum RegularFileOpen {
     Gone,
 }
 
+/// Whether a filesystem call found no entry at the path because a component was missing
+/// or a parent was not a directory. Invalid names and access errors remain distinct.
+pub fn is_path_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 impl DirectoryIdentity {
     /// Open a private file in this exact directory and return the facts checked
     /// on the handle. Only an absent child returns `None`. Refuse a changed

@@ -12,7 +12,7 @@ use futures::FutureExt as _;
 use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::VcsType;
-use sidekicks_std::missing_entry::is_gone;
+use sidekicks_platforms::is_path_gone;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use tokio::sync::Notify;
 
@@ -157,7 +157,7 @@ pub(crate) async fn read_entries(
             .map(|path| {
                 let entry = match std::fs::symlink_metadata(folder.join(&path)) {
                     Ok(metadata) => Some((metadata.len(), metadata.modified()?)),
-                    Err(error) if is_gone(&error) => None,
+                    Err(error) if is_path_gone(&error) => None,
                     Err(error) => return Err(error),
                 };
                 Ok((path, entry))

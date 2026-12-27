@@ -27,9 +27,9 @@ use std::time::{Duration, SystemTime};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_platforms::{HeldFolder, rename_without_replacing};
+use sidekicks_platforms::{HeldFolder, is_path_gone, rename_without_replacing};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
@@ -496,7 +496,7 @@ impl CapturePacking {
         // found; only the common folder itself says the repository is gone.
         match tokio::fs::metadata(common_folder).await {
             Ok(_) => {}
-            Err(gone) if is_gone(&gone) => return Ok(CaptureFolderSweep::RepositoryGone),
+            Err(gone) if is_path_gone(&gone) => return Ok(CaptureFolderSweep::RepositoryGone),
             Err(failure) => return Err(PackingError::Folder(failure)),
         }
         // Read before any work, so a change made during the pass is seen by the next one.

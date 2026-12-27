@@ -22,10 +22,9 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
     FileFacts, LoginEnvironment, PathRules, ProgramFolder, ProgramStart, Spawner, file_facts,
-    find_executables, is_native_command_path, program_install_folders, real_path,
+    find_executables, is_native_command_path, is_path_gone, program_install_folders, real_path,
     user_programs_folder, windows_drive_mounts,
 };
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::OnceCell;
@@ -696,7 +695,7 @@ pub(crate) fn expand_folder(folder: ProgramFolder) -> Vec<PathBuf> {
     }
     let entries = match std::fs::read_dir(&versions) {
         Ok(entries) => entries,
-        Err(error) if is_gone(&error) => return Vec::new(),
+        Err(error) if is_path_gone(&error) => return Vec::new(),
         Err(error) => {
             log_unlisted_folder(&versions, &error);
             return Vec::new();

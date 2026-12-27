@@ -15,7 +15,7 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstObject, CstRootNode};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use sidekicks_platforms::{PathRules, real_path};
+use sidekicks_platforms::{PathRules, is_path_gone, real_path};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::project_rule_folders::RuleFileHolds;
@@ -23,7 +23,7 @@ use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place}
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_std::missing_entry::{MissingEntry, is_gone};
+use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
 use crate::session::person_files::ClaudePersonFiles;
@@ -179,7 +179,7 @@ pub(crate) struct ClaudeSettingsFiles {
 /// Whether a file-system failure means the daemon cannot read the path, rather than a fault: the
 /// path is absent, runs through a file, or is not the daemon's to read.
 pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
-    is_gone(error) || error.kind() == ErrorKind::PermissionDenied
+    is_path_gone(error) || error.kind() == ErrorKind::PermissionDenied
 }
 
 /// Personal settings may have other names. A file the service copies between homes must

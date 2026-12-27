@@ -21,7 +21,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
     HeldFolder, LeftoverSweep, PathRules, RegularFileChange, ReplacementMode, Spawner,
     check_mount_path, create_file_atomically, entry_identity, has_file_mode, is_link_refusal,
-    make_file_link, make_folder_link, open_file_identity, real_path, remove_link,
+    is_path_gone, make_file_link, make_folder_link, open_file_identity, real_path, remove_link,
 };
 use sidekicks_provider::account::credential_home::marks::{MarkedHome, removed_home};
 use sidekicks_provider::account::credential_home::{home_account, home_path, is_account_home};
@@ -602,14 +602,7 @@ fn place_skills(own_folder: &Path, source: &Path, place: &Path) -> io::Result<()
 fn read_skill_entries(source: &Path) -> io::Result<Vec<(OsString, PathBuf)>> {
     let entries = match fs::read_dir(source) {
         Ok(entries) => entries,
-        Err(missing)
-            if matches!(
-                missing.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
+        Err(missing) if is_path_gone(&missing) => return Ok(Vec::new()),
         Err(failure) => return Err(failure),
     };
     let mut own_entries = Vec::new();

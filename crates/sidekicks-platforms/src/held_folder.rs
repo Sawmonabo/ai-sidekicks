@@ -93,11 +93,7 @@ impl HeldFolder {
         crate::regular_file_open::check_stays_beneath(relative)?;
         match open_folder_beneath(root, relative) {
             Ok(folder) => Ok(folder.map(|folder| Self { folder })),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                Ok(None)
-            }
+            Err(error) if crate::is_path_gone(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }

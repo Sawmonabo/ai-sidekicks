@@ -13,10 +13,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
     EntryIdentity, HeldFolder, StageSelection, VolumeId, entry_changed_at, entry_identity,
-    is_owned_by_user, is_regular_write_stage, is_volume_user_folder_name, read_volume, real_path,
-    volume_user_folder_name,
+    is_owned_by_user, is_path_gone, is_regular_write_stage, is_volume_user_folder_name,
+    read_volume, real_path, volume_user_folder_name,
 };
-use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::check_clone_volume;
 
 use crate::checkpoints::store::shadows::{VolumeFolder, VolumeFolderId};
@@ -350,7 +350,7 @@ fn nearest_existing_path<'path>(
     for ancestor in path.ancestors() {
         match files.read_entry(ancestor) {
             Ok(()) => return Ok(Some(ancestor)),
-            Err(error) if is_gone(&error) => {}
+            Err(error) if is_path_gone(&error) => {}
             Err(error) => return Err(error),
         }
     }

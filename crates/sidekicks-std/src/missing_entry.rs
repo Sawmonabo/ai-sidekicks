@@ -1,6 +1,5 @@
-//! Reading an entry that may be missing: a `NotFound` failure read as nothing there, every other
-//! failure kept, the wider test of a path that names nothing, and whether a path's failure says it
-//! is gone.
+//! Optional reads treat only `NotFound` as absence. Path checks can also recognize a name
+//! the filesystem cannot hold.
 
 use std::io;
 
@@ -14,19 +13,7 @@ pub trait MissingEntry<T> {
 /// a file and not a folder (`NotADirectory`), or a name the system cannot hold
 /// (`InvalidFilename`), each of which every system reports for a path that cannot exist.
 pub fn is_missing_entry(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename
-    )
-}
-
-/// Whether a call on a path failed because the path is gone: it is missing (`NotFound`), or a
-/// folder on its way is not a folder (`NotADirectory`).
-pub fn is_gone(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+    sidekicks_platforms::is_path_gone(error) || error.kind() == io::ErrorKind::InvalidFilename
 }
 
 impl<T> MissingEntry<T> for io::Result<T> {

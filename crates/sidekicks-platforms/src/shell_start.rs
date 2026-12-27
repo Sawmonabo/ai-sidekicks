@@ -264,10 +264,7 @@ impl ShellLaunchFailure {
 
     /// Classifies an error reading or entering the session's own working folder.
     pub fn folder(error: &io::Error) -> Self {
-        let cause = if matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ) {
+        let cause = if crate::is_path_gone(error) {
             TerminalStartFailure::WorkingFolderGone {}
         } else if error.kind() == io::ErrorKind::PermissionDenied {
             TerminalStartFailure::WorkingFolderAccessDenied {}
@@ -286,20 +283,13 @@ impl ShellStartError {
     pub(crate) fn report(&self, program: &str, mut writer: impl io::Write) -> Result<(), Self> {
         let failure = match self {
             Self::FolderRefused(error) => ShellLaunchFailure::folder(error),
-            Self::ProgramRefused(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                ShellLaunchFailure {
-                    cause: NonEmptyText::new(program.to_owned())
-                        .map_or(TerminalStartFailure::Other {}, |program| {
-                            TerminalStartFailure::ProgramNotFound { program }
-                        }),
-                    detail: format!("the shell program {program} could not be started: {error}"),
-                }
-            }
+            Self::ProgramRefused(error) if crate::is_path_gone(error) => ShellLaunchFailure {
+                cause: NonEmptyText::new(program.to_owned())
+                    .map_or(TerminalStartFailure::Other {}, |program| {
+                        TerminalStartFailure::ProgramNotFound { program }
+                    }),
+                detail: format!("the shell program {program} could not be started: {error}"),
+            },
             Self::DaemonGone
             | Self::ArmingRefused(_)
             | Self::TerminalRefused(_)

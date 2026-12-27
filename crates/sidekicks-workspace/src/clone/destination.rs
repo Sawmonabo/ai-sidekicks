@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_platforms::{EntryIdentity, PathRules, entry_identity, resolve_path};
+use sidekicks_platforms::{EntryIdentity, PathRules, entry_identity, is_path_gone, resolve_path};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::random_hex::random_hex;
 use tokio::task::JoinError;
@@ -353,12 +353,7 @@ pub(crate) async fn remove_staged_folder(folder: &StagedFolder) -> Result<(), St
         StagedFolder::Named(path) => match tokio::fs::remove_dir(path).await {
             Ok(()) => Ok(()),
             // Gone, never made, or holding something the daemon did not put there.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty | ErrorKind::NotADirectory
-                ) =>
-            {
+            Err(error) if is_path_gone(&error) || error.kind() == ErrorKind::DirectoryNotEmpty => {
                 Ok(())
             }
             Err(error) => Err(error.into()),

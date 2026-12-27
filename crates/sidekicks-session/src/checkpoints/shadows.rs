@@ -17,12 +17,11 @@ use sidekicks_platforms::wsl::GuestFolders;
 use sidekicks_platforms::{
     CloneRefusal, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, HeldFolder, RegularFileOpen,
     Volume, VolumeId, check_mount_path, check_private_run_folder, contains_location,
-    create_volume_folder, file_facts, file_facts_of, open_regular_file, read_descriptor_path,
-    read_volume, real_path,
+    create_volume_folder, file_facts, file_facts_of, is_path_gone, open_regular_file,
+    read_descriptor_path, read_volume, real_path,
 };
 use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file_in};
 use sidekicks_std::file::time_precision::{COARSEST_TIME_PRECISION, measure_time_precision};
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
@@ -461,7 +460,7 @@ impl ShadowPlaces {
         }) {
             Ok(()) => Ok(()),
             // A missing clone is harmless, but a displaced root also reports NotFound.
-            Err(error) if is_gone(&error) => self.data.verify_binding(),
+            Err(error) if is_path_gone(&error) => self.data.verify_binding(),
             Err(error) => Err(error),
         }
     }

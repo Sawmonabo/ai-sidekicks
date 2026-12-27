@@ -37,7 +37,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::AtomicWriteError;
+use sidekicks_platforms::{AtomicWriteError, is_path_gone};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
@@ -279,13 +279,11 @@ impl DataExports {
                 return Err(DataExportStartRefusal::DestinationExists);
             }
             Err(failure)
-                if matches!(
-                    failure.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::NotADirectory
-                        | io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::ReadOnlyFilesystem
-                ) =>
+                if is_path_gone(&failure)
+                    || matches!(
+                        failure.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
             {
                 return Err(DataExportStartRefusal::DestinationNotWritable(failure));
             }

@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sidekicks_platforms::{EntryIdentity, entry_identity};
+use sidekicks_platforms::{EntryIdentity, entry_identity, is_path_gone};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::git_folder::protected_set::{
@@ -189,7 +189,7 @@ pub fn leftover_paths(
 pub fn read_entry_facts(path: &Path) -> io::Result<Option<EntryFacts>> {
     let entry = match entry_identity(path) {
         Ok(entry) => entry,
-        Err(error) if is_absent(&error) => return Ok(None),
+        Err(error) if is_path_gone(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let file_type = entry.metadata.file_type();
@@ -226,7 +226,7 @@ pub fn sweep_entry(entry: &RecordedEntry, git_common_folder: &Path) -> io::Resul
         match entry_identity(parent) {
             Ok(entry) if entry.is_folder => {}
             Ok(_) => return Ok(LeftoverOutcome::NotLeftover),
-            Err(error) if is_absent(&error) => return Ok(LeftoverOutcome::Gone),
+            Err(error) if is_path_gone(&error) => return Ok(LeftoverOutcome::Gone),
             Err(error) => return Err(error),
         }
         if parent == git_common_folder {
@@ -235,7 +235,7 @@ pub fn sweep_entry(entry: &RecordedEntry, git_common_folder: &Path) -> io::Resul
     }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if is_absent(&error) => return Ok(LeftoverOutcome::Gone),
+        Err(error) if is_path_gone(&error) => return Ok(LeftoverOutcome::Gone),
         Err(error) => return Err(error),
     };
     let file_type = metadata.file_type();
@@ -264,14 +264,6 @@ pub fn sweep_entry(entry: &RecordedEntry, git_common_folder: &Path) -> io::Resul
         return Ok(LeftoverOutcome::Removed);
     }
     Ok(LeftoverOutcome::NotLeftover)
-}
-
-// Whether `error` says nothing is at a path: not found, or a parent on it is not a folder.
-fn is_absent(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
 }
 
 // Whether `path` is a folder itself, not a link to one, that holds nothing.

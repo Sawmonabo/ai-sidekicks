@@ -128,14 +128,7 @@ fn open_in_folder(
     let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match open_through_no_link(root, relative, flags, mounts) {
         Ok(descriptor) => File::from(descriptor),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(RegularFileOpen::Gone);
-        }
+        Err(error) if crate::is_path_gone(&error) => return Ok(RegularFileOpen::Gone),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Ok(RegularFileOpen::Link);
         }

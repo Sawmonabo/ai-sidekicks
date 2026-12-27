@@ -101,14 +101,7 @@ pub fn create_new_file(path: &Path, _mode: u32) -> io::Result<File> {
 pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFileOpen> {
     let _parents = match hold_parents(root, relative, false) {
         Ok(held) => held,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(RegularFileOpen::Gone);
-        }
+        Err(error) if crate::is_path_gone(&error) => return Ok(RegularFileOpen::Gone),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return Ok(RegularFileOpen::Link);
         }
@@ -136,14 +129,7 @@ pub(crate) fn open_selected_child(
 fn classify_file(opened: io::Result<File>) -> io::Result<RegularFileOpen> {
     let file = match opened {
         Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(RegularFileOpen::Gone);
-        }
+        Err(error) if crate::is_path_gone(&error) => return Ok(RegularFileOpen::Gone),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
@@ -165,12 +151,10 @@ pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
         Ok(metadata) => {
             Ok(metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
         }
-        Err(error) => match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData => {
-                Ok(false)
-            }
-            _ => Err(error),
-        },
+        Err(error) if crate::is_path_gone(&error) || error.kind() == io::ErrorKind::InvalidData => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 

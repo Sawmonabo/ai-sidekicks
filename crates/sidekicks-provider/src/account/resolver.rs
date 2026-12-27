@@ -344,12 +344,8 @@ impl ProviderAccountReader for ProviderAccounts {
                         Ok(true) => Ok(credential_home_folders(descriptor, home)),
                         Ok(false) => Err(AccountFoldersError::CredentialHomeUnavailable),
                         Err(error)
-                            if matches!(
-                                error.kind(),
-                                ErrorKind::InvalidData
-                                    | ErrorKind::NotFound
-                                    | ErrorKind::NotADirectory
-                            ) =>
+                            if sidekicks_platforms::is_path_gone(&error)
+                                || error.kind() == ErrorKind::InvalidData =>
                         {
                             Err(AccountFoldersError::CredentialHomeUnavailable)
                         }

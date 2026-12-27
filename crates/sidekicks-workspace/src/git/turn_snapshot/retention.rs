@@ -10,7 +10,7 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_std::missing_entry::is_gone;
+use sidekicks_platforms::is_path_gone;
 use uuid::Uuid;
 
 /// The key of one run's execution context row: an agent run's id or a workflow run's id. It
@@ -129,5 +129,5 @@ pub(crate) async fn is_path_provably_absent(
     }
     tokio::fs::metadata(path)
         .await
-        .is_err_and(|failure| is_gone(&failure))
+        .is_err_and(|failure| is_path_gone(&failure))
 }

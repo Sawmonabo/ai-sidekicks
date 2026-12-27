@@ -32,9 +32,8 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
-use sidekicks_platforms::{is_link_loop, real_path};
+use sidekicks_platforms::{is_link_loop, is_path_gone, real_path};
 use sidekicks_search::ranking::score_subsequence;
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -469,7 +468,7 @@ impl FileSearchService {
         {
             Ok(root) if query.accepts(&root) => root,
             Ok(_) => return Err(query.missing().into()),
-            Err(error) if is_gone(&error) => {
+            Err(error) if is_path_gone(&error) => {
                 return Err(query.missing().with_source(error).into());
             }
             Err(error) => return Err(FileSearchError::Resolve(error)),
@@ -586,7 +585,7 @@ pub async fn search_in_distribution(
     }
     let root = match sidekicks_std::file::real_location::resolve_real_path(&query.folder).await {
         Ok(root) if query.accepts(&root) => root,
-        Err(error) if !is_gone(&error) => return Err(error),
+        Err(error) if !is_path_gone(&error) => return Err(error),
         _ => return stream.reply(&None::<SessionFileSearchResponse>).await,
     };
     let SearchFolder { folder, request } = query;
@@ -808,7 +807,7 @@ fn contained_entries(
                     kept.push(entry.clone());
                 }
             }
-            Err(error) if is_gone(&error) || is_link_loop(&error) => {}
+            Err(error) if is_path_gone(&error) || is_link_loop(&error) => {}
             Err(error) => return Err(error),
         }
     }

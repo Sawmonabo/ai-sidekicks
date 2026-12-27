@@ -14,11 +14,11 @@ use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
+use sidekicks_platforms::is_path_gone;
 use sidekicks_provider::driver::mcp_server::address::read_server_address;
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
-use sidekicks_std::missing_entry::is_gone;
 
 use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
@@ -450,7 +450,7 @@ async fn read_checked_file<T: Send + 'static>(
 async fn read_present_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match read_settings_bytes(path).await {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(failure) if is_gone(&failure) => Ok(None),
+        Err(failure) if is_path_gone(&failure) => Ok(None),
         Err(failure) => Err(failure),
     }
 }

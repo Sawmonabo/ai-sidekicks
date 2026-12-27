@@ -24,11 +24,11 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, StageSelection, is_regular_write_stage, wsl,
+    DirectoryIdentity, EntryIdentity, HeldFolder, StageSelection, is_path_gone,
+    is_regular_write_stage, wsl,
 };
 use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
 use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::removal::RemovalRoot;
@@ -621,7 +621,7 @@ fn list_folder(
         };
         let listed = match opened {
             Ok(listed) => listed,
-            Err(gone) if is_gone(&gone) => None,
+            Err(gone) if is_path_gone(&gone) => None,
             Err(failure) => {
                 log_unread(session_id, &path, &failure);
                 listing.should_walk_again = true;
@@ -717,7 +717,7 @@ fn remove_unnamed(
         };
         match remove() {
             Ok(()) => removal.entries_removed += 1,
-            Err(gone) if is_gone(&gone) && data.is_none_or(|root| root.verify().is_ok()) => {}
+            Err(gone) if is_path_gone(&gone) && data.is_none_or(|root| root.verify().is_ok()) => {}
             Err(failure) => {
                 tracing::warn!(
                     %session_id,
