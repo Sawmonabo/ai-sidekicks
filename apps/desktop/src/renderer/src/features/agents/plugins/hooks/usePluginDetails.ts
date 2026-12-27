@@ -1,37 +1,11 @@
 import { createContext, useCallback, useContext, useState } from "react";
 import type { PluginReadResponse } from "@ai-sidekicks/contracts/plugin";
 
+import type { ObserveRow } from "#renderer/hooks/useRowVisibility.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { carriedCounts, type ListedPlugin } from "../catalog.js";
-
-/** One observer for the rows of a provider that lists plugins without their contents. */
-export function observePluginRows(ahead = false): ObserveRow {
-  const readers = new WeakMap<Element, Visibility>();
-  let observer: IntersectionObserver | undefined;
-  return (row, publish) => {
-    const owner = row.ownerDocument.defaultView;
-    if (!owner) throw new Error("A plugin row needs its window.");
-    observer ??= new owner.IntersectionObserver(
-      (entries) => {
-        for (const entry of entries)
-          readers.get(entry.target)?.(entry.isIntersecting, entry.boundingClientRect);
-      },
-      { root: row.closest(".meridian-plugins__scroll"), rootMargin: ahead ? "25% 0px" : "0px" },
-    );
-    readers.set(row, publish);
-    const current = observer;
-    current.observe(row);
-    return () => {
-      readers.delete(row);
-      current.unobserve(row);
-    };
-  };
-}
-type Visibility = (visible: boolean, bounds: DOMRectReadOnly) => void;
-
-type ObserveRow = (row: HTMLElement, publish: Visibility) => () => void;
 
 /** The catalog observing the rows it has mounted. */
 export const PluginVisibility: React.Context<ObserveRow | undefined> = createContext<

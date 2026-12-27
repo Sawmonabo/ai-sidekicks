@@ -8,6 +8,7 @@ import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingCont
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
+import { useRowVisibility } from "#renderer/hooks/useRowVisibility.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -19,7 +20,7 @@ import { type ListedPlugin, type PluginChangeReply } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginRow } from "./PluginRow.js";
 import { CatalogPage, PluginPages } from "./CatalogPage.js";
-import { observePluginRows, PluginVisibility, PageVisibility } from "./hooks/usePluginDetails.js";
+import { PluginVisibility, PageVisibility } from "./hooks/usePluginDetails.js";
 import { usePluginList } from "./hooks/usePluginList.js";
 import { MarketplaceList } from "./marketplaces/MarketplaceList.js";
 import { readPluginCatalog } from "./services/catalog.js";
@@ -46,8 +47,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     const bridge = usePlatformBridge();
     const clock = useClock();
     const announce = useAnnounce();
-    const [observe] = useState(observePluginRows);
-    const [observePages] = useState(() => observePluginRows(true));
+    const observe = useRowVisibility(".meridian-plugins__scroll");
+    const observePages = useRowVisibility(".meridian-plugins__scroll", true);
     const [installRevision, setInstallRevision] = useState(0);
     const catalogRevision = revision + installRevision;
     const requestedRefresh = useRef(0);
