@@ -269,6 +269,30 @@ pub enum SessionCreateRequest {
 
 impl KeyedRequest for SessionCreateRequest {}
 
+/// Why a retained Try it session could not take a fresh definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ScratchSessionFailure {
+    /// The retained chat is archived.
+    ChatArchived,
+    /// The person converted the chat to a project session.
+    ProjectAttached,
+    /// The requested access or mode differs from the session's.
+    ControlsChanged,
+    /// The definition now runs elsewhere.
+    LocationChanged,
+    /// Only an explicit provider switch can move the conversation.
+    ProviderMismatch,
+    /// The new binding would switch the paying account.
+    AccountMismatch,
+    /// The selected session or its lead changed during resolution.
+    ScratchChanged,
+    /// Work or a provider transition could still need the existing process.
+    ScratchBusy,
+    /// The session's retained history needs repair.
+    HistoryDamaged,
+}
+
 /// Looks up a draft's unanswered create without starting a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -334,7 +358,7 @@ pub struct SessionCreateResponse {
     )]
     #[schemars(with = "True")]
     pub use_provider_model: Option<True>,
-    /// The saved settings the lead started with, present when the lead came from a definition.
+    /// The applied definition snapshot. Scratch replies include the current lead selection.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

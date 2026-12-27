@@ -553,6 +553,9 @@ interface AgentProviderBindingChangedPayload extends AgentBindingSwitchOutcome {
   // The account the run actually landed on, separate from `to.providerAccountId`, so an agent that
   // follows the current account is never silently pinned to the account it happened to land on.
   landedProviderAccountId: ProviderAccountId;
+  // A new Try it can refresh the idle lead in place. The same commit records the
+  // request key. A later replay reads these settings without rereading the definition.
+  scratchLead?: { name: string; resolvedConfiguration: AgentResolvedConfiguration };
 }
 
 // agent.providerBinding.changeFailed — a switch accepted as pending could not be applied, and the

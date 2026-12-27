@@ -29,6 +29,7 @@ import {
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { SESSION_TAG_LIMIT_REACHED_CODE } from "@ai-sidekicks/contracts/session/tags";
+import type { ScratchSessionFailure } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionAutoMemoryFailure } from "@ai-sidekicks/contracts/session/inspector";
 import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
@@ -134,7 +135,18 @@ const RESOLUTION_CAUSES: Readonly<
   providerUnsupported: "Provider unavailable",
 };
 
-const MEMORY_FAILURES: Readonly<Record<SessionAutoMemoryFailure, string>> = {
+const SESSION_CHANGE_FAILURES: Readonly<
+  Record<SessionAutoMemoryFailure | ScratchSessionFailure, string>
+> = {
+  accountMismatch: "Switch accounts in Sessions or close the scratch session",
+  chatArchived: "Reopen the archived scratch session in Sessions",
+  controlsChanged: "Change access or mode in the scratch session",
+  historyDamaged: "Repair the scratch session’s history first",
+  locationChanged: "Close the scratch session to start in the new location",
+  projectAttached: "The scratch session now has a project · Close it in Sessions first",
+  providerMismatch: "Switch providers in Sessions or close the scratch session",
+  scratchBusy: "Wait for work in the scratch session to finish",
+  scratchChanged: "The scratch session changed · Try again",
   memoryRestoreUnconfirmed: "Couldn't confirm the previous Auto memory setting",
   memoryHandoffFailed: "Choice saved · The running session didn’t apply it",
 };
@@ -227,7 +239,7 @@ export function refusedActCause(refusal: {
   const fallback = refusal.fallbackAction?.trim();
   if (fallback) return words.length > 0 && words !== fallback ? fallback + " · " + words : fallback;
   if (code === "session.changeRefused" && reason !== undefined) {
-    const failure = readFrozenRecord(MEMORY_FAILURES, reason);
+    const failure = readFrozenRecord(SESSION_CHANGE_FAILURES, reason);
     if (failure !== undefined) return words.length > 0 ? failure + " · " + words : failure;
   }
   return words.length > 0 ? words : knownRefusalCause(code, reason);

@@ -218,6 +218,7 @@ impl ProviderSwitches {
         let (_, landed_provider_account_id) = self.landing(row, &target.lead.binding).await?;
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
+                scratch_lead: None,
                 inherited_from_parent: None,
                 switch_id: switch_id.clone(),
                 source: AgentBindingChangeSource::Selection,

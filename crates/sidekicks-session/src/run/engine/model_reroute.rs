@@ -196,6 +196,7 @@ impl SessionLead {
             ..self.binding.clone()
         };
         SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
+            scratch_lead: None,
             inherited_from_parent: None,
             switch_id: mint_switch_id(),
             source: AgentBindingChangeSource::ModelReroute,

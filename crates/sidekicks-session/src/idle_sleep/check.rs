@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -20,6 +21,7 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::cloud::terminal::{OpenConversation, handoff_refused};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_messages::WriterRead;
@@ -73,6 +75,7 @@ enum StopReason<'a> {
     Idle,
     External(RuntimeBindingId),
     Terminal(&'a RuntimeBinding),
+    Scratch(BoxFuture<'a, Result<(), DriverError>>),
 }
 
 impl SessionIdleSleep {
@@ -323,13 +326,41 @@ impl SessionIdleSleep {
         } else {
             stopped
         };
+        self.settle_handoff(session_id, outcome);
+        answer
+    }
+
+    // A changed definition cannot inherit process settings from a sleeping provider.
+    // Keep the conversation at rest until normal admission opens it with its new snapshot.
+    pub(super) async fn stop_scratch(
+        &self,
+        session_id: SessionId,
+        close: BoxFuture<'_, Result<(), DriverError>>,
+    ) -> bool {
+        let reason = StopReason::Scratch(close);
+        let Some(was_asleep) = self.begin_stopping(session_id, &reason) else {
+            return false;
+        };
+        let stopped = self.stop_unless_held(session_id, reason).await;
+        let released = matches!(stopped, Ok(StopOutcome::Asleep));
+        self.settle_handoff(
+            session_id,
+            if was_asleep && !released {
+                Ok(StopOutcome::Asleep)
+            } else {
+                stopped
+            },
+        );
+        released
+    }
+
+    fn settle_handoff(&self, session_id: SessionId, outcome: Result<StopOutcome, IdleSleepError>) {
         if self.settle_stop(session_id, outcome) {
             let idle = self.shared();
             self.transitions.spawn(async move {
                 idle.resume(session_id, None).await;
             });
         }
-        answer
     }
 
     fn settle_stop(
@@ -385,7 +416,7 @@ impl SessionIdleSleep {
     // Return the previous phase so that a refused handoff never wakes an idle process.
     fn begin_stopping(&self, session_id: SessionId, reason: &StopReason<'_>) -> Option<bool> {
         let mut sessions = lock(&self.sessions);
-        let entry = if matches!(reason, StopReason::Terminal(_)) {
+        let entry = if matches!(reason, StopReason::Terminal(_) | StopReason::Scratch(_)) {
             sessions
                 .entry(session_id)
                 .or_insert_with(SessionSleep::unknown)
@@ -396,7 +427,10 @@ impl SessionIdleSleep {
         let is_due = entry.registered_holds == 0
             && match (&entry.phase, reason) {
                 (SleepPhase::Awake { .. }, StopReason::External(_))
-                | (SleepPhase::Awake { .. } | SleepPhase::Asleep, StopReason::Terminal(_)) => true,
+                | (
+                    SleepPhase::Awake { .. } | SleepPhase::Asleep,
+                    StopReason::Terminal(_) | StopReason::Scratch(_),
+                ) => true,
                 (
                     SleepPhase::Awake {
                         idle_since: Some(since),
@@ -419,7 +453,7 @@ impl SessionIdleSleep {
     ) -> Result<StopOutcome, IdleSleepError> {
         let (driver, leg) = self.session_driver(session_id).await?;
         let expected = match &reason {
-            StopReason::Idle => None,
+            StopReason::Idle | StopReason::Scratch(_) => None,
             StopReason::External(id) => Some((
                 leg.filter(|leg| &leg.id == id),
                 ConversationWriter::External,
@@ -448,13 +482,28 @@ impl SessionIdleSleep {
         let holds = self.read_holds(driver.as_ref(), session_id).await?;
         // Stored before the stop, so the daemon's next start finds what wakes the session; a
         // session whose fires were not stored stays awake, so the next check stores them again.
-        let are_schedules_stored = self.keep_schedules(session_id, &holds.schedules).await;
+        // A resting scratch chat can still have a scheduled wake in storage. A cold
+        // provider has no schedule reading with which to replace it.
+        let are_schedules_stored = (matches!(reason, StopReason::Scratch(_))
+            && driver.session_process_state(&session_id) == SessionProcessState::Down)
+            || self.keep_schedules(session_id, &holds.schedules).await;
         let held = match reason {
             StopReason::Idle | StopReason::Terminal(_) => holds.is_held,
+            StopReason::Scratch(_) => holds.is_held || holds.has_runs,
             StopReason::External(_) => holds.prevents_release,
         };
         if !are_schedules_stored || held || self.is_triggered_while_stopping(session_id) {
             return Ok(StopOutcome::Held);
+        }
+        if let StopReason::Scratch(close) = reason {
+            if matches!(
+                driver.session_process_state(&session_id),
+                SessionProcessState::Restarting | SessionProcessState::StoppedAfterCrashLoop
+            ) {
+                return Ok(StopOutcome::Held);
+            }
+            close.await?;
+            return Ok(StopOutcome::Asleep);
         }
         if matches!(reason, StopReason::Terminal(_)) {
             match driver.session_process_state(&session_id) {

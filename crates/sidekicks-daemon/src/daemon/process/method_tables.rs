@@ -482,6 +482,7 @@ pub(crate) fn register_method_tables(
         builder,
         services.session_creation,
         services.machine_settings_file,
+        services.runs.queue.queue,
     )?;
     register_session_convert(builder, services.session_conversion)?;
     register_machine_folders(builder, services.machine_folders)?;

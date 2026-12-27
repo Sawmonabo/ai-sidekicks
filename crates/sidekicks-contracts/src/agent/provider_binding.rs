@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::definition::binding::{AgentProviderBinding, ProviderToken};
-use crate::agent::definition::{AgentId, add_present_exactly_when};
+use crate::agent::definition::{
+    AgentId, AgentResolvedConfiguration, ToolName, add_present_exactly_when,
+};
 use crate::event::registry::SessionEventType;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::declaration::ProviderOptionSettings;
@@ -480,6 +482,16 @@ fn settled_switch_states_its_rules(
     }
 }
 
+/// The saved sidekick applied to an idle scratch session on another Try it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScratchLead {
+    /// The current saved name.
+    pub name: ToolName,
+    /// The configuration the next opening uses, including the actual payer.
+    pub resolved_configuration: AgentResolvedConfiguration,
+}
+
 /// The payload of [`AGENT_PROVIDER_BINDING_CHANGED_EVENT`]: a switch that applied. The landed
 /// account is kept apart from `to`'s, so an agent that follows the current account is never
 /// pinned to it.
@@ -518,6 +530,14 @@ pub struct AgentProviderBindingChangedPayload {
     pub from: AgentProviderBinding,
     /// The binding after.
     pub to: AgentProviderBinding,
+    /// Present only when a new Try it applies fresh settings to the same idle lead.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ScratchLead")]
+    pub scratch_lead: Option<Box<ScratchLead>>,
     /// The account the switch landed on.
     pub landed_provider_account_id: ProviderAccountId,
     /// The account the conversation left, when known on a current-account move.
@@ -591,6 +611,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentBindingSwitchTarget>(),
         Definition::read::<AgentBindingSwitchPending>(),
         Definition::read::<AgentBindingSwitchDisposition>(),
+        Definition::read::<ScratchLead>(),
         Definition::read::<AgentProviderBindingChangedPayload>(),
         Definition::read::<AgentProviderBindingChangeFailedPayload>(),
     ],

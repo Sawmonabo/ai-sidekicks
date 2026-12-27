@@ -43,7 +43,7 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::failure_episode::FailureEpisode;
-use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
 use sidekicks_store::database::connection::read_pool::{
@@ -760,6 +760,14 @@ impl SessionProcessFollower for SessionIdleSleep {
             entry.deferred_runs = None;
             entry.resume_retry = ResumeRetry::default();
         }
+    }
+
+    fn release_scratch<'a>(
+        &'a self,
+        hold: &'a KeyHold<'_, SessionId>,
+        close: BoxFuture<'a, Result<(), DriverError>>,
+    ) -> BoxFuture<'a, bool> {
+        self.stop_scratch(*hold.key(), close).boxed()
     }
 
     fn forget_closed(&self, session_id: SessionId) {

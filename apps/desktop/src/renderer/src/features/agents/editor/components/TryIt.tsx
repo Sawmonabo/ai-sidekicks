@@ -42,10 +42,7 @@ export function TryIt(props: {
   const sessionStore = useActiveSessionStore(sessionStoreRegistry, scratch?.sessionId);
   const sessions = useSessionDirectory(sessionDirectoryFeedFor(bridge), scratch !== undefined);
   const scroll = useDrawOverlayScrollbar<HTMLElement>();
-  // A scratch session can switch provider or account between tries.
-  const binding = scratch?.isReplay
-    ? scratch.lead
-    : (scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead);
+  const binding = scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead;
   async function attempt(request: Attempt): Promise<void> {
     if (definition === undefined || controls === undefined || busy) return;
     setBusy(true);
@@ -72,6 +69,11 @@ export function TryIt(props: {
         sessionId: created.value.sessionId,
         content: request.content,
         clientIdempotencyKey: crypto.randomUUID(),
+        firstSend: {
+          leadSequence: created.value.leadSequence,
+          permissionLevel: created.value.permissionLevel,
+          sessionMode: created.value.sessionMode,
+        },
       };
       const command = controls.goalCommand(
         bridge,

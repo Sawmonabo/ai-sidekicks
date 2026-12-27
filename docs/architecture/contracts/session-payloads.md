@@ -19,13 +19,12 @@ interface SessionCreateRequest {
   // A draft can choose either control. Activation takes each missing value from the provider. The service records these choices with the key while the project is still cloning.
   permissionLevel?: PermissionLevel;
   sessionMode?: SessionMode;
-  // The saved definition this session's LEAD runs under: a request that spells its axes out in full names none, and one naming a definition need not respell the axes the definition supplies. It is how
-  // Try it starts a scratch session led by the definition under test, and it is the same daemon path a
-  // workflow node and the cross-provider bridge already need — not a choose-your-lead surface. What it
-  // resolved to comes back as the reply's `resolvedConfiguration` (`AgentResolvedConfiguration`, agent-definition-payloads.md §Plan-024).
+  // The definition the daemon resolves for this lead. Try it runs that sidekick directly.
   leadDefinitionId?: AgentDefinitionId;
-  // A Try-it scratch session for the definition `leadDefinitionId` names. It requires that member and a `chat` binding, so it has no repo. The daemon keeps at most one open scratch session per definition,
-  // so a request for a definition that already has one returns that session instead of a second; the session stays in the sessions list, named, until the person closes it.
+  // Requires leadDefinitionId and chat. Each fresh key resolves the saved settings for
+  // the same named scratch session until closed. A changed snapshot requires an idle
+  // chat with no pending work. A provider or payer move uses the session controls.
+  // A retry reads the committed selection without applying another definition edit.
   scratch?: true;
   // `New session in group`: the new session is filed in this group of its project. Only with a `project` binding naming the group's project.
   groupId?: SessionGroupId;
@@ -64,14 +63,15 @@ interface SessionCreateResponse {
   agentId: AgentId;
   // The current lead binding. An unpinned account follows the provider's current account.
   lead: AgentProviderBinding;
+  leadSequence: number; // firstSend checks this revision and the returned controls
+  pendingSwitchId?: string;
   // The current lead uses the preview or the model the provider chose when it opened.
   // A successful model pick clears this even when the name matches the preview.
   useProviderModel?: true;
   // These are the stored controls at the time of this reply. Only an active session can run.
   permissionLevel: PermissionLevel;
   sessionMode: SessionMode;
-  // Present iff the request carried `leadDefinitionId`: the echo lets a caller render what it actually
-  // got instead of re-reading the registry and assuming it has not moved (agent-definition-payloads.md §Plan-024).
+  // The saved lead's applied settings. A scratch retry reports its current binding and payer.
   resolvedConfiguration?: AgentResolvedConfiguration;
 }
 

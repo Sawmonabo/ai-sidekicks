@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
+use sidekicks_std::keyed_lock::KeyHold;
 use tokio::time::timeout;
 
 /// How long a start waits for its account before it gives back its turn and hands a free one on,
@@ -22,6 +24,14 @@ pub trait SessionProcessFollower: Send + Sync {
     /// `session_id`'s process opened or resumed: it is followed awake, its idle clock running
     /// once nothing holds it.
     fn follow_awake(&self, session_id: SessionId);
+
+    /// Under the caller's transition lock, close the former scratch process only if
+    /// no work depends on it. A concurrent wake waits for the replacement opening.
+    fn release_scratch<'a>(
+        &'a self,
+        hold: &'a KeyHold<'_, SessionId>,
+        close: BoxFuture<'a, Result<(), DriverError>>,
+    ) -> BoxFuture<'a, bool>;
 
     /// `session_id` closed, its process ended: it is no longer followed, and its stored timed
     /// fires go.

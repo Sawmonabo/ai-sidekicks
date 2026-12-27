@@ -373,8 +373,11 @@ pub fn first_send_guard(
                 AND (@enqueue OR NOT EXISTS (SELECT 1 FROM runs WHERE session_id = @session_id))
                 AND NOT EXISTS (SELECT 1 FROM session_convert_requests WHERE session_id = @session_id)
                 AND json_extract(agent.pending_switch, '$.switchId') IS @switch
-                AND COALESCE(session.requested_permission_level, session.permission_level)
-                    = COALESCE(@level, draft.permission_level)
+                AND CASE WHEN @enqueue AND @level IS NOT NULL
+                               AND session.scratch_for_definition_id IS NOT NULL
+                         THEN session.permission_level
+                         ELSE COALESCE(session.requested_permission_level, session.permission_level)
+                    END = COALESCE(@level, draft.permission_level)
                 AND controls.session_mode = COALESCE(@mode, draft.session_mode)",
             *SELECT_SESSION_LEAD_SQL
         )

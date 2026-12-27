@@ -38,6 +38,8 @@ pub(super) struct SessionHolds {
     /// A queued prompt can wait for another writer. Active work and unanswered
     /// requests still need their original process.
     pub(super) prevents_release: bool,
+    /// Queued and paused runs still own their settings even if the process can sleep.
+    pub(super) has_runs: bool,
     /// The timed fires the provider keeps.
     pub(super) schedules: Vec<KeptSchedule>,
 }
@@ -110,6 +112,7 @@ pub(super) async fn read_session_holds(
             || is_message_waiting
             || runs.iter().any(|(_, state)| is_live(*state)),
         prevents_release: process_busy || runs.iter().any(|(_, state)| *state != RunState::Queued),
+        has_runs: !runs.is_empty(),
         schedules: provider_holds.schedules,
     })
 }

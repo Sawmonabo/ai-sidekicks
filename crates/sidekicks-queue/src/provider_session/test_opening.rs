@@ -27,6 +27,7 @@ use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, RequestedEffort, SessionAccountPin,
@@ -41,6 +42,7 @@ use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::epochs::ExecutionEpochs;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -206,6 +208,14 @@ impl RecordedProcessFollowing {
 impl SessionProcessFollower for RecordedProcessFollowing {
     fn follow_awake(&self, session_id: SessionId) {
         lock(&self.followed).push(session_id);
+    }
+
+    fn release_scratch<'a>(
+        &'a self,
+        _hold: &'a KeyHold<'_, SessionId>,
+        close: BoxFuture<'a, Result<(), DriverError>>,
+    ) -> BoxFuture<'a, bool> {
+        async move { close.await.is_ok() }.boxed()
     }
 
     fn forget_closed(&self, _session_id: SessionId) {}

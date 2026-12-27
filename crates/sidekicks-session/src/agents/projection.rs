@@ -83,6 +83,8 @@ const LAND_BINDING_SQL: &str = "UPDATE agents SET
     provider_name = @providerName, model_id = @modelId, provider_account_id = @providerAccountId,
     effort = @effort, options = @options, output_speed = @outputSpeed,
     larger_window = @largerWindow,
+    name = COALESCE(@name, name),
+    resolved_configuration = COALESCE(@resolvedConfiguration, resolved_configuration),
     pending_switch = CASE WHEN json_extract(pending_switch, '$.switchId') = @switchId
                           THEN NULL ELSE pending_switch END,
     updated_at = @updatedAt
@@ -167,7 +169,7 @@ pub struct AgentRow {
     /// The binding it runs on now, its account the one the binding pins, `None` for one that
     /// follows the provider's current account.
     pub binding: AgentProviderBinding,
-    /// The definition as it was resolved at birth, when the agent came from one.
+    /// The definition applied at birth or on the latest use of a scratch lead.
     pub resolved_configuration: Option<AgentResolvedConfiguration>,
     /// The agent's ancestors, from the lead down to its parent.
     pub ancestry: Vec<AgentTreeMember>,
@@ -514,6 +516,20 @@ fn land_binding_statement(
     let mut bindings = vec![
         text_binding("@agentId", changed.agent_id.text().as_str()),
         text_binding("@switchId", changed.switch_id.as_str()),
+        nullable_text_binding(
+            "@name",
+            changed.scratch_lead.as_ref().map(|lead| lead.name.as_str()),
+        ),
+        nullable_text_binding(
+            "@resolvedConfiguration",
+            changed
+                .scratch_lead
+                .as_ref()
+                .map(|lead| serde_json::to_string(&lead.resolved_configuration))
+                .transpose()
+                .expect("a saved scratch configuration writes as JSON")
+                .as_deref(),
+        ),
         text_binding("@updatedAt", occurred_at),
     ];
     bindings.extend(binding_columns(&changed.to));

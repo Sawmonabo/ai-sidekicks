@@ -4,7 +4,12 @@
 use std::borrow::Cow;
 
 use serde_json::{Map, Value};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+
+use super::RuntimeBinding;
 
 const LIVE_ROUTE: &str = "liveRoute";
 
@@ -22,6 +27,30 @@ pub fn discard_restored_routes() -> WriteStatement {
             &format!("$.{LIVE_ROUTE}"),
         )]),
         expected_row_count: None,
+    }
+}
+
+/// An idle process released for a new configuration cannot vouch for a loaded
+/// conversation's settings. Clear just that listener in the selection's transaction.
+/// A rebind to a different native conversation refuses the whole change.
+pub fn discard_closed_route(binding: &RuntimeBinding) -> WriteStatement {
+    let patch = Value::Object(LiveRoutePatch::default().changes()).to_string();
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE runtime_bindings
+                SET runtime_metadata = json_patch(runtime_metadata, @patch),
+                    updated_at = CASE WHEN json_type(runtime_metadata, @member) IS NULL
+                                      THEN updated_at ELSE @now END
+              WHERE id = @id AND resume_handle IS @handle",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@member", &format!("$.{LIVE_ROUTE}")),
+            text_binding("@patch", &patch),
+            text_binding("@now", WireInstant::now().as_str()),
+            text_binding("@id", binding.id.as_str()),
+            nullable_text_binding("@handle", binding.resume_handle.as_deref()),
+        ]),
+        expected_row_count: Some(1),
     }
 }
 

@@ -36,8 +36,8 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use super::errors::ProviderSessionError;
 use super::{ProviderSessions, spawn_config_of};
 
-// A definition's settings are fixed at the lead's birth. Its folder and memory switch
-// follow the session across a move or a restart.
+// Read the lead snapshot committed at birth or on another Try it. Its folder and
+// memory switch follow the session across a move or a restart.
 pub(super) struct LeadOpening {
     saved: Option<(AgentSubscribeEntry, PathBuf)>,
 }

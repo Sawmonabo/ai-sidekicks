@@ -42,7 +42,7 @@ mod creation;
 mod fork;
 
 pub use creation::{
-    ChatBindingKind, ProjectBindingKind, SessionBinding, SessionChatBinding,
+    ChatBindingKind, ProjectBindingKind, ScratchSessionFailure, SessionBinding, SessionChatBinding,
     SessionCreateChatRequest, SessionCreateDefinitionRequest, SessionCreateProjectRequest,
     SessionCreateReadRequest, SessionCreateReadResponse, SessionCreateRequest,
     SessionCreateResponse, SessionLead, SessionProjectBinding,
@@ -634,6 +634,7 @@ methods! {
                 AgentDefinitionNotFound,
                 AgentDefinitionUnreadable,
                 AgentDefinitionResolutionRefused,
+                SessionChangeRefused,
                 ProviderAccountNotRegistered,
                 AgentProviderAxisInvalid,
                 ProviderUnavailable,
@@ -749,6 +750,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionLead>(),
         Definition::read::<SessionCreateRequest>(),
         Definition::read::<SessionCreateResponse>(),
+        Definition::read::<ScratchSessionFailure>(),
         Definition::read::<SessionCreateReadRequest>(),
         Definition::read::<SessionCreateReadResponse>(),
         Definition::read::<SessionForkPreviewRequest>(),

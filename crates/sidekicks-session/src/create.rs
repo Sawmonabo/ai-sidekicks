@@ -94,17 +94,12 @@ pub use lead::SessionModelChoice;
 mod provisioning;
 mod record;
 mod repair;
+pub mod scratch;
 mod workflow;
 
-/// The statements the creation's reads keep prepared on each read connection: a recorded create,
-/// the current account, a project's target, the sessions left provisioning, a session's mount,
-/// whether a project clones, the unborn chats, whether one chat is unborn, a session's state, a
-/// session's state with whether a hand-off names it, the key a session's create was recorded
-/// under, for a hand-off's birth its record, the planning session's working folder and its
-/// project, and for the start pass each unfinished hand-off by destination and its progress.
-/// Forks also read their saved result, the parent's source and name, visible checkpoints and
-/// the selected run's opening. Unattended runs look up a workflow session.
-pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 23;
+/// Prepared statements for creation, activation, scratch lookup and selection, hand-offs,
+/// forks and workflow sessions. Shared account and run reads have their own allowances.
+pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 25;
 
 // Each statement's position in `session.created`'s write: the request's record, then the account
 // guard; a project session's project and folder guards and its group guard follow.
@@ -356,15 +351,13 @@ impl SessionCreation {
     }
 
     /// Returns the active session, or a provisioning session while its project clones. Calls
-    /// sharing a key wait for the same durable creation. The held task calls `keep_pick` only
-    /// for a new choice, even if the caller disconnects. Retries finish any interrupted activation.
-    /// Refuses invalid leads, unavailable providers or accounts, missing projects and invalid
-    /// project folders or groups before writing. A failure after `session.created` leaves
-    /// provisioning for a retry or the daemon's next start.
+    /// sharing a key wait for the same result. Only a new choice updates the client's last pick.
+    /// Refuses invalid leads, unavailable accounts or projects, and unsafe scratch changes.
+    /// A retry finishes interrupted provisioning, even after the caller disconnects.
     pub async fn create(
         self: &Arc<Self>,
         request: SessionCreateRequest,
-        keep_pick: Option<Arc<KeepLeadPick>>,
+        client: Option<scratch::CreationClient>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let key = match &request {
             SessionCreateRequest::Project(project) => &project.client_idempotency_key,
@@ -379,7 +372,7 @@ impl SessionCreation {
                 key.clone(),
                 async move {
                     creation
-                        .create_held(&original_key, &request, keep_pick.as_deref())
+                        .create_held(&original_key, &request, client.as_ref())
                         .await
                 },
                 move |answer: &Result<SessionCreateResponse, SessionCreateError>| match answer {
@@ -403,7 +396,7 @@ impl SessionCreation {
         &self,
         key: &ClientUuid,
         request: &SessionCreateRequest,
-        keep_pick: Option<&KeepLeadPick>,
+        client: Option<&scratch::CreationClient>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         if let Some(recorded) = self.read_recorded(key.clone()).await? {
             return self.answer_recorded(recorded).await;
@@ -428,10 +421,16 @@ impl SessionCreation {
                 directory: None,
             },
             SessionCreateRequest::Definition(request) => {
-                return self.start_definition(request, keep_pick).await;
+                return self.start_definition(request, client).await;
             }
         };
-        self.start_session(target, None, None, keep_pick).await
+        self.start_session(
+            target,
+            None,
+            None,
+            client.map(|caller| caller.keep_pick.as_ref()),
+        )
+        .await
     }
 
     async fn start_session(
@@ -494,7 +493,8 @@ impl SessionCreation {
             directory_required: false,
         };
         self.finish(&session).await?;
-        self.read_create_response(session, false).await
+        self.read_create_response(session, record::CreationRead::New)
+            .await
     }
 
     /// Chooses the lead's installed place once for a new chat, preferring native installations.

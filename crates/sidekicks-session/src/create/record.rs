@@ -17,6 +17,8 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::account::resolver::select_current_account;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -25,6 +27,7 @@ use crate::agents::projection::read_agent_row;
 use crate::create::provisioning::SessionToFinish;
 use crate::create::{SessionCreateError, SessionCreation};
 use crate::run::agent::{LeadModelOrigin, lead_model_origin, read_lead_revision};
+use crate::run::stored_leg::read_lead_binding_on;
 use crate::service::read_session_record;
 
 /// Stores the request in the same transaction as the session's first event.
@@ -44,7 +47,8 @@ static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
         session.state, request.permission_level, request.session_mode,
         json_extract(created.payload, '$.mainAgent.binding'),
         json_extract(created.payload, '$.mainAgent.agentId'),
-        request.provider_account_id, request.directory, request.directory_required
+        request.provider_account_id, request.directory, request.directory_required,
+        session.scratch_for_definition_id IS NOT NULL
    FROM session_create_requests AS request
    JOIN sessions AS session ON session.id = request.session_id
    JOIN session_events AS created
@@ -61,6 +65,17 @@ pub(crate) struct RecordedCreate {
     pub(crate) session: SessionToFinish,
     /// Only a provisioning session may still need to be bound.
     pub(super) state: SessionState,
+    replay: CreationRead,
+}
+
+/// A scratch replay answers with the current selection over the last applied settings.
+pub(super) enum CreationRead {
+    /// The first response to a new session.
+    New,
+    /// The applied settings, without projecting subsequent selections.
+    Recorded,
+    /// A recorded scratch key, reflecting the actual lead and payer.
+    ScratchReplay,
 }
 
 impl SessionCreation {
@@ -86,7 +101,7 @@ impl SessionCreation {
         let Some(recorded) = self.read_recorded(key).await? else {
             return Ok(None);
         };
-        self.read_create_response(recorded.session, true)
+        self.read_create_response(recorded.session, recorded.replay)
             .await
             .map(Some)
     }
@@ -96,18 +111,27 @@ impl SessionCreation {
         &self,
         recorded: RecordedCreate,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
-        let session = recorded.session;
+        self.finish_recorded(&recorded).await?;
+        self.read_create_response(recorded.session, recorded.replay)
+            .await
+    }
+
+    /// Finish provisioning under the held create key before working with an earlier chat.
+    pub(super) async fn finish_recorded(
+        &self,
+        recorded: &RecordedCreate,
+    ) -> Result<(), SessionCreateError> {
         if recorded.state == SessionState::Provisioning {
-            self.finish(&session).await?;
+            self.finish(&recorded.session).await?;
         }
-        self.read_create_response(session, true).await
+        Ok(())
     }
 
     /// Reads the lead and the controls from the same session snapshot.
     pub(super) async fn read_create_response(
         &self,
         session: SessionToFinish,
-        is_replay: bool,
+        kind: CreationRead,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         self.reads
             .read(ReadLength::Short, move |reader| {
@@ -116,8 +140,16 @@ impl SessionCreation {
                 let current = read_session_record(&snapshot, &session_id)?
                     .ok_or_else(|| session_not_found(&session_id))?;
                 let bound = session_read_bound(|_| None, &session_id, None);
-                let (lead, sequence) = read_lead_revision(&snapshot, &session_id, bound)?
-                    .ok_or_else(|| session_not_found(&session_id))?;
+                let (lead, sequence, conversation) = if matches!(kind, CreationRead::ScratchReplay)
+                {
+                    let source = read_lead_binding_on(&snapshot, &session_id, bound, None, true)?
+                        .ok_or_else(|| session_not_found(&session_id))?;
+                    (source.lead, source.sequence, source.binding)
+                } else {
+                    let (lead, sequence) = read_lead_revision(&snapshot, &session_id, bound)?
+                        .ok_or_else(|| session_not_found(&session_id))?;
+                    (lead, sequence, None)
+                };
                 let lead_sequence = u64::try_from(sequence)
                     .ok()
                     .and_then(SafeInt::new)
@@ -130,9 +162,25 @@ impl SessionCreation {
                         Some(LeadModelOrigin::Selected) => None,
                         None => return Err(rusqlite::Error::QueryReturnedNoRows.into()),
                     };
-                let agent = read_agent_row(&snapshot, &lead.agent_id)?
+                let mut agent = read_agent_row(&snapshot, &lead.agent_id)?
                     .filter(|agent| agent.session_id == session_id)
                     .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                // A retry reports the landed selection without changing the stored snapshot.
+                // A pending switch still belongs to its own request and cannot pass firstSend.
+                if matches!(kind, CreationRead::ScratchReplay)
+                    && let Some(saved) = &mut agent.resolved_configuration
+                {
+                    let mut binding = lead.binding.clone();
+                    if let Some(leg) = conversation {
+                        binding.provider_account_id = Some(leg.spawn_config.provider_account_id);
+                    } else if binding.provider_account_id.is_none()
+                        && let CurrentProviderAccount::Current(account) =
+                            select_current_account(&snapshot, &binding.provider_name)?
+                    {
+                        binding.provider_account_id = Some(account);
+                    }
+                    saved.resolved_binding = binding;
+                }
                 snapshot.commit()?;
                 Ok::<_, SessionCreateError>(SessionCreateResponse {
                     session_id,
@@ -141,7 +189,7 @@ impl SessionCreation {
                     place: current.place,
                     agent_id: lead.agent_id,
                     execution_mode: session.execution_mode,
-                    is_replay,
+                    is_replay: !matches!(kind, CreationRead::New),
                     lead: lead.binding,
                     lead_sequence,
                     pending_switch_id: agent.pending_switch.map(|pending| pending.switch.switch_id),
@@ -179,6 +227,11 @@ fn read_recorded_create(
                     directory_required: row.get(11)?,
                 },
                 state: text_column(row, 4, closed_word)?,
+                replay: if row.get(12)? {
+                    CreationRead::ScratchReplay
+                } else {
+                    CreationRead::Recorded
+                },
             })
         })
         .optional()?)

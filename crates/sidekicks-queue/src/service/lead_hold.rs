@@ -14,10 +14,14 @@ use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::directory::ScratchSessionFailure;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::ports::{
     GoalConversation, LeadFreeRunner, LeadWake, LeadWork, StartAccount,
 };
+use sidekicks_session::create::SessionCreateError;
+use sidekicks_session::create::scratch::{ScratchChange, ScratchUpdates, scratch_refused};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::read::{read_run_through, safe_run_version};
 use sidekicks_session::run::stored_leg::read_lead_leg;
@@ -42,6 +46,45 @@ impl LeadFreeRunner for QueueLeadFreeRunner {
         async move {
             let queue = self.0.upgrade().ok_or(QueueError::Stopped)?;
             Ok(queue.run_with_lead_free(session_id, wake, work).await?)
+        }
+        .boxed()
+    }
+}
+
+impl ScratchUpdates for RunQueue {
+    fn apply_scratch(
+        &self,
+        change: ScratchChange,
+    ) -> BoxFuture<'_, Result<SafeInt<0>, SessionCreateError>> {
+        async move {
+            let session_id = change.session_id;
+            let unavailable = || scratch_refused(ScratchSessionFailure::ScratchBusy);
+            let _queue = self
+                .delivery
+                .hold_session_with_lead_free(&self.session_lock, session_id, None)
+                .await
+                .map_err(|_| unavailable())?;
+            // Neither a provider switch nor a transition can wait under the queue lock.
+            let _provider = self
+                .provider_sessions
+                .try_hold_start_provider(session_id, change.provider.clone())
+                .map_err(|_| unavailable())?;
+            let transition = self
+                .provider_sessions
+                .try_hold_existing(session_id)
+                .await
+                .map_err(|_| unavailable())?;
+            if (self.read_damaged_from_sequence)(&session_id).is_some() {
+                return Err(scratch_refused(ScratchSessionFailure::HistoryDamaged));
+            }
+            if !self
+                .provider_sessions
+                .release_scratch(&transition, &change)
+                .await?
+            {
+                return Err(unavailable());
+            }
+            change.commit().await
         }
         .boxed()
     }

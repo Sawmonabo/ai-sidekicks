@@ -5,14 +5,17 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::directory::{
     SessionCreate, SessionCreateRead, SessionCreateReadRequest, SessionCreateReadResponse,
     SessionCreateRequest,
 };
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
+use sidekicks_session::create::scratch::{CreationClient, ScratchUpdates};
 use sidekicks_session::create::{KeepLeadPick, SessionCreation};
 
 use crate::daemon::machine_settings::file::MachineSettingsFile;
+use crate::ipc::handlers::run::calling_person;
 
 /// Registers creation and lookup by draft key. Only a new session updates the remembered
 /// pick, so a late retry cannot replace a newer choice. Fails on duplicate registration.
@@ -20,6 +23,7 @@ pub(crate) fn register_session_create(
     registry: &mut MethodRegistryBuilder,
     creation: Arc<SessionCreation>,
     settings_file: Arc<MachineSettingsFile>,
+    updates: Arc<dyn ScratchUpdates>,
 ) -> Result<(), RegistrationError> {
     let lookup = Arc::clone(&creation);
     registry.register::<SessionCreateRead, _>(
@@ -46,12 +50,20 @@ pub(crate) fn register_session_create(
         .boxed()
     });
     registry.register::<SessionCreate, _>(
-        move |request: SessionCreateRequest, _context: HandlerContext| {
+        move |request: SessionCreateRequest, context: HandlerContext| {
             let creation = Arc::clone(&creation);
             let keep_pick = Arc::clone(&keep_pick);
+            let updates = Arc::clone(&updates);
             async move {
+                let scratch = match &request {
+                    SessionCreateRequest::Definition(start) if start.scratch.is_some() => {
+                        let person = calling_person(&context, SessionCreate::DESCRIPTOR.method)?;
+                        Some((person.device_id().clone(), updates))
+                    }
+                    _ => None,
+                };
                 creation
-                    .create(request, Some(keep_pick))
+                    .create(request, Some(CreationClient { keep_pick, scratch }))
                     .await
                     .map_err(Into::into)
             }

@@ -2,17 +2,25 @@
 //! the read of the provider a run's agent is bound to now, and the close of the process left
 //! behind, its live helpers stopped first.
 
+use futures::FutureExt as _;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::children::ChildStopOutcome;
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
+use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::agent_tree::sweep::SweepRoot;
 use sidekicks_session::agents::projection::AgentRow;
+use sidekicks_session::create::SessionCreateError;
+use sidekicks_session::create::scratch::ScratchChange;
 use sidekicks_session::driver_resolution::read_session_provider;
 use sidekicks_session::run::agent::RunAgentReader;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -92,9 +100,53 @@ impl ProviderSessions {
             });
         }
         self.refuse_stopping(session_id)?;
-        self.deps
-            .providers
-            .lookup(from)?
+        let driver = self.deps.providers.lookup(from)?;
+        self.release_process(session_id, driver.as_ref()).await?;
+        Ok(())
+    }
+
+    /// A Try it cannot stop other work or move a conversation. Check the destination
+    /// under the queue and transition holds before releasing just the old idle process.
+    pub(crate) async fn release_scratch(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        change: &ScratchChange,
+    ) -> Result<bool, SessionCreateError> {
+        let session_id = *hold.key();
+        let opened = self.opened_provider(session_id);
+        if opened.as_ref().is_some_and(|from| *from != change.provider)
+            || self.refuse_stopping(session_id).is_err()
+            || !matches!(self.hand_over_pending(session_id).await, Ok(false))
+            || !matches!(
+                self.conversation_writer(session_id, WriterRead::Current)
+                    .await,
+                Ok(ConversationWriter::Available)
+            )
+        {
+            return Ok(false);
+        }
+        change.verify(&self.deps.writer).await?;
+        let driver = self.deps.providers.lookup(&change.provider)?;
+        let close = async move {
+            if opened.is_some() {
+                self.release_process(session_id, driver.as_ref()).await?;
+            }
+            Ok(())
+        }
+        .boxed();
+        Ok(self
+            .deps
+            .process_follower
+            .release_scratch(hold, close)
+            .await)
+    }
+
+    async fn release_process(
+        &self,
+        session_id: SessionId,
+        driver: &dyn ProviderDriver,
+    ) -> Result<(), DriverError> {
+        driver
             .close_session(CloseSessionParams {
                 session_id,
                 cause: SessionCloseCause::ProviderMoved,
