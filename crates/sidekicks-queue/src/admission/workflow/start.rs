@@ -150,6 +150,7 @@ impl WorkflowTurn {
             target_run_id: run_id,
             body: QueueItemBody::Message(QueueMessageBody::words(continue_words())),
             device_id: Some(device_id),
+            request_digest: None,
             client_idempotency_key: Some(key),
             replaces_queue_item_id: None,
             now: WireInstant::now(),

@@ -25,7 +25,6 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -60,6 +59,7 @@ use crate::refusals::{
     retry_extras_refusal, unreturned_refusal,
 };
 use crate::run_lifecycle::QueueRunLifecycle;
+use crate::service::receipts::SendKey;
 
 mod item;
 
@@ -80,7 +80,7 @@ pub(crate) struct QueueSendMessage {
     /// What it carries.
     pub(crate) body: QueueMessageBody,
     /// The send's own key.
-    pub(crate) client_idempotency_key: ClientUuid,
+    pub(crate) client_idempotency_key: SendKey,
 }
 
 /// What a send writes to the lead queue.
@@ -99,7 +99,7 @@ pub(crate) enum QueueSendItem {
         /// What the review covers.
         target: SessionReviewTarget,
         /// The start's own key.
-        client_idempotency_key: ClientUuid,
+        client_idempotency_key: SendKey,
         /// The account the run this review opens is admitted against, resolved before the send.
         provider_account_id: ProviderAccountId,
         /// The limits the run this review opens is admitted with, read before the send.
@@ -110,7 +110,7 @@ pub(crate) enum QueueSendItem {
         /// The new item.
         item_id: QueueItemId,
         /// The call's own key.
-        client_idempotency_key: ClientUuid,
+        client_idempotency_key: SendKey,
         /// The account a run its leftovers move to is admitted against, resolved before the send.
         provider_account_id: ProviderAccountId,
         /// The limits that run is admitted with, read before the send.
@@ -129,7 +129,7 @@ pub(crate) enum QueueSendItem {
         /// The device whose verdict it carries out, or that sends it again.
         device_id: DeviceId,
         /// The send's own key.
-        client_idempotency_key: ClientUuid,
+        client_idempotency_key: SendKey,
         /// The account the run it opens is admitted against, resolved before the send.
         provider_account_id: ProviderAccountId,
         /// The limits the run it opens is admitted with, read before the send.
@@ -324,7 +324,14 @@ impl QueueSends {
             {
                 return Err(QueueError::Stopped);
             }
+            let proposed = send.item.id;
             let recorded = match self.record(send).await {
+                Ok(item) if item.id != proposed => {
+                    return Ok(WrittenSend {
+                        item,
+                        resumes: None,
+                    });
+                }
                 Ok(recorded) => recorded,
                 Err(SendFailure::RouteChanged) if attempt < SEND_ATTEMPTS => {
                     attempt += 1;
@@ -697,8 +704,11 @@ impl QueueSends {
             .require_writer(session_id)
             .await
             .map_err(|error| SendFailure::Error(Box::new(error)))?;
-        let key = send.item.client_idempotency_key.clone();
-        let from_device = send.item.device_id.is_some();
+        let key = send.item.client_idempotency_key.clone().map(|id| SendKey {
+            id,
+            digest: send.item.request_digest.clone(),
+        });
+        let device = send.item.device_id.clone();
         let child = send.item.child_handle.clone();
         let retry = send.retries.as_ref().map(|item| item.id);
         let write = self.deps.recorder.record_send(send);
@@ -730,32 +740,20 @@ impl QueueSends {
                 Box::new(self.refuse_closed_session(session_id).await),
             )),
             Err(RecordSendError::Refused(SendRefusal::KeySpent)) => {
-                // Only a send under a key conflicts with another.
-                let saved = self
-                    .deps
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        let items = QueueItemReader::new(reader);
-                        Ok::<_, QueueError>(
-                            key.as_ref()
-                                .map(|key| items.get_by_idempotency_key(&session_id, key))
-                                .transpose()?
-                                .flatten(),
-                        )
-                    })
+                let unavailable =
+                    || SendFailure::Error(Box::new(persistence_unavailable(None).into()));
+                let item = key
+                    .ok_or_else(unavailable)?
+                    .read(&self.deps.pool, session_id)
                     .await
-                    .map_err(|error| SendFailure::Error(Box::new(error)))?;
-                // A deduplication key never authorizes a different queue or sender.
-                if let Some(item) = &saved
-                    && (item.child_handle != child || item.device_id.is_some() != from_device)
-                {
+                    .map_err(|error| SendFailure::Error(Box::new(error)))?
+                    .ok_or_else(unavailable)?;
+                if item.child_handle != child || item.device_id != device {
                     return Err(SendFailure::Error(Box::new(
                         queue_item_not_found(item.id).into(),
                     )));
                 }
-                saved.ok_or_else(|| {
-                    SendFailure::Error(Box::new(persistence_unavailable(None).into()))
-                })
+                Ok(item)
             }
             Err(RecordSendError::Record(error)) => {
                 let error = QueueError::Record(error);

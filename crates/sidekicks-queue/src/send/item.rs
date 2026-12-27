@@ -62,7 +62,7 @@ pub(super) fn new_item(
             message.item_id,
             QueueItemBody::Message(message.body.clone()),
             Some(device_id.clone()),
-            Some(message.client_idempotency_key.clone()),
+            &message.client_idempotency_key,
         ),
         QueueSendItem::Review {
             item_id,
@@ -73,7 +73,7 @@ pub(super) fn new_item(
             *item_id,
             QueueItemBody::Review { target: *target },
             None,
-            Some(client_idempotency_key.clone()),
+            client_idempotency_key,
         ),
         QueueSendItem::Compaction {
             item_id,
@@ -83,7 +83,7 @@ pub(super) fn new_item(
             *item_id,
             QueueItemBody::Compaction {},
             None,
-            Some(client_idempotency_key.clone()),
+            client_idempotency_key,
         ),
         QueueSendItem::PlanMessage {
             item_id,
@@ -100,7 +100,7 @@ pub(super) fn new_item(
                 is_retry,
             },
             Some(device_id.clone()),
-            Some(client_idempotency_key.clone()),
+            client_idempotency_key,
         ),
     };
     NewQueueItem {
@@ -119,7 +119,8 @@ pub(super) fn new_item(
         },
         target_run_id: run_id,
         device_id,
-        client_idempotency_key,
+        client_idempotency_key: Some(client_idempotency_key.id.clone()),
+        request_digest: client_idempotency_key.digest.clone(),
         replaces_queue_item_id,
         now: WireInstant::now(),
     }

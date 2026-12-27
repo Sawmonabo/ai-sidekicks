@@ -54,6 +54,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::oneshot;
 
+use super::receipts::SendKey;
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
 use crate::admission::agent::{HelperParent, helper_followup};
@@ -211,7 +212,7 @@ impl RunQueue {
                         provider_account_id,
                         run_config: self.admission.lead_run_config(session_id).await?,
                         body,
-                        client_idempotency_key,
+                        client_idempotency_key: SendKey::internal(client_idempotency_key),
                     };
                     let written = match replaces_queue_item_id {
                         Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
@@ -328,6 +329,7 @@ fn child_message(
         child_handle: Some(child_handle),
         device_id,
         client_idempotency_key: Some(key),
+        request_digest: None,
         body: QueueItemBody::Message(message),
         replaces_queue_item_id: None,
         now: WireInstant::now(),

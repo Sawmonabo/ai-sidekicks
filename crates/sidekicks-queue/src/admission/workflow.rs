@@ -239,6 +239,7 @@ impl RunQueue {
                 target_run_id: run_id,
                 body: QueueItemBody::Message(QueueMessageBody::words(params.prompt)),
                 device_id: None,
+                request_digest: None,
                 client_idempotency_key: None,
                 replaces_queue_item_id: None,
                 now: WireInstant::now(),

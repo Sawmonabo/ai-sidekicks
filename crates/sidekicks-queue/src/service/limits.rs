@@ -34,6 +34,7 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
 use super::RunQueue;
+use super::receipts::SendKey;
 use crate::error::QueueError;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget, continue_words};
 
@@ -490,7 +491,7 @@ impl RunQueue {
             provider_account_id,
             run_config: self.admission.lead_run_config(session_id).await?,
             body: QueueMessageBody::words(continue_words()),
-            client_idempotency_key: mint_client_key(),
+            client_idempotency_key: SendKey::internal(mint_client_key()),
         };
         self.sends
             .send(

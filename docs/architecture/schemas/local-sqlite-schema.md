@@ -274,6 +274,7 @@ CREATE TABLE queue_items (
   position        INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9007199254740991),
   client_idempotency_key TEXT,                -- the send's own key, so a retried send returns the saved item;
                                               -- NULL on an orchestration-authored item
+  request_digest  TEXT,                       -- lead request, method and caller before skill resolution
   send_now_id     TEXT,                       -- the mark of the `Send now` in force that handed the item ahead
                                               -- of what its provider held: the id its answer carries; NULL on
                                               -- every other item, and once a later order moves the item off

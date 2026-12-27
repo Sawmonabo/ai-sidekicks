@@ -15,6 +15,7 @@ use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceLis
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::question::QuestionId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
@@ -208,7 +209,9 @@ static SELECT_QUEUE_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!("SELECT {COLUMNS} FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?")
+    format!(
+        "SELECT {COLUMNS}, request_digest FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?"
+    )
 });
 
 static SELECT_QUEUE_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -458,6 +461,8 @@ pub struct NewQueueItem {
     pub device_id: Option<DeviceId>,
     /// The deduplication key. Use `QueueItemBody::client_send_key` to expose it to a client.
     pub client_idempotency_key: Option<ClientUuid>,
+    /// The accepted lead request before skill resolution or a retry rewrote the item.
+    pub request_digest: Option<Sha256Hex>,
     /// The waiting item an edit replaces.
     pub replaces_queue_item_id: Option<QueueItemId>,
     /// When it is queued.
@@ -709,11 +714,23 @@ impl<'reader> QueueItemReader<'reader> {
         session_id: &SessionId,
         client_idempotency_key: &ClientUuid,
     ) -> rusqlite::Result<Option<QueueItemRecord>> {
+        Ok(self
+            .receipt(session_id, client_idempotency_key)?
+            .map(|(item, _)| item))
+    }
+
+    /// Read the original request proof alongside the current outcome in one snapshot.
+    /// Fails if the stored row cannot be read.
+    pub fn receipt(
+        &self,
+        session_id: &SessionId,
+        client_idempotency_key: &ClientUuid,
+    ) -> rusqlite::Result<Option<(QueueItemRecord, Option<String>)>> {
         self.reader
             .prepare_cached(&SELECT_BY_KEY_SQL)?
             .query_row(
                 [session_id.text().as_str(), client_idempotency_key.as_str()],
-                record_of,
+                |row| Ok((record_of(row)?, row.get(COLUMN_COUNT)?)),
             )
             .optional()
     }

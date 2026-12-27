@@ -9,7 +9,6 @@ use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::checkpoints::resends::is_resend_returned;
 use sidekicks_session::queue_store::{QueueItemRecord, placement_statements};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -18,6 +17,7 @@ use super::UndoHold;
 use crate::delivery::{LeadHoldId, reordered_of};
 use crate::error::QueueError;
 use crate::service::RunQueue;
+use crate::service::receipts::MessageSource;
 
 impl RunQueue {
     /// Lets go the undo's `hold`. With `resend`, the edited message is first sent from `device_id`
@@ -113,7 +113,7 @@ impl RunQueue {
                 output_speed_for_turn: resend.output_speed_for_turn,
             };
             match self
-                .create_message(request, device_id.clone(), WriterRead::Current)
+                .create_message(request, device_id.clone(), MessageSource::Undo)
                 .await
             {
                 Ok(AgentQueueItemCreateResponse::Queued { queue_item_id, .. }) => {

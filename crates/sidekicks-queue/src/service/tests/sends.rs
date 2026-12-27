@@ -236,8 +236,8 @@ async fn a_new_lead_run_is_admitted_with_the_configured_token_limit() {
 #[tokio::test]
 async fn a_send_repeated_after_its_account_was_removed_answers_the_saved_one() {
     let fixture = fixture(MockProviderDriver::new()).await;
-    let run_id = fixture.insert_run("queued").await;
-    let item_id = fixture.queue_message(run_id).await;
+    fixture.insert_run("queued").await;
+    let item_id = fixture.send().await.expect("the original send was saved");
     let key = fixture
         .stored_item(item_id)
         .client_idempotency_key

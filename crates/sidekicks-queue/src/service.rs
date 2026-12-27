@@ -62,6 +62,7 @@ use tokio_util::task::TaskTracker;
 use self::answer_continue::HaltedRunRecord;
 use self::compaction::{CompactionsAtRest, HoldSessionAwake};
 use self::lead_hold::QueueLeadFreeRunner;
+use self::receipts::{LeadRequest, MessageSource, SendKey};
 use crate::admission::compactions::QueuedCompactions;
 use crate::admission::refused_turn_cut::RefusedTurnCuts;
 use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDeps, RunOpenings};
@@ -92,6 +93,7 @@ mod interrupt;
 mod lead_hold;
 mod limits;
 mod list;
+pub(crate) mod receipts;
 mod reorder;
 pub mod undo;
 pub mod withdrawal;
@@ -440,24 +442,31 @@ impl RunQueue {
         request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        let read = if request.replaces_queue_item_id.is_some() || request.retry_turn.is_some() {
-            WriterRead::Current
-        } else {
-            WriterRead::Launch
-        };
-        self.create_message(request, device_id, read).await
+        self.create_message(request, device_id, MessageSource::Person)
+            .await
     }
 
     async fn create_message(
         &self,
         mut request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
-        read: WriterRead,
+        source: MessageSource,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let session_id = request.session_id;
-        let key = request.client_idempotency_key.clone();
+        let key = SendKey::lead(
+            request.client_idempotency_key.clone(),
+            LeadRequest::Message(&request, &device_id, source),
+        );
+        let read = if matches!(source, MessageSource::Undo)
+            || request.replaces_queue_item_id.is_some()
+            || request.retry_turn.is_some()
+        {
+            WriterRead::Current
+        } else {
+            WriterRead::Launch
+        };
         // A repeated send answers what the first one saved, whatever its account or limit is now.
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
+        if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
         }
         self.check_mentions(&request.mentions).await?;
@@ -484,7 +493,7 @@ impl RunQueue {
             .await?;
         let (written, is_lead_held) = {
             let hold = self.session_lock.hold_checked(session_id).await?;
-            if let Some(saved) = self.read_saved(session_id, &key).await? {
+            if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(created_response_of(saved));
             }
             if request.first_send.is_some() && request.replaces_queue_item_id.is_some() {
@@ -557,15 +566,16 @@ impl RunQueue {
             client_idempotency_key: key,
             target,
         } = request;
+        let key = SendKey::lead(key, LeadRequest::Review(target));
         // A repeated start answers what the first one saved, whatever its account or limit is now.
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
+        if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
         }
         self.refuse_unchangeable(session_id).await?;
         let (_, provider_account_id, _) = self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let hold = self.session_lock.hold_checked(session_id).await?;
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
+        if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
         }
         let item = QueueSendItem::Review {
@@ -590,9 +600,12 @@ impl RunQueue {
         device_id: DeviceId,
         verdict: PlanVerdictWrite,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        let key = client_idempotency_key;
+        let key = SendKey::lead(
+            client_idempotency_key,
+            LeadRequest::Plan(&plan_message, &device_id),
+        );
         // A repeated send answers what the first one saved, whatever its account or limit is now.
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
+        if let Some(saved) = key.read(&self.pool, session_id).await? {
             return saved_plan_message(saved, &plan_message);
         }
         self.refuse_unchangeable(session_id).await?;
@@ -611,7 +624,7 @@ impl RunQueue {
                 return Err(QueueError::Stopped);
             };
             let hold = hold?;
-            if let Some(saved) = queue.read_saved(session_id, &key).await? {
+            if let Some(saved) = key.read(&queue.pool, session_id).await? {
                 return saved_plan_message(saved, &plan_message);
             }
             let item = QueueSendItem::PlanMessage {
@@ -762,20 +775,6 @@ impl RunQueue {
                 return;
             }
         }
-    }
-
-    async fn read_saved(
-        &self,
-        session_id: SessionId,
-        key: &ClientUuid,
-    ) -> Result<Option<QueueItemRecord>, QueueError> {
-        let saved = self.read_saved_item(session_id, key).await?;
-        if let Some(item) = &saved
-            && item.child_handle.is_some()
-        {
-            return Err(crate::refusals::queue_item_not_found(item.id).into());
-        }
-        Ok(saved)
     }
 
     async fn read_saved_item(

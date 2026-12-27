@@ -50,6 +50,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::RunQueue;
+use super::receipts::{LeadRequest, SendKey};
 use crate::admission::compactions::{FirstCompaction, QueuedCompactions};
 use crate::delivery::run_end::failed_delivery;
 use crate::delivery::{CompactionCall, LeadHoldId};
@@ -146,11 +147,12 @@ impl RunQueue {
             session_id,
             client_idempotency_key: key,
         } = request;
+        let key = SendKey::lead(key, LeadRequest::Compaction);
         let first = loop {
-            if let Some(saved) = self.read_saved(session_id, &key).await? {
+            if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(held_of(&saved));
             }
-            match self.compactions_at_rest.join(session_id, &key) {
+            match self.compactions_at_rest.join(session_id, &key.id) {
                 KeyedCall::First(first) => break first,
                 KeyedCall::Answered(answer) => return Ok(answer),
                 KeyedCall::Again(mut answer) => {
@@ -171,7 +173,7 @@ impl RunQueue {
         let mut prepared: Option<Result<ProviderAccountId, QueueError>> = None;
         let (hold, driver) = loop {
             let hold = self.session_lock.hold_checked(session_id).await?;
-            if let Some(saved) = self.read_saved(session_id, &key).await? {
+            if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(held_of(&saved));
             }
             if self
@@ -210,7 +212,7 @@ impl RunQueue {
         };
         let (queue_hold, settled) = self.session_lock.hold_settled(session_id).await;
         let answered = match fallback {
-            Some(admitted) => match self.read_saved(session_id, &key).await {
+            Some(admitted) => match key.read(&self.pool, session_id).await {
                 Err(error) => Err(error),
                 Ok(Some(saved)) => Ok(held_of(&saved)),
                 Ok(None) => match settled.and(admitted) {
@@ -377,7 +379,7 @@ impl RunQueue {
     async fn hold_compaction(
         &self,
         hold: &KeyHold<'_, SessionId>,
-        key: ClientUuid,
+        key: SendKey,
         provider_account_id: ProviderAccountId,
     ) -> Result<SessionContextCompactResponse, QueueError> {
         let session_id = *hold.key();

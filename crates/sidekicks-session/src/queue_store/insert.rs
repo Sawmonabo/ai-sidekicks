@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, UuidText};
@@ -22,14 +23,14 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO queue_items
     (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
-     client_idempotency_key, continue_at_version, created_at, updated_at)
+     client_idempotency_key, request_digest, continue_at_version, created_at, updated_at)
   VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
     COALESCE(
       (SELECT position FROM queue_items WHERE id = @replaces_id),
       (SELECT MAX(position) + 1 FROM queue_items
         WHERE session_id = @session_id AND {}),
       0),
-    @client_idempotency_key, (SELECT continue_at_version FROM queue_items
+    @client_idempotency_key, @request_digest, (SELECT continue_at_version FROM queue_items
         WHERE id = @replaces_id AND target_run_id = @target_run_id), @now, @now)
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING RETURNING position",
         <&'static str>::from(QueueItemState::Queued),
@@ -63,6 +64,10 @@ pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
             nullable_text_binding(
                 "@client_idempotency_key",
                 item.client_idempotency_key.as_ref().map(ClientUuid::as_str),
+            ),
+            nullable_text_binding(
+                "@request_digest",
+                item.request_digest.as_ref().map(Sha256Hex::as_str),
             ),
             text_binding("@now", item.now.as_str()),
         ]),

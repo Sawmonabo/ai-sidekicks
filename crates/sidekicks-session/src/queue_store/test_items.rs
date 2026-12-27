@@ -44,6 +44,7 @@ pub fn test_queue_item(session_id: SessionId, run_id: RunId, body: QueueItemBody
         client_idempotency_key: Some(
             ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client key"),
         ),
+        request_digest: None,
         replaces_queue_item_id: None,
         now: WireInstant::now(),
     }
