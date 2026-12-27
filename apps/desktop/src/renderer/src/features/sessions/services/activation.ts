@@ -1,3 +1,4 @@
+import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { ProjectCloneStatus } from "@ai-sidekicks/contracts/repo/clone";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -6,6 +7,7 @@ import type { SessionRecord } from "@ai-sidekicks/contracts/session/methods";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { settleUnlessAbandoned } from "#renderer/lib/reads/scope.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
+import { REOPEN_FAILED_FALLBACK } from "#renderer/services/transport/reopening-subscription.js";
 import { watchProjectClone } from "#renderer/services/daemon/clone.js";
 import {
   abandonedReadRefusal,
@@ -49,12 +51,21 @@ async function waitForClone(
   projectId: ProjectId,
   signal: AbortSignal,
 ): Promise<DaemonReply<ProjectCloneStatus>> {
+  if (signal.aborted) return { status: "refused", refusal: abandonedReadRefusal() };
   let stop: Unsubscribe | undefined;
   const pending = new Promise<DaemonReply<ProjectCloneStatus>>((resolve) => {
     stop = watchProjectClone(bridge, projectId, (reading) => {
-      if (reading.status === "refused" || reading.value.state !== "cloning") {
-        resolve(reading);
-      }
+      // Only wait for the clone reader's own transport recovery. A refusal from the
+      // clone service and a terminal clone result both settle this send immediately.
+      if (reading.status === "refused") {
+        if (
+          reading.retryStanding === "retrying" &&
+          (reading.refusal.code === CONNECTION_UNAVAILABLE_CODE ||
+            reading.refusal.code === REOPEN_FAILED_FALLBACK.code)
+        )
+          return;
+      } else if (reading.value.state === "cloning") return;
+      resolve(reading);
     });
   });
   try {

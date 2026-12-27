@@ -11,34 +11,13 @@ import type {
 
 import { AGENT_LIST_STREAM } from "#shared/daemon/streams.js";
 import type { SessionAgentListFeed } from "#renderer/store/agents/list.js";
+import { BridgeFeeds } from "./bridge-feeds.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
 
-/**
- * The agent feed over `bridge`, the same function for every caller with that bridge, so every
- * view of one session shares one stream.
- */
-export function agentListFeedFor(bridge: PlatformBridge): SessionAgentListFeed {
-  return agentListFeeds.feedFor(bridge);
-}
-
-/** One feed per bridge, made on first ask. */
-class AgentListFeeds {
-  readonly #feedByBridge = new WeakMap<PlatformBridge, SessionAgentListFeed>();
-
-  public feedFor(bridge: PlatformBridge): SessionAgentListFeed {
-    const known = this.#feedByBridge.get(bridge);
-    if (known !== undefined) {
-      return known;
-    }
-    const feed = agentListFeedOver(bridge);
-    this.#feedByBridge.set(bridge, feed);
-    return feed;
-  }
-}
-
-/** The feeds this window's bridges have handed out. */
-const agentListFeeds = new AgentListFeeds();
+/** All views of a session on this bridge share its list stream. */
+export const agentListFeedFor: typeof agentListFeedOver = new BridgeFeeds(agentListFeedOver)
+  .feedFor;
 
 function agentListFeedOver(bridge: PlatformBridge): SessionAgentListFeed {
   return (sessionId, onFrame) =>

@@ -5,7 +5,7 @@ import type {
   PreviewPortShareListFrame,
 } from "@ai-sidekicks/contracts/preview/port";
 import { PORT_SHARE_STREAM } from "#shared/daemon/streams.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { FrameRefusal } from "../latest-frame.js";
 import { localServerPort } from "#renderer/lib/text/printed-address.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
 import { SharedFeeds } from "#renderer/store/shared-feed.js";
@@ -19,7 +19,7 @@ type PortReading =
       readonly value: PreviewPortShareListFrame;
       readonly isCurrent: () => boolean;
     }
-  | { readonly status: "refused"; readonly refusal: Refusal };
+  | FrameRefusal;
 
 const lists = new SharedFeeds<PortReading, PortReading | undefined>({
   initial: undefined,
@@ -35,7 +35,7 @@ const feeds = new BridgeFeeds((bridge: PlatformBridge) =>
       value: payload as PreviewPortShareListFrame,
       isCurrent,
     }),
-    (refusal) => ({ status: "refused", refusal }),
+    (refusal, retryStanding) => ({ status: "refused", refusal, retryStanding }),
   ),
 );
 
@@ -92,5 +92,9 @@ export function useSharedPorts(bridge: PlatformBridge, enabled = true) {
       await bridge.native.openExternal(url.href);
     };
   }
-  return { reply, retry: () => lists.reread(feed), opener, hasWebPortZone: !!portZone };
+  const retry =
+    reply?.status === "refused" && reply.retryStanding === "spent"
+      ? () => lists.reread(feed)
+      : undefined;
+  return { reply, retry, opener, hasWebPortZone: !!portZone };
 }

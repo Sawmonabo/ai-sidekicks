@@ -3,7 +3,7 @@ import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/sett
 import { PROVIDER_INSTALL_STREAM, PROVIDER_UPDATE_STREAM } from "#shared/daemon/streams.js";
 import type { DaemonWirePayload, DaemonWireRequest, Unsubscribe } from "#shared/preload-api.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { SharedFeed } from "#renderer/store/shared-feed.js";
+import { LatestFeed } from "#renderer/store/shared-feed.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
 import { BridgeFeeds } from "./bridge-feeds.js";
@@ -47,17 +47,15 @@ export const providerUpdates: CommandJob<
 
 function watchJobs<S extends Stream>(stream: S): Watch<DaemonWirePayload<S>, DaemonWireRequest<S>> {
   type Reading = Progress<DaemonWirePayload<S>>;
-  const feeds = new BridgeFeeds(() => new Map<string, SharedFeed<Reading, Reading | undefined>>());
+  const feeds = new BridgeFeeds(() => new Map<string, LatestFeed<Reading>>());
   return (bridge, request, receive) => {
     const key = JSON.stringify([request.provider, request.place]);
     const shared = feeds.feedFor(bridge);
     const feed = shared.get(key) ?? openProgress(bridge, stream, request);
     shared.set(key, feed);
-    const replay = feed.state;
-    const stop = feed.watch(() => {
-      if (feed.state) receive(feed.state);
-    });
-    if (replay) receive({ ...replay, isReplay: true });
+    const stop = feed.follow((reading, replay) =>
+      receive(replay ? { ...reading, isReplay: true } : reading),
+    );
     return () => {
       stop();
       if (!feed.hasReaders && shared.get(key) === feed) shared.delete(key);
@@ -69,49 +67,43 @@ function openProgress<S extends Stream>(
   bridge: PlatformBridge,
   stream: S,
   request: DaemonWireRequest<S>,
-): SharedFeed<Progress<DaemonWirePayload<S>>, Progress<DaemonWirePayload<S>> | undefined> {
+): LatestFeed<Progress<DaemonWirePayload<S>>> {
   type Reading = Progress<DaemonWirePayload<S>>;
-  return new SharedFeed<Reading, Reading | undefined>(
-    (receive) => {
-      let first = true;
-      let current: Reading = {};
-      function send(next: Reading): void {
-        current = next;
-        receive(next);
-      }
-      function interrupted(): Reading {
-        return current.frame?.state === "running"
-          ? { isInterrupted: true, refusal: current.refusal }
-          : current;
-      }
-      return openReopeningSubscription<DaemonWirePayload<S>>({
-        signal: bridge.transportReconnect,
-        subject: stream,
-        firstOpenFailure: "refuseAndRetry",
-        open: (deliver, onEnded) => {
-          first = true;
-          return bridge.daemon.subscribe(stream, request, deliver, onEnded);
-        },
-        onFrame: (frame) => {
-          if (
-            first &&
-            frame.state === "cleared" &&
-            (current.isInterrupted || current.frame?.state === "running")
-          ) {
-            send({ isInterrupted: true });
-          } else {
-            send({ frame, isReplay: first });
-          }
-          first = false;
-        },
-        onReopened: () => {
-          if (!first) return;
-          const next = interrupted();
-          send(stream === PROVIDER_UPDATE_STREAM && next.frame ? {} : next);
-        },
-        onReopenRefusal: (refusal) => send({ ...(refusal ? interrupted() : current), refusal }),
-      });
-    },
-    { initial: undefined, open: () => (_previous, reading) => reading },
-  );
+  const feed: LatestFeed<Reading> = new LatestFeed<Reading>((receive) => {
+    let first = true;
+    function interrupted(): Reading {
+      const current: Reading = feed.state ?? {};
+      return current.frame?.state === "running"
+        ? { isInterrupted: true, refusal: current.refusal }
+        : current;
+    }
+    return openReopeningSubscription<DaemonWirePayload<S>>({
+      signal: bridge.transportReconnect,
+      subject: stream,
+      firstOpenFailure: "refuseAndRetry",
+      open: (deliver, onEnded) => {
+        first = true;
+        return bridge.daemon.subscribe(stream, request, deliver, onEnded);
+      },
+      onFrame: (frame) => {
+        if (
+          first &&
+          frame.state === "cleared" &&
+          (feed.state?.isInterrupted || feed.state?.frame?.state === "running")
+        ) {
+          receive({ isInterrupted: true });
+        } else {
+          receive({ frame, isReplay: first });
+        }
+        first = false;
+      },
+      onReopened: () => {
+        if (!first) return;
+        const next = interrupted();
+        receive(stream === PROVIDER_UPDATE_STREAM && next.frame ? {} : next);
+      },
+      onReopenRefusal: (refusal) => receive({ ...(refusal ? interrupted() : feed.state), refusal }),
+    });
+  });
+  return feed;
 }

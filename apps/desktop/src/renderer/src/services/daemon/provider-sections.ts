@@ -10,34 +10,14 @@ import type {
 } from "#renderer/store/providers/sections.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
+import { BridgeFeeds } from "./bridge-feeds.js";
 import { callDaemon } from "./reply.js";
 
-/**
- * The app's provider feed over `bridge`, the same function for every caller with that bridge, so
- * every reader shares one stream.
- */
-export function providerSectionsFeedFor(bridge: PlatformBridge): ProviderSectionsFeed {
-  return providerSectionsFeeds.feedFor(bridge);
-}
-
-/** One feed per bridge, made on first ask. */
-class ProviderSectionsFeeds {
-  readonly #feedByBridge = new WeakMap<PlatformBridge, ProviderSectionsFeed>();
-
-  public feedFor(bridge: PlatformBridge): ProviderSectionsFeed {
-    const known = this.#feedByBridge.get(bridge);
-    if (known !== undefined) {
-      return known;
-    }
-    const feed: ProviderSectionsFeed = (onFrame) =>
-      new ProviderSectionsFollower(bridge, onFrame).open();
-    this.#feedByBridge.set(bridge, feed);
-    return feed;
-  }
-}
-
-/** The feeds this window's bridges have handed out. */
-const providerSectionsFeeds = new ProviderSectionsFeeds();
+/** Readers of a bridge share the provider list and its live changes. */
+export const providerSectionsFeedFor: BridgeFeeds<ProviderSectionsFeed>["feedFor"] =
+  new BridgeFeeds<ProviderSectionsFeed>(
+    (bridge) => (onFrame) => new ProviderSectionsFollower(bridge, onFrame).open(),
+  ).feedFor;
 
 /** One open of the feed: the stream, and the list read beside it. */
 class ProviderSectionsFollower {

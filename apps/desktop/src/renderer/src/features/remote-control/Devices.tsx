@@ -67,7 +67,9 @@ function Connected(props: DevicesPageProps): ReactNode {
           code={reply.status === "refused" ? reply.refusal.code : "devices-unread"}
           detail="Couldn't load devices"
           isQuiet
-          onTryAgain={retry}
+          onTryAgain={
+            reply.status === "refused" && reply.retryStanding === "retrying" ? undefined : retry
+          }
         />
       ) : (
         <List

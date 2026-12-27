@@ -7,12 +7,23 @@ import type {
 } from "@ai-sidekicks/contracts/repo/clone";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
+import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import { TRANSIENT_STATUS_DURATION_MS } from "#renderer/lib/transient-status.js";
-import { rereadProjectClone, watchProjectClone } from "#renderer/services/daemon/clone.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import {
+  rereadProjectClone,
+  watchProjectClone,
+  type CloneReading,
+} from "#renderer/services/daemon/clone.js";
+import {
+  callDaemon,
+  type DaemonReply,
+  unwrapDaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { cancelClone } from "../submit.js";
@@ -20,7 +31,7 @@ import { cancelClone } from "../submit.js";
 /** Follow the clone independently of a send. Only a completion seen live says "Cloned". */
 export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): CloneProgress {
   const clock = useClock();
-  const { value, publish } = useSubjectScopedState<Reading | undefined | null>(
+  const { value, publish } = useSubjectScopedState<CloneReading | undefined | null>(
     bridge,
     projectId,
     () => undefined,
@@ -52,17 +63,31 @@ export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): C
     };
   }, [clock, isDone, publish]);
 
-  const [revision, setRevision] = useState(0);
-  const { value: folder } = useSubjectRead<FolderReply, FolderReply | undefined>(
+  const folderKey = status?.state === "cloning" ? projectId : undefined;
+  const { value: folderRead } = useSubjectScopedResource<
+    PushDrivenRead<ProjectCloneFolderReadResponse> | undefined
+  >(
     bridge,
-    status?.state === "cloning" ? projectId : undefined,
-    (key, signal) =>
-      key === undefined
+    folderKey,
+    () =>
+      folderKey === undefined
         ? undefined
-        : callDaemon(bridge, "project.clone.folder.read", { projectId }, { signal }),
-    { unsettled: () => undefined, settled: (reply) => reply },
-    revision,
+        : new PushDrivenRead<ProjectCloneFolderReadResponse>({
+            origin: "project.clone.folder.read",
+            clock,
+            shouldRetryFailedReads: true,
+            read: async (signal) =>
+              unwrapDaemonReply(
+                await callDaemon(bridge, "project.clone.folder.read", { projectId }, { signal }),
+              ),
+            subscribe: () => () => undefined,
+          }),
+    CONTROLLER_DISPOSAL,
   );
+  useEffect(() => {
+    folderRead?.start();
+  }, [folderRead]);
+  const folder = usePushDrivenRead(folderRead);
 
   const [flight] = useState(() => new GenerationLatch());
   const { value: action, publish: setAction } = useSubjectScopedState<{
@@ -95,24 +120,25 @@ export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): C
   }
 
   const streamFailed = value?.status === "refused";
-  const folderFailed = folder?.status === "refused";
+  const folderFailed = folder.kind === "failed";
   return {
     status,
-    repository: folder?.status === "served" ? folder.value.repository : undefined,
+    repository: folder.kind === "loaded" ? folder.value.repository : undefined,
     failure: streamFailed
       ? "Couldn't check the clone"
       : folderFailed
         ? "Couldn't read the repository name"
         : action.failure,
-    readAgain: streamFailed
-      ? () => {
-          rereadProjectClone(bridge, projectId);
-        }
-      : folderFailed
+    readAgain:
+      streamFailed && value.retryStanding === "spent"
         ? () => {
-            setRevision((count) => count + 1);
+            rereadProjectClone(bridge, projectId);
           }
-        : undefined,
+        : folderFailed && folder.retryStanding === "spent"
+          ? () => {
+              folderRead?.refresh("user-request");
+            }
+          : undefined,
     isBusy: action.isBusy,
     cancel: () => {
       if (status?.state === "cloning") {
@@ -148,6 +174,3 @@ interface CloneProgress {
   readonly pull: () => void;
   readonly answer: (questionId: CloneQuestionId, answer: string) => void;
 }
-type Reading = DaemonReply<ProjectCloneStatus>;
-
-type FolderReply = DaemonReply<ProjectCloneFolderReadResponse>;

@@ -9,7 +9,14 @@ import { deviceAccountFor } from "../devices.js";
 export function useDeviceAccount(bridge: PlatformBridge) {
   const account = deviceAccountFor(bridge);
   const state = useSharedFeedState(account, undefined);
-  return { reply: state?.reply, retry: () => account.reread() };
+  const reply = state?.reply;
+  return {
+    reply,
+    retry:
+      reply?.status === "refused" && reply.retryStanding === "spent"
+        ? () => account.reread()
+        : undefined,
+  };
 }
 
 /** Only the Devices page requests a reading when Remote Control is off. */

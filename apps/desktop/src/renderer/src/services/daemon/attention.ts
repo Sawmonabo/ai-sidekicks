@@ -7,22 +7,16 @@ import {
   withAttentionRetry,
   type AttentionFrame,
 } from "#renderer/store/attention/summary.js";
-import type { PlatformBridge } from "../platform/bridge.js";
-import { BridgeFeeds, currentListFeed } from "./bridge-feeds.js";
+import { BridgeFeeds, currentListFeed, machineSource, type MachineSource } from "./bridge-feeds.js";
 
 /** The service sends the whole projection on open and whenever a notification changes. */
-export function attentionFeedFor(source: Source): AttentionFeed {
-  // The selected window and the background device reader own the same feed.
-  const desktop = source.desktop;
-  const target = source.remote
-    ? desktop?.directory.forMachine(source.remote.machineId)
-    : desktop?.local;
-  return feeds.feedFor(source.web?.machine ?? (target?.daemon === source.daemon ? target : source));
+export function attentionFeedFor(source: MachineSource): AttentionFeed {
+  return feeds.feedFor(machineSource(source));
 }
 
 /** The visible bell and background delivery share the same current projection. */
 export function followProjection(
-  source: Source,
+  source: MachineSource,
   project: (reading: AttentionReading) => void,
 ): () => void {
   const feed = attentionFeedFor(source);
@@ -35,9 +29,7 @@ export function followProjection(
   return release;
 }
 
-type Source = Pick<PlatformBridge, "daemon" | "transportReconnect" | "web" | "desktop" | "remote">;
-
-const feeds = new BridgeFeeds<AttentionFeed, Source>((bridge) =>
+const feeds = new BridgeFeeds<AttentionFeed, MachineSource>((bridge) =>
   currentListFeed<AttentionFrame>(
     bridge,
     ATTENTION_STREAM,

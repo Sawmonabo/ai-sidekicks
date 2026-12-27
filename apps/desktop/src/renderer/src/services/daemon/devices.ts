@@ -2,11 +2,11 @@ import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in
 import type { DeviceListReading } from "@ai-sidekicks/contracts/device";
 import { ACCOUNT_SIGN_IN_STREAM, CONTROL_PLANE_STREAM } from "#shared/daemon/streams.js";
 import { RealClock } from "#renderer/lib/clock.js";
-import { SharedFeed } from "#renderer/store/shared-feed.js";
+import { LatestFeed, SharedFeed } from "#renderer/store/shared-feed.js";
 import { machineSettingsHolder } from "../machine-settings/holder.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { BridgeFeeds } from "./bridge-feeds.js";
-import { openLatestFrame } from "./latest-frame.js";
+import { openLatestFrame, type FrameReply } from "./latest-frame.js";
 import type { ControlPlaneResult } from "#shared/daemon/method-bindings.js";
 import type { WebAccount } from "../web/account.js";
 import type { Selection } from "../web/account/settings.js";
@@ -36,8 +36,8 @@ export function callDevice<M extends Selection["procedure"]>(
   return settings.reply(() => settings.call<M>(request));
 }
 
-type Account = DaemonReply<AccountSignInState>;
-type Devices = DaemonReply<DeviceListReading>;
+type Account = FrameReply<AccountSignInState>;
+type Devices = FrameReply<DeviceListReading>;
 
 interface AccountState {
   readonly reply: Account;
@@ -84,33 +84,30 @@ function accountFeed(bridge: PlatformBridge) {
 }
 
 function deviceFeed(bridge: PlatformBridge, clock: RealClock, connection: symbol) {
-  const feed = new SharedFeed<Devices, Devices | undefined>(
-    (publish) => {
-      const account = bridge.web?.account;
-      if (account) {
-        const update = () => publish({ status: "served", value: account.reading() });
-        update();
-        return account.subscribe(update);
-      }
-      const enabled = (): boolean | undefined =>
-        machineSettingsHolder.valueIfCurrent(bridge)?.snapshot().reading?.settings.remoteControl;
-      return openLatestFrame(
-        bridge,
-        clock,
-        CONTROL_PLANE_STREAM,
-        { procedure: "device.subscribe", input: {} },
-        (reply) => {
-          if (connection === bridge.transportReconnect.connection) publish(reply);
-        },
-        (frame) =>
-          // A disabled machine must not reopen a closed feed for a passive name lookup.
-          enabled() === false ||
-          connection !== bridge.transportReconnect.connection ||
-          (frame.type === "held" && frame.reason === "notFollowing") ||
-          (frame.type === "unread" && (!enabled() || frame.reason === "signedOut")),
-      );
-    },
-    { initial: undefined, open: () => (_old, frame) => frame },
-  );
+  const feed = new LatestFeed<Devices>((publish) => {
+    const account = bridge.web?.account;
+    if (account) {
+      const update = () => publish({ status: "served", value: account.reading() });
+      update();
+      return account.subscribe(update);
+    }
+    const enabled = (): boolean | undefined =>
+      machineSettingsHolder.valueIfCurrent(bridge)?.snapshot().reading?.settings.remoteControl;
+    return openLatestFrame(
+      bridge,
+      clock,
+      CONTROL_PLANE_STREAM,
+      { procedure: "device.subscribe", input: {} },
+      (reply) => {
+        if (connection === bridge.transportReconnect.connection) publish(reply);
+      },
+      (frame) =>
+        // A disabled machine must not reopen a closed feed for a passive name lookup.
+        enabled() === false ||
+        connection !== bridge.transportReconnect.connection ||
+        (frame.type === "held" && frame.reason === "notFollowing") ||
+        (frame.type === "unread" && (!enabled() || frame.reason === "signedOut")),
+    );
+  });
   return feed;
 }

@@ -50,7 +50,14 @@ export class SharedFeed<Frame, State> {
   public watch(onChange: () => void): Unsubscribe {
     this.#readers.add(onChange);
     if (this.#readers.size === 1) {
-      this.#open();
+      try {
+        this.#open();
+      } catch (failure) {
+        // A synchronous refusal must leave the next reader free to open the feed.
+        this.#readers.delete(onChange);
+        this.#state = this.#fold.initial;
+        throw failure;
+      }
     }
     return () => {
       this.#readers.delete(onChange);
@@ -88,6 +95,28 @@ export class SharedFeed<Frame, State> {
     const release = this.#release;
     this.#release = undefined;
     release?.();
+  }
+}
+
+/** A complete frame replaces the previous one. No reading survives the last reader. */
+export class LatestFeed<Frame> extends SharedFeed<Frame, Frame | undefined> {
+  public constructor(open: Feed<Frame>) {
+    super(open, { initial: undefined, open: () => (_previous, frame) => frame });
+  }
+
+  /** A joining reader receives the held frame once, before any later changes. */
+  public follow(receive: (frame: Frame, replay: boolean) => void): Unsubscribe {
+    const replay = this.state;
+    const release = this.watch(() => {
+      if (this.state !== undefined) receive(this.state, false);
+    });
+    try {
+      if (replay !== undefined) receive(replay, true);
+      return release;
+    } catch (failure) {
+      release();
+      throw failure;
+    }
   }
 }
 

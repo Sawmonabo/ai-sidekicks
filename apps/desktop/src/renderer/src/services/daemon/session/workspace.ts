@@ -10,7 +10,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
-import { SharedFeed } from "#renderer/store/shared-feed.js";
+import { LatestFeed } from "#renderer/store/shared-feed.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { type PaneAddressOf } from "#renderer/routing/panes/address.js";
@@ -114,7 +114,7 @@ async function readWorkspaceEntries(
 }
 
 type FolderNotice = { readonly change: WorkingTreeChange | undefined };
-const FOLDER_NOTICES = new HeldValueKey<SharedFeed<FolderNotice, FolderNotice | undefined>>();
+const FOLDER_NOTICES = new HeldValueKey<LatestFeed<FolderNotice>>();
 
 /** An acknowledged watch refreshes early reads without marking an unchanged Review stale. */
 export function watchWorkingFolder(
@@ -128,21 +128,19 @@ export function watchWorkingFolder(
   const feed = session.heldValues.valueOf(
     FOLDER_NOTICES,
     () =>
-      new SharedFeed<FolderNotice, FolderNotice | undefined>(
-        (receive) =>
-          openReopeningSubscription<WorkingTreeChange | undefined>({
-            signal: bridge.transportReconnect,
-            subject: WORKING_FOLDER_STREAM,
-            clock,
-            firstOpenFailure: "refuseAndRetry",
-            retries: new ReadRetries(clock),
-            open: (deliver, ended) =>
-              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended, () =>
-                deliver(undefined),
-              ),
-            onFrame: (change) => receive({ change }),
-          }),
-        { initial: undefined, open: () => (_previous, frame) => frame },
+      new LatestFeed<FolderNotice>((receive) =>
+        openReopeningSubscription<WorkingTreeChange | undefined>({
+          signal: bridge.transportReconnect,
+          subject: WORKING_FOLDER_STREAM,
+          clock,
+          firstOpenFailure: "refuseAndRetry",
+          retries: new ReadRetries(clock),
+          open: (deliver, ended) =>
+            bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended, () =>
+              deliver(undefined),
+            ),
+          onFrame: (change) => receive({ change }),
+        }),
       ),
   );
   const release = feed.watch(() => {

@@ -11,6 +11,12 @@ import type { Feed as ListFeed } from "#renderer/store/shared-feed.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 
+/** A machine can have a background reader without an open window. */
+export type MachineSource = Pick<
+  PlatformBridge,
+  "daemon" | "transportReconnect" | "web" | "desktop" | "remote"
+>;
+
 /** Every view of a bridge shares the same feed identity, including across a manual retry. */
 export class BridgeFeeds<Feed, Bridge extends object = PlatformBridge> {
   readonly #create: (bridge: Bridge) => Feed;
@@ -30,6 +36,16 @@ export class BridgeFeeds<Feed, Bridge extends object = PlatformBridge> {
   public constructor(create: (bridge: Bridge) => Feed) {
     this.#create = create;
   }
+}
+
+/** Resolve the window to its existing connection. A replacement grant can reuse a machine id. */
+export function machineSource(source: MachineSource): MachineSource {
+  if (source.web) return source.web.machine;
+  const desktop = source.desktop;
+  const target = source.remote
+    ? desktop?.directory.forMachine(source.remote.machineId)
+    : desktop?.local;
+  return target?.daemon === source.daemon ? target : source;
 }
 
 /** A list can stay visible during reconnect. Only its current stream can authorize an action. */

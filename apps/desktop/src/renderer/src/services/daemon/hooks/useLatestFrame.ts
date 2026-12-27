@@ -6,8 +6,7 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { useClock } from "../../platform/hooks/useClock.js";
-import { openLatestFrame } from "../latest-frame.js";
-import type { DaemonReply } from "../reply.js";
+import { openLatestFrame, type FrameReply } from "../latest-frame.js";
 
 /** Follow a stream whose newest frame replaces the whole reading, for one stable request. */
 export function useLatestFrame<
@@ -18,18 +17,24 @@ export function useLatestFrame<
   request: DaemonWireRequest<Stream>,
   finished?: (frame: DaemonWirePayload<Stream>) => boolean,
 ): {
-  readonly reply: DaemonReply<DaemonWirePayload<Stream>> | undefined;
-  readonly retry: () => void;
+  readonly reply: FrameReply<DaemonWirePayload<Stream>> | undefined;
+  readonly retry: (() => void) | undefined;
 } {
   const clock = useClock();
   const [attempt, setAttempt] = useState(0);
   const { value, publish } = useSubjectScopedState<
-    DaemonReply<DaemonWirePayload<Stream>> | undefined
-  >(bridge, JSON.stringify([stream, request]), () => undefined);
+    FrameReply<DaemonWirePayload<Stream>> | undefined
+  >(bridge, JSON.stringify([stream, request, attempt]), () => undefined);
   const isFinished = value?.status === "served" && finished?.(value.value) === true;
   useEffect(() => {
     if (isFinished) return undefined;
-    return openLatestFrame(bridge, clock, stream, request, publish);
-  }, [bridge, stream, request, clock, publish, attempt, isFinished]);
-  return { reply: value, retry: () => setAttempt((current) => current + 1) };
+    return openLatestFrame(bridge, clock, stream, request, publish, finished);
+  }, [bridge, stream, request, clock, publish, finished, isFinished]);
+  return {
+    reply: value,
+    retry:
+      value?.status === "refused" && value.retryStanding === "spent"
+        ? () => setAttempt((current) => current + 1)
+        : undefined,
+  };
 }
