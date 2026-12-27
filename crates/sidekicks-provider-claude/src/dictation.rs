@@ -12,7 +12,7 @@ use sidekicks_contracts::voice::{
 };
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::voice::recording::{RecordingRequest, Stop};
+use sidekicks_provider::voice::recording::RecordingRequest;
 use sidekicks_provider::voice::{DictationLeg, VoiceProvider};
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -76,37 +76,8 @@ impl DictationLeg for ClaudeDriver {
         })
     }
 
-    fn record(
-        &self,
-        mut request: RecordingRequest,
-    ) -> BoxFuture<'_, Option<VoiceDictationFailure>> {
-        Box::pin(async move {
-            let mut stop = request.stop.clone();
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|signal| *signal == Stop::Cancel) => None,
-                result = async {
-                    let start = Instant::now();
-                    let connection = match tokio::select! {
-                        () = recording::close_deadline(request.stop.clone()) =>
-                            return Some(failure(VoiceDictationFailureReason::NotSent)),
-                        reply = tokio::time::timeout(
-                            recording::SILENCE,
-                            self.speech_connection(&request),
-                        ) => reply,
-                    } {
-                        Ok(Ok(Some(connection))) => connection,
-                        Ok(Ok(None)) => {
-                            return Some(failure(VoiceDictationFailureReason::SignInRefused));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            return Some(failure(VoiceDictationFailureReason::NotSent));
-                        }
-                    };
-                    recording::run(&mut request, connection, start).await
-                } => result,
-            }
-        })
+    fn record(&self, request: RecordingRequest) -> BoxFuture<'_, Option<VoiceDictationFailure>> {
+        Box::pin(recording::run(self, request))
     }
 }
 

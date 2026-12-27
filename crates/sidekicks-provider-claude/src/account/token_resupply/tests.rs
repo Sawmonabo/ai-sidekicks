@@ -37,7 +37,7 @@ async fn a_resupplied_token_relaunches_each_live_session_on_the_account() {
         .slots()
         .live_session(on_other)
         .expect("the session is live");
-    other_live.move_admitted_account(other.clone());
+    other_live.account.move_to(other.clone());
     fixture.record_session_leg(on_account, account.clone(), &conversation, Map::new());
     fixture.record_session_leg(on_other, other.clone(), "other-conversation", Map::new());
     fixture

@@ -449,12 +449,6 @@ impl LiveClaudeSession {
             .expect("a session's process is made on an account and only ever moved onto another")
     }
 
-    /// Moves the session onto `provider_account_id`'s account, its stream with it, once the
-    /// process runs on it: what is read from here on, a relaunch among them, is that account's.
-    pub(crate) fn move_admitted_account(&self, provider_account_id: ProviderAccountId) {
-        self.account.move_to(provider_account_id);
-    }
-
     /// Records that a run on `binding_id` took the session's turn on this process.
     pub(crate) fn record_served_binding(&self, binding_id: RuntimeBindingId) {
         lock(&self.served_bindings).insert(binding_id);

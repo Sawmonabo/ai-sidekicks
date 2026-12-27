@@ -5,8 +5,8 @@ use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
 use sidekicks_contracts::voice::{
-    VoiceDictationFailure, VoiceDictationFailureReason as Reason, VoiceDictationServiceError,
-    VoiceServiceErrorReason,
+    VOICE_DICTATION_FRAME_MAX_BYTES, VoiceDictationFailure, VoiceDictationFailureReason as Reason,
+    VoiceDictationServiceError, VoiceServiceErrorReason,
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::voice::recording::{RecordingRequest, Stop};
@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::socket::{self, Failed, Speech};
-use super::{Connection, failure};
+use super::{ClaudeDriver, Connection, failure};
 
 pub(super) const SILENCE: Duration = Duration::from_secs(15);
 const LIMIT: Duration = Duration::from_secs(120);
@@ -52,8 +52,8 @@ struct Capture {
     last_words: Instant,
     heard_sound: bool,
     has_words: bool,
-    replay: Vec<Bytes>,
-    held_bytes: usize,
+    // Present only until first words or the one retry, whichever comes first.
+    replay: Option<Vec<u8>>,
     closing: Option<Instant>,
 }
 
@@ -69,12 +69,14 @@ impl Capture {
             .unwrap_or_else(|| (self.began + LIMIT).min(self.last_words + SILENCE))
     }
 
-    fn remember(&mut self, bytes: &Bytes) {
+    fn remember(&mut self, bytes: &[u8]) {
         if !self.has_words {
             self.heard_sound |= bytes.iter().any(|sample| *sample != 0);
-            if self.held_bytes < REPLAY_BYTES {
-                self.replay.push(bytes.clone());
-                self.held_bytes += bytes.len();
+            if let Some(replay) = &mut self.replay {
+                // A short frame can leave space for just part of the next one.
+                // Both lengths are even, so this never splits a PCM sample.
+                let keep = (REPLAY_BYTES - replay.len()).min(bytes.len());
+                replay.extend_from_slice(&bytes[..keep]);
             }
         }
     }
@@ -107,7 +109,7 @@ impl Capture {
             Reply::TranscriptInterim { data } | Reply::TranscriptText { data }
                 if !data.is_empty() =>
             {
-                self.replay.clear();
+                self.replay = None;
                 self.has_words = true;
                 self.last_words = Instant::now();
                 request.outlet.interim(safe(data));
@@ -126,61 +128,83 @@ impl Capture {
         Ok(())
     }
 
+    async fn record(
+        &mut self,
+        driver: &ClaudeDriver,
+        request: &mut RecordingRequest,
+    ) -> Result<(), Failure> {
+        let connection = match timeout_at(self.deadline(), driver.speech_connection(request)).await
+        {
+            Ok(Ok(Some(connection))) => connection,
+            Ok(Ok(None)) => return Err(Failure::Refused(Reason::SignInRefused)),
+            Ok(Err(_)) | Err(_) => return Err(Failure::Network),
+        };
+        let result = self.attempt(request, &connection, Bytes::new()).await;
+        let can_retry = matches!(result, Err(Failure::Network | Failure::Service(_)))
+            && self.closing.is_none()
+            && *request.stop.borrow() == Stop::Open;
+        if can_retry && let Some(audio) = self.replay.take() {
+            sleep(Duration::from_millis(250)).await;
+            if *request.stop.borrow() == Stop::Open && self.began.elapsed() < LIMIT {
+                self.last_words = Instant::now();
+                return self.attempt(request, &connection, Bytes::from(audio)).await;
+            }
+        }
+        result
+    }
+
     async fn attempt(
         &mut self,
         request: &mut RecordingRequest,
         connection: &Connection,
+        mut replay: Bytes,
     ) -> Result<(), Failure> {
-        match timeout_at(self.deadline(), socket::open(connection)).await {
-            Ok(Ok(socket)) => self.stream(request, connection, socket).await,
-            Ok(Err(Failed::SignIn)) => Err(Failure::Refused(Reason::SignInRefused)),
-            Ok(Err(Failed::Refused)) => Err(Failure::Refused(Reason::NotSent)),
-            Ok(Err(Failed::Connection)) | Err(_) => Err(Failure::Network),
-        }
-    }
-
-    async fn stream(
-        &mut self,
-        request: &mut RecordingRequest,
-        connection: &Connection,
-        mut socket: Speech,
-    ) -> Result<(), Failure> {
+        let mut socket = match timeout_at(self.deadline(), socket::open(connection)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(Failed::SignIn)) => return Err(Failure::Refused(Reason::SignInRefused)),
+            Ok(Err(Failed::Refused)) => return Err(Failure::Refused(Reason::NotSent)),
+            Ok(Err(Failed::Connection)) | Err(_) => return Err(Failure::Network),
+        };
         send(&mut socket, Message::Text(KEEP.into()), self.deadline()).await?;
         let mut keep = Instant::now() + KEEP_ALIVE;
-        for frame in &self.replay {
-            send(&mut socket, Message::Binary(frame.clone()), self.deadline()).await?;
+        while !replay.is_empty() {
+            let frame = replay.split_to(replay.len().min(VOICE_DICTATION_FRAME_MAX_BYTES));
+            send(&mut socket, Message::Binary(frame), self.deadline()).await?;
         }
+        drop(replay);
         loop {
             tokio::select! {
-                ()=sleep_until(self.deadline())=>{
-                    if self.closing.is_some(){break}
-                    self.closing=Some(Instant::now()+GRACE);
-                    send(&mut socket,Message::Text(CLOSE.into()),self.deadline()).await?;
+                () = sleep_until(self.deadline()) => {
+                    if self.closing.is_some() {
+                        break;
+                    }
+                    self.closing = Some(Instant::now() + GRACE);
+                    send(&mut socket, Message::Text(CLOSE.into()), self.deadline()).await?;
                 }
-                ()=sleep_until(keep),if self.closing.is_none()=>{
-                    send(&mut socket,Message::Text(KEEP.into()),self.deadline()).await?;
-                    keep=Instant::now()+KEEP_ALIVE;
+                () = sleep_until(keep), if self.closing.is_none() => {
+                    send(&mut socket, Message::Text(KEEP.into()), self.deadline()).await?;
+                    keep = Instant::now() + KEEP_ALIVE;
                 }
-                frame=request.audio.recv(),if self.closing.is_none()=>{
-                    let outgoing=if let Some(frame)=frame{
-                        let bytes=frame.take();
+                frame = request.audio.recv(), if self.closing.is_none() => {
+                    let outgoing = if let Some(frame) = frame {
+                        let bytes = frame.take();
                         self.remember(&bytes);
                         Message::Binary(bytes)
-                    }else{
+                    } else {
                         let stopped = match *request.stop.borrow() {
                             Stop::Finish(at) => at,
                             Stop::Cancel | Stop::Open => Instant::now(),
                         };
-                        self.closing=Some(stopped+GRACE);
+                        self.closing = Some(stopped + GRACE);
                         Message::Text(CLOSE.into())
                     };
-                    send(&mut socket,outgoing,self.deadline()).await?;
+                    send(&mut socket, outgoing, self.deadline()).await?;
                 }
-                incoming=socket.next()=>match incoming {
-                    Some(Ok(Message::Close(_)))|None=>break,
-                    Some(Ok(Message::Text(text)))=>self.receive(request,connection,&text)?,
-                    Some(Ok(_))=>{}
-                    Some(Err(_))=>return Err(Failure::Network),
+                incoming = socket.next() => match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Text(text))) => self.receive(request, connection, &text)?,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => return Err(Failure::Network),
                 }
             }
         }
@@ -196,7 +220,7 @@ async fn send(socket: &mut Speech, message: Message, deadline: Instant) -> Resul
 }
 
 /// A stop also bounds attempts that have not finished opening or sending a frame.
-pub(super) async fn close_deadline(mut stop: watch::Receiver<Stop>) {
+async fn close_deadline(mut stop: watch::Receiver<Stop>) {
     let at = match stop.wait_for(|signal| *signal != Stop::Open).await {
         Ok(signal) => match *signal {
             Stop::Finish(at) => at,
@@ -208,54 +232,41 @@ pub(super) async fn close_deadline(mut stop: watch::Receiver<Stop>) {
 }
 
 pub(super) async fn run(
-    request: &mut RecordingRequest,
-    connection: Connection,
-    began: Instant,
+    driver: &ClaudeDriver,
+    mut request: RecordingRequest,
 ) -> Option<VoiceDictationFailure> {
+    let began = Instant::now();
     let mut capture = Capture {
         began,
         last_words: began,
         heard_sound: false,
         has_words: false,
-        replay: Vec::new(),
-        held_bytes: 0,
+        replay: Some(Vec::new()),
         closing: None,
     };
-    let mut retried = false;
+    // One stop deadline covers setup, the socket, any retry and the final drain.
+    let mut cancel = request.stop.clone();
     let stopped = close_deadline(request.stop.clone());
-    tokio::pin!(stopped);
-    loop {
-        let result = tokio::select! {
-            result = capture.attempt(request, &connection) => result,
-            ()=&mut stopped => return if capture.closing.is_some() || capture.has_words {
-                capture.finish()
-            } else {
-                Some(failure(Reason::NotSent))
-            }
-        };
-        match result {
-            Ok(()) => return capture.finish(),
-            Err(Failure::Network) if capture.closing.is_some() => return capture.finish(),
-            Err(Failure::Refused(reason)) => return Some(failure(reason)),
-            Err(Failure::Network | Failure::Service(_))
-                if !retried
-                    && !capture.has_words
-                    && capture.closing.is_none()
-                    && began.elapsed() < LIMIT =>
-            {
-                retried = true;
-                sleep(Duration::from_millis(250)).await;
-                capture.last_words = Instant::now();
-            }
-            Err(Failure::Service(message)) => {
-                return Some(VoiceDictationFailure::ServiceError(
-                    VoiceDictationServiceError {
-                        reason: VoiceServiceErrorReason::Value,
-                        message,
-                    },
-                ));
-            }
-            Err(Failure::Network) => return Some(failure(Reason::NotSent)),
-        }
+    let result = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|signal| *signal == Stop::Cancel) => return None,
+        () = stopped => return if capture.closing.is_some() || capture.has_words {
+            capture.finish()
+        } else {
+            Some(failure(Reason::NotSent))
+        },
+        result = capture.record(driver, &mut request) => result,
+    };
+    match result {
+        Ok(()) => capture.finish(),
+        Err(Failure::Network) if capture.closing.is_some() => capture.finish(),
+        Err(Failure::Network) => Some(failure(Reason::NotSent)),
+        Err(Failure::Refused(reason)) => Some(failure(reason)),
+        Err(Failure::Service(message)) => Some(VoiceDictationFailure::ServiceError(
+            VoiceDictationServiceError {
+                reason: VoiceServiceErrorReason::Value,
+                message,
+            },
+        )),
     }
 }

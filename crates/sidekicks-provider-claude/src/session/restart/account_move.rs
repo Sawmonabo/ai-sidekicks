@@ -549,7 +549,7 @@ impl ClaudeSessionRestarts {
         }
         .await;
         if moved.is_ok() {
-            live.move_admitted_account(provider_account_id.clone());
+            live.account.move_to(provider_account_id.clone());
             if let Some(relaunch) = relaunch.as_mut() {
                 relaunch.provider_account_id = provider_account_id.clone();
                 if let ClaudeAccountMoveAsker::Person(answer) = asker {
@@ -597,7 +597,7 @@ impl ClaudeSessionRestarts {
             && self.is_account_gone(&target).await
             && !self.is_account_gone(&previous).await
         {
-            live.move_admitted_account(previous.clone());
+            live.account.move_to(previous.clone());
             if let Err(error) = leg.move_to(previous).await {
                 tracing::warn!(
                     %session_id,
@@ -640,7 +640,7 @@ impl ClaudeSessionRestarts {
             Some(ClaudeRestartStage::Held { ended: held, .. }) if Arc::ptr_eq(held, ended)
         );
         if is_held {
-            ended.move_admitted_account(provider_account_id);
+            ended.account.move_to(provider_account_id);
         }
         is_held
     }
