@@ -8,6 +8,7 @@ import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
 import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import { refusedActCause, refusedActWords, refusalCause } from "#renderer/lib/code-words.js";
 import { formatWireString, quantity } from "#renderer/lib/wire/figures.js";
@@ -44,6 +45,11 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
   );
   useDismissCompletionOnCard(waiting?.planId);
   const isHandingOff = sending?.verdict === "fresh" || (!waiting && pending?.isHandingOff);
+  const shownFailures = failures.filter(({ failure }) => sending?.planId !== failure.planId);
+  const notice = (waiting && !isHandingOff) || shownFailures.length > 0 ? unavailable : undefined;
+  useAnnounceWhenChanged(pending ? (notice ?? null) : undefined, "polite", {
+    isReadSettlement: true,
+  });
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
     waiting !== undefined || failures.length > 0,
@@ -85,7 +91,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
                 nothing changed yet
               </span>
               {unavailable ? (
-                <p role="status">{unavailable}</p>
+                <p>{unavailable}</p>
               ) : (
                 <div className="meridian-composer-plan__actions">
                   <button
@@ -141,24 +147,22 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
           ) : null}
         </section>
       )}
-      {failures.map(({ failure, fresh }) =>
-        sending?.planId === failure.planId ? null : (
-          <FailedHandOff
-            key={failure.planId}
-            step={failure.step}
-            unavailable={unavailable}
-            cause={
-              failed?.request.planId === failure.planId &&
-              failed.refusal.code !== "plan.handOffUnfinished"
-                ? (refusedActCause(failed.refusal) ?? failed.refusal.detail)
-                : failure.cause
-            }
-            isChat={entry?.shape === "chat"}
-            disabled={isSending}
-            retry={() => resolve({ sessionId, planId: failure.planId, verdict: "fresh", fresh })}
-          />
-        ),
-      )}
+      {shownFailures.map(({ failure, fresh }) => (
+        <FailedHandOff
+          key={failure.planId}
+          step={failure.step}
+          unavailable={unavailable}
+          cause={
+            failed?.request.planId === failure.planId &&
+            failed.refusal.code !== "plan.handOffUnfinished"
+              ? (refusedActCause(failed.refusal) ?? failed.refusal.detail)
+              : failure.cause
+          }
+          isChat={entry?.shape === "chat"}
+          disabled={isSending}
+          retry={() => resolve({ sessionId, planId: failure.planId, verdict: "fresh", fresh })}
+        />
+      ))}
     </>
   );
 }
@@ -198,7 +202,7 @@ function FailedHandOff(props: {
       <div className="meridian-composer-plan__cause">
         <AnnouncedLine element="span" words={line} politeness="assertive" />
         {props.unavailable ? (
-          <span role="status">{props.unavailable}</span>
+          <span>{props.unavailable}</span>
         ) : (
           <TryAgainButton disabled={props.disabled} onPress={props.retry} />
         )}

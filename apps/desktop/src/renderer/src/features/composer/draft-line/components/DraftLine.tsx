@@ -2,6 +2,7 @@
 // store's: this line reads the session's draft key and writes every edit back, so a remount or a
 // return to the session finds the text where it was left.
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
@@ -161,12 +162,17 @@ export function MessageLine(
             onKeyDown={recall.onSearchKey}
             onBlur={recall.cancel}
           />
-          <div className="meridian-composer__sent-match" role="status">
-            {recall.search.match?.text ?? (recall.search.exhausted ? "No match." : null)}
-          </div>
+          <AnnouncedLine
+            element="div"
+            className="meridian-composer__sent-match"
+            words={recall.search.match?.text ?? (recall.search.exhausted ? "No match." : "")}
+            politeness="polite"
+          />
         </>
       ) : null}
-      {recall.failure ? <div role="alert">{recall.failure}</div> : null}
+      {recall.failure ? (
+        <AnnouncedLine element="div" words={recall.failure} politeness="assertive" />
+      ) : null}
       <div className="meridian-composer__line-row">
         <TextBox
           fieldRef={lineRef}

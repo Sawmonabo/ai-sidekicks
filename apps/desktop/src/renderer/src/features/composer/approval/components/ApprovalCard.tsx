@@ -10,6 +10,7 @@
 // Under the title stand the summary line, the provider's own reason line when the ask carries one,
 // and what it asks about in a fixed-width block; each keeps every word, wrapping rather than cut.
 
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type {
   ApprovalDecision,
   ApprovalProjectionRow,
@@ -131,6 +132,10 @@ export function findApprovalCardAction(
 /** One approval request: what it asks for, its state, and the controls that answer it. */
 export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
   const { record, onResolve, draft, mirror } = props;
+  useAnnounceWhenChanged(props.unavailable ?? null, "polite", {
+    isReadSettlement: true,
+    isStanding: mirror !== undefined,
+  });
   const card = useRef<HTMLElement>(null);
   const titleId = useId();
   const actionRowRef = useRef<HTMLDivElement>(null);
@@ -291,7 +296,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         {props.children}
       </div>
 
-      {props.unavailable && <p role="status">{props.unavailable}</p>}
+      {props.unavailable && <p>{props.unavailable}</p>}
       {answerable ? (
         <div className="meridian-approval-card__answer">
           <div

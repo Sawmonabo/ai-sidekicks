@@ -71,7 +71,7 @@ export function BrowserQuestion(props: {
         />
       )}
       {props.unavailable ? (
-        <p role="status">{props.unavailable}</p>
+        <p>{props.unavailable}</p>
       ) : (
         <div className="meridian-input-ask__actions">
           <button

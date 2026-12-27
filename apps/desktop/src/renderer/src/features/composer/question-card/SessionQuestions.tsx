@@ -1,3 +1,4 @@
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { createContext, useContext } from "react";
 import type {
   AnswerCard,
@@ -150,10 +151,13 @@ export function SessionPrompts(
   const hasApprovals = useHasPendingApprovals();
   const WorkflowSession = workflowSession.renderer();
   const state = reading?.state;
-  const pending =
-    state?.kind === "loaded"
-      ? state.value.questions.filter((question) => question.isAgentWaiting)
-      : [];
+  const questions = state?.kind === "loaded" ? state.value.questions : undefined;
+  const pending = questions?.filter((question) => question.isAgentWaiting) ?? [];
+  // Waiting cards, the queued answer and transcript rows share one access reading.
+  const notice = questions?.length ? reading?.access.notice : undefined;
+  useAnnounceWhenChanged(questions ? (notice ?? null) : undefined, "polite", {
+    isReadSettlement: true,
+  });
   const receipt = state?.kind === "loaded" ? state.value.receipt : undefined;
   const { screen, receipt: answer } = useDisplayedCards("question", pending.map(questionCard));
   const approval = useContext(ComposerAnswers)?.receipts.approval;

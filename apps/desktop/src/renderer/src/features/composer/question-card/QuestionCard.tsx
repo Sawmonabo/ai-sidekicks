@@ -297,7 +297,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
           );
         })}
         {props.unavailable ? (
-          <p role="status">{props.unavailable}</p>
+          <p>{props.unavailable}</p>
         ) : (
           <div className="meridian-input-ask__actions">
             {canSkip ? (

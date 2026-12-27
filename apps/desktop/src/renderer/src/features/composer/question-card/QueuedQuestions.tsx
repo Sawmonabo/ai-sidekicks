@@ -140,7 +140,7 @@ export function QueuedAnswer(): React.JSX.Element | null {
     return (
       <p className="meridian-input-ask__heading">
         Answering: {questions.selected.questions[0].text}
-        {questions.access.notice && <span role="status"> {questions.access.notice}</span>}
+        {questions.access.notice && <span> {questions.access.notice}</span>}
       </p>
     );
   const pages: [QuestionPrompt, ...QuestionPrompt[]] = [
@@ -186,7 +186,7 @@ export function QuestionOptions({
     <div className="meridian-input-ask__question">
       <p className="meridian-input-ask__prompt">{prompt.text}</p>
       {unavailable ? (
-        <p role="status">{unavailable}</p>
+        <p>{unavailable}</p>
       ) : (
         <AnswerRows
           disabled={!active}
