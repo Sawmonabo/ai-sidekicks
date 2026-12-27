@@ -205,7 +205,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
               if (!open) setFailure(undefined);
             }}
           >
-            {confirming && messages}
+            {confirming && <StandingContent>{messages}</StandingContent>}
             <div className="meridian-workflow-line">
               <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
               {button}
