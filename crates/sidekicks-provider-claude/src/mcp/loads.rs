@@ -1,7 +1,7 @@
 //! The declarations a running process actually loaded, or a fresh reading on explicit refresh.
 //! Only names, scopes and switches survive a read. Credentials stay with the process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -151,7 +151,9 @@ impl ClaudeMcpRestrictions {
                         "allowManagedMcpServersOnly",
                         "strictPluginOnlyCustomization",
                     ]);
+                    // Launch switches and the address-only filter are applied separately.
                     let restrictions: Map<_, _> = keys
+                        .filter(|key| name != FLAG_SETTINGS_SOURCE || !LISTS.contains(key))
                         .filter_map(|key| Some((key.to_owned(), values.get(key)?.clone())))
                         .collect();
                     if !restrictions.is_empty() {
@@ -193,6 +195,8 @@ pub(crate) struct ClaudeMcpLoad {
     pub(crate) restrictions: ClaudeMcpRestrictions,
     /// The winner of each name, including disabled servers.
     pub(crate) bindings: HashMap<McpServerName, McpServerBindingRef>,
+    // Programs with an effective provider switch, never inferred from a command line.
+    programs: BTreeSet<McpServerName>,
     /// Declarations visible only through the provider, including an ancestor project file.
     pub(crate) inherited: Vec<ClaudeMcpServer>,
     /// The names the process reports switched off.
@@ -276,6 +280,15 @@ impl ClaudeMcpLoad {
                         sign_in_settings: None,
                         plugin_id: None,
                     });
+                }
+                if row.is_stdio()
+                    && row
+                        .status
+                        .is_some_and(|status| status != ClaudeMcpServerStatus::Disabled)
+                {
+                    load.programs.insert(name.clone());
+                } else {
+                    load.programs.remove(&name);
                 }
                 load.bindings.insert(name, binding);
             }
@@ -368,6 +381,45 @@ impl ClaudeMcpLoads {
     pub(crate) fn record(&self, load: ClaudeMcpLoad, place: Option<WslPlace>) {
         let key = (load.root.clone(), load.account.clone(), place);
         lock(&self.reports).put(key, Arc::new(load));
+    }
+
+    /// Address-only launches omit programs from status altogether. Use only a provider
+    /// report at this root and place under the same native policy. An account-specific
+    /// resolution takes precedence over a read of the person's profile, even when empty.
+    pub(crate) fn omitted_programs(
+        &self,
+        launch: &ClaudeMcpLoad,
+        place: Option<WslPlace>,
+    ) -> BTreeMap<McpServerName, McpServerBindingRef> {
+        let reports = lock(&self.reports);
+        let key = (launch.root.clone(), launch.account.clone(), place.clone());
+        let Some(report) = reports
+            .peek(&key)
+            .or_else(|| reports.peek(&(launch.root.clone(), None, place)))
+        else {
+            return BTreeMap::new();
+        };
+        if launch.restrictions.sources.is_none()
+            || launch.restrictions.sources != report.restrictions.sources
+        {
+            return BTreeMap::new();
+        }
+        report
+            .bindings
+            .iter()
+            .filter(|(name, binding)| {
+                !launch.bindings.contains_key(*name)
+                    && report.programs.contains(*name)
+                    && !launch
+                        .restrictions
+                        .invalid
+                        .iter()
+                        .any(|item| item == name.as_str())
+                    && !matches!(binding, McpServerBindingRef::Project { .. }
+                    if launch.restrictions.rejected.contains(*name))
+            })
+            .map(|(name, binding)| (name.clone(), binding.clone()))
+            .collect()
     }
 
     /// Reports of this home for the requested roots and accounts.

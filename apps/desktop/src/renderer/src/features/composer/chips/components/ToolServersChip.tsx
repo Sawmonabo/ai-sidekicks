@@ -112,6 +112,7 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   const row = (server: SessionMcpServer, isWorking: boolean): React.JSX.Element => {
     const { serverName } = server;
     const change = changes.get(serverName);
+    const failure = server.enabled && server.status === "failed" ? server.reason : undefined;
     const canAttach = server.status === "connected" && server.enabled && change?.kind !== "sending";
     const showResources = canAttach && expanded === serverName;
     return (
@@ -125,7 +126,10 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
       >
         <span className="meridian-composer-tool-server__name">{server.serverName}</span>
         {isWorking ? null : (
-          <HoverLabel text={server.reason} textRole="description">
+          <HoverLabel
+            text={server.enabled && server.status === "needsAuth" ? server.reason : undefined}
+            textRole="description"
+          >
             <span className="meridian-composer-tool-server__state">
               {MCP_SERVER_STATUS_WORDS[server.status]}
             </span>
@@ -151,6 +155,9 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
             setEnabled(server.serverName, enabled);
           }}
         />
+        {failure !== undefined && (
+          <span className="meridian-composer-tool-server__failure">{failure}</span>
+        )}
         {showResources && (
           <div className="meridian-composer-tool-server__resources">
             <ResourceList

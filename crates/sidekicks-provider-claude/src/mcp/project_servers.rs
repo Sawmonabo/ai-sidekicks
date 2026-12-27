@@ -31,6 +31,7 @@ use crate::mcp::config::publication::{ConfigAccess, ProjectSwitches};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::ClaudeProcessLauncher;
@@ -202,6 +203,7 @@ impl ClaudeProjectServers {
         enabled: bool,
     ) -> Result<(), DriverError> {
         match self.live_session(session_id) {
+            Some(live) if live.switch_excluded_program(&server_name, enabled) => Ok(()),
             Some(live) if live.launch_held.uses_launch_switches() => {
                 // A live toggle writes its home. A chat may never change the person's file.
                 if !enabled {
@@ -229,6 +231,11 @@ impl ClaudeProjectServers {
                 .as_ref()
                 .is_some_and(|(current, _)| *current != binding)
             {
+                return;
+            }
+            if live.is_program_excluded(&server_name) {
+                live.read_mcp_status().await;
+                live.launch_held.require_relaunch_before_next_turn();
                 return;
             }
             if live.launch_held.uses_launch_switches() {
@@ -441,6 +448,10 @@ async fn switch_live_process(
     server_name: &McpServerName,
     enabled: bool,
 ) -> Result<(), DriverError> {
+    let permission = hold_claude_permission_sends(live.session_id).await;
+    if live.switch_excluded_program(server_name, enabled) {
+        return Ok(());
+    }
     let answer = live
         .channel
         .send_control_request(ClaudeControlRequest::McpToggle {
@@ -448,6 +459,7 @@ async fn switch_live_process(
             enabled,
         })
         .await;
+    drop(permission);
     live.read_mcp_status().await;
     let is_switched = live.reported_tool_servers().is_some_and(|servers| {
         servers

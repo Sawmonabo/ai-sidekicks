@@ -22,9 +22,11 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::lifecycle::ClaudeDriver;
+use crate::mcp::loads::ClaudeMcpLoad;
 use crate::mcp::organization::{MANAGED_SETTINGS_SOURCE, read_claude_organization_servers};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeMcpSetServersReply, ClaudeSettingsReply, ClaudeToolServerEntry,
@@ -33,9 +35,43 @@ use crate::session::transport::mcp_status::{
     ClaudeMcpServerStatus, ClaudeMcpServerStatusConfig, ClaudeMcpServerStatusRow,
     ClaudeMcpStatusReply,
 };
+use crate::spawn::settings::launch_held::ClaudeHeldPrograms;
 use crate::tools::ClaudeAgentTools;
 
 impl LiveClaudeSession {
+    /// Keep the deny by name, but report a refusal only for the same provider declaration.
+    pub(crate) fn record_program_bindings(
+        &self,
+        reply: &ClaudeMcpStatusReply,
+        held: &mut ClaudeHeldPrograms,
+    ) {
+        let readings = lock(&self.mcp_server_readings);
+        let current = reply.servers.as_ref().map(|rows| {
+            ClaudeMcpLoad::read(
+                &rows.0,
+                self.spawn_bound_legs
+                    .on_mcp_server_status
+                    .as_ref()
+                    .and_then(|sink| sink.project_root()),
+                Some(self.admitted_provider_account_id()),
+                &readings.local_server_names,
+                readings.restrictions.clone(),
+            )
+        });
+        // A missing list cannot release the last known native connections.
+        let (names, bindings) = match &current {
+            Some(load) => (
+                reply.stdio_server_names().map(str::to_owned).collect(),
+                &load.bindings,
+            ),
+            None => (readings.programs.clone(), &readings.bindings),
+        };
+        for name in names {
+            held.entry(name.clone())
+                .or_insert_with(|| bindings.get(&McpServerName::new(name).ok()?).cloned());
+        }
+    }
+
     /// Installs only the remote entries this very process loaded and left enabled. The provider
     /// keeps its own native rows, including every server with provider-managed credentials.
     pub(super) async fn update_mcp_routes(
@@ -47,9 +83,17 @@ impl LiveClaudeSession {
         let Some(rows) = reply.servers.as_ref().map(|list| list.0.as_slice()) else {
             return;
         };
-        let bindings = {
+        let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
+        let selected = |name: &McpServerName| {
+            agent.as_ref().is_none_or(|tools| {
+                tools
+                    .server_names()
+                    .any(|selected| selected == name.as_str())
+            })
+        };
+        let (bindings, mut omitted) = {
             let readings = lock(&self.mcp_server_readings);
-            let mut load = crate::mcp::loads::ClaudeMcpLoad::read(
+            let mut load = ClaudeMcpLoad::read(
                 rows,
                 sink.project_root(),
                 Some(self.admitted_provider_account_id()),
@@ -60,8 +104,32 @@ impl LiveClaudeSession {
                 .invalid
                 .clone_from(&readings.invalid_servers);
             let bindings = load.bindings.clone();
+            let place = self
+                .spawn_bound_legs
+                .guest
+                .as_ref()
+                .map(|guest| guest.place.clone());
+            let mut omitted = BTreeMap::new();
+            if let Some(off) = self.launch_held.sandbox_switch_offs() {
+                omitted = readings.loads.omitted_programs(&load, place.clone());
+                omitted.retain(|name, binding| {
+                    selected(name)
+                        && !off.iter().any(|held| held == name.as_str())
+                        && !self
+                            .launch_held
+                            .withheld_users()
+                            .iter()
+                            .any(|held| held == name.as_str())
+                        && !read.emissions.iter().any(|row| row.server_name == *name)
+                        && readings
+                            .omitted
+                            .as_ref()
+                            .is_none_or(|known| known.get(name) == Some(&*binding))
+                });
+            }
             // An app-only launch exclusion says nothing about an organization's policy.
             if load.root.is_some()
+                && !self.launch_held.excludes_programs()
                 && !self.launch_held.uses_launch_switches()
                 && self
                     .spawn_bound_legs
@@ -69,15 +137,9 @@ impl LiveClaudeSession {
                     .as_ref()
                     .is_none_or(|agent| agent.tool_allowlist.is_none())
             {
-                readings.loads.record(
-                    load,
-                    self.spawn_bound_legs
-                        .guest
-                        .as_ref()
-                        .map(|guest| guest.place.clone()),
-                );
+                readings.loads.record(load, place);
             }
-            bindings
+            (bindings, omitted)
         };
         let mut blocked: BTreeSet<_> = match sink.read_servers_off_for_runs().await {
             Ok(off) => off
@@ -86,11 +148,13 @@ impl LiveClaudeSession {
                     let name = McpServerName::new(claude_reported_server_name(binding)).ok()?;
                     bindings
                         .get(&name)
+                        .or_else(|| omitted.get(&name))
                         .is_none_or(|current| current == binding)
                         .then_some(name)
                 })
                 .collect(),
             Err(error) => {
+                omitted.clear();
                 self.route_failure("the server switches read", &io::Error::other(error));
                 bindings
                     .keys()
@@ -119,7 +183,15 @@ impl LiveClaudeSession {
             if readings.is_ended {
                 return;
             }
-            sink.replace_reported_bindings(bindings.clone());
+            // Report the omission to the status owner only. It must never create a tool
+            // route, resource grant, lifetime or provider reconnect target.
+            let mut reported = bindings.clone();
+            reported.extend(omitted.clone());
+            readings
+                .disabled_programs
+                .retain(|name, original| reported.get(name) == Some(&*original));
+            sink.replace_reported_bindings(reported);
+            readings.omitted = Some(omitted);
             // A status refresh keeps the same process and its original native connections.
             for (name, lifetime) in &readings.lifetimes {
                 if bindings
@@ -144,7 +216,6 @@ impl LiveClaudeSession {
             return;
         };
         let managed = self.managed_transports(rows).await;
-        let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
         let installed = lock(&self.mcp_server_readings).installed.clone();
         let mut eligible = BTreeSet::new();
         let mut offered = Vec::new();
@@ -164,13 +235,7 @@ impl LiveClaudeSession {
             let Some(binding) = bindings.get(&name) else {
                 continue;
             };
-            if blocked.contains(&name)
-                || agent.as_ref().is_some_and(|tools| {
-                    !tools
-                        .server_names()
-                        .any(|selected| selected == name.as_str())
-                })
-            {
+            if blocked.contains(&name) || !selected(&name) || self.is_program_excluded(&name) {
                 continue;
             }
             eligible.insert(name.as_str().to_owned());
@@ -269,7 +334,14 @@ impl LiveClaudeSession {
         // Removing an SDK name clears that name's tools from Claude Code. Restore them from
         // the admitted native connection only if the server is still switched on.
         for name in installed.difference(&accepted) {
-            if eligible.contains(name)
+            if !eligible.contains(name) {
+                continue;
+            }
+            let Ok(server) = McpServerName::new(name.clone()) else {
+                continue;
+            };
+            let _permission = hold_claude_permission_sends(self.session_id).await;
+            if !self.is_program_excluded(&server)
                 && let Err(error) = self
                     .channel
                     .send_control_request(ClaudeControlRequest::McpReconnect {
@@ -416,6 +488,7 @@ impl ClaudeDriver {
         let server_name = claude_reported_server_name(&binding);
         let missing = || DriverError::from(not_a_session_server(binding.server_name()));
         let name = McpServerName::new(server_name.clone()).map_err(|_| missing())?;
+        let permission = hold_claude_permission_sends(session_id).await;
         if live
             .spawn_bound_legs
             .on_mcp_server_status
@@ -433,6 +506,7 @@ impl ClaudeDriver {
             .channel
             .send_control_request(ClaudeControlRequest::McpReconnect { server_name })
             .await;
+        drop(permission);
         live.read_mcp_status().await;
         answer.map(|_| ()).map_err(|error| {
             if let ClaudeSessionError::ControlRequestRefused { provider_error, .. } = &error {

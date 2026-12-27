@@ -105,6 +105,8 @@ pub(crate) struct ClaudeSessionToolServers {
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
     /// User declarations withheld before Claude Code could report a winner at this root.
     pub(crate) withheld_users: Vec<String>,
+    /// Disabled names at this start, even when Claude Code reads the switches from its home.
+    pub(crate) disabled_server_names: Vec<String>,
     /// Names excluded in the process's settings when its config cannot hold the switches.
     pub(crate) launch_exclusions: Option<Vec<String>>,
 }
@@ -233,6 +235,7 @@ pub(crate) async fn read_claude_session_tool_servers(
             server_names.push(name);
         }
     }
+    read.disabled_server_names.clone_from(&server_names);
     if let Some(account) = &homes.managed {
         let source = switches.into_source(probe.working_directory);
         let change = ProjectChange::Switches {

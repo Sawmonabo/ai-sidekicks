@@ -111,6 +111,7 @@
 }
 
 .meridian-composer-tool-server__failure {
+  overflow-wrap: anywhere;
   color: var(--meridian-red-text);
 }
 

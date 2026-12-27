@@ -6,9 +6,11 @@
 //! and a turn meanwhile goes ahead under it. The changes that left a held value standing wait with
 //! it, each as the session record shows it, until the relaunch.
 
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::approval::{ApprovalCategory, RememberedScope};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::session::controls::events::SessionWaitingChange;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -30,6 +32,8 @@ pub(crate) struct ClaudeLaunchHeldRules {
     pub(crate) uses_launch_switches: bool,
     /// App-off user entries removed before launching to leave same-name declarations alone.
     pub(crate) withheld_users: Vec<String>,
+    /// Disabled names when the address-only launch successfully read the switches.
+    pub(crate) sandbox_switch_offs: Option<Vec<String>>,
     // Whether every stdio server is kept out, until the session's sandbox wraps them.
     pub(super) keeps_out_stdio_servers: bool,
     // Whether its start's send holds the file tools to the working directories.
@@ -59,6 +63,9 @@ pub(crate) enum ClaudeRulesChange<'a> {
     SettingsChanged,
 }
 
+/// Keep the deny even if Claude Code cannot identify the binding behind a name.
+pub(crate) type ClaudeHeldPrograms = BTreeMap<String, Option<McpServerBindingRef>>;
+
 /// A live process's launch-held rules, the stdio servers it keeps out in place, whether they owe
 /// the session a relaunch now, and the changes that wait for it.
 #[derive(Debug, Default)]
@@ -66,7 +73,8 @@ pub(crate) struct ClaudeLaunchHeld {
     rules: ClaudeLaunchHeldRules,
     // Each stdio server kept out by a send, by the name Claude Code reports it under; they run on
     // until the relaunch, which keeps them out from its launch.
-    stdio_servers_kept_out_in_place: Mutex<Vec<String>>,
+    // Some(empty) still keeps future local programs out on a plugin reload.
+    stdio_servers_kept_out_in_place: Mutex<Option<Arc<ClaudeHeldPrograms>>>,
     owed: Mutex<ClaudeOwedRelaunch>,
 }
 
@@ -139,15 +147,34 @@ impl ClaudeLaunchHeld {
         self.rules.keeps_out_stdio_servers
     }
 
-    /// The stdio servers the process keeps out in place, by the names Claude Code reports.
-    pub(crate) fn stdio_servers_kept_out_in_place(&self) -> Vec<String> {
+    /// Disabled at the address-only launch, absent without a successful read.
+    pub(crate) fn sandbox_switch_offs(&self) -> Option<&[String]> {
+        self.rules.sandbox_switch_offs.as_deref()
+    }
+
+    /// Covers later server discovery even if the in-place move found no programs.
+    pub(crate) fn excludes_programs(&self) -> bool {
+        self.keeps_out_stdio_servers_at_launch()
+            || lock(&self.stdio_servers_kept_out_in_place).is_some()
+    }
+
+    /// The original program bindings at a live move onto Sandboxed.
+    pub(crate) fn held_programs(&self) -> Option<Arc<ClaudeHeldPrograms>> {
         lock(&self.stdio_servers_kept_out_in_place).clone()
     }
 
+    /// The stdio servers the process keeps out in place, by the names Claude Code reports.
+    pub(crate) fn stdio_servers_kept_out_in_place(&self) -> Vec<String> {
+        self.held_programs()
+            .iter()
+            .flat_map(|programs| programs.keys().cloned())
+            .collect()
+    }
+
     /// Records `servers` as the stdio servers the process keeps out in place, once the send that
-    /// keeps them out, or lets them in again where empty, has gone.
-    pub(crate) fn set_stdio_servers_kept_out_in_place(&self, servers: Vec<String>) {
-        *lock(&self.stdio_servers_kept_out_in_place) = servers;
+    /// keeps them out, or lets them in again on removal, has gone.
+    pub(crate) fn set_stdio_servers_kept_out_in_place(&self, servers: Option<ClaudeHeldPrograms>) {
+        *lock(&self.stdio_servers_kept_out_in_place) = servers.map(Arc::new);
     }
 
     /// Records whether a relaunch is owed once `change` made the session's rules `permissions`
@@ -172,7 +199,9 @@ impl ClaudeLaunchHeld {
             .collect();
         let keeps_out_below_sandboxed =
             rules.keeps_out_stdio_servers && level != Some(PermissionLevel::Sandboxed);
-        let is_kept_out_in_place = !lock(&self.stdio_servers_kept_out_in_place).is_empty();
+        let is_kept_out_in_place = self
+            .held_programs()
+            .is_some_and(|programs| !programs.is_empty());
         let mut owed = lock(&self.owed);
         owed.blocks_writes_outside |= permissions
             .block_writes_outside_working_directories

@@ -159,12 +159,17 @@ impl ClaudeMcpStatusReply {
         self.servers
             .iter()
             .flat_map(|servers| &servers.0)
-            .filter(|row| row.transport.as_deref() == Some(STDIO_TYPE))
+            .filter(|row| row.is_stdio())
             .filter_map(|row| row.name.as_deref())
     }
 }
 
 impl ClaudeMcpServerStatusRow {
+    /// Only the provider's transport field identifies a native program.
+    pub(crate) fn is_stdio(&self) -> bool {
+        self.transport.as_deref() == Some(STDIO_TYPE)
+    }
+
     /// An in-process server has no independent declaration for a session to front.
     pub(crate) fn is_sdk(&self) -> bool {
         self.origin() == Some("sdk")

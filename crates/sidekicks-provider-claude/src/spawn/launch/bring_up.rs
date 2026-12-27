@@ -263,6 +263,10 @@ pub(crate) async fn bring_up_claude_process(
     }
     launch_held_rules.uses_launch_switches = uses_launch_switches;
     if let Some(read) = &mut persons_servers {
+        if settings.allowed_mcp_servers.is_some() {
+            launch_held_rules.sandbox_switch_offs =
+                Some(std::mem::take(&mut read.disabled_server_names));
+        }
         launch_held_rules.withheld_users = std::mem::take(&mut read.withheld_users);
     }
     let tool_servers = match &persons_servers {

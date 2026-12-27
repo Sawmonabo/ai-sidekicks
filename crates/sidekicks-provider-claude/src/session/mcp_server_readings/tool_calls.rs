@@ -422,7 +422,8 @@ impl LiveClaudeSession {
         // Never let the native copy answer for the signed-in one or a retired SDK copy run.
         let wrong_source = (source == Some("sdk")) != fronted.is_some();
         let switched_off = readings.blocked_for_runs.contains(&server_name)
-            || readings.last_readings.get(name) == Some(&McpServerReading::SwitchedOff);
+            || readings.excluded(&server_name, &self.launch_held)
+            || readings.native_reading(name) == Some(McpServerReading::SwitchedOff);
         let tools = match &fronted {
             Some(status) => status.tools.as_ref(),
             None => readings.tools.get(&server_name),

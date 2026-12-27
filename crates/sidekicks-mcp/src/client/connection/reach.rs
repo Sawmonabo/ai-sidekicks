@@ -16,6 +16,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
+use sidekicks_provider::driver::mcp_server::status::sandbox_start_failure;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
 use super::{McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection};
@@ -128,7 +129,7 @@ fn start_error(
         PROVIDER_FAILURE_DETAIL_MAX_LEN,
     );
     DomainError::new(
-        format!("Couldn't start in the sandbox · {detail}"),
+        sandbox_start_failure(&detail),
         RefusalCode::WorkflowSandboxUnavailable,
     )
     .with_detail(json!({"provider": provider, "detail": detail}))

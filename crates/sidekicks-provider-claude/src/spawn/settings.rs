@@ -334,6 +334,7 @@ impl ClaudeSpawnSettings {
         ClaudeLaunchHeldRules {
             uses_launch_switches: false,
             withheld_users: Vec::new(),
+            sandbox_switch_offs: None,
             keeps_out_stdio_servers,
             blocks_writes_outside,
             deny,

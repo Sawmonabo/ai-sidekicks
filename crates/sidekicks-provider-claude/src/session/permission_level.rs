@@ -39,7 +39,7 @@ use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::settings::compose_claude_sandbox_settings;
-use crate::spawn::settings::launch_held::ClaudeRulesChange;
+use crate::spawn::settings::launch_held::{ClaudeHeldPrograms, ClaudeRulesChange};
 
 /// The level and mode a new session starts at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,20 +288,25 @@ pub(crate) async fn move_claude_permission_level(
         .and_then(|check| check.report_mode(params.is_provider_reported))
         .unwrap_or_else(|| lock(&live.settings).session_mode);
     let launch_held = &live.launch_held;
-    let kept_out_before = launch_held.stdio_servers_kept_out_in_place();
+    let kept_out_before = launch_held.held_programs();
     let stdio_servers_kept_out = if level == PermissionLevel::Sandboxed
         && !launch_held.keeps_out_stdio_servers_at_launch()
     {
-        read_stdio_servers_to_keep_out(live, kept_out_before.clone()).await?
+        let held = kept_out_before.as_deref().cloned().unwrap_or_default();
+        Some(read_stdio_servers_to_keep_out(live, held).await?)
     } else {
-        Vec::new()
+        None
     };
+    let names: Vec<_> = stdio_servers_kept_out
+        .iter()
+        .flat_map(|held| held.keys().cloned())
+        .collect();
     let (permissions, grant) = compose_live_claude_permissions(
         turn,
         live,
         posture.writable_roots(),
         Some(level),
-        &stdio_servers_kept_out,
+        &names,
         session_rules,
         path_rules,
     )
@@ -386,9 +391,9 @@ pub(crate) async fn move_claude_permission_level(
                 settings: ClaudeFlagSettings {
                     permissions: Some(permissions.clone()),
                     sandbox: Some(sandbox),
-                    allowed_mcp_servers: if !stdio_servers_kept_out.is_empty() {
+                    allowed_mcp_servers: if stdio_servers_kept_out.is_some() {
                         Some(ClaudeStdioKeepOutSend::KeptOut)
-                    } else if !kept_out_before.is_empty() {
+                    } else if kept_out_before.is_some() {
                         Some(ClaudeStdioKeepOutSend::Lifted)
                     } else {
                         None
@@ -404,7 +409,9 @@ pub(crate) async fn move_claude_permission_level(
         settle_partial_move(live, mode_before, may_have_applied(&error)).await;
         return Err(level_request_failure(error));
     }
-    launch_held.set_stdio_servers_kept_out_in_place(stdio_servers_kept_out);
+    if stdio_servers_kept_out.as_ref() != kept_out_before.as_deref() {
+        live.keep_out_programs(stdio_servers_kept_out);
+    }
     launch_held.record_owed(&permissions, Some(level), &ClaudeRulesChange::LevelMoved);
     if params.is_provider_reported {
         live.verify_permission(params.check.as_ref()).await?;
@@ -431,18 +438,14 @@ fn may_have_applied(error: &ClaudeSessionError) -> bool {
 // relaunch the move then owes. Fails as the read does.
 async fn read_stdio_servers_to_keep_out(
     live: &LiveClaudeSession,
-    mut kept_out: Vec<String>,
-) -> Result<Vec<String>, ClaudePermissionsError> {
+    mut kept_out: ClaudeHeldPrograms,
+) -> Result<ClaudeHeldPrograms, ClaudePermissionsError> {
     let answer = live
         .channel
         .send_control_request(ClaudeControlRequest::McpStatus {})
         .await?;
     let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
-    for name in reply.stdio_server_names() {
-        if !kept_out.iter().any(|kept| kept == name) {
-            kept_out.push(name.to_owned());
-        }
-    }
+    live.record_program_bindings(&reply, &mut kept_out);
     Ok(kept_out)
 }
 

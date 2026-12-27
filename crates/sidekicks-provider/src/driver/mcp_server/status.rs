@@ -28,6 +28,12 @@ pub use sidekicks_policy::tool_call_approval::{McpBindingLifetime, McpToolAnnota
 /// cap a notice applies when it sends the text.
 pub const FAILURE_TEXT_MAX_CODE_POINTS: usize = 4 * ERROR_MESSAGE_MAX_LEN;
 
+/// The same launch refusal for a session row and a direct resource request.
+/// Callers supply a bounded, scrubbed cause.
+pub fn sandbox_start_failure(cause: &str) -> String {
+    format!("Couldn't start in the sandbox · {cause}")
+}
+
 /// What a provider reported about one MCP server for a session: a status it observed, or that it
 /// switched the server off for this conversation or project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
