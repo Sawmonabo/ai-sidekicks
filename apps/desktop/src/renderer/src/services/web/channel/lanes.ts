@@ -13,7 +13,7 @@ import {
   type JsonRpcNotification,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { requestUnsendable } from "#shared/daemon/forwarding.js";
-import { withBytesTaken } from "../../daemon/wire/attachments.js";
+import { withBytesTaken } from "#shared/daemon/attachments.js";
 
 /** The daemon sends responses on zero and one subscription per other lane. */
 export interface Delivery {

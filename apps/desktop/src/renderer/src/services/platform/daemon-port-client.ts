@@ -47,7 +47,7 @@ import type {
   ShellWriteAnswer,
   Unsubscribe,
 } from "#shared/preload-api.js";
-import { withBytesTaken } from "../daemon/wire/attachments.js";
+import { withBytesTaken } from "#shared/daemon/attachments.js";
 
 /** The page's end of a channel to the client helper: a DOM `MessagePort`, with Electron's close. */
 export interface DaemonPort {
@@ -129,6 +129,11 @@ export class DaemonPortClient {
       );
       this.follow(target.selection);
     }
+  }
+
+  /** Only the selection that opened this live port owns the page's staged files. */
+  public get activeSelection(): MachineConnectionSubscribeRequest | undefined {
+    return this.#port ? this.#opening : undefined;
   }
 
   /** Reopen after loss only when a fresh verified device list admits the target. */

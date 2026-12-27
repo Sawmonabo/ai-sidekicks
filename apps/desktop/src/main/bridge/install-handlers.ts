@@ -66,11 +66,17 @@ import { browserAnswers } from "./browser.js";
 import { machineSettingsAnswers, machineSettingsFeed } from "./machine-settings.js";
 import { refForDroppedFile, type PastedImages } from "./native/file-intake.js";
 import { readNotificationPermission } from "./native/notification-permission.js";
+import { PageSaves } from "./native/page-save.js";
 import { showOpenDialog } from "./native/open-dialog.js";
 import { pageSafeFailure, pageSafeMessage } from "./page-safe-message.js";
 import { answerServiceCall } from "./service-call.js";
 import { parseWindowDiagnosticReports } from "./window-diagnostics.js";
-import { type ChannelAnswer, windowAnswers, type WindowHandlerContext } from "./window.js";
+import {
+  type ChannelAnswer,
+  isCurrentConsoleFrame,
+  windowAnswers,
+  type WindowHandlerContext,
+} from "./window.js";
 
 /** What main's bridge answers are built over. */
 export interface BridgeHandlerServices {
@@ -89,7 +95,7 @@ export interface BridgeHandlerServices {
     "requestStart" | "endService" | "readBackups" | "requestRestore" | "requestErase"
   >;
   /** Main's side of the client helper, which each page's port is handed to. */
-  readonly helperProcess: Pick<ClientHelperProcess, "adoptWindowPort">;
+  readonly helperProcess: Pick<ClientHelperProcess, "adoptWindowPort" | "readPageSave">;
   readonly daemonLink: Pick<DaemonLink, "client" | "subscribe">;
   readonly updates: Pick<AppUpdates, "state" | "request" | "restart" | "cancelRestart">;
   readonly log: Pick<MainDiagnosticLog, "write">;
@@ -179,12 +185,20 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     if (client !== daemonLink.client) throw new Error(NOT_ANSWERING_MESSAGE);
     return target;
   }
-  function saveDialog(defaultPath: string) {
+  function saveDialog(suggestion: string) {
+    // An artifact, workflow or remote page suggests only a name, never a folder.
+    const defaultPath = suggestion.replace(/[\\/:*?"<>|]/gu, "-").trim();
+    if (!defaultPath || defaultPath === "." || defaultPath === ".." || defaultPath.includes("\0"))
+      throw new TypeError("A save dialog needs a file name.");
     const owner = windowContext.openWindows.windowUsedLast();
     const options: SaveDialogOptions = { defaultPath, properties: ["showOverwriteConfirmation"] };
     return owner === undefined
       ? dialog.showSaveDialog(options)
       : dialog.showSaveDialog(owner, options);
+  }
+  const pageSaves = new PageSaves(helperProcess, operatingSystem, saveDialog);
+  function requireConsole(event: IpcMainInvokeEvent): void {
+    if (!isCurrentConsoleFrame(event, windowContext)) throw new Error("The console closed.");
   }
   const backupReads = new WeakMap<IpcMainInvokeEvent["sender"], Map<string, AbortController>>();
   function backupFolder(event: IpcMainInvokeEvent, ref: unknown): string | undefined {
@@ -327,6 +341,14 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
         event.sender,
         options,
       ),
+    [BRIDGE_CHANNELS.savePageFile]: (event, request) => {
+      requireConsole(event);
+      return pageSaves.save(event, request);
+    },
+    [BRIDGE_CHANNELS.cancelPageSave]: (event, request) => {
+      requireConsole(event);
+      pageSaves.cancel(request);
+    },
     [BRIDGE_CHANNELS.showSaveDialog]: async (event, options): Promise<SaveDialogResult> => {
       if (
         typeof options !== "object" ||
@@ -336,18 +358,8 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       ) {
         throw new TypeError("A save dialog needs a file name.");
       }
-      // Artifact and workflow names may include slashes. Only a name can reach the chooser as a suggestion.
-      const defaultPath = options.suggestedName.replace(/[\\/:*?"<>|]/gu, "-").trim();
-      if (
-        !defaultPath ||
-        defaultPath === "." ||
-        defaultPath === ".." ||
-        defaultPath.includes("\0")
-      ) {
-        throw new TypeError("A save dialog needs a file name.");
-      }
       const purpose = "artifact" in options ? artifactSelection(options.artifact) : "export";
-      const chosen = await saveDialog(defaultPath);
+      const chosen = await saveDialog(options.suggestedName);
       return chosen.canceled
         ? null
         : { ref: filePathRefs.mint(event.sender, purpose, chosen.filePath) };
@@ -441,8 +453,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.copyToClipboard]: (event, request) =>
       clipboardCopies.copyToClipboard(request, event.sender),
     [BRIDGE_CHANNELS.readClipboardText]: (event) => {
-      if (event.senderFrame !== event.sender.mainFrame)
-        throw new Error("Only the console can paste.");
+      requireConsole(event);
       return clipboardCopies.readClipboardText();
     },
     [BRIDGE_CHANNELS.takeClipboardSnapshot]: (event, request) =>

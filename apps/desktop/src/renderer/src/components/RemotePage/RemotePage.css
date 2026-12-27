@@ -25,3 +25,13 @@
   color: var(--meridian-text-muted);
   background: var(--meridian-surface);
 }
+
+.meridian-remote-page__decision {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  overflow-wrap: anywhere;
+  background: var(--meridian-surface-raised);
+}

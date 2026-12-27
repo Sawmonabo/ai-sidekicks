@@ -20,7 +20,7 @@ import {
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
-import { withBytesPlaced } from "../../wire/attachments.js";
+import { withBytesPlaced } from "#shared/daemon/attachments.js";
 
 /** What one frame tells the app. */
 export interface SessionStreamFrameReading {

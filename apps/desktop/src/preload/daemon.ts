@@ -47,6 +47,12 @@ export function createDaemonPreload(
   page: PagePortTarget,
 ): DaemonPreload {
   return {
+    savePageFile: async (save) => {
+      await ipc.invoke(BRIDGE_CHANNELS.savePageFile, save);
+    },
+    cancelPageSave: async (requestId) => {
+      await ipc.invoke(BRIDGE_CHANNELS.cancelPageSave, requestId);
+    },
     openPort: (target) => {
       const channel = new MessageChannel();
       ipc.postMessage(OPEN_DAEMON_PORT_CHANNEL, target === undefined ? null : target.selection, [

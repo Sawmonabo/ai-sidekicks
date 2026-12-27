@@ -31,13 +31,7 @@ export class Targets {
       port.close();
       return;
     }
-    const { account, machineId } = selection;
-    const key = JSON.stringify([
-      account.expectedRelayOrigin,
-      account.expectedUserId,
-      machineId,
-      selection.statementHead,
-    ]);
+    const key = selectionKey(selection);
     let target = this.#targets.get(key);
     if (!target) {
       target = new Target(parent, selection, () => this.#targets.delete(key));
@@ -45,6 +39,11 @@ export class Targets {
       target.serve(windowId, port);
       void target.select(local);
     } else target.serve(windowId, port);
+  }
+
+  /** A save cannot create a replacement target or fall back to a different one. */
+  public selected(selection: MachineConnectionSubscribeRequest): ClientConnection | undefined {
+    return this.#targets.get(selectionKey(selection))?.connection;
   }
 
   public connect(local: ClientHelperDaemonClient): void {
@@ -57,9 +56,22 @@ export class Targets {
   }
 }
 
+function selectionKey({
+  account,
+  machineId,
+  statementHead,
+}: MachineConnectionSubscribeRequest): string {
+  return JSON.stringify([
+    account.expectedRelayOrigin,
+    account.expectedUserId,
+    machineId,
+    statementHead,
+  ]);
+}
+
 class Target {
   readonly #ports = new Map<ClientHelperWindowPort, () => void>();
-  readonly #connection: ClientConnection;
+  public readonly connection: ClientConnection;
   readonly #selection: MachineConnectionSubscribeRequest;
   readonly #release: () => void;
   #closed = false;
@@ -75,13 +87,13 @@ class Target {
     this.#selection = selection;
     this.#release = release;
     this.#status = remoteStatus(selection.machineId, undefined);
-    this.#connection = new ClientConnection(parent, () => {
+    this.connection = new ClientConnection(parent, () => {
       if (this.#status.connection.kind !== "connected")
         void this.#client?.reconnect?.().catch(() => this.#refused());
     });
   }
   public serve(windowId: number, port: ClientHelperWindowPort): void {
-    const close = this.#connection.serveWindow(windowId, port, () => {
+    const close = this.connection.serveWindow(windowId, port, () => {
       this.#ports.delete(port);
       if (!this.#ports.size) this.close();
     });
@@ -93,7 +105,7 @@ class Target {
     if (this.#closed) return;
     this.#closed = true;
     this.#release();
-    this.#connection.close();
+    this.connection.close();
     for (const [port, release] of this.#ports) {
       release();
       port.close();
@@ -151,8 +163,8 @@ class Target {
       state.state === "connecting" ||
       (this.#generation !== undefined && this.#generation !== state.generation)
     ) {
-      this.#connection.close();
-      this.#connection.interrupted();
+      this.connection.close();
+      this.connection.interrupted();
       this.#generation = undefined;
       this.#publish(remoteStatus(machineId, undefined, "unreachable", true));
       if (state.state === "connecting") return;
@@ -164,8 +176,8 @@ class Target {
       return;
     }
     this.#generation = state.generation;
-    this.#connection.connected(client, response);
-    if (response.compatible) this.#connection.resume();
+    this.connection.connected(client, response);
+    if (response.compatible) this.connection.resume();
     this.#publish(remoteStatus(machineId, response.deviceId, status));
   }
 

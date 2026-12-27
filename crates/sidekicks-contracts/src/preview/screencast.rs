@@ -228,6 +228,10 @@ preview_screencast_element! {
         /// A save canceled because staging it would leave the staging folder's volume under the
         /// staging free-space floor; the pane reads that the machine is low on disk space.
         SaveCanceled {
+            /// Present only if the receiving desktop's own staging volume ran low.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with="True")]
+            on_this_computer: Option<True>,
             /// The file's name.
             file_name: PreviewFileName,
         },
@@ -552,4 +556,62 @@ pub struct PreviewScreencastSaveAcknowledgeRequest {
     pub page_id: PreviewPageId,
     /// The save.
     pub save_id: PreviewSaveId,
+}
+
+/// A sign-in has no session manifest. Stage one file for the open chooser alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewScreencastFileStageStartRequest {
+    /// The sign-in page.
+    pub page_id: PreviewPageId,
+    /// The input behind its chooser.
+    pub message_id: PreviewInputMessageId,
+    /// The caller's file name, cleaned before use.
+    pub file_name: BoundedText<1, FILE_PATH_MAX_LEN>,
+    /// The caller's optional description, never evidence about the bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub media_type: Option<NonEmptyText>,
+    /// The amount of space to reserve for the spool.
+    pub declared_size_bytes: SafeInt<0>,
+    /// Repeating the same opening within this chooser returns the same handle.
+    pub client_idempotency_key: crate::wire::id::ClientUuid,
+}
+
+impl crate::method::KeyedRequest for PreviewScreencastFileStageStartRequest {}
+
+/// A temporary id redeemable only by the same caller on the original sign-in chooser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewScreencastFileStageCompleteResponse {
+    /// The file reference to return through the existing chooser answer.
+    pub artifact_id: ArtifactId,
+}
+
+/// The browser device's next read releases one part on its live stream. Another
+/// desktop's service consumes the parts under stream credit instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewScreencastSaveReadRequest {
+    /// Absent for a sign-in.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
+    /// The subscribed page.
+    pub page_id: PreviewPageId,
+    /// The save the stream just offered.
+    pub save_id: PreviewSaveId,
+    /// Exact next byte, starting at zero.
+    pub offset: SafeInt<0>,
 }

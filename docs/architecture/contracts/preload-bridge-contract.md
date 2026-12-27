@@ -119,14 +119,22 @@ interface PlatformBridge {
     // iPhone, whose Save to Files puts it in Files, from a file appended part by part in the app's
     // cache; and in the desktop app the system save dialog, where `parts` is absent because the
     // app's own service keeps them and main writes the chosen file from it (`preview.save.read`);
-    // one save at a time, and at most one 256 KiB part in memory
-    saveFile(save: {
-      saveId: string;
-      fileName: string;
-      folderPath?: string;
-      size: number;
-      parts?: ReadableStream<Uint8Array>;
-    }): Promise<void>;
+    // one save at a time, and at most one 256 KiB part in memory. On desktop the console
+    // passes only the active selection, page, session if present, save id and a cancellation
+    // id to daemon.savePageFile. daemon.cancelPageSave withdraws it by that cancellation id.
+    // Main uses the name and size from the live stream on this document's selected connection.
+    saveFile(
+      save: {
+        pageId: PreviewPageId;
+        sessionId?: SessionId;
+        saveId: PreviewSaveId;
+        fileName: string;
+        folderPath?: string;
+        size: number;
+        parts?: ReadableStream<Uint8Array>;
+      },
+      signal?: AbortSignal,
+    ): Promise<void>;
     // a file or folder shown in the platform's file manager
     revealInFileExplorer(path: FilePathRef): Promise<void>;
     // iPhone app only, absent elsewhere: each change of the phone's network (Wi-Fi joined or left,

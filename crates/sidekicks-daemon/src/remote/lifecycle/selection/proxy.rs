@@ -9,19 +9,25 @@ use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_client::untyped_call::wire_error;
 use sidekicks_contracts::jsonrpc::message::MachineRoute;
 use sidekicks_contracts::machine::registration::MACHINE_METHOD_DESCRIPTORS;
-use sidekicks_contracts::method::{MethodDescriptor, ProcedureType};
+use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
+use sidekicks_contracts::preview::methods::{
+    PreviewScreencastSaveAcknowledge, PreviewScreencastSubscribe,
+};
 use sidekicks_contracts::preview::page_host::PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS;
+use sidekicks_contracts::preview::page_host::PreviewSaveRead;
 use sidekicks_contracts::session::peer::SESSION_PEER_METHOD_DESCRIPTORS;
 use sidekicks_ipc::registry::{
-    DispatchError, EncodedFeed, EncodedValue, HandlerContext, Reply, Request,
+    DispatchError, EncodedFeed, EncodedValue, HandlerContext, Reply, Request, read_params,
 };
 use sidekicks_ipc::stream::feed::SendGate;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use super::{State, View};
+use super::{State, View, saves};
 
 struct Stream {
     remote: Subscription<RawReply>,
+    capture: Option<saves::Capture>,
     stop: CancellationToken,
 }
 
@@ -37,7 +43,7 @@ fn eligible(method: &str) -> bool {
             method,
             "provider.hook.call"
                 | "attention.banner.settle"
-                | "preview.screencast.subscribe"
+                | "preview.screencast.save.read"
                 | "daemon.stop"
                 | "daemon.flush"
                 | "daemon.restart"
@@ -53,14 +59,14 @@ fn eligible(method: &str) -> bool {
 }
 
 pub(super) fn dispatch(
-    view: &View,
+    view: &Arc<View>,
     route: MachineRoute,
     descriptor: &'static MethodDescriptor,
     request: Request,
     context: HandlerContext,
 ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
     let method = descriptor.method;
-    if !eligible(method) {
+    if method != PreviewSaveRead::DESCRIPTOR.method && !eligible(method) {
         return ready(Err(DispatchError::MethodNotFound)).boxed();
     }
     let status = view.client.status.borrow();
@@ -70,6 +76,29 @@ pub(super) fn dispatch(
     if context.cancellation.is_cancelled() || view.stop.is_cancelled() {
         return ready(Err(DispatchError::Canceled)).boxed();
     }
+    let generation = status.generation;
+    if method == PreviewSaveRead::DESCRIPTOR.method {
+        return saves::read(Arc::clone(view), generation, request, context.cancellation).boxed();
+    }
+    let capture = if method == PreviewScreencastSubscribe::DESCRIPTOR.method {
+        match read_params::<PreviewScreencastSubscribe>(
+            request.params.as_deref(),
+            request.attachments.clone(),
+        ) {
+            Ok(page) => Some(saves::Capture::new(view, generation, page)),
+            Err(error) => return ready(Err(error)).boxed(),
+        }
+    } else {
+        None
+    };
+    let released = if method == PreviewScreencastSaveAcknowledge::DESCRIPTOR.method {
+        match saves::acknowledge(view, generation, &request) {
+            Ok(receipt) => Some(receipt),
+            Err(error) => return ready(Err(error)).boxed(),
+        }
+    } else {
+        None
+    };
     let request = RawRequest {
         descriptor,
         params: request.params,
@@ -92,13 +121,17 @@ pub(super) fn dispatch(
                 method,
                 subscription_id: remote.subscription_id(),
                 acknowledgment: encode(ack),
-                feed: Box::new(Stream { remote, stop }),
+                feed: Box::new(Stream {
+                    remote,
+                    stop,
+                    capture,
+                }),
             })
         }
         .boxed();
     }
     let cancel = context.cancellation.child_token();
-    let answer = if route.current_link_only {
+    let answer = if route.current_link_only || released.is_some() {
         Either::Left(rpc.call_raw_current(request, &cancel))
     } else {
         Either::Right(rpc.call_raw(request, &cancel))
@@ -113,6 +146,11 @@ pub(super) fn dispatch(
             }
             result=&mut answer=>result,
         };
+        if result.is_ok()
+            && let Some(receipt) = released
+        {
+            receipt.remove();
+        }
         result
             .map(|reply| Reply::Result(encode(reply)))
             .map_err(|error| failure(&error))
@@ -126,27 +164,42 @@ impl EncodedFeed for Stream {
         gate: &'a dyn SendGate,
     ) -> BoxFuture<'a, Result<Option<EncodedValue>, DispatchError>> {
         async move {
+            let step = async {
+                loop {
+                    if gate.ready().await.is_err() {
+                        return Ok(None);
+                    }
+                    let Some(reply) = self.remote.next().await else {
+                        return Ok(None);
+                    };
+                    let reply = reply.map_err(|error| failure(&error))?;
+                    if let Some(capture) = self.capture.as_mut() {
+                        if let Some(item) = capture.consume(reply).await? {
+                            return Ok(Some(item));
+                        }
+                    } else {
+                        return Ok(Some(encode(reply)));
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 ()=self.stop.cancelled()=>Ok(None),
-                reply=async {
-                    gate.ready().await.ok()?;
-                    self.remote.next().await
-                }=> reply.transpose().map(|item| item.map(encode)).map_err(|error|failure(&error)),
+                reply=step=>reply,
             }
         }
         .boxed()
     }
 }
 
-fn encode(reply: RawReply) -> EncodedValue {
+pub(super) fn encode(reply: RawReply) -> EncodedValue {
     EncodedValue {
         json: reply.json.get().as_bytes().to_vec(),
         attachments: reply.attachments,
     }
 }
 
-fn failure(error: &ClientError) -> DispatchError {
+pub(super) fn failure(error: &ClientError) -> DispatchError {
     match error {
         ClientError::Canceled => DispatchError::Canceled,
         ClientError::Remote(_) | ClientError::Unavailable { .. } => {

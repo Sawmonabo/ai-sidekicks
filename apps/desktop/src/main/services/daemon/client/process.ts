@@ -30,9 +30,13 @@ import {
 } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE, type WhileSignedOut } from "#shared/daemon/status-topic.js";
 
+import type { PreviewSaveReadResponse } from "@ai-sidekicks/contracts/preview/page-host";
+import { withBytesPlaced } from "#shared/daemon/attachments.js";
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 
 import type {
+  PageSaveRead,
+  PageSaveOffer,
   DesktopHostReply,
   PageHostAsk,
   PageHostAnswer,
@@ -464,6 +468,26 @@ export class ClientHelperProcess implements MainDaemonClient {
     params: unknown,
     signal?: AbortSignal,
   ): Promise<MainMethodTypes[Method]["result"]> {
+    return this.#request(
+      (callId) => ({ kind: "call", callId, method, params, attachments: [] }),
+      signal,
+    ) as Promise<MainMethodTypes[Method]["result"]>;
+  }
+
+  /** Parent-only read. A document may request a save but can never receive a part. */
+  public readPageSave(
+    read: PageSaveRead,
+    signal: AbortSignal,
+  ): Promise<PageSaveOffer | PreviewSaveReadResponse> {
+    return this.#request((callId) => ({ kind: "page.save", callId, read }), signal) as Promise<
+      PageSaveOffer | PreviewSaveReadResponse
+    >;
+  }
+
+  #request(
+    message: (callId: number) => MainToClientHelperMessage,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     const helper = this.#helper;
     if (helper === undefined) {
       return Promise.reject(new Error(NOT_ANSWERING_MESSAGE));
@@ -479,10 +503,10 @@ export class ClientHelperProcess implements MainDaemonClient {
     signal?.throwIfAborted();
     signal?.addEventListener("abort", cancel, { once: true });
     this.#calls.set(callId, { settle: answered.resolve });
-    helper.postMessage({ kind: "call", callId, method, params, attachments: [] });
+    helper.postMessage(message(callId));
     return answered.promise.then((answer) => {
       signal?.removeEventListener("abort", cancel);
-      return valueOf(answer) as MainMethodTypes[Method]["result"];
+      return valueOf(answer);
     });
   }
 
@@ -790,7 +814,7 @@ function valueOf(answer: ClientHelperAnswer | undefined): unknown {
     case "call.refused":
       throw new DaemonRefusal(answer.refusal);
     case "call.served":
-      return JSON.parse(answer.json) as unknown;
+      return withBytesPlaced(JSON.parse(answer.json), answer.attachments);
     case "call.unsendable":
       throw new Error(REQUEST_UNSENDABLE_MESSAGE);
     default:

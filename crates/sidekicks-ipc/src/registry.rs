@@ -247,7 +247,7 @@ type Call = Box<
 /// One registered method: its table entry and its call.
 struct RegisteredMethod {
     descriptor: &'static MethodDescriptor,
-    call: Call,
+    call: Option<Call>,
 }
 
 /// Selected calls use the same descriptors and gates as ordinary local calls.
@@ -424,7 +424,7 @@ impl MethodRegistryBuilder {
                     .boxed()
             },
         );
-        self.insert(const { &M::DESCRIPTOR }, call)
+        self.insert(const { &M::DESCRIPTOR }, Some(call))
     }
 
     /// Registers a query or a mutation whose calls on one connection must be admitted in the order
@@ -467,7 +467,7 @@ impl MethodRegistryBuilder {
                 }
             },
         );
-        self.insert(const { &M::DESCRIPTOR }, call)
+        self.insert(const { &M::DESCRIPTOR }, Some(call))
     }
 
     /// Registers a subscribe call's `handler`, which gets the subscription's id the registry mints
@@ -512,7 +512,13 @@ impl MethodRegistryBuilder {
                 .boxed()
             },
         );
-        self.insert(const { &M::DESCRIPTOR }, call)
+        self.insert(const { &M::DESCRIPTOR }, Some(call))
+    }
+
+    /// Make a method available only to an authenticated selection. An ordinary
+    /// request has no handler, even when it arrives on a forwarded connection.
+    pub fn register_selected<M: Method>(&mut self) -> Result<(), RegistrationError> {
+        self.insert(const { &M::DESCRIPTOR }, None)
     }
 
     /// Set the dispatcher for requests addressed to a local machine selection.
@@ -531,7 +537,7 @@ impl MethodRegistryBuilder {
     fn insert(
         &mut self,
         descriptor: &'static MethodDescriptor,
-        call: Call,
+        call: Option<Call>,
     ) -> Result<(), RegistrationError> {
         let method = descriptor.method;
         match self.methods.entry(method) {
@@ -601,8 +607,10 @@ impl Dispatch for MethodRegistry {
                 }
                 futures::future::ready(Err(DispatchError::MethodNotFound)).boxed()
             }
-            Some(registered) => (registered.call)(request.params, request.attachments, context),
-            None => futures::future::ready(Err(DispatchError::MethodNotFound)).boxed(),
+            Some(RegisteredMethod {
+                call: Some(call), ..
+            }) => call(request.params, request.attachments, context),
+            Some(_) | None => futures::future::ready(Err(DispatchError::MethodNotFound)).boxed(),
         }
     }
 }
@@ -689,7 +697,7 @@ where
 
 /// A call's params read once against their contract; absent params read as the JSON `null`, which
 /// every params schema refuses.
-fn read_params<M>(
+pub fn read_params<M>(
     params: Option<&RawValue>,
     attachments: Vec<Bytes>,
 ) -> Result<M::Params, DispatchError>
@@ -703,7 +711,7 @@ where
 
 /// `value` held to its rules, then written for the wire; a broken rule is `ResultInvalid` with
 /// the JSON it would have been written as, and a failed write is `Internal`.
-fn encode_checked<T>(value: &T) -> Result<EncodedValue, DispatchError>
+pub fn encode_checked<T>(value: &T) -> Result<EncodedValue, DispatchError>
 where
     T: Serialize + garde::Validate<Context = ()>,
 {

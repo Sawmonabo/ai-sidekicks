@@ -77,6 +77,29 @@ export function openTarget(
       copyToClipboardUnlessChanged: native.copyToClipboardUnlessChanged,
       addClipboardFormatting: native.addClipboardFormatting,
       listEditors: () => remoteEditors(call),
+      saveFile: async ({ pageId, sessionId, saveId }, signal) => {
+        const selection = client.activeSelection;
+        if (!selection) throw new Error("The page is no longer connected.");
+        const stop = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+        stop.throwIfAborted();
+        const requestId = crypto.randomUUID();
+        const cancel = (): void => {
+          void preload.daemon.cancelPageSave(requestId).catch(() => undefined);
+        };
+        stop.addEventListener("abort", cancel, { once: true });
+        try {
+          await preload.daemon.savePageFile({
+            requestId,
+            selection,
+            pageId,
+            saveId,
+            ...(sessionId === undefined ? {} : { sessionId }),
+          });
+          stop.throwIfAborted();
+        } finally {
+          stop.removeEventListener("abort", cancel);
+        }
+      },
     },
     daemon: {
       call: client.call.bind(client),

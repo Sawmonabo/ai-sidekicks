@@ -1,6 +1,10 @@
 //! The `preview.*` page, dev-server, marks and live-picture methods the daemon answers. Its other
 //! `preview.*` methods are the page host's link (`page_host`) and the shared ports (`port`).
 
+use crate::artifacts::ingest::{
+    ArtifactIngestCompleteRequest, ArtifactIngestStartResponse, ArtifactIngestWriteRequest,
+    ArtifactIngestWriteResponse,
+};
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -27,10 +31,11 @@ use crate::preview::screencast::{
     PreviewKeyAction, PreviewMenuEdit, PreviewMenuEditResponse, PreviewMouseAction,
     PreviewMouseButton, PreviewScreencastAcknowledgeRequest, PreviewScreencastAcknowledgmentToken,
     PreviewScreencastEditRequest, PreviewScreencastElement, PreviewScreencastFileChooseRequest,
-    PreviewScreencastFileChooseResponse, PreviewScreencastFrameMetadata,
+    PreviewScreencastFileChooseResponse, PreviewScreencastFileStageCompleteResponse,
+    PreviewScreencastFileStageStartRequest, PreviewScreencastFrameMetadata,
     PreviewScreencastInputSendRequest, PreviewScreencastInputSendResponse,
-    PreviewScreencastSaveAcknowledgeRequest, PreviewScreencastSubscribeRequest, PreviewTouchAction,
-    PreviewTouchPoint,
+    PreviewScreencastSaveAcknowledgeRequest, PreviewScreencastSaveReadRequest,
+    PreviewScreencastSubscribeRequest, PreviewTouchAction, PreviewTouchPoint,
 };
 use crate::preview::staging::PreviewSaveId;
 use crate::preview::{marks, page, screencast, staging};
@@ -139,6 +144,34 @@ methods! {
             params: PreviewScreencastEditRequest,
             result: PreviewMenuEditResponse,
             refusals: [SessionNotFound, PreviewPageNotFound, PreviewEditRefused],
+        },
+        /// Opens a sign-in's temporary upload on its own chooser.
+        PreviewScreencastFileStageStart = mutation "preview.screencast.file.stage.start" {
+            mutating: true,
+            params: PreviewScreencastFileStageStartRequest,
+            result: ArtifactIngestStartResponse,
+            refusals: [PreviewPageNotFound,PreviewFilePathRefused,ArtifactIdempotencyConflict,ArtifactTooLarge,ArtifactIngestCapacityExhausted],
+        },
+        /// Spools one numbered chunk for the same device.
+        PreviewScreencastFileStageWrite = mutation "preview.screencast.file.stage.write" {
+            mutating: true,
+            params: ArtifactIngestWriteRequest,
+            result: ArtifactIngestWriteResponse,
+            refusals: [ArtifactIngestStreamInvalid,ArtifactTooLarge],
+        },
+        /// Returns a temporary reference, never a path.
+        PreviewScreencastFileStageComplete = mutation "preview.screencast.file.stage.complete" {
+            mutating: true,
+            params: ArtifactIngestCompleteRequest,
+            result: PreviewScreencastFileStageCompleteResponse,
+            refusals: [ArtifactIngestStreamInvalid],
+        },
+        /// Grants the browser's stream credit for exactly the next part.
+        PreviewScreencastSaveRead = mutation "preview.screencast.save.read" {
+            mutating: true,
+            params: PreviewScreencastSaveReadRequest,
+            result: EmptyPayload,
+            refusals: [SessionNotFound,PreviewPageNotFound,PreviewFilePathRefused],
         },
         /// Answers a file chooser or a picker a device's input opened.
         PreviewScreencastFileChoose = mutation "preview.screencast.file.choose" {
@@ -258,6 +291,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewMenuEdit>(),
         Definition::read::<PreviewScreencastEditRequest>(),
         Definition::read::<PreviewMenuEditResponse>(),
+        Definition::read::<PreviewScreencastFileStageStartRequest>(),
+        Definition::read::<PreviewScreencastFileStageCompleteResponse>(),
+        Definition::read::<PreviewScreencastSaveReadRequest>(),
         Definition::read::<PreviewChosenFile>(),
         Definition::read::<PreviewScreencastFileChooseRequest>(),
         Definition::read::<PreviewScreencastFileChooseResponse>(),

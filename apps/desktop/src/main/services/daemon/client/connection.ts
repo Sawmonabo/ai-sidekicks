@@ -1,4 +1,13 @@
 // Each destination owns a single link, including shell flow control and request lifetimes.
+import { randomUUID } from "node:crypto";
+import type {
+  PreviewScreencastElement,
+  PreviewScreencastSubscribeRequest,
+} from "@ai-sidekicks/contracts/preview/methods";
+import {
+  PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS,
+  type PreviewSaveReadRequest,
+} from "@ai-sidekicks/contracts/preview/page-host";
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
@@ -18,7 +27,7 @@ import { pageSafeMessage } from "#main/bridge/page-safe-message.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { canAbandonDaemonCall } from "#shared/daemon/method-bindings.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
-import { TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
+import { PREVIEW_SCREENCAST_STREAM, TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
 import { describeFailure } from "#shared/failure-message.js";
 
 import type {
@@ -30,7 +39,11 @@ import type { FilePathRef } from "#shared/preload-api.js";
 
 import type { ClientHelperDaemonClient } from "./addon.js";
 import type { ClientHelperParentPort, ClientHelperWindowPort } from "./helper.js";
-import type { ClientHelperToMainMessage, MainToClientHelperMessage } from "./messages.js";
+import type {
+  ClientHelperToMainMessage,
+  MainToClientHelperMessage,
+  PageSaveOffer,
+} from "./messages.js";
 import { Channel, type HeldCall, HeldStream } from "./channel.js";
 import { ConnectionShells, type FlowTelling } from "./connection-shells.js";
 import { requestRefusal } from "./method-allowlist.js";
@@ -60,6 +73,17 @@ const CLOSED_LINK: LinkOutcome = Object.freeze({ isClosed: true as const });
 /** A file-path answer from main, by the kind the helper waits for. */
 type FilePathAnswer = Extract<MainToClientHelperMessage, { readonly kind: `filePaths.${string}` }>;
 
+interface PageOwner {
+  readonly link: LinkOutcome;
+  readonly windowId: number;
+  readonly page: PreviewScreencastSubscribeRequest;
+  offer?: {
+    saveId: PreviewSaveReadRequest["saveId"];
+    metadata: PageSaveOffer;
+    claimed: boolean;
+  };
+}
+
 /** One client backed by the local service or a single linked computer. */
 export class ClientConnection {
   readonly #parentPort: ClientHelperParentPort;
@@ -67,6 +91,7 @@ export class ClientConnection {
   /** The connect requests wait on while none has settled since main last asked for one. */
   readonly #pendingLink = new Set<(outcome: LinkOutcome) => void>();
   #linkOutcome: LinkOutcome | undefined;
+  readonly #pages = new Map<HeldStream, PageOwner>();
   #deviceId: ConnectionInitializeResponse["deviceId"] | undefined;
   readonly #asks = new Map<number, (answer: FilePathAnswer | undefined) => void>();
   #nextAskId = 0;
@@ -114,6 +139,7 @@ export class ClientConnection {
     this.#settleLink({ error });
   }
   public close(): void {
+    this.#pages.clear();
     this.#settleLink(CLOSED_LINK);
     for (const settle of this.#asks.values()) settle(undefined);
     this.#asks.clear();
@@ -231,6 +257,63 @@ export class ClientConnection {
         this.receive(channel, request);
         return undefined;
     }
+  }
+
+  /** A parent request can read only a save actually delivered on this document's
+   * live page. Neither a new subscription nor a reconnect inherits the offer. */
+  public readPageSave(
+    main: Channel,
+    { callId, read }: Extract<MainToClientHelperMessage, { kind: "page.save" }>,
+  ): void {
+    const { windowId, source, offset, offerId } = read;
+    const fail = (): void =>
+      main.post({ kind: "call.failed", callId, message: "The page save is no longer available." });
+    for (const [stream, owner] of this.#pages) {
+      const { offer, link, page } = owner;
+      if (
+        !offer ||
+        link !== this.#linkOutcome ||
+        owner.windowId !== windowId ||
+        page.pageId !== source.pageId ||
+        page.sessionId !== source.sessionId ||
+        offer.saveId !== source.saveId ||
+        (offerId !== undefined && offer.metadata.offerId !== offerId)
+      )
+        continue;
+      if (offset === undefined) {
+        if (!offerId && offer.claimed) break;
+        offer.claimed = true;
+        main.post({
+          kind: "call.served",
+          callId,
+          json: JSON.stringify(offer.metadata),
+          attachments: [],
+        });
+        return;
+      }
+      if (!offerId || offset > offer.metadata.size) break;
+      const params: PreviewSaveReadRequest = { saveId: offer.saveId, offset };
+      const { method, mutating } = PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS["preview.save.read"];
+      const held: HeldCall = { method, canAbandon: !mutating, lifetime: new AbortController() };
+      main.calls.set(callId, held);
+      const cancel = (): void => {
+        if (main.calls.get(callId) !== held) return;
+        main.cancelCall(callId);
+        fail();
+      };
+      const signal = stream.lifetime.signal;
+      signal.addEventListener("abort", cancel, { once: true });
+      void this.#callOverLink(
+        main,
+        { kind: "call", callId, method, params, attachments: [] },
+        held,
+        link,
+        params,
+        undefined,
+      ).finally(() => signal.removeEventListener("abort", cancel));
+      return;
+    }
+    fail();
   }
 
   public receive(channel: Channel, request: ClientHelperRequest): void {
@@ -522,6 +605,16 @@ export class ClientConnection {
       }
       held.addon = { client: link.client, streamId: opened.streamId };
       held.acknowledge(opened.acknowledgment.json);
+      if (method === PREVIEW_SCREENCAST_STREAM && this.#retry && channel.windowId !== undefined) {
+        this.#pages.set(held, {
+          link,
+          windowId: channel.windowId,
+          page: request.params as PreviewScreencastSubscribeRequest,
+        });
+        held.lifetime.signal.addEventListener("abort", () => this.#pages.delete(held), {
+          once: true,
+        });
+      }
       if (method === TERMINAL_OUTPUT_STREAM) {
         // The addon opened the stream on params its contract admits, which name the shell.
         const shell = request.params as FollowedShell;
@@ -639,6 +732,17 @@ export class ClientConnection {
       return;
     }
     if (event.value !== undefined) {
+      const owner = this.#pages.get(held);
+      if (owner && event.value.attachments.length === 0) {
+        const save = JSON.parse(event.value.json) as PreviewScreencastElement;
+        if (save.kind === "save" && owner.page.pageId === save.pageId) {
+          owner.offer = {
+            saveId: save.saveId,
+            claimed: false,
+            metadata: { offerId: randomUUID(), fileName: save.fileName, size: save.size },
+          };
+        }
+      }
       channel.post({
         kind: "stream.value",
         streamId,

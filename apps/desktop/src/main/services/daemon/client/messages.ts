@@ -22,7 +22,7 @@ import type { PreviewPageHostMethodTypes } from "@ai-sidekicks/contracts/preview
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
-import type { FilePathRef } from "#shared/preload-api.js";
+import type { DesktopPageSave, FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
 
 /** Desktop admission is settled on every socket before the native client can replay calls. */
@@ -176,11 +176,27 @@ export type PageHostAnswer = { readonly kind: "page.answered"; readonly askId: n
   | { readonly error: JsonRpcError }
 );
 
+/** The helper binds one system save dialog to the exact save offered to this document. */
+export interface PageSaveOffer {
+  readonly offerId: string;
+  readonly fileName: string;
+  readonly size: number;
+}
+
+/** No offset asks for the original offer, checked again just before committing. */
+export interface PageSaveRead {
+  readonly windowId: number;
+  readonly source: DesktopPageSave;
+  readonly offerId?: string;
+  readonly offset?: number;
+}
+
 /**
  * What main sends the helper: its own requests, the one connect, the service asks, a window's port
  * (carried in the message's `ports`), and its answers to the helper's file-path asks.
  */
 export type MainToClientHelperMessage =
+  | { readonly kind: "page.save"; readonly callId: number; readonly read: PageSaveRead }
   | PageHostAnswer
   | (ClientHelperRequest & { readonly restartIdentity?: ProcessIdentity })
   | ClientHelperServiceAsk

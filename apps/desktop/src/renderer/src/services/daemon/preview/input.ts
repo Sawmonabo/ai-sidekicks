@@ -4,11 +4,14 @@ import {
   type PreviewInputMessageId,
   type PreviewMenuEdit,
   type PreviewScreencastSubscribeRequest,
+  type PreviewScreencastElement,
 } from "@ai-sidekicks/contracts/preview/methods";
 import type { PageInput, PageMenu, PageSurface } from "#renderer/components/RemotePage/source.js";
 import { copyReadyContent } from "../../platform/clipboard/late-copy.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon } from "../reply.js";
+import { pageFiles } from "./files.js";
+import type { PageChooser } from "../../web/files/choose.js";
 
 /** Queue only while the current page is connected. Old inputs never cross a reconnect. */
 export function pageInput(
@@ -18,11 +21,12 @@ export function pageInput(
   live: () => boolean,
   signal: AbortSignal,
   disconnect: () => void,
-): PageInput & { menu(report: PageMenu): void } {
+): PageInput & { receive(report: Exclude<PreviewScreencastElement, { kind: "frame" }>): void } {
+  const files = pageFiles(bridge, page, surface, live, signal);
   const pending: PreviewDeviceInput[] = [];
   const confirmed = new Set<PreviewInputMessageId>();
   let sending = false;
-  let early: PageMenu | undefined;
+  let early: PageMenu | PageChooser | undefined;
   let received: PageMenu | undefined;
   let displayed: PageMenu | undefined;
   let keyboardMenu = false;
@@ -35,6 +39,13 @@ export function pageInput(
       surface.menu(displayed);
     }
   };
+  const deliver = (report: PageMenu | PageChooser): void => {
+    if (report.kind === "fileChooser") files.choose(report);
+    else {
+      received = report;
+      display();
+    }
+  };
   const window = surface.canvas.ownerDocument.defaultView!;
   const send: PageInput["send"] = (input) => {
     if (!live() || displayed) return;
@@ -45,8 +56,10 @@ export function pageInput(
       (input.kind === "mouse" && input.type === "press") ||
       (input.kind === "touch" && input.type === "start") ||
       (input.kind === "key" && input.type === "down")
-    )
+    ) {
       focusRevision++;
+      surface.report(undefined);
+    }
     if (received && input.kind === "mouse" && input.type === "move") return;
     const last = pending.at(-1);
     // A slow connection needs the latest position, not one stale point per pixel.
@@ -93,7 +106,7 @@ export function pageInput(
         surface.report(reply.refusal.detail);
       } else {
         const { messageId } = reply.value;
-        if (early?.messageId === messageId) received = early;
+        if (early?.messageId === messageId) deliver(early);
         else {
           confirmed.add(messageId);
           if (confirmed.size > MAX_PENDING_INPUTS)
@@ -124,6 +137,11 @@ export function pageInput(
     const failed = (): void => {
       if (live()) surface.report("Couldn't paste");
     };
+    // The displayed window can differ from the preload document.
+    if (!window.navigator.userActivation.isActive) {
+      failed();
+      return;
+    }
     const revision = focusRevision;
     const copies = bridge.pendingClipboardCopies;
     const read = copies.isPending
@@ -148,11 +166,10 @@ export function pageInput(
   }
   return {
     send,
-    menu(report) {
-      if (confirmed.delete(report.messageId)) {
-        received = report;
-        display();
-      } else if (sending) early = report;
+    receive(report) {
+      if (report.kind !== "menu" && report.kind !== "fileChooser") files.receive(report);
+      else if (confirmed.delete(report.messageId)) deliver(report);
+      else if (sending) early = report;
     },
     dismiss(menu) {
       if (menu === displayed) displayed = undefined;

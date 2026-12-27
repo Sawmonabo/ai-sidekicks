@@ -12,7 +12,7 @@ import { PREVIEW_SCREENCAST_STREAM } from "#shared/daemon/streams.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { callDaemon } from "../../reply.js";
-import { withBytesPlaced } from "../../wire/attachments.js";
+import { withBytesPlaced } from "#shared/daemon/attachments.js";
 import { pageInput } from "../input.js";
 
 /** The session pane and the separate site login both watch exactly one remote page. */
@@ -111,7 +111,7 @@ export function useRemotePage(
             const receive = (element: PreviewScreencastElement): void => {
               if (!live() || element.pageId !== pageId) return;
               if (element.kind === "frame") void frame(element).catch(disconnect);
-              else if (element.kind === "menu") input.menu(element);
+              else input.receive(element);
             };
             const bounds = canvas.parentElement!.getBoundingClientRect();
             const pixels = (size: number): number =>

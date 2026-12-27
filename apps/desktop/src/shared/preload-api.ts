@@ -31,6 +31,7 @@ import type {
   DaemonDataEraseResponse,
   DaemonDataExportStartResponse,
 } from "@ai-sidekicks/contracts/daemon/data";
+import type { PreviewScreencastSaveAcknowledgeRequest } from "@ai-sidekicks/contracts/preview/methods";
 import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type { EditorEntry } from "@ai-sidekicks/contracts/machine/editor";
 import type {
@@ -517,11 +518,19 @@ export interface UnsentShellWrite {
   };
 }
 
+/** The selected desktop saves from a held page. Neither a path nor file bytes cross this interface. */
+export interface DesktopPageSave extends PreviewScreencastSaveAcknowledgeRequest {
+  readonly requestId: string;
+  readonly selection: MachineConnectionSubscribeRequest;
+}
+
 /**
  * The preload's daemon members, from which the page builds its `DaemonWire`: the port to the
  * client helper, main's status topic and the supervisor's controls.
  */
 export interface DaemonPreload extends ServiceControls {
+  savePageFile(save: DesktopPageSave): Promise<void>;
+  cancelPageSave(requestId: string): Promise<void>;
   /** The page may release a listing by its request id when it stops browsing. */
   readBackups(requestId: string, folder?: FilePathRef): Promise<OfflineBackupListing>;
   cancelBackupRead(requestId: string): Promise<void>;
@@ -784,6 +793,8 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       onChord: () => stubThrow("browser.onChord"),
     },
     daemon: {
+      savePageFile: () => stubThrow("daemon.savePageFile"),
+      cancelPageSave: () => stubThrow("daemon.cancelPageSave"),
       openPort: () => stubThrow("daemon.openPort"),
       subscribeStatus: () => stubThrow("daemon.subscribeStatus"),
       requestStart: () => stubThrow("daemon.requestStart"),

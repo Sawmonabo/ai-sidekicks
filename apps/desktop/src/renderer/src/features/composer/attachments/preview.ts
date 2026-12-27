@@ -5,7 +5,7 @@ import type {
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
-import { withBytesPlaced } from "#renderer/services/daemon/wire/attachments.js";
+import { withBytesPlaced } from "#shared/daemon/attachments.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { SESSION_ATTACHMENT_PREVIEW_STREAM } from "#shared/daemon/streams.js";
 import type { FilePathRef } from "#shared/preload-api.js";

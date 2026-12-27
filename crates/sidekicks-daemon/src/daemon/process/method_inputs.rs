@@ -28,7 +28,6 @@ use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
 use self::worktree::{WorktreeServiceStart, WorktreeServices, build_worktree_services};
 use super::provider_accounts::{ProviderAccountPlaneStart, build_provider_account_plane};
-use crate::agent_tools::session::remote;
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::machine_settings::methods::{
@@ -74,7 +73,7 @@ use crate::observability::diagnostic_buckets::recorders::{
 };
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::workflow::prepare_workflows;
-use crate::remote::lifecycle::{self, RemoteControl};
+use crate::remote::lifecycle::{RemoteControl, RemoteStart};
 
 mod agent_switches;
 mod attention;
@@ -299,10 +298,12 @@ pub(crate) async fn register_method_inputs(
         mcp_first_observations: mcp.first_observations,
         stop: work_stop.clone(),
     })?;
+    let staging = browser.staging().clone();
+    let remote = RemoteStart::new(&settings, &scheduler, ports, &attention, staging);
     let hosted = crate::hosted_account::HostedSignIn::start(
         crate::hosted_account::HostedSignInStart {
             appender: Arc::clone(&session.appender),
-            remote_cleanup: lifecycle::cleanup(Arc::clone(&settings), Arc::clone(&ports)),
+            remote_cleanup: remote.cleanup(),
             writer: Arc::clone(&writer),
             machines: Arc::clone(&session.approvals.machines),
             identity: Arc::clone(&machine_identity),
@@ -314,7 +315,6 @@ pub(crate) async fn register_method_inputs(
         },
         sidekicks_store::machine::hosted_account::read_hosted_account(&reads).await?,
     )?;
-    let control = RemoteControl::new(builder, &hosted, &settings, &scheduler, ports, &attention)?;
     let session_messages = crate::orchestration::session_messages::SessionMessageService::new(
         Arc::clone(&session_directory),
         artifacts,
@@ -324,7 +324,7 @@ pub(crate) async fn register_method_inputs(
         work_stop.clone(),
         &session,
     );
-    remote::register(builder, &session_messages, &hosted, &control)?;
+    let control = RemoteControl::new(builder, &hosted, remote, &session_messages)?;
     let mcp_client = Arc::new(McpClient::new(
         Arc::clone(&providers.ports.questions),
         version.clone(),

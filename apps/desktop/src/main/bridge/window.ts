@@ -89,6 +89,20 @@ const minimumSizeRequestSchema = z.strictObject({
   size: windowSizeSchema,
 });
 
+function requireConsoleDocument(event: IpcMainInvokeEvent, context: WindowHandlerContext): void {
+  if (!context.openWindows.isConsoleDocument(event.sender))
+    throw new Error("Only the console document asks about a window.");
+}
+
+/** Navigation can replace the subscribed frame while keeping the same WebContents. */
+export function isCurrentConsoleFrame(
+  event: IpcMainInvokeEvent,
+  context: WindowHandlerContext,
+): boolean {
+  requireConsoleDocument(event, context);
+  return Boolean(event.senderFrame) && event.senderFrame === event.sender.mainFrame;
+}
+
 /**
  * The `window` members' answers, by channel, a window brought forward the way `operatingSystem`
  * reveals one. Each throws on a request its schema refuses.
@@ -101,36 +115,26 @@ export function windowAnswers(
   >,
 ): Readonly<Record<WindowChannel, ChannelAnswer>> {
   const floors = new WindowFloors(screen);
-  const requireConsoleDocument = (event: IpcMainInvokeEvent): void => {
-    if (!context.openWindows.isConsoleDocument(event.sender)) {
-      throw new Error("Only the console document asks about a window.");
-    }
-  };
-  // A navigation can replace the subscribed frame while keeping the same WebContents.
-  const isCurrentConsoleFrame = (event: IpcMainInvokeEvent): boolean => {
-    requireConsoleDocument(event);
-    return Boolean(event.senderFrame) && event.senderFrame === event.sender.mainFrame;
-  };
   return {
     [BRIDGE_CHANNELS.setAppearance]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       const { choice, grounds } = appearanceRequestSchema.parse(request);
       return context.appearance.choose(choice, grounds);
     },
     [BRIDGE_CHANNELS.readAppearance]: (event): PaintedAppearance => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       return context.appearance.painted;
     },
     [BRIDGE_CHANNELS.readNavigationRequest]: (event): NavigationRequest | null => {
-      if (!isCurrentConsoleFrame(event)) return null;
+      if (!isCurrentConsoleFrame(event, context)) return null;
       return context.openWindows.readNavigationRequest();
     },
     [BRIDGE_CHANNELS.setWindowActionsReady]: (event, request) => {
-      if (!isCurrentConsoleFrame(event)) return;
+      if (!isCurrentConsoleFrame(event, context)) return;
       context.openWindows.windowActions.setReady(z.enum(WindowActionSignal).parse(request));
     },
     [BRIDGE_CHANNELS.setMinimumSize]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       const { windowId, size } = minimumSizeRequestSchema.parse(request);
       const baseWindow = context.openWindows.windowWithId(windowId);
       // A window that closed while the ask crossed has no floor to hold.
@@ -140,7 +144,7 @@ export function windowAnswers(
       floors.hold(baseWindow, size);
     },
     [BRIDGE_CHANNELS.trackViewDrag]: async (event, request) => {
-      if (!isCurrentConsoleFrame(event)) throw new Error("The drag source closed.");
+      if (!isCurrentConsoleFrame(event, context)) throw new Error("The drag source closed.");
       if (operatingSystem.usesNativeViewDrag) throw new Error("The compositor handles view drags.");
       const { candidates, moving, release, gripX, gripY } = dragRequestSchema.parse(request);
       if (moving !== undefined && (!isConsoleWindowId(moving) || !isTornOffWindow(moving))) {
@@ -164,7 +168,7 @@ export function windowAnswers(
         if (hits.size) {
           const current = dragWindowsAt(context.openWindows, ids, x, y);
           if (
-            !isCurrentConsoleFrame(event) ||
+            !isCurrentConsoleFrame(event, context) ||
             hits.size !== current.size ||
             [...hits].some(([key, hit]) => current.get(key)?.window !== hit.window)
           ) {
@@ -189,7 +193,7 @@ export function windowAnswers(
       }
     },
     [BRIDGE_CHANNELS.bringWindowForward]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       const baseWindow = context.openWindows.windowWithId(windowIdSchema.parse(request));
       // A window that closed while the ask crossed has nothing to bring forward; its close reaches
       // the console document on its own.
@@ -198,7 +202,7 @@ export function windowAnswers(
       }
     },
     [BRIDGE_CHANNELS.showApplicationMenu]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       const window = context.openWindows.windowWithId(windowIdSchema.parse(request));
       if (window === undefined) return;
       // A scheme change replaces the menu, so read the installed one at each press.
@@ -208,7 +212,7 @@ export function windowAnswers(
     },
     // The console document holds the bridge, so a paste a page held goes to the window it was in.
     [BRIDGE_CHANNELS.pasteInWindow]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       const windowDocument = context.openWindows.documentOfWindow(windowIdSchema.parse(request));
       // A window that closed while the ask crossed, or whose document a quit destroyed a moment
       // before the window goes, has no field to paste into.
@@ -217,11 +221,11 @@ export function windowAnswers(
       }
     },
     [BRIDGE_CHANNELS.setDefaultSizes]: (event, request) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       context.openWindows.setDefaultSizes(defaultSizesSchema.parse(request));
     },
     [BRIDGE_CHANNELS.endSafeStart]: (event) => {
-      requireConsoleDocument(event);
+      requireConsoleDocument(event, context);
       context.openWindows.endSafeStart();
     },
   };

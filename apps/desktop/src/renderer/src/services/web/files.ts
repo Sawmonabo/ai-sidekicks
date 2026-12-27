@@ -1,7 +1,10 @@
 // A browser owns its selected files and completed downloads for one machine view.
 // Only a session or an authorized page may take a pick. No filesystem path crosses the wire.
 import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
-import { PREVIEW_FILE_PART_MAX_BYTES } from "@ai-sidekicks/contracts/preview/methods";
+import {
+  PREVIEW_FILE_PART_MAX_BYTES,
+  type PreviewScreencastSaveAcknowledgeRequest,
+} from "@ai-sidekicks/contracts/preview/methods";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { readArtifactWindow } from "../artifacts/payload-read.js";
 import { callDaemon } from "../daemon/reply.js";
@@ -28,6 +31,15 @@ export interface WebFiles {
     signal: AbortSignal,
   ): Promise<void>;
   close(): void;
+}
+
+/** Device-side write bound to its exact page, optional session and save. */
+export interface PageSave extends PreviewScreencastSaveAcknowledgeRequest {
+  readonly fileName: string;
+  readonly folderPath?: string;
+  readonly size: number;
+  /** The page streams exactly this save, closing only on its last part and erroring on disconnect. */
+  readonly parts?: ReadableStream<Uint8Array>;
 }
 
 /** Keep storage and object URLs private to the selected host. */
@@ -105,13 +117,4 @@ export function createWebFiles(): WebFiles {
       downloads.close();
     },
   };
-}
-
-interface PageSave {
-  readonly saveId: string;
-  readonly fileName: string;
-  readonly folderPath?: string;
-  readonly size: number;
-  /** The page streams exactly this save, closing only on its last part and erroring on disconnect. */
-  readonly parts?: ReadableStream<Uint8Array>;
 }

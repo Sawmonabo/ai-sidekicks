@@ -63,7 +63,7 @@ beforeEach(async () => {
       requestRestore: vi.fn(),
       requestErase: vi.fn(),
     },
-    helperProcess: { adoptWindowPort },
+    helperProcess: { adoptWindowPort, readPageSave: vi.fn() },
     daemonLink: link,
     updates: {
       state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },

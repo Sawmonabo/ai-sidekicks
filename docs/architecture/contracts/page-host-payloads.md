@@ -20,11 +20,15 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `preview.devServer.subscribe` | `subscription` | `PreviewDevServerSubscribeRequest` → `PreviewDevServer[]` (stream) | The dev servers discovered for the session — each server whose process's working folder is inside the session's project folder, and any this session started through its process tree — with name, framework where known, port. Ticks only while a project session is live or a shared-ports reader follows a non-empty list |
 | `preview.mark.snapshot` | `mutation` | `PreviewPageRequest` → `PreviewMarkSnapshotResponse` | Takes the page snapshot a mark's element comes from, when the pane freezes the picture: one held snapshot per page, whose generation each mark of the send names and which is dropped at send |
 | `preview.mark.send` | `mutation` | `PreviewMarkSendRequest` → `PreviewMarkSendResponse` | The frozen picture and its marks, naming the snapshot they are resolved against, staged as one attachment in the session's composer; it goes to the provider with the ordinary Send. A snapshot the daemon no longer holds is refused with `preview.mark.snapshotNotHeld` |
-| `preview.screencast.subscribe` | `subscription` | `PreviewScreencastSubscribeRequest` → `PreviewScreencastElement` (stream) | The page's live picture for another device: its frames; the page's right-click menu — its point, in frame pixels, the link under the press, whether it landed in a field that takes text, whether the page allows a cut and a copy there, and the selected text, none where it allows no copy, as in a password field, sent when the page leaves a device's menu uncanceled; a file chooser or a File System Access picker a device's press or key opened; a file the page saved for that device, a download its press or key started or a write finished through its picker's handle, as a `save` element followed by its `savePart` parts, one save at a time, a save held while the device had no stream sent whole once it opens Preview on the session again; and `saveCanceled` for a save the machine's low disk canceled. Another device only, live only while that device has the pane open. With no `sessionId` it is the sign-in page's live picture, for a device with no desktop, addressed by the page alone, since that page belongs to no session; the five methods below take no `sessionId` for it either. A page that is neither the named session's nor, with no session, the sign-in page is refused with `preview.page.notFound` here and on those five |
+| `preview.screencast.subscribe` | `subscription` | `PreviewScreencastSubscribeRequest` → `PreviewScreencastElement` (stream) | The page's live picture for another device: its frames; the page's right-click menu — its point, in frame pixels, the link under the press, whether it landed in a field that takes text, whether the page allows a cut and a copy there, and the selected text, none where it allows no copy, as in a password field, sent when the page leaves a device's menu uncanceled; a file chooser or a File System Access picker a device's press or key opened; a file the page saved for that device, a download its press or key started or a write finished through its picker's handle, as a `save` element followed by its `savePart` parts, one save at a time, a save held while the device had no stream sent whole once it opens Preview on the session again; and `saveCanceled` for a save the machine's low disk canceled. Another device only, live only while that device has the pane open. With no `sessionId` it is the sign-in page's live picture, for a device with no desktop, addressed by the page alone, since that page belongs to no session; the session-scoped methods below also omit `sessionId` for that page. A page that is neither the named session's nor, with no session, the sign-in page is refused with `preview.page.notFound` wherever that scope is required |
 | `preview.screencast.acknowledge` | `mutation` | `PreviewScreencastAcknowledgeRequest` → `EmptyPayload` | Acknowledges one frame by its `ackToken`, which the service passes to `Page.screencastFrameAck` |
 | `preview.screencast.input.send` | `mutation` | `PreviewScreencastInputSendRequest` → `PreviewScreencastInputSendResponse` | One press, move, release, wheel, touch or key from the device, answered with the `messageId` the service gives it, which a menu, a file chooser or a download that input raised names |
 | `preview.screencast.edit` | `mutation` | `PreviewScreencastEditRequest` → `PreviewMenuEditResponse` | The device's menu's `Paste` with its text, `Select all`, or `Cut`'s removal, naming the menu's `messageId`; refused with `preview.editRefused`, changing nothing, where the page took other input after the menu opened |
-| `preview.screencast.file.choose` | `mutation` | `PreviewScreencastFileChooseRequest` → `PreviewScreencastFileChooseResponse` | The device's answer to a file chooser or a File System Access picker its press or key opened: the files it picked from its own, each first staged on the machine through the `artifact.ingest.start` / `artifact.ingest.write` / `artifact.ingest.complete` trio and named here by its artifact id, a folder's each with its path inside the folder, which the service sets on the page's input or drops on the page for its picker, or none for a cancel; a malformed path is refused with `preview.filePathRefused` |
+| `preview.screencast.file.stage.start` | `mutation` | `PreviewScreencastFileStageStartRequest` → `ArtifactIngestStartResponse` | Reserve a temporary file only for this device’s open sign-in chooser. Repeating the same opening returns the original handle |
+| `preview.screencast.file.stage.write` | `mutation` | `ArtifactIngestWriteRequest` → `ArtifactIngestWriteResponse` | One chunk under the same limits and numbering as attachment ingest, bound to the same viewer and chooser |
+| `preview.screencast.file.stage.complete` | `mutation` | `ArtifactIngestCompleteRequest` → `PreviewScreencastFileStageCompleteResponse` | Return a temporary file reference redeemable only on that chooser. An empty chooser answer or a disconnect discards remaining staged uploads |
+| `preview.screencast.save.read` | `mutation` | `PreviewScreencastSaveReadRequest` → `EmptyPayload` | A browser grants its stream one `savePart` at the next byte. A receiving desktop takes parts automatically under lane credit |
+| `preview.screencast.file.choose` | `mutation` | `PreviewScreencastFileChooseRequest` → `PreviewScreencastFileChooseResponse` | The device's answer to a file chooser or a File System Access picker its press or key opened: the files it picked from its own, each first staged on the machine through the `artifact.ingest.start` / `artifact.ingest.write` / `artifact.ingest.complete` trio (the `file.stage` trio for sign-in pages) and named here by its artifact id, a folder's each with its path inside the folder, which the service sets on the page's input or drops on the page for its picker, or none for a cancel; a malformed path is refused with `preview.filePathRefused` |
 | `preview.screencast.save.acknowledge` | `mutation` | `PreviewScreencastSaveAcknowledgeRequest` → `EmptyPayload` | The device has written a save's last part where its host keeps it, or thrown a held save away with `Cancel`, so the service deletes its copy and starts that device's next save |
 | `browser.siteData.list` | `query` | `EmptyPayload` → `BrowserSiteDataListResponse` | The sites with saved data, each saying whether it holds an unexpired cookie |
 | `browser.siteData.forget` | `mutation` | `BrowserSiteRequest` → `BrowserSiteDataForgetResponse` | `Forget`: one site's full erase — cookies, storage, cache and service workers — across its registrable domain |
@@ -241,7 +245,7 @@ interface PreviewMarkSendResponse {
 }
 
 // `sessionId` is absent for the sign-in page, which belongs to no session, so a device with no
-// desktop watches it by its page alone; the five screencast methods below take the same optional
+// desktop watches it by its page alone; the other page-scoped screencast methods below take the same optional
 // `sessionId`, absent for that page.
 interface PreviewScreencastSubscribeRequest {
   // Opening pane dimensions in physical pixels, each 1 to PREVIEW_SCREENCAST_MAX_EDGE (4096).
@@ -260,7 +264,7 @@ interface PreviewSignInPageCloseRequest {
 // an unacknowledged stream stalls after a small fixed number of frames in flight, so acknowledgment is
 // part of the contract rather than an optimization. A subscription runs one way, so the
 // acknowledgments, the input, the menu's edits, the answer to a file chooser or a picker and the
-// acknowledgment of a saved file come back as the five methods below it: another device's touches
+// acknowledgment of a saved file come back as the methods below it: another device's touches
 // reach the page as touch events with touch emulation left off, a pinch zooms only the picture on the
 // device, and typed keys reach the page as key input.
 interface PreviewScreencastFrame {
@@ -338,6 +342,7 @@ type PreviewScreencastElement =
       // A save canceled because staging it would leave under 2 GiB free on the staging folder's volume:
       // the pane reads `<fileName> wasn't saved: <machine name> is low on disk space`.
       kind: "saveCanceled";
+      onThisComputer?: true; // set only by the receiving desktop's own service for its staging volume
       pageId: string;
       fileName: string;
     };
@@ -396,7 +401,24 @@ interface PreviewMenuEditResponse {
   applied: true;
 }
 
-// The files come from the device's own picker. Each is staged on the machine first through the
+type PreviewScreencastFileStageStartRequest = Omit<
+  ArtifactIngestStartRequest,
+  "sessionId" | "runId"
+> & {
+  pageId: string;
+  messageId: string;
+};
+interface PreviewScreencastFileStageCompleteResponse {
+  artifactId: ArtifactId;
+}
+interface PreviewScreencastSaveReadRequest {
+  sessionId?: SessionId;
+  pageId: string;
+  saveId: string;
+  offset: number;
+}
+
+// For a session, files from the device’s picker are staged on the machine first through the
 // ArtifactIngest trio, so its bounds and refusals (`artifact.tooLarge`,
 // `artifact.ingest.capacityExhausted`) apply and no request holds a whole file; the staged
 // artifacts are the session's and go with it. The page reads a file's name from its path, so the
@@ -583,6 +605,9 @@ interface PreviewPageDownloadReportResponse {
 // A desktop app reaching another machine: its own service, through which the stream runs, keeps a
 // save's parts in its staging folder instead of passing them to the renderer, and main reads them from
 // `offset` once the system save dialog has a path, so no part crosses the renderer or the window's IPC.
+// This read requires the same local desktop selection, initialized link and live page stream. The
+// service announces the save only after staging the declared size and checking the final marker.
+// A zero-byte save has no incoming part. The last read, including an empty one, sets isLastPart.
 interface PreviewSaveReadRequest {
   saveId: string;
   offset: number;

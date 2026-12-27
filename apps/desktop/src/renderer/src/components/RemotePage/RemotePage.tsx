@@ -7,7 +7,7 @@ import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
-import type { PageInput, PageMenu, RemotePageSource } from "./source.js";
+import type { HeldFile, FilePress, PageInput, PageMenu, RemotePageSource } from "./source.js";
 import { followKeyboard } from "./keyboard.js";
 import { followPointer } from "./pointer.js";
 
@@ -33,7 +33,10 @@ export function RemotePage({
   const picture = useRef<HTMLCanvasElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
   const keys = useLatestRef(claimed);
-  const [report, setReport] = useState<string>();
+  const name = useLatestRef(machine);
+  const [held, hold] = useState<HeldFile>();
+  const [picker, choose] = useState<FilePress>();
+  const [report, setReport] = useState<{ detail: string; retry: boolean }>();
   const [menu, showMenu] = useState<PageMenu>();
   const [input, setInput] = useState<PageInput | null>();
   const [attempt, retry] = useState(0);
@@ -55,7 +58,13 @@ export function RemotePage({
       close = source.watch({
         canvas,
         field,
-        report: setReport,
+        report: (detail, retry = false) =>
+          setReport((current) =>
+            current?.retry && !retry ? current : detail ? { detail, retry } : undefined,
+          ),
+        hold,
+        choose,
+        machine: () => name.current,
         menu: showMenu,
         connected(current) {
           handlers?.abort();
@@ -80,7 +89,7 @@ export function RemotePage({
       handlers?.abort();
       close?.();
     };
-  }, [source, attempt, keys]);
+  }, [source, attempt, keys, name]);
   const at = (): DOMRect => {
     const canvas = picture.current!;
     const bounds = canvas.getBoundingClientRect();
@@ -114,7 +123,9 @@ export function RemotePage({
         autoComplete="off"
         autoCapitalize="off"
       />
-      {input === undefined ? <span className="meridian-remote-page__notice">Loading…</span> : null}
+      {input === undefined && !picker && !held ? (
+        <span className="meridian-remote-page__notice">Loading…</span>
+      ) : null}
       {input === null || report ? (
         <div className="meridian-remote-page__notice">
           {input === null ? (
@@ -129,8 +140,49 @@ export function RemotePage({
               }}
             />
           ) : report ? (
-            <InlineRefusal code="preview-unavailable" detail={report} />
+            <InlineRefusal
+              code="preview-unavailable"
+              detail={report.detail}
+              onTryAgain={report.retry ? () => retry((current) => current + 1) : undefined}
+            />
           ) : null}
+        </div>
+      ) : null}
+      {picker || held ? (
+        <div className="meridian-remote-page__notice meridian-remote-page__decision">
+          {picker ? (
+            <button
+              type="button"
+              className="meridian-action-button"
+              onClick={() => picker.respond(true)}
+            >
+              {picker.mode === "selectFolder"
+                ? "Choose folder"
+                : picker.mode === "selectMultiple"
+                  ? "Choose files"
+                  : "Choose file"}
+            </button>
+          ) : held ? (
+            <>
+              <span>
+                <bdi>{held.name}</bdi> is ready to save
+              </span>
+              <button
+                type="button"
+                className="meridian-action-button"
+                onClick={() => held.respond(true)}
+              >
+                Save
+              </button>
+            </>
+          ) : null}
+          <button
+            type="button"
+            className="meridian-action-button"
+            onClick={() => (picker ?? held)?.respond(false)}
+          >
+            Cancel
+          </button>
         </div>
       ) : null}
       {input && menu ? (

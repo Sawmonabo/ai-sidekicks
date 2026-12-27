@@ -9,6 +9,8 @@ export const BRIDGE_CHANNELS = {
   publishPaneRect: "browser.publishPaneRect",
   actOnPreview: "browser.act",
   closeDaemonSubscription: "daemon.unsubscribe",
+  savePageFile: "daemon.savePageFile",
+  cancelPageSave: "daemon.cancelPageSave",
   requestDaemonStart: "daemon.requestStart",
   requestDaemonStop: "daemon.requestStop",
   requestDaemonRestart: "daemon.requestRestart",
@@ -141,6 +143,8 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "browser.act": [BRIDGE_CHANNELS.actOnPreview],
   "browser.onChord": [],
   "browser.onConditions": [],
+  "daemon.savePageFile": [BRIDGE_CHANNELS.savePageFile],
+  "daemon.cancelPageSave": [BRIDGE_CHANNELS.cancelPageSave],
   "daemon.openPort": [OPEN_DAEMON_PORT_CHANNEL],
   "daemon.subscribeStatus": [
     OPEN_DAEMON_SUBSCRIPTION_CHANNEL,

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_browser::saves::Staging;
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::DeviceListSnapshot;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -15,6 +16,7 @@ use sidekicks_contracts::machine::connection::{
 };
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::preview::page_host::PreviewSaveRead;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -31,11 +33,14 @@ use crate::hosted_account::RemoteGrant;
 use crate::remote::relay::client::{ConnectionStatus, RemoteClient, State};
 
 mod proxy;
+mod saves;
 
 type Key = (TransportId, SubscriptionId);
 type Views = Arc<Mutex<HashMap<Key, Arc<View>>>>;
 
 struct View {
+    staging: Staging,
+    saves: saves::Files,
     grant: RemoteGrant,
     client: Arc<RemoteClient>,
     stop: CancellationToken,
@@ -52,13 +57,16 @@ struct Status {
 pub(super) fn register(
     registry: &mut MethodRegistryBuilder,
     remote: &Arc<RemoteControl>,
+    staging: Staging,
 ) -> Result<(), RegistrationError> {
+    registry.register_selected::<PreviewSaveRead>()?;
     let views = Views::default();
     let active = Arc::clone(&views);
     let control = Arc::clone(remote);
     registry.register_subscription::<MachineConnectionSubscribe, _>(
         move |request, context, id| {
             let views = Arc::clone(&active);
+            let staging = staging.clone();
             let control = Arc::clone(&control);
             async move {
                 if !context.origin.is_local() {
@@ -92,6 +100,8 @@ pub(super) fn register(
                 changes.mark_changed();
                 let key = (context.transport_id, id);
                 let view = Arc::new(View {
+                    staging,
+                    saves: saves::Files::default(),
                     stop: grant.stop.child_token(),
                     grant,
                     client,

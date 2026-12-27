@@ -292,7 +292,7 @@ export async function bridgeOverLink(
       requestRestore: vi.fn(),
       requestErase: vi.fn(),
     },
-    helperProcess: { adoptWindowPort: vi.fn() },
+    helperProcess: { adoptWindowPort: vi.fn(), readPageSave: vi.fn() },
     daemonLink: link,
     updates: {
       state: { status: "unavailable", cannotUpdateItself: { kind: "noUpdater" } },

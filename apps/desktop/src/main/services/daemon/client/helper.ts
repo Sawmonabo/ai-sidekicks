@@ -81,6 +81,17 @@ class ClientHelper {
     ports: readonly ClientHelperWindowPort[],
   ): void {
     switch (message.kind) {
+      case "page.save": {
+        const target = this.#targets.selected(message.read.source.selection);
+        if (target) target.readPageSave(this.#mainChannel, message);
+        else
+          this.#mainChannel.post({
+            kind: "call.failed",
+            callId: message.callId,
+            message: "The page is no longer connected.",
+          });
+        return;
+      }
       case "page.answered":
         this.#pageRequests.settle(message);
         return;

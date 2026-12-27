@@ -14,7 +14,7 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
-import { withBytesPlaced } from "../wire/attachments.js";
+import { withBytesPlaced } from "#shared/daemon/attachments.js";
 
 /** The shell an output stream follows. */
 export interface ShellOutputSubject {

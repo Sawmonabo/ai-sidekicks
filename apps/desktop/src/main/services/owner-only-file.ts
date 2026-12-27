@@ -69,9 +69,9 @@ export async function writeOwnerOnlyJsonFile(
 /** Keep exact bytes, including a broken file's undecodable text, with the same private rename. */
 export async function writeOwnerOnlyFile(
   filePath: string,
-  contents: string | Uint8Array,
+  contents: string | Uint8Array | AsyncIterable<Uint8Array>,
   operatingSystem: OwnerOnlyFileOperatingSystem,
-  beforeRename?: () => void,
+  beforeRename?: () => void | Promise<void>,
 ): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: OWNER_ONLY_FOLDER_MODE });
   const temporaryPath = temporaryPathFor(filePath);
@@ -83,7 +83,8 @@ export async function writeOwnerOnlyFile(
     } finally {
       await handle.close();
     }
-    beforeRename?.();
+    const verification = beforeRename?.();
+    if (verification) await verification;
     await rename(temporaryPath, filePath);
   } catch (error) {
     try {
