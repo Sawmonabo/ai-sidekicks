@@ -42,6 +42,7 @@ pub(super) fn drawn_row(row: &CommandRow) -> RunningCommand {
         waiting_for_input: waiting.is_waiting || prompt.is_some(),
         echo_off: waiting.is_echo_off || prompt.is_some_and(|prompt| prompt.is_masked),
         prompt: prompt.map(|prompt| CommandPrompt {
+            prompt_id: prompt.askpass,
             text: prompt.text.clone(),
         }),
     }

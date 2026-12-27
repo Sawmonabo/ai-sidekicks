@@ -279,6 +279,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         RefusalCode::AgentCommandNotInForeground
     );
     let input = CommandInput {
+        prompt_id: None,
         device_id: DeviceId::new("device".to_owned()).expect("a device id"),
         transport_id: TransportId(1),
         text: Some("y".to_owned()),
@@ -537,6 +538,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     let asking = row(&set, "asking");
     assert!(asking.echo_off && asking.waiting_for_input);
     let end_of_input = CommandInput {
+        prompt_id: asking.prompt.as_ref().map(|prompt| prompt.prompt_id),
         device_id: DeviceId::new("device".to_owned()).expect("a device id"),
         transport_id: TransportId(1),
         text: None,

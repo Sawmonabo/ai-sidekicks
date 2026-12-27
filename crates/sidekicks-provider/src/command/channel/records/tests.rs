@@ -8,7 +8,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use hpke::Kem as _;
 use sidekicks_contracts::command::{
-    AgentCommandEndedPayload, AgentCommandSubscribeFrame, CommandId,
+    AgentCommandEndedPayload, AgentCommandRequest, AgentCommandSubscribeFrame, CommandId,
+    RunningCommand,
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -218,13 +219,19 @@ async fn next_output(feed: &mut RunningCommandFeed) -> String {
 }
 
 /// Waits for a set from `feed` in which the row `id` shows a prompt where `is_shown`, or none.
-async fn until_prompt_shown(feed: &mut RunningCommandFeed, id: &str, is_shown: bool) {
+async fn until_prompt_shown(
+    feed: &mut RunningCommandFeed,
+    id: &str,
+    is_shown: bool,
+) -> RunningCommand {
     let command_id = CommandId::new(id.to_owned()).expect("a command id");
-    next_sent_set_where(feed, |set| {
-        set.iter()
-            .any(|row| row.command_id == command_id && row.prompt.is_some() == is_shown)
-    })
-    .await;
+    let matches =
+        |row: &RunningCommand| row.command_id == command_id && row.prompt.is_some() == is_shown;
+    next_sent_set_where(feed, |set| set.iter().any(matches))
+        .await
+        .into_iter()
+        .find(matches)
+        .expect("the observed command")
 }
 
 /// Polls `holds` every 20 ms, failing the test with `what` after 5 s.
@@ -436,21 +443,24 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
         })
         .await;
         write(&askpass_keys, askpass, &PartyRecord::Asking {});
-        until_prompt_shown(&mut feed, row, true).await;
+        let asking = until_prompt_shown(&mut feed, row, true).await;
         if is_answered {
             let answer = CommandInput {
+                prompt_id: asking.prompt.map(|prompt| prompt.prompt_id),
                 device_id: DeviceId::new("device".to_owned()).expect("a device id"),
                 transport_id: TransportId(1),
                 text: Some("secret".to_owned()),
                 is_end_of_input: false,
             };
-            let command_id = CommandId::new(row.to_owned()).expect("a command id");
             sets.write(
                 &crate::driver::test_registry::registry_of_first_provider(Arc::new(
                     MockProviderDriver::new(),
                 )),
-                session(),
-                &command_id,
+                AgentCommandRequest {
+                    session_id: session(),
+                    command_id: asking.command_id,
+                    output_id: asking.output_id,
+                },
                 answer,
             )
             .await

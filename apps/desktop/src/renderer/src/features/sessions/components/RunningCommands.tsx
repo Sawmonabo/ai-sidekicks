@@ -335,10 +335,17 @@ class SessionCommands {
       failure: entry.failure?.words,
       stop: () => perform("stop", () => callDaemon(this.#bridge, "agent.command.stop", target)),
       move: () => perform(MOVE, () => this.#move({ kind: "command", commandId, outputId })),
-      write: (input) =>
+      write: (input) => {
+        const promptId = command.prompt?.promptId;
+        if (entry.command.prompt?.promptId !== promptId) return;
         perform("send input", () =>
-          callDaemon(this.#bridge, "agent.command.write", { ...target, ...input }),
-        ),
+          callDaemon(this.#bridge, "agent.command.write", {
+            ...target,
+            ...input,
+            ...(promptId === undefined ? {} : { promptId }),
+          }),
+        );
+      },
     };
   }
 }

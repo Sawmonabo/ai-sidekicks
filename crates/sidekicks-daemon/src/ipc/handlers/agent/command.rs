@@ -183,6 +183,7 @@ pub(crate) fn register_command_methods(
             let input = CommandInput {
                 device_id: context.calling_device(AgentCommandWrite::DESCRIPTOR.method)?,
                 transport_id: context.transport_id,
+                prompt_id: request.prompt_id,
                 text: request.text.map(|text| text.as_str().to_owned()),
                 is_end_of_input: request.end_of_input == Some(true),
             };
@@ -228,7 +229,10 @@ impl CommandMethodSources {
         request: AgentCommandRequest,
     ) -> Result<AgentCommandLocation, HandlerError> {
         let session_id = request.session_id;
-        let start = self.running.selected_command(&request);
+        let opening = self
+            .running
+            .selected_command(&request)
+            .and_then(|row| row.tool_call_id.map(|call| (row.run_id, call)));
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let sequence = self
             .pool
@@ -238,9 +242,7 @@ impl CommandMethodSources {
                     if !session_exists(reader, &session_id)? {
                         return Err(SessionReadError::Refused(session_not_found(&session_id)));
                     }
-                    let Some((run_id, call_id)) =
-                        start.and_then(|row| row.tool_call_id.map(|call| (row.run_id, call)))
-                    else {
+                    let Some((run_id, call_id)) = opening else {
                         return Ok(None);
                     };
                     Ok(
@@ -254,6 +256,7 @@ impl CommandMethodSources {
                 },
             )
             .await?
+            .filter(|_| self.running.selected_command(&request).is_some())
             .ok_or_else(|| {
                 DomainError::new(
                     "This command has no opening in the session's transcript.",

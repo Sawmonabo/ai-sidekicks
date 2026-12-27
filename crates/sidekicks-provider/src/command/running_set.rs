@@ -99,6 +99,8 @@ pub struct CommandInput {
     pub device_id: DeviceId,
     /// The authenticated connection the person wrote through, for a shared shell's lease.
     pub transport_id: TransportId,
+    /// The exact askpass instance to answer, absent for terminal input.
+    pub prompt_id: Option<PartyId>,
     /// The typed text.
     pub text: Option<String>,
     /// Whether the input ends after the text.

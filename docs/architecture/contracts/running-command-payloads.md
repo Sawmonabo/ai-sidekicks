@@ -69,7 +69,7 @@ interface RunningCommand {
   // Set only while a git or ssh prompt is open on the command through the askpass variables: the
   // prompt's own words, which the line shows, since the prompt prints nothing to the command's
   // output.
-  prompt?: { text: string };
+  prompt?: { promptId: CommandPartyId; text: string };
 }
 interface AgentCommandSubscribeRequest {
   sessionId: SessionId;
@@ -144,6 +144,9 @@ interface AgentCommandWriteRequest {
   sessionId: SessionId;
   commandId: string;
   outputId: string;
+  // Supply the open prompt's id for its answer or cancellation. Omit it for ordinary input.
+  // A new, closed or mismatched prompt makes the write fail with agent.command.takesNoInput.
+  promptId?: CommandPartyId;
   text?: string;
   endOfInput?: boolean;
 }

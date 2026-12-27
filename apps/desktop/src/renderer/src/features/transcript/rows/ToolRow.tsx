@@ -46,7 +46,8 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
     ({ command }) => props.row.commandEnd === undefined && opensCommand(props.row, command),
   );
   if (props.row.sessionTool !== undefined) return <SessionToolRow {...props} />;
-  if (running !== undefined) return <RunningTool command={running} row={props} />;
+  if (running !== undefined)
+    return <RunningTool key={running.command.outputId} command={running} row={props} />;
   return <ProviderToolRow {...props} />;
 }
 

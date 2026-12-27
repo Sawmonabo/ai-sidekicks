@@ -33,7 +33,8 @@ use sidekicks_store::machine::local::read_local_machine;
 
 use super::AgentToolError;
 
-type Answers = Mutex<HashMap<(SessionId, CommandId), Arc<ShellCommand>>>;
+type AnswerKey = (SessionId, RunId, CommandId);
+type Answers = Mutex<HashMap<AnswerKey, Arc<ShellCommand>>>;
 
 /// Commands remain collectible until their last answer or the end of the initiating run.
 pub(crate) struct ShellTools {
@@ -103,12 +104,13 @@ impl ShellTools {
         let sandbox = access.is_sandboxed().then(|| owner.clone());
         let answer = match access.permission() {
             ShellPermission::Collect(id) if call.tool_name.as_str() == shell::WAIT => {
-                let command = lock(&self.answers)
-                    .iter()
-                    .find_map(|((session_id, _), command)| {
-                        (*session_id == session && command.issued() == Some(id))
-                            .then(|| Arc::clone(command))
-                    });
+                let command =
+                    lock(&self.answers)
+                        .iter()
+                        .find_map(|((session_id, _, _), command)| {
+                            (*session_id == session && command.issued() == Some(id))
+                                .then(|| Arc::clone(command))
+                        });
                 let command = command
                     .filter(|command| command.authorize_wait(&owner, &access))
                     .ok_or_else(unknown)?;
@@ -281,7 +283,7 @@ impl ShellTools {
                 ));
             }
         };
-        let key = (session, id);
+        let key = (session, run, id);
         match lock(&self.answers).entry(key.clone()) {
             Entry::Occupied(_) => return Err(duplicate()),
             Entry::Vacant(entry) => {
@@ -335,7 +337,11 @@ impl ShellTools {
         let first = started.is_some();
         let result = command.wait(started, access).await;
         if first && result.is_err() || matches!(&result, Ok(Some(answer)) if answer.ended) {
-            release_answer(&self.answers, (session, command.id().clone()), command);
+            release_answer(
+                &self.answers,
+                (session, command.run_id(), command.id().clone()),
+                command,
+            );
         }
         let answer = result.map_err(command_error)?.ok_or_else(unknown)?;
         if answer.failed {
@@ -350,7 +356,7 @@ impl ShellTools {
 struct Reservation<'tools> {
     answers: &'tools Answers,
     command: &'tools Arc<ShellCommand>,
-    key: Option<(SessionId, CommandId)>,
+    key: Option<AnswerKey>,
 }
 
 impl Drop for Reservation<'_> {
@@ -362,7 +368,7 @@ impl Drop for Reservation<'_> {
 }
 
 // A run can end and free its command id while an earlier caller is still waiting.
-fn release_answer(answers: &Answers, key: (SessionId, CommandId), command: &Arc<ShellCommand>) {
+fn release_answer(answers: &Answers, key: AnswerKey, command: &Arc<ShellCommand>) {
     if let Entry::Occupied(entry) = lock(answers).entry(key)
         && Arc::ptr_eq(entry.get(), command)
     {

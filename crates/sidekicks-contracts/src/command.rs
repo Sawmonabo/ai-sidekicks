@@ -57,6 +57,8 @@ branded_text! {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommandPrompt {
+    /// The admitted askpass instance waiting for this reply.
+    pub prompt_id: CommandPartyId,
     /// The prompt's words.
     pub text: NonEmptyText,
 }
@@ -291,6 +293,14 @@ pub struct AgentCommandWriteRequest {
     pub command_id: CommandId,
     /// The occurrence the person selected.
     pub output_id: CommandOutputId,
+    /// Required for the open askpass prompt. Omitted for ordinary command input.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CommandPartyId")]
+    pub prompt_id: Option<CommandPartyId>,
     /// The typed text.
     #[serde(
         default,

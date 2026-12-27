@@ -39,11 +39,12 @@ async fn after_the_input_ends_a_commands_later_prompts_answer_empty_at_once() {
             PromptAnswer::new(move |text| lock(&answers).push((askpass, text))),
         );
     };
-    let write = |text: Option<&str>, is_end_of_input: bool| {
+    let write = |prompt_id: PartyId, text: Option<&str>, is_end_of_input: bool| {
         fixture.sets.write(
             &driver,
             request(&fixture, "push"),
             CommandInput {
+                prompt_id: Some(prompt_id),
                 device_id: DeviceId::new("device".to_owned()).expect("a device id"),
                 transport_id: TransportId(1),
                 text: text.map(str::to_owned),
@@ -53,14 +54,14 @@ async fn after_the_input_ends_a_commands_later_prompts_answer_empty_at_once() {
     };
     let [first, second, third] = std::array::from_fn(|_| mint_party_id());
     prompt(first);
-    write(Some("wrong"), false).await.expect("answered");
+    write(first, Some("wrong"), false).await.expect("answered");
     prompt(second);
     assert_eq!(
         lock(&answers).len(),
         1,
         "a prompt after a typed answer stays open"
     );
-    write(None, true).await.expect("answered");
+    write(second, None, true).await.expect("answered");
     prompt(third);
     assert_eq!(
         *lock(&answers),

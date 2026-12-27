@@ -31,7 +31,7 @@ export function RunningCommandRow(props: RunningCommandProps): React.JSX.Element
   const input = (
     <>
       {hasControls && (command.acceptsInput || command.prompt !== undefined) ? (
-        <CommandInput key={command.prompt?.text} row={row} />
+        <CommandInput key={`${command.outputId}:${command.prompt?.promptId ?? ""}`} row={row} />
       ) : null}
       {row.failure === undefined ? null : (
         <div className="meridian-running-command__failure">{row.failure}</div>

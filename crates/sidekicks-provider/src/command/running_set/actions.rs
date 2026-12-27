@@ -94,7 +94,10 @@ impl RunningCommandSets {
             let Some(row) = commands.rows.iter_mut().find(|row| row.selected(&request)) else {
                 return Err(takes_no_input(command_id).into());
             };
-            if matches!(row.state, RowState::Stopping { .. }) {
+            // A delayed answer must never reach a new prompt or ordinary stdin.
+            if matches!(row.state, RowState::Stopping { .. })
+                || row.facts.prompt.as_ref().map(|prompt| prompt.askpass) != input.prompt_id
+            {
                 return Err(takes_no_input(command_id).into());
             }
             row.facts.echo_start = None;
