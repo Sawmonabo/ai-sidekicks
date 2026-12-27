@@ -419,10 +419,11 @@ type SessionRestoreOutcome =
   | { outcome: "stopsChanged"; stops: SessionRestoreStops };
 // The commands and agents an undo stops, each started after its point and still running.
 interface SessionRestoreStops {
-  commandIds: CommandId[];
+  // One ID per live command. Reusing a provider command ID requires fresh consent.
+  commandOutputIds: CommandOutputId[];
   // A command whose wrapper started after the point and whose command the provider has not named
-  // yet, by its wrapper's process id; counted as a command.
-  unnamedCommandWrappers: number[];
+  // yet, by its wrapper's admission ID. Each counts as a command.
+  unnamedCommandWrappers: CommandPartyId[];
   agents: AgentTreeMember[];
   // The lead run whose live turn a restore of the files alone ends, counted with the agents.
   leadRunId?: RunId;

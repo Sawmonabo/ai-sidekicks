@@ -65,6 +65,7 @@ const TERMINAL_AGENT_RUN_ID = "019b7b30-0280-7bd1-8110-cca0117a0134";
 
 /** The run's first command, whose ending gives the shell back. */
 const TERMINAL_AGENT_COMMAND_ID = "command-pnpm-test";
+const TERMINAL_AGENT_OUTPUT_ID = "019b7b30-0280-79a4-8110-cca0117a0175";
 
 /** The run's next command, taken off the owner, holding the shell when the run leaves `running`. */
 const TERMINAL_AGENT_NEXT_COMMAND_ID = "command-pnpm-lint";
@@ -228,7 +229,7 @@ const TERMINAL_LEASE_SCRIPT: readonly ScriptEntry[] = [
     holderDeviceId: OWNER_ID,
     holderRunId: TERMINAL_AGENT_RUN_ID,
     holderCommandId: TERMINAL_AGENT_COMMAND_ID,
-    holderOutputId: "019b7b30-0280-79a4-8110-cca0117a0175",
+    holderOutputId: TERMINAL_AGENT_OUTPUT_ID,
     previousHolderDeviceId: null,
     reason: "taken",
   }),
@@ -240,6 +241,7 @@ const TERMINAL_LEASE_SCRIPT: readonly ScriptEntry[] = [
       sessionId: TERMINAL_SCENARIO_SESSION_ID,
       runId: TERMINAL_AGENT_RUN_ID,
       commandId: TERMINAL_AGENT_COMMAND_ID,
+      outputId: TERMINAL_AGENT_OUTPUT_ID,
       ending: "finished",
       exitCode: 0,
       durationMs: 100,

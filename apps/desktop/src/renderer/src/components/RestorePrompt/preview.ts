@@ -83,7 +83,7 @@ export function stopWords(
   grouped: boolean,
   cannotResume: boolean,
 ): string {
-  const commands = stops.commandIds.length + stops.unnamedCommandWrappers.length;
+  const commands = stops.commandOutputIds.length + stops.unnamedCommandWrappers.length;
   const agents = stops.agents.length + (stops.leadRunId === undefined ? 0 : 1);
   const parts = [];
   if (agents > 0) {

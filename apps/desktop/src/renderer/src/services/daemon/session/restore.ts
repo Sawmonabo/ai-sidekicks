@@ -438,7 +438,7 @@ function needsAgreement({ preview, request }: RestoreQuestion): boolean {
   const { stops } = request;
   return (
     stops.agents.length > 0 ||
-    stops.commandIds.length > 0 ||
+    stops.commandOutputIds.length > 0 ||
     stops.unnamedCommandWrappers.length > 0 ||
     stops.leadRunId !== undefined ||
     preview.undoneTogether.length > 1 ||

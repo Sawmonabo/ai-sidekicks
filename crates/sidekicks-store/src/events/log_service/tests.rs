@@ -260,6 +260,7 @@ async fn a_command_ending_is_stored_with_a_summary_only_when_it_failed() {
                 "sessionId": session_id,
                 "runId": run_id,
                 "commandId": "toolu_01",
+                "outputId": "019b7b30-0280-79a4-8110-cca0117a0175",
                 "ending": ending,
                 "durationMs": 120_000,
             },

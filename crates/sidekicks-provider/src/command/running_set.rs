@@ -388,6 +388,7 @@ impl RunningCommandSets {
             session_id,
             run_id: row.start.run_id,
             command_id: row.start.command_id,
+            output_id: row.identity,
             tool_call_id: row.start.tool_call_id,
             ending,
             exit_code,

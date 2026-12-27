@@ -147,7 +147,13 @@ describe("the transcript windows held across a session's revisions", () => {
       const ending = {
         ...events[endingFirst ? 1 : 2]!,
         kind: "agent.command.ended",
-        payload: { ...opening.payload, ending: "finished", durationMs: 12 },
+        payload: {
+          ...opening.payload,
+          commandId: "command-1",
+          outputId: "019b7b30-0280-79a4-8110-cca0117a0175",
+          ending: "finished",
+          durationMs: 12,
+        },
         content: absent,
       };
       const result = {

@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
-use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::command::{CommandId, CommandOutputId};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -95,7 +95,7 @@ async fn answers_only_after_each_end_is_in_the_log() {
     let mut scene = scene().await;
     let point = scene.point(&at(2));
     let helper_run = scene.start_helper("helper-after", &at(4));
-    let command_id = scene.start_command("after", None, &at(3));
+    let (command_id, output_id) = scene.start_command("after", None, &at(3));
     let stops = Arc::new(DriverStops::default());
     let driver = recording_driver(&stops, |_| async {}.boxed(), |_| {});
     let step = scene.stops(driver);
@@ -115,7 +115,7 @@ async fn answers_only_after_each_end_is_in_the_log() {
     tokio::time::sleep(HELD_WATCH).await;
     assert!(!stopping.is_finished(), "nothing has ended yet");
 
-    scene.end_command(&command_id).await;
+    scene.end_command(&command_id, output_id).await;
     tokio::time::sleep(HELD_WATCH).await;
     assert!(!stopping.is_finished(), "the helper still runs");
 
@@ -126,7 +126,7 @@ async fn answers_only_after_each_end_is_in_the_log() {
         .expect("the step answers once both ended")
         .expect("the step does not panic")
         .expect("every stop stopped");
-    assert_eq!(stopped.commands, [command_id]);
+    assert_eq!(stopped.commands, [output_id]);
 }
 
 // A stop the driver takes, answering the test's own process as the wrapper's party, which never
@@ -137,7 +137,7 @@ async fn answers_only_after_each_end_is_in_the_log() {
 async fn names_what_still_runs_after_the_bound() {
     let mut scene = scene().await;
     let point = scene.point(&at(2));
-    let command_id = scene.start_command("after", None, &at(3));
+    let (_, output_id) = scene.start_command("after", None, &at(3));
     let mut driver = MockProviderDriver::new();
     driver.expect_stop_command().returning(|_| {
         let party = pin_running_process(std::process::id())
@@ -160,8 +160,8 @@ async fn names_what_still_runs_after_the_bound() {
     else {
         panic!("the step fails as still running, not as {failure:?}");
     };
-    assert_eq!(commands, std::slice::from_ref(&command_id));
-    assert_eq!(wrappers, [UndoStopWrapper::Command(command_id)]);
+    assert_eq!(commands, std::slice::from_ref(&output_id));
+    assert_eq!(wrappers, [UndoStopWrapper::Command(output_id)]);
     assert_eq!(agents, Vec::new());
 }
 
@@ -225,7 +225,12 @@ impl Scene {
     }
 
     /// A background command `name` of the lead run, started by `tool_call_id` at `started_at`.
-    fn start_command(&self, name: &str, tool_call_id: Option<&str>, started_at: &str) -> CommandId {
+    fn start_command(
+        &self,
+        name: &str,
+        tool_call_id: Option<&str>,
+        started_at: &str,
+    ) -> (CommandId, CommandOutputId) {
         let command_id = CommandId::new(name.to_owned()).expect("a command id");
         self.running.start_test_command_of(
             self.session_id,
@@ -237,7 +242,14 @@ impl Scene {
                 started_at: WireInstant::try_from(started_at.to_owned()).expect("an instant"),
             },
         );
-        command_id
+        let output_id = self
+            .running
+            .command_start(self.session_id, &command_id, |start| {
+                start.run_id == self.lead_run
+            })
+            .and_then(|start| start.output_id)
+            .expect("running command");
+        (command_id, output_id)
     }
 
     /// A running helper of the lead run, its own run queued at `queued_at`, and its own run.
@@ -338,11 +350,11 @@ impl Scene {
     }
 
     /// Appends the person-ended ending of the lead run's `command_id` through the log.
-    async fn end_command(&self, command_id: &CommandId) {
+    async fn end_command(&self, command_id: &CommandId, output_id: CommandOutputId) {
         append(
             &self.log.service,
             self.session_id,
-            &ending(self.session_id, self.lead_run, command_id),
+            &ending(self.session_id, self.lead_run, command_id, output_id),
         )
         .await;
     }
@@ -380,13 +392,19 @@ async fn append(service: &EventLogService, session_id: SessionId, event: &Value)
 }
 
 /// The person-ended `agent.command.ended` of `run_id`'s `command_id`.
-fn ending(session_id: SessionId, run_id: RunId, command_id: &CommandId) -> Value {
+fn ending(
+    session_id: SessionId,
+    run_id: RunId,
+    command_id: &CommandId,
+    output_id: CommandOutputId,
+) -> Value {
     json!({
         "type": "agent.command.ended",
         "payload": {
             "sessionId": session_id,
             "runId": run_id,
             "commandId": command_id,
+            "outputId": output_id,
             "ending": "endedByPerson",
             "durationMs": 0,
         },

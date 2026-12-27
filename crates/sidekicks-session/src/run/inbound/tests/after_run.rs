@@ -176,6 +176,7 @@ async fn inbound_absorbs_an_after_run_row_only_from_a_cut_turn(
                 "sessionId": session_id,
                 "runId": run_id,
                 "commandId": "task-1",
+                "outputId": "019b7b30-0280-79a4-8110-cca0117a0175",
                 "toolCallId": "call-1",
                 "ending": "endedByPerson",
                 "durationMs": 5,

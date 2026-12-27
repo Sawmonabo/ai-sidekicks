@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
-use sidekicks_contracts::command::{CommandId, CommandPartyId};
+use sidekicks_contracts::command::{CommandOutputId, CommandPartyId};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::children::ChildStopOutcome;
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
@@ -48,14 +48,14 @@ pub const UNDO_STOP_END_BOUND: Duration = Duration::from_secs(10);
 pub(crate) const SESSION_START: i64 = -1;
 
 // The payload member of `agent.command.ended` that names the command.
-const COMMAND_ID_PAYLOAD_KEY: &str = "commandId";
+const COMMAND_OUTPUT_ID_PAYLOAD_KEY: &str = "outputId";
 
 /// What started after an undo's point: the running commands, the wrappers whose command the
 /// provider has not named yet, and the agents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UndoStopSet {
-    /// The running commands, in start order.
-    pub commands: Vec<CommandId>,
+    /// The live output IDs of the selected commands, in start order.
+    pub commands: Vec<CommandOutputId>,
     /// The wrappers admitted after the point's message whose command the provider has not named.
     pub unpaired_wrappers: Vec<CommandPartyId>,
     /// The agents, in dispatch order.
@@ -67,7 +67,7 @@ pub struct UndoStopSet {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UndoStopWrapper {
     /// The wrapper of this running command.
-    Command(CommandId),
+    Command(CommandOutputId),
     /// This wrapper, whose command the provider has not named.
     Unpaired(CommandPartyId),
 }
@@ -116,7 +116,7 @@ pub enum UndoStopError {
     #[error("an undo's stops did not all stop")]
     NotStopped {
         /// The commands whose stop was refused, each with its refusal.
-        commands: Vec<(CommandId, HandlerError)>,
+        commands: Vec<(CommandOutputId, HandlerError)>,
         /// The wrappers whose stop or end failed, each with its failure.
         wrappers: Vec<(UndoStopWrapper, io::Error)>,
         /// The agents whose stop failed.
@@ -127,7 +127,7 @@ pub enum UndoStopError {
     #[error("what an undo stopped still ran past its bound")]
     StillRunning {
         /// The commands with no ending.
-        commands: Vec<CommandId>,
+        commands: Vec<CommandOutputId>,
         /// The wrappers not ended.
         wrappers: Vec<UndoStopWrapper>,
         /// The agents not ended.
@@ -170,7 +170,7 @@ struct UndoTargets {
 
 // One stop's answer, with what it stopped.
 enum StopAnswer {
-    Command(CommandId, Result<StoppedCommandParties, HandlerError>),
+    Command(CommandOutputId, Result<StoppedCommandParties, HandlerError>),
     Unpaired(CommandPartyId, io::Result<StoppedCommandParties>),
 }
 
@@ -182,7 +182,7 @@ struct StopProgress {
     is_swept: bool,
     // Each agent the sweep stopped, with the run whose terminal state ends it.
     stopped_agents: Vec<(AgentTreeMember, RunId)>,
-    refused_commands: Vec<(CommandId, HandlerError)>,
+    refused_commands: Vec<(CommandOutputId, HandlerError)>,
     failed_wrappers: Vec<(UndoStopWrapper, io::Error)>,
     failed_agents: Vec<AgentTreeMember>,
 }
@@ -190,7 +190,7 @@ struct StopProgress {
 // What the log holds of the ends: the commands with an ending past the head, and the runs read
 // still running.
 struct LoggedEnds {
-    ended_commands: HashSet<String>,
+    ended_commands: HashSet<CommandOutputId>,
     running_runs: Vec<RunId>,
 }
 
@@ -260,14 +260,14 @@ impl UndoStops {
             });
         }
         let mut stops = JoinSet::new();
-        for start in starts {
+        for (start, &output_id) in starts.into_iter().zip(&set.commands) {
             let running = Arc::clone(&self.running_commands);
             let providers = Arc::clone(&self.providers);
             stops.spawn(async move {
                 let stopped = running
                     .stop(&providers, &start, CommandStopCause::Undo)
                     .await;
-                StopAnswer::Command(start.command_id, stopped)
+                StopAnswer::Command(output_id, stopped)
             });
         }
         for wrapper in wrappers {
@@ -289,7 +289,7 @@ impl UndoStops {
             wrappers: set
                 .commands
                 .iter()
-                .cloned()
+                .copied()
                 .map(UndoStopWrapper::Command)
                 .chain(
                     set.unpaired_wrappers
@@ -444,7 +444,7 @@ impl UndoStops {
             set: UndoStopSet {
                 commands: commands
                     .iter()
-                    .map(|start| start.command_id.clone())
+                    .map(|start| start.output_id.expect("the live set pins every command"))
                     .collect(),
                 unpaired_wrappers: wrappers.iter().map(WrapperAdmission::party).collect(),
                 agents,
@@ -483,9 +483,9 @@ impl UndoStops {
                             .filter_map(|ending| {
                                 ending
                                     .payload
-                                    .get(COMMAND_ID_PAYLOAD_KEY)
+                                    .get(COMMAND_OUTPUT_ID_PAYLOAD_KEY)
                                     .and_then(Value::as_str)
-                                    .map(str::to_owned)
+                                    .and_then(|id| CommandOutputId::new(id).ok())
                             })
                             .collect();
                     let states = RunStateReader::new(reader);
@@ -533,8 +533,8 @@ impl UndoStops {
             commands: set
                 .commands
                 .iter()
-                .filter(|command_id| !ends.ended_commands.contains(command_id.as_str()))
-                .cloned()
+                .copied()
+                .filter(|id| !ends.ended_commands.contains(id))
                 .collect(),
             wrappers: progress.wrappers.clone(),
             agents: agents
@@ -571,7 +571,7 @@ impl UndoStopSet {
     /// admission. The caller adds the lead's own turn.
     pub fn named_stops(&self) -> SessionRestoreStops {
         SessionRestoreStops {
-            command_ids: self.commands.clone(),
+            command_output_ids: self.commands.clone(),
             unnamed_command_wrappers: self.unpaired_wrappers.clone(),
             agents: self
                 .agents
@@ -587,7 +587,7 @@ impl UndoStopSet {
     pub fn has_grown_past(&self, consented: &SessionRestoreStops) -> bool {
         self.commands
             .iter()
-            .any(|command_id| !consented.command_ids.contains(command_id))
+            .any(|output_id| !consented.command_output_ids.contains(output_id))
             || self
                 .unpaired_wrappers
                 .iter()
@@ -607,13 +607,13 @@ impl StopProgress {
         party_ends: &mut JoinSet<(UndoStopWrapper, io::Result<()>)>,
     ) {
         let (wrapper, stopped) = match answer {
-            StopAnswer::Command(command_id, stopped) => {
-                let wrapper = UndoStopWrapper::Command(command_id.clone());
+            StopAnswer::Command(output_id, stopped) => {
+                let wrapper = UndoStopWrapper::Command(output_id);
                 match stopped {
                     Ok(parties) => (wrapper, Ok(parties)),
                     Err(refusal) => {
                         self.wrappers.retain(|waited| *waited != wrapper);
-                        self.refused_commands.push((command_id, refusal));
+                        self.refused_commands.push((output_id, refusal));
                         return;
                     }
                 }
@@ -675,11 +675,8 @@ impl StopProgress {
 
 impl LoggedEnds {
     // Whether every one of `commands` has its ending and no run still runs.
-    fn has_ended(&self, commands: &[CommandId]) -> bool {
-        self.running_runs.is_empty()
-            && commands
-                .iter()
-                .all(|command_id| self.ended_commands.contains(command_id.as_str()))
+    fn has_ended(&self, commands: &[CommandOutputId]) -> bool {
+        self.running_runs.is_empty() && commands.iter().all(|id| self.ended_commands.contains(id))
     }
 }
 

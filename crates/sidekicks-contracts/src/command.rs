@@ -352,6 +352,8 @@ with_machine_content_descriptor! {
         pub run_id: RunId,
         /// The command.
         pub command_id: CommandId,
+        /// The ended occurrence. Its live output expires with the command.
+        pub output_id: CommandOutputId,
         /// The tool call that started the command, where the provider named one: the command's
         /// turn is the turn that call opened in.
         #[serde(

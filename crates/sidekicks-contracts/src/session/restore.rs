@@ -14,7 +14,7 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::AgentTreeMember;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
-use crate::command::{CommandId, CommandPartyId};
+use crate::command::{CommandOutputId, CommandPartyId};
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::KeyedRequest;
@@ -254,8 +254,8 @@ pub struct SessionRestoreAlsoChanged {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRestoreStops {
-    /// The running commands.
-    pub command_ids: Vec<CommandId>,
+    /// One live output ID per command the person agreed to stop.
+    pub command_output_ids: Vec<CommandOutputId>,
     /// The commands whose wrapper started after the point and whose command the provider has not
     /// named yet, each by its wrapper's admission.
     pub unnamed_command_wrappers: Vec<CommandPartyId>,

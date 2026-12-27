@@ -11,7 +11,6 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
-use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::event::envelope::{SourceEpoch, SourcePosition};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
@@ -27,6 +26,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::command::running_set::mint_output_id;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
@@ -269,7 +269,7 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
 #[tokio::test]
 async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
     let grown = SessionRestoreStops {
-        command_ids: vec![CommandId::new("command-2".to_owned()).expect("a command id")],
+        command_output_ids: vec![mint_output_id()],
         ..SessionRestoreStops::default()
     };
     let mut steps = RecordingSteps::new(&[RunState::Running]);
@@ -298,18 +298,19 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
 
 #[tokio::test]
 async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() {
-    let command = |id: &str| CommandId::new(id.to_owned()).expect("a command id");
+    let first = mint_output_id();
+    let second = mint_output_id();
     let consented = UndoStopSet {
-        commands: vec![command("first"), command("second")],
+        commands: vec![first, second],
         ..UndoStopSet::default()
     }
     .named_stops();
     let mut steps = RecordingSteps::new(&[RunState::Running]);
-    steps.visible_stops.commands = vec![command("first"), command("second")];
+    steps.visible_stops.commands = vec![first, second];
     assert!(!steps.visible_stops.has_grown_past(&consented));
     steps.visible_stops.commands.truncate(1);
     assert!(!steps.visible_stops.has_grown_past(&consented));
-    steps.visible_stops.commands.push(command("substitute"));
+    steps.visible_stops.commands.push(mint_output_id());
     let files = RecordingFiles { steps: &steps };
     let request = SessionRestoreRequest {
         stops: consented,
