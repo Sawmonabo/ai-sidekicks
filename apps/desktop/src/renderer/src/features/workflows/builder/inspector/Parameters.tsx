@@ -8,7 +8,7 @@ import type {
 import { ActionButton } from "../../components/ActionButton.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
 import { useRepositoryChoices } from "#renderer/services/daemon/hooks/useRepositoryChoices.js";
-import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
+import { EXPRESSION_FORMAT, inputExpression, type Inspection } from "./context.js";
 import { AgentField } from "./AgentField.js";
 import { CallbackToolField } from "./CallbackToolField.js";
 import { ExpressionPreview } from "./ExpressionPreview.js";
@@ -163,6 +163,13 @@ function Parameter({
   const canUseExpression = !literal && invalid === undefined;
   const expression = mode === "expression";
   const text = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
+  const input = inspection.inputField;
+  function applyExpression(next: string): void {
+    if (!canUseExpression) return;
+    if (!expression) setFixed(value);
+    set(next);
+    input?.choose(undefined);
+  }
   const choices = field.options ?? [];
   const required = field.required === true ? " *" : "";
   const label = field.label + required;
@@ -324,9 +331,7 @@ function Parameter({
         const next = event.dataTransfer.getData(EXPRESSION_FORMAT);
         if (next === "") return;
         event.preventDefault();
-        if (!canUseExpression) return;
-        if (!expression) setFixed(value);
-        set(next);
+        applyExpression(next);
       }}
     >
       <div className="meridian-workflow-line">
@@ -334,6 +339,18 @@ function Parameter({
           <label htmlFor={controlId}>{heading}</label>
         ) : (
           <span>{heading}</span>
+        )}
+        {canUseExpression && input?.path !== undefined && (
+          <ActionButton
+            aria-label={`Use field ${input.path} for ${heading}`}
+            onClick={() => {
+              if (input.path === undefined) return;
+              focusExpression.current = true;
+              applyExpression(inputExpression(input.path));
+            }}
+          >
+            Use field
+          </ActionButton>
         )}
         {!literal && (
           <ActionButton

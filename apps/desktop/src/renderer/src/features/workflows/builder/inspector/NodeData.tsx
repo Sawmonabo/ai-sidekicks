@@ -15,7 +15,12 @@ import { PayloadJson } from "../../runs/page/step/components/StepPayload/Payload
 import { PayloadTable } from "../../runs/page/step/components/StepPayload/PayloadTable.js";
 import { usePayloadJsonCopy } from "../../runs/page/step/components/StepPayload/hooks/usePayloadJsonCopy.js";
 import { pinnedItemsOf } from "../../runs/page/step/pin.js";
-import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
+import {
+  EXPRESSION_FORMAT,
+  inputExpression,
+  type InputFieldChoice,
+  type Inspection,
+} from "./context.js";
 
 /** The selected execution's data and any manual test data pinned over it. */
 export function NodeData(props: DataProps): React.JSX.Element {
@@ -179,7 +184,20 @@ function Items(
         </label>
       )}
       {current.length > 0 && (
-        <Schema value={(current[item] ?? current[0])?.json} path="$json" depth={0} />
+        <>
+          {inspection.inputField && (
+            <small>
+              Choose a field, then press Use field on a parameter. You can also drag the field
+              there.
+            </small>
+          )}
+          <Schema
+            value={(current[item] ?? current[0])?.json}
+            path="$json"
+            depth={0}
+            input={inspection.inputField}
+          />
+        </>
       )}
     </>
   );
@@ -296,7 +314,9 @@ function Schema({
   value,
   path,
   depth,
+  input,
 }: {
+  readonly input: InputFieldChoice | undefined;
   readonly value: unknown;
   readonly path: string;
   readonly depth: number;
@@ -307,25 +327,38 @@ function Schema({
   const entries = branch && expanded ? Object.entries(value) : [];
   return (
     <div className="meridian-workflow-schema">
+      {branch && input && (
+        <button
+          type="button"
+          aria-label={`Fields in ${path}`}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "−" : "+"}
+        </button>
+      )}
       <button
         type="button"
         draggable
         onDragStart={(event) => {
-          const expression = `={{ ${path} }}`;
+          const expression = inputExpression(path);
           event.dataTransfer.setData(EXPRESSION_FORMAT, expression);
           event.dataTransfer.setData("text/plain", expression);
         }}
-        aria-expanded={branch ? expanded : undefined}
+        aria-expanded={!input && branch ? expanded : undefined}
+        aria-pressed={input && input.path === path}
         onClick={() => {
-          setExpanded(!expanded);
+          if (input) input.choose(input.path === path ? undefined : path);
+          else setExpanded(!expanded);
         }}
       >
-        {branch ? (expanded ? "− " : "+ ") : ""}
+        {branch && !input ? (expanded ? "− " : "+ ") : ""}
         {path} · {Array.isArray(value) ? "array" : value === null ? "null" : typeof value}
       </button>
       {entries.slice(0, visible).map(([key, child]) => (
         <Schema
           key={key}
+          input={input}
           depth={depth + 1}
           path={
             Array.isArray(value) ? `${path}[${key}]` : `$lookup(${path}, ${JSON.stringify(key)})`

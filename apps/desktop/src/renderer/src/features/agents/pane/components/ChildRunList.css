@@ -13,6 +13,13 @@
   opacity: 1;
 }
 
+@media (pointer: coarse) {
+  .meridian-child-runs__fold {
+    opacity: 1;
+    justify-content: center;
+  }
+}
+
 .meridian-child-runs__preview {
   overflow: hidden;
   text-align: start;

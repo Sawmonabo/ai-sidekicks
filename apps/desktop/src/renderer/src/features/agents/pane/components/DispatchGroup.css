@@ -20,5 +20,6 @@
 
 .meridian-dispatch .meridian-child-runs__item {
   position: relative;
-  padding-inline-start: 1em;
+  min-block-size: var(--meridian-touch-floor, auto);
+  padding-inline-start: max(1em, var(--meridian-touch-floor, 0px));
 }

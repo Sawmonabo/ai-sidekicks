@@ -8,6 +8,12 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 import type { BuilderLocation } from "../author.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 
+/** A path chosen from the current input, available until applied or cleared. */
+export interface InputFieldChoice {
+  readonly path: string | undefined;
+  readonly choose: (path: string | undefined) => void;
+}
+
 /** One selected node and the saved workflow and run its inspector reads from. */
 export interface Inspection {
   readonly node: WorkflowTriggerNode;
@@ -19,12 +25,18 @@ export interface Inspection {
   readonly runDocument: WorkflowDocument | undefined;
   readonly location: BuilderLocation;
   readonly stale: boolean;
+  readonly inputField?: InputFieldChoice | undefined;
   /** The latest execution's input revision, independent of the pass being inspected. */
   readonly previewKey?: string | undefined;
 }
 
 /** A schema field dragged into a parameter carries the full expression. */
 export const EXPRESSION_FORMAT = "application/x-workflow-expression";
+
+/** A press and a drop insert the same reference, never the sample value. */
+export function inputExpression(path: string): string {
+  return `={{ ${path} }}`;
+}
 
 /** Keep incomplete text editable without sending an unreadable node to the graph or draft store. */
 export function inspectorInput(

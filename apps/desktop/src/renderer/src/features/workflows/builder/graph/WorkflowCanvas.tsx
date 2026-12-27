@@ -60,7 +60,7 @@ import { LinkEdge, type CanvasLink } from "./LinkEdge.js";
 import { KindLabel, Palette, KIND_DRAG_TYPE } from "./Palette.js";
 import { GRID, pasteSelection, selectionOf } from "./selection.js";
 import { StepNode, type StepBox } from "./StepNode.js";
-import { StickyNote, type CanvasNote } from "./StickyNote.js";
+import { ResizeNote, StickyNote, type CanvasNote } from "./StickyNote.js";
 
 interface CanvasProps {
   readonly comparison: VersionComparison | undefined;
@@ -232,6 +232,10 @@ export function WorkflowCanvas({
         },
       },
     });
+  const selectedNote =
+    editable && selected === undefined && selection.size === 1
+      ? boxes.find((box) => box.selected)
+      : undefined;
   // Deleting a dragged node unmounts its drag handler before the final position change.
   // Drop the whole gesture so Undo restores only positions saved in the document.
   if (moving.size > 0 && boxes.filter((box) => moving.has(box.id)).length !== moving.size) {
@@ -705,7 +709,16 @@ export function WorkflowCanvas({
             {editable && (selection.size > 0 || selectedLink !== undefined) && (
               <Panel position="top-center" className="meridian-workflow-selection">
                 <div ref={actions} className="meridian-workflow-line nowheel">
-                  {selection.size > 0 && <Move nudge={(x, y) => nudge(selection, x, y)} />}
+                  {selection.size > 0 && (
+                    <Move
+                      nodes={nodes}
+                      notes={layout?.notes ?? []}
+                      selected={selection}
+                      add={(id) => editing.updateSelection("nodes", [{ id, selected: true }])}
+                      nudge={(x, y) => nudge(selection, x, y)}
+                    />
+                  )}
+                  {selectedNote?.type === "note" && <ResizeNote {...selectedNote.data} />}
                   {source !== undefined && (
                     <Connect
                       key={selectedLink?.id ?? source.id}

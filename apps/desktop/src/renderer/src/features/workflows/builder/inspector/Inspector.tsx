@@ -26,7 +26,7 @@ import { kindOf } from "../../canvas/kinds.js";
 import { workflowNodes } from "../../canvas/nodes.js";
 import { replaceNode } from "../document.js";
 import { connectionPorts } from "../graph/connection.js";
-import { inspectorInput, type Inspection } from "./context.js";
+import { inspectorInput, type InputFieldChoice, type Inspection } from "./context.js";
 import { Parameters } from "./Parameters.js";
 import { TriggerInputs } from "./TriggerInputs.js";
 import { Webhook } from "./Webhook.js";
@@ -80,6 +80,16 @@ export function Inspector(props: Inspection): React.JSX.Element {
         ? "Output"
         : (selectedTab ?? initial);
   const showsParams = tab === "Parameters" || tab === "Input" || tab === "Schema";
+  const [chosen, setChosen] = useState<{ source: string; path: string }>();
+  const source = step && showsParams ? stepTabKey(step, "input") : undefined;
+  const inputField: InputFieldChoice | undefined =
+    source === undefined
+      ? undefined
+      : {
+          path: chosen?.source === source ? chosen.path : undefined,
+          choose: (path) => setChosen(path === undefined ? undefined : { source, path }),
+        };
+  const inspection = { ...props, inputField };
   const bindings = useBindingCatalog(showsParams && kind?.category === "agent");
   const secrets = useWorkflowSecrets(
     props.location.sources.bridge,
@@ -98,19 +108,27 @@ export function Inspector(props: Inspection): React.JSX.Element {
   const canPin = editing.graph.nodeHandles[node.id]?.canPin === true;
   const parameters =
     kind !== undefined ? (
-      <Parameters
-        secrets={secrets}
-        bindings={bindings}
-        inspection={{
-          ...props,
-          previewKey: latest === undefined ? undefined : stepTabKey(latest, "input"),
-        }}
-        specs={kind.params}
-        params={node.params}
-        update={(params, key) => {
-          edit({ ...node, params }, key);
-        }}
-      />
+      <>
+        {inputField?.path !== undefined && (
+          <div className="meridian-workflow-line">
+            <code className="meridian-workflow-chosen-field">{inputField.path}</code>
+            <ActionButton onClick={() => setChosen(undefined)}>Cancel</ActionButton>
+          </div>
+        )}
+        <Parameters
+          secrets={secrets}
+          bindings={bindings}
+          inspection={{
+            ...inspection,
+            previewKey: latest === undefined ? undefined : stepTabKey(latest, "input"),
+          }}
+          specs={kind.params}
+          params={node.params}
+          update={(params, key) => {
+            edit({ ...node, params }, key);
+          }}
+        />
+      </>
     ) : (
       <p role="alert">This node is unavailable.</p>
     );
@@ -162,6 +180,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
               key={value}
               aria-pressed={tab === value}
               onClick={() => {
+                setChosen(undefined);
                 setTab(value);
               }}
             >
@@ -178,6 +197,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
                 picked={picked}
                 passes={passes}
                 onSelectExecution={(index) => {
+                  setChosen(undefined);
                   setExecution({ runId: run.workflowRunId, index });
                 }}
               />
@@ -208,9 +228,8 @@ export function Inspector(props: Inspection): React.JSX.Element {
                 }}
               >
                 <summary>Input fields</summary>
-                <small>Drag a field onto a parameter to use its value.</small>
                 {schemaOpen && (
-                  <NodeData inspection={props} which="Schema" step={step} canPin={false} />
+                  <NodeData inspection={inspection} which="Schema" step={step} canPin={false} />
                 )}
               </details>
             )}
@@ -372,7 +391,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
                   ? tab
                   : `${tab}/${step.workflowRunId}/${String(step.executionIndex)}`
               }
-              inspection={props}
+              inspection={inspection}
               step={step}
               which={tab}
               canPin={canPin}

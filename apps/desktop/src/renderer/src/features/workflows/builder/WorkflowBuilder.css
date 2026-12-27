@@ -456,8 +456,14 @@
 .meridian-workflow-schema .meridian-workflow-schema {
   padding-inline-start: var(--meridian-space-3);
 }
-.meridian-workflow-schema button {
+.meridian-workflow-chosen-field,
+.meridian-workflow-schema button[draggable="true"] {
   font-family: var(--meridian-font-mono);
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.meridian-workflow-schema button[draggable="true"] {
   cursor: grab;
 }
 .meridian-workflow-validation {
