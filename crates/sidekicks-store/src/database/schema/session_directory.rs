@@ -357,12 +357,14 @@ CREATE INDEX idx_session_hand_offs_pending ON session_hand_offs(session_id)
 
 -- A chat's conversion: the session.convert key it runs under, the project mount it attached and
 -- the working tree it copies into, written as soon as the mount is, so a retry resumes there. One
--- per chat.
+-- per chat. Keep both folder identities and the current batch of unpublished copies.
 CREATE TABLE session_convert_requests (
   client_idempotency_key  TEXT NOT NULL PRIMARY KEY,
   session_id              TEXT NOT NULL UNIQUE,
   repo_mount_id           TEXT NOT NULL,
-  working_tree            TEXT NOT NULL
+  working_tree            TEXT NOT NULL,
+  folders                 TEXT NOT NULL CHECK(json_valid(folders)),
+  pending_copies          TEXT CHECK(pending_copies IS NULL OR json_valid(pending_copies))
 ) STRICT;
 
 -- Each workspace file a conversion has dealt with, recorded as its copy lands: copied, or not

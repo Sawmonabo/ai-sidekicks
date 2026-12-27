@@ -1,428 +1,343 @@
-//! The copy of a chat's workspace into the repository's working tree. Each file is written under a
-//! name of the daemon's own beside its target and published under its real name once whole, never
-//! replacing a file the repository holds, so a stop part way never leaves half a file under a name
-//! the repository's files use. No link is followed on either side: a link or a special file in the
-//! workspace is named and left, and a folder of the repository that is a link or a file takes
-//! nothing. Each file's outcome is recorded as it lands, while the copy goes on.
+//! Copy a chat in bounded batches. The writer records the exact temporary files before the
+//! first byte is copied, and commits the outcomes together with retirement of their claims.
+//! After interruption the same owner settles the batch before choosing any new files.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use rusqlite::types::Value;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::session::convert::SessionConvertSkipReason;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    RegularFileOpen, create_new_file, open_regular_file, os_text_stable_bytes,
+    DirectoryIdentity, HeldFolder, entry_identity, os_text_stable_bytes, real_path,
 };
-use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::publish_without_replacing::{PublishOutcome, publish_without_replacing};
-use sidekicks_std::missing_entry::is_gone;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::schema::session_directory::ConvertedFileOutcome;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_workspace::git::GIT_ENTRY_NAME;
-use tokio::task::{JoinError, JoinSet};
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workspace::git::is_checkout_path;
 
-use crate::convert::SessionConversionError;
+use super::SessionConversionError;
+use super::staging::{Preparation, PreparedCopy, Stage};
 
-// A file is written under this name, the session's id after it, in the folder it lands in, and
-// published under its own name once whole. Nothing but the session's conversion makes a file so
-// named.
-const COPY_IN_PROGRESS_NAME_PREFIX: &str = ".ai-sidekicks-copy-";
-
-// The mode a copy is written with, before its file takes the source's own.
-const COPY_MODE: u32 = 0o600;
-
-// The most file records waiting on their commit while the copy goes on: enough to keep the
-// writer's batches full, and the most landed copies a crash can leave unrecorded.
-const RECORDS_IN_FLIGHT_MAX: usize = 100;
+// Each copy pins the source file, temporary file and destination directory until settlement.
+const BATCH_SIZE: usize = 32;
 
 const RECORD_FILE_SQL: &str = "INSERT INTO session_convert_files
   (session_id, path_key, path, outcome) VALUES (@session_id, @path_key, @path, @outcome)";
 
-const COPYING: &str = "copying a chat's file into the repository";
+const RESERVE_SQL: &str = "UPDATE session_convert_requests SET pending_copies = @copies
+  WHERE session_id = @session_id AND pending_copies IS NULL";
 
-/// The folders one conversion copies between, and the session whose copies they hold.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+const SETTLE_SQL: &str = "UPDATE session_convert_requests SET pending_copies = NULL
+  WHERE session_id = @session_id";
+
+/// The resolved paths on the machine that owns the chat.
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ConversionFolders {
-    /// The session.
     pub(super) session_id: SessionId,
-    /// The chat's managed workspace.
     pub(super) workspace_root: PathBuf,
-    /// The repository's working tree the files go into.
     pub(super) working_tree: PathBuf,
 }
 
-/// One of the workspace's files: its path under the workspace, that path as its record keys it
-/// (each name's stable bytes, joined by the stable bytes of `/`, which no name holds), and as it
-/// is shown, `/`-separated with a name that is not Unicode written lossily.
-struct WorkspaceEntry {
-    relative: PathBuf,
+/// The two directory generations a retry must still name.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct FolderIdentities {
+    pub(super) workspace: DirectoryIdentity,
+    pub(super) project: DirectoryIdentity,
+}
+
+/// Both directories and their original identities.
+#[derive(Clone)]
+pub(super) struct SelectedFolders {
+    pub(super) paths: ConversionFolders,
+    pub(super) identities: FolderIdentities,
+}
+
+/// A path and the result the skipped-file list reads back.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Outcome {
     key: Vec<u8>,
     shown: String,
+    skipped: Option<SessionConvertSkipReason>,
 }
 
-/// What one workspace entry came to: copied, left out for a reason, or gone since the listing.
-enum EntryOutcome {
-    Copied,
-    Skipped(SessionConvertSkipReason),
-    Gone,
+/// The pending names are serialized on the owning disk. Windows never interprets the
+/// distribution's native file names, including names with non-Unicode bytes.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Update {
+    Reserved(String),
+    Settled(Vec<Outcome>),
 }
 
-/// What writing one entry's copy beside its target came to.
-enum WrittenCopy {
-    /// The copy is whole at `copy_path`, to be published at `target` and given `permissions`.
-    Written {
-        copy: File,
-        copy_path: PathBuf,
-        target: PathBuf,
-        permissions: Permissions,
-    },
-    Skipped(SessionConvertSkipReason),
-    Gone,
-}
-
-/// A completed copy is recorded locally or by the owning daemon on Windows.
+/// Commit locally or send the same update to the daemon hosting the database.
 pub(super) enum Recorder<'a> {
-    Native(&'a Arc<DatabaseWriter>),
+    Native(&'a DatabaseWriter),
     Distribution(&'a mut sidekicks_platforms::wsl::WslStream),
 }
 
-/// Copies each workspace file the conversion has not yet dealt with into the working tree, in name
-/// order, once the copy a stop part way left is removed, and records each outcome through `writer`
-/// as it lands. At most [`RECORDS_IN_FLIGHT_MAX`] records wait at once, and every one has settled
-/// before this answers, so each landed copy is counted. A failed copy or record stops the copy and
-/// is answered.
-pub(super) async fn copy_workspace_files(
-    folders: &ConversionFolders,
-    dealt_with: &HashSet<Vec<u8>>,
-    mut writer: Recorder<'_>,
-) -> Result<(), SessionConversionError> {
-    let pending = list_pending_entries(folders, dealt_with).await?;
-    remove_copies_beside(folders, &pending).await?;
-    let mut records = JoinSet::new();
-    let mut record_failure = None;
-    let mut copy_failure = None;
-    for entry in &pending {
-        let outcome = match copy_entry(folders, entry).await {
-            Ok(outcome) => outcome,
-            Err(failure) => {
-                copy_failure = Some(failure);
-                break;
-            }
-        };
-        let skipped = match outcome {
-            EntryOutcome::Copied => None,
-            EntryOutcome::Skipped(reason) => Some(reason),
-            EntryOutcome::Gone => continue,
-        };
-        let writer = match &mut writer {
-            Recorder::Distribution(stream) => {
-                super::distribution::record(stream, &entry.key, &entry.shown, skipped).await?;
-                continue;
-            }
-            Recorder::Native(writer) => Arc::clone(writer),
-        };
-        let statement =
-            record_file_statement(folders.session_id, entry.key.clone(), &entry.shown, skipped);
-        records.spawn(async move { writer.write(vec![statement]).await.map(drop) });
-        if records.len() >= RECORDS_IN_FLIGHT_MAX
-            && let Some(landed) = records.join_next().await
-        {
-            note_record(landed, &mut record_failure);
-            if record_failure.is_some() {
-                break;
-            }
-        }
-    }
-    while let Some(landed) = records.join_next().await {
-        note_record(landed, &mut record_failure);
-    }
-    match (copy_failure, record_failure) {
-        (Some(failure), _) | (None, Some(failure)) => Err(failure),
-        (None, None) => Ok(()),
-    }
-}
-
-/// Removes the copy a conversion that stopped part way was writing under the daemon's name. Its
-/// copy never got a record, so it sits in the folder of one of the files not yet dealt with.
-pub(super) async fn remove_stopped_copy(
-    folders: &ConversionFolders,
-    dealt_with: &HashSet<Vec<u8>>,
-) -> Result<(), SessionConversionError> {
-    let pending = list_pending_entries(folders, dealt_with).await?;
-    remove_copies_beside(folders, &pending).await
-}
-
-// Keeps a record's failure, the first one only: a failing writer fails every write after with the
-// same reason.
-fn note_record(
-    landed: Result<Result<(), WriteError>, JoinError>,
-    record_failure: &mut Option<SessionConversionError>,
-) {
-    let failure = match landed {
-        Ok(Ok(())) => return,
-        Ok(Err(write)) => SessionConversionError::Write(write),
-        Err(join) => SessionConversionError::File(io::Error::other(join)),
-    };
-    record_failure.get_or_insert(failure);
-}
-
-// The workspace's files the conversion has yet to deal with, in name order.
-async fn list_pending_entries(
-    folders: &ConversionFolders,
-    dealt_with: &HashSet<Vec<u8>>,
-) -> Result<Vec<WorkspaceEntry>, SessionConversionError> {
-    let workspace_root = folders.workspace_root.clone();
-    let working_tree = folders.working_tree.clone();
-    let mut entries = on_blocking_thread(move || {
-        list_workspace_entries(&workspace_root, &working_tree).map_err(SessionConversionError::File)
-    })
-    .await?;
-    entries.retain(|entry| !dealt_with.contains(&entry.key));
-    Ok(entries)
-}
-
-async fn remove_copies_beside(
-    folders: &ConversionFolders,
-    pending: &[WorkspaceEntry],
-) -> Result<(), SessionConversionError> {
-    let copy_name = copy_name_of(folders.session_id);
-    let copy_paths: BTreeSet<PathBuf> = pending
-        .iter()
-        .map(|entry| {
-            let folder = entry.relative.parent().unwrap_or(Path::new(""));
-            folders.working_tree.join(folder).join(&copy_name)
+impl ConversionFolders {
+    /// Read the folder identities on their own disk. Refuse an unresolved or displaced name.
+    pub(super) async fn select(self) -> Result<SelectedFolders, SessionConversionError> {
+        on_blocking_thread(move || {
+            let identities = FolderIdentities {
+                workspace: DirectoryIdentity::read(&self.workspace_root)?,
+                project: DirectoryIdentity::read(&self.working_tree)?,
+            };
+            let selected = SelectedFolders {
+                paths: self,
+                identities,
+            };
+            selected.verify()?;
+            Ok(selected)
         })
-        .collect();
-    on_blocking_thread(move || {
-        for copy_path in copy_paths {
-            match fs::remove_file(&copy_path) {
-                Ok(()) => {}
-                // Nothing was left there, or the repository holds no folder there to have held it.
-                Err(error) if is_gone(&error) => {}
-                Err(error) => return Err(SessionConversionError::File(error)),
+        .await
+    }
+}
+
+impl SelectedFolders {
+    /// Require both canonical paths and the original directories at those paths.
+    pub(super) fn verify(&self) -> io::Result<()> {
+        for (path, expected) in [
+            (&self.paths.workspace_root, self.identities.workspace),
+            (&self.paths.working_tree, self.identities.project),
+        ] {
+            if real_path(path)? != *path || DirectoryIdentity::read(path)? != expected {
+                return Err(io::ErrorKind::InvalidData.into());
             }
         }
         Ok(())
-    })
-    .await
-}
+    }
 
-// Every entry of the workspace but its folders, in key order: files, links and special files
-// alike, each left to the copy to tell apart on the opened entry. The walk never descends through
-// a link, so nothing outside the workspace is listed, and it leaves out the workspace's own
-// repository at its root and the working tree when that sits inside the workspace, so the
-// repository is never copied into itself. A folder removed while the walk runs holds nothing.
-fn list_workspace_entries(
-    workspace_root: &Path,
-    working_tree: &Path,
-) -> io::Result<Vec<WorkspaceEntry>> {
-    let mut entries = Vec::new();
-    let mut folders = vec![(PathBuf::new(), Vec::new(), String::new())];
-    while let Some((folder, folder_key, folder_shown)) = folders.pop() {
-        let listing = match fs::read_dir(workspace_root.join(&folder)) {
-            Ok(listing) => listing,
-            Err(error) if is_gone(&error) => continue,
-            Err(error) => return Err(error),
+    /// Settle any interrupted batch and optionally continue the copy. Stop on a failed
+    /// claim, publication or durable write, keeping unresolved claims for recovery.
+    pub(super) async fn copy_workspace_files(
+        &self,
+        pending: Option<String>,
+        dealt_with: Option<HashSet<Vec<u8>>>,
+        mut writer: Recorder<'_>,
+    ) -> Result<(), SessionConversionError> {
+        let session = self.paths.session_id;
+        let mut recovered = HashSet::new();
+        if let Some(pending) = pending {
+            let outcomes = self.recover(pending).await?;
+            recovered.extend(outcomes.iter().map(|outcome| outcome.key.clone()));
+            writer.record(session, Update::Settled(outcomes)).await?;
+        }
+        let Some(dealt_with) = dealt_with else {
+            return Ok(());
         };
-        for listed in listing {
-            let listed = listed?;
-            let name = listed.file_name();
-            // The workspace's own repository is the daemon's record of the chat, never one of its
-            // files.
-            if folder_key.is_empty() && name == GIT_ENTRY_NAME {
-                continue;
-            }
-            let relative = folder.join(&name);
-            let key = record_key(&folder_key, &name);
-            let shown = shown_path(&folder_shown, &name);
-            if listed.file_type()?.is_dir() {
-                if workspace_root.join(&relative) != working_tree {
-                    folders.push((relative, key, shown));
+        let folders = self.clone();
+        let entries = on_blocking_thread(move || {
+            let mut entries = folders.list_workspace_entries()?;
+            entries.retain(|(_, key)| !dealt_with.contains(key) && !recovered.contains(key));
+            Ok(entries)
+        })
+        .await?;
+
+        for batch in entries.chunks(BATCH_SIZE) {
+            let paths = batch.to_owned();
+            let folders = self.clone();
+            let (copies, mut outcomes) = on_blocking_thread(move || {
+                let mut copies = Vec::new();
+                let mut outcomes = Vec::new();
+                for (path, key) in paths {
+                    match PreparedCopy::prepare(&folders, &path)? {
+                        Preparation::Copy(copy) => copies.push(copy),
+                        Preparation::Skip(reason) => {
+                            outcomes.push(Outcome::new(&path, key, Some(reason)))
+                        }
+                        Preparation::Gone => {}
+                    }
                 }
-            } else {
-                entries.push(WorkspaceEntry {
-                    relative,
-                    key,
-                    shown,
-                });
+                Ok((copies, outcomes))
+            })
+            .await?;
+            if !copies.is_empty() {
+                let stages: Vec<_> = copies.iter().map(|copy| &copy.stage).collect();
+                let pending = serde_json::to_string(&stages)
+                    .map_err(|error| SessionConversionError::File(error.into()))?;
+                writer
+                    .record(session, Update::Reserved(pending.clone()))
+                    .await?;
+                let folders = self.clone();
+                let published = on_blocking_thread(move || {
+                    for copy in copies {
+                        let relative = copy.stage.relative();
+                        let skipped = copy.publish(&folders)?;
+                        outcomes.push(Outcome::new(&relative, record_key(&relative), skipped));
+                    }
+                    Ok(outcomes)
+                })
+                .await;
+                outcomes = match published {
+                    Ok(outcomes) => outcomes,
+                    Err(error) => {
+                        // A later file failed. Count the files already published, and leave
+                        // the pending claim in place if cleanup itself could not finish.
+                        let landed = self.recover(pending).await?;
+                        writer.record(session, Update::Settled(landed)).await?;
+                        return Err(error);
+                    }
+                };
+            }
+            writer.record(session, Update::Settled(outcomes)).await?;
+        }
+        let folders = self.clone();
+        on_blocking_thread(move || folders.verify()).await
+    }
+
+    async fn recover(&self, pending: String) -> Result<Vec<Outcome>, SessionConversionError> {
+        let folders = self.clone();
+        on_blocking_thread(move || {
+            let stages: Vec<Stage> = serde_json::from_str(&pending)?;
+            let mut landed = Vec::new();
+            for stage in stages {
+                if stage.settle(&folders)? {
+                    let relative = stage.relative();
+                    landed.push(Outcome::new(&relative, record_key(&relative), None));
+                }
+            }
+            Ok(landed)
+        })
+        .await
+    }
+
+    // Read through the directory selected without links. Leave the managed repository
+    // metadata and a nested destination out of the walk.
+    fn list_workspace_entries(&self) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+        let root = &self.paths.workspace_root;
+        let mut entries = Vec::new();
+        let mut folders = vec![PathBuf::new()];
+        while let Some(folder) = folders.pop() {
+            let path = root.join(&folder);
+            let Some(held) = HeldFolder::open_stored(root, &path).none_if_missing()? else {
+                continue;
+            };
+            held.require_named_entry(&path)?;
+            for name in held.entry_names()? {
+                let relative = folder.join(name?);
+                if !is_checkout_path(&relative) {
+                    continue;
+                }
+                let Some(entry) = entry_identity(&root.join(&relative)).none_if_missing()? else {
+                    continue;
+                };
+                if entry.is_folder {
+                    if entry.identity != self.identities.project.identity {
+                        folders.push(relative);
+                    }
+                } else {
+                    let key = record_key(&relative);
+                    entries.push((relative, key));
+                }
             }
         }
+        entries.sort_by(|left, right| left.1.cmp(&right.1));
+        Ok(entries)
     }
-    entries.sort_by(|left, right| left.key.cmp(&right.key));
-    Ok(entries)
 }
 
-// The record key of `name` in the folder keyed `folder_key`: the name's stable bytes, never a text
-// form, so two names take two keys whatever they hold and the same name keeps its key across
-// builds.
-fn record_key(folder_key: &[u8], name: &OsStr) -> Vec<u8> {
-    let mut key = folder_key.to_vec();
-    if !key.is_empty() {
-        key.extend_from_slice(&os_text_stable_bytes(OsStr::new("/")));
+impl Outcome {
+    fn new(relative: &Path, key: Vec<u8>, skipped: Option<SessionConvertSkipReason>) -> Self {
+        let shown = relative
+            .iter()
+            .map(OsStr::to_string_lossy)
+            .collect::<Vec<_>>()
+            .join("/");
+        Self {
+            key,
+            shown,
+            skipped,
+        }
     }
-    key.extend_from_slice(&os_text_stable_bytes(name));
+
+    fn into_statement(self, session_id: SessionId) -> WriteStatement {
+        let outcome: &'static str = match self.skipped {
+            Some(reason) => reason.into(),
+            None => ConvertedFileOutcome::Copied.into(),
+        };
+        WriteStatement {
+            sql: RECORD_FILE_SQL.into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@session_id", session_id.text().as_str()),
+                (Cow::Borrowed("@path_key"), Value::Blob(self.key)),
+                text_binding("@path", &self.shown),
+                text_binding("@outcome", outcome),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
+}
+
+// Use the native bytes for each component, with a stable slash even on Windows.
+fn record_key(relative: &Path) -> Vec<u8> {
+    let mut key = Vec::new();
+    for name in relative.iter() {
+        if !key.is_empty() {
+            key.extend_from_slice(&os_text_stable_bytes(OsStr::new("/")));
+        }
+        key.extend_from_slice(&os_text_stable_bytes(name));
+    }
     key
 }
 
-fn shown_path(folder_shown: &str, name: &OsStr) -> String {
-    let name = name.to_string_lossy();
-    if folder_shown.is_empty() {
-        name.into_owned()
-    } else {
-        format!("{folder_shown}/{name}")
-    }
-}
-
-// Copies one regular file, never replacing anything: the copy is written beside the target, then
-// published under the target's name without replacing, so a path the repository already holds, a
-// link there included, is skipped, and takes the source's permissions once it has the name.
-async fn copy_entry(
-    folders: &ConversionFolders,
-    entry: &WorkspaceEntry,
-) -> Result<EntryOutcome, SessionConversionError> {
-    let workspace_root = folders.workspace_root.clone();
-    let working_tree = folders.working_tree.clone();
-    let relative = entry.relative.clone();
-    let copy_name = copy_name_of(folders.session_id);
-    let written = on_blocking_thread(move || {
-        write_copy(&workspace_root, &working_tree, &relative, &copy_name)
-    })
-    .await?;
-    let (copy, copy_path, target, permissions) = match written {
-        WrittenCopy::Written {
-            copy,
-            copy_path,
-            target,
-            permissions,
-        } => (copy, copy_path, target, permissions),
-        WrittenCopy::Skipped(reason) => return Ok(EntryOutcome::Skipped(reason)),
-        WrittenCopy::Gone => return Ok(EntryOutcome::Gone),
-    };
-    match publish_without_replacing(&copy_path, &target).await? {
-        PublishOutcome::Published => {
-            // Keep the temporary entry writable for cleanup. Once published, apply permissions
-            // to this copy even if another writer has since taken the target's name.
-            tokio::fs::File::from_std(copy)
-                .set_permissions(permissions)
-                .await
-                .map_err(SessionConversionError::File)?;
-            Ok(EntryOutcome::Copied)
-        }
-        PublishOutcome::TargetExists => Ok(EntryOutcome::Skipped(
-            SessionConvertSkipReason::RepositoryHasFile,
-        )),
-    }
-}
-
-// Opens the source through no link in its path under the workspace, and writes its bytes to a new
-// file named `copy_name` in the target's folder, each folder on the way a real folder of the
-// repository, made when missing. A failed write removes the copy, so the repository keeps no part
-// of the file.
-fn write_copy(
-    workspace_root: &Path,
-    working_tree: &Path,
-    relative: &Path,
-    copy_name: &str,
-) -> Result<WrittenCopy, SessionConversionError> {
-    let opened =
-        open_regular_file(workspace_root, relative).map_err(SessionConversionError::File)?;
-    let mut source = match opened {
-        RegularFileOpen::Opened(file) => file,
-        RegularFileOpen::Link => return Ok(WrittenCopy::Skipped(SessionConvertSkipReason::Link)),
-        RegularFileOpen::SpecialFile => {
-            return Ok(WrittenCopy::Skipped(SessionConvertSkipReason::SpecialFile));
-        }
-        RegularFileOpen::Gone => return Ok(WrittenCopy::Gone),
-    };
-    let mut folder = working_tree.to_path_buf();
-    if let Some(parent) = relative.parent() {
-        for component in parent.components() {
-            folder.push(component);
-            if !holds_own_folder(&folder).map_err(SessionConversionError::File)? {
-                return Ok(WrittenCopy::Skipped(
-                    SessionConvertSkipReason::RepositoryPathNotAFolder,
-                ));
+impl Recorder<'_> {
+    /// Apply one batch transaction or fail without acknowledging it to the guest.
+    pub(super) async fn record(
+        &mut self,
+        session_id: SessionId,
+        update: Update,
+    ) -> Result<(), SessionConversionError> {
+        let writer = match self {
+            Self::Native(writer) => writer,
+            Self::Distribution(stream) => {
+                stream
+                    .reply(&Some(update))
+                    .await
+                    .map_err(SessionConversionError::File)?;
+                return stream
+                    .read_reply::<()>()
+                    .await
+                    .map_err(SessionConversionError::File);
             }
-        }
-    }
-    let permissions = source
-        .metadata()
-        .map_err(SessionConversionError::File)?
-        .permissions();
-    let copy_path = folder.join(copy_name);
-    let mut copy = create_new_file(&copy_path, COPY_MODE).map_err(SessionConversionError::File)?;
-    if let Err(failure) = io::copy(&mut source, &mut copy) {
-        drop(copy);
-        let removal = fs::remove_file(&copy_path).err();
-        return Err(CleanupFailures::new(failure, removal.into_iter().collect(), COPYING).into());
-    }
-    Ok(WrittenCopy::Written {
-        copy,
-        copy_path,
-        target: working_tree.join(relative),
-        permissions,
-    })
-}
-
-// Whether `folder` is a real folder of the repository, made when missing. A link or a file there
-// means the repository holds that path, and a link is never written through.
-fn holds_own_folder(folder: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(folder) {
-        Ok(metadata) => return Ok(metadata.is_dir()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    match fs::create_dir(folder) {
-        Ok(()) => Ok(true),
-        // Made meanwhile; only a real folder holds the copy.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            Ok(fs::symlink_metadata(folder)?.is_dir())
-        }
-        Err(error) => Err(error),
+        };
+        let mut statements = Vec::new();
+        let mut bindings = vec![text_binding("@session_id", session_id.text().as_str())];
+        let sql = match update {
+            Update::Reserved(copies) => {
+                bindings.push(text_binding("@copies", &copies));
+                RESERVE_SQL
+            }
+            Update::Settled(outcomes) => {
+                statements.extend(
+                    outcomes
+                        .into_iter()
+                        .map(|item| item.into_statement(session_id)),
+                );
+                SETTLE_SQL
+            }
+        };
+        statements.push(WriteStatement {
+            sql: sql.into(),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: Some(1),
+        });
+        writer.write(statements).await?;
+        Ok(())
     }
 }
 
-fn copy_name_of(session_id: SessionId) -> String {
-    format!(
-        "{COPY_IN_PROGRESS_NAME_PREFIX}{}",
-        session_id.text().as_str()
-    )
-}
-
-pub(super) fn record_file_statement(
-    session_id: SessionId,
-    key: Vec<u8>,
-    path: &str,
-    skipped: Option<SessionConvertSkipReason>,
-) -> WriteStatement {
-    let outcome: &'static str = match skipped {
-        Some(reason) => reason.into(),
-        None => ConvertedFileOutcome::Copied.into(),
-    };
-    WriteStatement {
-        sql: RECORD_FILE_SQL.into(),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@session_id", session_id.text().as_str()),
-            (Cow::Borrowed("@path_key"), Value::Blob(key)),
-            text_binding("@path", path),
-            text_binding("@outcome", outcome),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
-// Runs `work` off the async workers.
 async fn on_blocking_thread<Output: Send + 'static>(
-    work: impl FnOnce() -> Result<Output, SessionConversionError> + Send + 'static,
+    work: impl FnOnce() -> io::Result<Output> + Send + 'static,
 ) -> Result<Output, SessionConversionError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|join| SessionConversionError::File(io::Error::other(join)))?
+        .map_err(io::Error::other)
+        .and_then(std::convert::identity)
+        .map_err(SessionConversionError::File)
 }

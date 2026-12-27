@@ -25,7 +25,9 @@ use crate::windows::entry_identity::{is_marked_for_deletion, named_identity};
 use crate::windows::folder_security::FolderSecurity;
 #[cfg(target_os = "windows")]
 use crate::windows::private_folder::{open_private_lock_file, verify_private_lock_file};
-use crate::{AtomicWriteError, HeldFolder, LeftoverSweep, RegularFileChange};
+use crate::{
+    AtomicWriteError, DirectoryIdentity, FileFacts, HeldFolder, LeftoverSweep, RegularFileChange,
+};
 
 // A sweep can remove the writer's file between its creation and its lock.
 const HELD_CREATE_ATTEMPTS: usize = 8;
@@ -168,6 +170,85 @@ impl PrivateFileLock {
 }
 
 impl HeldTemporary {
+    /// Start a locked copy. On POSIX a private stage protects the source of the
+    /// rename. Windows pins the file itself against deletion and other writers.
+    /// Refuse a collision, an unsuccessful lock or a displaced parent.
+    pub fn create_copy(parent: &HeldFolder, folder: &Path) -> io::Result<Self> {
+        let name = crate::regular_write::staging_name()?;
+        let path = folder.join(&name);
+        let access = TemporaryAccess::Mode(0o600);
+        #[cfg(unix)]
+        let (parent, file, path) = {
+            use nix::fcntl::OFlag;
+            use nix::sys::stat::Mode;
+
+            let stage = parent.create_held_private_child(folder, name.as_ref())?;
+            stage.lock_copy_stage(&path)?;
+            let contents = Path::new(crate::regular_write::STAGE_CONTENTS);
+            let file = stage.create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)?;
+            (stage, file, path.join(contents))
+        };
+        #[cfg(target_os = "windows")]
+        let (parent, file) = (
+            HeldFolder {
+                folder: parent.folder.try_clone()?,
+            },
+            parent.create_temporary(folder, Path::new(&name), access, true)?,
+        );
+        file.try_lock().map_err(io::Error::from)?;
+        let copy = Self {
+            file,
+            parent,
+            path,
+            access,
+            sweep: LeftoverSweep::Swept,
+            // The recorded owner must verify even an interrupted prefix before
+            // disposal. A dropped writer cannot assume the bytes are still its own.
+            pending: false,
+        };
+        copy.verify()?;
+        Ok(copy)
+    }
+
+    /// The direct entry holding this copy, with its directory generation if
+    /// the system uses a directory stage. Fail on a lost selection.
+    pub fn copy_entry(&self) -> io::Result<(&Path, Option<DirectoryIdentity>)> {
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let identity = DirectoryIdentity::from_open_directory(&self.parent.folder)?;
+            Ok((self.folder(), Some(identity)))
+        }
+        #[cfg(target_os = "windows")]
+        Ok((self.path(), None))
+    }
+
+    /// Publish an exclusively created copy into the originally selected parent.
+    /// Refuse a changed copy, a failed check, a lost name or a creation race.
+    pub fn publish_copy_while(
+        self,
+        destination: &HeldFolder,
+        target: &Path,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        check_child_name(target.as_os_str())?;
+        let (entry, _) = self.copy_entry()?;
+        let path = entry.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        destination.require_named_entry(path)?;
+        #[cfg(unix)]
+        {
+            ready()?;
+            self.verify()?;
+            self.parent
+                .publish_copy_payload(self.folder(), &self.file, destination, target)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut copy = self;
+            copy.publish_new_while(target, ready)
+        }
+    }
+
     /// Create a locked private file under a fresh direct name. Fail on an
     /// occupied name, an unsafe directory, or repeated loss to the sweeper.
     pub fn create_private(
@@ -382,6 +463,56 @@ impl Drop for HeldTemporary {
 }
 
 impl HeldFolder {
+    /// Reclaim an interrupted copy only through its recorded stage and a
+    /// final check of the actual idle file. Refuse a changed or busy selection.
+    pub fn retire_copy_while(
+        &self,
+        folder: &Path,
+        name: &Path,
+        directory: Option<DirectoryIdentity>,
+        check: impl FnOnce(&File, FileFacts) -> io::Result<()>,
+    ) -> io::Result<()> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        #[cfg(unix)]
+        let stage = {
+            let original = directory
+                .filter(|id| !id.is_ambiguous())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let path = folder.join(name);
+            let held = Self::open_stored(folder, &path)?;
+            held.require_identity(&path, original)?;
+            held.lock_copy_stage(&path)?;
+            (held, path)
+        };
+        #[cfg(unix)]
+        let (parent, path, child) = (
+            &stage.0,
+            stage.1.as_path(),
+            Path::new(crate::regular_write::STAGE_CONTENTS),
+        );
+        #[cfg(target_os = "windows")]
+        let (parent, path, child) = {
+            if directory.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            (self, folder, name)
+        };
+        if let Some((file, facts)) = parent.open_isolated_file(path, child)? {
+            file.try_lock_shared().map_err(io::Error::from)?;
+            if !parent.remove_regular_file_while(path, child, &file, || {
+                check(&file, facts)?;
+                self.require_named_entry(folder)?;
+                Ok(crate::file_facts_of(&file)? == facts)
+            })? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        #[cfg(unix)]
+        parent.remove_empty(path)?;
+        self.flush(folder)
+    }
+
     /// Create only a direct child. Refuse an unsafe private parent before
     /// opening even an empty file, and an occupied name for either mode.
     pub(crate) fn create_temporary(

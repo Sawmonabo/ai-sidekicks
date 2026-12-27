@@ -14,7 +14,9 @@ use sidekicks_contracts::session::convert::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_platforms::{os_text_stable_bytes, real_path};
+use sidekicks_platforms::{
+    DirectoryIdentity, HeldFolder, HeldTemporary, os_text_stable_bytes, real_path,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -33,6 +35,8 @@ use sidekicks_workspace::project::test_doubles::{FoldersThere, Unreached};
 use sidekicks_workspace::repo::mount::service::RepoMountService;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
+use super::copy::FolderIdentities;
+use super::staging::Stage;
 use super::{SessionConversion, SessionConversionDeps, SessionConversionError};
 use crate::changes::SessionChanges;
 use crate::directory::run_activity::ProjectSessionActivityReader;
@@ -155,8 +159,7 @@ async fn a_copy_cut_short_is_removed_at_start_and_on_resume() {
     let fixture = Fixture::new().await;
     fixture.record_stopped_conversion().await;
     write(&fixture.workspace.join("sub/b.txt"), "chat b");
-    let leftover = fixture.roots.repository.join("sub").join(copy_name());
-    write(&leftover, "chat");
+    let leftover = fixture.interrupt_copy();
 
     fixture
         .conversion
@@ -167,7 +170,7 @@ async fn a_copy_cut_short_is_removed_at_start_and_on_resume() {
     assert!(!leftover.exists(), "the start removed the copy cut short");
     assert!(!fixture.roots.repository.join("sub/b.txt").exists());
 
-    write(&leftover, "chat");
+    let leftover = fixture.interrupt_copy();
     fixture
         .convert(&fixture.roots.repository, SECOND_KEY)
         .await
@@ -376,6 +379,30 @@ impl Fixture {
         .await;
     }
 
+    fn interrupt_copy(&self) -> PathBuf {
+        let folder = self.roots.repository.join("sub");
+        fs::create_dir_all(&folder).expect("the destination folder");
+        let parent = HeldFolder::open(&folder).expect("the copy's folder opens");
+        let copy = HeldTemporary::create_copy(&parent, &folder).expect("the copy starts");
+        let path = copy.path().to_owned();
+        let target = Path::new("sub/b.txt");
+        let source = fs::File::open(self.workspace.join(target)).expect("the original file");
+        let stage = Stage::new(target, &copy, &source).expect("the claim");
+        self.roots
+            .rows
+            .execute(
+                "UPDATE session_convert_requests SET pending_copies = ?1 WHERE session_id = ?2",
+                params![
+                    serde_json::to_string(&[stage]).expect("the copy's claim"),
+                    SESSION_ID
+                ],
+            )
+            .expect("the interrupted copy is recorded");
+        copy.keep();
+        write(&path, "chat");
+        path
+    }
+
     /// Records a conversion of the chat into the repository that stopped once `a.txt` was copied,
     /// that copy left in the repository.
     async fn record_stopped_conversion(&self) {
@@ -388,12 +415,19 @@ impl Fixture {
             .rows
             .execute(
                 "INSERT INTO session_convert_requests (client_idempotency_key, session_id, \
-                 repo_mount_id, working_tree) VALUES (?1, ?2, ?3, ?4)",
+                 repo_mount_id, working_tree, folders) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     FIRST_KEY,
                     SESSION_ID,
                     MOUNT_ID,
-                    working_tree.to_string_lossy()
+                    working_tree.to_string_lossy(),
+                    serde_json::to_string(&FolderIdentities {
+                        workspace: DirectoryIdentity::read(&self.workspace)
+                            .expect("the chat's folder"),
+                        project: DirectoryIdentity::read(&working_tree)
+                            .expect("the project's folder"),
+                    })
+                    .expect("both identities")
                 ],
             )
             .expect("the stopped conversion is stored");
@@ -444,8 +478,4 @@ fn skipped(path: &str, reason: SessionConvertSkipReason) -> SessionConvertSkippe
         path: FilesystemPath::new(path.to_owned()).expect("a wire path"),
         reason,
     }
-}
-
-fn copy_name() -> String {
-    format!(".ai-sidekicks-copy-{SESSION_ID}")
 }

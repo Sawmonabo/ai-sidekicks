@@ -1,13 +1,11 @@
-//! The guest copies in place. Only the record keys, names and outcomes cross the channel.
-//! The Windows writer acknowledges each outcome before the guest publishes another file.
+//! Run the same copy owner on the disk holding the chat. A guest returns both folder identities
+//! before Windows authorizes a batch. Only claims and outcomes cross the channel.
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::WslPlace;
-use sidekicks_contracts::session::convert::SessionConvertSkipReason;
+use sidekicks_contracts::place::Place;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -16,15 +14,12 @@ use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 
 use super::SessionConversionError;
-use super::copy::{
-    ConversionFolders, Recorder, copy_workspace_files, record_file_statement, remove_stopped_copy,
-};
+use super::copy::{ConversionFolders, Recorder, SelectedFolders, Update};
 
 /// A chat conversion on one distribution, or recovery of an unfinished conversion.
 #[derive(Serialize, Deserialize)]
 pub struct Request {
     folders: ConversionFolders,
-    is_removal: bool,
 }
 
 impl Operation for Request {
@@ -32,113 +27,138 @@ impl Operation for Request {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Update {
-    Landed {
-        key: Vec<u8>,
-        path: String,
-        skipped: Option<SessionConvertSkipReason>,
-    },
-    Done,
+struct Resume {
+    pending: Option<String>,
+    recovery_only: bool,
 }
 
-/// Copies a managed workspace or removes unpublished temporary files after a stop.
+/// A local selection or an open conversation with the owning distribution.
+pub(super) struct Conversion {
+    pub(super) folders: SelectedFolders,
+    guest: Option<WslStream>,
+}
+
+impl Conversion {
+    /// Identify both folders before attachment. Propagate selection and channel failures.
+    pub(super) async fn select(
+        spawner: &Spawner,
+        place: Option<&Place>,
+        paths: ConversionFolders,
+    ) -> Result<Self, SessionConversionError> {
+        let Some(Place::Wsl(place)) = place else {
+            return Ok(Self {
+                folders: paths.select().await?,
+                guest: None,
+            });
+        };
+        let request = Request {
+            folders: paths.clone(),
+        };
+        let mut stream = wsl::open(spawner, place, &request)
+            .await
+            .map_err(SessionConversionError::File)?;
+        let identities = stream
+            .read_reply()
+            .await
+            .map_err(SessionConversionError::File)?;
+        Ok(Self {
+            folders: SelectedFolders { paths, identities },
+            guest: Some(stream),
+        })
+    }
+
+    /// Recover, then copy if requested. Fail without acknowledging an uncommitted update.
+    pub(super) async fn run(
+        self,
+        pending: Option<String>,
+        dealt_with: Option<HashSet<Vec<u8>>>,
+        writer: &DatabaseWriter,
+    ) -> Result<(), SessionConversionError> {
+        let mut recorder = Recorder::Native(writer);
+        let Some(mut stream) = self.guest else {
+            return self
+                .folders
+                .copy_workspace_files(pending, dealt_with, recorder)
+                .await;
+        };
+        let recovery_only = dealt_with.is_none();
+        stream
+            .reply(&Resume {
+                pending,
+                recovery_only,
+            })
+            .await
+            .map_err(SessionConversionError::File)?;
+        if let Some(keys) = dealt_with {
+            for key in keys {
+                stream
+                    .reply(&Some(key))
+                    .await
+                    .map_err(SessionConversionError::File)?;
+            }
+            stream
+                .reply(&None::<Vec<u8>>)
+                .await
+                .map_err(SessionConversionError::File)?;
+        }
+        while let Some(update) = stream
+            .read_reply::<Option<Update>>()
+            .await
+            .map_err(SessionConversionError::File)?
+        {
+            if recovery_only && matches!(update, Update::Reserved(_)) {
+                return Err(SessionConversionError::File(
+                    io::ErrorKind::InvalidData.into(),
+                ));
+            }
+            recorder
+                .record(self.folders.paths.session_id, update)
+                .await?;
+            stream
+                .reply(&())
+                .await
+                .map_err(SessionConversionError::File)?;
+        }
+        Ok(())
+    }
+}
+
+/// Copy a managed workspace or settle pending publications. Refuse changed folders or a
+/// workspace outside the distribution's own managed root. Propagate copy and channel failures.
 pub async fn serve(
     git: &GitRunner,
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
-    let Request {
-        folders,
-        is_removal,
-    } = serde_json::from_value(arguments)?;
+    let Request { folders } = serde_json::from_value(arguments)?;
     let home = wsl::guest_folders(git.spawner())?
         .data
         .parent()
         .ok_or_else(|| io::Error::other("no distribution home"))?;
     let workspaces = resolve_real_path(&managed_workspaces_folder(home)).await?;
-    if folders.workspace_root.parent() != Some(&workspaces)
-        || !folders.working_tree.is_absolute()
-        || resolve_real_path(&folders.workspace_root).await? != folders.workspace_root
-        || resolve_real_path(&folders.working_tree).await? != folders.working_tree
-    {
+    if folders.workspace_root.parent() != Some(&workspaces) || !folders.working_tree.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the conversion's folders changed",
         ));
     }
-    let mut dealt_with = HashSet::new();
-    while let Some(key) = stream.read_reply::<Option<Vec<u8>>>().await? {
-        dealt_with.insert(key);
+    let selected = folders.select().await.map_err(io::Error::other)?;
+    stream.reply(&selected.identities).await?;
+    let Resume {
+        pending,
+        recovery_only,
+    } = stream.read_reply().await?;
+    let mut dealt_with = None;
+    if !recovery_only {
+        let mut keys = HashSet::new();
+        while let Some(key) = stream.read_reply::<Option<Vec<u8>>>().await? {
+            keys.insert(key);
+        }
+        dealt_with = Some(keys);
     }
-    if is_removal {
-        remove_stopped_copy(&folders, &dealt_with).await
-    } else {
-        copy_workspace_files(&folders, &dealt_with, Recorder::Distribution(&mut stream)).await
-    }
-    .map_err(io::Error::other)?;
-    stream.reply(&Update::Done).await
-}
-
-pub(super) async fn record(
-    stream: &mut WslStream,
-    key: &[u8],
-    path: &str,
-    skipped: Option<SessionConvertSkipReason>,
-) -> Result<(), SessionConversionError> {
-    stream
-        .reply(&Update::Landed {
-            key: key.to_owned(),
-            path: path.to_owned(),
-            skipped,
-        })
+    selected
+        .copy_workspace_files(pending, dealt_with, Recorder::Distribution(&mut stream))
         .await
-        .map_err(SessionConversionError::File)?;
-    stream
-        .read_reply::<()>()
-        .await
-        .map_err(SessionConversionError::File)
-}
-
-pub(super) async fn run(
-    spawner: &Spawner,
-    place: &WslPlace,
-    folders: &ConversionFolders,
-    dealt_with: &HashSet<Vec<u8>>,
-    writer: Option<&Arc<DatabaseWriter>>,
-) -> Result<(), SessionConversionError> {
-    let request = Request {
-        folders: folders.clone(),
-        is_removal: writer.is_none(),
-    };
-    let mut stream = wsl::open(spawner, place, &request)
-        .await
-        .map_err(SessionConversionError::File)?;
-    for key in dealt_with {
-        stream
-            .reply(&Some(key))
-            .await
-            .map_err(SessionConversionError::File)?;
-    }
-    stream
-        .reply(&None::<Vec<u8>>)
-        .await
-        .map_err(SessionConversionError::File)?;
-    while let Update::Landed { key, path, skipped } = stream
-        .read_reply()
-        .await
-        .map_err(SessionConversionError::File)?
-    {
-        let Some(writer) = writer else {
-            return Err(SessionConversionError::File(io::Error::other(
-                "unexpected publication during removal",
-            )));
-        };
-        let statement = record_file_statement(folders.session_id, key, &path, skipped);
-        writer.write(vec![statement]).await?;
-        stream
-            .reply(&())
-            .await
-            .map_err(SessionConversionError::File)?;
-    }
-    Ok(())
+        .map_err(io::Error::other)?;
+    stream.reply(&None::<Update>).await
 }

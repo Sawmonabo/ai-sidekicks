@@ -10,9 +10,42 @@ use nix::sys::stat::Mode;
 
 use super::{StagingFolder, rename_exclusive, require_entry};
 use crate::held_file::TemporaryAccess;
+use crate::posix::private_folder::verify_private_parent;
+use crate::regular_write::STAGE_CONTENTS;
 use crate::{HeldFolder, RegularFileChange};
 
 impl HeldFolder {
+    /// Pin a private copy stage before creating or reclaiming its contents.
+    /// Refuse an active, exposed or displaced directory.
+    pub(crate) fn lock_copy_stage(&self, path: &Path) -> io::Result<()> {
+        self.folder.try_lock().map_err(io::Error::from)?;
+        verify_private_parent(&self.folder)?;
+        self.require_named_entry(path)
+    }
+
+    /// Publish from the private descriptor, never a selectable sibling in
+    /// the destination. Refuse a changed stage, payload or occupied target.
+    pub(crate) fn publish_copy_payload(
+        &self,
+        stage: &Path,
+        file: &File,
+        destination: &Self,
+        target: &Path,
+    ) -> io::Result<()> {
+        let name = stage.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        verify_private_parent(&self.folder)?;
+        require_entry(&destination.folder, name, &self.folder)?;
+        require_entry(&self.folder, STAGE_CONTENTS, file)?;
+        rename_exclusive(
+            self.folder.as_raw_fd(),
+            Path::new(STAGE_CONTENTS),
+            destination.folder.as_raw_fd(),
+            target,
+        )?;
+        require_entry(&destination.folder, target, file)?;
+        self.remove_empty(stage)
+    }
+
     /// Create a fresh child in this directory or fail without opening an occupied entry.
     pub(crate) fn create_temporary_child(
         &self,

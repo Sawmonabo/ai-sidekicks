@@ -24,7 +24,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::folders::{RepoMountAttachRequest, RepoMountAttachResponse};
+use sidekicks_contracts::repo::folders::RepoMountAttachRequest;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::session::convert::{
@@ -39,7 +39,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{PathRules, distribution_of, drive_path_of};
-use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{
@@ -62,12 +61,14 @@ use sidekicks_workspace::repo::mount::service::{RepoMountService, RepoMountServi
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
 
 use crate::changes::{SessionChanges, refuse_provisioning_session, refuse_unchangeable_session};
-use crate::convert::copy::{ConversionFolders, copy_workspace_files, remove_stopped_copy};
+use crate::convert::copy::{ConversionFolders, FolderIdentities};
+use crate::convert::distribution::Conversion;
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
 
 mod copy;
 pub mod distribution;
 mod skipped_files;
+mod staging;
 
 /// The statements the conversion's reads keep prepared on each read connection: the session's
 /// facts, the conversion a key runs under, a session's stopped conversion, every stopped
@@ -95,16 +96,17 @@ static SELECT_CONVERSION_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // A chat's conversion, with the working tree it copies into; only one without its
 // `session.converted` is ever read, since a converted session is no chat.
-const SELECT_CONVERSION_SQL: &str = "SELECT repo_mount_id, working_tree
+const SELECT_CONVERSION_SQL: &str = "SELECT repo_mount_id, working_tree, folders, pending_copies
    FROM session_convert_requests WHERE session_id = @session_id";
 
-// Every chat's conversion that has not landed its `session.converted`, with its working tree.
+// Only interrupted batches need recovery at startup. The actual claim is read under the lock.
 static SELECT_STOPPED_CONVERSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT request.session_id, request.working_tree, session.place
+        "SELECT request.session_id, session.place
    FROM session_convert_requests AS request
    JOIN sessions AS session ON session.id=request.session_id
-  WHERE NOT EXISTS (SELECT 1 FROM session_events AS event
+  WHERE request.pending_copies IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM session_events AS event
                      WHERE event.session_id = request.session_id AND event.type = '{converted}')
   ORDER BY request.session_id",
         converted = SessionEventType::SessionConverted.as_str(),
@@ -124,8 +126,8 @@ static SELECT_FILE_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 const RECORD_CONVERSION_SQL: &str = "INSERT INTO session_convert_requests
-  (client_idempotency_key, session_id, repo_mount_id, working_tree)
-  VALUES (@key, @session_id, @repo_mount_id, @working_tree)";
+  (client_idempotency_key, session_id, repo_mount_id, working_tree, folders)
+  VALUES (@key, @session_id, @repo_mount_id, @working_tree, @folders)";
 
 // The request resuming a conversion takes it over: its key answers the conversion from here on, on
 // the mount the folder is attached as now.
@@ -246,9 +248,6 @@ pub enum SessionConversionError {
     /// A file or folder of the copy could not be read or written.
     #[error("a file of the chat's workspace could not be copied")]
     File(#[source] io::Error),
-    /// A copy failed, beside any failure removing what it had written.
-    #[error(transparent)]
-    Copy(#[from] CleanupFailures<io::Error>),
     /// One or more stopped conversions' copies could not be removed; every other was.
     #[error(transparent)]
     StoppedCopies(#[from] SettleFailures<StoppedCopyFailure>),
@@ -289,7 +288,6 @@ impl From<SessionConversionError> for HandlerError {
             | SessionConversionError::NoLongerOpenChat { .. }
             | SessionConversionError::Capture(_)
             | SessionConversionError::File(_)
-            | SessionConversionError::Copy(_)
             | SessionConversionError::StoppedCopies(_)) => Self::Internal(Box::new(fault)),
         }
     }
@@ -306,6 +304,8 @@ struct ChatFacts {
 struct RecordedConversion {
     repo_mount_id: RepoMountId,
     working_tree: PathBuf,
+    folders: FolderIdentities,
+    pending: Option<String>,
 }
 
 /// The conversion a key runs under: its session, and its counts once it landed.
@@ -412,10 +412,20 @@ impl SessionConversion {
             )
             .into());
         }
-        let working_tree = resolved.working_tree_root.clone();
         let stopped = self.read_conversion(session_id).await?;
+        let selection = Conversion::select(
+            self.mounts.spawner(),
+            facts.place.as_ref(),
+            ConversionFolders {
+                session_id,
+                workspace_root,
+                working_tree: resolved.working_tree_root.clone(),
+            },
+        )
+        .await?;
         if let Some(stopped) = &stopped
-            && working_tree != stopped.working_tree
+            && (resolved.working_tree_root != stopped.working_tree
+                || selection.folders.identities != stopped.folders)
         {
             return Err(conversion_refused(
                 "The chat's conversion into another folder stopped part way.",
@@ -434,17 +444,7 @@ impl SessionConversion {
         let repo_mount_id = mount.repo_mount_id;
         let mut is_bound = false;
         let converted = self
-            .convert_attached(
-                request,
-                ConversionFolders {
-                    session_id,
-                    workspace_root,
-                    working_tree,
-                },
-                &mount,
-                stopped.is_some(),
-                &mut is_bound,
-            )
+            .convert_attached(request, selection, repo_mount_id, stopped, &mut is_bound)
             .await;
         match converted {
             Ok(counts) => Ok(counts),
@@ -458,19 +458,20 @@ impl SessionConversion {
     async fn convert_attached(
         &self,
         request: &SessionConvertRequest,
-        folders: ConversionFolders,
-        mount: &RepoMountAttachResponse,
-        is_resumed: bool,
+        selection: Conversion,
+        repo_mount_id: RepoMountId,
+        stopped: Option<RecordedConversion>,
         is_bound: &mut bool,
     ) -> Result<SessionConvertResponse, SessionConversionError> {
-        let session_id = folders.session_id;
-        let repo_mount_id = mount.repo_mount_id;
+        let session_id = selection.folders.paths.session_id;
+        let working_tree = selection.folders.paths.working_tree.clone();
         let record = conversion_record_statement(
             &request.client_idempotency_key,
             session_id,
             repo_mount_id,
-            &folders.working_tree,
-            is_resumed,
+            &working_tree,
+            selection.folders.identities,
+            stopped.is_some(),
         );
         self.writer.write(vec![record]).await?;
         let dealt_with = self.read_files_dealt_with(session_id).await?;
@@ -478,30 +479,24 @@ impl SessionConversion {
             .capture_session_start(
                 session_id,
                 repo_mount_id,
-                SessionStart::Conversion(folders.working_tree.clone()),
+                SessionStart::Conversion(working_tree.clone()),
             )
             .await
             .map_err(SessionConversionError::Capture)?;
-        if let Some(Place::Wsl(place)) = &mount.place {
-            distribution::run(
-                self.mounts.spawner(),
-                place,
-                &folders,
-                &dealt_with,
-                Some(&self.writer),
+        selection
+            .run(
+                stopped.and_then(|record| record.pending),
+                Some(dealt_with),
+                &self.writer,
             )
             .await?;
-        } else {
-            copy_workspace_files(&folders, &dealt_with, copy::Recorder::Native(&self.writer))
-                .await?;
-        }
         self.workspaces
             .bind(&WorkspaceBindRequest {
                 session_id,
                 repo_mount_id,
                 execution_mode: ExecutionMode::BoundRoot,
                 directory: Some(
-                    FilesystemPath::new(folders.working_tree.to_string_lossy().into_owned())
+                    FilesystemPath::new(working_tree.to_string_lossy().into_owned())
                         .map_err(|error| SessionConversionError::File(io::Error::other(error)))?,
                 ),
             })
@@ -549,16 +544,14 @@ impl SessionConversion {
         }
     }
 
-    /// Removes the copy each conversion the daemon stopped part way was writing, which sits in the
-    /// repository under the daemon's own name for it. Run at the daemon's start; each conversion
-    /// is held under its session's transition lock meanwhile, and every one is tried. Fails with
-    /// every conversion whose copy could not be removed.
+    /// Settle the interrupted copies at startup under each session's transition lock.
+    /// Report every conversion whose published files or temporary names could not be verified.
     pub async fn remove_stopped_copies(&self) -> Result<(), SessionConversionError> {
         let mut outcomes = Vec::new();
-        for (session_id, working_tree, place) in self.read_stopped_conversions().await? {
+        for (session_id, place) in self.read_stopped_conversions().await? {
             let _session_hold = self.changes.transition_lock().acquire(session_id).await;
             let removed = self
-                .remove_stopped_copy_of(session_id, working_tree, place.as_ref())
+                .remove_stopped_copy_of(session_id, place.as_ref())
                 .await;
             outcomes.push(removed.map_err(|failure| StoppedCopyFailure {
                 session_id,
@@ -572,23 +565,32 @@ impl SessionConversion {
     async fn remove_stopped_copy_of(
         &self,
         session_id: SessionId,
-        working_tree: PathBuf,
         place: Option<&Place>,
     ) -> Result<(), SessionConversionError> {
-        let Some(workspace_root) = self.mounts.read_managed_root(session_id).await? else {
+        // A retry could have settled this batch while startup waited for the lock.
+        let Some(stopped) = self.read_conversion(session_id).await? else {
             return Ok(());
         };
+        let Some(pending) = stopped.pending else {
+            return Ok(());
+        };
+        let workspace_root = self
+            .mounts
+            .read_managed_root(session_id)
+            .await?
+            .ok_or_else(|| SessionConversionError::File(io::ErrorKind::NotFound.into()))?;
         let folders = ConversionFolders {
             session_id,
             workspace_root,
-            working_tree,
+            working_tree: stopped.working_tree,
         };
-        let dealt_with = self.read_files_dealt_with(session_id).await?;
-        if let Some(Place::Wsl(place)) = place {
-            return distribution::run(self.mounts.spawner(), place, &folders, &dealt_with, None)
-                .await;
+        let selection = Conversion::select(self.mounts.spawner(), place, folders).await?;
+        if selection.folders.identities != stopped.folders {
+            return Err(SessionConversionError::File(
+                io::ErrorKind::InvalidData.into(),
+            ));
         }
-        remove_stopped_copy(&folders, &dealt_with).await
+        selection.run(Some(pending), None, &self.writer).await
     }
 
     // The session's facts when it is an open chat; refuses `session.notFound`, a closed, purging
@@ -663,6 +665,8 @@ impl SessionConversion {
                             Ok(RecordedConversion {
                                 repo_mount_id: text_column(row, 0, |text| RepoMountId::new(&text))?,
                                 working_tree: PathBuf::from(row.get::<_, String>(1)?),
+                                folders: text_column(row, 2, |value| serde_json::from_str(&value))?,
+                                pending: row.get(3)?,
                             })
                         },
                     )
@@ -673,7 +677,7 @@ impl SessionConversion {
 
     async fn read_stopped_conversions(
         &self,
-    ) -> Result<Vec<(SessionId, PathBuf, Option<Place>)>, SessionConversionError> {
+    ) -> Result<Vec<(SessionId, Option<Place>)>, SessionConversionError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
@@ -681,8 +685,7 @@ impl SessionConversion {
                     .query_map([], |row| {
                         Ok((
                             text_column(row, 0, |text| SessionId::new(&text))?,
-                            PathBuf::from(row.get::<_, String>(1)?),
-                            place_column(row, 2)?,
+                            place_column(row, 1)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -794,6 +797,7 @@ fn conversion_record_statement(
     session_id: SessionId,
     repo_mount_id: RepoMountId,
     working_tree: &Path,
+    folders: FolderIdentities,
     is_resumed: bool,
 ) -> WriteStatement {
     let mut bindings = vec![
@@ -808,6 +812,10 @@ fn conversion_record_statement(
             expected_row_count: Some(1),
         };
     }
+    bindings.push(text_binding(
+        "@folders",
+        &serde_json::to_string(&folders).expect("folder identities contain only numbers"),
+    ));
     bindings.push(text_binding(
         "@working_tree",
         &working_tree.to_string_lossy(),

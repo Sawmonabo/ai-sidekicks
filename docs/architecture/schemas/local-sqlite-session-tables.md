@@ -171,7 +171,9 @@ CREATE TABLE session_convert_requests (
   client_idempotency_key  TEXT NOT NULL PRIMARY KEY,
   session_id              TEXT NOT NULL UNIQUE,
   repo_mount_id           TEXT NOT NULL,
-  working_tree            TEXT NOT NULL
+  working_tree            TEXT NOT NULL,
+  folders                 TEXT NOT NULL CHECK(json_valid(folders)),
+  pending_copies          TEXT CHECK(pending_copies IS NULL OR json_valid(pending_copies))
 ) STRICT;
 
 -- Each workspace file a conversion has dealt with, recorded as its copy lands: copied, or not
@@ -192,7 +194,9 @@ CREATE TABLE session_convert_files (
 
 Budget, at 10,000 sessions, 1,000,000 indexed messages, 100,000 links and 30,000 tags, measured on the daemon's own build: a related list under 1 ms and a search under 50 ms at p95. Measured with SQLite 3.53.4 on an Apple M1 Pro at 10,000 sessions and 100,000 links: a stored related list read in 0.128 ms at p95, about 20 stored rows per session, and the re-score after one new link took 55 ms of wall time at p95 in the background. The re-score runs on a blocking thread (`spawn_blocking`), off the runtime's two workers; one session's scoring is not split.
 
-A conversion records each file as its copy lands without waiting for that record before the next copy, with at most 100 records waiting at once, so the writer folds them into shared batches. Measured on the same build, converting a chat of 1 KiB files in 100 folders took 0.36 s at 1,000 files and 29 s at 100,000 files; awaiting each record would give every file a commit of its own.
+A conversion records the identities of the managed workspace and the project folder in `folders`. Before writing file contents it records up to 32 locked temporaries in `pending_copies`, including the exact target names, original file facts, staging and parent identities and available creation times on the owning filesystem. POSIX publishes from a held private directory. Windows publishes by file handle. Both apply permissions before exclusive publication and verify the final file and its contents before counting it. One transaction counts the batch and clears its pending copies.
+
+After a stop, the daemon checks each pending copy against the original folders and files. It retires an idle temporary only when it can verify the original directory and file generations and every staged byte matches the corresponding source byte. Uncertain entries stay in place. A retry in the same folders resumes from the recorded outcomes.
 
 ---
 
