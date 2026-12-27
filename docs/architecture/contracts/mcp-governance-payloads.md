@@ -550,8 +550,11 @@ interface McpLiveApplicationResult {
 // the live process back and is refused `provider.unavailable` with the provider's words; in a chat,
 // the chat's own, kept in the chat's record and sent to its live process, which its every later
 // start takes; a server off for the app's runs is refused `mcp.server.notRunning`
-//   mcp.resource.list {sessionId, serverName} → {serverName, resources, complete} // what a working
-// server offers, for the composer's attachment row; refused for a server that is off or not working
+//   mcp.resource.list {sessionId, serverName} → {sessionId, serverName, resources, complete}
+// The daemon refuses the list if the server is off or unavailable. Each resource listed on a
+// shared connection carries origin {connectionId, registrationId}. The composer sends that
+// origin when staging the attachment and on retries so the read uses the same connection and
+// registration. Native reads and private copies omit origin.
 // Scope applicability is per operation (Spec-024 §Configuration Mutation), never a blanket rule.
 // upsertServer and removeServer take an McpWritableBindingRef, the three writable scopes, so a
 // `plugin`, `connector` or `managed` binding is a schema-level rejection; setEnabled takes any
