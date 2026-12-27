@@ -26,6 +26,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::diagnostics::OnceReportedDiagnostics;
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 use sidekicks_std::mutex_lock::lock;
 
@@ -94,6 +95,8 @@ pub(crate) struct ClaudeModelFigures {
     /// The build version these figures describe; unset until the daemon notes one, which a figure
     /// read notes for its own process before it records a figure.
     pub(crate) build_version: OnceLock<String>,
+    /// Unreadable model rows are reported once per build, across catalog refreshes.
+    pub(crate) catalog_reports: Mutex<OnceReportedDiagnostics>,
     rules: PathRules,
     levels: HeldReads<ProviderAccountId, ClaudeOfferedLevels>,
     command_choices: HeldReads<ClaudeChoicesKey, ClaudeCommandChoices>,
@@ -108,6 +111,7 @@ impl ClaudeModelFigures {
         Self {
             build_version: build_version.map_or_default(OnceLock::from),
             rules,
+            catalog_reports: Mutex::default(),
             levels: Arc::default(),
             command_choices: Arc::default(),
             reply_reserves: Arc::default(),
