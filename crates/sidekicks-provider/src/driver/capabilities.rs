@@ -8,11 +8,25 @@ use std::collections::BTreeMap;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 use strum::{IntoStaticStr, VariantArray};
 
 pub mod writer;
+
+/// An explicit larger window must match. Otherwise prefer the ordinary row.
+/// A larger model with its own ID stays selected even if its token count arrived later.
+pub fn model_for_binding<'a>(
+    rows: &'a [ProviderModel],
+    model_id: &str,
+    larger: bool,
+) -> Option<&'a ProviderModel> {
+    if !larger && let Some(row) = find_provider_model_row(rows, model_id, false) {
+        return Some(row);
+    }
+    find_provider_model_row(rows, model_id, true)
+}
 
 /// One driver capability flag. The stored list and every map over the flags follow this order.
 #[derive(

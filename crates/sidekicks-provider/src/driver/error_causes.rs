@@ -12,7 +12,7 @@ use sidekicks_contracts::agent::definition::{AgentId, ToolName};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::declaration::{ProviderOptionSettings, ProviderSessionOption};
-use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
+use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -27,6 +27,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::error_description::describe_error;
 
 use crate::driver::ProviderDescriptor;
+use crate::driver::capabilities::model_for_binding;
 use crate::driver::contract::error::{
     DriverError, SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words,
 };
@@ -466,11 +467,8 @@ impl ProviderAxisInvalid {
         larger: bool,
         standard: &str,
     ) -> Result<(), Self> {
-        // A larger window with its own model ID can be selected before its token count arrives.
-        let model = find_provider_model_row(models, model_id, larger)
-            .or_else(|| find_provider_model_row(models, model_id, true));
         if speed == standard
-            || model.is_some_and(|row| {
+            || model_for_binding(models, model_id, larger).is_some_and(|row| {
                 row.output_speed_levels
                     .iter()
                     .flatten()

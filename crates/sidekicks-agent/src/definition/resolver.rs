@@ -6,12 +6,11 @@ use sidekicks_contracts::agent::definition::binding::{
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepAgentResolutionRefusedDetails;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
-use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
+use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, model_for_binding};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     LeadBindingCheckParams, ListModelsParams,
@@ -95,14 +94,12 @@ pub(super) async fn resolve_binding(
     let larger_window = request
         .larger_window
         .unwrap_or_else(|| saved.and_then(|row| row.larger_window).or(default_window));
-    // Some providers give a larger window its own model id and publish no token count.
-    let row = find_provider_model_row(&models, model_id.as_str(), larger_window.is_some()).or_else(
-        || {
-            find_provider_model_row(&models, model_id.as_str(), true)
-                .filter(|row| row.context_window.is_none())
-        },
-    );
-    if row.is_none() {
+    // A new agent must explicitly select a known larger window. A model with
+    // its own larger ID but no reported token count can only be selected by ID.
+    let larger = larger_window.is_some();
+    if model_for_binding(&models, model_id.as_str(), larger)
+        .is_none_or(|row| row.larger_window && !larger && row.context_window.is_some())
+    {
         return Err(AgentResolutionError::Refused(
             WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
                 definition_id,
@@ -125,7 +122,7 @@ pub(super) async fn resolve_binding(
             speed.as_str(),
             &models,
             model_id.as_str(),
-            larger_window.is_some(),
+            larger,
             descriptor.standard_output_speed,
         )
         .map_err(DriverError::from)?;

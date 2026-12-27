@@ -6,6 +6,7 @@ use sidekicks_contracts::agent::definition::binding::{AUTO_EFFORT, ProviderToken
 use sidekicks_contracts::agent::provider_binding::EffortToggleSelection;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 
+use crate::driver::capabilities::model_for_binding;
 use crate::driver::error_causes::ProviderAxisInvalid;
 
 /// The effort a provider is asked to run a session at: the model's own default level, which the
@@ -55,8 +56,8 @@ pub fn check_effort_toggle(
     effort: Option<&ProviderToken>,
 ) -> Result<(), ProviderAxisInvalid> {
     let source = selection.source_model_id.as_str();
-    let authorized = find_provider_model_row(models, source, false)
-        .or_else(|| find_provider_model_row(models, source, true))
+    // The command names its source by ID only. Its destination names an exact window.
+    let authorized = model_for_binding(models, source, false)
         .and_then(|row| row.effort_toggle.as_ref())
         .is_some_and(|toggle| !toggle.requires_ordinary_usage && toggle.level == selection.level);
     let offered = find_provider_model_row(models, model.as_str(), larger).is_some_and(|row| {
