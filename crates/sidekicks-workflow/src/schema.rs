@@ -669,6 +669,10 @@ CREATE INDEX idx_workflow_node_state_chain
 -- stores only secret://<scope>/<name>, resolved when the step runs.
 CREATE TABLE workflow_secrets (
   id                TEXT PRIMARY KEY,
+  -- Only the selected slot resolves. A replacement and the retired value both use the
+  -- removal slot, swapping places with the selected slot in one transaction.
+  value_slot        TEXT NOT NULL UNIQUE,
+  removal_slot      TEXT UNIQUE CHECK(removal_slot IS NULL OR removal_slot <> value_slot),
   scope             TEXT NOT NULL
                     CHECK(scope IN ({secret_scopes})),
   scope_ref         TEXT NOT NULL,                 -- the project's id; '' for a shared one
@@ -679,8 +683,7 @@ CREATE TABLE workflow_secrets (
                       AND name NOT GLOB '*[^a-z0-9-]*'),
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL,                 -- the last value replacement
-  -- NULL until a delete starts: the delete records its intent here, removes the
-  -- stored value, then the row.
+  -- An unfinished create or delete hides the whole row and owes both slots' removal.
   removal_requested_at TEXT,
   CHECK((scope = '{shared}') = (scope_ref = '')),
   UNIQUE(scope, scope_ref, name)

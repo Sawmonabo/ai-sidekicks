@@ -46,7 +46,7 @@ use crate::secrets::store::WorkflowSecretStore;
 pub(crate) const STEP_SECRET_STATEMENT_CAPACITY: usize = 2;
 
 // A record being deleted no longer resolves, so a value its delete is removing is never handed out.
-const LIVE_SECRET_RECORD_SQL: &str = "SELECT id FROM workflow_secrets
+const LIVE_SECRET_RECORD_SQL: &str = "SELECT value_slot FROM workflow_secrets
   WHERE scope = @scope AND scope_ref = @scope_ref AND name = @name
     AND removal_requested_at IS NULL";
 
@@ -58,8 +58,8 @@ struct FoundStepSecret {
     parameter: String,
     /// The reference the parameter stores.
     reference: WorkflowSecretReference,
-    /// The record the reference names.
-    secret_id: WorkflowSecretId,
+    /// The selected keychain slot at the time of the lookup.
+    slot: WorkflowSecretId,
 }
 
 /// A sensitive parameter's secret value, for the launcher to hand the step.
@@ -149,6 +149,8 @@ pub(crate) async fn resolve_node_secrets(
         return Ok(Vec::new());
     }
     let project = project.copied();
+    // A replacement must not retire a selected slot between lookup and resolution.
+    let _held = store.changes.acquire(()).await;
     let found = pool
         .read(ReadLength::Short, move |connection| {
             find_step_secrets(connection, project.as_ref(), sensitive)
@@ -321,7 +323,7 @@ fn find_step_secrets(
                 return Err(StepSecretRefusal::NotFound { reference });
             }
         };
-        let secret_id = connection
+        let slot = connection
             .prepare_cached(LIVE_SECRET_RECORD_SQL)?
             .query_row(
                 named_params! {
@@ -329,18 +331,16 @@ fn find_step_secrets(
                     "@scope_ref": scope_ref,
                     "@name": reference.name.as_str(),
                 },
-                |row| row.get::<_, String>(0),
+                |row| text_column(row, 0, |text| WorkflowSecretId::new(&text)),
             )
             .optional()?;
-        let Some(secret_id) = secret_id else {
+        let Some(slot) = slot else {
             return Err(StepSecretRefusal::NotFound { reference });
         };
-        let secret_id =
-            WorkflowSecretId::new(&secret_id).expect("a secret's id is the UUID the daemon minted");
         found.push(FoundStepSecret {
             parameter,
             reference,
-            secret_id,
+            slot,
         });
     }
     Ok(found)
@@ -357,11 +357,11 @@ async fn resolve_step_secrets(
     for FoundStepSecret {
         parameter,
         reference,
-        secret_id,
+        slot,
     } in found
     {
         let value = store
-            .resolve(secret_id)
+            .resolve(slot)
             .await
             .map_err(StepSecretRefusal::StoreUnavailable)?
             .ok_or(StepSecretRefusal::NotFound { reference })?;
@@ -443,8 +443,9 @@ mod tests {
             connection
                 .execute(
                     "INSERT INTO workflow_secrets
-                       (id, scope, scope_ref, name, created_at, updated_at, removal_requested_at)
-                     VALUES (?1, ?2, ?3, ?4, '2026-10-01T00:00:00.000Z',
+                       (id, value_slot, scope, scope_ref, name,
+                        created_at, updated_at, removal_requested_at)
+                     VALUES (?1, ?1, ?2, ?3, ?4, '2026-10-01T00:00:00.000Z',
                              '2026-10-01T00:00:00.000Z', ?5)",
                     params![id, scope, scope_ref, name, removal_requested_at],
                 )

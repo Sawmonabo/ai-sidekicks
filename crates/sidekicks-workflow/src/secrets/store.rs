@@ -1,12 +1,10 @@
-//! The store of the workflow secrets' values, held in a keychain under each secret's id.
+//! Workflow values live only in the keychain under opaque, daemon-minted slot ids.
 //!
 //! The store takes a [`SecretKeychain`] and holds no keychain code, so its rules run in tests
 //! without touching a real keychain.
 //!
-//! Call order is the caller's contract. Seal the value before writing the record, so a refusing
-//! keychain leaves no record naming a missing value. To delete, mark the record's removal, remove
-//! the value, then remove the record, so a crash in between is finished at the next start instead
-//! of leaving a value with no record.
+//! The record owner marks each new slot for removal before sealing it. Only a successful
+//! metadata commit selects that slot, retiring any previous selection in the same write.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -20,10 +18,13 @@ use secrecy::SecretString;
 use sidekicks_contracts::workflow::secret::{WorkflowSecretId, WorkflowSecretValue};
 #[cfg(test)]
 use sidekicks_std::keyed_lock::HeldWorkEnd;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
 /// Seals, resolves and removes workflow secrets' values in the keychain.
 pub struct WorkflowSecretStore {
+    /// Serialize slot changes and recovery with lookup through the final keychain read.
+    pub(super) changes: Arc<KeyedLock<()>>,
     /// The keychain the values are kept in.
     keychain: Arc<dyn SecretKeychain>,
 }
@@ -31,37 +32,40 @@ pub struct WorkflowSecretStore {
 impl WorkflowSecretStore {
     /// A store over `keychain`.
     pub fn new(keychain: Arc<dyn SecretKeychain>) -> Self {
-        Self { keychain }
+        Self {
+            changes: Arc::new(KeyedLock::new()),
+            keychain,
+        }
     }
 
     /// Seals a secret's value, the first or a replacement, and confirms the keychain kept it.
     /// Fails with [`KeychainRefusal`] when the keychain is locked, missing, or did not keep the
     /// value.
-    pub async fn seal(
+    pub(super) async fn seal(
         &self,
-        secret_id: WorkflowSecretId,
+        slot: WorkflowSecretId,
         value: &WorkflowSecretValue,
     ) -> Result<(), KeychainRefusal> {
         let sealed = SecretString::from(value.as_str());
         self.keychain
-            .write_verified(secret_id.text().as_str(), &sealed)
+            .write_verified(slot.text().as_str(), &sealed)
             .await
     }
 
     /// The secret's value, or `None` when the keychain holds none, which the step that asked
     /// reports as `workflow.secret.notFound`. Fails when the keychain cannot be used.
-    pub async fn resolve(
+    pub(super) async fn resolve(
         &self,
-        secret_id: WorkflowSecretId,
+        slot: WorkflowSecretId,
     ) -> Result<Option<SecretString>, KeychainRefusal> {
-        self.keychain.read(secret_id.text().as_str()).await
+        self.keychain.read(slot.text().as_str()).await
     }
 
     /// Removes a secret's value; removing one that is already gone succeeds. Fails when the
     /// keychain cannot be used.
-    pub async fn remove(&self, secret_id: WorkflowSecretId) -> Result<(), KeychainRefusal> {
+    pub(super) async fn remove(&self, slot: WorkflowSecretId) -> Result<(), KeychainRefusal> {
         self.keychain
-            .remove(secret_id.text().as_str())
+            .remove(slot.text().as_str())
             .await
             .map(|_was_held| ())
     }

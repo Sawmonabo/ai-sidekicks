@@ -465,6 +465,8 @@ CREATE INDEX idx_workflow_node_state_artifact ON workflow_node_state(artifact_id
 -- workflow.secret.list, from the step's Credential field; nothing on Settings holds them.
 CREATE TABLE workflow_secrets (
   id                TEXT PRIMARY KEY,            -- the secretId
+  value_slot        TEXT NOT NULL UNIQUE,        -- the selected keychain item
+  removal_slot      TEXT UNIQUE CHECK(removal_slot IS NULL OR removal_slot <> value_slot),
   scope             TEXT NOT NULL
                     CHECK(scope IN ('project', 'shared')),  -- never a session
   scope_ref         TEXT NOT NULL,               -- the project record's id at 'project'; '' at 'shared'
@@ -472,7 +474,9 @@ CREATE TABLE workflow_secrets (
                     CHECK(length(name) BETWEEN 1 AND 64 AND name GLOB '[a-z0-9]*' AND name NOT GLOB '*[^a-z0-9-]*'),
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL,               -- the last `Replace value`
-  removal_requested_at TEXT,                     -- NULL until a delete starts: the delete records its intent here, removes the stored value, then the row
+  -- An unfinished create or delete hides the row and owes both slots' removal.
+  -- A replacement stages the new slot in removal_slot, then swaps the slots atomically.
+  removal_requested_at TEXT,
   CHECK((scope = 'shared') = (scope_ref = '')),
   UNIQUE(scope, scope_ref, name)                 -- a name taken in its scope is refused with workflow.secret.nameTaken
 ) STRICT;

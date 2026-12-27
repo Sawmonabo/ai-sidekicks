@@ -15,15 +15,14 @@ use sidekicks_contracts::workflow::secret::{
     WorkflowSecretName, WorkflowSecretNameInvalidDetails, WorkflowSecretNameInvalidReason,
     WorkflowSecretNotFoundDetails, WorkflowSecretRecordNotFound, WorkflowSecretScope,
     WorkflowSecretStoreUnavailableDetails, WorkflowSecretSummary, WorkflowSecretUpdate,
-    WorkflowSecretUpdateRequest,
+    WorkflowSecretUpdateRequest, WorkflowSecretValue,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::repo::errors::RepoRefusal;
 
@@ -31,28 +30,46 @@ use super::store::WorkflowSecretStore;
 
 const LIST: &str = "SELECT id, scope, scope_ref, name FROM workflow_secrets
     WHERE removal_requested_at IS NULL ORDER BY name, scope, scope_ref";
-const PENDING: &str = "SELECT id FROM workflow_secrets WHERE removal_requested_at IS NOT NULL";
+const PENDING: &str = "SELECT id FROM workflow_secrets
+    WHERE removal_requested_at IS NOT NULL OR removal_slot IS NOT NULL ORDER BY id LIMIT 64";
+const OWED: &str = "SELECT value_slot, removal_slot, removal_requested_at IS NOT NULL
+    FROM workflow_secrets WHERE id = ?1
+    AND (removal_requested_at IS NOT NULL OR removal_slot IS NOT NULL)";
 const BY_NAME: &str = "SELECT id, removal_requested_at IS NOT NULL FROM workflow_secrets
     WHERE scope = ?1 AND scope_ref = ?2 AND name = ?3";
 const CREATE: &str = "INSERT INTO workflow_secrets
-    (id, scope, scope_ref, name, created_at, updated_at)
-    SELECT @id, @scope, @scope_ref, @name, @now, @now
-    WHERE @scope_ref = '' OR EXISTS (SELECT 1 FROM projects WHERE id = @scope_ref)";
-const UPDATE: &str = "UPDATE workflow_secrets SET updated_at = @now
-    WHERE id = @id AND removal_requested_at IS NULL";
+    (id, value_slot, scope, scope_ref, name, created_at, updated_at, removal_requested_at)
+    SELECT @id, @id, @scope, @scope_ref, @name, @now, @now, @now
+    WHERE (@scope_ref = '' OR EXISTS (SELECT 1 FROM projects WHERE id = @scope_ref))
+    AND NOT EXISTS (SELECT 1 FROM workflow_secrets WHERE removal_slot = @id)";
+const PUBLISH: &str = "UPDATE workflow_secrets SET removal_requested_at = NULL
+    WHERE id = @id AND value_slot = @slot AND removal_requested_at IS NOT NULL
+      AND removal_slot IS NULL
+      AND (scope_ref = '' OR EXISTS (SELECT 1 FROM projects WHERE id = workflow_secrets.scope_ref))";
+const STAGE: &str = "UPDATE workflow_secrets SET removal_slot = @slot
+    WHERE id = @id AND removal_requested_at IS NULL AND removal_slot IS NULL
+      AND NOT EXISTS (SELECT 1 FROM workflow_secrets WHERE value_slot = @slot)";
+const REPLACE: &str = "UPDATE workflow_secrets
+    SET value_slot = removal_slot, removal_slot = value_slot, updated_at = @now
+    WHERE id = @id AND removal_slot = @slot AND removal_requested_at IS NULL";
+const RELEASE: &str = "UPDATE workflow_secrets SET removal_slot = NULL
+    WHERE id = @id AND removal_slot = @slot AND value_slot <> @slot";
 const MARK: &str = "UPDATE workflow_secrets
     SET removal_requested_at = coalesce(removal_requested_at, @now) WHERE id = @id";
 const REMOVE: &str = "DELETE FROM workflow_secrets
-    WHERE id = @id AND removal_requested_at IS NOT NULL";
+    WHERE id = @id AND value_slot = @slot AND removal_requested_at IS NOT NULL
+      AND removal_slot IS NULL";
+
+enum Publication {
+    Create(Option<ProjectId>),
+    Replace(WorkflowSecretId),
+}
 
 /// The records and the same credential store the engine reads when launching a step.
 pub struct WorkflowSecretRecords {
     values: Arc<WorkflowSecretStore>,
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
-    // Creating a secret names it by scope and name, replacing or removing it by id. Serialize
-    // across both keys so a late replacement cannot resurrect an entry after its removal.
-    changes: Arc<KeyedLock<()>>,
 }
 
 impl WorkflowSecretRecords {
@@ -66,7 +83,6 @@ impl WorkflowSecretRecords {
             values,
             pool,
             writer,
-            changes: Arc::new(KeyedLock::new()),
         }
     }
 
@@ -111,30 +127,36 @@ impl WorkflowSecretRecords {
             records
                 .change(move |records| async move {
                     let secret_id = request.secret_id;
-                    records.record_change(MARK, secret_id).await?;
-                    records.remove_marked(secret_id).await?;
+                    records
+                        .record_change(MARK, secret_id, None, Some(WireInstant::now()))
+                        .await?;
+                    records.finish_pending(secret_id).await?;
                     Ok(WorkflowSecretActResponse { secret_id })
                 })
                 .boxed()
         })
     }
 
-    /// Finishes interrupted removals on startup. A locked store leaves the intent in place for
-    /// the next attempt to delete or reuse the name.
+    /// Finish interrupted creates, replacements and deletions at startup. A locked store or
+    /// database failure leaves the intent for the next change or startup.
     pub async fn finish_removals(&self) -> Result<(), HandlerError> {
-        let _held = self.changes.acquire(()).await;
-        let pending = self
-            .read(|connection| {
-                connection
-                    .prepare(PENDING)?
-                    .query_map([], id_column)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .await?;
-        for secret_id in pending {
-            self.remove_marked(secret_id).await?;
+        loop {
+            let _held = self.values.changes.acquire(()).await;
+            let pending = self
+                .read(|connection| {
+                    connection
+                        .prepare(PENDING)?
+                        .query_map([], id_column)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for secret_id in pending {
+                self.finish_pending(secret_id).await?;
+            }
         }
-        Ok(())
     }
 
     async fn change<Answer, Task>(
@@ -145,12 +167,18 @@ impl WorkflowSecretRecords {
         Task: Future<Output = Result<Answer, HandlerError>> + Send + 'static,
         Answer: Send + 'static,
     {
-        let changes = Arc::clone(&self.changes);
-        changes.run_held((), change(self), |answer| {
-            if let Err(error) = answer {
-                tracing::error!(%error, "a workflow credential change failed after disconnection");
-            }
-        }).await.map_err(|error| HandlerError::Internal(Box::new(error)))?
+        let changes = Arc::clone(&self.values.changes);
+        changes
+            .run_held((), change(self), |answer| {
+                if let Err(error) = answer {
+                    tracing::error!(
+                        error = error as &(dyn std::error::Error + 'static),
+                        "a workflow credential change failed after disconnection"
+                    );
+                }
+            })
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?
     }
 
     async fn read<Answer: Send + 'static>(
@@ -226,15 +254,11 @@ impl WorkflowSecretRecords {
                 )
                 .into());
             }
-            Some((secret_id, true)) => self.remove_marked(secret_id).await?,
+            Some((secret_id, true)) => self.finish_pending(secret_id).await?,
             None => {}
         }
         let secret_id =
             WorkflowSecretId::try_from(mint_uuid_v7()).expect("a minted UUID is a secret id");
-        self.values
-            .seal(secret_id, &value)
-            .await
-            .map_err(unavailable)?;
         let insert = WriteStatement {
             sql: CREATE.into(),
             bindings: StatementBindings::Named(vec![
@@ -247,10 +271,6 @@ impl WorkflowSecretRecords {
             expected_row_count: Some(1),
         };
         if let Err(error) = self.writer.write(vec![insert]).await {
-            // A project may disappear while the credential store is open.
-            if let Err(removal) = self.values.remove(secret_id).await {
-                tracing::error!(%removal, "could not remove an uncommitted workflow credential");
-            }
             if let Some(project_id) = project
                 && matches!(error, WriteError::Refused { .. })
             {
@@ -258,6 +278,8 @@ impl WorkflowSecretRecords {
             }
             return Err(HandlerError::Internal(Box::new(error)));
         }
+        self.publish(secret_id, Publication::Create(project), &value)
+            .await?;
         Ok(match project {
             Some(scope_ref) => WorkflowSecretSummary::Project {
                 secret_id,
@@ -277,32 +299,76 @@ impl WorkflowSecretRecords {
         request: WorkflowSecretUpdateRequest,
     ) -> Result<WorkflowSecretActResponse, HandlerError> {
         let secret_id = request.secret_id;
-        let exists = self.read(move |connection| connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM workflow_secrets WHERE id = ?1 AND removal_requested_at IS NULL)",
-            [secret_id.text().as_str()], |row| row.get::<_, bool>(0),
-        )).await?;
-        if !exists {
-            return Err(not_found(secret_id));
-        }
-        self.values
-            .seal(secret_id, &request.secret_value)
-            .await
-            .map_err(unavailable)?;
-        self.record_change(UPDATE, secret_id).await?;
+        self.finish_pending(secret_id).await?;
+        let slot =
+            WorkflowSecretId::try_from(mint_uuid_v7()).expect("a minted UUID is a secret slot");
+        self.record_change(STAGE, secret_id, Some(slot), None)
+            .await?;
+        self.publish(secret_id, Publication::Replace(slot), &request.secret_value)
+            .await?;
         Ok(WorkflowSecretActResponse { secret_id })
+    }
+
+    // The first key is the opaque record id. A replacement always has its own fresh key.
+    // Before publication the new item is owed for removal. Afterwards only the old one is.
+    async fn publish(
+        &self,
+        secret_id: WorkflowSecretId,
+        publication: Publication,
+        value: &WorkflowSecretValue,
+    ) -> Result<(), HandlerError> {
+        let slot = match publication {
+            Publication::Create(_) => secret_id,
+            Publication::Replace(slot) => slot,
+        };
+        let result = match self.values.seal(slot, value).await {
+            Err(error) => Err(unavailable(error)),
+            Ok(()) => match publication {
+                Publication::Create(project) => {
+                    let published = self
+                        .record_change(PUBLISH, secret_id, Some(slot), None)
+                        .await;
+                    match (project, published) {
+                        (Some(project_id), Err(HandlerError::Refused(_))) => Err(
+                            DomainError::from(RepoRefusal::ProjectNotFound { project_id }).into(),
+                        ),
+                        (_, result) => result,
+                    }
+                }
+                Publication::Replace(_) => {
+                    self.record_change(REPLACE, secret_id, Some(slot), Some(WireInstant::now()))
+                        .await
+                }
+            },
+        };
+        // Read the authoritative selection even on failure. A cleanup failure cannot
+        // reverse a committed replacement and leaves its exact intent for recovery.
+        if let Err(error) = self.finish_pending(secret_id).await {
+            tracing::error!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "a workflow credential slot still needs removal"
+            );
+        }
+        result
     }
 
     async fn record_change(
         &self,
         sql: &'static str,
         secret_id: WorkflowSecretId,
+        slot: Option<WorkflowSecretId>,
+        now: Option<WireInstant>,
     ) -> Result<(), HandlerError> {
+        let mut bindings = vec![text_binding("@id", secret_id.text().as_str())];
+        if let Some(slot) = slot {
+            bindings.push(text_binding("@slot", slot.text().as_str()));
+        }
+        if let Some(now) = now {
+            bindings.push(text_binding("@now", now.as_str()));
+        }
         let statement = WriteStatement {
             sql: sql.into(),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", secret_id.text().as_str()),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
+            bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
         match self.writer.write(vec![statement]).await {
@@ -312,19 +378,33 @@ impl WorkflowSecretRecords {
         }
     }
 
-    async fn remove_marked(&self, secret_id: WorkflowSecretId) -> Result<(), HandlerError> {
-        self.values.remove(secret_id).await.map_err(unavailable)?;
-        self.writer
-            .write(vec![WriteStatement {
-                sql: REMOVE.into(),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@id",
-                    secret_id.text().as_str(),
-                )]),
-                expected_row_count: Some(1),
-            }])
-            .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    async fn finish_pending(&self, secret_id: WorkflowSecretId) -> Result<(), HandlerError> {
+        let pending = self
+            .read(move |connection| {
+                connection
+                    .query_row(OWED, [secret_id.text().as_str()], |row| {
+                        Ok((
+                            id_column(row)?,
+                            optional_text_column(row, 1, |text| WorkflowSecretId::new(&text))?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    })
+                    .optional()
+            })
+            .await?;
+        let Some((current, retired, removing)) = pending else {
+            return Ok(());
+        };
+        if let Some(slot) = retired {
+            self.values.remove(slot).await.map_err(unavailable)?;
+            self.record_change(RELEASE, secret_id, Some(slot), None)
+                .await?;
+        }
+        if removing {
+            self.values.remove(current).await.map_err(unavailable)?;
+            self.record_change(REMOVE, secret_id, Some(current), None)
+                .await?;
+        }
         Ok(())
     }
 }
