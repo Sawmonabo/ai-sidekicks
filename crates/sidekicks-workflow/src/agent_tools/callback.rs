@@ -15,12 +15,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDocument, WorkflowNodeId, WorkflowVersionId,
-};
-use sidekicks_contracts::workflow::definition::methods::{
-    WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
-};
+use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_contracts::workflow::run::control::{
     WorkflowNodeExecute, WorkflowNodeExecuteResponse, WorkflowRunCancelRequest,
@@ -206,35 +201,6 @@ impl From<rusqlite::Error> for WorkflowToolError {
     }
 }
 
-pub(super) struct Version {
-    pub(super) id: WorkflowVersionId,
-    pub(super) number: SafeInt<1>,
-    pub(super) document: WorkflowDocument,
-}
-
-pub(super) fn read_version(
-    connection: &Connection,
-    request: &WorkflowDefinitionReadRequest,
-) -> Result<Version, WorkflowToolError> {
-    Ok(
-        match WorkflowLibrary::new(connection)
-            .read(request)
-            .map_err(HandlerError::from)?
-        {
-            WorkflowDefinitionReadResponse::WithWebhookToken(response) => Version {
-                id: response.workflow_version_id,
-                number: response.version_number,
-                document: response.document,
-            },
-            WorkflowDefinitionReadResponse::WithoutWebhookToken(response) => Version {
-                id: response.workflow_version_id,
-                number: response.version_number,
-                document: response.document,
-            },
-        },
-    )
-}
-
 fn named_project(
     connection: &Connection,
     project: &ProjectName,
@@ -318,20 +284,16 @@ impl WorkflowTools {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                let definition_id = WorkflowLibrary::new(&snapshot)
-                    .name_holder(&requested_name, None)?
-                    .ok_or_else(|| {
+                let library = WorkflowLibrary::new(&snapshot);
+                let definition_id =
+                    library.name_holder(&requested_name, None)?.ok_or_else(|| {
                         WorkflowToolError::Refused(
                             "No workflow with that name. Call workflow_list to see them.".into(),
                         )
                     })?;
-                let selected = read_version(
-                    &snapshot,
-                    &WorkflowDefinitionReadRequest {
-                        definition_id,
-                        version,
-                    },
-                )?;
+                let selected = library
+                    .document_version(definition_id, version)
+                    .map_err(HandlerError::from)?;
                 let project_id = project
                     .as_ref()
                     .map(|project| named_project(&snapshot, project))

@@ -21,9 +21,7 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowName, WorkflowNode, WorkflowNodeId,
 };
 use sidekicks_contracts::workflow::definition::expression_template::{TemplateText, read_template};
-use sidekicks_contracts::workflow::definition::methods::{
-    WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse, WorkflowExpressionPreview,
-};
+use sidekicks_contracts::workflow::definition::methods::WorkflowExpressionPreview;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 use sidekicks_contracts::workflow::run::step::record::WorkflowPayloadRef;
@@ -196,16 +194,9 @@ impl PreviewSource {
             ),
             Some(WorkflowDraft::New(_)) => unreachable!("a saved definition has a saved draft"),
             None => {
-                let document =
-                    match WorkflowLibrary::new(connection).read(&WorkflowDefinitionReadRequest {
-                        definition_id: id,
-                        version: None,
-                    })? {
-                        WorkflowDefinitionReadResponse::WithWebhookToken(value) => value.document,
-                        WorkflowDefinitionReadResponse::WithoutWebhookToken(value) => {
-                            value.document
-                        }
-                    };
+                let document = WorkflowLibrary::new(connection)
+                    .document_version(id, None)?
+                    .document;
                 (document.name, document.nodes, Some(document.trigger))
             }
         };

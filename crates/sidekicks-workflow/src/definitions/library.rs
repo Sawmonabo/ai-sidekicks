@@ -11,13 +11,14 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowWebhookActivity, WorkflowWebhookDates, WorkflowWebhookGenerationId,
     WorkflowWebhookLastFire,
 };
 use sidekicks_contracts::workflow::definition::document::{
-    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowName, WorkflowTriggerNode,
-    WorkflowVersionId,
+    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowDocument, WorkflowName,
+    WorkflowTriggerNode, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionLastRun, WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
@@ -74,25 +75,24 @@ const WEBHOOK_SQL: &str = "SELECT version.id AS version_id,
 
 // One statement, so the definition, its version and its token are read from one snapshot. The
 // layout a read serves is the definition's own at the latest version and the snapshot otherwise.
-const READ_DEFINITION_SQL: &str = "SELECT definition.name,
+const READ_DEFINITION_SQL: &str = "WITH latest AS (
+    SELECT MAX(version_number) AS number FROM workflow_versions WHERE definition_id = @definition_id
+  )
+  SELECT definition.name,
     definition.layout_json AS definition_layout_json, definition.pin_data_json, definition.tags,
     definition.permission_level, definition.background_browser, definition.provider,
     definition.webhook_last_fire_at, definition.webhook_last_fire_outcome,
     definition.created_at, definition.deleted_at,
     version.id AS version_id, version.version_number, version.content_hash, version.code_locks_json,
     version.schema_version, version.definition_body, version.layout_json AS version_layout_json,
-    version.version_number = (
-      SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id
-    ) AS is_latest,
+    latest.number AS latest_version_number, version.version_number = latest.number AS is_latest,
     token.generation_id, token.created_at AS webhook_token_created_at,
     token.last_used_at AS webhook_token_last_used_at
-  FROM workflow_definitions definition
+  FROM latest
+  JOIN workflow_definitions definition ON definition.id = @definition_id
   JOIN workflow_versions version ON version.definition_id = definition.id
-  LEFT JOIN workflow_webhook_tokens token ON token.definition_id = definition.id
-  WHERE definition.id = @definition_id
-    AND version.version_number = COALESCE(@version_number, (
-      SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id
-    ))";
+    AND version.version_number = COALESCE(@version_number, latest.number)
+  LEFT JOIN workflow_webhook_tokens token ON token.definition_id = definition.id";
 
 // The row opens the last run started. The failure filter follows the last finish instead:
 // overlapping runs can end in either order, and a parked failure has no finish yet.
@@ -239,6 +239,18 @@ pub(super) fn definition_was_created(
         .exists(named_params! { "@definition_id": definition_id.text().as_str() })
 }
 
+/// The selected document and its position, without the inspector's webhook or package metadata.
+pub(crate) struct DocumentVersion {
+    /// The immutable version used for a start or a comparison.
+    pub(crate) id: WorkflowVersionId,
+    /// The selected version number.
+    pub(crate) number: SafeInt<1>,
+    /// The latest version number in the same snapshot.
+    pub(crate) latest_number: SafeInt<1>,
+    /// The workflow including the layout for this version.
+    pub(crate) document: WorkflowDocument,
+}
+
 /// Reads the one workflow library on one of the daemon's read connections, which sees each write
 /// once it has committed.
 pub(crate) struct WorkflowLibrary<'connection> {
@@ -305,6 +317,51 @@ impl<'connection> WorkflowLibrary<'connection> {
         self.with_version(request, |row| {
             read_definition_from_row(request.definition_id, row)
         })
+    }
+
+    /// Reads just the document and its identity for tools and expression preview.
+    /// Fails if the workflow or version is absent, or its stored fields are unreadable.
+    pub(crate) fn document_version(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        version: Option<SafeInt<1>>,
+    ) -> Result<DocumentVersion, WorkflowLibraryError> {
+        let request = WorkflowDefinitionReadRequest {
+            definition_id,
+            version,
+        };
+        match self.with_version(&request, |row| {
+            Ok(DocumentVersion {
+                id: version_id_from_row(row)?,
+                number: safe_int_column(row, column(row, "version_number")?)?,
+                latest_number: safe_int_column(row, column(row, "latest_version_number")?)?,
+                document: document_from_row(row)?,
+            })
+        }) {
+            // Keep the tool's distinct missing-workflow reply even for a numbered request.
+            Err(WorkflowLibraryError::NotFound(WorkflowNotFound::Version(_)))
+                if !definition_was_created(self.reader, definition_id)? =>
+            {
+                Err(WorkflowNotFound::Definition { definition_id }.into())
+            }
+            result => result,
+        }
+    }
+
+    /// Resolves an earlier version for a diff without decoding its body twice.
+    /// Fails if the version is missing or its stored identity is invalid.
+    pub(crate) fn version_id(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        number: SafeInt<1>,
+    ) -> Result<WorkflowVersionId, WorkflowLibraryError> {
+        self.with_version(
+            &WorkflowDefinitionReadRequest {
+                definition_id,
+                version: Some(number),
+            },
+            |row| Ok(version_id_from_row(row)?),
+        )
     }
 
     /// Reads the saved webhook, refusing a removed workflow or a different trigger.
@@ -453,22 +510,34 @@ pub(super) fn layout_column(row: &Row<'_>) -> rusqlite::Result<usize> {
     column(row, alias)
 }
 
-fn read_definition_from_row(
-    definition_id: WorkflowDefinitionId,
-    row: &Row<'_>,
-) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
+fn version_id_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowVersionId> {
+    text_column(row, column(row, "version_id")?, |text| {
+        WorkflowVersionId::new(&text)
+    })
+}
+
+fn document_from_row(row: &Row<'_>) -> Result<WorkflowDocument, WorkflowLibraryError> {
     let layout_json: Option<String> = row.get(layout_column(row)?)?;
     let pin_data_json: Option<String> = row.get(column(row, "pin_data_json")?)?;
     let tags_json: String = row.get(column(row, "tags")?)?;
     let schema_version: String = row.get(column(row, "schema_version")?)?;
     let definition_body: String = row.get(column(row, "definition_body")?)?;
-    let document = read_stored_workflow_document(StoredWorkflowDocumentColumns {
-        schema_version: &schema_version,
-        definition_body: &definition_body,
-        layout_json: layout_json.as_deref(),
-        pin_data_json: pin_data_json.as_deref(),
-        tags_json: Some(&tags_json),
-    })?;
+    Ok(read_stored_workflow_document(
+        StoredWorkflowDocumentColumns {
+            schema_version: &schema_version,
+            definition_body: &definition_body,
+            layout_json: layout_json.as_deref(),
+            pin_data_json: pin_data_json.as_deref(),
+            tags_json: Some(&tags_json),
+        },
+    )?)
+}
+
+fn read_definition_from_row(
+    definition_id: WorkflowDefinitionId,
+    row: &Row<'_>,
+) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
+    let document = document_from_row(row)?;
     let webhook = webhook_from_row(definition_id, row)?;
     let is_webhook = row.get::<_, bool>(column(row, "is_latest")?)?
         && document.trigger.kind.0.as_str() == "trigger.webhook";
@@ -552,9 +621,7 @@ fn webhook_from_row(
     };
     Ok(WorkflowWebhookActivity {
         definition_id,
-        workflow_version_id: text_column(row, column(row, "version_id")?, |text| {
-            WorkflowVersionId::new(&text)
-        })?,
+        workflow_version_id: version_id_from_row(row)?,
         dates,
         last_fire,
     })

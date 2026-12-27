@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::future::{Ready, ready};
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -14,7 +14,7 @@ use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateReq
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowCommand, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
-    WorkflowDefinitionListRequest, WorkflowDefinitionReadRequest, WorkflowDefinitionUpdateRequest,
+    WorkflowDefinitionListRequest, WorkflowDefinitionUpdateRequest,
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionDiffReadRequest;
 use sidekicks_contracts::workflow::kind::WorkflowParamSpec;
@@ -26,16 +26,14 @@ use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 
-use super::callback::{
-    Version, WorkflowCaller, WorkflowToolError as Error, WorkflowTools, read_version,
-};
+use super::callback::{WorkflowCaller, WorkflowToolError as Error, WorkflowTools};
 use super::inputs::{
     WorkflowEnableToolInput, WorkflowReadToolInput, WorkflowScheduleSetToolInput,
     WorkflowUpdateToolInput, WorkflowValidateToolInput,
 };
 use super::runs::{date, page};
 use crate::definitions::errors::DefinitionRefusal;
-use crate::definitions::library::WorkflowLibrary;
+use crate::definitions::library::{DocumentVersion, WorkflowLibrary};
 use crate::definitions::store::{
     WorkflowDefinitionStoreError, WorkflowSaveAuthor, mint_definition_id,
 };
@@ -156,38 +154,25 @@ impl WorkflowTools {
             .pool
             .read(ReadLength::Long, move |connection| {
                 let definition_id = input.definition_id;
-                let latest = latest(connection, definition_id)?;
-                let latest_number = latest.number;
-                let version = if let Some(number) = input.version {
-                    read_version(
-                        connection,
-                        &WorkflowDefinitionReadRequest {
-                            definition_id,
-                            version: Some(number),
-                        },
-                    )?
-                } else {
-                    latest
-                };
+                let library = WorkflowLibrary::new(connection);
+                let version = library
+                    .document_version(definition_id, input.version)
+                    .map_err(HandlerError::from)?;
                 let mut answer = format!(
                     "{} · version {} of {} ({}) · {}",
                     version.document.name.as_str(),
                     version.number.get(),
-                    latest_number.get(),
+                    version.latest_number.get(),
                     version.id,
                     json!(version.document)
                 );
                 if let Some(from) = input.diff_from_version {
-                    let previous = read_version(
-                        connection,
-                        &WorkflowDefinitionReadRequest {
-                            definition_id,
-                            version: Some(from),
-                        },
-                    )?;
+                    let previous = library
+                        .version_id(definition_id, from)
+                        .map_err(HandlerError::from)?;
                     let changes = WorkflowVersions::new(connection)
                         .read_diff(&WorkflowVersionDiffReadRequest {
-                            from_workflow_version_id: previous.id,
+                            from_workflow_version_id: previous,
                             to_workflow_version_id: version.id,
                         })
                         .map_err(HandlerError::from)?;
@@ -340,15 +325,16 @@ impl WorkflowTools {
         definition_id: WorkflowDefinitionId,
         expected: Option<SafeInt<1>>,
         caller: Option<&WorkflowCaller>,
-    ) -> Result<Version, Error> {
+    ) -> Result<DocumentVersion, Error> {
         let selected = self
             .engine
             .reloader
             .pool
             .read(ReadLength::Short, move |connection| {
-                latest(connection, definition_id)
+                WorkflowLibrary::new(connection).document_version(definition_id, None)
             })
-            .await?;
+            .await
+            .map_err(HandlerError::from)?;
         if let Some(expected_version_number) = expected
             && selected.number != expected_version_number
         {
@@ -616,16 +602,6 @@ fn warnings(
     } else {
         format!(" · package warnings: {}", json!(warnings))
     }
-}
-
-fn latest(connection: &Connection, definition_id: WorkflowDefinitionId) -> Result<Version, Error> {
-    read_version(
-        connection,
-        &WorkflowDefinitionReadRequest {
-            definition_id,
-            version: None,
-        },
-    )
 }
 
 fn save_error(error: WorkflowDefinitionStoreError) -> Error {
