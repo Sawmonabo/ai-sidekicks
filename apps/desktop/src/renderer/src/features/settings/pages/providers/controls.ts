@@ -41,7 +41,7 @@ export const ACCOUNT_MAINTENANCE = {
 export const COMMAND_APPROVALS: SettingsControl = {
   id: "command-approvals",
   label: "Command approvals",
-  hint: "Choose which Git and shared terminal commands need approval.",
+  hint: "Choose Git approvals and how sidekicks can use shared terminals.",
 };
 
 /** How sidekicks can use terminals shared with the person. */
@@ -49,26 +49,26 @@ export const SHARED_SHELL_CONTROL: SettingsControl = {
   id: "shared-terminals",
   heading: COMMAND_APPROVALS.label,
   label: "Shared terminals for sidekicks",
-  hint: "Sandboxed runs stay inside the sandbox without prompts.",
+  hint: "When enabled, you confirm the terminal and each action once, even at YOLO. Sandboxed runs can only use terminals in their own sandbox.",
 };
 
 /** The section heading shared by the switches and their search results. */
-export const YOLO_APPROVAL_HEADING = "YOLO approvals";
+export const YOLO_APPROVAL_HEADING = "YOLO warnings and approvals";
 
-/** Extra confirmations for commands the app runs at YOLO. */
+/** Optional warnings on terminal requests and approvals for workflow commands at YOLO. */
 export const YOLO_APPROVAL_CONTROLS: readonly ApprovalSwitch<YoloApproval>[] =
   approvalSwitches<YoloApproval>(YOLO_APPROVAL_HEADING, {
     yoloConfirmRemovals: {
-      label: "Ask before deleting files",
-      hint: "Covers direct removal commands such as rm and find -delete in shared terminals.",
+      label: "Warn before deleting files",
+      hint: "Flags commands such as rm and find -delete in shared terminals.",
     },
     yoloConfirmUnknown: {
-      label: "Ask about unknown commands",
-      hint: "Covers shared terminal commands the app can't fully read or identify.",
+      label: "Warn about unknown commands",
+      hint: "Flags shared terminal commands the app can’t fully read or identify.",
     },
     yoloConfirmGit: {
-      label: "Ask about selected Git commands",
-      hint: "Covers shared terminals and workflow commands at YOLO.",
+      label: "Ask about selected Git commands in workflows",
+      hint: "Requires one-time approval at YOLO for the Git operations selected below.",
     },
   });
 

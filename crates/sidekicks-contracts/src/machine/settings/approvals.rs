@@ -4,17 +4,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-/// How agents may send commands to a shared terminal. A sandboxed run stays inside its sandbox.
+/// Shared terminal access. Both enabled modes require the person to confirm one action on one
+/// terminal at every permission level. Sandboxed runs stay inside their own sandbox.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum SharedShellMode {
-    /// Follow the run's permission level, including the extra prompts selected for YOLO.
+    /// At YOLO, add the selected removal and unknown-command warnings to the request.
     ByLevel,
-    /// Ask before every command outside a sandbox, even at YOLO.
+    /// Ask without the optional YOLO warnings.
     Ask,
-    /// Prevent agents from running commands in shared terminals.
+    /// Prevent agents from accessing shared terminals.
     Disabled,
 }
 
@@ -85,15 +86,16 @@ impl Default for GitApprovalSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommandApprovalSettings {
-    /// Which Git operations require one-time approval instead of a remembered allow.
+    /// Which Git operations a standing allow cannot answer. These also identify risky Git
+    /// operations on shared terminal requests in both enabled modes.
     pub git: GitApprovalSettings,
-    /// Access to shared terminals for agent commands.
+    /// Whether agents may request shared terminal access and which warnings apply.
     pub shared_shell: SharedShellMode,
-    /// Ask before removal commands in a shared terminal at YOLO.
+    /// Warn about file removal on a YOLO terminal request in `byLevel` mode.
     pub yolo_confirm_removals: bool,
-    /// Ask about commands the app cannot classify in a shared terminal at YOLO.
+    /// Warn about unidentified commands on a YOLO terminal request in `byLevel` mode.
     pub yolo_confirm_unknown: bool,
-    /// Ask about the selected Git operations in shared terminals and workflows at YOLO.
+    /// Require one-time approval for selected Git operations in workflows at YOLO.
     pub yolo_confirm_git: bool,
 }
 

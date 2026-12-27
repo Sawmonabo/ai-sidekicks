@@ -33,6 +33,7 @@ export function CommandApprovals(): React.JSX.Element {
   const delayed = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
   const settings = preferences.settings.commandApprovals;
   const isPending = preferences.isPending("commandApprovals");
+  const resetDisabled = isPending || !hasChanges(settings);
   const choose = (change: Partial<CommandApprovalSettings>): void => {
     preferences.choose("commandApprovals", { ...settings, ...change });
   };
@@ -79,8 +80,8 @@ export function CommandApprovals(): React.JSX.Element {
             />
             <h3 className="meridian-settings-page__section-head">{YOLO_APPROVAL_HEADING}</h3>
             <p className="meridian-settings-page__aside">
-              Choose “By permission level” to use these switches in shared terminals. The Git switch
-              applies to workflows in every terminal mode.
+              Choose “{SHELL_OPTIONS.byLevel.label}” to show the selected warnings on the terminal
+              approval card. The Git switch applies to workflows in every terminal mode.
             </p>
             {YOLO_APPROVAL_CONTROLS.map((control) => (
               <PreferenceToggleRow
@@ -98,9 +99,9 @@ export function CommandApprovals(): React.JSX.Element {
             ))}
             <h3 className="meridian-settings-page__section-head">{GIT_APPROVAL_HEADING}</h3>
             <p className="meridian-settings-page__aside">
-              At Read-only and Ask, confirm these commands each time a provider asks, even with a
-              saved allow rule. Turning a switch off lets existing rules apply. It never grants
-              permission.
+              At Read-only and Ask, confirm selected commands each time a provider asks, even with a
+              saved allow rule. Shared terminal requests also flag these Git operations. Turning a
+              switch off lets existing rules apply. It never grants permission.
             </p>
             {GIT_APPROVAL_CONTROLS.map((control) => (
               <PreferenceToggleRow
@@ -115,12 +116,17 @@ export function CommandApprovals(): React.JSX.Element {
                 }
               />
             ))}
-            <div className="meridian-settings-page__actions">
+            <div
+              className="meridian-settings-page__actions"
+              role="group"
+              aria-label={RESET_APPROVALS.label}
+              {...(resetDisabled ? settingsControlAnchor(RESET_APPROVALS, "self") : {})}
+            >
               <button
                 type="button"
                 className="meridian-action-button meridian-settings-page__action"
-                {...settingsControlAnchor(RESET_APPROVALS)}
-                disabled={isPending || !hasChanges(settings)}
+                {...(resetDisabled ? {} : settingsControlAnchor(RESET_APPROVALS))}
+                disabled={resetDisabled}
                 onClick={() => choose(DEFAULTS)}
               >
                 {RESET_APPROVALS.label}
@@ -138,19 +144,19 @@ const DEFAULTS = MACHINE_SETTINGS_DEFAULTS.commandApprovals;
 const SHELL_OPTIONS = {
   byLevel: {
     value: "byLevel",
-    label: "By permission level",
-    description:
-      "Read-only, Ask and Reviewed prompt before each command. YOLO uses the switches below.",
+    label: "Ask with YOLO warnings",
+    description: "At YOLO, the approval card can flag file deletion and unknown commands.",
   },
   ask: {
     value: "ask",
-    label: "Ask every time",
-    description: "Ask before every command outside the sandbox, even at YOLO.",
+    label: "Ask without YOLO warnings",
+    description: "Skip the warnings about file deletion and unknown commands.",
   },
   disabled: {
     value: "disabled",
     label: "Disabled",
-    description: "Sidekicks can't run commands in shared terminals. You can still use them.",
+    description:
+      "Sidekicks can’t see terminal details, read output or run commands in shared terminals. You can still use them.",
   },
 } satisfies { [Mode in SharedShellMode]: { value: Mode; label: string; description: string } };
 
