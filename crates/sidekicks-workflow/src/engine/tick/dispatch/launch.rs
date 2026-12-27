@@ -24,8 +24,8 @@ impl StepDispatch {
     /// its node's secrets, reads its params, opens its templates on the expression thread when it
     /// has any, and builds its context around `cancel`, holding no place at the memory gate yet.
     /// Its inputs arrive already cut for an execute-once node. Reports nothing; fails
-    /// with [`StepFailure::Failed`] when a secret, a param or a template does, recording a failed
-    /// keychain or secret read with its causes in the engine's record first.
+    /// when a secret, a param or a template does, preserving uncertainty for an interrupted
+    /// tool and recording failed keychain or secret reads in the engine's record first.
     pub(crate) async fn launch(
         &self,
         scope: &RunScope,
@@ -42,7 +42,8 @@ impl StepDispatch {
             .await;
         let context = self
             .prepare_context(scope, snapshot, ready, kind, cancel)
-            .await;
+            .await
+            .map_err(|failure| failure.before_tool_receipt(ready.recovering_tool(scope)));
         let outcome = match &context {
             Ok(_) => EngineOutcome::Done,
             Err(failure) => EngineOutcome::LaunchFailed(failure),
@@ -161,7 +162,7 @@ impl StepDispatch {
             http: self.http.clone(),
             process_captures: Arc::clone(&self.ports.process_captures),
             tool_calls: Arc::clone(&self.ports.tool_calls),
-            is_continuing: ready.is_continuing,
+            recovering_tool: ready.recovering_tool(scope),
             params,
             expressions,
         }))

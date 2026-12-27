@@ -79,7 +79,10 @@ impl NodeExecutor for ItemStep {
             for (index, mut item) in inputs.into_iter().flatten().enumerate() {
                 check_running(context)?;
                 item.paired_item = None;
-                let params = context.item_params(index).await.map_err(failed)?;
+                let params = context
+                    .item_params(index)
+                    .await
+                    .map_err(|error| failed(error).before_tool_receipt(context.recovering_tool))?;
                 output.extend((self.0)(context, &params, item).await?);
                 context.mark_progress();
             }

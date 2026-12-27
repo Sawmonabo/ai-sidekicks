@@ -9,6 +9,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use serde_json::Value;
+use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -104,6 +105,75 @@ fn prepare_program_admission(
             node_key,
         },
     })
+}
+
+impl ReadyStep {
+    // A pending step can already have a receipt if the service stopped between executing
+    // the tool and committing its admission. Keep admission reporting separate from recovery.
+    fn recovering_tool(&self, scope: &RunScope) -> bool {
+        (self.is_taken_back || self.is_continuing)
+            && scope.nodes[&self.step.node_id].kind.0.as_str()
+                == crate::kinds::developer::mcp_tool::KIND
+    }
+
+    /// A failure before the step can launch, retaining any earlier admission.
+    pub(super) fn failed_dispatch(&self, scope: &RunScope, message: String) -> Vec<StepReport> {
+        let failure = StepFailure::Failed(Box::new(uncoded_step_error(message)))
+            .before_tool_receipt(self.recovering_tool(scope));
+        failed_at_once(
+            &self.step,
+            fill_step_failure(failure, &self.step.node_id, &scope.redaction),
+            self.is_continuing,
+        )
+    }
+}
+
+impl StepFailure {
+    /// Until the original receipt lookup succeeds, a failure cannot rule out a prior
+    /// effect. Preserve the cause and its typed details but require a person's decision.
+    pub(crate) fn before_tool_receipt(self, recovering: bool) -> Self {
+        match self {
+            Self::Failed(mut error) if recovering => {
+                let message = error_members(&mut error).0;
+                *message = NonEmptyText::new(format!(
+                    "{} {}",
+                    ToolCallEndCause::OUTCOME_UNKNOWN_WARNING,
+                    message.as_str()
+                ))
+                .expect("the tool warning is non-empty");
+                Self::OutcomeUnknown(error)
+            }
+            other => other,
+        }
+    }
+}
+
+/// An immediate failure reports admission only when the step has not already recorded it.
+pub(super) fn failed_at_once(
+    step: &WorkflowStepKey,
+    failure: StepFailure,
+    is_continuing: bool,
+) -> Vec<StepReport> {
+    let at = WireInstant::now();
+    let mut reports = Vec::with_capacity(2);
+    if !is_continuing {
+        reports.push(StepReport {
+            step: step.clone(),
+            at: at.clone(),
+            kind: StepReportKind::Admitted {
+                hold_started_at: None,
+            },
+        });
+    }
+    reports.push(StepReport {
+        step: step.clone(),
+        at,
+        kind: StepReportKind::Settled(StepSettlement::Failed {
+            failure,
+            log_lines: Vec::new(),
+        }),
+    });
+    reports
 }
 
 impl StepDispatch {
@@ -204,24 +274,14 @@ impl StepDispatch {
             hold_started_at: None,
         };
         let Some(kind) = self.kinds.kind_of(node) else {
-            let error = uncoded_step_error(format!(
-                "this service runs no kind {} at version {}",
-                node.kind.0.as_str(),
-                node.kind_version.get()
-            ));
-            let failure = fill_step_failure(
-                StepFailure::Failed(Box::new(error)),
-                &node.id,
-                &scope.redaction,
+            let reports = ready.failed_dispatch(
+                scope,
+                format!(
+                    "this service runs no kind {} at version {}",
+                    node.kind.0.as_str(),
+                    node.kind_version.get()
+                ),
             );
-            let failed = StepSettlement::Failed {
-                failure,
-                log_lines: Vec::new(),
-            };
-            let reports = vec![
-                report(ready.step.clone(), admitted),
-                report(ready.step, StepReportKind::Settled(failed)),
-            ];
             return DispatchedStep { cancel, reports };
         };
         if let Some(pin) = scope.pins.get(&node.id) {

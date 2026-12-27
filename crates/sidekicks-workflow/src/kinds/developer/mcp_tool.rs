@@ -35,6 +35,12 @@ pub(crate) const KIND: &str = "developer.mcpTool";
 const BINARY_FIELD: &str = "binaryField";
 const MEDIA_CHUNK_BYTES: usize = 64 * 1024;
 
+struct Request {
+    binding: WorkflowToolBinding,
+    call: StepToolCall,
+    timeout: Option<(u64, Duration)>,
+}
+
 /// An external per-item call with a resumable tool receipt.
 pub(super) fn kind() -> NodeKind {
     let mut kind = item_kind(
@@ -62,22 +68,32 @@ pub(super) fn kind() -> NodeKind {
     kind
 }
 
-async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items {
-    let binding: WorkflowToolBinding =
-        serde_json::from_value(params.get("tool").cloned().unwrap_or_default())
-            .map_err(|_| failed("Choose a tool from an MCP server."))?;
+fn request(
+    context: &StepContext,
+    params: &Parameters,
+    input: Value,
+) -> Result<Request, StepFailure> {
+    let binding: WorkflowToolBinding = serde_json::from_value(
+        params.get("tool").cloned().unwrap_or_default(),
+    )
+    .map_err(|error| {
+        let cause = sidekicks_ipc::redaction::RedactedError::new(&error);
+        context.write_log(&format!("Could not read the MCP tool binding. {cause}"));
+        failed("Choose a tool from an MCP server.")
+    })?;
     let arguments = match params.get("arguments") {
         Some(Value::Object(arguments)) => Some(arguments.clone()),
-        None if context.tool_call.is_some() => Some(
-            serde_json::from_value(input)
-                .map_err(|_| failed("Tool arguments must be an object."))?,
-        ),
+        None if context.tool_call.is_some() => {
+            let Value::Object(arguments) = input else {
+                return Err(failed("Tool arguments must be an object."));
+            };
+            Some(arguments)
+        }
         None => None,
         Some(_) => return Err(failed("Tool arguments must be an object.")),
     };
-    let mut timeout = read_step_timeout(params.get("timeoutMs"))?
+    let timeout = read_step_timeout(params.get("timeoutMs"))?
         .map(|limit| (limit, Duration::from_millis(limit)));
-    let cancel = context.cancel.child_token();
     let (run_id, command_id) = match context.tool_call.as_deref() {
         Some(caller) => (
             caller.run,
@@ -96,15 +112,30 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
             },
         ),
     };
-    let mut call = StepToolCall {
+    let call = StepToolCall {
         session_id: context.session_id,
         run_id,
         server: binding.binding.server_name().clone(),
         tool: McpToolName::new(binding.tool_name.as_str().to_owned()).map_err(failed)?,
         arguments,
         command_id,
-        cancel: cancel.clone(),
+        cancel: context.cancel.child_token(),
     };
+    Ok(Request {
+        binding,
+        call,
+        timeout,
+    })
+}
+
+async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items {
+    let Request {
+        binding,
+        mut call,
+        mut timeout,
+    } = request(context, params, input)
+        .map_err(|failure| failure.before_tool_receipt(context.recovering_tool))?;
+    let cancel = call.cancel.clone();
     let target = StepToolTarget {
         caller: context.tool_call.as_deref(),
         binding: &binding.binding,
@@ -115,18 +146,12 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         environment_rows: &context.environment_rows,
         redaction: &context.redaction,
     };
-    if target
-        .caller
-        .map_or(context.is_continuing, |caller| caller.recovering)
+    if context.recovering_tool
         && let Some(end) = timed(
-            context.tool_calls.reattach(&call, target).map_err(|error| {
-                // Failed recovery cannot establish that the previous call was
-                // never sent. A new execution index would bypass its receipt.
-                match process_failure(error) {
-                    StepFailure::Failed(error) => StepFailure::OutcomeUnknown(error),
-                    other => other,
-                }
-            }),
+            context
+                .tool_calls
+                .reattach(&call, target)
+                .map_err(|error| process_failure(error).before_tool_receipt(true)),
             &mut timeout,
             &cancel,
             Option::as_ref,

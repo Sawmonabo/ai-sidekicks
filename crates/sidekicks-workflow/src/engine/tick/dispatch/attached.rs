@@ -201,7 +201,7 @@ impl AttachedNodes {
             inputs,
             run_index: self.run_index,
             input_ref: WorkflowPayloadRef::Inline { items: Vec::new() },
-            is_taken_back: false,
+            is_taken_back: call.recovering,
             is_continuing: false,
         };
         let snapshot = RunSnapshot {

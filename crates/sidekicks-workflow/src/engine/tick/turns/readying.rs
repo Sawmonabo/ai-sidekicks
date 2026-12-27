@@ -7,10 +7,11 @@ use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseCancellationReason;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 
-use super::{EngineTick, ReadiedNext, RunTurn, TurnReadied, failed_at_once, reports, step_failure};
+use super::{EngineTick, ReadiedNext, RunTurn, TurnReadied, reports, step_failure};
 use crate::engine::event_record::EngineFault;
 use crate::engine::tick::branch_cancellation::{BranchLoser, cancel_branches};
 use crate::engine::tick::commit::RunTurnCommit;
+use crate::engine::tick::dispatch::failed_at_once;
 use crate::engine::tick::live_runs::LiveRun;
 use crate::engine::tick::node_settings::main_inputs;
 use crate::engine::tick::step_failure::{RunSibling, SiblingState};
@@ -145,7 +146,7 @@ impl EngineTick {
                     let failure = step_failure(live, &ready.step, StepFailure::Failed, message);
                     (
                         WorkflowPayloadRef::Inline { items: Vec::new() },
-                        ReadiedNext::Fail(failed_at_once(&ready.step, failure)),
+                        ReadiedNext::Fail(failed_at_once(&ready.step, failure, false)),
                     )
                 }
             };

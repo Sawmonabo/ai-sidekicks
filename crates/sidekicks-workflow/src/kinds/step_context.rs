@@ -301,8 +301,8 @@ pub(crate) struct StepContext {
     pub(crate) process_captures: Arc<dyn crate::engine::ports::ProcessCaptures>,
     /// Live bindings and session tool connections.
     pub(crate) tool_calls: Arc<dyn crate::engine::ports::tool_call::StepToolCaller>,
-    /// Whether an execution is being taken back after a restart.
-    pub(crate) is_continuing: bool,
+    /// Whether each MCP item must check its receipt before preparing a new call.
+    pub(crate) recovering_tool: bool,
     /// The run's page in its session.
     pub(crate) page: Arc<dyn crate::engine::ports::browser::WorkflowPage>,
     /// The node's params.
@@ -379,8 +379,8 @@ pub(crate) struct StepContextParts {
     pub(crate) process_captures: Arc<dyn crate::engine::ports::ProcessCaptures>,
     /// Live bindings and session tool connections.
     pub(crate) tool_calls: Arc<dyn crate::engine::ports::tool_call::StepToolCaller>,
-    /// Whether an execution is being taken back after a restart.
-    pub(crate) is_continuing: bool,
+    /// Whether each MCP item must check its receipt before preparing a new call.
+    pub(crate) recovering_tool: bool,
     /// The run's page in its session.
     pub(crate) page: Arc<dyn crate::engine::ports::browser::WorkflowPage>,
     /// The node's params.
@@ -439,7 +439,7 @@ impl StepContext {
             http,
             process_captures,
             tool_calls,
-            is_continuing,
+            recovering_tool,
             page,
             params,
             expressions,
@@ -475,7 +475,7 @@ impl StepContext {
             http,
             process_captures,
             tool_calls,
-            is_continuing,
+            recovering_tool,
             page,
             params,
             expressions,
@@ -713,7 +713,11 @@ impl StepContext {
             } else {
                 cancel.cancel();
                 if let Err(failure) = finish.await {
-                    tracing::warn!(error = %failure, "waiting for a timed-out workflow command failed");
+                    let error = sidekicks_ipc::redaction::RedactedError::new(failure.as_ref());
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "waiting for a timed-out workflow command failed"
+                    );
                 }
                 return Err(step_timed_out(limit));
             }
@@ -854,7 +858,7 @@ pub(crate) fn test_step_context(
         http: crate::engine::ports::step_http_client().expect("a step client"),
         process_captures: ports.process_captures,
         tool_calls: ports.tool_calls,
-        is_continuing: false,
+        recovering_tool: false,
         params,
         expressions: None,
     })

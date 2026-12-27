@@ -35,7 +35,7 @@ use super::commit::{ReportedStep, RunTurnCommit};
 use super::dispatch::{StepDispatch, fill_step_failure};
 use super::live_runs::{LiveRun, LiveStep, TurnAsk};
 use super::walk::{WalkReady, WalkTurn};
-use super::{ParkedAgentRun, ReadyStep, StepReport, StepReportKind, StepSettlement};
+use super::{ParkedAgentRun, ReadyStep, StepReport};
 use crate::definitions::store::cleanup::CleanupRequests;
 use crate::engine::chain::KeepGoingIntake;
 use crate::engine::deadlines::EngineDeadlines;
@@ -619,29 +619,6 @@ fn step_failure(
         &step.node_id,
         &live.scope.redaction,
     )
-}
-
-/// The reports of `step` failing at once with `failure`, admitted with no hold, as a step with no
-/// driver settles.
-fn failed_at_once(step: &WorkflowStepKey, failure: StepFailure) -> Vec<StepReport> {
-    let at = WireInstant::now();
-    vec![
-        StepReport {
-            step: step.clone(),
-            at: at.clone(),
-            kind: StepReportKind::Admitted {
-                hold_started_at: None,
-            },
-        },
-        StepReport {
-            step: step.clone(),
-            at,
-            kind: StepReportKind::Settled(StepSettlement::Failed {
-                failure,
-                log_lines: Vec::new(),
-            }),
-        },
-    ]
 }
 
 /// Logs at warn a run's sweep whose task panicked; its own failure is on the run's record.

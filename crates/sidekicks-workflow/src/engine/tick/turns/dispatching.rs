@@ -11,9 +11,8 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 
-use super::{EngineTick, failed_at_once, is_undispatched, step_failure};
+use super::{EngineTick, is_undispatched};
 use crate::engine::tick::{ReadyStep, RunSnapshot};
-use crate::kinds::StepFailure;
 
 // The level every step of the workflow's runs runs at, read again at each turn that dispatches.
 const WORKFLOW_LEVEL_SQL: &str = "SELECT permission_level FROM workflow_definitions WHERE id = ?1";
@@ -102,9 +101,8 @@ impl EngineTick {
                     let message = format!("the workflow's level could not be read: {error}");
                     for ready in readied {
                         live.stop_taken_back(&self.dispatch, &ready.step).await;
-                        let failure =
-                            step_failure(live, &ready.step, StepFailure::Failed, message.clone());
-                        live.next_batch.extend(failed_at_once(&ready.step, failure));
+                        live.next_batch
+                            .extend(ready.failed_dispatch(&live.scope, message.clone()));
                     }
                 }
             }
