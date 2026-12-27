@@ -1,9 +1,20 @@
 import { useState } from "react";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
-/** Keep an opened editor under the boot cover without admitting a new subject there. */
-export function useCatalogEditor(key: string | undefined, hasServiceAnswered: boolean): boolean {
-  const [opened, setOpened] = useState<string>();
-  const current = hasServiceAnswered || opened === key ? key : undefined;
-  if (opened !== current) setOpened(current);
-  return current !== undefined;
+/** Only an already open editor on this bridge can keep its mount key under the boot cover. */
+export function useCatalogEditor(
+  bridge: PlatformBridge,
+  subject: string | undefined,
+  canOpen: boolean,
+): string | undefined {
+  const [visit, setVisit] = useState({
+    bridge,
+    revision: 0,
+    opened: canOpen ? subject : undefined,
+  });
+  const sameMachine = visit.bridge === bridge;
+  const revision = sameMachine ? visit.revision : visit.revision + 1;
+  const opened = canOpen || (sameMachine && visit.opened === subject) ? subject : undefined;
+  if (!sameMachine || visit.opened !== opened) setVisit({ bridge, revision, opened });
+  return opened === undefined ? undefined : `${revision}/${opened}`;
 }

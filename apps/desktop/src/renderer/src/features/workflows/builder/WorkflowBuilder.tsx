@@ -32,24 +32,33 @@ export function WorkflowBuilder(
   props: BuilderLocation & { readonly loading: React.JSX.Element | null },
 ): React.JSX.Element | null {
   const { bridge, clock } = props.sources;
+  const { hasServiceAnswered } = props;
   const definitionId = props.definitionId as WorkflowDefinitionId | undefined;
   const [copy] = useState(props.copy);
-  const checks = useWorkflowChecks(true);
-  const catalog = useKindList(bridge);
-  const pinned = useRunDocument(bridge, copy?.definitionId, copy?.workflowVersionId);
+  const checks = useWorkflowChecks(hasServiceAnswered);
+  const catalog = useKindList(bridge, hasServiceAnswered);
+  const pinned = useRunDocument(
+    bridge,
+    copy?.definitionId,
+    hasServiceAnswered ? copy?.workflowVersionId : undefined,
+  );
   const pinScope = useReadScope(bridge, `copy/${copy?.workflowRunId ?? ""}`);
-  const initial = useWorkflowQuery(bridge, definitionId ?? "new-workflow", async (signal) => {
-    const target = definitionId === undefined ? {} : { definitionId };
-    const [draft, version] = await Promise.all([
-      callDaemon(bridge, "workflow.draft.read", target, { signal }),
-      definitionId === undefined
-        ? undefined
-        : callDaemon(bridge, "workflow.definition.read", { definitionId }, { signal }),
-    ]);
-    const saved = version === undefined ? undefined : unwrapDaemonReply(version);
-    const held = unwrapDaemonReply(draft).draft;
-    return { saved, held };
-  });
+  const initial = useWorkflowQuery(
+    bridge,
+    hasServiceAnswered ? (definitionId ?? "new-workflow") : undefined,
+    async (signal) => {
+      const target = definitionId === undefined ? {} : { definitionId };
+      const [draft, version] = await Promise.all([
+        callDaemon(bridge, "workflow.draft.read", target, { signal }),
+        definitionId === undefined
+          ? undefined
+          : callDaemon(bridge, "workflow.definition.read", { definitionId }, { signal }),
+      ]);
+      const saved = version === undefined ? undefined : unwrapDaemonReply(version);
+      const held = unwrapDaemonReply(draft).draft;
+      return { saved, held };
+    },
+  );
   const [opened, setOpened] = useState<EditorStart>();
   const [choice, choose] = useState<"draft" | "saved">();
   const pin = useWorkflowCall(
@@ -69,9 +78,6 @@ export function WorkflowBuilder(
       const document = { ...saved.document, pinData: { ...saved.document.pinData, ...pinData } };
       return { status: "served", value: { ...next, saved: { ...saved, document } } };
     },
-    (next) => {
-      setOpened(next);
-    },
   );
   const gone =
     opened === undefined &&
@@ -90,6 +96,12 @@ export function WorkflowBuilder(
         <WorkflowEditor location={props} start={opened} reading={initial} />
       </ReactFlowProvider>
     );
+  // A late read or a copy that just finished cannot open an editor under the cover.
+  if (!hasServiceAnswered) return loading;
+  if (pin.state.kind === "done") {
+    setOpened(pin.state.result);
+    return loading;
+  }
   if (checks.state === "failed")
     return <CatalogFailure words="Couldn’t load workflow checks" retry={checks.loadAgain} />;
   for (const query of [catalog, initial]) {

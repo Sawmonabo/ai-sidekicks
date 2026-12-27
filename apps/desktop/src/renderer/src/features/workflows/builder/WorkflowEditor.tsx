@@ -61,7 +61,7 @@ export function WorkflowEditor(props: {
   const { location, start } = props;
   const folded = useWindowStore(location.frameStore, (state) => state.isFrameFolded);
   const behindList = useWindowStore(location.frameStore, isScreenBehindList);
-  const { sources, files, openRun } = location;
+  const { sources, files, openRun, hasServiceAnswered } = location;
   const { exportWorkflow } = files;
   const locale = useClockLocale();
   const editing = useEditing(start, location, props.reading);
@@ -92,7 +92,10 @@ export function WorkflowEditor(props: {
   // Another trigger may fire while this window is controlling the run it started.
   const [selectedRun, setSelectedRun] = useState(location.copy?.workflowRunId);
   const runId = selectedRun ?? latest;
-  const { state: read, retry: readRunAgain } = useRunRead(sources, runId);
+  const { state: read, retry: readRunAgain } = useRunRead(
+    sources,
+    hasServiceAnswered ? runId : undefined,
+  );
   const run = read.kind === "loaded" ? read.value : undefined;
   const deleted = read.kind === "failed" && read.refusal.code === WORKFLOW_RUN_NOT_FOUND_CODE;
   const { read: pinned, readAgain } = useRunDocument(
@@ -141,6 +144,7 @@ export function WorkflowEditor(props: {
   const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
   const providerFailure = useDraftProviderFailure();
   const runnable =
+    hasServiceAnswered &&
     trigger !== undefined &&
     !starting &&
     (selectedRun === undefined || run !== undefined || deleted) &&
@@ -292,7 +296,7 @@ export function WorkflowEditor(props: {
       />
     );
   const showStep = folded && inspector !== undefined && !versions.open;
-  const toolbarInert = editing.saving || showStep;
+  const toolbarInert = !hasServiceAnswered || editing.saving || showStep;
   return (
     <section
       className="meridian-workflow-editor"
@@ -573,6 +577,7 @@ export function WorkflowEditor(props: {
           }}
         >
           <OverlayDialogPopup
+            aboveBootCover
             className="meridian-workflow-dialog"
             backdropClassName="meridian-workflow-backdrop"
           >
@@ -583,7 +588,7 @@ export function WorkflowEditor(props: {
             <div className="meridian-workflow-line">
               <Dialog.Close disabled={editing.saving}>Stay</Dialog.Close>
               <ActionButton
-                disabled={editing.saving}
+                disabled={editing.saving || !hasServiceAnswered}
                 onClick={() => {
                   editing.leave?.("draft");
                 }}

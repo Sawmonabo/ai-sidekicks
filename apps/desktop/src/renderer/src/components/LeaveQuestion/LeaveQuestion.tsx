@@ -47,8 +47,9 @@ export function LeaveQuestion(props: LeaveQuestionProps): React.JSX.Element {
         }}
       >
         <OverlayDialogPopup
-          className="meridian-dialog meridian-leave-question__overlay"
-          backdropClassName="meridian-dialog__backdrop meridian-leave-question__overlay"
+          aboveBootCover
+          className="meridian-dialog"
+          backdropClassName="meridian-dialog__backdrop"
           initialFocus={keep}
         >
           <Dialog.Title className="meridian-dialog__title">Discard unsaved changes?</Dialog.Title>

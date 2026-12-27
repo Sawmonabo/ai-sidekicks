@@ -16,6 +16,10 @@
   app-region: no-drag;
 }
 
+.meridian-overlay[data-above-boot-cover="true"] {
+  z-index: 2;
+}
+
 /* An anchored popup sits immediately inside its positioner, which publishes the
    room on the chosen side of the trigger after collision detection. */
 :where(.meridian-overlay > .meridian-overlay) {

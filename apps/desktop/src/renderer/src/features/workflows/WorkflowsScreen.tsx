@@ -20,6 +20,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import "./WorkflowsScreen.css";
 
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { useCatalogEditor } from "#renderer/registries/screens/hooks/useCatalogEditor.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
@@ -47,8 +48,16 @@ export function WorkflowsScreen(props: {
   readonly context: ScreenContext;
   readonly commandTargets: WorkflowCommandTargets;
 }): React.JSX.Element {
-  return props.context.hasServiceAnswered ? (
-    <AnsweredWorkflowsScreen context={props.context} commandTargets={props.commandTargets} />
+  const { bridge, route, hasServiceAnswered } = props.context;
+  const subject =
+    route.kind === "workflows" && route.tab === "builder"
+      ? route.definitionId === undefined
+        ? "new"
+        : `saved:${route.definitionId}`
+      : undefined;
+  const builderKey = useCatalogEditor(bridge, subject, hasServiceAnswered);
+  return hasServiceAnswered || builderKey !== undefined ? (
+    <AnsweredWorkflowsScreen {...props} builderKey={builderKey} />
   ) : (
     <WorkflowsDestination
       route={props.context.route}
@@ -63,6 +72,7 @@ export function WorkflowsScreen(props: {
 function AnsweredWorkflowsScreen(props: {
   readonly context: ScreenContext;
   readonly commandTargets: WorkflowCommandTargets;
+  readonly builderKey: string | undefined;
 }): React.JSX.Element {
   const { frameStore, bridge } = props.context;
   const [missingRoute, setMissingRoute] = useState<ScreenContext["route"]>();
@@ -209,7 +219,8 @@ function AnsweredWorkflowsScreen(props: {
         {route.kind === "workflows" && route.tab === "builder" ? (
           <Suspense fallback={builderLoading}>
             <WorkflowBuilder
-              key={route.definitionId ?? "new"}
+              key={props.builderKey}
+              hasServiceAnswered={props.context.hasServiceAnswered}
               loading={builderLoading}
               definitionId={route.definitionId}
               frameStore={frameStore}

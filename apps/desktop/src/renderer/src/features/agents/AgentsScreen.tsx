@@ -32,14 +32,14 @@ export function Body(context: ScreenContext): React.JSX.Element {
   );
   if (route.kind !== "sidekicks" && route.kind !== "sidekicks-plugins")
     throw new Error("The Sidekicks screen requires a Sidekicks address.");
-  const editorKey =
+  const subject =
     route.kind === "sidekicks"
       ? route.definition === "saved"
         ? `saved:${route.definitionId}`
         : route.definition
       : undefined;
-  const editing = useCatalogEditor(editorKey, hasServiceAnswered);
-  if (!hasServiceAnswered && !editing)
+  const editorKey = useCatalogEditor(bridge, subject, hasServiceAnswered);
+  if (!hasServiceAnswered && editorKey === undefined)
     return (
       <section className="meridian-agents">
         <CatalogHeader title="Sidekicks" />

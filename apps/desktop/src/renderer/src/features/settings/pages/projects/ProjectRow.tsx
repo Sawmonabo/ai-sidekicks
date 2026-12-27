@@ -23,6 +23,7 @@ import {
   type DaemonReply,
 } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useCatalogEditor } from "#renderer/registries/screens/hooks/useCatalogEditor.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
 import { Rename } from "../../components/Rename.js";
@@ -40,9 +41,15 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const { name, place, projectId, repoMountId, sessionCount } = project;
   const archive = useRowEdit();
   const row = projectControls(project);
+  const isCurrent = props.isCurrent();
+  const setupKey = useCatalogEditor(
+    bridge,
+    row.kind === "active" ? projectId : undefined,
+    isCurrent,
+  );
   if (row.kind === "removed") {
     return (
-      <div inert={!props.isCurrent()} className="meridian-settings-projects__line">
+      <div inert={!isCurrent} className="meridian-settings-projects__line">
         <WireFigure value={name} />
         <WireFigure value={`${row.distro} is no longer on this computer.`} />
         <ProjectRemoval
@@ -94,7 +101,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   );
   if (isArchived) {
     return (
-      <div inert={!props.isCurrent()} className="meridian-settings-projects__line">
+      <div inert={!isCurrent} className="meridian-settings-projects__line">
         {summary}
         {archiveAction}
       </div>
@@ -107,15 +114,18 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
       </Collapsible.Trigger>
       <Collapsible.Panel hiddenUntilFound>
         <div
-          inert={!props.isCurrent()}
+          inert={!isCurrent}
           className="meridian-settings-page__block meridian-settings-projects__details"
         >
-          <WorktreeSetup
-            isCurrent={props.isCurrent}
-            bridge={bridge}
-            project={project}
-            controls={row.controls}
-          />
+          {setupKey !== undefined && (
+            <WorktreeSetup
+              key={setupKey}
+              isCurrent={props.isCurrent}
+              bridge={bridge}
+              project={project}
+              controls={row.controls}
+            />
+          )}
           {settings === undefined ? null : (
             <Overrides {...props} settings={settings} controls={row.controls} />
           )}

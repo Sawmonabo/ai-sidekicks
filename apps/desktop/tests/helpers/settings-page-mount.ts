@@ -41,6 +41,8 @@ export function settingsPageContextWith(
 ): SettingsPageContext {
   return {
     bridge,
+    hasServiceAnswered: true,
+    navigation: { navigate: () => undefined },
     openPage: () => undefined,
     selection: overrides.selection,
     retainedSessionId,

@@ -142,6 +142,7 @@ export function useEditing(
     sources: { bridge, clock },
     frameStore,
     definitionId,
+    hasServiceAnswered,
   } = location;
   const announce = useAnnounce();
   const owner = useOwnerWindow();
@@ -159,19 +160,24 @@ export function useEditing(
   const usesAgent = (body: WorkflowDraftDocument) =>
     body.nodes.some((node) => kindOf(start.kinds, node)?.category === "agent");
   const hasAgent = usesAgent(current.document);
-  const registry = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasAgent);
+  const registry = useAgentDefinitions(
+    agentDefinitionFeedFor(bridge),
+    hasServiceAnswered && hasAgent,
+  );
   const toolInventory = useToolInventory(
     location.sources,
-    workflowNodes(current.document).some((node) =>
-      kindOf(start.kinds, node)?.params.some((field) => field.type === "mcpTool"),
-    ),
+    hasServiceAnswered &&
+      workflowNodes(current.document).some((node) =>
+        kindOf(start.kinds, node)?.params.some((field) => field.type === "mcpTool"),
+      ),
   );
   const callbackTools = useCallbackTools(
     bridge,
     clock,
-    current.document.nodes.some((node) =>
-      kindOf(start.kinds, node)?.params.some((field) => field.type === "callbackTool"),
-    ),
+    hasServiceAnswered &&
+      current.document.nodes.some((node) =>
+        kindOf(start.kinds, node)?.params.some((field) => field.type === "callbackTool"),
+      ),
   );
   const catalog = callbackTools.state.kind === "loaded" ? callbackTools.state.value : undefined;
   const agents = useMemo(
@@ -402,7 +408,7 @@ export function useEditing(
     setInspectorOpen(ids.length === 1);
   }
   function apply(next: History, announcement?: string): void {
-    if (saving) return;
+    if (!hasServiceAnswered || saving) return;
     setHistory(next);
     const doc = next.current.document;
     showConnectionRefusal(undefined);
@@ -457,7 +463,7 @@ export function useEditing(
     commit({ ...revision, group }, announcement);
   }
   async function pin(nodeId: WorkflowNodeId, items: WorkflowPinnedItem[] | null): Promise<boolean> {
-    if (saving) return false;
+    if (!hasServiceAnswered || saving) return false;
     const announcement = items === null ? "Unpinned output" : "Pinned output";
     if (saved === undefined || !canPinNode(saved.document, nodeId, start.kinds)) {
       change(withPin(document, nodeId, items), announcement);
@@ -503,7 +509,8 @@ export function useEditing(
     }
   }
   const providerFailure = useDraftProviderFailure();
-  const complete = !(hasAgent && providerFailure) && !saving && unfinished.size === 0;
+  const complete =
+    hasServiceAnswered && !(hasAgent && providerFailure) && !saving && unfinished.size === 0;
   const canSave = complete && unsaved !== undefined;
   const canRestore = (version: WorkflowVersionReadResponse) =>
     complete &&

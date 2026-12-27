@@ -146,7 +146,11 @@ export function useWorkflowsScreen(
   const { bridge, frameStore, uiStateStore, route, sessionStoreRegistry } = context;
   const clock = useClock();
   const isOnRunsTab = route.kind === "workflows" && route.tab === "runs";
-  const { feed, state: feedState } = useWorkflowNoticeFeed(bridge, clock, true);
+  const { feed, state: feedState } = useWorkflowNoticeFeed(
+    bridge,
+    clock,
+    context.hasServiceAnswered,
+  );
   const sources = useMemo(() => ({ bridge, clock, feed }), [bridge, clock, feed]);
   const filters = useRunFilters(
     uiStateStore,

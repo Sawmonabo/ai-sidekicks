@@ -20,6 +20,7 @@ import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcess
 import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { settingsRoute, settingsSelection } from "#renderer/routing/readers.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { useCatalogEditor } from "#renderer/registries/screens/hooks/useCatalogEditor.js";
 import { type SettingsPageRegistry } from "./pages/registry.js";
 import { SETTINGS_PAGE_LABELS } from "./pages/labels.js";
 import type { SettingsPageContext } from "./types.js";
@@ -124,6 +125,11 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const isOneAtATime = arrangement === "one-at-a-time";
   const page = pageRoute.page ?? SETTINGS_PAGE_IDS[0];
   const pageId = pageIdFor(page);
+  const projectEditor = useCatalogEditor(
+    context.bridge,
+    pageId === "projects" ? pageId : undefined,
+    context.hasServiceAnswered,
+  );
   const currentPageId = shownPane === "list" ? undefined : pageId;
   // Measuring the wide layout must not overwrite the last page before a narrow list opens.
   const restingPageId = useLastSettingsPageId(
@@ -146,6 +152,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const mainProcessState = useMainProcessState(frameStore);
 
   const pageContext: SettingsPageContext = {
+    hasServiceAnswered: context.hasServiceAnswered,
     bridge:
       pageId === "notifications" || pageId === "appearance" || pageId === "devices"
         ? (context.bridge.desktop?.local ?? context.bridge)
@@ -251,7 +258,11 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
             visible={needsToolInventory && isPageOpen}
             isRetained={needsToolInventory && !isPageOpen}
           >
-            <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={page}>
+            <div
+              className="meridian-settings__page-scroll"
+              ref={pageScrollbar}
+              key={projectEditor ?? page}
+            >
               <SettingsRouteContext.Provider value={pageRoute}>
                 <SettingsPane
                   pageId={pageId}
@@ -259,7 +270,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
                   context={pageContext}
                   pages={pages}
                   isSearchHit={pageRoute === searchRoute}
-                  isPageBodyDrawn={context.hasServiceAnswered}
+                  isPageBodyDrawn={context.hasServiceAnswered || projectEditor !== undefined}
                 />
               </SettingsRouteContext.Provider>
             </div>

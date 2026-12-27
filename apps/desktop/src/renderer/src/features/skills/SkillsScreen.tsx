@@ -28,11 +28,11 @@ export function Body({
     () => undefined,
   );
   if (route.kind !== "skills") throw new Error("The Skills screen requires a skills address.");
-  const editorKey = route.folder === "existing" ? `saved:${route.skillId}` : route.folder;
-  const editing = useCatalogEditor(editorKey, hasServiceAnswered);
+  const subject = route.folder === "existing" ? `saved:${route.skillId}` : route.folder;
+  const editorKey = useCatalogEditor(bridge, subject, hasServiceAnswered);
   return (
     <section className="meridian-skills" aria-label="Skills">
-      {!hasServiceAnswered && !editing ? (
+      {!hasServiceAnswered && editorKey === undefined ? (
         <CatalogHeader title="Skills" />
       ) : (
         <Activity mode={route.folder === undefined ? "visible" : "hidden"}>
@@ -44,7 +44,7 @@ export function Body({
           />
         </Activity>
       )}
-      {editing && route.folder !== undefined && (
+      {editorKey !== undefined && route.folder !== undefined && (
         <SkillEditor
           hasServiceAnswered={hasServiceAnswered}
           route={route}

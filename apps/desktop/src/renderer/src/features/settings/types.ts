@@ -33,6 +33,8 @@ export interface SettingsControl {
  */
 export interface SettingsPageContext {
   readonly bridge: PlatformBridge;
+  /** A retained page can keep its drafts while its service is unavailable. */
+  readonly hasServiceAnswered: boolean;
   /** The name in the signed directory, only when visiting another machine. */
   readonly remoteMachineName?: string | undefined;
   /** Follow a link to the session or workflow holding an update. */

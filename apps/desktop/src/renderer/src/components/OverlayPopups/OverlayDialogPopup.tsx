@@ -18,6 +18,8 @@ export interface OverlayDialogPopupProps {
   readonly container?: HTMLElement | null | undefined;
   readonly backdropClassName: string;
   readonly className: string;
+  /** A question about leaving a retained editor must still be answerable during a restart. */
+  readonly aboveBootCover?: boolean;
   /** The popup's accessible name, for a caller that mounts no `Dialog.Title` of its own. */
   readonly label?: string | undefined;
   /** What takes focus when the dialog opens, where the caller owns a better answer. */
@@ -37,10 +39,12 @@ export function OverlayDialogPopup(props: OverlayDialogPopupProps): React.JSX.El
     <Dialog.Portal container={props.container ?? ownerWindow.document.body}>
       <Dialog.Backdrop
         ref={airspace.backdropRef}
+        data-above-boot-cover={props.aboveBootCover}
         className={overlayClassName(props.backdropClassName)}
       />
       <Dialog.Popup
         ref={airspace.popupRef}
+        data-above-boot-cover={props.aboveBootCover}
         className={overlayClassName(props.className)}
         aria-label={props.label}
         initialFocus={props.initialFocus}
