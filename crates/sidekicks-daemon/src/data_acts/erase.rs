@@ -1,9 +1,9 @@
 //! `Erase all data`: the keychain is checked first, so a locked or unusable one refuses the erase
 //! with nothing changed; then every sign-in under way ends, every account home the erase deletes
 //! signs out through its provider's own sign-out, listed, removed and unfinished ones alike, while
-//! the services still serve, every session's own folder on another volume is removed, its user
-//! folder with it once empty, and the erase answers naming each account failure and each
-//! such folder left, since no row names it once the store is gone. Then, in order, every run
+//! the services still serve. The daemon tries the hosted revocations, removes each session's
+//! folder on another volume and its user folder once empty, and reports each account failure
+//! and folder left, since no row names it once the store is gone. Then, in order, every run
 //! and shell stops as Runtime's `Stop` stops them, every provider service ends, every
 //! credential-store item the app made is deleted, everything that holds a file in the data folder
 //! closes and the erase deletes the app's own entries under the data lock. Backups, projects
@@ -84,7 +84,7 @@ pub(crate) struct DataEraseDeps {
     /// Signs every account home the erase deletes out before it answers, removed and unfinished
     /// ones included, while the services serve, once every sign-in under way has ended.
     pub(crate) sign_out_accounts: AccountsSignOut,
-    /// Sends the hosted sign-in's outstanding and live revokes before the store is erased.
+    /// Try the outstanding and live revocations before the reply and gateway shutdown.
     pub(crate) revoke_hosted_account: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
     /// Ends sign-ins and drains account changes, including the startup sweep, before
     /// reading the homes. A timeout refuses this erase and lets accounts resume.
@@ -328,6 +328,8 @@ impl DataErase {
         if let Err(error) = self.deps.data_folder.verify() {
             return Self::refuse(hold, answer, DataEraseFailure::Storage(error));
         }
+        // Use the live sign-in's latest token, including a rotation that never
+        // reached the store. The stop after the reply drains the gateway and account.
         (self.deps.revoke_hosted_account)().await;
         match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
             Ok(left) => {

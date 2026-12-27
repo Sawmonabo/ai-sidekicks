@@ -47,8 +47,8 @@ type CallLog = Arc<Mutex<Vec<String>>>;
 type SignOutAnswer = Result<HomesSignOut, AccountHomesReadError>;
 
 // The erase runs in its order: the sign-ins under way end, then the provider accounts sign out in
-// their homes while the folder and the keychain are whole, and only then does the erase answer,
-// naming the unconfirmed sign-out and that a home row could not be named, so the account list
+// their homes while the folder and keychain are whole. The hosted revoke runs before the reply.
+// The reply reports the unconfirmed sign-out and that a home row could not be named, so the list
 // could not all be read; then the work stops while the data folder is whole, each
 // provider's services end, the keychain's items go before the data folder closes, and the process
 // ends last. Backups, worktrees and project folders survive. An
@@ -165,11 +165,13 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                 .read(&revoke_service, "deploy")
                 .expect("the store reads")
                 .is_some();
-            record(
-                &revoke_calls,
-                format!("hosted sign-in revoked (item held: {held})"),
-            );
-            Box::pin(async {})
+            let calls = Arc::clone(&revoke_calls);
+            Box::pin(async move {
+                record(
+                    &calls,
+                    format!("hosted revoke attempted (item held: {held})"),
+                );
+            })
         }),
         sign_out_accounts: Arc::new(move || {
             let whole = sign_out_data.join("accounts").exists();
@@ -266,7 +268,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         [
             "sign-ins end (folder whole: true)".to_owned(),
             "accounts sign out (folder whole: true, item held: true)".to_owned(),
-            "hosted sign-in revoked (item held: true)".to_owned(),
+            "hosted revoke attempted (item held: true)".to_owned(),
             "work stops (folder whole: true)".to_owned(),
             format!("provider services end ({:?})", DaemonStopIntent::Stop),
             "folder closes (item held: false)".to_owned(),
