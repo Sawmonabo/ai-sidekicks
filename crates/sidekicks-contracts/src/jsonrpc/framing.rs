@@ -4,6 +4,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::channel::{CHANNEL_MESSAGE_BYTES, CHANNEL_TAG_BYTES};
 use crate::typescript::{TypeScriptModule, ts_constants};
 
 pub mod frame;
@@ -15,7 +16,8 @@ ts_constants! {
     pub const FRAME_HEADER_BYTES: usize = 10;
     /// The most body bytes one DATA frame carries: the largest channel message, less its 16-byte
     /// seal tag and the header, so one frame always fits one sealed message.
-    pub const MAX_CHUNK_BYTES: u32 = 65_509;
+    pub const MAX_CHUNK_BYTES: u32 =
+        (CHANNEL_MESSAGE_BYTES - CHANNEL_TAG_BYTES - FRAME_HEADER_BYTES) as u32;
     /// The credit each lane starts with in each direction, in body bytes.
     pub const INITIAL_LANE_CREDIT: u32 = 262_144;
     /// The most bytes of JSON one message carries: a send of 2^20 characters, the largest input a

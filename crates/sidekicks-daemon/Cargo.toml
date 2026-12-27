@@ -29,9 +29,8 @@ ignored = [
   "pasetors",
   # Selects the default provider and hybrid key exchange for the outbound TLS clients.
   "rustls",
-  # The relay channel: its Noise sessions and the relay's certificate check.
+  # The relay's certificate check.
   "rustls-platform-verifier",
-  "snow",
 ]
 
 [lib]
@@ -108,6 +107,7 @@ sidekicks-store.workspace = true
 sidekicks-terminal.workspace = true
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
+snow.workspace = true
 strum.workspace = true
 subtle.workspace = true
 sysinfo.workspace = true
@@ -170,11 +170,10 @@ cc.workspace = true
 flate2.workspace = true
 sha3.workspace = true
 
-# Resolve the planned certificate, passkey and relay dependencies until used.
+# Resolve the planned certificate, passkey and push dependencies until used.
 [target."cfg(false)".dependencies]
 instant-acme.workspace = true
 pasetors.workspace = true
-snow.workspace = true
 web-push-native.workspace = true
 
 [features]
