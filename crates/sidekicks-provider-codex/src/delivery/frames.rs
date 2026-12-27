@@ -16,7 +16,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -435,15 +434,11 @@ impl CodexFrameDelivery {
         let held = self.background_row(record, &mut row);
         let opening = row.invocation().and_then(|activity| {
             let id = activity.tool_call_id.as_ref()?.as_str().to_owned();
-            let generic = activity
-                .action
-                .as_ref()
-                .is_some_and(|action| action.kind == ToolCallActionKind::Tool);
             Some((
                 id,
                 activity.run_id,
                 row.binding_id.clone(),
-                generic.then(|| Box::new(activity.clone())),
+                activity.mcp_server_label.clone(),
             ))
         });
         let CodexRowDelivery {
@@ -473,12 +468,16 @@ impl CodexFrameDelivery {
             }
         }
         let event_id = posted.and_then(|outcome| outcome.event_id().cloned());
-        if let Some((id, run_id, binding_id, activity)) = opening
+        if let Some((id, run_id, binding_id, server)) = opening
             && let Some(event_id) = &event_id
-            && let Some(call) = record.delivery.tool_opening(&id, run_id, &binding_id)
+            && let Some(call) = record.delivery.tool_opening(
+                &id,
+                run_id,
+                &binding_id,
+                server.as_ref().map(FreeFormText::as_str),
+            )
         {
             call.event_id = Some(event_id.clone());
-            call.activity = activity;
             let reviews = record
                 .delivery
                 .pending_reviews

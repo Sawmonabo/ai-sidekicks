@@ -160,11 +160,12 @@ pub(crate) struct CodexItemProse {
     pub(crate) text: String,
 }
 
-// The provider's internal identity and the separate display facts available on this item.
-struct CodexToolName<'item> {
+/// The provider's internal identity and the separate display facts available on this item.
+pub(super) struct CodexToolName<'item> {
     raw: Cow<'item, str>,
     own: Option<&'item str>,
-    server_label: Option<&'item str>,
+    /// The external server a completion can use to find its own opening.
+    pub(super) server_label: Option<&'item str>,
     is_daemon: bool,
 }
 
@@ -507,9 +508,9 @@ fn tool_activity(
     })
 }
 
-// Only a daemon call needs qualification. Never form another qualified ID from an existing
-// one or from a wire kind standing in for a missing tool name.
-fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
+/// Only a daemon call needs qualification. Never form another qualified ID from an existing
+/// one or from a wire kind standing in for a missing tool name.
+pub(super) fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
     let kind = item_type(item).unwrap_or_default();
     let supplied = match kind {
         MCP_TOOL_CALL_ITEM_TYPE

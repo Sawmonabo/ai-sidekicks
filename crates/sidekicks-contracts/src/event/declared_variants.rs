@@ -591,7 +591,8 @@ tool_activity_payload! {
 tool_call_payload! {
     /// The payload of `agent.toolCall.backgrounded`: the provider moved the call to the background
     /// and answered the model with a stand-in naming its task, which is the row's body.
-    /// Heading fields carry only facts first supplied or corrected after invocation.
+    /// The server can identify a reused call id. Other heading fields carry only
+    /// facts first supplied or corrected after invocation.
     pub struct ToolCallBackgroundedPayload {
         /// The provider's id of the call.
         pub tool_call_id: ToolCallId,

@@ -101,6 +101,7 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
             kind: ToolCallActionKind::Command,
             has_subject: true,
         }),
+        None,
     );
     let params = review_end(
         "review-1",

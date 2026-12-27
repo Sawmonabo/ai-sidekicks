@@ -15,6 +15,7 @@ use sidekicks_contracts::event::declared_variants::ToolActivityPayload;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -222,6 +223,38 @@ pub(super) struct CodexToolOpening {
 }
 
 impl CodexToolOpening {
+    fn server(&self) -> Option<&str> {
+        self.activity
+            .as_ref()?
+            .mcp_server_label
+            .as_ref()
+            .map(FreeFormText::as_str)
+    }
+
+    // Some completions omit the server. Only one compatible opening can
+    // supply it, and a matching named opening takes precedence.
+    fn position(
+        openings: &[Self],
+        run_id: RunId,
+        binding_id: &RuntimeBindingId,
+        server: Option<&str>,
+    ) -> Option<usize> {
+        let mut candidates = openings
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.matches(run_id, binding_id));
+        if let Some(server) = server
+            && let Some((index, _)) = candidates
+                .clone()
+                .find(|(_, call)| call.server() == Some(server))
+        {
+            return Some(index);
+        }
+        let (index, only) = candidates.next()?;
+        (candidates.next().is_none() && (server.is_none() || only.server().is_none()))
+            .then_some(index)
+    }
+
     fn matches(&self, run_id: RunId, binding_id: &RuntimeBindingId) -> bool {
         self.run.run_id == run_id && self.run.binding_id == *binding_id
     }
@@ -456,11 +489,15 @@ impl CodexDeliveryMemory {
         turn_id: String,
         run: CodexRowRun,
         action: Option<OpeningAction>,
+        invocation: Option<&ToolActivityPayload>,
     ) {
+        let server = invocation
+            .and_then(|call| call.mcp_server_label.as_ref())
+            .map(FreeFormText::as_str);
         let openings = self.tool_openings.entry(id).or_default();
         if !openings
             .iter()
-            .any(|call| call.matches(run.run_id, &run.binding_id))
+            .any(|call| call.matches(run.run_id, &run.binding_id) && call.server() == server)
         {
             openings.push(CodexToolOpening {
                 thread_id,
@@ -468,7 +505,13 @@ impl CodexDeliveryMemory {
                 run,
                 action,
                 event_id: None,
-                activity: None,
+                activity: invocation
+                    .filter(|_| {
+                        server.is_some()
+                            || action.is_some_and(|action| action.kind == ToolCallActionKind::Tool)
+                    })
+                    .cloned()
+                    .map(Box::new),
             });
         }
     }
@@ -487,11 +530,11 @@ impl CodexDeliveryMemory {
         id: &str,
         run_id: RunId,
         binding_id: &RuntimeBindingId,
+        server: Option<&str>,
     ) -> Option<&mut CodexToolOpening> {
-        self.tool_openings
-            .get_mut(id)?
-            .iter_mut()
-            .find(|call| call.matches(run_id, binding_id))
+        let openings = self.tool_openings.get_mut(id)?;
+        let index = CodexToolOpening::position(openings, run_id, binding_id, server)?;
+        openings.get_mut(index)
     }
 
     /// Remove only the item whose completion arrived.
@@ -500,11 +543,10 @@ impl CodexDeliveryMemory {
         id: &str,
         run_id: RunId,
         binding_id: &RuntimeBindingId,
+        server: Option<&str>,
     ) -> Option<CodexToolOpening> {
         let openings = self.tool_openings.get_mut(id)?;
-        let index = openings
-            .iter()
-            .position(|call| call.matches(run_id, binding_id))?;
+        let index = CodexToolOpening::position(openings, run_id, binding_id, server)?;
         let opening = openings.swap_remove(index);
         if openings.is_empty() {
             self.tool_openings.remove(id);
@@ -535,7 +577,10 @@ impl CodexDeliveryMemory {
             return Some(only);
         }
         if let Some(frame) = frame {
-            return candidates.find(|call| call.matches(frame.run_id, &frame.binding_id));
+            let mut matching =
+                candidates.filter(|call| call.matches(frame.run_id, &frame.binding_id));
+            let only = matching.next()?;
+            return matching.next().is_none().then_some(only);
         }
         let only = candidates.next()?;
         candidates.next().is_none().then_some(only)

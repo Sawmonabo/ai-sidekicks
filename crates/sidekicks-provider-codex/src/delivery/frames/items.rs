@@ -45,7 +45,7 @@ use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
     CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
     read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
-    read_codex_tool_trace, read_duration_ms, read_tool_failure_status,
+    read_codex_tool_trace, read_duration_ms, read_tool_failure_status, read_tool_name,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
 use crate::run::steer::take_echoed_codex_steer;
@@ -196,6 +196,7 @@ impl CodexFrameDelivery {
                 run.turn_id,
                 run.row,
                 row.event.opening_action(),
+                row.event.invocation(),
             );
             self.admit_row(record, Some(row)).await;
         }
@@ -539,9 +540,10 @@ impl CodexFrameDelivery {
             }
         }
         record.delivery.changes_by_item_id.remove(item_id);
+        let server = read_tool_name(item).server_label;
         let opening = record
             .delivery
-            .tool_opening(item_id, run.run_id, &run.binding_id)
+            .tool_opening(item_id, run.run_id, &run.binding_id, server)
             .and_then(|call| call.action);
         if item_type(item) == Some(FUNCTION_CALL_OUTPUT_ITEM_TYPE) {
             report_tool_output_echo(record, item);
@@ -571,7 +573,7 @@ impl CodexFrameDelivery {
         if row.is_none() {
             record
                 .delivery
-                .take_tool_opening(item_id, run.run_id, &run.binding_id);
+                .take_tool_opening(item_id, run.run_id, &run.binding_id, server);
         }
         self.admit_row(record, row).await;
         let tool_traces = &self.dependencies.tool_traces;

@@ -12,6 +12,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::tasks::{BackgroundCall, BackgroundResult};
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 use sidekicks_provider::run::delivery::LateAppendableRow;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use super::CodexFrameDelivery;
 use crate::delivery::rows::{CodexRow, CodexRowDelivery};
@@ -31,22 +32,31 @@ impl CodexFrameDelivery {
                     failed.tool_call_id.as_ref()?.as_str(),
                     failed.run_id,
                     &row.binding_id,
+                    failed.mcp_server_label.as_ref().map(FreeFormText::as_str),
                 );
                 return None;
             }
             CodexRow::Late(_) | CodexRow::Thinking(_) => return None,
         };
         let id = payload.tool_call_id.as_ref()?;
+        let server = payload.mcp_server_label.as_ref();
         let opening = record
             .delivery
-            .take_tool_opening(id.as_str(), payload.run_id, &row.binding_id)
+            .take_tool_opening(
+                id.as_str(),
+                payload.run_id,
+                &row.binding_id,
+                server.map(FreeFormText::as_str),
+            )
+            .filter(|opening| opening.event_id.is_some())
             .and_then(|opening| opening.activity)
             .map(|activity| *activity);
-        let task = self
-            .dependencies
-            .run_routes
-            .background_tasks
-            .for_call(payload.run_id, id.as_str())?;
+        let server = server.or_else(|| opening.as_ref()?.mcp_server_label.as_ref());
+        let task = self.dependencies.run_routes.background_tasks.for_call(
+            payload.run_id,
+            id.as_str(),
+            server.map(FreeFormText::as_str),
+        )?;
         // An item completion can omit its original name or arguments. Only persist
         // what the provider or authenticated callback first disclosed at handoff.
         let original = opening.as_ref();
@@ -63,11 +73,13 @@ impl CodexFrameDelivery {
                 .or(payload.tool_word.as_ref())
                 .filter(|_| original.is_none_or(|call| call.tool_word.is_none()))
                 .cloned(),
-            mcp_server_label: payload
-                .mcp_server_label
-                .as_ref()
-                .filter(|_| original.is_none_or(|call| call.mcp_server_label.is_none()))
-                .cloned(),
+            mcp_server_label: if task.server == DAEMON_TOOL_SERVER_NAME {
+                None
+            } else {
+                server
+                    .cloned()
+                    .or_else(|| FreeFormText::new(task.server.clone()).ok())
+            },
             tool_argument_summary: payload
                 .tool_argument_summary
                 .as_ref()

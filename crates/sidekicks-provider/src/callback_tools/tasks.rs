@@ -134,8 +134,9 @@ pub struct BackgroundCall {
     pub terminal: Option<ProviderId>,
     /// The provider's call id, matching the opening row.
     pub tool_call_id: ToolCallId,
-    /// The server and tool as the model called them.
-    pub label: String,
+    /// The server as the model called it, even when another server uses the same call id.
+    pub server: String,
+    tool: String,
     /// Display word from the actual tool called, independent of the server and wire id.
     pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The start of the original foreground call.
@@ -188,8 +189,9 @@ impl BackgroundCalls {
             run_id: call.run_id,
             terminal,
             tool_call_id: call.tool_call_id,
-            label: format!("{}/{}", call.server, call.tool),
+            server: call.server,
             tool_word: tool_word(&call.tool),
+            tool: call.tool,
             started: started.unwrap_or_else(Instant::now),
             stop: call.stop,
             stopping: tokio::sync::Mutex::new(()),
@@ -221,22 +223,30 @@ impl BackgroundCalls {
     }
 
     /// The background task behind one provider tool result, if the result is a handle.
-    pub fn for_call(&self, run: RunId, call: &str) -> Option<Arc<BackgroundCall>> {
-        lock(&self.0)
-            .values_mut()
-            .filter_map(|entry| match entry {
-                Entry::Task(task) => Some(task),
-                Entry::Wait(_) => None,
-            })
-            .find(|entry| {
-                !entry.claimed
-                    && entry.task.run_id == run
-                    && entry.task.tool_call_id.as_str() == call
-            })
-            .map(|entry| {
-                entry.claimed = true;
-                Arc::clone(&entry.task)
-            })
+    pub fn for_call(
+        &self,
+        run: RunId,
+        call: &str,
+        server: Option<&str>,
+    ) -> Option<Arc<BackgroundCall>> {
+        let mut entries = lock(&self.0);
+        let mut matching = entries.values_mut().filter_map(|entry| match entry {
+            Entry::Task(task)
+                if !task.claimed
+                    && task.task.run_id == run
+                    && task.task.tool_call_id.as_str() == call
+                    && server.is_none_or(|name| task.task.server == name) =>
+            {
+                Some(task)
+            }
+            Entry::Task(_) | Entry::Wait(_) => None,
+        });
+        let only = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        only.claimed = true;
+        Some(Arc::clone(&only.task))
     }
 
     /// A child has no session queue to receive a result once it exits. A lead's calls continue.
@@ -362,7 +372,7 @@ impl BackgroundCalls {
                         return true;
                     }
                     if let Some(outcome) = task.result() {
-                        answers.push(outcome.text(&task.id, &task.label));
+                        answers.push(outcome.text(&task.id, &task.label()));
                         entry.delivered = true;
                         task.notification_taken.cancel();
                         return !task.reported.is_cancelled();
@@ -387,6 +397,11 @@ impl BackgroundCalls {
 }
 
 impl BackgroundCall {
+    /// The server and tool as the model called them.
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.server, self.tool)
+    }
+
     /// Requests a stop, reporting a receipt failure before the cancellation can be lost.
     pub async fn request_stop(&self) -> Result<(), String> {
         // A second request after a refusal must not leave an unconsumed stop for recovery.
@@ -448,7 +463,10 @@ impl BackgroundResult {
             Self::Completed(body) => format!("{name} completed.\n{body}"),
             Self::Failed(body) => format!("{name} failed.\n{body}"),
             Self::Unknown(body) => {
-                format!("{name} has an unknown outcome. Check before retrying.\n{body}")
+                format!(
+                    "{name} · {}\n{body}",
+                    ToolCallEndCause::OUTCOME_UNKNOWN_WARNING
+                )
             }
             Self::Stopped(ToolCallEndCause::Stopped) => format!("{name} stopped."),
             Self::Stopped(cause) => format!(

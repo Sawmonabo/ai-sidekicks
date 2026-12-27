@@ -372,7 +372,7 @@ impl BackgroundTasks {
 
         let id = QueueItemId::new(&task.id).expect("a task id is a UUID");
         let session = task.session_id;
-        let body = outcome.text(&task.id, &task.label);
+        let body = outcome.text(&task.id, &task.label());
         let end = match receipt {
             Some(receipt) => receipt.delivery_statement(),
             None => Some(sidekicks_session::messaging::receipts::finish_question(
@@ -441,9 +441,9 @@ impl BackgroundTasks {
             .map_or(0.0, |seconds| seconds.get().min(MAX_WAIT_SECONDS));
         if let Ok(outcome) = timeout(Duration::from_secs_f64(wait), task.wait()).await {
             self.check_owner(call, &task).await?;
-            return Ok(outcome.text(&task.id, &task.label));
+            return Ok(outcome.text(&task.id, &task.label()));
         }
-        Ok(format!("MCP task {id} ({}) is running.", task.label))
+        Ok(format!("MCP task {id} ({}) is running.", task.label()))
     }
 
     /// Asks only the caller's own task to stop.
@@ -457,17 +457,17 @@ impl BackgroundTasks {
             return self.stored_output(call, id).await;
         };
         if let Some(outcome) = task.result() {
-            return Ok(outcome.text(&task.id, &task.label));
+            return Ok(outcome.text(&task.id, &task.label()));
         }
         super::session::acting_level(call)?;
         task.request_stop().await.map_err(AgentToolError::Refused)?;
         self.check_owner(call, &task).await?;
         if let Some(outcome) = task.result() {
-            return Ok(outcome.text(&task.id, &task.label));
+            return Ok(outcome.text(&task.id, &task.label()));
         }
         Ok(format!(
             "Requested a stop for MCP task {id} ({}).",
-            task.label
+            task.label()
         ))
     }
 
