@@ -92,9 +92,10 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
 
     let job_id = exports
         .start(destination.clone())
+        .await
         .expect("the export starts");
     assert!(matches!(
-        exports.start(outside.path().join("second")),
+        exports.start(outside.path().join("second")).await,
         Err(DataExportStartRefusal::AlreadyRunning(running)) if running == job_id
     ));
     let ended = wait_until_finished(&exports, job_id).await;
@@ -106,7 +107,7 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
         "{ended:?}"
     );
     assert!(matches!(
-        exports.start(destination.clone()),
+        exports.start(destination.clone()).await,
         Err(DataExportStartRefusal::DestinationExists)
     ));
 
@@ -255,6 +256,7 @@ async fn an_export_of_long_replies_stays_within_64_mib() {
     let exports = exports_of(&log, folder.path());
     let job_id = exports
         .start(folder.path().join("sidekicks-export"))
+        .await
         .expect("the export starts");
     let ended = wait_until_finished(&exports, job_id).await;
     // Read before the exported file is, which a check of its lines would load.
@@ -342,6 +344,7 @@ async fn a_failed_export_leaves_no_folder_and_the_same_folder_starts_again() {
 
     let job_id = exports
         .start(destination.clone())
+        .await
         .expect("the export starts");
     let ended = wait_until_finished(&exports, job_id).await;
     assert!(
@@ -351,6 +354,7 @@ async fn a_failed_export_leaves_no_folder_and_the_same_folder_starts_again() {
     assert!(!destination.exists(), "the failed export's folder is gone");
     let again = exports
         .start(destination.clone())
+        .await
         .expect("the same folder starts again");
     wait_until_finished(&exports, again).await;
 }
@@ -463,6 +467,7 @@ async fn a_chats_export_carries_every_version_of_its_folder_once() {
 
     let job_id = exports
         .start(destination.clone())
+        .await
         .expect("the export starts");
     let ended = wait_until_finished(&exports, job_id).await;
 
@@ -523,6 +528,7 @@ async fn export_session_lines(log: &TranscriptTestLog) -> Vec<String> {
     let destination = folder.path().join("sidekicks-export");
     let job_id = exports
         .start(destination.clone())
+        .await
         .expect("the export starts");
     let ended = wait_until_finished(&exports, job_id).await;
     assert!(

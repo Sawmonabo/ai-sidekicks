@@ -261,64 +261,71 @@ impl DataExports {
     /// Makes the folder at `destination`, private from the moment it exists, and starts an export
     /// into it. Refused while exporting or erasing, when the folder exists, when its parent is
     /// missing or not writable, and when the system refuses the make otherwise, leaving no folder.
-    pub(crate) fn start(
+    pub(crate) async fn start(
         &self,
         destination: PathBuf,
     ) -> Result<DataExportJobId, DataExportStartRefusal> {
-        let mut jobs = lock(&self.jobs);
-        if jobs.erasing {
-            return Err(DataExportStartRefusal::Erasing);
-        }
-        if let Some(running) = jobs.running {
-            return Err(DataExportStartRefusal::AlreadyRunning(running));
-        }
-        let hosted = (self.deps.hosted_account)();
-        let folder = match ExportFolder::create(&destination) {
-            Ok(folder) => folder,
-            Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(DataExportStartRefusal::DestinationExists);
-            }
-            Err(failure)
-                if is_path_gone(&failure)
-                    || matches!(
-                        failure.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
-            {
-                return Err(DataExportStartRefusal::DestinationNotWritable(failure));
-            }
-            Err(failure) => return Err(DataExportStartRefusal::Folder(failure)),
-        };
         let job_id = DataExportJobId::try_from(mint_uuid_v7()).expect("a minted UUID is a job id");
-        // Nothing is said until the export knows how many sessions it holds.
         let (progress, _) = watch::channel(None);
         let stop = CancellationToken::new();
-        jobs.running = Some(job_id);
-        // Preserve a terminal result as the next job starts, even if its
-        // original caller has yet to subscribe.
-        if jobs.jobs.len() == 2 {
-            jobs.jobs.pop_front();
+        {
+            let mut jobs = lock(&self.jobs);
+            if jobs.erasing {
+                return Err(DataExportStartRefusal::Erasing);
+            }
+            if let Some(running) = jobs.running {
+                return Err(DataExportStartRefusal::AlreadyRunning(running));
+            }
+            // A competing start or erase can already return this id. Make it
+            // followable and cancelable before touching the selected volume.
+            jobs.running = Some(job_id);
+            if jobs.jobs.len() == 2 {
+                jobs.jobs.pop_front();
+            }
+            jobs.jobs.push_back((
+                job_id,
+                ExportJob {
+                    progress: progress.clone(),
+                    stop: stop.clone(),
+                },
+            ));
         }
-        jobs.jobs.push_back((
-            job_id,
-            ExportJob {
-                progress: progress.clone(),
-                stop: stop.clone(),
-            },
-        ));
-        drop(jobs);
-        tracing::info!(folder = %destination.display(), "an export began");
-        let deps = Arc::clone(&self.deps);
         let running = RunningExport {
             jobs: Arc::clone(&self.jobs),
             progress: progress.clone(),
             ended: None,
         };
-        tokio::spawn(async move {
-            let ended = run_export(&deps, &folder, job_id, &progress, &stop, hosted).await;
-            running.end(ended);
-        });
-        Ok(job_id)
+        let deps = Arc::clone(&self.deps);
+        let hosted = (deps.hosted_account)();
+        // Transfer the reservation with the blocking operation. Even if the
+        // caller disconnects, creation must end in a refusal or an owned job.
+        tokio::task::spawn_blocking(move || {
+            let folder = match ExportFolder::create(&destination) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    let refusal = match error.kind() {
+                        io::ErrorKind::AlreadyExists => DataExportStartRefusal::DestinationExists,
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                            DataExportStartRefusal::DestinationNotWritable(error)
+                        }
+                        _ if is_path_gone(&error) => {
+                            DataExportStartRefusal::DestinationNotWritable(error)
+                        }
+                        _ => DataExportStartRefusal::Folder(error),
+                    };
+                    running.end(failed_progress(&refusal));
+                    return Err(refusal);
+                }
+            };
+            tracing::info!(folder = %destination.display(), "an export began");
+            tokio::spawn(async move {
+                let ended = run_export(&deps, &folder, job_id, &progress, &stop, hosted).await;
+                running.end(ended);
+            });
+            Ok(job_id)
+        })
+        .await
+        .map_err(|error| DataExportStartRefusal::Folder(io::Error::other(error)))?
     }
 
     /// The progress of `job_id` as it changes, which holds `None` until the export has counted its
@@ -387,7 +394,17 @@ async fn run_export(
             Ok(pending) => pending,
             Err(error) => {
                 // A collision or an uncertain marker never grants recursive removal.
-                let _ = folder.held.remove_empty(&folder.path);
+                let folder = folder.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(failure) = folder.held.remove_empty(&folder.path) {
+                        tracing::warn!(
+                            error = &failure as &(dyn Error + 'static),
+                            "Could not remove an empty export folder"
+                        );
+                    }
+                })
+                .await
+                .map_err(ExportError::Interrupted)?;
                 return Err(error);
             }
         };
@@ -413,15 +430,15 @@ async fn run_export(
         Err(ExportError::Canceled) => DataExportProgress::Canceled {
             path: folder_path(&folder.path),
         },
-        Err(failure) => {
-            let message = describe_error(&failure);
-            DataExportProgress::Failed {
-                message: FreeFormText::new(
-                    cut_to_code_points(&message, ERROR_MESSAGE_MAX_LEN).to_owned(),
-                )
-                .expect("a failure's description is text without NUL"),
-            }
-        }
+        Err(failure) => failed_progress(&failure),
+    }
+}
+
+fn failed_progress(failure: &(dyn Error + 'static)) -> DataExportProgress {
+    let message = describe_error(failure);
+    DataExportProgress::Failed {
+        message: FreeFormText::new(cut_to_code_points(&message, ERROR_MESSAGE_MAX_LEN).to_owned())
+            .expect("a failure's description is text without NUL"),
     }
 }
 

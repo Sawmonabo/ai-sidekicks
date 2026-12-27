@@ -47,11 +47,15 @@ pub(crate) fn register_data_methods(
     let starting = Arc::clone(&deps.exports);
     registry.register::<DaemonDataExportStart, _>(
         move |request: DaemonDataExportStartRequest, _context: HandlerContext| {
-            let started = starting
-                .start(PathBuf::from(request.destination.as_str()))
-                .map(|job_id| DaemonDataExportStartResponse { job_id })
-                .map_err(|refusal| start_refusal(refusal, request.destination));
-            async move { started }.boxed()
+            let exports = Arc::clone(&starting);
+            async move {
+                exports
+                    .start(PathBuf::from(request.destination.as_str()))
+                    .await
+                    .map(|job_id| DaemonDataExportStartResponse { job_id })
+                    .map_err(|refusal| start_refusal(refusal, request.destination))
+            }
+            .boxed()
         },
     )?;
     let following = Arc::clone(&deps.exports);
