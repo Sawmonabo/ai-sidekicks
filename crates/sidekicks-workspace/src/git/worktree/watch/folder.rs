@@ -1,25 +1,17 @@
-//! One watched folder's task: it starts the folder's watches, picks the tree's mode (a watch, or
-//! the slow tick where the machine's watch limit has no room), reads every notice, tick and raise
-//! one at a time, sends one change per burst, writes a changed branch back and moves the folder's
-//! worktree `-> dirty` or back to `ready` before the change goes out and `-> merged` or back from
-//! it after. The
-//! folder-change receivers hear each change, the watch's start and each fall to the slow tick, with
-//! the mode. The daemon's own tree here is held open, and once its root goes, a tree found in
-//! another folder is sent on to be followed there, unannounced; a tree standing here again is
-//! watched again.
+//! One task per watched folder. Coalesce notices, update the branch and tree state,
+//! then notify the receivers and check Git outcomes. Follow moves and use the slow
+//! tick where a watch cannot cover the tree.
 
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use notify::Watcher;
 use sidekicks_contracts::repo::git_reads::WorkingTreeChangeMode;
-use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 use sidekicks_contracts::repo::mount::VcsType;
 
@@ -29,7 +21,8 @@ use super::ignored_paths::{
     IGNORE_FILE_NAME, IgnoredPaths, TreeCoverage, is_git_pointer, may_move_head, read_ignored_paths,
 };
 use super::merged::MergedCheck;
-use super::slow_tick::{StatusEntry, read_status_digest};
+use super::settlements::Outcomes;
+use super::slow_tick::{SlowTick, StatusEntry, read_status_digest, tick_due};
 use super::tree_state::{CleanTree, StandingTree, check_merged_back, check_uncommitted_work};
 use super::{
     FolderKey, FolderSignals, FolderStartError, StartOutcome, WatchTarget, WatcherShared,
@@ -40,8 +33,10 @@ use crate::file_watch::{
     wsl::{Observe, ObservedFolders},
 };
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::{GitError, read_git_common_folder};
+use crate::git::process::{GitError, SHUTDOWN_STOP_GRACE, read_git_common_folder};
+use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
 use crate::git::worktree::reads::read_tree_git_folder;
+use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 use crate::wsl::{EntryKind, entry_kind};
 
 /// Runs the folder `folder` of `target` until `signals.close` is canceled: starts its watches,
@@ -66,9 +61,11 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
         tick: None,
         mode: WorkingTreeChangeMode::Watch,
         branch: BranchWriteBack::default(),
+        outcomes: Outcomes::default(),
         is_raise_pending: false,
         merged: MergedCheck::default(),
         is_merged_check_due: false,
+        is_receipt_check_due: false,
         ignored_read: None,
         is_ignored_read_due: false,
         held: None,
@@ -94,6 +91,18 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
             () = close.cancelled() => {}
             () = watched.watch(clean) => {}
         }
+        // A fast command can release the final hold while its notice is still queued.
+        // Release native watches and the scheduled job first. Never hold up shutdown.
+        let finish = watched.git_watch.take().is_some() && !watched.shared.lock_state().is_stopped;
+        watched.tree_watch = TreeWatch::Off;
+        watched.tick = None;
+        if finish
+            && tokio::time::timeout(SHUTDOWN_STOP_GRACE, watched.settle())
+                .await
+                .is_err()
+        {
+            tracing::warn!("the last Git receipts could not be checked before the folder closed");
+        }
     }
 }
 
@@ -114,11 +123,13 @@ struct WatchedFolder<W> {
     tick: Option<SlowTick>,
     mode: WorkingTreeChangeMode,
     branch: BranchWriteBack,
+    outcomes: Outcomes,
     // A change waits to be sent once no notice is ready.
     is_raise_pending: bool,
     // What the merged checks keep, and whether the git folder changed since the last one.
     merged: MergedCheck,
     is_merged_check_due: bool,
+    is_receipt_check_due: bool,
     // Reads of what git ignores run one at a time; one more is due when a change asked meanwhile.
     ignored_read: Option<IgnoredRead>,
     is_ignored_read_due: bool,
@@ -148,24 +159,6 @@ impl<W> TreeWatch<W> {
         match self {
             Self::On(watch) => Some(&mut **watch),
             Self::Off | Self::RootGone => None,
-        }
-    }
-}
-
-// The slow tick: the scheduler's job, which only wakes the task, and the last reading compared.
-struct SlowTick {
-    job: Option<ScheduledJobHandle>,
-    due: Arc<Notify>,
-    last_failed: bool,
-    // A failed initial read leaves the baseline absent until the first successful tick.
-    last_digest: Option<Vec<StatusEntry>>,
-}
-
-impl Drop for SlowTick {
-    fn drop(&mut self) {
-        // The last hold can disappear while the watch is still starting.
-        if let Some(job) = self.job.take() {
-            job.cancel();
         }
     }
 }
@@ -275,12 +268,17 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         self.coverage = Some((ignored, coverage));
         self.start_tree_watch().await;
         self.check_branch().await;
+        self.outcomes = Outcomes::default();
+        self.settle().await;
         Ok(self.check_uncommitted_work().await)
     }
 
-    // Checks the merged state of the clean tree the start read, then reads the watches,
-    // ticks and raises one at a time until the folder is closed; a change is sent only once no
-    // notice is ready, so a burst reaches each subscriber once.
+    async fn settle(&mut self) {
+        self.outcomes
+            .check(&self.shared, &self.folder.key, &self.target)
+            .await;
+    }
+
     async fn watch(&mut self, clean: Option<CleanTree>) {
         if let Some(clean) = clean {
             self.check_merged_back(&clean.tree).await;
@@ -318,6 +316,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 FolderEvent::Tick => {
                     self.shared
                         .send_changed_paths(std::slice::from_ref(&self.folder.key));
+                    if self.git_watch.is_none() {
+                        self.settle().await;
+                    }
                     self.take_tick().await;
                 }
                 FolderEvent::IgnoredRead(read) => self.take_ignored_read(read).await,
@@ -330,6 +331,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     self.send_change();
                     // A tree clean again may have merged back while it was dirty.
                     let is_merged_check_due = std::mem::take(&mut self.is_merged_check_due);
+                    if std::mem::take(&mut self.is_receipt_check_due) {
+                        self.settle().await;
+                    }
                     if let Some(clean) = clean
                         && (is_merged_check_due || clean.is_cleaned)
                     {
@@ -423,6 +427,8 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // index, config or ref change is a change.
     async fn take_git_folder_notice(&mut self, notice: Option<FileWatchNotice>) {
         if !matches!(notice, Some(FileWatchNotice::Changed(_))) {
+            self.is_merged_check_due = true;
+            self.is_receipt_check_due = true;
             self.is_raise_pending = true;
         }
         match notice {
@@ -441,6 +447,15 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 }
                 self.is_raise_pending |= !paths.is_empty();
                 self.is_merged_check_due |= !paths.is_empty();
+                // Staging and private checkpoints cannot settle a commit or push.
+                self.is_receipt_check_due |= paths.iter().any(|path| {
+                    !self.git_folders.iter().any(|root| {
+                        path.strip_prefix(root).is_ok_and(|item| {
+                            item == std::path::Path::new(INDEX_FILE_NAME)
+                                || item.starts_with(SNAPSHOT_REFS_PREFIX)
+                        })
+                    })
+                });
             }
             Some(FileWatchNotice::Incomplete) => tracing::warn!(
                 "the machine's watch limit refused a working folder's git folder watch; it is \
@@ -701,37 +716,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         // Start from what the reader can see now. A first tick taken minutes later may
         // already contain a new file, even when nothing else ever changes.
         let last_digest = Self::status(&self.shared, &self.target).await;
-        let due = Arc::new(Notify::new());
-        let waking = Arc::clone(&due);
-        let interval: Duration = self.shared.deps.slow_tick_interval;
-        // The job only wakes the task, so a slow `git status` holds no other job.
-        let job = self.shared.deps.scheduler.schedule_repeating(
-            "working folder slow tick",
-            JobCondition::Always,
-            interval,
-            interval,
-            move |_stop| {
-                waking.notify_one();
-                async { Ok(()) }.boxed()
-            },
-        );
-        let job = match job {
-            Ok(job) => Some(job),
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a working folder's slow tick could not be scheduled, so its changes are not \
-                     told"
-                );
-                None
-            }
-        };
-        self.tick = Some(SlowTick {
-            job,
-            due,
-            last_failed: last_digest.is_none(),
-            last_digest,
-        });
+        self.tick = Some(SlowTick::new(&self.shared.deps, last_digest));
     }
 
     // Starts the folder's watches again once a tree stands here after its root went, as its start
@@ -873,13 +858,6 @@ async fn next_notice<W: Watcher + Send + 'static>(
 ) -> Option<FileWatchNotice> {
     match watch {
         Some(watch) => watch.next_notice().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn tick_due(tick: Option<&SlowTick>) {
-    match tick {
-        Some(tick) => tick.due.notified().await,
         None => std::future::pending().await,
     }
 }

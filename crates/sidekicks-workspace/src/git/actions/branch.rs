@@ -10,7 +10,7 @@ use sidekicks_contracts::git::local::{
 };
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -35,6 +35,7 @@ pub struct Checkout {
     pub(super) root: PathBuf,
     pub(super) place: Option<Place>,
     pub(super) session: SessionId,
+    pub(super) mount: RepoMountId,
     pool: Arc<DatabaseReadPool>,
     main: PathBuf,
     base: Option<String>,
@@ -83,6 +84,7 @@ impl Checkout {
                 git,
                 session,
                 pool: reads,
+                mount: repo.repo_mount_id,
                 root: repo.checkout().to_owned(),
                 main: repo.repository_root,
                 place: folder.place,

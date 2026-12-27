@@ -385,7 +385,9 @@ fn follow(
                 | SessionEventType::WorkspaceRootLost
                 | SessionEventType::WorktreeBound
                 | SessionEventType::RepoMountHealthChanged
-        ) || (kind == SessionEventType::GitSettled && payload.get("runId").is_some())
+        ) || (kind == SessionEventType::GitSettled
+            && (payload.get("runId").is_some()
+                || payload.get("cause").and_then(serde_json::Value::as_str) == Some("pushed")))
             || (matches!(
                 kind,
                 SessionEventType::AgentToolCallCompleted | SessionEventType::AgentToolCallFailed

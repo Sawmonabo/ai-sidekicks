@@ -49,7 +49,7 @@ pub(crate) struct EmitWorktreeEventInput {
 /// Appends the seven worktree lifecycle events and the two session records a tree's life writes.
 /// Each emit returns the receipt carrying the sequence the append assigned.
 pub struct WorktreeEventEmitter {
-    appender: SessionEventAppender,
+    pub(super) appender: SessionEventAppender,
 }
 
 /// The worktree events, each naming the one state its tree is in after it.

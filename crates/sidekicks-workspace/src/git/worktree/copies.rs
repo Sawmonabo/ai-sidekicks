@@ -189,7 +189,7 @@ pub(crate) async fn request<T: DeserializeOwned>(
     place: &WslPlace,
     task: Task,
 ) -> io::Result<T> {
-    wsl::request(git.spawner(), place, &Request(Work::Copies(task))).await
+    git.guest_read(place, &Request(Work::Copies(task))).await
 }
 
 fn tools<'a>(git: &'a GitRunner, copies: &'a WorktreeCopiesUnderWay) -> KeptCopyTools<'a> {

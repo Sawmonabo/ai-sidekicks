@@ -165,8 +165,9 @@ pub(super) async fn verify(
 ) -> io::Result<()> {
     let selection = matches!(task, Task::CheckSelection);
     let transfer = async {
-        let mut stream =
-            wsl::open(git.spawner(), distribution, &Request(Work::Snapshot(task))).await?;
+        let mut stream = git
+            .guest_stream(distribution, &Request(Work::Snapshot(task)))
+            .await?;
         stream.reply(source).await?;
         stream.read_reply().await
     };

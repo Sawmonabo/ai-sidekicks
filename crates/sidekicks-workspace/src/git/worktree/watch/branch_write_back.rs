@@ -16,7 +16,8 @@ use sidekicks_store::events::session::appender::SessionEventLinkage;
 
 use super::tree_state::{checked_tree, read_standing_tree};
 use super::{WatchTarget, WatcherShared};
-use crate::git::worktree::occupancy::{standing_folder, workspace_tree_id};
+use crate::git::process::GitRunner;
+use crate::git::worktree::occupancy::{StandingSession, standing_folder, workspace_tree_id};
 use crate::git::worktree::reads::read_current_branch;
 
 // The session may have switched folders between the Git read and the
@@ -102,40 +103,11 @@ impl BranchWriteBack {
             if session.recorded_branch.as_ref().map(GitRefName::as_str) == branch.as_deref() {
                 continue;
             }
-            let id = session.worktree_id.map(|tree| tree.text());
-            let mut guards = vec![WriteStatement {
-                sql: Cow::Borrowed(STILL_WATCHING.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@workspace", session.workspace_id.text().as_str()),
-                    text_binding("@session", session.session_id.text().as_str()),
-                    text_binding("@mount", target.repo_mount_id.text().as_str()),
-                    nullable_text_binding("@tree", id.as_ref().map(|id| id.as_str())),
-                    text_binding("@checkout", &target.folder.to_string_lossy()),
-                ]),
-                expected_row_count: Some(1),
-            }];
-            if let Some(id) = session.worktree_id {
-                let tree = match read_standing_tree(shared, target).await {
-                    Ok(Some(tree)) if tree.row.id == id => tree,
-                    Ok(_) => {
-                        has_failed = true;
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "the watched session's checkout could not be read"
-                        );
-                        has_failed = true;
-                        continue;
-                    }
-                };
-                let Some(guard) = checked_tree(&shared.deps.git, &tree.row).await else {
-                    has_failed = true;
-                    continue;
-                };
-                guards.push(guard);
-            }
+            let Some(guards) = standing_guards(shared, &shared.deps.git, target, session).await
+            else {
+                has_failed = true;
+                continue;
+            };
             let linkage = SessionEventLinkage {
                 transactional_prelude: guards,
                 ..SessionEventLinkage::default()
@@ -166,4 +138,42 @@ impl BranchWriteBack {
             self.last_seen = branch;
         }
     }
+}
+
+/// Confirm the checkout still stands here and keep the session on it through publication.
+pub(super) async fn standing_guards(
+    shared: &WatcherShared,
+    git: &GitRunner,
+    target: &WatchTarget,
+    session: &StandingSession,
+) -> Option<Vec<WriteStatement>> {
+    let id = session.worktree_id.map(|tree| tree.text());
+    let mut guards = vec![WriteStatement {
+        sql: Cow::Borrowed(STILL_WATCHING.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@workspace", session.workspace_id.text().as_str()),
+            text_binding("@session", session.session_id.text().as_str()),
+            text_binding("@mount", target.repo_mount_id.text().as_str()),
+            nullable_text_binding("@tree", id.as_ref().map(|id| id.as_str())),
+            text_binding("@checkout", &target.folder.to_string_lossy()),
+        ]),
+        expected_row_count: Some(1),
+    }];
+    if let Some(id) = session.worktree_id {
+        let tree = match read_standing_tree(shared, target).await {
+            Ok(Some(tree)) if tree.row.id == id => tree,
+            Ok(_) => {
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the watched session's checkout could not be read"
+                );
+                return None;
+            }
+        };
+        guards.push(checked_tree(git, &tree.row).await?);
+    }
+    Some(guards)
 }

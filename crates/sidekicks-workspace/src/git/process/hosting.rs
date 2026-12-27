@@ -212,7 +212,6 @@ pub fn changes_request(command: &str) -> bool {
         "glab mr create",
         "gh pr review",
         "glab mr approve",
-        "git push",
     ]
     .iter()
     .any(|operation| command.contains(operation))

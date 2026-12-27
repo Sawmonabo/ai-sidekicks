@@ -61,6 +61,7 @@ use self::gap::GapOrigin;
 use self::pages::{Owner, Selection, Subscriptions};
 
 mod catalog;
+pub(crate) use catalog::commit_session;
 mod gap;
 mod pages;
 

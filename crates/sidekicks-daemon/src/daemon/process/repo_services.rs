@@ -225,6 +225,7 @@ pub(crate) fn build_repo_services(
         read_watch_ceiling: inotify_watch_ceiling,
         slow_tick_interval: SLOW_TICK_INTERVAL,
     }));
+    folder_watch.observe_git(crate::ipc::handlers::repo::diff::commit_session);
     let workspaces = Arc::new(ManagedWorkspaceService::new(
         &home_folder,
         sidekicks_workspace::wsl::native_place(),

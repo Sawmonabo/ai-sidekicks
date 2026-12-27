@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::git::local::{
     GitActionPreviewRequest, GitActionPreviewResponse, GitSettledPayload,
 };
-use sidekicks_contracts::git::shared::{GitRefName, GitShortObjectId};
+use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
@@ -21,8 +21,12 @@ use crate::git::process::{GitCall, GitError, in_folder};
 use crate::working_folder::WorkingFolderReadError;
 
 mod branch;
+pub(crate) mod reflog;
+mod settlement;
 
 pub use branch::Checkout;
+use reflog::Logs;
+pub use settlement::Settlement;
 
 /// Why a checkout, its current branch or an action could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +68,7 @@ pub enum ActionError {
 pub struct Plan {
     checkout: Arc<Checkout>,
     branch: GitRefName,
+    tracking: Option<String>,
     steps: Vec<Step>,
     preview: GitActionPreviewResponse,
 }
@@ -192,6 +197,7 @@ impl Checkout {
             .expect("a SHA-256 digest has hex digits");
         Ok(Plan {
             checkout: self,
+            tracking: remote.map(|remote| format!("refs/remotes/{remote}/{}", branch.head)),
             branch: GitRefName::new(branch.head)?,
             steps,
             preview: GitActionPreviewResponse {
@@ -200,6 +206,13 @@ impl Checkout {
             },
         })
     }
+}
+
+/// The command output and any receipt that was current immediately before it ran.
+pub struct CommandOutput {
+    /// Raw output, to be scrubbed before presentation.
+    pub text: String,
+    previous: Option<reflog::Position>,
 }
 
 impl Plan {
@@ -231,7 +244,7 @@ impl Plan {
     }
 
     /// Runs one previewed command. The caller scrubs either output before publishing it.
-    pub async fn run(&self, index: usize) -> Result<String, String> {
+    pub async fn run(&self, index: usize) -> Result<CommandOutput, String> {
         let step = &self.steps[index];
         let args = step.command[1..]
             .iter()
@@ -243,15 +256,33 @@ impl Plan {
                 .hosting()
                 .await
                 .map_err(|error| error.to_string())?;
-            return host.create(&args).await;
+            return host.create(&args).await.map(|text| CommandOutput {
+                text,
+                previous: None,
+            });
         }
+        let previous = if matches!(step.kind, Kind::Push) {
+            let reference = self
+                .tracking
+                .as_deref()
+                .ok_or_else(|| ActionError::Unavailable.to_string())?;
+            Logs::from_plan(self)
+                .latest(reference)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let call = GitCall::write(in_folder(&checkout.root, &args));
         match checkout.git.run(checkout.place.as_ref(), call).await {
-            Ok(output) => Ok(format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                output.stderr
-            )),
+            Ok(output) => Ok(CommandOutput {
+                previous,
+                text: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    output.stderr
+                ),
+            }),
             Err(GitError::Exited { stderr, stdout, .. }) => {
                 Err(format!("{}{}", String::from_utf8_lossy(&stdout), stderr))
             }
@@ -264,43 +295,29 @@ impl Plan {
     pub async fn settlement(
         &self,
         index: usize,
-        output: &str,
-    ) -> Result<Option<GitSettledPayload>, ActionError> {
+        output: &CommandOutput,
+    ) -> Result<Option<Settlement>, ActionError> {
         let session_id = self.session();
         let branch = self.branch.clone();
         let checkout = &self.checkout;
         let event = match self.steps[index].kind {
             Kind::Stage => return Ok(None),
             Kind::Commit => {
-                let text = checkout
-                    .read(&[
-                        "log",
-                        "-1",
-                        "--no-show-signature",
-                        "--no-notes",
-                        "--format=%H%x00%h%x00%s",
-                        "HEAD",
-                        "--",
-                    ])
-                    .await?;
-                let mut fields = text.splitn(3, '\0');
-                let commit_id = fields
-                    .next()
-                    .and_then(|s| GitObjectId::new(s.to_owned()))
-                    .ok_or(ActionError::Invalid)?;
-                let short_id = fields
-                    .next()
-                    .and_then(|s| GitShortObjectId::new(s.to_owned()))
-                    .ok_or(ActionError::Invalid)?;
-                GitSettledPayload::Committed {
-                    session_id,
-                    commit_id,
-                    short_id,
-                    run_id: None,
-                    subject: fields.next().ok_or(ActionError::Invalid)?.to_owned(),
-                }
+                let commit = Logs::from_plan(self).commit("HEAD").await?;
+                return Ok(Some(commit.settled(session_id, checkout.mount, None)));
             }
-            Kind::Push => GitSettledPayload::Pushed { session_id, branch },
+            Kind::Push => {
+                let reference = self.tracking.as_deref().ok_or(ActionError::Unavailable)?;
+                if let Some(update) = Logs::from_plan(self).latest(reference).await?
+                    && update.change() == reflog::Change::Push
+                    && output.previous.as_ref() != Some(&update)
+                {
+                    return Ok(Some(update.push(session_id, checkout.mount, branch)));
+                }
+                // A successful no-op or a repository without tracking logs has no new
+                // update for the observer to publish.
+                GitSettledPayload::Pushed { session_id, branch }
+            }
             Kind::Pull => GitSettledPayload::Pulled {
                 session_id,
                 branch,
@@ -309,7 +326,7 @@ impl Plan {
             },
             Kind::Create(_) => {
                 let host = checkout.hosting().await?;
-                let created = host.created(branch.as_str(), output).await?;
+                let created = host.created(branch.as_str(), &output.text).await?;
                 GitSettledPayload::PullRequestOpened {
                     session_id,
                     host_kind: host.kind(),
@@ -319,6 +336,6 @@ impl Plan {
                 }
             }
         };
-        Ok(Some(event))
+        Ok(Some(Settlement::direct(session_id, event)))
     }
 }

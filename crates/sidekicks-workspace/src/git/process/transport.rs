@@ -90,13 +90,10 @@ pub(crate) async fn open(
         input_bytes: call.input.as_ref().map(Vec::len),
         action,
     }));
-    let mut stream = match git.launch_policy {
-        wsl::LaunchPolicy::AllowBoot => wsl::open(git.spawner(), place, &request).await,
-        wsl::LaunchPolicy::RunningOnly => wsl::observe(git.spawner(), place, &request)
-            .await
-            .and_then(|stream| stream.ok_or_else(|| io::ErrorKind::NotConnected.into())),
-    }
-    .map_err(GitError::Start)?;
+    let mut stream = git
+        .guest_stream(place, &request)
+        .await
+        .map_err(GitError::Start)?;
     if let Some(bytes) = call.input {
         stream.write_all(&bytes).await.map_err(GitError::Read)?;
     }

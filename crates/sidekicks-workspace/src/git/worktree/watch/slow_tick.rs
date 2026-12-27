@@ -2,21 +2,91 @@
 //! lists there, with each listed path's length and modified time, since a change to a file already
 //! changed leaves the listing as it was.
 
+use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use futures::FutureExt as _;
 use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_std::missing_entry::is_gone;
+use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
+use tokio::sync::Notify;
 
+use super::WorkingFolderWatcherDeps;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::uncommitted::{IgnoredFiles, read_uncommitted_paths};
 
 /// One listed path and what its entry holds: its length and modified time, `None` for a path
 /// status lists that names nothing (a deleted file).
 pub(crate) type StatusEntry = (PathBuf, Option<(u64, SystemTime)>);
+
+// The slow tick: the scheduler's job, which only wakes the task, and the last reading compared.
+pub(super) struct SlowTick {
+    job: Option<ScheduledJobHandle>,
+    due: Arc<Notify>,
+    pub(super) last_failed: bool,
+    // A failed initial read leaves the baseline absent until the first successful tick.
+    pub(super) last_digest: Option<Vec<StatusEntry>>,
+}
+
+impl Drop for SlowTick {
+    fn drop(&mut self) {
+        // The last hold can disappear while the watch is still starting.
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+    }
+}
+
+impl SlowTick {
+    pub(super) fn new(
+        deps: &WorkingFolderWatcherDeps,
+        last_digest: Option<Vec<StatusEntry>>,
+    ) -> Self {
+        let due = Arc::new(Notify::new());
+        let waking = Arc::clone(&due);
+        let interval: Duration = deps.slow_tick_interval;
+        // The job only wakes the task, so a slow `git status` holds no other job.
+        let job = deps.scheduler.schedule_repeating(
+            "working folder slow tick",
+            JobCondition::Always,
+            interval,
+            interval,
+            move |_stop| {
+                waking.notify_one();
+                async { Ok(()) }.boxed()
+            },
+        );
+        let job = match job {
+            Ok(job) => Some(job),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a working folder's slow tick could not be scheduled, so its changes are not \
+                     told"
+                );
+                None
+            }
+        };
+        Self {
+            job,
+            due,
+            last_failed: last_digest.is_none(),
+            last_digest,
+        }
+    }
+}
+
+pub(super) async fn tick_due(tick: Option<&SlowTick>) {
+    match tick {
+        Some(tick) => tick.due.notified().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Why a tick's reading could not be taken.
 #[derive(Debug, thiserror::Error)]

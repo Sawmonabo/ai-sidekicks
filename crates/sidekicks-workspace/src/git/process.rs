@@ -384,6 +384,20 @@ impl GitRunner {
         self
     }
 
+    /// Open a duplex Git operation under the same guest policy as a one-reply read.
+    pub(crate) async fn guest_stream(
+        &self,
+        place: &WslPlace,
+        request: &impl wsl::Operation,
+    ) -> io::Result<wsl::WslStream> {
+        match self.launch_policy {
+            LaunchPolicy::AllowBoot => wsl::open(self.spawner(), place, request).await,
+            LaunchPolicy::RunningOnly => wsl::observe(self.spawner(), place, request)
+                .await?
+                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
+        }
+    }
+
     /// Ask the guest for a repository observation under the runner's launch policy.
     /// A background observation fails if the guest has stopped.
     pub(crate) async fn guest_read<T: serde::de::DeserializeOwned>(

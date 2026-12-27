@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::git::hosting::{
     GitLabelListResponse, GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
 };
@@ -38,11 +37,9 @@ use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
-};
+use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
-use sidekicks_workspace::git::actions::{ActionError, Checkout, Plan};
+use sidekicks_workspace::git::actions::{ActionError, Checkout, Plan, Settlement};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::HostingError;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
@@ -391,35 +388,33 @@ impl Actions {
             };
             let success = result.is_ok();
             let raw = match &result {
-                Ok(text) | Err(text) => text,
+                Ok(output) => &output.text,
+                Err(text) => text,
             };
             let mut output = strip_url_queries(&scrub_credentials(&raw.replace('\0', "")));
             if !success && output.trim().is_empty() {
                 output = "The command failed without an error message.".into();
             }
-            let event = if success {
-                plan.settlement(index, raw).await
+            let event = if let Ok(command) = &result {
+                plan.settlement(index, command).await
             } else {
-                Ok(Some(GitSettledPayload::Failed {
-                    session_id: plan.session(),
-                    action: plan.action(index),
-                    detail: output
-                        .trim_end()
-                        .lines()
-                        .next_back()
-                        .unwrap_or_default()
-                        .to_owned(),
-                }))
+                Ok(Some(Settlement::direct(
+                    plan.session(),
+                    GitSettledPayload::Failed {
+                        session_id: plan.session(),
+                        action: plan.action(index),
+                        detail: output
+                            .trim_end()
+                            .lines()
+                            .next_back()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                )))
             };
             let stored = async {
-                if let Some(payload) = event? {
-                    let draft = SessionEventDraft::of_session(
-                        plan.session(),
-                        &SessionEvent::GitSettled(payload),
-                    )?;
-                    self.appender
-                        .append(draft, SessionEventLinkage::default())
-                        .await?;
+                if let Some(outcome) = event? {
+                    outcome.publish(&self.appender, Vec::new()).await?;
                 }
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
             }

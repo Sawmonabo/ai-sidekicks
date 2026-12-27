@@ -39,6 +39,8 @@ use sidekicks_workspace::git::diff::catalog::{
 use sidekicks_workspace::git::diff::editor::offer_paths;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::service::run_refs::WorkflowDiff;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
+use sidekicks_workspace::git::worktree::watch::WatchTarget;
 use tokio_util::sync::CancellationToken;
 
 use super::gap::GapAuthority;
@@ -392,7 +394,10 @@ fn attribute_commits(
         }
         if let Some(run) = run {
             if let std::collections::hash_map::Entry::Vacant(entry) = makers.entry(run) {
-                entry.insert(commit_maker(reader, session, lineage, run)?);
+                entry.insert(
+                    commit_maker(reader, Some(session), Some(lineage), run)?
+                        .map(|maker| maker.agent),
+                );
             }
             record.commit.agent = makers.get(&run).cloned().flatten();
         }
@@ -401,18 +406,40 @@ fn attribute_commits(
     Ok(commits)
 }
 
+struct Maker {
+    session: SessionId,
+    checkout: RunCheckout,
+    agent: DiffCommitAgent,
+}
+
+/// A history view can span worktrees. A new commit may publish only to its own checkout.
+pub(crate) fn commit_session(
+    reader: &Connection,
+    run: RunId,
+    target: &WatchTarget,
+) -> Result<Option<(SessionId, CheckoutSource)>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(maker) = commit_maker(reader, None, None, run)? else {
+        return Ok(None);
+    };
+    let checkout = maker.checkout;
+    Ok((checkout.repo_mount_id == target.repo_mount_id
+        && checkout.place == target.place
+        && checkout.source.checkout_root == target.folder)
+        .then_some((maker.session, checkout.source)))
+}
+
 fn commit_maker(
     reader: &Connection,
-    session: SessionId,
-    lineage: RepoMountId,
+    session: Option<SessionId>,
+    lineage: Option<RepoMountId>,
     run: RunId,
-) -> Result<Option<DiffCommitAgent>, ReviewError> {
+) -> Result<Option<Maker>, ReviewError> {
     // Trailer text is untrusted. A sibling worktree can share this repository, but
     // a chat or a run admitted on a different lineage cannot name a maker here.
     let Some((checkout_run, Some(checkout))) = checkout_owner(reader, run, None)? else {
         return Ok(None);
     };
-    if checkout.lineage_id != lineage {
+    if lineage.is_some_and(|id| checkout.lineage_id != id) {
         return Ok(None);
     }
     let runs = RunStateReader::new(reader);
@@ -438,20 +465,27 @@ fn commit_maker(
     if helper.is_some() != (owner.reached_by == Some(ChildRunProvenance::ProviderSubagent)) {
         return Ok(None);
     }
+    let maker = |agent| {
+        Some(Maker {
+            session: owner.session_id,
+            checkout,
+            agent,
+        })
+    };
     if let Some(handle) = helper {
         let Some(node) =
             read_node(reader, &handle)?.filter(|node| node.session_id == owner.session_id)
         else {
             return Ok(None);
         };
-        return Ok(Some(DiffCommitAgent::ProviderChild {
+        return Ok(maker(DiffCommitAgent::ProviderChild {
             provider_name: node.provider_name,
             name: node.role.and_then(NonEmptyText::new),
-            child_handle: (owner.session_id == session).then_some(handle),
+            child_handle: (Some(owner.session_id) == session).then_some(handle),
         }));
     }
     let saved = agent.resolved_configuration;
-    Ok(Some(DiffCommitAgent::Run {
+    Ok(maker(DiffCommitAgent::Run {
         agent_id: agent.agent_id,
         name: label(agent.name.into_string())?,
         definition_id: saved

@@ -71,9 +71,12 @@ mod folder;
 mod held_tree;
 pub(crate) mod ignored_paths;
 mod merged;
+mod settlements;
 pub(crate) mod slow_tick;
 mod subscription;
 mod tree_state;
+
+pub use settlements::CommitOwner;
 
 /// How often a folder too large to watch is checked, and the mount-health re-probe's own tick:
 /// what it shows is minutes old at most, while git runs a few times an hour.
@@ -236,6 +239,7 @@ pub struct WorkingFolderWatcher<W = RecommendedWatcher> {
 
 // What the watcher, its holds, its subscriptions and its folders' tasks share.
 struct WatcherShared {
+    commit_owner: OnceLock<CommitOwner>,
     deps: WorkingFolderWatcherDeps,
     // A move and a new subscription must finish attaching in session order.
     attachments: KeyedLock<SessionId>,
@@ -333,6 +337,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     pub fn new(deps: WorkingFolderWatcherDeps) -> Self {
         Self {
             shared: Arc::new(WatcherShared {
+                commit_owner: OnceLock::new(),
                 deps,
                 attachments: KeyedLock::new(),
                 state: Mutex::new(WatcherState::default()),
@@ -345,6 +350,14 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             }),
             backend: PhantomData,
         }
+    }
+
+    /// Install the session service's run ownership check before the first folder opens.
+    pub fn observe_git(&self, owner: CommitOwner) {
+        self.shared
+            .commit_owner
+            .set(owner)
+            .expect("one run owner per folder watcher");
     }
 
     /// Keeps the folder of `target` watched until the returned hold drops, once its watches have
