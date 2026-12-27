@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use rusqlite::Connection;
-use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::{AgentId, ToolName};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::{ProjectId, ProjectName, ProjectState};
 use sidekicks_contracts::session::id::SessionId;
@@ -16,6 +16,7 @@ use sidekicks_contracts::workflow::definition::document::{WorkflowDocument, Work
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
 };
+use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_contracts::workflow::run::control::{
     WorkflowRunCancelRequest, WorkflowRunResumeRequest, WorkflowRunResumeStatus,
     WorkflowRunResumeVersionRepin,
@@ -66,6 +67,8 @@ pub struct WorkflowCaller {
     pub session_id: SessionId,
     /// The live agent whose turn invoked the tool.
     pub agent_id: AgentId,
+    /// The live name saved with any version this invocation writes.
+    pub agent_name: ToolName,
     /// The local device, for the authorship of a saved version.
     pub device_id: DeviceId,
     /// The original acting grant through each independent write. Reads have none.
@@ -104,7 +107,10 @@ impl WorkflowCaller {
     pub(super) fn author(&self) -> WorkflowSaveAuthor {
         WorkflowSaveAuthor {
             device_id: self.device_id.clone(),
-            agent_id: Some(self.agent_id),
+            saved_by: WorkflowVersionSavedBy::Agent {
+                agent_id: self.agent_id,
+                name: self.agent_name.clone(),
+            },
             cancel_before_queue: self.cancel_before_queue.clone(),
         }
     }

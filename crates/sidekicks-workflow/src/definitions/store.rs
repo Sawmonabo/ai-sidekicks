@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -30,6 +29,7 @@ use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionCreateResponse, WorkflowDefinitionDeleteResponse,
     WorkflowDefinitionUpdateRequest, WorkflowDefinitionUpdateResponse,
 };
+use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -78,10 +78,10 @@ const INSERT_DEFINITION_SQL: &str = "INSERT INTO workflow_definitions (
 
 const INSERT_FIRST_VERSION_SQL: &str = "INSERT INTO workflow_versions (
     id, definition_id, version_number, content_hash, schema_version, definition_body, layout_json,
-    created_at, created_by, saved_by_agent_id, code_locks_json
+    created_at, created_by, saved_by_json, code_locks_json
   ) VALUES (
     @id, @definition_id, 1, @content_hash, @schema_version, @definition_body, @layout_json,
-    @created_at, @created_by, @saved_by_agent_id,
+    @created_at, @created_by, @saved_by_json,
     @code_locks_json
   )";
 
@@ -108,13 +108,13 @@ const UPDATE_CURRENT_BODY_SQL: &str = "UPDATE workflow_definitions SET
 // when its document bytes did not change. Keep every earlier version immutable.
 const INSERT_NEXT_VERSION_SQL: &str = "INSERT INTO workflow_versions (
     id, definition_id, version_number, parent_version_id, parent_content_hash, content_hash,
-    schema_version, definition_body, layout_json, created_at, created_by, saved_by_agent_id,
+    schema_version, definition_body, layout_json, created_at, created_by, saved_by_json,
     code_locks_json
   )
   SELECT @id, definition_id, version_number + 1, id, content_hash, @content_hash,
     @schema_version, @definition_body,
     (SELECT layout_json FROM workflow_definitions WHERE id = @definition_id),
-    @created_at, @created_by, @saved_by_agent_id,
+    @created_at, @created_by, @saved_by_json,
     @code_locks_json
   FROM workflow_versions
   WHERE definition_id = @definition_id AND version_number = @expected_version_number
@@ -150,10 +150,29 @@ const DUPLICATE_NAME_READS: usize = 2;
 pub(crate) struct WorkflowSaveAuthor {
     /// The device the save came from.
     pub(crate) device_id: DeviceId,
-    /// The agent that saved it; `None` when the person did.
-    pub(crate) agent_id: Option<AgentId>,
+    /// Authorship is recorded with the version, outside its content hash.
+    pub(crate) saved_by: WorkflowVersionSavedBy,
     /// Only an agent save needs live authority at the library write.
     pub(crate) cancel_before_queue: Option<AppendCancellation>,
+}
+
+impl WorkflowSaveAuthor {
+    /// A save made by the person on this device.
+    pub(crate) fn user(device_id: DeviceId) -> Self {
+        Self {
+            device_id,
+            saved_by: WorkflowVersionSavedBy::User {
+                agent_id: None,
+                name: None,
+            },
+            cancel_before_queue: None,
+        }
+    }
+
+    /// Whether the save came from the person rather than an agent's tool call.
+    pub(crate) fn is_user(&self) -> bool {
+        matches!(self.saved_by, WorkflowVersionSavedBy::User { .. })
+    }
 }
 
 /// Why a write to the library was not kept; a refused write leaves nothing behind, and a delete
@@ -535,7 +554,7 @@ impl WorkflowDefinitionStore {
                 text_binding("@definition_body", &canonical_body),
                 text_binding("@created_at", created_at.as_str()),
                 text_binding("@created_by", author.device_id.as_str()),
-                saved_by_agent_binding(author),
+                text_binding("@saved_by_json", &json_text(&author.saved_by)),
                 (
                     Cow::Borrowed("@expected_version_number"),
                     expected_version_number,
@@ -563,7 +582,7 @@ impl WorkflowDefinitionStore {
             insert_version,
             read_saved_version,
         ];
-        if author.agent_id.is_none() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
+        if author.is_user() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
             statements.push(clear_workflow_draft_statement(Some(definition_id)));
         }
         crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
@@ -685,14 +704,13 @@ impl WorkflowDefinitionStore {
                     text_binding("@layout_json", &layout_json),
                     text_binding("@created_at", created_at.as_str()),
                     text_binding("@created_by", author.device_id.as_str()),
-                    saved_by_agent_binding(author),
+                    text_binding("@saved_by_json", &json_text(&author.saved_by)),
                     text_binding("@code_locks_json", &json_text(locks)),
                 ]),
                 expected_row_count: None,
             },
         ]);
-        if author.agent_id.is_none() && matches!(origin, WorkflowCreateOrigin::NewWorkflowDraft {})
-        {
+        if author.is_user() && matches!(origin, WorkflowCreateOrigin::NewWorkflowDraft {}) {
             statements.push(clear_workflow_draft_statement(None));
         }
         crate::agent_tools::admit(author.cancel_before_queue.as_ref())
@@ -836,15 +854,6 @@ fn read_latest_version(
         )
         .optional()?;
     Ok(latest.flatten())
-}
-
-// The agent that saved a version, `NULL` when the person did.
-fn saved_by_agent_binding(author: &WorkflowSaveAuthor) -> (Cow<'static, str>, Value) {
-    let agent_text = author.agent_id.map(|agent_id| agent_id.text());
-    nullable_text_binding(
-        "@saved_by_agent_id",
-        agent_text.as_ref().map(UuidText::as_str),
-    )
 }
 
 fn mint_workflow_version_id() -> WorkflowVersionId {

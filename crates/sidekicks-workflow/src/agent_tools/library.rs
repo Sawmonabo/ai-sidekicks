@@ -381,7 +381,7 @@ impl WorkflowTools {
                 "Not saved: {name} has no schedule trigger. Add one with workflow_update."
             )));
         }
-        if author.agent_id.is_none() {
+        if author.is_user() {
             input.time_zone = document
                 .trigger
                 .params
@@ -471,7 +471,7 @@ impl WorkflowTools {
             }
             status
         };
-        Ok(if author.agent_id.is_some() {
+        Ok(if !author.is_user() {
             format!(
                 "{status} · saved as version {}.",
                 saved.version_number.get()
@@ -547,11 +547,7 @@ impl WorkflowTools {
                     .select_for_edit(definition_id, Some(expected_version_number), None)
                     .await?;
                 self.apply_schedule(
-                    &WorkflowSaveAuthor {
-                        cancel_before_queue: None,
-                        device_id,
-                        agent_id: None,
-                    },
+                    &WorkflowSaveAuthor::user(device_id),
                     WorkflowScheduleSetToolInput {
                         definition_id,
                         expected_version_number,

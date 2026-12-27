@@ -107,7 +107,8 @@ pub(crate) fn insert_workflow_version_body(
     connection
         .execute(
             "INSERT INTO workflow_versions (id, definition_id, version_number, content_hash, \
-             schema_version, definition_body, created_at) VALUES (?1, ?2, 1, ?3, '2', ?4, ?5)",
+             schema_version, definition_body, created_at, saved_by_json) \
+             VALUES (?1, ?2, 1, ?3, '2', ?4, ?5, '{\"kind\":\"user\"}')",
             params![version_id, definition_id, content_hash, body, CREATED_AT],
         )
         .expect("the test stores a version");
@@ -126,8 +127,8 @@ pub(crate) fn insert_later_workflow_version(
     connection
         .execute(
             "INSERT INTO workflow_versions (id, definition_id, version_number, content_hash, \
-             schema_version, definition_body, created_at) \
-             SELECT ?1, definition_id, ?2, content_hash, schema_version, ?3, created_at \
+             schema_version, definition_body, created_at, saved_by_json) \
+             SELECT ?1, definition_id, ?2, content_hash, schema_version, ?3, created_at, saved_by_json \
              FROM workflow_versions WHERE id = ?4",
             params![
                 version_id,

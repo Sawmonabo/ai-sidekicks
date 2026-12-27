@@ -383,11 +383,7 @@ fn call_kind() -> NodeKind {
 }
 
 fn author() -> WorkflowSaveAuthor {
-    WorkflowSaveAuthor {
-        cancel_before_queue: None,
-        device_id: DeviceId::new("device".to_owned()).expect("the id is well formed"),
-        agent_id: None,
-    }
+    WorkflowSaveAuthor::user(DeviceId::new("device".to_owned()).expect("the id is well formed"))
 }
 
 // A create of a document named `name` whose node reads `path`, from `origin`.

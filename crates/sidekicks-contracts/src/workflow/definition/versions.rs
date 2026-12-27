@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::definition::AgentId;
+use crate::agent::definition::{AgentId, ToolName};
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::instant::WireInstant;
@@ -97,11 +97,21 @@ pub enum WorkflowVersionSavedBy {
         )]
         #[schemars(with = "Never")]
         agent_id: Option<Never>,
+        /// A person's save has no agent name.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        name: Option<Never>,
     },
     /// An agent.
     Agent {
         /// The agent.
         agent_id: AgentId,
+        /// The agent's name at save time, even if the session is later purged.
+        name: ToolName,
     },
 }
 

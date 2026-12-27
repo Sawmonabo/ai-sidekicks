@@ -262,9 +262,8 @@ interface WorkflowVersionListResponse {
     versionNumber: number;
     contentHash: string;
     createdAt: string;
-    // Who saved it: the person, or the agent that did. The Versions panel names it on each row, beside
-    // the one-line count below.
-    savedBy: { kind: "user" } | { kind: "agent"; agentId: AgentId };
+    // The agent’s name at save time remains readable even after its session is purged.
+    savedBy: { kind: "user" } | { kind: "agent"; agentId: AgentId; name: ToolName };
     // How many nodes and edges this version changed over the one before it, counted over the hashed
     // body only, so a moved node never counts. Absent on the first version.
     changesFromPrevious?: {

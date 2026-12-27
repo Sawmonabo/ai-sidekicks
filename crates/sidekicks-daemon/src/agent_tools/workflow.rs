@@ -239,11 +239,11 @@ impl WorkflowExecutor {
     ) -> Result<CallbackToolResult, CallbackToolPortError> {
         let session_id = invocation.session_id;
         let run_id = invocation.run_id;
-        let agent_id = pool
+        let (agent_id, agent_name) = pool
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, CallbackToolPortError>(
-                    RunAgentReader::new(connection).read_agent(&session_id, &run_id)?,
-                )
+                let agent =
+                    RunAgentReader::new(connection).read_agent_binding(&session_id, &run_id)?;
+                Ok::<_, CallbackToolPortError>((agent.agent_id, agent.name))
             })
             .await?;
         let Some(standing) = invocation
@@ -258,6 +258,7 @@ impl WorkflowExecutor {
             cancel_before_queue: None,
             session_id,
             agent_id,
+            agent_name,
             device_id: self.device_id.clone(),
             authorize: Box::new(move |action| {
                 let approvals = Arc::clone(&approvals);

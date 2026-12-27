@@ -168,8 +168,9 @@ CREATE TABLE workflow_versions (
   author_note          TEXT,
   created_at           TEXT NOT NULL,
   created_by           TEXT,                         -- the device the save came from
-  -- The agent that saved it through the authoring call; NULL when the person did.
-  saved_by_agent_id    TEXT,
+  -- The person or the saving agent's id and name, independent of session retention.
+  saved_by_json        TEXT NOT NULL
+                       CHECK(json_valid(saved_by_json) AND json_type(saved_by_json) = 'object'),
   -- JSON object of full-tier Code node id to the package lock written when this
   -- version was saved; '{{}}' where the version locks none.
   code_locks_json      TEXT NOT NULL DEFAULT '{{}}'

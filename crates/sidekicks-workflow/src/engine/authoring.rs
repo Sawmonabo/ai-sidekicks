@@ -140,11 +140,9 @@ impl WorkflowEngine {
 }
 
 fn author<M: Method>(context: &HandlerContext) -> Result<WorkflowSaveAuthor, HandlerError> {
-    Ok(WorkflowSaveAuthor {
-        cancel_before_queue: None,
-        device_id: context.calling_device(M::DESCRIPTOR.method)?,
-        agent_id: None,
-    })
+    Ok(WorkflowSaveAuthor::user(
+        context.calling_device(M::DESCRIPTOR.method)?,
+    ))
 }
 
 fn register_settings(

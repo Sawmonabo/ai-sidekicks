@@ -4,7 +4,6 @@
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, Row, named_params};
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -23,7 +22,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, safe_int_column, text_column,
+    StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 
 use crate::definitions::stored_document::{
@@ -40,7 +39,7 @@ pub const WORKFLOW_VERSIONS_STATEMENT_CAPACITY: usize = 7;
 
 // The columns of one version, in the order `version_from_row` reads them.
 const VERSION_COLUMNS: &str = "id, definition_id, version_number, content_hash, schema_version,
-    definition_body, layout_json, created_at, saved_by_agent_id";
+    definition_body, layout_json, created_at, saved_by_json";
 
 static SELECT_BY_NUMBER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -113,7 +112,7 @@ pub(crate) struct VersionRow {
     pub(crate) definition_body: String,
     layout_json: Option<String>,
     created_at: WireInstant,
-    saved_by_agent_id: Option<AgentId>,
+    saved_by: WorkflowVersionSavedBy,
 }
 
 /// Reads a workflow's saved versions on one of the daemon's read connections, a deleted workflow's
@@ -252,10 +251,7 @@ impl<'connection> WorkflowVersions<'connection> {
                 version_number: version.version_number,
                 content_hash: version.content_hash,
                 created_at: version.created_at,
-                saved_by: match version.saved_by_agent_id {
-                    None => WorkflowVersionSavedBy::User { agent_id: None },
-                    Some(agent_id) => WorkflowVersionSavedBy::Agent { agent_id },
-                },
+                saved_by: version.saved_by,
                 changes_from_previous,
             });
             previous_body = Some(body);
@@ -338,9 +334,15 @@ impl From<WorkflowVersionsError> for HandlerError {
 }
 
 fn locks_from_row(row: &Row<'_>) -> rusqlite::Result<CodeLocks> {
-    text_column(row, 0, |text| {
-        serde_json::from_str(&text)
-            .map_err(sidekicks_store::database::stored_column::StoredJsonFault::from)
+    version_json(row, 0)
+}
+
+fn version_json<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    text_column(row, index, |text| {
+        serde_json::from_str(&text).map_err(StoredJsonFault::from)
     })
 }
 
@@ -354,6 +356,6 @@ fn version_from_row(row: &Row<'_>) -> rusqlite::Result<VersionRow> {
         definition_body: row.get(5)?,
         layout_json: row.get(6)?,
         created_at: text_column(row, 7, WireInstant::try_from)?,
-        saved_by_agent_id: optional_text_column(row, 8, |text| AgentId::new(&text))?,
+        saved_by: version_json(row, 8)?,
     })
 }
