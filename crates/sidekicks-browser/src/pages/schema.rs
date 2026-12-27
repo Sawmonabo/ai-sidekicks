@@ -16,7 +16,8 @@ pub fn schema_parts() -> SchemaParts {
         CREATE TABLE preview_cookie_copies (
             identity TEXT PRIMARY KEY,
             site TEXT NOT NULL,
-            expected TEXT
+            expected TEXT,
+            verified TEXT
         ) STRICT;
         CREATE TABLE preview_desktop (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),

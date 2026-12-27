@@ -132,9 +132,9 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     /// Start the idle timer and give the daemon ownership of the final profile close.
-    pub fn start_retirement(&self) -> tokio::task::JoinHandle<()> {
-        let browsers = Arc::clone(&self.inner.browsers);
-        tokio::spawn(async move { browsers.retire().await })
+    pub fn start_retirement(&self) -> tokio::task::JoinHandle<Result<()>> {
+        let browser = self.clone();
+        tokio::spawn(async move { browser.inner.browsers.retire(&browser).await })
     }
 
     /// Reads the browser currently serving Preview.

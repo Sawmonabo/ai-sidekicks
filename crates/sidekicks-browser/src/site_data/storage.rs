@@ -21,7 +21,7 @@ use crate::cdp::{Connection, Page, Result, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
 use crate::pages::Store;
-use crate::site_data::cookies::Copies;
+use crate::site_data::cookies::{self, BATCH_SIZE, Copies, Destination, Receipts};
 use crate::site_data::{Profile, Visits};
 
 const STORAGE: &str = include_str!("../../../sidekicks-daemon/js/dist/playwright/storageScript.js");
@@ -243,11 +243,6 @@ impl Inspector {
         Ok(())
     }
 
-    async fn cookies(&self) -> Result<Vec<Value>> {
-        // Electron's cookie projection drops the partition key.
-        super::inventory(self.page.send("Network.getAllCookies", json!({})).await?)
-    }
-
     fn preflight(&self, method: &str, params: &Value) -> Result<()> {
         let message = crate::cdp::command(u64::MAX, Some(&self.page.session), method, params)?;
         if let Some(page_id) = &self.desktop_id {
@@ -440,8 +435,8 @@ pub(super) async fn between_modes(
     visits: Visits,
     site: Option<&str>,
 ) -> Result<()> {
-    let incoming = super::cookies(source).await?;
-    let existing = super::cookies(target).await?;
+    let incoming = Destination::Background(source).read().await?;
+    let existing = Destination::Background(target).read().await?;
     let transfer = if visits.is_empty() {
         Transfer::default()
     } else {
@@ -473,11 +468,11 @@ pub(super) async fn enter<L: PageLink + 'static>(
 
     let store = &browser.inner.pages;
     let visits = store.visits(Some(&connection.profile)).await?;
-    let mut incoming = super::cookies(connection).await?;
+    let mut incoming = Destination::Background(connection).read().await?;
     // The ordinary desktop cookie API requires an explicit SameSite setting. Compare
     // the same values we will write, including when recovering an interrupted batch.
     for cookie in &mut incoming {
-        if cookie["partitionKey"].is_null() && cookie["sameSite"].is_null() {
+        if cookies::electron_cookie(cookie) && cookie["sameSite"].is_null() {
             cookie["sameSite"] = "Lax".into();
         }
     }
@@ -492,23 +487,21 @@ pub(super) async fn enter<L: PageLink + 'static>(
         &connection.profile,
         &Profile::Desktop,
         &mut incoming,
-        desktop.cookies().await?,
+        Destination::Desktop(&desktop.page).read().await?,
     )
     .await?;
     // Set partitioned cookies and expire exact identities through the attached debugger.
-    let (mut keyed, ordinary): (Vec<_>, Vec<_>) = incoming
-        .into_iter()
-        .partition(|cookie| !cookie["partitionKey"].is_null() || cookie["expires"] == 0);
+    let (ordinary, keyed): (Vec<_>, Vec<_>) =
+        incoming.into_iter().partition(cookies::electron_cookie);
     let ordinary = ordinary
         .into_iter()
         .map(super::for_main)
         .collect::<Result<Vec<_>>>()?;
-    super::parameters(&mut keyed);
-    for batch in keyed.chunks(256) {
-        desktop.preflight("Network.setCookies", &json!({"cookies":batch}))?;
+    for batch in keyed.chunks(BATCH_SIZE) {
+        desktop.preflight(cookies::DESKTOP_WRITE, &cookies::parameters(batch))?;
     }
     let requests: Vec<_> = ordinary
-        .chunks(256)
+        .chunks(BATCH_SIZE)
         .map(|batch| PreviewPageCookieUpdateRequest {
             cookies: batch.to_vec(),
         })
@@ -517,16 +510,13 @@ pub(super) async fn enter<L: PageLink + 'static>(
         crate::relay::preflight::<PreviewPageCookieUpdate>(request)?;
     }
     transfer.restore(&desktop).await?;
-    for batch in keyed.chunks(256) {
-        let send = desktop
-            .page
-            .send("Network.setCookies", json!({"cookies":batch}));
-        copies.batch(batch, send).await?;
-    }
+    Destination::Desktop(&desktop.page)
+        .write(&keyed, Receipts::Saved(&copies))
+        .await?;
     let link = &browser.inner.relay.link;
     for request in &requests {
         copies
-            .batch(&request.cookies, async {
+            .electron(&request.cookies, async {
                 let result = link
                     .call_checked::<PreviewPageCookieUpdate>(request, || {
                         link.page_lifetime(Some(owner))
@@ -545,16 +535,16 @@ pub(super) async fn enter<L: PageLink + 'static>(
             })
             .await?;
     }
-    copies.commit().await?;
     transfer
         .commit(store, &connection.profile, &Profile::Desktop)
-        .await
+        .await?;
+    copies.commit().await
 }
 
 pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u64) -> Result<()> {
     let store = &browser.inner.pages;
     let desktop = Inspector::desktop(browser, owner).await?;
-    let mut cookies = desktop.cookies().await?;
+    let mut cookies = Destination::Desktop(&desktop.page).read().await?;
     let visits = store.visits(Some(&Profile::Desktop)).await?;
     let transfer = Transfer::collect(desktop, visits).await?;
     let needed = !cookies.is_empty() || !transfer.pending.is_empty();
@@ -562,7 +552,7 @@ pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u6
         .inner
         .browsers
         .with_primary(needed, false, async |connection| {
-            let existing = super::cookies(&connection).await?;
+            let existing = Destination::Background(&connection).read().await?;
             let copies = Copies::reconcile(
                 store,
                 &Profile::Desktop,
@@ -577,11 +567,13 @@ pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u6
                     .await?;
             }
             browser.inner.relay.link.page_lifetime(Some(owner))?;
-            super::write(&connection, cookies, Some(&copies)).await?;
-            copies.commit().await?;
+            Destination::Background(&connection)
+                .write(&cookies, Receipts::Saved(&copies))
+                .await?;
             transfer
                 .commit(store, &Profile::Desktop, &connection.profile)
-                .await
+                .await?;
+            copies.commit().await
         })
         .await
 }

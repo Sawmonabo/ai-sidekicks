@@ -15,6 +15,12 @@ fn schemeful_site(origin: &SiteOrigin) -> Option<String> {
 }
 
 impl FrameTree {
+    fn owns_storage(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_cancelled())
+    }
+
     pub(super) fn principal(&mut self, frame: &Value, session: &str) -> Option<Visit> {
         let main = self.root.as_deref()? == session && frame["parentId"].is_null();
         let origin = frame["securityOrigin"]
@@ -37,7 +43,7 @@ impl FrameTree {
         });
         let visit = Visit {
             origin,
-            first_party: main,
+            first_party: main && self.owns_storage(),
             partition,
         };
         self.committed.insert(visit.clone());
@@ -109,10 +115,12 @@ impl Snapshots {
             }
             match response {
                 Ok(reply) => {
-                    let Some(visit) = reply["storageKey"].as_str().and_then(Visit::from_key) else {
+                    let Some(mut visit) = reply["storageKey"].as_str().and_then(Visit::from_key)
+                    else {
                         continue;
                     };
                     let mut tree = lock(&self.frames);
+                    visit.first_party &= tree.owns_storage();
                     if let Some(current) = tree.frames.get_mut(&frame)
                         && !current.storage_pending
                         && current
@@ -122,6 +130,8 @@ impl Snapshots {
                     {
                         current.storage = Some(visit.clone());
                         current.storage_retry = false;
+                    } else {
+                        visit.first_party = false;
                     }
                     tree.committed.insert(visit);
                 }
@@ -135,8 +145,12 @@ impl Snapshots {
     }
 
     /// Keep the journal intact through a failed or canceled database write.
-    pub(crate) fn commits(&self) -> Vec<Visit> {
-        lock(&self.frames).committed.iter().cloned().collect()
+    pub(crate) fn commits(&self) -> (Vec<Visit>, bool) {
+        let tree = lock(&self.frames);
+        (
+            tree.committed.iter().cloned().collect(),
+            tree.owns_storage(),
+        )
     }
 
     /// Acknowledge only the batch just persisted. New documents may have arrived since.
@@ -150,6 +164,7 @@ impl Snapshots {
     /// A live frame can write again without navigating after a clear.
     pub(crate) fn retain_open(&self, cleared: &std::collections::HashSet<&str>) {
         let mut tree = lock(&self.frames);
+        let owns_storage = tree.owns_storage();
         let FrameTree {
             frames, committed, ..
         } = &mut *tree;
@@ -157,7 +172,11 @@ impl Snapshots {
             frames
                 .values()
                 .filter_map(|frame| frame.storage.clone())
-                .filter(|visit| cleared.contains(visit.origin.as_str())),
+                .filter(|visit| cleared.contains(visit.origin.as_str()))
+                .map(|mut visit| {
+                    visit.first_party &= owns_storage;
+                    visit
+                }),
         );
     }
 }

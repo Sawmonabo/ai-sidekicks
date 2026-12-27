@@ -42,6 +42,7 @@ mod frames;
 mod secondary;
 mod storage;
 mod visits;
+use cookies::{Destination, Receipts};
 use visits::Visits;
 pub(crate) use visits::{Profile, Visit};
 
@@ -49,6 +50,7 @@ pub(crate) use visits::{Profile, Visit};
 #[derive(Default)]
 pub(crate) struct SiteData {
     owner: Mutex<desktop::Host>,
+    frames: std::sync::Mutex<Vec<Arc<frames::Document>>>,
     sign_ins: Mutex<HashMap<PreviewPageId, Arc<SignIn>>>,
 }
 
@@ -175,82 +177,38 @@ fn site(origin: &SiteOrigin) -> Result<String> {
     Ok(domain(url.host_str().ok_or("Missing site host.")?).to_owned())
 }
 
-async fn cookies(connection: &Connection) -> Result<Vec<Value>> {
-    inventory(
-        connection
-            .call(None, "Storage.getCookies", json!({}))
-            .await?,
-    )
-}
-
 fn inventory(mut reply: Value) -> Result<Vec<Value>> {
     let Value::Array(cookies) = reply["cookies"].take() else {
         return Err("Missing browser cookies.".into());
     };
+    let mut identities = HashSet::new();
     for cookie in &cookies {
         field(cookie, "domain")?;
         field(cookie, "name")?;
         field(cookie, "path")?;
-        if cookie["partitionKeyOpaque"] == true
-            || cookie.get("partitionKey").is_some()
-                && (cookie["partitionKey"]["topLevelSite"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-                    || !cookie["partitionKey"]["hasCrossSiteAncestor"].is_boolean())
+        field(cookie, "value")?;
+        if !cookie["expires"].is_number()
+            || !cookie["secure"].is_boolean()
+            || !cookie["httpOnly"].is_boolean()
+        {
+            return Err("Chromium returned an incomplete cookie.".into());
+        }
+        // Chromium also marks nonce-based partitions without a serializable key as false.
+        if cookie.get("partitionKeyOpaque").is_some_and(|opaque| {
+            opaque.as_bool() != Some(false) || cookie.get("partitionKey").is_none()
+        }) || cookie.get("partitionKey").is_some()
+            && (cookie["partitionKey"]["topLevelSite"]
+                .as_str()
+                .is_none_or(str::is_empty)
+                || !cookie["partitionKey"]["hasCrossSiteAncestor"].is_boolean())
         {
             return Err("The browser returned an unreadable cookie partition.".into());
         }
+        if !identities.insert(cookies::identity(cookie)) {
+            return Err("Chromium returned ambiguous cookie identities.".into());
+        }
     }
     Ok(cookies)
-}
-
-fn parameters(cookies: &mut [Value]) {
-    for cookie in cookies {
-        if let Some(fields) = cookie.as_object_mut() {
-            fields.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "name"
-                        | "value"
-                        | "domain"
-                        | "path"
-                        | "expires"
-                        | "httpOnly"
-                        | "secure"
-                        | "sameSite"
-                        | "priority"
-                        | "sameParty"
-                        | "sourceScheme"
-                        | "sourcePort"
-                        | "partitionKey"
-                )
-            });
-            if fields
-                .get("expires")
-                .and_then(Value::as_f64)
-                .is_some_and(|expires| expires < 0.0)
-            {
-                fields.remove("expires");
-            }
-        }
-    }
-}
-
-async fn write(
-    connection: &Connection,
-    mut cookies: Vec<Value>,
-    copies: Option<&cookies::Copies<'_>>,
-) -> Result<()> {
-    parameters(&mut cookies);
-    for batch in cookies.chunks(256) {
-        let send = connection.call(None, "Storage.setCookies", json!({"cookies":batch}));
-        if let Some(copies) = copies {
-            copies.batch(batch, send).await?;
-        } else {
-            send.await?;
-        }
-    }
-    Ok(())
 }
 
 /// Copies cookies and origin storage at a sandbox-mode handoff.
@@ -377,11 +335,11 @@ impl<L: PageLink + 'static> Browser<L> {
 
     /// Preserve the same desktop's authority if a prepared quit is later canceled.
     pub async fn carry(&self, owner: u64) -> Result<PreviewPageSiteDataCarryResponse> {
-        let mut held = self.inner.data.owner.lock().await;
+        let held = self.inner.data.owner.lock().await;
         self.inner.relay.link.page_lifetime(Some(owner))?;
         // Main asks even when Preview has never used this partition.
         if held.active == Some(owner) {
-            self.reconcile_frames(&mut held).await?;
+            self.reconcile_frames(&held).await?;
             let mut visits = Vec::new();
             for entry in self.inner.data.sign_ins.lock().await.values() {
                 if entry.owner == Some(owner) && !entry.closed.is_cancelled() {
@@ -403,9 +361,9 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     async fn clear_sites(&self, origin: Option<&SiteOrigin>, cookies_only: bool) -> Result<()> {
-        let mut host = self.inner.data.owner.lock().await;
+        let host = self.inner.data.owner.lock().await;
         if !cookies_only {
-            self.reconcile_frames(&mut host).await?;
+            self.reconcile_frames(&host).await?;
         }
         let domain = origin.map(site).transpose()?;
         let mut origins = Vec::new();
@@ -474,13 +432,15 @@ impl<L: PageLink + 'static> Browser<L> {
             .each_profile(async |connection| {
                 let mut expired = Vec::new();
                 if let Some(site) = &domain {
-                    for mut cookie in cookies(&connection).await? {
+                    for mut cookie in Destination::Background(&connection).read().await? {
                         if self::domain(field(&cookie, "domain")?) == site {
                             cookie["expires"] = 0.into();
                             expired.push(cookie);
                         }
                     }
-                    write(&connection, expired.clone(), None).await?;
+                    Destination::Background(&connection)
+                        .write(&expired, Receipts::Clear)
+                        .await?;
                 } else {
                     connection
                         .call(None, "Storage.clearCookies", json!({}))
@@ -520,7 +480,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     return Err("Could not clear all sign-in data.".into());
                 }
             }
-            self.retain_open(&mut host, &cleared);
+            self.retain_open(&cleared);
             self.inner
                 .pages
                 .writer
@@ -536,7 +496,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     expected_row_count: None,
                 }])
                 .await?;
-            self.reconcile_frames(&mut host).await?;
+            self.reconcile_frames(&host).await?;
             let mut entries = self.inner.data.sign_ins.lock().await;
             for (id, entry) in sign_ins {
                 if entry.closed.is_cancelled() {
@@ -592,13 +552,13 @@ impl<L: PageLink + 'static> Browser<L> {
                 .map(serde_json::to_value)
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else if let Some(connection) = self.inner.browsers.primary(false).await? {
-            let cookies = cookies(&connection).await?;
+            let cookies = Destination::Background(&connection).read().await?;
             inspector = Some(connection);
             cookies
         } else {
             Vec::new()
         };
-        self.reconcile_frames(&mut *self.inner.data.owner.lock().await)
+        self.reconcile_frames(&*self.inner.data.owner.lock().await)
             .await?;
         let visits = self.inner.pages.visits(None).await?;
         let sizes = storage::usage(self, &visits, owner, inspector.as_ref()).await?;
@@ -700,6 +660,8 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
             };
             page.headless = Some(crate::host::viewport::Headless::default());
+            page.snapshots().track_sign_in(&page.session);
+            self.watch_origins(page.events(), page.changes());
             page
         };
         page.input_owner()

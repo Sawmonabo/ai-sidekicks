@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{Commands, Result, field};
 use crate::marks::FrozenPage;
@@ -59,6 +60,7 @@ pub(crate) struct Snapshots {
 #[derive(Default)]
 struct FrameTree {
     root: Option<String>,
+    owner: Option<CancellationToken>,
     top_site: Option<String>,
     committed: HashSet<Visit>,
     frames: HashMap<String, Frame>,
@@ -187,14 +189,20 @@ impl FrameTree {
 
 impl Snapshots {
     /// The main debugger distinguishes a page from a child on a separate target.
-    pub(crate) fn new(root: Option<&str>) -> Self {
+    pub(crate) fn new(root: &str, owner: Option<&CancellationToken>) -> Self {
         Self {
             frames: Mutex::new(FrameTree {
-                root: root.map(str::to_owned),
+                root: owner.map(|_| root.to_owned()),
+                owner: owner.cloned(),
                 ..FrameTree::default()
             }),
             ..Self::default()
         }
+    }
+
+    /// Sign-in frames need clearing, but only the dedicated redirect observer can export.
+    pub(crate) fn track_sign_in(&self, session: &str) {
+        lock(&self.frames).root = Some(session.to_owned());
     }
 
     /// Browser-wide download events carry a frame id, including for cross-site frames.

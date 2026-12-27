@@ -32,6 +32,8 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{Connection, Result};
+use crate::host::Browser;
+use crate::page_link::PageLink;
 use crate::site_data::{Carry, Profile, SignInOrigins};
 
 const IDLE: Duration = Duration::from_secs(600);
@@ -193,28 +195,36 @@ impl Browsers {
     }
 
     /// The daemon drains this task before closing the writer and releasing the folder.
-    pub(crate) async fn retire(&self) {
+    pub(crate) async fn retire<L: PageLink + 'static>(&self, browser: &Browser<L>) -> Result<()> {
         tokio::select! {
             () = self.launch.stop.cancelled() => {}
-            () = self.idle() => return,
+            () = self.idle(browser) => return Ok(()),
         }
-        // A pending copy or a slow close can consume the entire stop bound.
         let erase = !self.launch.settings.borrow().remember_site_data;
+        let mut result = Ok(());
         if erase {
+            // Record the final preference before a slow close can consume the stop bound.
             self.mark_erase().await;
-        }
-        // No new operations are admitted. A canceled drain must drop both process handles.
-        let mut closing = std::mem::take(&mut *self.active.lock().await);
-        self.retire_profiles(&mut closing, true).await;
-        if erase && let Err(error) = self.erase_saved_profile().await {
+        } else if let Err(error) = browser.retire_browsers(true).await {
             tracing::warn!(
                 error = error.as_ref(),
-                "Couldn't finish browser profile removal"
+                "Retrying the final browser profile save"
             );
+            // Re-read journals and both inventories while the original source is still live.
+            result = browser.retire_browsers(true).await;
         }
+        // No new operations are admitted. A canceled drain must drop both process handles.
+        let closing = std::mem::take(&mut *self.active.lock().await);
+        for browser in closing.into_iter().flatten() {
+            browser.close(self).await;
+        }
+        if erase {
+            self.erase_saved_profile().await?;
+        }
+        result
     }
 
-    async fn idle(&self) {
+    async fn idle<L: PageLink + 'static>(&self, browser: &Browser<L>) {
         loop {
             let next = self
                 .active
@@ -234,12 +244,31 @@ impl Browsers {
                     }
                 } => {}
             }
-            let mut active = self.active.lock().await;
-            self.retire_profiles(&mut active, false).await;
+            if let Err(error) = browser.retire_browsers(false).await {
+                tracing::warn!(error = error.as_ref(), "Couldn't settle the idle browser");
+                for entry in self.active.lock().await.iter_mut().flatten() {
+                    entry.touched = Instant::now();
+                }
+            }
         }
     }
 
-    async fn retire_profiles(&self, active: &mut [Option<Running>; 2], stopping: bool) {
+    /// A failed return leaves the source in place until the next attempt. At shutdown
+    /// the drain owns the final close, including any unsaved-state failure.
+    pub(crate) async fn retire_profiles(&self, stopping: bool) -> Result<()> {
+        let mut active = self.active.lock().await;
+        if stopping {
+            // A stop cut short during settlement must release both child handles. An
+            // ordinary error returns ownership so the drain can retry before closing.
+            let mut closing = std::mem::take(&mut *active);
+            let result = self.close_ready(&mut closing, true).await;
+            *active = closing;
+            return result;
+        }
+        self.close_ready(&mut active, false).await
+    }
+
+    async fn close_ready(&self, active: &mut [Option<Running>; 2], stopping: bool) -> Result<()> {
         for secondary in [true, false] {
             for index in 0..2 {
                 let Some(browser) = active[index].as_ref() else {
@@ -258,25 +287,21 @@ impl Browsers {
                 }
                 // Do not take the temporary source out of the directory until a
                 // missing primary has restarted and accepted all pending changes.
-                if secondary
-                    && !browser.stale()
-                    && !browser.connection.closed()
-                    && let Err(error) = self.settle(active, index).await
-                {
-                    tracing::warn!(
-                        error = error.as_ref(),
-                        "Couldn't return site data to the shared browser"
-                    );
-                    if !stopping && let Some(browser) = &mut active[index] {
-                        browser.touched = Instant::now();
-                        continue;
+                if secondary && !browser.stale() {
+                    if !browser.connection.closed() {
+                        self.settle(active, index).await?;
+                    } else if stopping {
+                        return Err(
+                            "The temporary browser closed before its profile was saved.".into()
+                        );
                     }
                 }
-                if let Some(browser) = active[index].take() {
+                if !stopping && let Some(browser) = active[index].take() {
                     browser.close(self).await;
                 }
             }
         }
+        Ok(())
     }
 
     /// Joins the current fetch and records which session first needed it.

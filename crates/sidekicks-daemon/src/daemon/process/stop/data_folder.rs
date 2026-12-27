@@ -52,25 +52,18 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
     drop(process.repo.take());
     // Both drains use the database writer. Join even after abort so the profile lock
     // and pipe children cannot outlive the daemon's hold on the folder.
-    for (task, drain) in [
-        (
-            "background browser retirement",
-            process.browser_retirement.take(),
-        ),
-        ("MCP first-observation drain", mcp_first_observations),
-    ] {
-        let Some(mut drain) = drain else { continue };
-        let ended = match tokio::time::timeout(remaining(), &mut drain).await {
-            Ok(ended) => ended,
-            Err(_elapsed) => {
-                drain.abort();
-                drain.await
-            }
-        };
-        if let Err(error) = ended {
+    if let Some(drain) = process.browser_retirement.take() {
+        let result = finish_drain("background browser retirement", drain, remaining()).await;
+        if let Err(failure) = result.and_then(|saved| saved.map_err(DaemonStopFailure::Browser)) {
             process.has_stop_failed = true;
-            failures.push(TaskStopFailure { task, error }.into());
+            failures.push(failure);
         }
+    }
+    if let Some(drain) = mcp_first_observations
+        && let Err(failure) = finish_drain("MCP first-observation drain", drain, remaining()).await
+    {
+        process.has_stop_failed = true;
+        failures.push(failure);
     }
     // Before the file closes, since the marks write through its writer, and before the lock goes,
     // so no capture, pack, fold, sweep, edit copy or command window's copy writes into a folder an
@@ -116,4 +109,19 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
         failures.extend(crash_monitor.end().await);
     }
     failures
+}
+
+async fn finish_drain<T>(
+    task: &'static str,
+    mut drain: tokio::task::JoinHandle<T>,
+    remaining: Duration,
+) -> Result<T, DaemonStopFailure> {
+    let ended = match tokio::time::timeout(remaining, &mut drain).await {
+        Ok(ended) => ended,
+        Err(_elapsed) => {
+            drain.abort();
+            drain.await
+        }
+    };
+    ended.map_err(|error| TaskStopFailure { task, error }.into())
 }

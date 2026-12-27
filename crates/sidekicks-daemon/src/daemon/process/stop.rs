@@ -56,6 +56,9 @@ pub(crate) enum DaemonStopReason {
 /// Why a step of the stop failed; every other step still ran.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonStopFailure {
+    /// The saved browser profiles could not be settled or erased.
+    #[error("the background browser could not finish closing its profiles")]
+    Browser(#[source] sidekicks_workflow::engine::ports::PortError),
     /// Idle tabs could not be handed to the next service.
     #[error("the terminal history could not be saved")]
     TerminalHistory(#[source] std::io::Error),
@@ -71,8 +74,7 @@ pub(crate) enum DaemonStopFailure {
     /// Mutating calls were still running when the drain bound ran out.
     #[error("{0} mutating calls were still running when the stop's drain bound ran out")]
     MutatingCallsRunning(usize),
-    /// The machine keys' background read was still running when the drain bound ran out; the
-    /// next start reads the keys again.
+    /// The next start retries the machine key read that exceeded the drain bound.
     #[error("the machine keys' read was still running when the stop's drain bound ran out")]
     MachineKeyReadRunning,
     /// The capability refresh's task ended abnormally.
@@ -108,12 +110,10 @@ pub(crate) enum DaemonStopFailure {
     /// The daemon's own tool servers' listener stopped serving with a failure.
     #[error("the daemon's tool servers' listener failed")]
     ToolServerListener(#[source] io::Error),
-    /// A background task, one the start began or a service's own, was still running when the drain
-    /// bound ran out, and was ended; the next start does its work again.
+    /// A task was aborted at the drain bound. The next start repeats its work.
     #[error("the {0} was still running when the stop's drain bound ran out")]
     StartTaskRunning(&'static str),
-    /// A step with no failure of its own was still running when the drain bound ran out, and was
-    /// left to the process's end.
+    /// A step without its own failure was still running at the drain bound.
     #[error(
         "the {0} was still running when the stop's drain bound ran out, and was left to the \
          process's end"

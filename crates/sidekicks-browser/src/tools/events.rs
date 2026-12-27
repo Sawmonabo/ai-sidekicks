@@ -248,7 +248,7 @@ impl Modal {
 /// One page's bounded record of console, dialog, network and dynamic tool events.
 pub(crate) struct Events {
     /// Frame and origin evidence lives with the document, independently of the UI observer.
-    pub(crate) snapshots: crate::snapshot::Snapshots,
+    pub(crate) snapshots: Arc<crate::snapshot::Snapshots>,
     /// The same service debugger owns one picture for all current viewers.
     pub(crate) cast: Arc<crate::screencast::Cast>,
     connection: Weak<Connection>,
@@ -295,9 +295,10 @@ impl Events {
         observers: Option<Observers>,
     ) -> Self {
         Self {
-            snapshots: crate::snapshot::Snapshots::new(
-                observers.as_ref().map(|_| session.as_str()),
-            ),
+            snapshots: Arc::new(crate::snapshot::Snapshots::new(
+                &session,
+                observers.as_ref().map(|bound| &bound.host),
+            )),
             cast: Arc::new(crate::screencast::Cast::new(connection, session.clone())),
             connection: Arc::downgrade(connection),
             closed: connection.lifetime(),
@@ -380,12 +381,9 @@ impl Events {
                 .is_some_and(|bound| !bound.host.is_cancelled())
     }
 
-    /// A live target can still write storage after its host loses access to page tools.
-    pub(crate) fn debugger(&self) -> Option<(Arc<Connection>, &str)> {
-        if self.closed.is_cancelled() {
-            return None;
-        }
-        Some((self.connection.upgrade()?, &self.session))
+    /// Let the storage journal outlive tool access without holding a target open.
+    pub(crate) fn debugger(&self) -> (Weak<Connection>, String) {
+        (self.connection.clone(), self.session.clone())
     }
 
     /// Only a complete, bounded image in the current main document can supply an icon.
