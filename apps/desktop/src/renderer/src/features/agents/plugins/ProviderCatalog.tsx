@@ -59,10 +59,17 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       },
       (listing) => Boolean(listing.catalogFailure || listing.installedFailure),
     );
-    // Keep rows mounted while the refresh confirms the effect of a change.
+    const [questions, setQuestions] = useState<readonly { id: string; position: number }[]>([]);
+    // An installed-only fallback can have fewer pages or no rows at all. Keep the
+    // same terminal's open forms until a complete inventory arrives or they close.
     const [listing, setListing] = useState<Listing>();
-    if (state.kind === "loaded" && state.value.first && state.value !== listing)
-      setListing(state.value);
+    if (state.kind === "loaded" && state.value.first && state.value !== listing) {
+      const holding =
+        questions.length > 0 &&
+        listing?.first?.terminal === state.value.first.terminal &&
+        (state.value.catalogFailure || state.value.installedFailure);
+      if (!holding) setListing(state.value);
+    }
     const terminal = listing?.first?.terminal;
     useEffect(() => {
       onTerminal(provider, terminal);
@@ -76,7 +83,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     );
     const first = search ? page : listing?.first;
     const refreshing = state.kind === "not-loaded" || Boolean(search && listing?.first && !reply);
-    const known = state.kind === "loaded" && !state.value.installedFailure;
+    const known =
+      state.kind === "loaded" && state.value === listing && !state.value.installedFailure;
     // A failed refresh cannot undo a confirmed installation or removal.
     const [confirmed, setConfirmed] = useState<Listing>();
     if (known && state.value !== confirmed) setConfirmed(state.value);
@@ -86,7 +94,6 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       () => new Map(),
     );
     const submissions = useGenerationLatch();
-    const [questions, setQuestions] = useState<readonly { id: string; position: number }[]>([]);
     const registerQuestion = useCallback((id: string, position: number) => {
       const question = { id, position };
       setQuestions((open) => [...open, question]);
@@ -210,6 +217,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
         )}
         {first &&
           listing &&
+          state.kind === "loaded" &&
+          state.value === listing &&
           first.marketplaceTotal > 0 &&
           (!search || reply?.status === "served") && (
             <MarketplaceList

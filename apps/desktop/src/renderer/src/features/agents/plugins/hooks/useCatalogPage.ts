@@ -21,13 +21,7 @@ export function useCatalogPage(
   readonly retry: (() => void) | undefined;
 } {
   const bridge = usePlatformBridge();
-  const key = structuralKey([
-    provider,
-    search,
-    String(offset),
-    listing?.first?.terminal ?? "",
-    String(Boolean(listing?.catalogFailure)),
-  ]);
+  const key = structuralKey([provider, search, String(offset), listing?.first?.terminal ?? ""]);
   const { value, publish } = useSubjectScopedState<PluginCatalogListResponse | undefined>(
     bridge,
     key,
@@ -37,8 +31,8 @@ export function useCatalogPage(
     listing?.first
       ? (signal) => readPluginCatalog(bridge, provider, search, offset, signal, listing)
       : undefined,
-    listing,
-    { subject: bridge, key },
+    undefined,
+    { subject: listing ?? bridge, key },
   );
   // Preserve form controls on a refused refresh. Only a fresh page authorizes submission.
   const page = reply?.status === "served" ? reply.value : undefined;
