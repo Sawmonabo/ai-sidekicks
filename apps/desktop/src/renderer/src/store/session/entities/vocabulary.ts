@@ -171,6 +171,8 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly hasSessionOpening?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
+          /** Another opening in this run shares the id. Its progress may need a server. */
+          readonly toolStatusNeedsServer?: "beforeHandoff" | "always";
           /** Verified changes learned when the provider put the call in the background. */
           readonly toolHandoff?: ToolCallBackgroundedPayload;
           /** The latest event of each kind that supplies the call's result, timing or decision. */

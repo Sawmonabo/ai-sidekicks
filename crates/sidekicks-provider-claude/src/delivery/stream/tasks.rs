@@ -11,7 +11,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN;
+use sidekicks_contracts::tool_call_status::{TOOL_CALL_STATUS_MAX_LEN, ToolCallStatusKey};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
@@ -29,7 +29,7 @@ use crate::delivery::mcp_tasks::ClaudeHeldCallEnd;
 use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
 };
-use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery, ClaudeStreamSession};
+use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::frame_routing::ClaudeMeteredReading;
@@ -51,13 +51,15 @@ pub(super) use self::exit_settle::ClaudeExitHolds;
 #[error("Claude Code reported usage while no run of the session could carry it")]
 struct ClaudeUsageUnheld;
 
-// A held task must not write or clear a fresh opening's status.
-fn has_open_call(readings: &ClaudeStreamSession, run_id: RunId, id: &str) -> bool {
-    readings
-        .open_tool_calls
-        .get(id)
-        .is_some_and(|call| call.run().run_id == run_id)
-        || readings.helper_tool_calls.contains(run_id, id)
+// The native task id remains stable through a resumed or late close, even if the
+// provider has already opened a new call using the same tool id.
+fn status_key(run_id: RunId, tool_use_id: &str, task_id: &str) -> Option<ToolCallStatusKey> {
+    Some(ToolCallStatusKey {
+        run_id,
+        tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok()?,
+        task_id: FreeFormText::new(task_id.to_owned()).ok()?,
+        opening_server: None,
+    })
 }
 
 impl ClaudeDeliveryStream {
@@ -177,10 +179,7 @@ impl ClaudeDeliveryStream {
                     readings.helper_tool_calls.observe_task_run(&task);
                     let progress = held
                         .observe_update(&task, &mut readings.restored_calls)
-                        .filter(|(run_id, id, _)| {
-                            *kind == ClaudeWireFrameKind::SystemTaskProgress
-                                && !has_open_call(readings, *run_id, id)
-                        });
+                        .filter(|_| *kind == ClaudeWireFrameKind::SystemTaskProgress);
                     (Vec::new(), progress, None)
                 }
                 _ => (Vec::new(), None, None),
@@ -209,13 +208,14 @@ impl ClaudeDeliveryStream {
         if let (Some((run_id, tool_use_id, summary)), Some(statuses)) =
             (progress, self.dependencies.tool_call_statuses.port())
         {
-            if let (Ok(tool_call_id), Ok(status)) = (
-                ToolCallId::new(tool_use_id.clone()),
+            if let (Some(call), Ok(status)) = (
+                task.task_id()
+                    .and_then(|id| status_key(run_id, &tool_use_id, id)),
                 FreeFormText::<TOOL_CALL_STATUS_MAX_LEN>::new(
                     cut_to_code_points(&summary, TOOL_CALL_STATUS_MAX_LEN).to_owned(),
                 ),
             ) {
-                statuses.publish_tool_call_status(session.session_id, run_id, tool_call_id, status);
+                statuses.publish_tool_call_status(session.session_id, call, status);
             } else {
                 tracing::warn!(
                     session_id = %session.session_id,
@@ -351,7 +351,7 @@ impl ClaudeDeliveryStream {
             .collect();
         let rows = ends
             .into_iter()
-            .filter_map(|end| self.held_call_close(session.session_id, Some(session), end))
+            .filter_map(|end| self.held_call_close(session.session_id, end))
             .map(|event| ReorderBufferedEvent {
                 tool_call_id: None,
                 pairing_role: ReorderPairingRole::Unpaired,
@@ -370,11 +370,10 @@ impl ClaudeDeliveryStream {
     pub(crate) async fn close_held_calls_directly(
         &self,
         session_id: SessionId,
-        session: Option<&ClaudeSessionStream>,
         ends: Vec<ClaudeHeldCallEnd>,
     ) {
         for end in ends {
-            let Some(close) = self.held_call_close(session_id, session, end) else {
+            let Some(close) = self.held_call_close(session_id, end) else {
                 continue;
             };
             // The close pairs with nothing, since the call's stand-in answered its opening, and no
@@ -395,7 +394,6 @@ impl ClaudeDeliveryStream {
     fn held_call_close(
         &self,
         session_id: SessionId,
-        session: Option<&ClaudeSessionStream>,
         end: ClaudeHeldCallEnd,
     ) -> Option<ClaudeRowDelivery> {
         let ClaudeHeldCallEnd {
@@ -406,18 +404,11 @@ impl ClaudeDeliveryStream {
             text,
             ..
         } = end;
-        let run_id = opened.run().run_id;
-        if let (Some(statuses), Ok(tool_call_id)) = (
+        if let (Some(statuses), Some(call)) = (
             self.dependencies.tool_call_statuses.port(),
-            ToolCallId::new(tool_use_id.clone()),
-        ) && session.is_none_or(|session| {
-            let readings = session.lock();
-            !has_open_call(&readings, run_id, &tool_use_id)
-                && !readings
-                    .tool_server_tasks
-                    .holds_other_call(run_id, &tool_use_id, None)
-        }) {
-            statuses.clear_tool_call_status(session_id, run_id, tool_call_id);
+            status_key(opened.run().run_id, &tool_use_id, &task_id),
+        ) {
+            statuses.clear_tool_call_status(session_id, call);
         }
         let binding_id = opened.run().binding_id.clone();
         let Some(row) = close_opened_call(

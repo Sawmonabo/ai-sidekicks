@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::value::RawValue;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::tool_call_arguments::{KeptToolCallArguments, ToolCallArgumentStore};
 
@@ -110,16 +109,6 @@ impl ClaudeHelperToolCalls {
     /// Only an eligible opening competes with the lead for a task with no parent.
     pub(crate) fn has_mcp_opening(&self, id: &str) -> bool {
         self.open.values().any(|calls| calls.has_mcp_opening(id))
-    }
-
-    /// Only another opening on this same helper run can share a status line.
-    pub(crate) fn contains(&self, run_id: RunId, id: &str) -> bool {
-        self.open.values().any(|calls| match calls {
-            HelperOpenings::Bound(open) => {
-                open.get(id).is_some_and(|call| call.run().run_id == run_id)
-            }
-            HelperOpenings::Unbound(_) => false,
-        })
     }
 
     /// An unbound task keeps its owner across retries even when a frame omits the parent.

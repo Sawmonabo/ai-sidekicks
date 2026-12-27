@@ -85,7 +85,7 @@ pub(crate) struct ClaudeHeldCall {
 
 /// Evidence belongs to one task in one process. A later run can be a different
 /// tool call, so even contradictory frames advance the high point.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ClaudeCallEvidence {
     latest: ClaudeTaskRun,
     identity: CallIdentity,
@@ -94,7 +94,7 @@ pub(crate) struct ClaudeCallEvidence {
     notified: bool,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 enum CallIdentity {
     #[default]
     Matched,
@@ -229,17 +229,6 @@ impl ClaudeToolServerTasks {
         self.held.contains_key(task_id)
             || self.settled.contains(task_id)
             || self.stopping.contains_key(task_id)
-    }
-
-    /// A second live task with the same id in this run makes progress ambiguous.
-    pub(super) fn holds_other_call(&self, run_id: RunId, id: &str, task_id: Option<&str>) -> bool {
-        let same_key =
-            |call: &ClaudeHeldCall| call.tool_use_id == id && call.opened.run().run_id == run_id;
-        self.held.iter().any(|(task, call)| {
-            Some(task.as_str()) != task_id && same_key(call)
-        }) || self.stopping.values().any(|stopping| {
-            matches!(stopping, ClaudeStoppingCall::Running { call, .. } if same_key(call))
-        })
     }
 
     fn task_mut(&mut self, task_id: &str) -> Option<&mut ClaudeHeldCall> {
@@ -620,9 +609,6 @@ impl ClaudeToolServerTasks {
         restored.confirm(task_id);
         let summary = frame.summary()?;
         let run_id = held.opened.run().run_id;
-        if self.holds_other_call(run_id, &held.tool_use_id, Some(task_id)) {
-            return None;
-        }
         Some((run_id, held.tool_use_id.clone(), summary.to_owned()))
     }
 

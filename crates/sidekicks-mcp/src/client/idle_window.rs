@@ -13,13 +13,13 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use crate::client::dispatch::agent::CallStatus;
+use crate::client::dispatch::agent::ActiveStatus;
 
 /// What moves or holds one connection's tool calls' idle window: progress on each call in
 /// flight, by its token, and how many of the server's questions are open. It holds one entry per
 /// tool call in flight on the connection.
 pub(super) struct ToolCallActivity {
-    progress: Mutex<HashMap<ProgressToken, (Arc<Notify>, Option<CallStatus>)>>,
+    progress: Mutex<HashMap<ProgressToken, (Arc<Notify>, Option<ActiveStatus>)>>,
     open_questions: watch::Sender<usize>,
 }
 
@@ -49,7 +49,7 @@ impl ToolCallActivity {
         let progressed = Arc::new(Notify::new());
         lock(&self.progress).insert(
             token.clone(),
-            (Arc::clone(&progressed), CallStatus::current()),
+            (Arc::clone(&progressed), ActiveStatus::current()),
         );
         ProgressWatch {
             activity: self,
@@ -60,8 +60,10 @@ impl ToolCallActivity {
 
     /// Starts again the idle window of the call whose token is `token`, as its progress does.
     pub(super) fn progressed(&self, params: ProgressNotificationParam) {
-        let route = lock(&self.progress).get(&params.progress_token).cloned();
-        if let Some((progressed, status)) = route {
+        // Drop removes the route under this same lock. Finish publishing before
+        // the request can leave its watch and clear the call's last line.
+        let routes = lock(&self.progress);
+        if let Some((progressed, status)) = routes.get(&params.progress_token) {
             progressed.notify_one();
             if let Some(status) = status {
                 status.progress(params);

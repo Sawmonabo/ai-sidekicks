@@ -11,10 +11,12 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNoti
 use rmcp::service::ServiceError;
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::tool_call_status::ToolCallStatusKey;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::callback_tools::tasks::BackgroundResult;
@@ -367,11 +369,18 @@ pub(crate) struct CallStatus {
     pub(crate) progress: Option<watch::Sender<Option<ProgressNotificationParam>>>,
 }
 
-tokio::task_local! {
-    static STATUS: CallStatus;
+/// A live request, bound to the original command id even after a restart.
+#[derive(Clone)]
+pub(crate) struct ActiveStatus {
+    route: CallStatus,
+    call: Option<ToolCallStatusKey>,
 }
 
-impl CallStatus {
+tokio::task_local! {
+    static STATUS: ActiveStatus;
+}
+
+impl ActiveStatus {
     /// Captured at the request's own token registration, before the server replies.
     pub(crate) fn current() -> Option<Self> {
         STATUS.try_with(Clone::clone).ok()
@@ -388,28 +397,19 @@ impl CallStatus {
                 .to_owned(),
             ));
         }
-        if let Some(sender) = &self.progress {
+        if let Some(sender) = &self.route.progress {
             sender.send_replace(Some(params));
         }
     }
 
     fn report(&self, line: Option<String>) {
-        let Some(publisher) = &self.publisher else {
+        let (Some(publisher), Some(call)) = (&self.route.publisher, &self.call) else {
             return;
         };
         if let Some(text) = line.and_then(|text| FreeFormText::new(text).ok()) {
-            publisher.publish_tool_call_status(
-                self.session_id,
-                self.run_id,
-                self.tool_call_id.clone(),
-                text,
-            );
+            publisher.publish_tool_call_status(self.route.session_id, call.clone(), text);
         } else {
-            publisher.clear_tool_call_status(
-                self.session_id,
-                self.run_id,
-                self.tool_call_id.clone(),
-            );
+            publisher.clear_tool_call_status(self.route.session_id, call.clone());
         }
     }
 
@@ -628,10 +628,23 @@ impl AgentDispatch {
                 }
             }
         };
+        // The command id includes the configured server. It also becomes the
+        // transcript's task id at handoff, distinct from the remote task handle.
+        let status = ActiveStatus {
+            call: FreeFormText::new(receipt.command_id().to_owned())
+                .ok()
+                .map(|task_id| ToolCallStatusKey {
+                    run_id: self.status.run_id,
+                    tool_call_id: self.status.tool_call_id.clone(),
+                    task_id,
+                    opening_server: McpServerName::new(receipt.server_name().to_owned()).ok(),
+                }),
+            route: self.status,
+        };
         let dispatched = tokio::select! {
             biased;
-            dispatched = STATUS.scope(self.status.clone(), response) => dispatched,
-            () = self.status.follow(receipt.server_name(), contact.subscribe()) => {
+            dispatched = STATUS.scope(status.clone(), response) => dispatched,
+            () = status.follow(receipt.server_name(), contact.subscribe()) => {
                 unreachable!("the dispatch holds the sender")
             }
         };
@@ -649,7 +662,7 @@ impl AgentDispatch {
                 server.report_call_failure(connection, failure).await;
             }
         }
-        self.status.report(None);
+        status.report(None);
         if send.send(receipt.answer(dispatched)).is_err()
             && !receipt.0.background.load(Ordering::Acquire)
             && let Err(error) = receipt.complete().await

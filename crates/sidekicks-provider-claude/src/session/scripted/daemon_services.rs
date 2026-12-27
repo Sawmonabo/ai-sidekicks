@@ -22,11 +22,10 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN;
+use sidekicks_contracts::tool_call_status::{TOOL_CALL_STATUS_MAX_LEN, ToolCallStatusKey};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -258,24 +257,18 @@ impl ToolCallStatusPublisher for RecordingPorts {
     fn publish_tool_call_status(
         &self,
         _session_id: SessionId,
-        _run_id: RunId,
-        tool_call_id: ToolCallId,
+        call: ToolCallStatusKey,
         status: FreeFormText<TOOL_CALL_STATUS_MAX_LEN>,
     ) {
         lock(&self.calls).push(PortCall::ToolCallStatus {
-            tool_call_id: tool_call_id.as_str().to_owned(),
+            tool_call_id: call.tool_call_id.as_str().to_owned(),
             status: Some(status.as_str().to_owned()),
         });
     }
 
-    fn clear_tool_call_status(
-        &self,
-        _session_id: SessionId,
-        _run_id: RunId,
-        tool_call_id: ToolCallId,
-    ) {
+    fn clear_tool_call_status(&self, _session_id: SessionId, call: ToolCallStatusKey) {
         lock(&self.calls).push(PortCall::ToolCallStatus {
-            tool_call_id: tool_call_id.as_str().to_owned(),
+            tool_call_id: call.tool_call_id.as_str().to_owned(),
             status: None,
         });
     }

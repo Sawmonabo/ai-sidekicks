@@ -46,9 +46,18 @@ export class SessionToolRows {
     const key = callKey(row, run, id);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       // The provider can reuse an id within the same run. Only a new opening starts a new call.
+      const prior = this.#calls.get(key);
       this.#calls.set(key, this.#rows.length);
       this.#invocations.set(row.sequence, this.#rows.length);
-      return row;
+      if (prior === undefined) return row;
+      const previous = this.#rows.at(prior)!;
+      if (!previous.toolResult && !previous.toolHandoff) {
+        // With two openings before either handoff, even the order of the
+        // handoffs cannot establish which server supplied which task.
+        this.#rows.set(prior, { ...previous, toolStatusNeedsServer: "always" });
+        return { ...row, toolStatusNeedsServer: "always" };
+      }
+      return { ...row, toolStatusNeedsServer: "beforeHandoff" };
     }
     const position = this.#calls.get(key);
     if (position === undefined) return row;

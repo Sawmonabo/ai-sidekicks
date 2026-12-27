@@ -4,7 +4,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
+use crate::mcp::server::McpServerName;
 use crate::method::methods;
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
@@ -28,15 +30,37 @@ pub struct AgentToolCallStatusSubscribeRequest {
     pub session_id: SessionId,
 }
 
+/// One invocation, including the task id it uses when handed off. Several servers in
+/// the same run can receive the same provider call id.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ToolCallStatusKey {
+    /// The original run, including a helper's own child run when it made the call.
+    pub run_id: RunId,
+    /// The provider's id on the opening row.
+    pub tool_call_id: ToolCallId,
+    /// The transcript handoff id, never the server's remote task handle.
+    pub task_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// The server the provider called, when known before handoff.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpServerName")]
+    pub opening_server: Option<McpServerName>,
+}
+
 /// One tool call's status line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ToolCallStatusUpdate {
-    /// The original run, including a helper's own child run when it made the call.
-    pub run_id: RunId,
-    /// The tool call.
-    pub tool_call_id: ToolCallId,
+    /// The call this line belongs to.
+    pub call: ToolCallStatusKey,
     /// True for a held line replayed to a new subscriber.
     pub is_replay: bool,
     /// The call's newest status line, or `null` to clear it.
@@ -66,6 +90,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           live and keyed per call, never stored.",
     definitions: &[
         Definition::read::<AgentToolCallStatusSubscribeRequest>(),
+        Definition::read::<ToolCallStatusKey>(),
         Definition::read::<ToolCallStatusUpdate>(),
     ],
     constants: TS_CONSTANTS,

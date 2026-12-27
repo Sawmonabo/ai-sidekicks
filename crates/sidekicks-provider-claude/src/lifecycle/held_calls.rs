@@ -189,7 +189,7 @@ impl ClaudeDriver {
             .establishment
             .task_services
             .delivery
-            .close_held_calls_directly(session_id, stream.as_deref(), settled.ends)
+            .close_held_calls_directly(session_id, settled.ends)
             .await;
         refused.extend(settled.not_stopped);
         if refused.is_empty() {
