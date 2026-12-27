@@ -6,9 +6,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::capability::probe::{CapabilityProbeExchange, read_provider_capabilities};
 use sidekicks_provider::driver::capabilities::{DriverCapabilityFlag, DriverCapabilityFlags};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -25,7 +23,9 @@ use super::session::model_figures::ClaudeModelFigures;
 use super::session::permission_level::ClaudeOfferedLevels;
 use super::session::transport::inbound::read_object;
 use super::session::transport::readings::{ClaudeModelCatalogReading, ClaudeModelContextRead};
-use super::spawn::launch::initialize_reply::{ModelRow, read_claude_initialize_declaration};
+use super::spawn::launch::initialize_reply::{
+    CatalogText, ModelRow, read_claude_initialize_declaration,
+};
 use super::tools::claude_tool_metadata;
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -40,9 +40,6 @@ pub(crate) const CLAUDE_DEFAULT_MODEL_POINTER: &str = "default";
 
 /// The suffix Claude Code puts on a model id for that model's 1M-token window.
 pub(crate) const CLAUDE_LARGER_WINDOW_MARK: &str = "[1m]";
-
-/// One catalog model text: an id, a name or an effort.
-type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 
 /// A `list_models` reply's catalog; every other member is left unread.
 #[derive(Deserialize)]
@@ -215,17 +212,9 @@ const fn is_claude_flag_declared(flag: DriverCapabilityFlag) -> bool {
 
 // One catalog row as a model, with whether it is the `default` pointer's row.
 fn read_catalog_row(row: ModelRow, speed_available: bool) -> Option<(ProviderModel, bool)> {
-    let value = catalog_text(row.value)?;
-    let from_pointer = value.as_str() == CLAUDE_DEFAULT_MODEL_POINTER;
-    let id = match row.resolved_model {
-        Some(id) => catalog_text(id.0)?,
-        None => value,
-    };
-    let fast = match row.supports_fast_mode {
-        Some(flag) => flag.0?,
-        None => false,
-    };
-    let name = catalog_text(row.display_name)?;
+    let from_pointer = row.value.as_str() == CLAUDE_DEFAULT_MODEL_POINTER;
+    let id = row.resolved_model.unwrap_or(row.value);
+    let name = row.display_name?;
     let (effort_levels, effort_levels_incomplete) =
         row.effort.into_levels(|level| CatalogText::new(level).ok());
     let model = ProviderModel {
@@ -238,7 +227,7 @@ fn read_catalog_row(row: ModelRow, speed_available: bool) -> Option<(ProviderMod
         effort_levels_incomplete,
         effort_toggle: None,
         output_speed_levels: DESCRIPTOR
-            .static_output_speed_levels(speed_available && fast)
+            .static_output_speed_levels(speed_available && row.supports_fast_mode)
             .map(|levels| {
                 levels
                     .into_iter()
@@ -251,12 +240,6 @@ fn read_catalog_row(row: ModelRow, speed_available: bool) -> Option<(ProviderMod
         context_window: None,
     };
     Some((model, from_pointer))
-}
-
-// The non-empty text a catalog text holds; `None` for anything else.
-fn catalog_text(text: Option<String>) -> Option<CatalogText> {
-    text.filter(|text| !text.trim().is_empty())
-        .and_then(|text| CatalogText::new(text).ok())
 }
 
 // Why the whole catalog could not be read.
