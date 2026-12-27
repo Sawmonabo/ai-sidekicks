@@ -11,8 +11,8 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelTaskRequest,
     CancelledNotificationParam, ClientRequest, CustomRequest, GetTaskParams, GetTaskRequest,
     GetTaskResult, ListPromptsRequest, ListResourcesRequest, PaginatedRequestParams, Prompt,
-    ReadResourceRequest, ReadResourceRequestParams, RequestId, Resource, ResourceContents,
-    ServerResult, UpdateTaskParams, UpdateTaskRequest,
+    ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams, RequestId, Resource,
+    ResourceContents, ServerResult, UpdateTaskParams, UpdateTaskRequest,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -21,7 +21,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_provider::driver::mcp_server::resources::McpToolTimeout;
 
 use crate::client::connection::McpServerConnection;
-use crate::client::idle_window::{OpenQuestions, ToolCallActivity};
+use crate::client::idle_window::{OpenQuestions, ProgressWatch, ToolCallActivity};
 use crate::client::raw_copy::RawReplyCopy;
 use crate::client::tasks::McpToolCallError;
 
@@ -106,6 +106,25 @@ struct PendingRequest<'requests> {
     is_answered: bool,
 }
 
+/// A tool round's progress token remains valid if its reply created a task.
+struct ServerReply<'requests> {
+    answer: Result<ServerResult, ServiceError>,
+    raw: Option<Value>,
+    progress: Option<ProgressWatch<'requests>>,
+}
+
+impl ServerReply<'_> {
+    fn into_raw(self, method: &str) -> Result<Map<String, Value>, McpRequestError> {
+        match (self.answer, self.raw) {
+            (Err(ServiceError::McpError(_)) | Ok(_), Some(reply)) => read_raw_result(method, reply),
+            (Err(error), _) => Err(McpRequestError::Service(error)),
+            (Ok(_), None) => Err(McpRequestError::ReplyNotKept {
+                method: method.to_owned(),
+            }),
+        }
+    }
+}
+
 impl PageCursors {
     /// A changed listing starts over with fresh cursors and the original read's remaining pages.
     pub(super) fn restart(&mut self) -> Result<(), McpRequestError> {
@@ -188,16 +207,12 @@ impl ServerRequests {
         }
     }
 
-    /// Sends `request` and waits for its answer within `wait`'s bound, returning the request's id
-    /// beside the answer; a tool call also within the connection's idle window, failing
-    /// [`ServiceError::Timeout`] once it runs out. Fails when it does not reach the server or no
-    /// answer comes in time.
-    async fn send_bounded<T>(
+    /// Keep the raw and typed answers together until the caller selects the decoder.
+    async fn send_bounded(
         &self,
         request: ClientRequest,
         wait: RequestWait,
-        read: impl FnOnce(&RequestId, Result<ServerResult, ServiceError>) -> T,
-    ) -> Result<T, ServiceError> {
+    ) -> Result<ServerReply<'_>, ServiceError> {
         let handle = self
             .peer
             .send_request_with_option(request, self.request_options(wait))
@@ -207,16 +222,18 @@ impl ServerRequests {
             id: handle.id.clone(),
             is_answered: false,
         };
-        let answered = match wait {
+        let mut progress = None;
+        let answer = match wait {
             RequestWait::ToolCall => {
-                let progress = self.activity.watch_progress(handle.progress_token.clone());
+                let watch =
+                    progress.insert(self.activity.watch_progress(handle.progress_token.clone()));
                 if let McpToolTimeout::WallClock {
                     idle: Some(idle), ..
                 } = self.tool_timeout
                 {
                     tokio::select! {
                         answered = handle.await_response() => answered,
-                        () = self.activity.idle_out(&progress, idle) => {
+                        () = self.activity.idle_out(watch, idle) => {
                             return Err(ServiceError::Timeout { timeout: idle });
                         }
                     }
@@ -237,7 +254,11 @@ impl ServerRequests {
             }
         };
         pending.is_answered = true;
-        Ok(read(&pending.id, answered))
+        Ok(ServerReply {
+            answer,
+            raw: self.raw.take(&pending.id),
+            progress,
+        })
     }
 
     /// Sends `request` through rmcp's types within `wait`'s bound. Fails as
@@ -247,8 +268,7 @@ impl ServerRequests {
         request: ClientRequest,
         wait: RequestWait,
     ) -> Result<ServerResult, ServiceError> {
-        self.send_bounded(request, wait, |_, answered| answered)
-            .await?
+        self.send_bounded(request, wait).await?.answer
     }
 
     /// Sends `method` as the client's own request within `wait`'s bound and reads its result from
@@ -261,37 +281,75 @@ impl ServerRequests {
         wait: RequestWait,
     ) -> Result<Map<String, Value>, McpRequestError> {
         let request = ClientRequest::CustomRequest(CustomRequest::new(method, params));
-        let read = self
-            .send_bounded(request, wait, |id, answered| (answered, self.raw.take(id)))
-            .await;
-        match read.map_err(McpRequestError::Service)? {
-            (Err(ServiceError::McpError(_)) | Ok(_), Some(reply)) => read_raw_result(method, reply),
-            (Err(error), _) => Err(McpRequestError::Service(error)),
-            (Ok(_), None) => Err(McpRequestError::ReplyNotKept {
-                method: method.to_owned(),
-            }),
-        }
+        self.send_bounded(request, wait)
+            .await
+            .map_err(McpRequestError::Service)?
+            .into_raw(method)
     }
 
-    /// One `tools/call` round: a result, a task, or the server's request for input. Fails as the
-    /// request fails, or when the server answers another request's result.
+    async fn send_tool_request(
+        &self,
+        request: ClientRequest,
+    ) -> Result<(ServerReply<'_>, ProgressWatch<'_>), ServiceError> {
+        let mut reply = self.send_bounded(request, RequestWait::ToolCall).await?;
+        let progress = reply
+            .progress
+            .take()
+            .expect("every tool call watches progress");
+        Ok((reply, progress))
+    }
+
+    /// Only a task-augmented call can return the legacy nested handle.
+    pub(super) async fn call_task_tool(
+        &self,
+        params: Value,
+    ) -> Result<(Map<String, Value>, ProgressWatch<'_>), McpRequestError> {
+        let request = ClientRequest::CustomRequest(CustomRequest::new("tools/call", Some(params)));
+        let (reply, progress) = self
+            .send_tool_request(request)
+            .await
+            .map_err(McpRequestError::Service)?;
+        Ok((reply.into_raw("tools/call")?, progress))
+    }
+
+    /// Check the raw shape before using rmcp's typed response. A legacy handle with
+    /// `_meta` could otherwise decode as an empty result or trigger another input round.
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "rmcp's result union is open, so every other result is named by the wildcard"
+        reason = "rmcp's open result union also includes responses to unrelated requests"
     )]
     pub(super) async fn call_tool_once(
         &self,
         params: CallToolRequestParams,
-    ) -> Result<CallToolResponse, ServiceError> {
+    ) -> Result<(CallToolResponse, ProgressWatch<'_>), ServiceError> {
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-        match self.send_request(request, RequestWait::ToolCall).await? {
-            ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
-            ServerResult::InputRequiredResult(result) => {
-                Ok(CallToolResponse::InputRequired(result))
-            }
-            ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
-            _ => Err(ServiceError::UnexpectedResponse),
+        let (reply, progress) = self.send_tool_request(request).await?;
+        let answer = reply.answer?;
+        let raw = reply
+            .raw
+            .as_ref()
+            .and_then(|reply| reply.get("result"))
+            .and_then(Value::as_object)
+            .ok_or(ServiceError::UnexpectedResponse)?;
+        if raw.contains_key("task")
+            || (raw.contains_key("taskId") && !matches!(answer, ServerResult::CreateTaskResult(_)))
+        {
+            return Err(ServiceError::UnexpectedResponse);
         }
+        let response = match answer {
+            ServerResult::CallToolResult(result) => CallToolResponse::Complete(result),
+            ServerResult::InputRequiredResult(input)
+                if self
+                    .peer
+                    .peer_info()
+                    .is_some_and(|info| info.protocol_version == ProtocolVersion::V_2026_07_28) =>
+            {
+                CallToolResponse::InputRequired(input)
+            }
+            ServerResult::CreateTaskResult(result) => CallToolResponse::Task(result),
+            _ => return Err(ServiceError::UnexpectedResponse),
+        };
+        Ok((response, progress))
     }
 
     /// A 2026-07-28 task's `tasks/get`. Fails as the request fails.
@@ -303,7 +361,9 @@ impl ServerRequests {
         let request =
             ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new(mcp_task_id)));
         match self.send_request(request, RequestWait::Task).await? {
-            ServerResult::GetTaskResult(result) if result.task.task.task_id == mcp_task_id => {
+            ServerResult::GetTaskResult(result)
+                if result.result_type.is_complete() && result.task.task.task_id == mcp_task_id =>
+            {
                 Ok(result)
             }
             _ => Err(ServiceError::UnexpectedResponse),
@@ -424,10 +484,10 @@ impl McpServerConnection {
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.requests.raw.take(&self.id);
         if self.is_answered {
             return;
         }
+        self.requests.raw.take(&self.id);
         let peer = self.requests.peer.clone();
         let id = self.id.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {

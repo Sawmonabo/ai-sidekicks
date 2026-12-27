@@ -77,10 +77,19 @@ impl McpToolDispatch {
         if receipt.cancel_requested {
             cancellation.cancel();
         }
-        let connection = if let Ok(live) = standing.live(&task.endpoint) {
+        let (run_id, generation) = (receipt.run_id, task.mcp_task_generation);
+        let connection = if let Ok(live) = standing.live(&task.endpoint, generation) {
             live
         } else {
-            let waited = wait_for_connection(standing, None, None, &task.endpoint, contact, &wait);
+            let waited = wait_for_connection(
+                standing,
+                None,
+                None,
+                &task.endpoint,
+                generation,
+                contact,
+                &wait,
+            );
             match waited.await {
                 Ok(joined) => joined,
                 Err(race) => return self.end_dispatch(standing, receipt.id, race).await,
@@ -91,21 +100,14 @@ impl McpToolDispatch {
             let race = loop {
                 // A stopped session owes only the cancel and its final read. In particular,
                 // do not open a question or start polling before that cancel has gone out.
-                let Some(owner) = current.scope.task_watches.watch(
-                    &current.scope,
-                    receipt.run_id,
-                    &task.mcp_task_id,
-                    contact,
-                ) else {
+                let Some(owner) =
+                    current.watch_task(generation, run_id, &task.mcp_task_id, contact)
+                else {
                     break CallRace::Ended(Err(McpToolCallError::UnexpectedResult));
                 };
                 owner.stop_asking();
-                if let Some(end) = super::end_at_session_close(
-                    &current,
-                    task.mcp_task_generation,
-                    &task.mcp_task_id,
-                )
-                .await
+                if let Some(end) =
+                    super::end_at_session_close(&current, generation, &task.mcp_task_id).await
                 {
                     break CallRace::Ended(Ok(end));
                 }
@@ -115,6 +117,7 @@ impl McpToolDispatch {
                     Some(&current),
                     None,
                     &task.endpoint,
+                    generation,
                     contact,
                     &wait,
                 )
@@ -126,7 +129,6 @@ impl McpToolDispatch {
             };
             return self.end_dispatch(standing, receipt.id, race).await;
         }
-        let (run_id, generation) = (receipt.run_id, task.mcp_task_generation);
         let sink = CallHandleSink {
             claimed: None,
             stop_receipt: durable_stop.then_some((&self.receipts, receipt.id)),
@@ -197,6 +199,7 @@ pub(super) async fn follow_across_reconnects(
             standing,
             &closed,
             run_id,
+            generation,
             &mcp_task_id,
             contact,
             cancellation,
@@ -228,28 +231,26 @@ async fn wait_for_replacement(
     standing: &McpStandingConnection,
     closed: &Arc<McpServerConnection>,
     run_id: RunId,
+    generation: McpTaskGeneration,
     mcp_task_id: &str,
     contact: &watch::Sender<McpTaskContact>,
     cancellation: &CancellationToken,
 ) -> Result<Arc<McpServerConnection>, CallRace> {
     let task_watch = closed
-        .scope
-        .task_watches
-        .watch(&closed.scope, run_id, mcp_task_id, contact)
+        .watch_task(generation, run_id, mcp_task_id, contact)
         .ok_or(CallRace::Ended(Err(McpToolCallError::UnexpectedResult)))?;
     let replacement = wait_for_connection(
         standing,
         Some(closed),
         task_watch.contact.answered_at(),
         closed.task_endpoint(),
+        generation,
         contact,
         cancellation,
     )
     .await;
     let replacement = replacement?;
-    if closed.scope.binding != replacement.scope.binding
-        || closed.task_generation != replacement.task_generation
-        || !task_watch.transfer(&replacement.scope)
+    if closed.scope.binding != replacement.scope.binding || !task_watch.transfer(&replacement.scope)
     {
         return Err(CallRace::Ended(Err(McpToolCallError::UnexpectedResult)));
     }
@@ -267,6 +268,7 @@ async fn wait_for_connection(
     after: Option<&Arc<McpServerConnection>>,
     answered_at: Option<Instant>,
     endpoint: &McpServerEndpoint,
+    generation: McpTaskGeneration,
     contact: &watch::Sender<McpTaskContact>,
     cancellation: &CancellationToken,
 ) -> Result<Arc<McpServerConnection>, CallRace> {
@@ -294,7 +296,9 @@ async fn wait_for_connection(
     let replaced = loop {
         tokio::select! {
             biased;
-            replaced = standing.replacement(after, endpoint, &show_absence) => break Some(replaced),
+            replaced = standing.replacement(after, endpoint, generation, &show_absence) => {
+                break Some(replaced);
+            }
             () = cancellation.cancelled() => break None,
             () = tokio::time::sleep_until(lost_at), if !is_lost_due => is_lost_due = true,
         }

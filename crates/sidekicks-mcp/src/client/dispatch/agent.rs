@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNotificationParam};
-use rmcp::service::ServiceError;
+use rmcp::service::ServiceError::McpError;
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
@@ -17,13 +17,14 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::tool_call_status::ToolCallStatusKey;
+use sidekicks_contracts::tool_call_status::{TOOL_CALL_STATUS_MAX_LEN, ToolCallStatusKey};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::callback_tools::tasks::BackgroundResult;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::PendingWrite;
 use tokio::sync::{oneshot, watch};
@@ -398,8 +399,8 @@ impl AgentCallReceipt {
                 None,
             )),
             Err(
-                McpToolCallError::Service(ServiceError::McpError(error))
-                | McpToolCallError::Request(McpRequestError::Service(ServiceError::McpError(error))),
+                McpToolCallError::Service(McpError(error))
+                | McpToolCallError::Request(McpRequestError::Service(McpError(error))),
             ) => Err(error),
             Err(error) => Err(ErrorData::internal_error(error.to_string(), None)),
         }
@@ -444,6 +445,7 @@ pub(crate) struct CallStatus {
 pub(crate) struct ActiveStatus {
     route: CallStatus,
     call: Option<ToolCallStatusKey>,
+    message: watch::Sender<Option<FreeFormText<TOOL_CALL_STATUS_MAX_LEN>>>,
 }
 
 tokio::task_local! {
@@ -459,24 +461,36 @@ impl ActiveStatus {
     /// The provider receives its own token, while the session receives the server's message.
     pub(crate) fn progress(&self, params: ProgressNotificationParam) {
         if let Some(message) = &params.message {
-            self.report(Some(
-                sidekicks_std::text_cut::cut_to_code_points(
-                    message,
-                    sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN,
-                )
-                .to_owned(),
-            ));
+            self.message(message);
         }
-        if let Some(sender) = &self.route.progress {
+        if let Some(sender) = &self.route.progress
+            && sender.receiver_count() > 0
+        {
             sender.send_replace(Some(params));
         }
     }
 
-    fn report(&self, line: Option<String>) {
+    /// A missing or empty update leaves the latest useful message in place.
+    pub(in crate::client) fn message(&self, message: &str) {
+        let Ok(text) =
+            FreeFormText::new(cut_to_code_points(message, TOOL_CALL_STATUS_MAX_LEN).to_owned())
+        else {
+            return;
+        };
+        self.message.send_if_modified(|latest| {
+            if latest.as_ref() == Some(&text) {
+                return false;
+            }
+            *latest = Some(text);
+            true
+        });
+    }
+
+    fn report(&self, line: Option<FreeFormText<TOOL_CALL_STATUS_MAX_LEN>>) {
         let (Some(publisher), Some(call)) = (&self.route.publisher, &self.call) else {
             return;
         };
-        if let Some(text) = line.and_then(|text| FreeFormText::new(text).ok()) {
+        if let Some(text) = line {
             publisher.publish_tool_call_status(self.route.session_id, call.clone(), text);
         } else {
             publisher.clear_tool_call_status(self.route.session_id, call.clone());
@@ -485,6 +499,8 @@ impl ActiveStatus {
 
     async fn follow(&self, server: &str, mut contact: watch::Receiver<McpTaskContact>) {
         let mut lost_at = None;
+        let mut messages = self.message.subscribe();
+        let mut shown = None;
         loop {
             let reading = *contact.borrow_and_update();
             let mut deadline = None;
@@ -517,14 +533,28 @@ impl ActiveStatus {
                     None
                 }
             };
-            self.report(line);
-            if let Some(deadline) = deadline {
-                tokio::select! {
-                    result = contact.changed() => if result.is_err() { return; },
-                    () = tokio::time::sleep_until(deadline) => {}
-                }
-            } else if contact.changed().await.is_err() {
-                return;
+            // One publisher gives a contact warning precedence over every progress
+            // source, restoring the newest words when the warning clears.
+            let showing_warning = line.is_some();
+            let next = match line {
+                Some(warning) => FreeFormText::new(warning).ok(),
+                None => messages.borrow_and_update().clone(),
+            };
+            if shown != next {
+                self.report(next.clone());
+                shown = next;
+            }
+            tokio::select! {
+                biased;
+                result = contact.changed() => if result.is_err() { return; },
+                () = async {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {}
+                result = messages.changed(), if !showing_warning => if result.is_err() { return; },
             }
         }
     }
@@ -716,6 +746,7 @@ impl AgentDispatch {
         // The command id includes the configured server. It also becomes the
         // transcript's task id at handoff, distinct from the remote task handle.
         let status = ActiveStatus {
+            message: watch::Sender::new(None),
             call: FreeFormText::new(receipt.command_id().to_owned())
                 .ok()
                 .map(|task_id| ToolCallStatusKey {

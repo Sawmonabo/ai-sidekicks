@@ -21,7 +21,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, DEFAULT_MRTR_MAX_ROUNDS, ElicitRequest, InputRequest,
-    InputRequests, InputResponses, TaskPayload, UpdateTaskParams,
+    InputRequests, InputResponses, Task, TaskPayload, UpdateTaskParams,
 };
 use rmcp::service::ServiceError;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ use tokio::sync::{Notify, watch};
 use crate::client::calls::TrackedCall;
 use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::McpStandingConnection;
+use crate::client::idle_window::ProgressWatch;
 use crate::client::poll::{PollStep, follow_task as poll_until_end};
 use crate::client::tasks::watches::{QuestionOutcome, QuestionTake, TaskWatch};
 use crate::client::tasks::{
@@ -48,9 +49,9 @@ use crate::client::tasks::{
 const MAX_TASK_INPUT_REQUESTS: usize = 16;
 
 /// The initial call budget ends here, before recording or polling a task.
-enum InitialReply {
+enum InitialReply<'requests> {
     End(McpToolCallEnd),
-    Task(String),
+    Task(Task, ProgressWatch<'requests>),
 }
 
 /// One input request of a task the client takes.
@@ -90,28 +91,31 @@ pub(super) async fn call_tool(
             initial_reply(connection, standing, in_flight, &call),
         )
         .await?;
-    let mcp_task_id = match reply {
+    let (mcp_task_id, watch, _progress) = match reply {
         InitialReply::End(end) => return Ok(end),
-        InitialReply::Task(id) => id,
+        InitialReply::Task(task, progress) => {
+            let watch = observe_mcp_task_acceptance(
+                sink,
+                connection,
+                &call,
+                McpTaskGeneration::V2,
+                &task.task_id,
+                task.status_message.as_deref(),
+                contact,
+            )
+            .await?;
+            (task.task_id, watch, progress)
+        }
     };
-    let watch = observe_mcp_task_acceptance(
-        sink,
-        connection,
-        &call,
-        McpTaskGeneration::V2,
-        &mcp_task_id,
-        contact,
-    )
-    .await?;
     Ok(follow_task(connection, standing, &mcp_task_id, watch).await)
 }
 
-async fn initial_reply(
+async fn initial_reply<'requests>(
     connection: &McpServerConnection,
     standing: &McpStandingConnection,
-    in_flight: &TrackedCall<'_>,
+    in_flight: &'requests TrackedCall<'_>,
     call: &McpToolCall,
-) -> Result<InitialReply, McpToolCallError> {
+) -> Result<InitialReply<'requests>, McpToolCallError> {
     let mut params = CallToolRequestParams::new(call.dispatch.tool_name.clone());
     params.arguments.clone_from(&call.arguments);
     let mut state_only_rounds = 0;
@@ -139,18 +143,17 @@ async fn initial_reply(
                 .require_registration(registration.as_ref())
                 .map_err(McpToolCallError::Service)?;
         }
-        let response = in_flight
+        let (response, progress) = in_flight
             .requests
             .call_tool_once(params.clone())
             .await
             .map_err(McpToolCallError::Service)?;
         let input = match response {
             CallToolResponse::Task(created) => {
-                let mcp_task_id = created.task.task_id;
-                if mcp_task_id.is_empty() {
+                if created.task.task_id.is_empty() {
                     return Err(McpToolCallError::AcceptanceWithoutHandle);
                 }
-                return Ok(InitialReply::Task(mcp_task_id));
+                return Ok(InitialReply::Task(created.task, progress));
             }
             CallToolResponse::Complete(result) => {
                 let Value::Object(result) = serde_json::to_value(result)
@@ -163,6 +166,7 @@ async fn initial_reply(
             CallToolResponse::InputRequired(input) => input,
             _ => return Err(McpToolCallError::UnexpectedResult),
         };
+        drop(progress);
         let requests = input.input_requests.unwrap_or_default();
         if requests.is_empty() {
             // A round that only carries the server's state is retried after a short, growing wait,
@@ -211,6 +215,9 @@ async fn poll_once(
     watch: &TaskWatch<'_>,
 ) -> Result<PollStep, ServiceError> {
     let reply = connection.requests.get_task(mcp_task_id).await?;
+    watch
+        .contact
+        .status_message(reply.task.task.status_message.as_deref());
     let suggested_interval_ms = reply.task.task.poll_interval_ms;
     let input_requests = match read_terminal_payload(reply.task.payload) {
         Ok(end) => return Ok(PollStep::End(end)),
@@ -440,7 +447,7 @@ impl ToolServerQuestionAnswer for V2TaskAnswer {
 
 impl V2TaskAnswer {
     fn owner(&self) -> Result<Arc<McpServerConnection>, Box<dyn Error + Send + Sync>> {
-        let connection = self.standing.live(&self.endpoint)?;
+        let connection = self.standing.live(&self.endpoint, McpTaskGeneration::V2)?;
         if !connection.scope.task_watches.owns_question(
             &connection.scope,
             &self.mcp_task_id,

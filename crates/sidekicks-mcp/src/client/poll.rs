@@ -40,6 +40,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
+use crate::client::dispatch::agent::ActiveStatus;
 use crate::client::http::McpHttpError;
 use crate::client::requests::McpRequestError;
 use crate::client::tasks::{McpTaskContact, McpToolCallEnd};
@@ -117,6 +118,7 @@ pub(super) struct AnsweredClock {
 #[derive(Clone)]
 pub(super) struct TaskContact {
     sender: watch::Sender<McpTaskContact>,
+    status: Option<ActiveStatus>,
     /// The standing arm, which stands in for `Reached`; `Reached` while none stands.
     standing: Arc<Mutex<McpTaskContact>>,
     /// Lost's clock: when a poll last read the task or answered `-32602`; `None` before any did.
@@ -167,8 +169,16 @@ impl TaskContact {
         };
         Self {
             sender,
+            status: ActiveStatus::current(),
             standing: Arc::new(Mutex::new(standing)),
             answered_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Notifications arrive outside the dispatch. Use the row captured with the task.
+    pub(super) fn status_message(&self, message: Option<&str>) {
+        if let (Some(status), Some(message)) = (&self.status, message) {
+            status.message(message);
         }
     }
 

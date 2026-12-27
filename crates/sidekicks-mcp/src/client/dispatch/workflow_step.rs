@@ -537,6 +537,7 @@ impl StepToolCaller for WorkflowTools {
             let mut standing = McpStandingConnection::already_closed(client.stopping.clone());
             if let Some(task) = &receipt.task
                 && task.endpoint.is_address()
+                && task.server_name == call.server
             {
                 let key = workflow_key(call, target);
                 let feed = client.standing_for(key.clone());
@@ -553,8 +554,10 @@ impl StepToolCaller for WorkflowTools {
                     // cannot prove that the original call was canceled.
                     Break(StepToolCallEnd::Canceled) => return Ok(Some(StepToolCallEnd::Unknown)),
                     Break(end) => return Ok(Some(end)),
-                    // Never send the saved task id to a different address.
-                    Continue(_) if feed.live(&task.endpoint).is_ok() => standing = feed,
+                    // Never send the saved id to a different endpoint or task protocol.
+                    Continue(_) if feed.live(&task.endpoint, task.mcp_task_generation).is_ok() => {
+                        standing = feed
+                    }
                     Continue(_) => {}
                 }
             }

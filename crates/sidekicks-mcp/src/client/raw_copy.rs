@@ -4,8 +4,7 @@
 //! `execution.taskSupport`, a task's `ttl` and `pollInterval`).
 //!
 //! - Only a reply some caller waits to read raw is kept: the client's own requests (rmcp's
-//!   `CustomRequest`) and `initialize`, each noted as it is sent, so a reply nobody takes is never
-//!   held.
+//!   `CustomRequest`), `tools/call` and `initialize`, each noted as it is sent.
 //! - The stdio tee and the HTTP client both feed it, before rmcp sees the reply, so a reply is
 //!   kept before the call waiting on it resolves; both hand rmcp the same repaired text they keep,
 //!   so a lone surrogate escape a server writes never fails rmcp's own read of the message.
@@ -79,11 +78,12 @@ impl RawReplyCopy {
         let ClientJsonRpcMessage::Request(request) = message else {
             return;
         };
-        // Only these two sends read their reply raw; every other request reads rmcp's types.
         let method = if let ClientRequest::CustomRequest(custom) = &request.request {
             custom.method.as_str()
         } else if matches!(request.request, ClientRequest::InitializeRequest(_)) {
             INITIALIZE_METHOD
+        } else if matches!(request.request, ClientRequest::CallToolRequest(_)) {
+            "tools/call"
         } else {
             return;
         };

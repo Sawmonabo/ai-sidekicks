@@ -372,25 +372,33 @@ impl McpServerConnection {
             Err(error) => return Err(start.end_failed_start(error).await),
         };
         let initialize = raw.take_reply_to(INITIALIZE_METHOD);
-        let declares_v1_tasks = initialize
+        let legacy = initialize
             .as_ref()
-            .and_then(|reply| reply.pointer("/result/capabilities/tasks/requests/tools/call"))
-            .is_some();
-        let declares_v2_tasks = service
-            .peer()
-            .peer_info()
-            .is_some_and(|info| info.capabilities.supports_tasks());
-        let can_cancel_tasks = declares_v2_tasks
-            || initialize
-                .as_ref()
-                .and_then(|reply| reply.pointer("/result/capabilities/tasks/cancel"))
-                .is_some();
-        let task_generation = if declares_v2_tasks {
-            Some(McpTaskGeneration::V2)
-        } else if declares_v1_tasks {
-            Some(McpTaskGeneration::V1)
-        } else {
-            None
+            .and_then(|reply| reply.pointer("/result/capabilities/tasks"));
+        let task_generation = match service.peer().peer_info() {
+            Some(info)
+                if info.protocol_version == ProtocolVersion::V_2026_07_28
+                    && initialize.is_none()
+                    && info.capabilities.supports_tasks() =>
+            {
+                Some(McpTaskGeneration::V2)
+            }
+            Some(info)
+                if info.protocol_version == ProtocolVersion::V_2025_11_25
+                    && legacy
+                        .and_then(|tasks| tasks.pointer("/requests/tools/call"))
+                        .is_some_and(Value::is_object) =>
+            {
+                Some(McpTaskGeneration::V1)
+            }
+            _ => None,
+        };
+        let can_cancel_tasks = match task_generation {
+            Some(McpTaskGeneration::V2) => true,
+            Some(McpTaskGeneration::V1) => legacy
+                .and_then(|tasks| tasks.get("cancel"))
+                .is_some_and(Value::is_object),
+            None => false,
         };
         let mut connection = Self {
             requests: ServerRequests {
@@ -713,9 +721,13 @@ impl ClientHandler for McpClientHandler {
         params: TaskStatusNotificationParams,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        self.scope
-            .task_watches
-            .wake(&self.scope, &params.task.task.task_id);
+        let task = params.task.task;
+        self.scope.task_watches.wake(
+            &self.scope,
+            McpTaskGeneration::V2,
+            &task.task_id,
+            task.status_message.as_deref(),
+        );
         std::future::ready(())
     }
 
@@ -725,13 +737,15 @@ impl ClientHandler for McpClientHandler {
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
         if notification.method == V1_TASK_STATUS_METHOD
-            && let Some(task_id) = notification
-                .params
-                .as_ref()
-                .and_then(|params| params.get("taskId"))
-                .and_then(Value::as_str)
+            && let Some(params) = notification.params.as_ref()
+            && let Some(task_id) = params.get("taskId").and_then(Value::as_str)
         {
-            self.scope.task_watches.wake(&self.scope, task_id);
+            self.scope.task_watches.wake(
+                &self.scope,
+                McpTaskGeneration::V1,
+                task_id,
+                params.get("statusMessage").and_then(Value::as_str),
+            );
         }
         std::future::ready(())
     }

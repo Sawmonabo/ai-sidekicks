@@ -167,7 +167,10 @@ impl McpToolCallEnd {
     // completed, retaining every original field for workflow steps. A bad final answer
     // ends the follow without claiming the tool failed or asking the server again.
     fn task_result(result: Map<String, Value>) -> Self {
-        if CallToolResult::deserialize(&result).is_ok() {
+        if !result.contains_key("task")
+            && !result.contains_key("taskId")
+            && CallToolResult::deserialize(&result).is_ok()
+        {
             Self::Answered { result }
         } else {
             Self::InvalidResult
@@ -274,13 +277,13 @@ async fn observe_mcp_task_acceptance<'connection>(
     call: &McpToolCall,
     mcp_task_generation: McpTaskGeneration,
     mcp_task_id: &str,
+    status_message: Option<&str>,
     contact: &watch::Sender<McpTaskContact>,
 ) -> Result<watches::TaskWatch<'connection>, McpToolCallError> {
     let watch = connection
-        .scope
-        .task_watches
-        .watch(&connection.scope, call.run_id, mcp_task_id, contact)
+        .watch_task(mcp_task_generation, call.run_id, mcp_task_id, contact)
         .ok_or(McpToolCallError::UnexpectedResult)?;
+    watch.contact.status_message(status_message);
     sink.record(McpTaskHandleObservation {
         dispatch: call.dispatch.clone(),
         mcp_task_id: mcp_task_id.to_owned(),
@@ -400,9 +403,7 @@ impl McpServerConnection {
         contact: &watch::Sender<McpTaskContact>,
     ) -> Result<McpToolCallEnd, McpToolCallError> {
         let watch = self
-            .scope
-            .task_watches
-            .watch(&self.scope, run_id, mcp_task_id, contact)
+            .watch_task(generation, run_id, mcp_task_id, contact)
             .ok_or(McpToolCallError::UnexpectedResult)?;
         Ok(match generation {
             McpTaskGeneration::V1 => {

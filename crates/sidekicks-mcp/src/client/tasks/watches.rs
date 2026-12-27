@@ -22,10 +22,10 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::client::connection::McpConnectionScope;
+use crate::client::connection::{McpConnectionScope, McpServerConnection};
 use crate::client::poll::TaskContact;
 use crate::client::tasks::watches::answers::{V1TaskAnswer, V1TaskAnswerState};
-use crate::client::tasks::{McpServerEndpoint, McpTaskContact, McpToolCallEnd};
+use crate::client::tasks::{McpServerEndpoint, McpTaskContact, McpTaskGeneration, McpToolCallEnd};
 
 pub(in crate::client) mod answers;
 
@@ -47,6 +47,7 @@ pub(crate) struct TaskWatches {
 struct WatchedTask {
     wake: Arc<Notify>,
     run_id: RunId,
+    generation: McpTaskGeneration,
     /// The task's contact and its standing arm, which a re-bound follow adopts with the entry.
     contact: TaskContact,
     /// Canceled once the task stops being followed, which ends its questions' waits for the run.
@@ -150,22 +151,29 @@ impl TaskWatches {
             watched: Mutex::new(HashMap::new()),
         }
     }
+}
 
-    /// Follows `mcp_task_id` on `scope`'s server for run `run_id`, `contact` saying whether its
-    /// server answers, adopting the entry a follow its connection's close cut left, with its
-    /// questions, asked keys and standing arm. Another operation holding this id yields `None`.
-    pub(in crate::client) fn watch(
+impl McpServerConnection {
+    /// Adopt a watch only for its original operation on the negotiated protocol.
+    pub(in crate::client) fn watch_task(
         &self,
-        scope: &McpConnectionScope,
+        generation: McpTaskGeneration,
         run_id: RunId,
         mcp_task_id: &str,
         contact: &watch::Sender<McpTaskContact>,
     ) -> Option<TaskWatch<'_>> {
-        let key = watch_key(scope, mcp_task_id);
-        let (wake, contact) = match lock(&self.watched).entry(key.clone()) {
+        if self.task_generation != Some(generation) || self.endpoint.is_none() {
+            return None;
+        }
+        let watches = &self.scope.task_watches;
+        let key = watch_key(&self.scope, mcp_task_id);
+        let (wake, contact) = match lock(&watches.watched).entry(key.clone()) {
             Entry::Occupied(mut left) => {
                 let left = left.get_mut();
-                if left.run_id != run_id || !left.contact.belongs_to(contact) {
+                if left.generation != generation
+                    || left.run_id != run_id
+                    || !left.contact.belongs_to(contact)
+                {
                     return None;
                 }
                 left.is_awaiting_reask = true;
@@ -177,6 +185,7 @@ impl TaskWatches {
                 vacant.insert(WatchedTask {
                     wake: Arc::clone(&wake),
                     run_id,
+                    generation,
                     contact: contact.clone(),
                     ended: CancellationToken::new(),
                     open_questions: Vec::new(),
@@ -190,14 +199,16 @@ impl TaskWatches {
             }
         };
         Some(TaskWatch {
-            watches: self,
+            watches,
             key,
             wake,
             contact,
             is_left: false,
         })
     }
+}
 
+impl TaskWatches {
     /// The stop supersedes an automatic cancel on restart. Keep the original
     /// dispatch's contact across the request in case the follow reconnects.
     pub(in crate::client) fn stop_contact(
@@ -226,10 +237,18 @@ impl TaskWatches {
             .is_some_and(|task| Arc::ptr_eq(&task.wake, wake))
     }
 
-    /// Wakes the poll of `scope`'s task `mcp_task_id` early, as a status notification asks; the
-    /// poll still decides the task's state.
-    pub(in crate::client) fn wake(&self, scope: &McpConnectionScope, mcp_task_id: &str) {
-        if let Some(watched) = lock(&self.watched).get(&watch_key(scope, mcp_task_id)) {
+    /// Forward the notification's words. Only the existing poll decides the task's state.
+    pub(in crate::client) fn wake(
+        &self,
+        scope: &McpConnectionScope,
+        generation: McpTaskGeneration,
+        mcp_task_id: &str,
+        message: Option<&str>,
+    ) {
+        if let Some(watched) = lock(&self.watched).get(&watch_key(scope, mcp_task_id))
+            && watched.generation == generation
+        {
+            watched.contact.status_message(message);
             watched.wake.notify_one();
         }
     }
@@ -252,7 +271,7 @@ impl TaskWatches {
         let (kept, wake) = {
             let mut watched = lock(&self.watched);
             let task = watched.get_mut(&key)?;
-            if task.ended.is_cancelled() {
+            if task.generation != McpTaskGeneration::V1 || task.ended.is_cancelled() {
                 return None;
             }
             task.is_awaiting_reask = false;

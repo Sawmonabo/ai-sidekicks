@@ -35,7 +35,6 @@ struct RecoveryTarget {
     client: Weak<McpClient>,
     session: SessionId,
     server: McpServerName,
-    generation: McpTaskGeneration,
 }
 
 /// Where the client publishes a standing connection's live connection, and closes it.
@@ -52,8 +51,8 @@ pub(crate) enum McpConnectionAbsence {
     /// No connection is published.
     #[error("the tool server is not connected in this session")]
     NotConfigured,
-    /// A connection exists, but its address or authorization does not match.
-    #[error("the tool server's address or authorization changed since the task was accepted")]
+    /// The task's endpoint or protocol has no unique match.
+    #[error("the original tool server connection and task protocol could not be matched")]
     Reconfigured,
 }
 
@@ -74,14 +73,12 @@ impl McpClient {
         self: &Arc<Self>,
         session: SessionId,
         server: &McpServerName,
-        generation: McpTaskGeneration,
     ) -> McpStandingConnection {
         let mut standing = self.standing_connection(session, server);
         standing.recovery = Some(Arc::new(RecoveryTarget {
             client: Arc::downgrade(self),
             session,
             server: server.clone(),
-            generation,
         }));
         standing
     }
@@ -91,6 +88,7 @@ impl RecoveryTarget {
     fn resolve(
         &self,
         endpoint: &McpServerEndpoint,
+        generation: McpTaskGeneration,
     ) -> Result<Arc<McpServerConnection>, McpConnectionAbsence> {
         let client = self
             .client
@@ -105,9 +103,7 @@ impl RecoveryTarget {
             {
                 continue;
             }
-            if candidate.endpoint.as_ref() != Some(endpoint)
-                || candidate.task_generation != Some(self.generation)
-            {
+            if !candidate.matches_task_server(endpoint, generation) {
                 missing = McpConnectionAbsence::Reconfigured;
                 continue;
             }
@@ -116,6 +112,16 @@ impl RecoveryTarget {
             }
         }
         found.ok_or(missing)
+    }
+}
+
+impl McpServerConnection {
+    fn matches_task_server(
+        &self,
+        endpoint: &McpServerEndpoint,
+        generation: McpTaskGeneration,
+    ) -> bool {
+        self.endpoint.as_ref() == Some(endpoint) && self.task_generation == Some(generation)
     }
 }
 
@@ -178,18 +184,18 @@ impl McpStandingConnection {
         self.live.borrow().clone()
     }
 
-    /// The live connection, when it reaches `endpoint`. Fails with `NotConfigured` when none is
-    /// published and `Reconfigured` when the live one reaches another endpoint.
+    /// Resolve the original endpoint and protocol. Fails if missing, changed or ambiguous.
     pub(crate) fn live(
         &self,
         endpoint: &McpServerEndpoint,
+        generation: McpTaskGeneration,
     ) -> Result<Arc<McpServerConnection>, McpConnectionAbsence> {
         if let Some(recovery) = &self.recovery {
-            return recovery.resolve(endpoint);
+            return recovery.resolve(endpoint, generation);
         }
         let live = self.live.borrow();
         let connection = live.as_ref().ok_or(McpConnectionAbsence::NotConfigured)?;
-        if connection.endpoint.as_ref() != Some(endpoint) {
+        if !connection.matches_task_server(endpoint, generation) {
             return Err(McpConnectionAbsence::Reconfigured);
         }
         Ok(Arc::clone(connection))
@@ -204,6 +210,7 @@ impl McpStandingConnection {
         &self,
         after: Option<&Arc<McpServerConnection>>,
         endpoint: &McpServerEndpoint,
+        generation: McpTaskGeneration,
         show_absence: &impl Fn(Option<McpConnectionAbsence>),
     ) -> McpReplacement {
         let mut live = self.live.clone();
@@ -217,7 +224,7 @@ impl McpStandingConnection {
             // Mark this publication seen before inspecting the registry. Never take
             // the registry lock while holding a feed read guard.
             drop(live.borrow_and_update());
-            let absence = match self.live(endpoint) {
+            let absence = match self.live(endpoint, generation) {
                 Err(absence) => Some(absence),
                 Ok(connection) if after.is_some_and(|after| Arc::ptr_eq(&connection, after)) => {
                     None

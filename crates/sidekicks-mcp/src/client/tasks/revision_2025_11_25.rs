@@ -86,6 +86,7 @@ enum WaitingTaskCancel {
 pub(super) struct V1TaskReading {
     /// The task's status.
     pub(super) status: String,
+    status_message: Option<String>,
     /// How long the server keeps the task from its creation, in milliseconds; `None` when it
     /// keeps it without limit.
     pub(super) ttl_ms: Option<u64>,
@@ -106,28 +107,37 @@ pub(super) async fn call_task_tool(
     if let Some(arguments) = &call.arguments {
         params["arguments"] = Value::Object(arguments.clone());
     }
-    let acceptance = in_flight
+    let (acceptance, _progress) = in_flight
         .requests
         .within_tool_timeout(&in_flight.questions, async {
             in_flight
                 .requests
-                .send_raw("tools/call", Some(params), RequestWait::ToolCall)
+                .call_task_tool(params)
                 .await
                 .map_err(McpToolCallError::from)
         })
         .await?;
+    if acceptance.contains_key("resultType") || acceptance.contains_key("taskId") {
+        return Err(McpToolCallError::UnexpectedResult);
+    }
     let Some(mcp_task_id) = extract_mcp_task_id(&acceptance).map(str::to_owned) else {
         return Err(McpToolCallError::AcceptanceWithoutHandle);
     };
+    let message = acceptance
+        .get("task")
+        .and_then(|task| task.get("statusMessage"))
+        .and_then(Value::as_str);
     let watch = observe_mcp_task_acceptance(
         sink,
         connection,
         &call,
         McpTaskGeneration::V1,
         &mcp_task_id,
+        message,
         contact,
     )
     .await?;
+    drop(acceptance);
     Ok(follow_task(connection, &mcp_task_id, None, watch).await)
 }
 
@@ -175,6 +185,10 @@ pub(super) async fn read_task(
         })?;
     Ok(V1TaskReading {
         status: status.to_owned(),
+        status_message: reply
+            .get("statusMessage")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         ttl_ms: reply.get("ttl").and_then(Value::as_u64),
         poll_interval_ms: reply.get("pollInterval").and_then(Value::as_u64),
     })
@@ -182,7 +196,7 @@ pub(super) async fn read_task(
 
 /// Both a status read and a cancellation must identify the requested task.
 pub(super) fn matches_task(reply: &Map<String, Value>, mcp_task_id: &str) -> bool {
-    reply.get("taskId").is_some_and(|id| id == mcp_task_id)
+    !reply.contains_key("resultType") && reply.get("taskId").is_some_and(|id| id == mcp_task_id)
 }
 
 /// The end of task `mcp_task_id` from one `tasks/get`, as its follow reads a terminal status;
@@ -212,6 +226,9 @@ async fn poll_once(
         return Ok(PollStep::End(end));
     }
     let reading = read_task(connection, mcp_task_id).await?;
+    watch
+        .contact
+        .status_message(reading.status_message.as_deref());
     let answered = answered.counted_at(Instant::now());
     tracing::debug!(
         status = reading.status.as_str(),
