@@ -740,8 +740,9 @@ pub(super) async fn sort_losers(
                 SiblingState::Running(cancel.clone())
             }
             (WorkflowStepStatus::Pending | WorkflowStepStatus::WaitingMemory, Some(cancel)) => {
-                // A held loser of an earlier race is already canceled and is not run again.
-                live_step.is_park_canceled = is_parked && !cancel.is_cancelled();
+                // A second park keeps the first park's cancel until the driver reports.
+                live_step.is_park_canceled =
+                    is_parked && (live_step.is_park_canceled || !cancel.is_cancelled());
                 live_step.is_merge_canceled |= is_merge_win;
                 SiblingState::Held(cancel.clone())
             }
