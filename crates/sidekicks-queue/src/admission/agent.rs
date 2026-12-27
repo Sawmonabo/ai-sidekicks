@@ -764,7 +764,7 @@ impl AgentStart {
             output_schema: session.output_schema.clone(),
             step_bound,
         };
-        let delivery = prepare_delivery(&deps.provider_sessions, &mut params)?;
+        let delivery = prepare_delivery(self.grants(), &deps.provider_sessions, &mut params)?;
         for grant in self.grants() {
             grant.verify_live(
                 &deps.providers,

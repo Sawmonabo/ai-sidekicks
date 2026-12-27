@@ -17,7 +17,6 @@ use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedStat
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
-use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, ProviderReportedLevel,
 };
@@ -43,6 +42,7 @@ struct CodexSessionView {
     connection: Weak<CodexAppServerConnection>,
     service: Arc<CodexService>,
     proxy: Option<Weak<CodexProxy>>,
+    peer_tools: Option<PeerToolCheck>,
     tools: tokio::sync::watch::Sender<()>,
     thread_id: String,
     provider_account_id: ProviderAccountId,
@@ -145,6 +145,10 @@ impl CodexSessionView {
             agent_id: record.lead_agent_id,
             service: Arc::clone(&record.service),
             proxy: record.mcp_proxy().map(Arc::downgrade),
+            peer_tools: record
+                .daemon_tool_servers
+                .as_ref()
+                .and_then(|servers| servers.peer_tools()),
             tools: Default::default(),
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
@@ -391,17 +395,10 @@ impl CodexSessionViews {
     ) -> Option<PeerToolCheck> {
         let views = self.lock();
         let view = views.get(&session).filter(|view| view.agent_id == agent)?;
-        let proxy = view.proxy.clone()?;
+        let check = view.peer_tools.clone()?;
         let registration = view.tools.subscribe();
         Some(Arc::new(move |target| {
-            matches!(registration.has_changed(), Ok(false))
-                && proxy.upgrade().is_some_and(|proxy| match target {
-                    AgentToolTarget::Server(binding) => proxy.current_registration(binding),
-                    AgentToolTarget::Callback(name) => {
-                        proxy.is_live() && proxy.callback_names.contains(name)
-                    }
-                    AgentToolTarget::Page => false,
-                })
+            matches!(registration.has_changed(), Ok(false)) && check(target)
         }))
     }
 

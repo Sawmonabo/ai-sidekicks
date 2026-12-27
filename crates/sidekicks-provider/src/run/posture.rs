@@ -30,7 +30,7 @@ use tokio::sync::{SetOnce, SetOnceError};
 use tokio_util::sync::CancellationToken;
 
 use crate::callback_tools::host::CallbackToolApprovalBasis;
-use crate::driver::callback_tool::CallbackToolStanding;
+use crate::driver::callback_tool::{BridgeGrant, CallbackToolStanding};
 
 mod admission;
 
@@ -269,6 +269,7 @@ struct ResolvedPostures {
 pub struct RunDelivery {
     authority: Arc<ExecutionPostureService>,
     sent: Arc<OnceLock<ExecutionPosture>>,
+    grants: Arc<[BridgeGrant]>,
 }
 
 impl RunDelivery {
@@ -277,7 +278,22 @@ impl RunDelivery {
         Self {
             authority,
             sent: Arc::default(),
+            grants: Arc::default(),
         }
+    }
+
+    /// Keep every scoped grant for this one input through any process replacement.
+    pub fn with_grants(mut self, grants: impl IntoIterator<Item = BridgeGrant>) -> Self {
+        let mut grants = grants.into_iter().peekable();
+        if grants.peek().is_some() {
+            self.grants = self.grants.iter().cloned().chain(grants).collect();
+        }
+        self
+    }
+
+    /// The scoped approvals this input needs at its actual recipient.
+    pub fn grants(&self) -> &[BridgeGrant] {
+        &self.grants
     }
 
     /// Continues a live run only if this session still holds its grant.
@@ -313,6 +329,19 @@ impl RunDelivery {
     /// without moving the session or changing the saved choice. A stale or
     /// otherwise mismatched posture cannot authorize delivery.
     pub fn confirm(&self, run_id: RunId, actual: &ExecutionPosture) -> bool {
+        self.confirm_for(run_id, actual, |_| false)
+    }
+
+    /// Confirm a scoped input only on the recipient that will actually take it.
+    pub fn confirm_for(
+        &self,
+        run_id: RunId,
+        actual: &ExecutionPosture,
+        recipient: impl Fn(&BridgeGrant) -> bool,
+    ) -> bool {
+        if !self.grants.iter().all(recipient) {
+            return false;
+        }
         let mut postures = self.authority.postures();
         let Some(live) = postures.by_run.get_mut(&run_id) else {
             return false;

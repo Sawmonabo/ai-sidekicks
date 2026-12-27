@@ -182,32 +182,11 @@ impl AgentToolServer {
     // provider that marks what it loads up front, and only the up-front groups on the daemon's
     // own entry, the deferred ones on any other, for a provider that defers whole entries.
     fn listed_groups(&self, route: &AdmittedRoute) -> Vec<AgentToolGroup> {
-        let mut group = AgentToolGroup::session(self.session_tools, Some(route.descriptor));
-        let listing = &route.entry.bridge;
-        group.tools.retain(|tool| {
-            listing
-                .callbacks
-                .iter()
-                .any(|name| name == tool.description.name)
-        });
-        if listing.workflow.is_some() {
-            group.tools.push(super::bridge::ATTACHED_TOOL);
-        }
-        let groups = group.split_by_loading();
-        match route.descriptor.agent_tool_loading {
-            AgentToolLoading::MarkedOnListing { .. } => groups.into(),
-            AgentToolLoading::EntryPerLoading => {
-                let loading = if route.path.server_name == DAEMON_TOOL_SERVER_NAME {
-                    ToolGroupLoading::UpFront
-                } else {
-                    ToolGroupLoading::Deferred
-                };
-                groups
-                    .into_iter()
-                    .filter(|group| group.loading == loading)
-                    .collect()
-            }
-        }
+        AgentToolGroup::admitted(self.session_tools, route.descriptor, &route.entry.bridge)
+            .split_by_loading()
+            .into_iter()
+            .filter(|group| group.loading.server(route.descriptor) == route.path.server_name)
+            .collect()
     }
 
     // The client of a spawn's server the request whose `extensions` hold its HTTP parts presents.
@@ -342,10 +321,7 @@ impl AgentToolServer {
         {
             return None;
         }
-        if route.descriptor.agent_tool_loading == AgentToolLoading::EntryPerLoading
-            && (route.path.server_name == DAEMON_TOOL_SERVER_NAME)
-                != (group.loading(name) == ToolGroupLoading::UpFront)
-        {
+        if group.loading(name).server(route.descriptor) != route.path.server_name {
             return None;
         }
         let listing = &route.entry.bridge;

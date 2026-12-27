@@ -74,6 +74,8 @@ pub(crate) struct CodexTurnMessage {
 /// readings price.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexTurnInput {
+    /// A faster-model retry sends the same messages on a fresh thread.
+    pub(crate) grants: Vec<sidekicks_provider::driver::callback_tool::BridgeGrant>,
     /// The mode of a fresh queue opening. A continuation or adopted turn cannot prove it.
     pub(crate) opening_mode: Option<SessionMode>,
     /// The messages.

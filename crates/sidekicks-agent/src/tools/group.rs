@@ -15,7 +15,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::check_received;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCall};
+use sidekicks_provider::driver::agent_tools::{
+    AgentToolChanges, AgentToolLoading, AgentToolLongCall,
+};
 use sidekicks_provider::driver::callback_tool::{CallbackExecution, CallbackToolStanding};
 use sidekicks_provider::driver::native_helpers::{AGENT_LIST, BRIDGE_TOOLS};
 
@@ -62,6 +64,22 @@ pub enum ToolGroupLoading {
     UpFront,
     /// Held back until the model searches for them.
     Deferred,
+}
+
+impl ToolGroupLoading {
+    /// The entry on which this provider exposes this loading group.
+    pub(super) fn server(self, descriptor: &ProviderDescriptor) -> &'static str {
+        use sidekicks_provider::tool_server_name::{
+            DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
+        };
+        if descriptor.agent_tool_loading == AgentToolLoading::EntryPerLoading
+            && self == Self::Deferred
+        {
+            DAEMON_DEFERRED_TOOL_SERVER_NAME
+        } else {
+            DAEMON_TOOL_SERVER_NAME
+        }
+    }
 }
 
 /// Browser tools for one session. The loading policy belongs to each group in the list.
@@ -170,6 +188,25 @@ impl AgentToolGroup {
             tools,
             loading: ToolGroupLoading::UpFront,
         }
+    }
+
+    /// Tools the listener can list after provider, host and role selection.
+    pub(super) fn admitted(
+        offered: &[AgentTool],
+        descriptor: &ProviderDescriptor,
+        listing: &sidekicks_provider::driver::native_helpers::BridgeListing,
+    ) -> Self {
+        let mut group = Self::session(offered, Some(descriptor));
+        group.tools.retain(|tool| {
+            listing
+                .callbacks
+                .iter()
+                .any(|name| name == tool.description.name)
+        });
+        if listing.workflow.is_some() {
+            group.tools.push(super::bridge::ATTACHED_TOOL);
+        }
+        group
     }
 
     /// Splits the offered tools after all provider and session filters have run.

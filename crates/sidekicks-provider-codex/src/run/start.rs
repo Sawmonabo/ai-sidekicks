@@ -20,6 +20,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt, MessageTakenListener};
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
@@ -173,6 +174,23 @@ impl Drop for PendingStart<'_> {
     }
 }
 
+/// The exact grants returned with the reservation of a turn or steer.
+pub(crate) struct CodexInput<T> {
+    /// Provider input.
+    pub(crate) payload: T,
+    /// Scoped messages included in this input.
+    pub(crate) grants: Vec<BridgeGrant>,
+}
+
+impl<T> From<T> for CodexInput<T> {
+    fn from(payload: T) -> Self {
+        Self {
+            payload,
+            grants: Vec::new(),
+        }
+    }
+}
+
 impl CodexRunStart {
     /// Turn starts acting through `dependencies`.
     pub(crate) fn new(dependencies: CodexRunStartDependencies) -> Self {
@@ -188,9 +206,9 @@ impl CodexRunStart {
         &self,
         session_id: SessionId,
         items: Vec<QueueItemId>,
-    ) -> Result<(), CodexError> {
+    ) -> Result<Vec<BridgeGrant>, CodexError> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.dependencies
             .message_taken
@@ -276,7 +294,8 @@ impl CodexRunStart {
         let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
         // Before the run's route is recorded: the end of its own interrupted turn forgets it.
         wait_out_stopped_turns(&inbound, &deadline).await?;
-        self.reserve_input(session_id, vec![opening.message_id])
+        let grants = self
+            .reserve_input(session_id, vec![opening.message_id])
             .await?;
         let binding = CodexRunBinding {
             session_id,
@@ -302,6 +321,7 @@ impl CodexRunStart {
             peer_guard,
             agent_opening,
             delivery: params.delivery,
+            grants,
             run_id,
             binding_id: opening.binding_id.clone(),
             turn: CodexTurnKind::Message(turn),
@@ -325,11 +345,16 @@ impl CodexRunStart {
         inbound: &CodexSessionInboundSender,
         run_id: RunId,
         binding_id: RuntimeBindingId,
-        turn: CodexTurnRequest,
+        turn: impl Into<CodexInput<CodexTurnRequest>>,
         withdrawn: Option<CancellationToken>,
         deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
+        let CodexInput {
+            payload: turn,
+            grants,
+        } = turn.into();
         let begin = CodexTurnBegin {
+            grants,
             approval: None,
             peer_guard: None,
             agent_opening: None,
@@ -617,6 +642,7 @@ impl CodexRunStart {
                     deadline.remaining(),
                     run_id,
                     &withdrawn,
+                    send.bridge.as_deref(),
                 )
                 .await;
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)

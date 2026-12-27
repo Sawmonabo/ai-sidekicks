@@ -16,7 +16,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
     MessageDispatch, MessageGivenBackListener, MessageReceipt, MessageRefusedListener,
-    MessageTakenListener,
+    MessageTakenListener, PreparedMessage,
 };
 use sidekicks_provider::driver::run_control::{RunToolBoundary, SteerTurnEndedError};
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemReader};
@@ -80,9 +80,9 @@ impl QueueDelivery {
         &self,
         session_id: SessionId,
         item_id: QueueItemId,
-    ) -> Result<MessageDispatch, DriverError> {
+    ) -> Result<PreparedMessage, DriverError> {
         let stale = || DriverError::Internal("the message's hand has changed".into());
-        let number = {
+        let (number, grant) = {
             let state = self.lock_state();
             match state.hand_of(&item_id) {
                 Some(hand) => {
@@ -90,9 +90,12 @@ impl QueueDelivery {
                         return Err(stale());
                     }
                     if let Some(provider_id) = hand.provider_id {
-                        return Ok(MessageDispatch {
-                            item_id,
-                            provider_id,
+                        return Ok(PreparedMessage {
+                            dispatch: MessageDispatch {
+                                item_id,
+                                provider_id,
+                            },
+                            grant: hand.grant.clone(),
                         });
                     }
                     // A held priority write may have lost its answer while
@@ -103,9 +106,9 @@ impl QueueDelivery {
                         }
                         .into());
                     }
-                    Some(hand.hand_number)
+                    (Some(hand.hand_number), hand.grant.clone())
                 }
-                None => None,
+                None => (None, None),
             }
         };
         let previous = self
@@ -125,9 +128,12 @@ impl QueueDelivery {
             if number.is_some() {
                 return Err(stale());
             }
-            return Ok(MessageDispatch {
-                item_id,
-                provider_id: item_id,
+            return Ok(PreparedMessage {
+                dispatch: MessageDispatch {
+                    item_id,
+                    provider_id: item_id,
+                },
+                grant,
             });
         };
         let provider_id = if let Some(id) = previous.provider_id
@@ -157,9 +163,12 @@ impl QueueDelivery {
         {
             return Err(stale());
         }
-        Ok(MessageDispatch {
-            item_id,
-            provider_id,
+        Ok(PreparedMessage {
+            dispatch: MessageDispatch {
+                item_id,
+                provider_id,
+            },
+            grant,
         })
     }
 
@@ -211,10 +220,11 @@ impl QueueDelivery {
         &self,
         session_id: SessionId,
         items: Vec<QueueItemId>,
-    ) -> Result<(), DriverError> {
+    ) -> Result<Vec<sidekicks_provider::driver::callback_tool::BridgeGrant>, DriverError> {
         let Some(&opener) = items.first() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let mut grants = Vec::new();
         let stale = || DriverError::Internal("the message's hand has changed".into());
         let mut hands = Vec::new();
         {
@@ -228,6 +238,7 @@ impl QueueDelivery {
                     {
                         return Err(stale());
                     }
+                    grants.extend(hand.grant.clone());
                     hands.push((id, hand.hand_number));
                 }
             }
@@ -277,7 +288,7 @@ impl QueueDelivery {
                 return Err(stale());
             }
         }
-        Ok(())
+        Ok(grants)
     }
 
     /// Resolve the exact write at restart. Some ids come from a peer's inbox,
@@ -472,7 +483,7 @@ impl MessageTakenListener for QueueDelivery {
         &self,
         session_id: SessionId,
         item_id: QueueItemId,
-    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
+    ) -> BoxFuture<'_, Result<PreparedMessage, DriverError>> {
         Box::pin(self.prepare_dispatch(session_id, item_id))
     }
 
@@ -480,7 +491,10 @@ impl MessageTakenListener for QueueDelivery {
         &self,
         session_id: SessionId,
         items: Vec<QueueItemId>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<
+        '_,
+        Result<Vec<sidekicks_provider::driver::callback_tool::BridgeGrant>, DriverError>,
+    > {
         Box::pin(self.reserve_input(session_id, items))
     }
 

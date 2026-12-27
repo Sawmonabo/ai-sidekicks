@@ -13,11 +13,13 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::agent_tools::{
-    AgentToolInstructions, SHELL_ANSWER_CHARACTERS, SHELL_READ, SHELL_RUN, SHELL_WAIT,
+    AgentToolInstructions, AgentToolTarget, SHELL_ANSWER_CHARACTERS, SHELL_READ, SHELL_RUN,
+    SHELL_WAIT,
 };
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
-use sidekicks_provider::driver::native_helpers::BridgeListing;
+use sidekicks_provider::driver::native_helpers::{BridgeListing, PeerToolCheck};
 use sidekicks_provider::port::tool_server_route::{
     FrontedConnection, FrontedServer, FrontedToolServer, OpenedToolServerRoute,
     ToolServerConversation, ToolServerOpening, ToolServerOwner, ToolServerRoute, ToolServerSpawn,
@@ -105,7 +107,41 @@ pub(crate) struct CodexToolHost<'a> {
     pub(crate) hooks: &'a Arc<CodexHookTools>,
 }
 
+impl crate::session::state::CodexSessionRecord {
+    /// Keep only this final thread's admitted listener and tool policy.
+    pub(crate) fn bridge_recipient(&self) -> impl Fn(&BridgeGrant) -> bool + Send + Sync + use<> {
+        BridgeGrant::recipient(
+            self.lead_agent_id,
+            &DESCRIPTOR,
+            self.thread_settings.agent_settings.as_ref(),
+            self.daemon_tool_servers
+                .as_ref()
+                .and_then(CodexDaemonToolServers::peer_tools),
+        )
+    }
+}
+
 impl CodexDaemonToolServers {
+    /// The unfiltered callback catalog is only for name collisions. Check the
+    /// accepted entry instead, including its provider switch and host admission.
+    pub(crate) fn peer_tools(&self) -> Option<PeerToolCheck> {
+        if !self.accepted {
+            return None;
+        }
+        let proxy = Arc::downgrade(&self.callback_tools.proxy);
+        let callback = self.route.callback.clone();
+        Some(Arc::new(move |target| match target {
+            AgentToolTarget::Server(binding) => proxy.upgrade().is_some_and(|proxy| {
+                proxy.is_server_name(binding.server_name().as_str())
+                    && proxy.current_registration(binding)
+            }),
+            AgentToolTarget::Callback(name) => callback
+                .as_ref()
+                .is_some_and(|callback| callback(&DESCRIPTOR, name)),
+            AgentToolTarget::Page => false,
+        }))
+    }
+
     /// Prepare the entries of this agent's conversation. A held thread keeps the
     /// same nonce and forwarded port until the checked registration takes over.
     /// Returns none without a listener and fails when its host or route is unavailable.

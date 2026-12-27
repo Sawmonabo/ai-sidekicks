@@ -8,12 +8,12 @@ use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, Mcp
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolTarget};
-use sidekicks_provider::driver::callback_tool::{BridgeScope, CallbackToolStanding};
+use sidekicks_provider::driver::callback_tool::{BridgeGrant, BridgeScope, CallbackToolStanding};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerReading, McpToolAnnotations, McpToolOverrides,
 };
 use sidekicks_provider::driver::native_helpers::{
-    AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, BRIDGE_TOOLS,
+    AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, BRIDGE_TOOLS, PeerToolCheck,
 };
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
@@ -471,9 +471,41 @@ impl LiveClaudeSession {
         })
     }
 
+    /// Scope approval belongs to the live process taking the message.
+    pub(crate) fn bridge_recipient(
+        self: &Arc<Self>,
+    ) -> impl Fn(&BridgeGrant) -> bool + Send + Sync + use<> {
+        BridgeGrant::recipient(
+            self.agent_id,
+            &crate::DESCRIPTOR,
+            self.spawn_bound_legs.agent_settings.as_ref(),
+            self.peer_tools(),
+        )
+    }
+
+    /// Bind external declarations to their lifetimes and callbacks to this spawn.
+    pub(crate) fn peer_tools(self: &Arc<Self>) -> Option<PeerToolCheck> {
+        let payer = self.account.watch_admission()?;
+        let tools = crate::tools::BridgeTools::for_call(&self.spawn_bound_legs, None);
+        let current =
+            self.bridge_server_check(&lock(&self.mcp_server_readings), tools.needs_unique_name());
+        let live = Arc::downgrade(self);
+        Some(Arc::new(move |target| {
+            matches!(payer.has_changed(), Ok(false))
+                && match target {
+                    AgentToolTarget::Server(binding) => current(binding),
+                    AgentToolTarget::Callback(name) => live.upgrade().is_some_and(|live| {
+                        crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None)
+                            .allows_callback(name)
+                    }),
+                    AgentToolTarget::Page => false,
+                }
+        }))
+    }
+
     /// A native selector must identify the same declaration on both sides of a message.
     /// Distinct names that fold to one selector cannot establish that identity.
-    pub(crate) fn bridge_server_check(
+    fn bridge_server_check(
         self: &Arc<Self>,
         readings: &ClaudeMcpServerReadings,
         portable: bool,

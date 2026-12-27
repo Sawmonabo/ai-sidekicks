@@ -1,11 +1,15 @@
 //! Opening the daemon's own turns after any process relaunch.
 use std::error::Error;
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::ports::PreparedMessage;
 use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
 use sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff;
 
@@ -16,6 +20,8 @@ use super::{
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::permissions::hold_claude_permission_sends;
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::user_message::ClaudeUserFrame;
 
 impl ClaudeDaemonTurnOpening {
     /// Keep admission and binding on the same process requirement, including after waits.
@@ -31,6 +37,46 @@ impl ClaudeDaemonTurnOpening {
 }
 
 impl ClaudeRunStart {
+    /// Reserve a physical message id before the process can see this write.
+    pub(crate) async fn prepare_message(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<PreparedMessage, DriverError> {
+        self.restarts
+            .ports
+            .message_taken
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .prepare_message(session_id, item_id)
+            .await
+    }
+
+    /// Only a scoped queue hand needs an additional check before its first byte.
+    pub(crate) fn guard_bridge(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        frame: &mut ClaudeUserFrame,
+        grants: &[BridgeGrant],
+    ) {
+        if grants.is_empty() {
+            return;
+        }
+        let recipient = live.bridge_recipient();
+        let grants = grants.to_vec();
+        let start = self.clone();
+        let process = Arc::downgrade(live);
+        frame.require_current(move |accepted| {
+            if accepted == 0
+                && (!process.upgrade().is_some_and(|live| start.is_live(&live))
+                    || !grants.iter().all(&recipient))
+            {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+    }
+
     // Only turns the daemon initiates can open a process. A narration also requires
     // the existing process. A turn Claude Code started runs inline on the provider task.
     pub(super) async fn start_turn(
@@ -57,6 +103,7 @@ impl ClaudeRunStart {
             run_id,
             binding_id: binding.binding_id,
         };
+        let delivery;
         let mut source = OpeningSource::Daemon(&binding.delivery, None);
         let (text, message_id, attachment_blocks) = match opening {
             opening
@@ -143,7 +190,14 @@ impl ClaudeRunStart {
                 text,
                 message_id,
                 attachment_blocks,
-            } => (text, message_id, attachment_blocks),
+                grant,
+            } => {
+                if let Some(grant) = grant {
+                    delivery = binding.delivery.clone().with_grants([grant]);
+                    source = OpeningSource::Daemon(&delivery, None);
+                }
+                (text, message_id, attachment_blocks)
+            }
             ClaudeDaemonTurnOpening::Command {
                 name,
                 text,

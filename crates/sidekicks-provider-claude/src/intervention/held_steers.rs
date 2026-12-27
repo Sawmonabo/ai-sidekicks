@@ -23,6 +23,8 @@ pub(crate) struct ClaudeSteer {
     pub(crate) run_id: RunId,
     /// The hand accepted by the driver, including the id reserved for its user frame.
     pub(crate) dispatch: MessageDispatch,
+    /// The actual process must still accept this message's scope after any wait.
+    pub(crate) grant: Option<sidekicks_provider::driver::callback_tool::BridgeGrant>,
     /// The words.
     pub(crate) content: String,
     /// The blocks of its files, in staging order.

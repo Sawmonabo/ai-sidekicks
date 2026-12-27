@@ -3,8 +3,7 @@
 //! turn, keeps any settings Codex took even on refusal and releases the conversation
 //! after interrupting a turn whose outcome is unknown.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -14,12 +13,12 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionReviewTarget};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::session_control::{
     ProviderSessionHandle, RequestedEffort, SelectedModel, permission_level_not_offered,
 };
 use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
-use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +47,9 @@ use crate::thread::settings::{CodexTurnStartParams, compose_codex_relay_environm
 use crate::thread::view::read_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
+
+mod adoptions;
+pub(crate) use adoptions::{CodexBindingAdoption, CodexBindingAdoptions};
 
 /// One run's turn to start: the person's messages with their skills and files, in send order, and
 /// what the turn carries.
@@ -104,6 +106,8 @@ pub(crate) struct CodexTurnBegin {
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
     pub(crate) delivery: Option<RunDelivery>,
+    /// Queue hands in this input, including a batch on an existing run.
+    pub(crate) grants: Vec<BridgeGrant>,
     /// The run.
     pub(crate) run_id: RunId,
     /// The request that opens the turn.
@@ -131,6 +135,8 @@ pub(crate) enum CodexTurnBeginAnswer {
 
 /// A turn's start the record took, to send off the task.
 pub(crate) struct CodexTurnSend {
+    /// Recheck this exact recipient while waiting for the socket writer.
+    pub(crate) bridge: Option<Box<dyn Fn() -> Result<(), CodexError> + Send + Sync>>,
     /// Correlates only this opening's prompt hook with this send.
     pub(crate) notes: super::CodexOpeningNotes,
     /// A held fallback must open a new turn, never reuse a named or active one.
@@ -183,21 +189,6 @@ pub(crate) trait CodexSessionDisposal: Send + Sync {
     /// Lets `session_id`'s record go, off the caller's task, and tells the queue its process is
     /// gone.
     fn dispose(&self, session_id: SessionId);
-}
-
-/// Each session's latest binding adoption, so a failed start undoes only an adoption no later
-/// start made since, even one adopting the same binding.
-#[derive(Default)]
-pub(crate) struct CodexBindingAdoptions {
-    latest_by_session: Mutex<HashMap<SessionId, u64>>,
-}
-
-/// One start's adoption of its run's binding as the session's: the binding the session had, and
-/// the adoption's place among the session's.
-pub(crate) struct CodexBindingAdoption {
-    binding_id: RuntimeBindingId,
-    previous_binding_id: Option<RuntimeBindingId>,
-    generation: u64,
 }
 
 /// What a turn's start acts through on the record.
@@ -350,10 +341,12 @@ pub(crate) async fn begin_codex_turn_start(
     {
         return CodexTurnBeginAnswer::Refused(error);
     }
+    let delivery = delivery.with_grants(begin.grants);
     let mut review_speed = None;
     let run_turn = match begin.turn {
         CodexTurnKind::Message(turn) => match compose_run_turn(record, &connection, turn).await {
             Ok((params, mut accepted)) => {
+                accepted.input.grants = delivery.grants().to_vec();
                 if opens_turn && params.client_user_message_id.is_some() {
                     accepted.input.opening_mode = Some(record.session_mode);
                 }
@@ -402,7 +395,10 @@ pub(crate) async fn begin_codex_turn_start(
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
     }
-    if !delivery.confirm(begin.run_id, &record.running_posture()) {
+    let recipient = (!delivery.grants().is_empty()).then(|| record.bridge_recipient());
+    if !delivery.confirm_for(begin.run_id, &record.running_posture(), |grant| {
+        recipient.as_ref().is_some_and(|check| check(grant))
+    }) {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
             run_id: begin.run_id,
@@ -441,7 +437,17 @@ pub(crate) async fn begin_codex_turn_start(
         turns.extend(record.active_turns.iter().map(|(id, _)| id.clone()));
         turns
     });
+    let run_id = begin.run_id;
     CodexTurnBeginAnswer::Ready(Box::new(CodexTurnSend {
+        bridge: recipient.map(|check| {
+            Box::new(move || {
+                if delivery.grants().iter().all(&check) {
+                    Ok(())
+                } else {
+                    Err(CodexError::TurnWithdrawn { run_id })
+                }
+            }) as _
+        }),
         notes,
         excluded_turns,
         connection,
@@ -627,6 +633,7 @@ pub(crate) async fn compose_run_turn(
         CodexAcceptedRunTurn {
             speed,
             input: CodexTurnInput {
+                grants: Vec::new(),
                 // An unanswered continuation may later adopt a turn Codex started itself.
                 opening_mode: None,
                 messages: turn.messages,
@@ -818,56 +825,6 @@ impl CodexTurnStartOutcome {
             ) => Self::NotStarted(error),
             Err(error) => Self::Unclear(error),
         }
-    }
-}
-
-impl CodexBindingAdoption {
-    /// Whether the session had no binding before this adoption, so its first run records the
-    /// conversations it left.
-    pub(crate) fn is_first_binding(&self) -> bool {
-        self.previous_binding_id.is_none()
-    }
-}
-
-impl CodexBindingAdoptions {
-    /// Makes `binding_id` the binding of `record`'s session.
-    pub(crate) fn adopt(
-        &self,
-        record: &mut CodexSessionRecord,
-        binding_id: RuntimeBindingId,
-    ) -> CodexBindingAdoption {
-        let generation = {
-            let mut latest = self.lock();
-            let generation = latest
-                .get(&record.session_id)
-                .map_or(1, |latest| latest + 1);
-            latest.insert(record.session_id, generation);
-            generation
-        };
-        let previous_binding_id = record.binding_id.replace(binding_id.clone());
-        CodexBindingAdoption {
-            binding_id,
-            previous_binding_id,
-            generation,
-        }
-    }
-
-    /// Restores the binding `adoption` replaced, while it is still the session's latest adoption
-    /// and the session still holds its binding.
-    pub(crate) fn undo(&self, record: &mut CodexSessionRecord, adoption: CodexBindingAdoption) {
-        let is_latest = self.lock().get(&record.session_id) == Some(&adoption.generation);
-        if is_latest && record.binding_id.as_ref() == Some(&adoption.binding_id) {
-            record.binding_id = adoption.previous_binding_id;
-        }
-    }
-
-    /// Forgets a closed session's adoptions.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
-        self.lock().remove(&session_id);
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, u64>> {
-        lock(&self.latest_by_session)
     }
 }
 

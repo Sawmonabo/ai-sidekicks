@@ -45,7 +45,7 @@ use crate::run::control::record::{CodexContinuePlace, CodexRunControlCall};
 use crate::run::faster_model_retry::CodexFasterModelRetries;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::start::record::CodexTurnRequest;
-use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
+use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexInput, CodexRunStart};
 use crate::run::steer::steer_codex_run;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
@@ -458,7 +458,8 @@ impl CodexRunControl {
             );
             client_message_ids.push(message.id.to_string());
         }
-        self.dependencies
+        let grants = self
+            .dependencies
             .run_start
             .reserve_input(
                 session_id,
@@ -482,7 +483,10 @@ impl CodexRunControl {
                 inbound,
                 run_id,
                 binding.binding_id,
-                turn,
+                CodexInput {
+                    payload: turn,
+                    grants,
+                },
                 None,
                 &CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT),
             )
@@ -520,7 +524,7 @@ impl CodexRunControl {
         &self,
         session_id: SessionId,
         message: WaitingMessage,
-    ) -> BoxFuture<'static, Result<Vec<UserInput>, DriverError>> {
+    ) -> BoxFuture<'static, Result<CodexInput<Vec<UserInput>>, DriverError>> {
         let attachments = Arc::clone(&self.dependencies.attachments);
         let start = Arc::clone(&self.dependencies.run_start);
         async move {
@@ -537,8 +541,11 @@ impl CodexRunControl {
                 port: "attachments",
                 cause,
             })?;
-            start.reserve_input(session_id, vec![id]).await?;
-            Ok(compose_codex_message_input(&[message]))
+            let grants = start.reserve_input(session_id, vec![id]).await?;
+            Ok(CodexInput {
+                payload: compose_codex_message_input(&[message]),
+                grants,
+            })
         }
         .boxed()
     }

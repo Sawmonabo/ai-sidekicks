@@ -20,6 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::message_handing::{
     HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
@@ -35,6 +36,7 @@ use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::{CodexPromptHookRun, CodexTurnEnding};
 use crate::input_limit::message_too_large_refusal;
 use crate::intervention::CodexSteerAcknowledgment;
+use crate::run::start::CodexInput;
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::establishment::continuation::receipt;
@@ -64,6 +66,7 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
 
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
+    recipient: Box<dyn Fn(&BridgeGrant) -> bool + Send + Sync>,
     /// Recheck the held answer's original payer after the preceding send.
     pub(crate) held: Option<Arc<CodexAnswerTarget>>,
     connection: Arc<CodexAppServerConnection>,
@@ -196,6 +199,7 @@ pub(crate) fn register_codex_steer_on_turn(
     .boxed();
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
+        recipient: Box::new(record.bridge_recipient()),
         held: None,
         connection,
         run_id,
@@ -218,13 +222,13 @@ pub(crate) fn register_codex_steer_on_turn(
 /// turn, an interrupt is stopping it, its session's task ended or Codex refused it for its turn,
 /// with `session.message.tooLarge` when its text passes Codex's input limit, and as `input` and the
 /// request fail.
-pub(crate) async fn steer_codex_run(
+pub(crate) async fn steer_codex_run<Input: Into<CodexInput<Vec<UserInput>>>>(
     inbound: &CodexSessionInboundSender,
     run_id: RunId,
     target: Option<crate::intervention::CodexSteerTarget>,
     message_id: QueueItemId,
     content: CodexSteerContent,
-    input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
+    input: impl Future<Output = Result<Input, DriverError>>,
 ) -> Result<CodexSteerAcknowledgment, DriverError> {
     let mut send = begin_steer(inbound, run_id, target, message_id, content).await?;
     let echo = send.echo_receipt.take();
@@ -335,15 +339,15 @@ pub(crate) async fn steer_notes(
 /// targeted and the turn Codex acknowledged. Fails with `SteerTurnEnded` when Codex refused it for
 /// its turn, with `session.message.tooLarge` when its text passes Codex's input limit, and as
 /// `input` and the request fail.
-pub(crate) async fn send_registered_codex_steer(
+pub(crate) async fn send_registered_codex_steer<Input: Into<CodexInput<Vec<UserInput>>>>(
     inbound: &CodexSessionInboundSender,
     send: CodexSteerSend,
-    input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
+    input: impl Future<Output = Result<Input, DriverError>>,
 ) -> Result<CodexSteerAcknowledgment, DriverError> {
     let (run_id, turn_id, message_id) = (send.run_id, send.turn_id.clone(), send.message_id);
     // A steer whose input failed is dropped unsent, which lets the next one go.
     let (error, is_untaken) = match input.await {
-        Ok(input) => match send_codex_steer(inbound, send, input).await {
+        Ok(input) => match send_codex_steer(inbound, send, input.into()).await {
             Ok(acknowledged) => return Ok(acknowledged),
             // One whose answer never came may have been taken, its prompt hook run, so it keeps
             // its place among the turn's steers.
@@ -531,9 +535,9 @@ impl CodexSteerSend {
 async fn send_codex_steer(
     inbound: &CodexSessionInboundSender,
     send: CodexSteerSend,
-    input: Vec<UserInput>,
+    input: CodexInput<Vec<UserInput>>,
 ) -> Result<CodexSteerAcknowledgment, CodexError> {
-    let params = send.params(input);
+    let params = send.params(input.payload);
     if let Some(previous) = send.previous {
         previous.await;
     }
@@ -575,7 +579,22 @@ async fn send_codex_steer(
             acknowledged_turn_id: Some(turn),
         });
     }
-    let reply = send.connection.request(TURN_STEER_METHOD, &params).await;
+    let verify = || {
+        if input.grants.iter().all(&send.recipient) {
+            Ok(())
+        } else {
+            Err(CodexError::TurnWithdrawn {
+                run_id: send.run_id,
+            })
+        }
+    };
+    let reply = if input.grants.is_empty() {
+        send.connection.request(TURN_STEER_METHOD, &params).await
+    } else {
+        crate::transport::connection::CodexRequests::checked(&send.connection, &verify)
+            .request(TURN_STEER_METHOD, &params)
+            .await
+    };
     let acknowledged = reply.as_deref().ok().and_then(read_steered_turn_id);
     drop(send.answered);
     drop(reply?);

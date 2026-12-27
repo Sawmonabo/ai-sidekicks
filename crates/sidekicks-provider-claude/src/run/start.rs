@@ -87,6 +87,8 @@ pub(crate) enum ClaudeDaemonTurnOpening {
         text: OutboundText,
         /// The message's id.
         message_id: String,
+        /// A queued steer that must open its own turn keeps its approval.
+        grant: Option<sidekicks_provider::driver::callback_tool::BridgeGrant>,
         /// The blocks of its files, in staging order.
         attachment_blocks: Vec<ClaudeUserContentBlock>,
     },
@@ -194,21 +196,6 @@ pub(crate) struct ClaudeRunStart {
 }
 
 impl ClaudeRunStart {
-    /// Reserve a physical message id before the process can see this write.
-    pub(crate) async fn prepare_message(
-        &self,
-        session_id: SessionId,
-        item_id: QueueItemId,
-    ) -> Result<MessageDispatch, DriverError> {
-        self.restarts
-            .ports
-            .message_taken
-            .require_port()
-            .map_err(|error| DriverError::Internal(Box::new(error)))?
-            .prepare_message(session_id, item_id)
-            .await
-    }
-
     /// Wakes the session where the idle sleep stopped it, answering once its process is up; a
     /// session awake goes on at once. Fails as the wake fails, the session left asleep.
     pub(crate) async fn wake_if_asleep(&self, session_id: SessionId) -> Result<(), DriverError> {
@@ -294,7 +281,10 @@ impl ClaudeRunStart {
             ClaudeCommandCheck::read(&text.text, false).check_opening(&live)?;
         }
         let live = self.prepare_opening_model(live, params).await?;
-        let dispatch = self.prepare_message(session_id, opening.message_id).await?;
+        let dispatch = self
+            .prepare_message(session_id, opening.message_id)
+            .await?
+            .dispatch;
         self.open_turn(
             &live,
             ClaudeBoundRun {
@@ -599,7 +589,9 @@ impl ClaudeRunStart {
             }
         }
         if (matches!(authority, ClaudeTurnAuthority::Live) && !self.accepts_frame(live))
-            || delivery.is_some_and(|delivery| !delivery.confirm(run_id, &posture))
+            || delivery.is_some_and(|delivery| {
+                !delivery.confirm_for(run_id, &posture, |grant| live.bridge_recipient()(grant))
+            })
         {
             return Err(claude_session_unavailable(
                 ClaudeSessionUnavailableReason::ExecutionPostureMismatch,
@@ -719,6 +711,7 @@ impl ClaudeRunStart {
         }
         let mut frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
         let delivery = delivery.cloned();
+        let frame_delivery = delivery.clone();
         let target = match source {
             OpeningSource::Narration(target, _) => Some(target),
             _ => None,
@@ -734,7 +727,7 @@ impl ClaudeRunStart {
                     && admission
                         .as_ref()
                         .is_some_and(|(_, payer)| payer.strong_count() > 0)
-                    && delivery
+                    && frame_delivery
                         .as_ref()
                         .is_none_or(|d| d.current(run_id) == d.sent())
                     && start
@@ -747,6 +740,9 @@ impl ClaudeRunStart {
             },
             |_| {},
         ));
+        if let Some(delivery) = delivery {
+            self.guard_bridge(live, &mut frame, delivery.grants());
+        }
         live.guard_writer(&mut frame);
         if let Some(stream) = &stream {
             stream.guard_turn_speed(&mut frame);

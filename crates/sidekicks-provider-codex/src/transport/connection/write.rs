@@ -37,7 +37,11 @@ type HoldPayer<'a> = &'a (dyn Fn() -> Result<CodexTurnLease, CodexError> + Sync)
 /// Check withdrawal and the selected directories until the socket queues the request.
 #[derive(Clone, Copy)]
 pub(super) enum Dispatch<'a> {
-    Run(RunId, &'a CancellationToken),
+    Run(
+        RunId,
+        &'a CancellationToken,
+        Option<&'a (dyn Fn() -> Result<(), CodexError> + Send + Sync)>,
+    ),
     Guarded {
         guards: &'a [&'a CancellationToken],
         selection: Option<Selection<'a>>,
@@ -48,7 +52,7 @@ pub(super) enum Dispatch<'a> {
 /// Keep the original selection through any wait on the writer or socket.
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
-    Command(&'a (dyn Fn() -> Result<(), CodexError> + Sync)),
+    Check(&'a (dyn Fn() -> Result<(), CodexError> + Sync)),
     Folders(&'a LaunchFolders),
     Plugins(
         &'a CodexService,
@@ -106,7 +110,7 @@ impl Selection<'_> {
                 service.check_login_settings()?;
                 return service.check_personal_connection(connection);
             }
-            Self::Command(verify) => return verify(),
+            Self::Check(verify) => return verify(),
             Self::Folders(folders) => (Some(folders), None),
             Self::Pass { folders, hook, .. } => (folders, hook),
             Self::Home(held) => return held.verify().await,
@@ -163,8 +167,8 @@ impl<'a> From<&'a Arc<CodexAppServerConnection>> for CodexRequests<'a> {
 }
 
 impl<'a> CodexRequests<'a> {
-    /// Recheck the command attempt until its terminate request enters the socket queue.
-    pub(crate) fn for_command(
+    /// Keep a synchronous authorization check through each socket queue attempt.
+    pub(crate) fn checked(
         connection: &'a CodexAppServerConnection,
         verify: &'a (dyn Fn() -> Result<(), CodexError> + Sync),
     ) -> Self {
@@ -172,7 +176,7 @@ impl<'a> CodexRequests<'a> {
             connection,
             dispatch: Some(Dispatch::Guarded {
                 guards: &[],
-                selection: Some(Selection::Command(verify)),
+                selection: Some(Selection::Check(verify)),
                 on_queued: None,
             }),
         }
@@ -405,6 +409,7 @@ impl ConnectionShared {
         };
         let selection = match (dispatch, outgoing) {
             (Some(Dispatch::Guarded { selection, .. }), _) => selection,
+            (Some(Dispatch::Run(_, _, Some(check))), _) => Some(Selection::Check(check)),
             (_, Outgoing::Automatic(_, folders)) => folders.map(Selection::Folders),
             _ => None,
         };
@@ -423,7 +428,7 @@ impl ConnectionShared {
         tokio::pin!(queue_timeout);
         let abandoned = async {
             match dispatch {
-                Some(Dispatch::Run(run_id, stop)) => {
+                Some(Dispatch::Run(run_id, stop, _)) => {
                     stop.cancelled().await;
                     CodexError::TurnWithdrawn { run_id }
                 }

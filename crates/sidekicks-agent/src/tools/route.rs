@@ -35,6 +35,8 @@ pub struct AgentToolServerRoute {
     key: Arc<ToolServerSecretKey>,
     /// The bytes of the largest input schema the offered session tools list, plus the margin.
     schema_bound_bytes: usize,
+    /// The same offered catalog the listener uses for this route.
+    offered: Arc<[AgentTool]>,
     /// The registered session tools on the up-front entry, excluding shell and bridge tools.
     session_names: Vec<&'static str>,
 }
@@ -81,6 +83,7 @@ impl AgentToolServerRoute {
             port,
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
+            offered: session_tools.into(),
             session_names,
         }
     }
@@ -194,6 +197,9 @@ impl ToolServerRoute for AgentToolServerRoute {
             self.entries
                 .stage(spawn, servers, owner, Arc::clone(&key), opening)?;
         let browser = guard.browser();
+        let callbacks = guard
+            .registration()
+            .callbacks(Arc::clone(&self.offered), self.entries.browser.clone());
         let registration = self.registration(&guard, key);
         let mut opened = OpenedToolServerRoute::new(conversation, entries, Box::new(guard));
         opened.session_instructions = session_tools.then_some(session::rules::SHARED_RULES);
@@ -206,6 +212,7 @@ impl ToolServerRoute for AgentToolServerRoute {
             opened.adopted = Some(prior);
         }
         opened.activate = Some(activate);
+        opened.callback = Some(callbacks);
         opened.browser = browser;
         opened.registration = registration;
         Some(opened)

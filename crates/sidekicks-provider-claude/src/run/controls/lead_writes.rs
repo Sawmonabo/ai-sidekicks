@@ -224,6 +224,7 @@ impl ClaudeRunControls {
                 }
             } else {
                 ClaudeDaemonTurnOpening::Text {
+                    grant: None,
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                     attachment_blocks: Vec::new(),

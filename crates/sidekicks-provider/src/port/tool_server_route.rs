@@ -180,6 +180,10 @@ pub enum ToolServerOpening<'a> {
     Rejoin(&'a OpenedToolServerRoute),
 }
 
+/// Recheck a callback on the listener and loading group the provider actually uses.
+pub type CallbackCheck =
+    Arc<dyn Fn(&crate::driver::ProviderDescriptor, &str) -> bool + Send + Sync>;
+
 /// The entries one spawn opened, admitted until this is dropped.
 pub struct OpenedToolServerRoute {
     /// The opaque listener nonce issued to this conversation.
@@ -189,6 +193,8 @@ pub struct OpenedToolServerRoute {
     /// Publish a staged handoff only after the provider accepts it.
     pub activate: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
     accepted: bool,
+    /// Only callbacks admitted on a current server of this spawn.
+    pub callback: Option<CallbackCheck>,
     /// This conversation's browser setting, advanced only between turns.
     pub browser: Option<Arc<BrowserToolSwitch>>,
     /// Guidance for this spawn's admitted session callbacks. A driver that supplies it on
@@ -233,6 +239,7 @@ impl OpenedToolServerRoute {
             adopted: None,
             activate: None,
             accepted: true,
+            callback: None,
             browser: None,
             session_instructions: None,
             registration: None,

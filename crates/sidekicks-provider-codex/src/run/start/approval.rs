@@ -51,6 +51,7 @@ impl CodexRunStart {
         };
         let inbound = target.conversation.inbound.clone();
         let begin = CodexTurnBegin {
+            grants: Vec::new(),
             peer_guard: None,
             approval: Some(target),
             agent_opening: None,

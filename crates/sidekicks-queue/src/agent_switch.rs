@@ -210,13 +210,16 @@ struct OpeningGateway {
 
 /// Resolve after opening the destination. A retry after an unanswered send must
 /// also use the current posture. Refuse a stopped session or a run that ended.
-pub(crate) fn prepare_delivery(
+pub(crate) fn prepare_delivery<'a>(
+    grants: impl IntoIterator<Item = &'a BridgeGrant>,
     sessions: &ProviderSessions,
     params: &mut StartRunParams,
 ) -> Result<RunDelivery, ProviderSessionError> {
     let session_id = params.opening.session_id;
     sessions.refuse_stopping(session_id)?;
-    let posture = sessions.posture_for_delivery(session_id, params.run_id)?;
+    let posture = sessions
+        .posture_for_delivery(session_id, params.run_id)?
+        .with_grants(grants.into_iter().cloned());
     params.delivery = Some(posture.clone());
     Ok(posture)
 }
@@ -252,7 +255,7 @@ impl OpeningGateway {
             }
         }
         let mut params = lock(&self.params);
-        prepare_delivery(&self.sessions, &mut params)?;
+        prepare_delivery(self.grant.as_deref(), &self.sessions, &mut params)?;
         Ok(params.clone())
     }
 

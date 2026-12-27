@@ -22,13 +22,14 @@ impl CodexAppServerConnection {
         timeout: Duration,
         run_id: RunId,
         withdrawn: &CancellationToken,
+        verify: Option<&(dyn Fn() -> Result<(), CodexError> + Send + Sync)>,
     ) -> Result<Box<RawValue>, CodexError> {
         self.request_hooked(
             method,
             params,
             timeout,
             None,
-            Some(Dispatch::Run(run_id, withdrawn)),
+            Some(Dispatch::Run(run_id, withdrawn, verify)),
         )
         .await
     }

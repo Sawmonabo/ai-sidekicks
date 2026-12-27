@@ -2,6 +2,7 @@
 //! line intake that record what reaches them, files whose read takes a set time, the bindings of
 //! daemon turns, a binding store that takes every write and a machine with no repositories.
 
+use sidekicks_provider::driver::ports::PreparedMessage;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -289,10 +290,13 @@ impl MessageTakenListener for RecordingPorts {
         &self,
         _session_id: SessionId,
         item_id: QueueItemId,
-    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
-        Box::pin(std::future::ready(Ok(MessageDispatch {
-            item_id,
-            provider_id: item_id,
+    ) -> BoxFuture<'_, Result<PreparedMessage, DriverError>> {
+        Box::pin(std::future::ready(Ok(PreparedMessage {
+            dispatch: MessageDispatch {
+                item_id,
+                provider_id: item_id,
+            },
+            grant: None,
         })))
     }
 
@@ -300,8 +304,11 @@ impl MessageTakenListener for RecordingPorts {
         &self,
         _session_id: SessionId,
         _items: Vec<QueueItemId>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        Box::pin(std::future::ready(Ok(())))
+    ) -> BoxFuture<
+        '_,
+        Result<Vec<sidekicks_provider::driver::callback_tool::BridgeGrant>, DriverError>,
+    > {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     fn written_messages(

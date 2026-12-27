@@ -436,9 +436,11 @@ async fn a_message_sent_while_the_run_waits_on_the_person_goes_as_its_next_turn(
         .prepare_message(session_id, sent.id)
         .await
         .expect("the write is registered on the live hand");
-    fixture
-        .delivery
-        .message_receipt(session_id, dispatch, MessageReceipt::Taken(turn_run_id));
+    fixture.delivery.message_receipt(
+        session_id,
+        dispatch.dispatch,
+        MessageReceipt::Taken(turn_run_id),
+    );
     settle(&fixture).await;
     assert_eq!(
         stored_item(&fixture, sent.id).state,

@@ -78,7 +78,7 @@ impl CodexRunningCommandReading {
             }
         };
         match terminate_codex_running_command(
-            CodexRequests::for_command(&connection, &verify),
+            CodexRequests::checked(&connection, &verify),
             &self.thread_id,
             start.command_id.as_str(),
             self.terminal_process_id.as_deref(),

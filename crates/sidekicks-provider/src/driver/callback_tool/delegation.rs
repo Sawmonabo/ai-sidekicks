@@ -46,6 +46,34 @@ pub struct BridgeGrant {
 }
 
 impl BridgeGrant {
+    /// Capture the final recipient after any fork or relaunch. Only its immutable
+    /// access settings can be copied. Every registration stays live until dispatch.
+    pub fn recipient(
+        agent: AgentId,
+        descriptor: &ProviderDescriptor,
+        settings: Option<&crate::driver::agent_run::AgentSettings>,
+        check: Option<PeerToolCheck>,
+    ) -> impl Fn(&Self) -> bool + Send + Sync + use<> {
+        let provider = descriptor.id;
+        let access = settings.and_then(|settings| {
+            Some((
+                settings.tool_allowlist.clone()?,
+                settings.native_access.clone(),
+            ))
+        });
+        move |grant| {
+            grant.agent == agent
+                && grant.provider.as_str() == provider
+                && access
+                    .as_ref()
+                    .is_some_and(|(tools, native)| grant.tools == *tools && grant.native == *native)
+                && grant
+                    .targets
+                    .iter()
+                    .all(|target| check.as_ref().is_some_and(|check| check(target)))
+        }
+    }
+
     /// A restart can compose different callbacks and server declarations under
     /// the very same tool names. Check the actual settings prepared for launch.
     pub fn verify_opening(

@@ -93,6 +93,14 @@ pub struct MessageDispatch {
     pub provider_id: QueueItemId,
 }
 
+/// One physical write and the approval attached to its exact queue hand.
+pub struct PreparedMessage {
+    /// Correlation keys used for receipts.
+    pub dispatch: MessageDispatch,
+    /// Only a scoped bridge message needs this additional recipient check.
+    pub grant: Option<crate::driver::callback_tool::BridgeGrant>,
+}
+
 /// What the driver knows about one physical dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageReceipt {
@@ -118,19 +126,19 @@ pub trait MessageTakenListener: Send + Sync {
     /// Called during dispatch, so it never waits for the queue to make progress.
     fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId);
 
-    /// Reserve the id for a new write before exposing it to a process that echoes ids.
+    /// Reserve the id and carry any grant to the process that echoes this write.
     fn prepare_message(
         &self,
         session_id: SessionId,
         item_id: QueueItemId,
-    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>>;
+    ) -> BoxFuture<'_, Result<PreparedMessage, DriverError>>;
 
-    /// Reserve one client id for the items actually packed into the same input.
+    /// Reserve one client id and return the grants of every item in the input.
     fn prepare_input(
         &self,
         session_id: SessionId,
         items: Vec<QueueItemId>,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+    ) -> BoxFuture<'_, Result<Vec<crate::driver::callback_tool::BridgeGrant>, DriverError>>;
 
     /// Read the last write of each item, omitting queue items never dispatched.
     fn written_messages(

@@ -62,6 +62,7 @@ impl CodexRunStart {
             step_bound: params.step_bound,
         };
         let begin = CodexTurnBegin {
+            grants: Vec::new(),
             peer_guard: None,
             approval: None,
             agent_opening,
@@ -139,6 +140,7 @@ impl CodexRunStart {
                 deadline.remaining(),
                 run_id,
                 &withdrawn,
+                send.bridge.as_deref(),
             )
             .await
             .and_then(|reply| {

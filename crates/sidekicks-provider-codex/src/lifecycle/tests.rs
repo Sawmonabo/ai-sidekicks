@@ -267,6 +267,7 @@ impl LiveCodexSession {
             record.turn_input_by_turn_id.insert(
                 TEST_TURN.to_owned(),
                 CodexTurnInput {
+                    grants: Vec::new(),
                     opening_mode: None,
                     messages: vec![CodexTurnMessage {
                         text: "Fix the build.".to_owned(),

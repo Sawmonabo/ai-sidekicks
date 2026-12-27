@@ -101,6 +101,8 @@ pub(super) enum PendingReceipt {
 /// A message the provider has been handed and the queue has not settled.
 #[derive(Clone, Debug)]
 pub(super) struct HandedMessage {
+    /// The grant travels with this exact hand through a delayed provider write.
+    pub(super) grant: Option<sidekicks_provider::driver::callback_tool::BridgeGrant>,
     /// The session that can report on this hand, even when a later run takes it.
     pub(super) session_id: SessionId,
     /// The run it was handed for.
@@ -513,6 +515,7 @@ impl DeliveryState {
             self.handed.insert(
                 item.id,
                 HandedMessage {
+                    grant: super::bridge::bridge_grant(item).cloned(),
                     session_id: item.session_id,
                     run_id,
                     route,

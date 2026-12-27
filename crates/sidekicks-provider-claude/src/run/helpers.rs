@@ -11,7 +11,6 @@ use sidekicks_contracts::run::queue::{MessageContent, MessageText};
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{
     NativeAgentOptions, NativeHelpers, PeerToolCheck, compose_helper_followup,
@@ -114,26 +113,14 @@ impl NativeHelpers for ClaudeDriver {
         if live.agent_id != agent {
             return None;
         }
-        let payer = live.account.watch_admission()?;
-        let tools = crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None);
-        let current =
-            live.bridge_server_check(&lock(&live.mcp_server_readings), tools.needs_unique_name());
+        let check = live.peer_tools()?;
         let live = Arc::downgrade(&live);
         let parts = Arc::downgrade(&parts);
         Some(Arc::new(move |target| {
             let Some((parts, live)) = parts.upgrade().zip(live.upgrade()) else {
                 return false;
             };
-            matches!(payer.has_changed(), Ok(false))
-                && parts.run_start.is_live(&live)
-                && match target {
-                    AgentToolTarget::Server(binding) => current(binding),
-                    AgentToolTarget::Callback(name) => {
-                        crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None)
-                            .allows_callback(name)
-                    }
-                    AgentToolTarget::Page => false,
-                }
+            parts.run_start.is_live(&live) && check(target)
         }))
     }
 

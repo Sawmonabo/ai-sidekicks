@@ -129,6 +129,45 @@ pub(in crate::tools) struct ServerRegistration {
 }
 
 impl ServerRegistration {
+    /// Retain no listener or spawn while a peer waits for its next turn.
+    pub(in crate::tools) fn callbacks(
+        self,
+        offered: Arc<[crate::tools::group::AgentTool]>,
+        browser: Option<Arc<dyn crate::tools::group::BrowserTools>>,
+    ) -> sidekicks_provider::port::tool_server_route::CallbackCheck {
+        Arc::new(move |descriptor, name| {
+            let Some(entry) = self.entry.upgrade() else {
+                return false;
+            };
+            let listed =
+                crate::tools::group::AgentToolGroup::admitted(&offered, descriptor, &entry.bridge);
+            let loading = if let Some(tool) = listed
+                .tools
+                .iter()
+                .find(|tool| tool.description.name == name)
+            {
+                tool.loading
+            } else if let Some(browser) = &browser
+                && entry
+                    .browser
+                    .as_ref()
+                    .is_some_and(|switch| switch.is_enabled())
+                && entry
+                    .bridge
+                    .callbacks
+                    .iter()
+                    .any(|callback| callback == name)
+                && browser.builtins().iter().any(|tool| tool.name == name)
+            {
+                browser.loading(name)
+            } else {
+                return false;
+            };
+            let server = loading.server(descriptor);
+            entry.server(server).is_some() && entry.is_current(server)
+        })
+    }
+
     /// The grant behind this spawn's external path, without extending its lifetime.
     pub(in crate::tools) fn connection(&self, name: &str) -> Option<Weak<dyn FrontedConnection>> {
         let server = self.entry.upgrade()?.server(name)?;

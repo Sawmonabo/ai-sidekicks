@@ -122,10 +122,12 @@ impl ClaudeInterventions {
         };
         // A held steer answers the queue before its frame goes out. Reserve
         // its id here so even a failed release can settle that exact hand.
+        let prepared = start.prepare_message(session_id, message_id).await?;
         let steer = ClaudeSteer {
             run_id,
             origin: payload.origin,
-            dispatch: start.prepare_message(session_id, message_id).await?,
+            dispatch: prepared.dispatch,
+            grant: prepared.grant,
             content,
             attachment_blocks,
             // A review never goes into the running turn: it opens the next one as its own.
@@ -478,6 +480,7 @@ impl ClaudeSteerWriter {
             || start.routes.lead_run_on(session_id).is_some())
         .then_some(steer.run_id);
         frame.continuation = command.guard(start, live, run, |_| {});
+        start.guard_bridge(live, &mut frame, steer.grant.as_slice());
         frame.priority = match steer.rank {
             SteerRank::Priority => Some(ClaudeMessagePriority::Now),
             SteerRank::NextStep => None,
@@ -562,6 +565,7 @@ impl ClaudeSteerWriter {
                     }
                 } else {
                     ClaudeDaemonTurnOpening::Text {
+                        grant: sending.grant.clone(),
                         text,
                         message_id,
                         attachment_blocks: sending.attachment_blocks.clone(),

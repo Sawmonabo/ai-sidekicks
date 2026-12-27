@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::run::control::fail_codex_run;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{CodexRunCallDependencies, CodexTurnRequest};
-use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
+use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexInput, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
@@ -313,17 +313,20 @@ impl CodexFasterModelRetries {
                 inbound,
                 params.run_id,
                 binding_id.clone(),
-                CodexTurnRequest {
-                    held_target: None,
-                    messages: input.messages,
-                    client_message_ids: input.client_message_ids,
-                    // The fork already selected the faster model and kept the session's effort.
-                    model: None,
-                    larger_window: None,
-                    effort: None,
-                    output_speed: None,
-                    output_speed_for_turn: input.output_speed_for_turn,
-                    output_schema: self.dependencies.run_routes.output_schema_of(params.run_id),
+                CodexInput {
+                    grants: input.grants,
+                    payload: CodexTurnRequest {
+                        held_target: None,
+                        messages: input.messages,
+                        client_message_ids: input.client_message_ids,
+                        // The fork already selected the faster model and kept the session's effort.
+                        model: None,
+                        larger_window: None,
+                        effort: None,
+                        output_speed: None,
+                        output_speed_for_turn: input.output_speed_for_turn,
+                        output_schema: self.dependencies.run_routes.output_schema_of(params.run_id),
+                    },
                 },
                 Some(in_flight.canceled.clone()),
                 &CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT),
@@ -495,6 +498,7 @@ mod tests {
             record.turn_input_by_turn_id.insert(
                 "turn-1".to_owned(),
                 CodexTurnInput {
+                    grants: Vec::new(),
                     opening_mode: None,
                     messages: vec![CodexTurnMessage {
                         text: "Fix the build.".to_owned(),

@@ -5,6 +5,7 @@
 //! session and message ids the drivers' tests mint; and the run queue's intake as a driver tells
 //! it.
 
+use crate::driver::ports::PreparedMessage;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::error::Error;
@@ -536,10 +537,13 @@ impl MessageTakenListener for RecordedQueue {
         &self,
         _session_id: SessionId,
         item_id: QueueItemId,
-    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
-        Box::pin(std::future::ready(Ok(MessageDispatch {
-            item_id,
-            provider_id: item_id,
+    ) -> BoxFuture<'_, Result<PreparedMessage, DriverError>> {
+        Box::pin(std::future::ready(Ok(PreparedMessage {
+            dispatch: MessageDispatch {
+                item_id,
+                provider_id: item_id,
+            },
+            grant: None,
         })))
     }
 
@@ -547,8 +551,8 @@ impl MessageTakenListener for RecordedQueue {
         &self,
         _session_id: SessionId,
         _items: Vec<QueueItemId>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        Box::pin(std::future::ready(Ok(())))
+    ) -> BoxFuture<'_, Result<Vec<crate::driver::callback_tool::BridgeGrant>, DriverError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     fn written_messages(

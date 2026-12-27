@@ -447,8 +447,11 @@ impl ClaudeRunControls {
         // Complete all fallible reservations before releasing the pause or writing
         // any of the batch. A resumed item can have been withdrawn earlier.
         let mut dispatches = Vec::with_capacity(params.messages.len());
+        let mut grants = Vec::with_capacity(params.messages.len());
         for message in &params.messages {
-            dispatches.push(self.start.prepare_message(session_id, message.id).await?);
+            let prepared = self.start.prepare_message(session_id, message.id).await?;
+            dispatches.push(prepared.dispatch);
+            grants.push(prepared.grant);
         }
         // The run holds the session's turn again, so the turn its messages start ends on its
         // route; while another run or a command holds it, the messages would land in that turn. A
@@ -510,6 +513,8 @@ impl ClaudeRunControls {
                     self.settle_guarded_message(session_id, &frame.uuid),
                 );
             }
+            self.start
+                .guard_bridge(&live, &mut frame, grants[index].as_slice());
             let written = self.write_message(&live, params.run_id, frame, false).await;
             if let Err(failure) = written {
                 let uncertain = index
