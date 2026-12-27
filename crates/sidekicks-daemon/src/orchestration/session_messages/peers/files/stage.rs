@@ -188,17 +188,17 @@ impl SessionMessageService {
                 .map_err(canceled)?;
             let size = file.size.get();
             let stop = cancel.clone();
-            let mut input = tokio::task::spawn_blocking(move || {
+            let (input, chunks) = tokio::task::spawn_blocking(move || {
                 let folder = HeldFolder::open_stored(&root, &path)?;
                 let (payload, _) = folder
                     .open_isolated_file(&path, Path::new(PAYLOAD))?
                     .ok_or(io::ErrorKind::NotFound)?;
-                hash.verified(payload, size, || stop.is_cancelled())
-                    .map(File::from_std)
+                hash.verified_chunks(payload, size, || stop.is_cancelled())
             })
             .await
             .map_err(canceled)?
             .map_err(canceled)?;
+            let mut input = File::from_std(input);
             let mut request = PeerFileWrite {
                 route,
                 file: file.clone(),
@@ -246,11 +246,11 @@ impl SessionMessageService {
                     break;
                 }
                 offset = received;
-                request.part = Some(
-                    read_part(&mut input, &ack.ingest_id, offset, size)
-                        .await
-                        .map_err(canceled)?,
-                );
+                let part = read_part(&mut input, &ack.ingest_id, offset, size)
+                    .await
+                    .map_err(canceled)?;
+                chunks.check(&part).map_err(canceled)?;
+                request.part = Some(part);
             }
         }
         Ok(())

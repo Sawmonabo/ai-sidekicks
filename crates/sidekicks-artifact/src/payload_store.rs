@@ -23,6 +23,9 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::ingest::{
+    ARTIFACT_CHUNK_MAX_BYTES, ArtifactIngestWriteRequest,
+};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::HeldFolder;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -395,13 +398,75 @@ pub(crate) fn changed_payload() -> io::Error {
     )
 }
 
+/// One digest per wire chunk of a verified file. A later read from the same
+/// open handle can still observe a write made while the peer was waiting.
+pub struct VerifiedChunks(Vec<[u8; 32]>);
+
+impl VerifiedChunks {
+    /// Reject a missing sequence or changed bytes before sending the buffer.
+    pub fn check(&self, part: &ArtifactIngestWriteRequest) -> io::Result<()> {
+        let index = usize::try_from(part.sequence_number.get()).map_err(|_| changed_payload())?;
+        let digest: [u8; 32] = Sha256::digest(part.chunk.as_bytes()).into();
+        if self.0.get(index) != Some(&digest) {
+            return Err(changed_payload());
+        }
+        Ok(())
+    }
+}
+
+// The verification reader can split a wire chunk at any byte.
+#[derive(Default)]
+struct ChunkWriter {
+    digests: Vec<[u8; 32]>,
+    partial: Sha256,
+    used: usize,
+}
+
+impl io::Write for ChunkWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len().min(ARTIFACT_CHUNK_MAX_BYTES - self.used);
+        self.partial.update(&bytes[..count]);
+        self.used += count;
+        if self.used == ARTIFACT_CHUNK_MAX_BYTES {
+            self.digests.push(self.partial.finalize_reset().into());
+            self.used = 0;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ContentHash {
     /// Check an isolated selected file from the first byte and return it rewound.
     /// Blocks on disk. Reject a canceled read, changed length, digest, link or file facts.
-    pub fn verified(
+    pub fn verified(&self, file: File, size: u64, canceled: impl Fn() -> bool) -> io::Result<File> {
+        self.verify_into(file, size, &mut io::sink(), canceled)
+    }
+
+    /// Verify the file and remember the chunks from that same pass, including
+    /// a short final chunk. Blocks and fails as for [Self::verified].
+    pub fn verified_chunks(
+        &self,
+        file: File,
+        size: u64,
+        canceled: impl Fn() -> bool,
+    ) -> io::Result<(File, VerifiedChunks)> {
+        let mut chunks = ChunkWriter::default();
+        let file = self.verify_into(file, size, &mut chunks, canceled)?;
+        if chunks.used != 0 {
+            chunks.digests.push(chunks.partial.finalize().into());
+        }
+        Ok((file, VerifiedChunks(chunks.digests)))
+    }
+
+    fn verify_into(
         &self,
         mut file: File,
         size: u64,
+        output: &mut impl io::Write,
         canceled: impl Fn() -> bool,
     ) -> io::Result<File> {
         let before = sidekicks_platforms::file_facts_of(&file)?;
@@ -409,7 +474,7 @@ impl ContentHash {
             return Err(changed_payload());
         }
         file.rewind()?;
-        copy_checked(&file, self, size, &mut io::sink(), canceled)?;
+        copy_checked(&file, self, size, output, canceled)?;
         if sidekicks_platforms::file_facts_of(&file)? != before {
             return Err(changed_payload());
         }

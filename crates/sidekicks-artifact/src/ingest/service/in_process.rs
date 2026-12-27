@@ -213,7 +213,7 @@ impl OpenedSource {
         cancellation: Option<AppendCancellation>,
     ) -> Result<(AdmittedUpload, Arc<Spool>, Result<Spooled, ArtifactError>), ArtifactError> {
         let upload = admission.admit(self.size_bytes, file_name).await?;
-        let folder = admission.spool.clone();
+        let write = admission.begin_spool()?;
         let stop = CancellationToken::new();
         let _end = stop.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
@@ -228,7 +228,7 @@ impl OpenedSource {
                     EventAppendError::Canceled,
                 )));
             }
-            let (spool, mut writer) = Spool::create(folder)?;
+            let (spool, mut writer) = Spool::create(write)?;
             let written = copy_source(self, &mut writer, canceled);
             drop(writer);
             upload.set_remaining_bytes(0);

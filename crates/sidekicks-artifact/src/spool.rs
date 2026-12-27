@@ -15,7 +15,10 @@ use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_platforms::{HeldFolder, HeldTemporary, open_file_identity};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
+#[cfg(any(test, feature = "test-support"))]
+use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::data_folder::removal::StoredTree;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::admission::UploadAdmission;
 use crate::payload_store::{OBJECTS, changed_payload};
@@ -27,6 +30,15 @@ pub(crate) struct Spool {
     path: PathBuf,
     cleanup: AtomicBool,
     selected: Option<Selection>,
+    // Temporary uploads belong to their chooser or peer folder instead.
+    work: Option<TaskTrackerToken>,
+}
+
+/// Reserve a writer before it can queue on the blocking pool. The token
+/// follows a successful open through the last reader and removal.
+pub(crate) struct SpoolWrite {
+    folder: StoredTree,
+    work: TaskTrackerToken,
 }
 
 // Move both the file and its claim to the last cleanup, including on cancellation.
@@ -36,10 +48,23 @@ struct Selection {
 }
 
 impl UploadAdmission {
+    /// Join the daemon's spool drain before testing whether it has begun.
+    /// Refuse late writers even if the drain already reached zero.
+    pub(crate) fn begin_spool(&self) -> io::Result<SpoolWrite> {
+        let work = self.spool_work.token();
+        if self.spool_work.is_closed() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(SpoolWrite {
+            folder: self.spool.clone(),
+            work,
+        })
+    }
+
     /// Create the writer and its reader together on the blocking pool.
     pub(crate) async fn open_spool(&self) -> io::Result<(Arc<Spool>, File)> {
-        let folder = self.spool.clone();
-        tokio::task::spawn_blocking(move || Spool::create(folder))
+        let write = self.begin_spool()?;
+        tokio::task::spawn_blocking(move || Spool::create(write))
             .await
             .map_err(io::Error::other)?
     }
@@ -48,18 +73,24 @@ impl UploadAdmission {
 impl Spool {
     /// A chooser or peer transfer already owns this private directory and its cleanup.
     pub(crate) fn temporary(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
-        let (spool, writer) = Self::create_named(folder, name)?;
-        spool.keep();
-        Ok((spool, writer))
+        Self::create_named(folder, name, None)
     }
 
     /// Create an exclusive child. Unlock only after the independent reader selects
     /// the very same file. Close the writer before rename or removal on Windows.
-    pub(crate) fn create(folder: StoredTree) -> io::Result<(Arc<Self>, File)> {
-        Self::create_named(folder, PathBuf::from(mint_uuid_v7().to_string()))
+    pub(crate) fn create(write: SpoolWrite) -> io::Result<(Arc<Self>, File)> {
+        Self::create_named(
+            write.folder,
+            PathBuf::from(mint_uuid_v7().to_string()),
+            Some(write.work),
+        )
     }
 
-    fn create_named(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
+    fn create_named(
+        folder: StoredTree,
+        name: PathBuf,
+        work: Option<TaskTrackerToken>,
+    ) -> io::Result<(Arc<Self>, File)> {
         let path = folder.path().join(&name);
         let claim = OBJECTS
             .try_acquire(path.clone())
@@ -80,8 +111,9 @@ impl Spool {
             Arc::new(Self {
                 folder,
                 path,
-                cleanup: AtomicBool::new(true),
+                cleanup: AtomicBool::new(work.is_some()),
                 selected: Some(Selection { original, claim }),
+                work,
             }),
             writer,
         ))
@@ -129,10 +161,10 @@ impl Spool {
 
     /// Keep the writer and its deletion together on the copying task.
     pub(crate) fn copy<T>(
-        folder: StoredTree,
+        target: SpoolWrite,
         write: impl FnOnce(&mut File) -> io::Result<T>,
     ) -> io::Result<(Arc<Self>, T)> {
-        let (spool, mut file) = Self::create(folder)?;
+        let (spool, mut file) = Self::create(target)?;
         let result = write(&mut file);
         drop(file);
         match result {
@@ -177,9 +209,12 @@ impl Spool {
 
     /// A dropped blocking writer may still own a copy. The last holder then cleans up.
     pub(crate) fn remove_last(self: Arc<Self>) -> io::Result<()> {
-        Arc::into_inner(self)
-            .and_then(|mut spool| spool.retirement())
-            .map_or(Ok(()), |remove| remove())
+        if let Some(mut spool) = Arc::into_inner(self)
+            && let Some(remove) = spool.retirement()
+        {
+            remove()?;
+        }
+        Ok(())
     }
 
     /// Unlink the last holder’s verified file on the blocking pool. Report
@@ -211,7 +246,8 @@ impl Drop for Spool {
             }
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            drop(runtime.spawn_blocking(retire));
+            let work = self.work.as_ref().expect("only managed spools retire");
+            drop(work.task_tracker().spawn_blocking_on(retire, &runtime));
         } else {
             retire();
         }
@@ -245,6 +281,7 @@ impl crate::payload_store::PayloadStore {
             path,
             cleanup: AtomicBool::new(true),
             selected: Some(Selection { original, claim }),
+            work: Some(tokio_util::task::TaskTracker::new().token()),
         });
         self.admit(spool, hash, facts.size, record).await
     }

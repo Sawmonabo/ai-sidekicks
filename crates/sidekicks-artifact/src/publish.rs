@@ -300,9 +300,9 @@ impl ArtifactPublishService {
         payload: ByteBuffer,
         upload: Option<AdmittedUpload>,
     ) -> Result<(Arc<Spool>, Option<AdmittedUpload>), ArtifactError> {
-        let folder = self.pipeline.admission.spool.clone();
+        let write = self.pipeline.admission.begin_spool()?;
         Ok(tokio::task::spawn_blocking(move || {
-            Spool::copy(folder, |file| {
+            Spool::copy(write, |file| {
                 file.write_all(&payload)?;
                 if let Some(upload) = &upload {
                     upload.set_remaining_bytes(0);

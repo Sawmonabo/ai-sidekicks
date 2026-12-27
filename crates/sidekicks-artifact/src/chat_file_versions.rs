@@ -51,7 +51,6 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_std::utf8_stream::Utf8Check;
-use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -69,7 +68,7 @@ use crate::id::mint_artifact_id;
 use crate::manifest_write::{ChatFolderPath, PublishedManifest, manifest_created_at};
 use crate::payload_store::{ContentHash, PayloadStore, copy_checked};
 use crate::refusals::ArtifactError;
-use crate::spool::Spool;
+use crate::spool::{Spool, SpoolWrite};
 use crate::validation::{ArtifactPipeline, SpooledPayload, file_name_metadata, keep_leading_bytes};
 
 use self::folder::ChatFolder;
@@ -399,7 +398,7 @@ impl ChatFileVersions {
         } else {
             None
         };
-        let folder = self.pipeline.admission.spool.clone();
+        let write = self.pipeline.admission.begin_spool()?;
         let root = key.0.root.clone();
         let relative = PathBuf::from(key.1.as_str());
         let (version, copy) = tokio::task::spawn_blocking(move || {
@@ -414,7 +413,7 @@ impl ChatFileVersions {
             };
             let mut copy = None;
             let version = claimed_version(text, file, is_explained, |input| {
-                copy = Some(copy_into_spool(input, folder)?);
+                copy = Some(copy_into_spool(input, write)?);
                 Ok(())
             })?;
             Ok((version, copy))
@@ -592,8 +591,8 @@ impl ChatFileVersions {
         &self,
         source: impl Read + Send + 'static,
     ) -> Result<SpooledFile, ArtifactError> {
-        let folder = self.pipeline.admission.spool.clone();
-        Ok(tokio::task::spawn_blocking(move || copy_into_spool(source, folder)).await??)
+        let write = self.pipeline.admission.begin_spool()?;
+        Ok(tokio::task::spawn_blocking(move || copy_into_spool(source, write)).await??)
     }
 
     // The chat a write only the watch reports is recorded on: the folder's earliest live holder,
@@ -708,11 +707,11 @@ impl ResolvedClaim {
 }
 
 // Count, hash and classify the exact bytes copied from a version or tool claim.
-fn copy_into_spool(mut source: impl Read, folder: StoredTree) -> io::Result<SpooledFile> {
+fn copy_into_spool(mut source: impl Read, write: SpoolWrite) -> io::Result<SpooledFile> {
     let mut utf8 = Utf8Check::default();
     let mut leading_bytes = Vec::new();
     let mut size_bytes = 0_u64;
-    let (spool, (digest, size_bytes)) = Spool::copy(folder, |file| {
+    let (spool, (digest, size_bytes)) = Spool::copy(write, |file| {
         let digest = copy_with_sha256(&mut source, file, |chunk| {
             utf8.feed(chunk);
             keep_leading_bytes(&mut leading_bytes, chunk);

@@ -133,8 +133,8 @@ impl<L: PageLink + 'static> Browser<L> {
         if question.check().is_err() || lock(&question.reply).is_none() {
             return Err(TemporaryUploads::unknown(id).into());
         }
-        Ok(PreviewScreencastFileStageCompleteResponse {
-            artifact_id: picked.files.complete(id)?,
-        })
+        let artifact_id = picked.files.complete(id).await?;
+        question.check()?;
+        Ok(PreviewScreencastFileStageCompleteResponse { artifact_id })
     }
 }

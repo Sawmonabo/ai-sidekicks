@@ -127,7 +127,8 @@ pub(crate) struct ArtifactMethods {
     pub(crate) memory_gate: Arc<MemoryGate>,
     /// Each session's staged files, copied in through the same ingest `artifact.ingest.*` runs.
     pub(crate) staged_attachments: Arc<StagedAttachmentStore>,
-    ingest: Arc<ArtifactIngestService>,
+    /// The daemon closes unfinished streams before releasing its data folder.
+    pub(crate) ingest: Arc<ArtifactIngestService>,
     reads: Arc<DatabaseReadPool>,
 }
 

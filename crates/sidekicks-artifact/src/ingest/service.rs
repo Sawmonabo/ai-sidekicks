@@ -16,7 +16,7 @@
 //!   each stream's own.
 //! - The registry is in memory and bounded: the open streams by the admission, the completed ones
 //!   by their lifetime and a count, past which the oldest is let go. A stream dies with the daemon,
-//!   and its spool is reaped once unwritten for long enough.
+//!   and the reaper recovers abandoned spools after an interrupted shutdown.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write as _};
@@ -223,6 +223,16 @@ impl ArtifactIngestService {
         }
     }
 
+    /// End unfinished streams after the daemon has stopped serving clients.
+    /// Wait for outstanding writers, preview readers and their blocking removals.
+    pub async fn stop(&self) {
+        let work = &self.pipeline.admission.spool_work;
+        work.close();
+        let streams = std::mem::take(&mut *self.lock_registry());
+        drop(streams);
+        work.wait().await;
+    }
+
     /// Opens a stream for one file, reserving its declared size; a start resent under its key
     /// answers the first stream while it is held. Fails with `session.notFound`, with
     /// `agent.run.notFound` for a run that is not the session's, with
@@ -263,6 +273,10 @@ impl ArtifactIngestService {
         let (spool, writer) = self.pipeline.admission.open_spool().await?;
         let ingest_id = spool.id().to_owned();
         let mut registry = self.lock_registry();
+        if self.pipeline.admission.spool_work.is_closed() {
+            drop(writer);
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
         registry.start_keys.insert(
             start_key.clone(),
             StartRecord {

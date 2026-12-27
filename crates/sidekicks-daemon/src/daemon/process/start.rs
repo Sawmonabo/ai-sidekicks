@@ -334,6 +334,7 @@ impl DaemonProcess {
             },
         )
         .await?;
+        self.ingest = Some(Arc::clone(&artifacts.ingest));
         // Open before any driver's first call. Keep listening until all drivers have stopped.
         let tool_server_stop = CancellationToken::new();
         let tool_server_listener =

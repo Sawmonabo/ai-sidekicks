@@ -132,7 +132,8 @@ impl Incoming {
 pub(in super::super) struct AcceptedFiles {
     /// The receiver's paths in the sender's order.
     pub(in super::super) paths: Vec<FilesystemPath>,
-    selected: Vec<super::SelectedAttachment>,
+    // Hold each verified terminal input only through live provider handoff.
+    selected: Vec<std::fs::File>,
     folders: Vec<Folder>,
 }
 
@@ -273,15 +274,16 @@ impl SessionMessageService {
                 .remove(&file.key)
                 .ok_or(SessionSendError::Denied)?;
             let mut upload = part.upload;
-            let selected = upload.selection()?;
+            let selected = upload.selection().await?;
             if part.file != *file || selected.hash().as_str() != file.content_hash.as_str() {
                 return Err(SessionSendError::Denied);
             }
             let path = file_path(&selected.path())?;
             if target.origin.is_typed_in_terminal() {
-                super::verify(selected.clone(), cancel).await?;
+                accepted
+                    .selected
+                    .push(super::verify(&selected, cancel).await?);
                 accepted.paths.push(path);
-                accepted.selected.push(selected);
             } else {
                 attachments.push((path, StagingSource::Selected(selected)));
             }

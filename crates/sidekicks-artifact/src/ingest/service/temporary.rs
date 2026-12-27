@@ -14,7 +14,7 @@ use sidekicks_contracts::artifacts::ingest::{
 };
 use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_platforms::HeldFolder;
+use sidekicks_platforms::{FileFacts, HeldFolder, file_facts_of};
 use sidekicks_provider::driver::attachments::ResolvedAttachment;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
@@ -171,30 +171,52 @@ impl TemporaryUploads {
         Ok(reply)
     }
 
-    /// Release the upload reservation once, retaining the file until the selection ends.
-    pub fn complete(&mut self, id: &str) -> Result<ArtifactId, ArtifactError> {
+    /// Close the writer before recording final file facts. A folder selection
+    /// retains its shared directory handle without a reader per completed file.
+    /// Fail on an incomplete or replaced upload or a failed disk operation.
+    pub async fn complete(&mut self, id: &str) -> Result<ArtifactId, ArtifactError> {
+        let folder = self.folder.clone();
         let file = self.stream(id)?;
         match &file.state {
-            State::Complete(artifact, _) => Ok(*artifact),
-            State::Dropped => Err(ArtifactError::StreamWriteDropped),
-            State::Writing(progress) if progress.received_bytes == file.declared => {
-                let artifact = mint_artifact_id();
-                let hash = ContentHash::of_sha256(&progress.content_hash.clone().finalize());
-                file.state = State::Complete(
-                    artifact,
-                    SelectedAttachment {
-                        source: Source::Temporary(Arc::clone(&progress.spool)),
-                        name: file.name.clone(),
-                        size: file.declared,
-                        hash,
-                    },
+            State::Complete(artifact, _) => return Ok(*artifact),
+            State::Writing(progress) if progress.received_bytes != file.declared => {
+                return Err(
+                    ingest_stream_invalid(id, IngestStreamInvalidReason::SequenceBroken).into(),
                 );
-                Ok(artifact)
             }
-            State::Writing(..) => {
-                Err(ingest_stream_invalid(id, IngestStreamInvalidReason::SequenceBroken).into())
-            }
+            _ => {}
         }
+        let State::Writing(progress) = std::mem::replace(&mut file.state, State::Dropped) else {
+            return Err(ArtifactError::StreamWriteDropped);
+        };
+        let size = file.declared;
+        let (hash, selected) = tokio::task::spawn_blocking(move || {
+            drop(progress.writer);
+            let reader = progress.spool.read(size)?;
+            let facts = file_facts_of(&reader)?;
+            let path = progress.spool.path().to_owned();
+            let hash = ContentHash::of_sha256(&progress.content_hash.finalize());
+            Ok::<_, io::Error>((
+                hash,
+                TemporaryFile {
+                    folder,
+                    path,
+                    facts,
+                },
+            ))
+        })
+        .await??;
+        let artifact = mint_artifact_id();
+        file.state = State::Complete(
+            artifact,
+            SelectedAttachment {
+                source: Source::Temporary(Arc::new(selected)),
+                name: file.name.clone(),
+                size,
+                hash,
+            },
+        );
+        Ok(artifact)
     }
 
     /// Only an already completed local reference can answer this selection.
@@ -218,8 +240,14 @@ pub struct SelectedAttachment {
 
 #[derive(Clone)]
 enum Source {
-    Temporary(Arc<Spool>),
+    Temporary(Arc<TemporaryFile>),
     Stored(Arc<PayloadStore>),
+}
+
+struct TemporaryFile {
+    folder: StoredTree,
+    path: PathBuf,
+    facts: FileFacts,
 }
 
 impl ArtifactPipeline {
@@ -244,7 +272,7 @@ impl SelectedAttachment {
     /// Location inside the selected store or private upload directory.
     pub fn path(&self) -> PathBuf {
         match &self.source {
-            Source::Temporary(spool) => spool.path().to_owned(),
+            Source::Temporary(file) => file.path.clone(),
             Source::Stored(store) => store.object_path_of(&self.hash),
         }
     }
@@ -263,7 +291,18 @@ impl SelectedAttachment {
     /// Blocks on disk and fails if the original selection cannot be established.
     pub fn open(&self) -> io::Result<std::fs::File> {
         match &self.source {
-            Source::Temporary(spool) => spool.read(self.size),
+            Source::Temporary(selected) => {
+                let name = selected.path.file_name().ok_or_else(changed_payload)?;
+                let (file, facts) = selected
+                    .folder
+                    .held()?
+                    .open_isolated_file(selected.folder.path(), Path::new(name))?
+                    .ok_or_else(changed_payload)?;
+                if facts != selected.facts || facts.size != self.size {
+                    return Err(changed_payload());
+                }
+                Ok(file)
+            }
             Source::Stored(store) => store.open(&self.hash, Some(self.size)),
         }
     }

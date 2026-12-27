@@ -178,9 +178,9 @@ impl Upload {
         Ok(())
     }
 
-    fn selection(&mut self) -> Result<SelectedAttachment, SessionSendError> {
+    async fn selection(&mut self) -> Result<SelectedAttachment, SessionSendError> {
         let id = self.progress.ingest_id.as_str();
-        let artifact = self.writer.complete(id).map_err(staging)?;
+        let artifact = self.writer.complete(id).await.map_err(staging)?;
         self.writer.file(artifact).ok_or(SessionSendError::Denied)
     }
 
@@ -188,22 +188,25 @@ impl Upload {
         &mut self,
         cancel: &AppendCancellation,
     ) -> Result<NonEmptyText, SessionSendError> {
-        let source = self.selection()?;
-        verify(source, cancel).await
+        let source = self.selection().await?;
+        verify(&source, cancel).await?;
+        Ok(
+            NonEmptyText::new(source.hash().as_str().to_owned())
+                .expect("a SHA-256 digest has text"),
+        )
     }
 }
 
 async fn verify(
-    source: SelectedAttachment,
+    source: &SelectedAttachment,
     cancel: &AppendCancellation,
-) -> Result<NonEmptyText, SessionSendError> {
+) -> Result<std::fs::File, SessionSendError> {
     let cancel = cancel.clone();
+    let source = source.clone();
     tokio::task::spawn_blocking(move || {
-        let hash = source.hash();
-        hash.verified(source.open()?, source.size(), || cancel.is_canceled())?;
-        Ok::<_, io::Error>(
-            NonEmptyText::new(hash.as_str().to_owned()).expect("a SHA-256 digest has text"),
-        )
+        source
+            .hash()
+            .verified(source.open()?, source.size(), || cancel.is_canceled())
     })
     .await
     .map_err(internal)?

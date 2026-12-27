@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
+use sidekicks_artifact::ingest::service::ArtifactIngestService;
 use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_mcp::client::McpClient;
@@ -118,6 +119,8 @@ pub(crate) struct DaemonProcess {
     pub(crate) data_folder_lock: Option<DataFolderLock>,
     /// The database file, closed first as the data folder closes.
     pub(crate) database: Option<DatabaseFile>,
+    /// Drains the spool writers and readers before the data folder closes.
+    pub(crate) ingest: Option<Arc<ArtifactIngestService>>,
     /// In-flight grants finish before the machine keys and database close.
     pub(crate) hosted_account: Option<Arc<crate::hosted_account::HostedSignIn>>,
     /// Follows the saved switch and hosted grant until the service stops.
@@ -255,6 +258,7 @@ impl DaemonProcess {
             crash_monitor: None,
             data_folder_lock: None,
             database: None,
+            ingest: None,
             hosted_account: None,
             remote_control: None,
             machine_identity: None,

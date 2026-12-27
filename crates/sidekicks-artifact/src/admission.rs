@@ -14,6 +14,7 @@ use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
 use tokio::io::AsyncWriteExt as _;
+use tokio_util::task::TaskTracker;
 
 use crate::ingest::limits::MAX_ACTIVE_INGEST_STREAMS;
 use crate::refusals::{ArtifactError, artifact_too_large_for_volume, ingest_capacity_exhausted};
@@ -24,6 +25,8 @@ type OpenUploads = Arc<Mutex<Vec<Arc<AtomicU64>>>>;
 /// The admission ledger over every open upload a client sent.
 pub struct UploadAdmission {
     pub(crate) spool: StoredTree,
+    /// Includes the last reader and abandoned cleanup after cancellation.
+    pub(crate) spool_work: TaskTracker,
     read_volume_free_bytes: VolumeFreeBytesReader,
     ledger: KeyedLock<()>,
     open_uploads: OpenUploads,
@@ -45,6 +48,7 @@ impl UploadAdmission {
     pub fn new(spool: StoredTree, read_volume_free_bytes: VolumeFreeBytesReader) -> Self {
         Self {
             spool,
+            spool_work: TaskTracker::new(),
             read_volume_free_bytes,
             ledger: KeyedLock::new(),
             open_uploads: Arc::default(),

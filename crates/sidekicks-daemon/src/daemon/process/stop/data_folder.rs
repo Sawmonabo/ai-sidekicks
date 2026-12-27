@@ -85,6 +85,13 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
             }
         }
     }
+    // Session and gateway readers have let go. An abandoned blocking copy
+    // can still own its spool and must finish before the data folder closes.
+    if let Some(ingest) = process.ingest.take()
+        && let Err(failure) = wait_within(remaining(), "artifact spools", ingest.stop()).await
+    {
+        failures.push(failure);
+    }
     if let Some(database) = process.database.take() {
         failures.extend(
             close_database_file(database, remaining(), process.has_stop_failed)
