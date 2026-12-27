@@ -38,7 +38,8 @@ use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RecordedItems {
-    id: String,
+    /// The provider turn's stable identifier.
+    pub(super) id: String,
     items_view: Option<TurnItemsView>,
     /// The turn's recorded items, in provider order.
     pub(super) items: Vec<Map<String, Value>>,

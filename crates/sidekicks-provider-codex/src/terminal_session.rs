@@ -101,9 +101,10 @@ enum TurnEndRetry {
 }
 
 impl CodexServiceRegistry {
-    // For a recorded turn the native id is known even after the thread unloads. Every other
-    // lookup starts with the live listing or the service's reconnect snapshot.
-    async fn terminal_service_for_thread(
+    /// For a recorded turn the native id is known even after the thread unloads. Every other
+    /// lookup starts with the live listing or the service's reconnect snapshot.
+    /// Fails when a service cannot list its live threads.
+    pub(crate) async fn terminal_service_for_thread(
         &self,
         reference: &str,
         recorded: Option<&str>,

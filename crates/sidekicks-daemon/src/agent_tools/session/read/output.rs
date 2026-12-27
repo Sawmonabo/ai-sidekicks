@@ -132,6 +132,17 @@ impl LineCursorKey {
 }
 
 impl SessionReading<'_> {
+    /// Authenticate a terminal position under the same durable key as line cursors,
+    /// with a separate domain and the exact provider conversation.
+    pub(super) fn terminal_tag(&self, position: &str) -> blake3::Hash {
+        blake3::Hasher::new_keyed(&self.cursor_key.0)
+            .update(b"terminal\0")
+            .update(self.session_id.to_string().as_bytes())
+            .update(b"\0")
+            .update(position.as_bytes())
+            .finalize()
+    }
+
     /// One output's numbered lines: the range or matches asked for, from the cursor's place on.
     /// A line longer than a page is cut there with a cursor inside it, and the lines read on from
     /// one carry `(cont.)`. A search reads each line to its end, from inside it too, and hands the
@@ -254,12 +265,16 @@ impl SessionReading<'_> {
         offset: u64,
     ) -> Result<String, AgentToolError> {
         let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
-        let event = self
-            .read_session_event(output)
-            .await?
-            .ok_or_else(not_found)?;
-        let changed = changed_files_text(event.event_type.0.as_str(), &event.payload)?
-            .ok_or_else(not_found)?;
+        let changed = if let Some(row) = &self.terminal_output {
+            changed_files_text(row.kind.as_str(), &row.payload)?
+        } else {
+            let event = self
+                .read_session_event(output)
+                .await?
+                .ok_or_else(not_found)?;
+            changed_files_text(event.event_type.0.as_str(), &event.payload)?
+        }
+        .ok_or_else(not_found)?;
         let rest = usize::try_from(offset)
             .ok()
             .and_then(|start| changed.get(start..))
@@ -295,16 +310,25 @@ impl SessionReading<'_> {
         offset: u64,
         mut each: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Option<ControlFlow<()>>, AgentToolError> {
-        let Some(event) = self.read_session_event(output).await? else {
-            return Ok(None);
+        let stored;
+        let text = if let Some(row) = &self.terminal_output {
+            let Some(body) = row.body.as_deref().filter(|_| !is_patch_body(&row.payload)) else {
+                return Ok(None);
+            };
+            body
+        } else {
+            let Some(event) = self.read_session_event(output).await? else {
+                return Ok(None);
+            };
+            if is_patch_body(&event.payload) {
+                return Ok(None);
+            }
+            if event.event_type.0.as_str() != SessionEventType::UserMessageSent.as_str() {
+                return self.read_body_parts(output, offset, each).await;
+            }
+            stored = event;
+            message_text_of(&stored.payload)
         };
-        if is_patch_body(&event.payload) {
-            return Ok(None);
-        }
-        if event.event_type.0.as_str() != SessionEventType::UserMessageSent.as_str() {
-            return self.read_body_parts(output, offset, each).await;
-        }
-        let text = message_text_of(&event.payload);
         let part = usize::try_from(offset)
             .ok()
             .and_then(|start| text.get(start..))

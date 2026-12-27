@@ -6,9 +6,14 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead, TurnPosition};
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
     StoredConversation,
@@ -55,6 +60,44 @@ struct RecordedTurn {
 }
 
 impl ConversationReader for CodexDriver {
+    fn read_terminal_page(
+        &self,
+        request: TerminalRead,
+    ) -> BoxFuture<'_, Result<Option<TerminalPage>, DriverError>> {
+        Box::pin(async move {
+            let Some((service, native)) = self
+                .registry
+                .terminal_service_for_thread(&request.reference.to_string(), None)
+                .await?
+            else {
+                return Err(DriverError::Internal(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::NotConnected,
+                ))));
+            };
+            let connection = service.connection()?;
+            let Some((mut selected, following)) =
+                terminal_turn(&connection, &native, &request.position).await?
+            else {
+                return Ok(None);
+            };
+            selected
+                .recorded
+                .load_items(&connection, &native, None)
+                .await?;
+            // The ordinary mapper needs a lead and binding. No run or event is stored.
+            let turn = mapped_turn(
+                &mut selected,
+                request.reference,
+                AgentId::try_from(mint_uuid_v7()).expect("a minted UUID identifies a lead"),
+                mint_runtime_binding_id(),
+                &self.shells.snapshot().line_shells,
+            )?;
+            request
+                .page(&selected.recorded.id, following.as_deref(), turn)
+                .map(Some)
+        })
+    }
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
         Box::pin(async move {
             let mut listing = ConversationListing::default();
@@ -192,38 +235,13 @@ impl CodexDriver {
                     .load_items(connection, &request.provider_session_id, None)
                     .await
                     .map_err(CodexError::Driver)?;
-                let at = source
-                    .started_at
-                    .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-                    .and_then(WireInstant::from_timestamp);
-                let mut turn = ImportedTurn::new(at.clone());
-                turn.end =
-                    recorded_codex_turn_end(turn.run_id, &source.status, source.error.as_ref());
-                let run = CodexRowRun {
-                    session_id: request.session_id,
-                    agent_id: request.agent_id,
-                    run_id: turn.run_id,
-                    binding_id: binding_id.clone(),
-                };
-                for item in source.recorded.items {
-                    if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
-                        if let Some(inputs) = item.get("content").and_then(Value::as_array) {
-                            let words = inputs
-                                .iter()
-                                .filter_map(|input| input.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            turn.prompt(MessageText::new(words).map_err(internal)?, at.clone());
-                        }
-                    } else {
-                        let rows = recorded_codex_item(&item, &run, &shells.line_shells)
-                            .map_err(CodexError::Driver)?;
-                        for row in rows {
-                            turn.record(row, None);
-                        }
-                    }
-                }
-                turns.push(turn);
+                turns.push(mapped_turn(
+                    &mut source,
+                    request.session_id,
+                    request.agent_id,
+                    binding_id.clone(),
+                    &shells.line_shells,
+                )?);
             }
             cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
             if cursor.is_none() {
@@ -233,6 +251,89 @@ impl CodexDriver {
         turns.reverse();
         Ok(turns)
     }
+}
+
+// Scan newest first. Keep only one candidate when fewer than the requested turns exist.
+async fn terminal_turn(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    position: &TurnPosition,
+) -> Result<Option<(RecordedTurn, Option<String>)>, CodexError> {
+    let mut ordinal = 0;
+    let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
+    let mut previous = None;
+    let mut oldest = None;
+    while let Some(page) = read_turns_page(
+        connection,
+        thread_id,
+        cursor,
+        CODEX_TURNS_PAGE_LIMIT,
+        TurnItemsView::Full,
+    )
+    .await?
+    {
+        for raw in page.data {
+            let source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
+            if source.recorded.id.trim().is_empty() {
+                return Err(internal(std::io::Error::from(
+                    std::io::ErrorKind::InvalidData,
+                )));
+            }
+            ordinal += 1;
+            if position.matches(&source.recorded.id, ordinal) {
+                return Ok(Some((source, previous)));
+            }
+            let following = previous.replace(source.recorded.id.clone());
+            if matches!(position, TurnPosition::Latest(_)) {
+                oldest = Some((source, following));
+            }
+        }
+        cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(oldest)
+}
+
+fn mapped_turn(
+    source: &mut RecordedTurn,
+    session_id: SessionId,
+    agent_id: AgentId,
+    binding_id: RuntimeBindingId,
+    shells: &Arc<[PathBuf]>,
+) -> Result<ImportedTurn, CodexError> {
+    let at = source
+        .started_at
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .and_then(WireInstant::from_timestamp);
+    let mut turn = ImportedTurn::new(at.clone());
+    turn.end = recorded_codex_turn_end(turn.run_id, &source.status, source.error.as_ref());
+    let run = CodexRowRun {
+        session_id,
+        agent_id,
+        run_id: turn.run_id,
+        binding_id,
+    };
+    for item in source.recorded.items.drain(..) {
+        if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
+            if let Some(inputs) = item.get("content").and_then(Value::as_array) {
+                let words = inputs
+                    .iter()
+                    .filter_map(|input| input.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                turn.prompt(MessageText::new(words).map_err(internal)?, at.clone());
+            }
+        } else {
+            let rows = recorded_codex_item(&item, &run, shells).map_err(CodexError::Driver)?;
+            for row in rows {
+                turn.record(row, None);
+            }
+        }
+    }
+    Ok(turn)
 }
 
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> CodexError {

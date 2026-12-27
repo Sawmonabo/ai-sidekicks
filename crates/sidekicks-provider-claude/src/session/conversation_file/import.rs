@@ -1,5 +1,6 @@
 //! Import the surviving conversation chain, including the tool results recorded as user frames.
 
+use std::collections::HashSet;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -7,10 +8,12 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::account::ProjectSessionHeader;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead};
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
     StoredConversation,
@@ -30,6 +33,13 @@ use crate::plugins::command::guest_plugin_folder;
 use crate::run::routes::ClaudeBoundRun;
 
 impl ConversationReader for ClaudeDriver {
+    fn read_terminal_page(
+        &self,
+        request: TerminalRead,
+    ) -> BoxFuture<'_, Result<Option<TerminalPage>, DriverError>> {
+        Box::pin(self.terminal_history(request))
+    }
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
         Box::pin(async {
             let mut listing = ConversationListing::default();
@@ -95,31 +105,83 @@ impl ConversationReader for ClaudeDriver {
                         .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?
                 }
             };
-            let active = active_chain(&file).await?;
-            let mut turns = Vec::new();
-            let mut rows = None;
-            let mut failure = None;
-            let opened = tokio::fs::File::open(&file).await.map_err(internal)?;
-            read_conversation_lines::<ConversationEntry>(opened, &file, 0, |line| {
-                let entry = line.entry;
-                if !entry.uuid.as_ref().is_some_and(|id| active.contains(id)) {
-                    return ControlFlow::Continue(());
-                }
-                let result =
-                    append_entry(&entry, line.text, request.session_id, &mut turns, &mut rows);
-                if let Err(error) = result {
-                    failure = Some(error);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .await
-            .map_err(internal)?;
-            match failure {
-                Some(error) => Err(error),
-                None => Ok(turns),
-            }
+            let active = active_chain(&file, None).await?;
+            mapped_turns(&file, request.session_id, &active.entries, None, None).await
         })
+    }
+}
+
+/// Read the requested surviving turn on the machine holding this configuration.
+pub(crate) async fn terminal_page(
+    folder: &Path,
+    session: &str,
+    request: &TerminalRead,
+) -> Result<Option<TerminalPage>, DriverError> {
+    let Some(file) = find_claude_conversation_file(folder, session)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let active = active_chain(&file, Some(&request.position)).await?;
+    let Some((first, next)) = active.selected else {
+        return Ok(None);
+    };
+    let mut turns = mapped_turns(
+        &file,
+        request.reference,
+        &active.entries,
+        Some(&first),
+        next.as_deref(),
+    )
+    .await?;
+    if turns.len() > 1 {
+        return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+    turns
+        .pop()
+        .map(|turn| request.page(&first, next.as_deref(), turn))
+        .transpose()
+}
+
+async fn mapped_turns(
+    file: &Path,
+    session_id: SessionId,
+    active: &HashSet<String>,
+    first: Option<&str>,
+    next: Option<&str>,
+) -> Result<Vec<ImportedTurn>, DriverError> {
+    let mut inside = first.is_none();
+    let mut turns = Vec::new();
+    let mut rows = None;
+    let mut failure = None;
+    let opened = tokio::fs::File::open(file).await.map_err(internal)?;
+    read_conversation_lines::<ConversationEntry>(opened, file, 0, |line| {
+        let entry = line.entry;
+        if !entry.uuid.as_ref().is_some_and(|id| active.contains(id)) {
+            return ControlFlow::Continue(());
+        }
+        if let Some(id) = entry.uuid.as_deref() {
+            if Some(id) == next {
+                return ControlFlow::Break(());
+            }
+            inside |= Some(id) == first;
+        }
+        if !inside {
+            return ControlFlow::Continue(());
+        }
+        let result = append_entry(&entry, line.text, session_id, &mut turns, &mut rows);
+        if let Err(error) = result {
+            failure = Some(error);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .await
+    .map_err(internal)?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(turns),
     }
 }
 
@@ -193,7 +255,7 @@ async fn read_header(
 fn append_entry(
     entry: &ConversationEntry,
     text: &str,
-    session_id: sidekicks_contracts::session::id::SessionId,
+    session_id: SessionId,
     turns: &mut Vec<ImportedTurn>,
     mapper: &mut Option<ClaudeRecordRows>,
 ) -> Result<(), DriverError> {

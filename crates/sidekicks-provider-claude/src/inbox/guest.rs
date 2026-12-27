@@ -16,6 +16,7 @@ use sidekicks_platforms::{
     LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, ProcessRecord, Spawner,
     connect_socket, current_user_id,
 };
+use sidekicks_provider::driver::import::terminal::TerminalRead;
 use sidekicks_provider::wsl::GuestRoots;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
@@ -24,7 +25,9 @@ use uuid::Uuid;
 use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket_name};
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
 use crate::live_sessions::terminal_session;
-use crate::session::conversation_file::{find_claude_conversation_file, peer_replies};
+use crate::session::conversation_file::{
+    find_claude_conversation_file, peer_replies, terminal_page,
+};
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
     LazyLock::new(Mutex::default);
@@ -73,6 +76,15 @@ pub(crate) enum TerminalOperation {
         session: String,
         /// Turn from the delivery receipt, when known.
         turn: Option<String>,
+    },
+    /// Read one page without creating a hosted copy.
+    History {
+        /// The terminal's selected configuration home.
+        folder: PathBuf,
+        /// Provider's native conversation.
+        session: String,
+        /// The caller's read options.
+        request: TerminalRead,
     },
     /// Observe a reply where the transcript lives.
     Transcript(peer_replies::distribution::Request),
@@ -152,6 +164,21 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                             .ok_or(io::ErrorKind::NotFound)?;
                         let end = peer_replies::read_terminal_turn(&file, turn.as_deref()).await?;
                         stream.reply(&end).await
+                    }
+                    TerminalOperation::History {
+                        folder,
+                        session,
+                        request,
+                    } => {
+                        let page = terminal_page(&folder, &session, &request)
+                            .await
+                            .map_err(io::Error::other)?;
+                        let bytes = serde_json::to_vec(&page)?;
+                        stream.reply(&bytes.len()).await?;
+                        for part in bytes.chunks(wsl::MAX_FRAME_BYTES) {
+                            stream.reply_bytes(part).await?;
+                        }
+                        Ok(())
                     }
                     TerminalOperation::Transcript(request) => request.serve(stream).await,
                 }

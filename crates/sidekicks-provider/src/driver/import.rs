@@ -1,5 +1,7 @@
 //! The provider's view of stored conversations. Only the driver knows its file layout and rows.
 
+pub mod terminal;
+
 use std::path::PathBuf;
 
 use futures::future::BoxFuture;
@@ -135,6 +137,13 @@ impl ProviderConversationAccess for super::contract::MockProviderDriver {}
 
 /// A provider that can copy its existing local conversations.
 pub trait ConversationReader: Send + Sync {
+    /// Read one page in an already identified conversation. Fails if its original
+    /// provider or store is no longer available. No session or writer is started.
+    fn read_terminal_page(
+        &self,
+        request: terminal::TerminalRead,
+    ) -> BoxFuture<'_, Result<Option<terminal::TerminalPage>, DriverError>>;
+
     /// Read the current list, failing when the provider's own store cannot be listed.
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>>;
 

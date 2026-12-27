@@ -29,7 +29,7 @@ use crate::database::writer::WriteError;
 use crate::events::canonicalizer::{OccurredAtNormalizationRefusal, normalize_occurred_at};
 use crate::events::content::append::{
     ContentPartitionRefusedError, PatchFilesRefusedError, PatchPartPlace, compose_content_payload,
-    compose_patch_file_rows, is_patch_bearing,
+    compose_patch_file_rows, is_patch_bearing, read_patch_output,
 };
 use crate::events::content::codec::StoredBody;
 use crate::events::log_service::admission::AppendCancellation;
@@ -306,6 +306,20 @@ impl SessionEventDraft {
     /// The event's registered type before the append assigns it a sequence.
     pub fn event_type(&self) -> SessionEventType {
         self.event_type
+    }
+
+    /// Consume a mapped provider row for a read without minting an event or appending it.
+    /// Fails if a completion declares files with an unreadable or mismatched list.
+    pub fn into_read_content(
+        mut self,
+    ) -> Result<(Map<String, Value>, Option<String>), PatchFilesRefusedError> {
+        let body = match self.content_body {
+            Some(body) if is_patch_bearing(self.event_type, &self.payload) => {
+                read_patch_output(&mut self.payload, &body)?
+            }
+            body => body,
+        };
+        Ok((self.payload, body))
     }
 
     /// Relate this draft to its operation even when it precedes another event in the write.

@@ -12,6 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
 };
@@ -111,27 +112,56 @@ impl ClaudeRecordRows {
 
 // Keep only links in the first pass. A rewound branch is still in the file and neither its
 // openings nor its tool calls can be used as evidence of the provider's current position.
-/// Reads the entry ids along the surviving chain for recovery and import.
-pub(crate) async fn active_chain(file: &Path) -> Result<HashSet<String>, DriverError> {
+/// The entries retained by the active branch, optionally limited to one turn.
+pub(super) struct ActiveChain {
+    /// Only entries reachable from the current tip.
+    pub(super) entries: HashSet<String>,
+    /// The requested prompt and its immediately following prompt, when present.
+    pub(super) selected: Option<(String, Option<String>)>,
+}
+
+/// Read parent links before materializing any messages or tool output.
+pub(super) async fn active_chain(
+    file: &Path,
+    position: Option<&TurnPosition>,
+) -> Result<ActiveChain, DriverError> {
     let mut parents = HashMap::new();
     let mut tip = None;
     read_entries(file, |entry| {
+        let prompt = position.is_some() && entry.is_person_prompt();
         if let Some(id) = entry.uuid {
             if matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
                 tip = Some(id.clone());
             }
-            parents.insert(id, entry.parent_uuid);
+            parents.insert(id, (entry.parent_uuid, prompt));
         }
         ControlFlow::Continue(())
     })
     .await
     .map_err(internal)?;
-    let mut active = HashSet::new();
+    let mut entries = HashSet::new();
+    let mut previous = None;
+    let mut selected = None;
+    let mut ordinal = 0;
     while let Some(id) = tip {
-        tip = parents.remove(&id).flatten();
-        active.insert(id);
+        let Some((parent, prompt)) = parents.remove(&id) else {
+            break;
+        };
+        tip = parent;
+        entries.insert(id.clone());
+        if prompt && let Some(position) = position {
+            ordinal += 1;
+            if position.matches(&id, ordinal) {
+                selected = Some((id, previous));
+                break;
+            }
+            let following = previous.replace(id.clone());
+            if matches!(position, TurnPosition::Latest(_)) {
+                selected = Some((id, following));
+            }
+        }
     }
-    Ok(active)
+    Ok(ActiveChain { entries, selected })
 }
 
 /// Reads the surviving chain, pairing each tool result with its original call for the compare.
@@ -140,7 +170,7 @@ pub(crate) async fn read_claude_record_after(
     params: ReadRecordParams,
     shell_lines: &ShellLineReadingBound,
 ) -> Result<RecordReading, DriverError> {
-    let active = active_chain(file).await?;
+    let active = active_chain(file, None).await?.entries;
     let run = ClaudeBoundRun {
         run_id: params.run_id,
         binding_id: params.binding_id,

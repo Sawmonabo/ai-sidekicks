@@ -194,24 +194,49 @@ pub fn stored_index(index: usize) -> i64 {
     i64::try_from(index).expect("a file's place or a text offset lies far below 2^63")
 }
 
+fn read_patch_body<'body>(
+    payload: &Map<String, Value>,
+    body: &'body str,
+) -> Result<PatchFilesBody<'body>, PatchFilesRefusedError> {
+    let decoded: PatchFilesBody<'_> =
+        serde_json::from_str(body).map_err(PatchFilesRefusedError::Body)?;
+    let named = payload
+        .get(OMITTED_PATCHES_PAYLOAD_KEY)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if named != decoded.files.len() {
+        return Err(PatchFilesRefusedError::FileCount {
+            named,
+            held: decoded.files.len(),
+        });
+    }
+    Ok(decoded)
+}
+
+fn printed_output(payload: &mut Map<String, Value>, output: String) -> Option<String> {
+    if output.is_empty() {
+        return None;
+    }
+    payload.insert(PATCH_OUTPUT_PAYLOAD_KEY.to_owned(), Value::Bool(true));
+    Some(output)
+}
+
+/// Read a mapped completion's printed output without preparing stored parts.
+pub(crate) fn read_patch_output(
+    payload: &mut Map<String, Value>,
+    body: &str,
+) -> Result<Option<String>, PatchFilesRefusedError> {
+    let decoded = read_patch_body(payload, body)?;
+    Ok(printed_output(payload, decoded.output))
+}
+
 /// Cuts a completion into its own body and its bounded indexed file parts. Refuses a malformed
 /// list or file, or a different file count from the payload.
 pub(crate) fn compose_patch_file_rows(
     payload: &mut Map<String, Value>,
     body: &str,
 ) -> Result<PatchFileRows, PatchFilesRefusedError> {
-    let PatchFilesBody { files, output } =
-        serde_json::from_str(body).map_err(PatchFilesRefusedError::Body)?;
-    let named = payload
-        .get(OMITTED_PATCHES_PAYLOAD_KEY)
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    if named != files.len() {
-        return Err(PatchFilesRefusedError::FileCount {
-            named,
-            held: files.len(),
-        });
-    }
+    let PatchFilesBody { files, output } = read_patch_body(payload, body)?;
     let mut part_payload = payload.clone();
     part_payload.remove(OMITTED_PATCHES_PAYLOAD_KEY);
     let mut parts = Vec::new();
@@ -231,12 +256,7 @@ pub(crate) fn compose_patch_file_rows(
             });
         }
     }
-    let body = if output.is_empty() {
-        PATCH_FILES_OPENING.to_owned()
-    } else {
-        payload.insert(PATCH_OUTPUT_PAYLOAD_KEY.to_owned(), Value::Bool(true));
-        output
-    };
+    let body = printed_output(payload, output).unwrap_or_else(|| PATCH_FILES_OPENING.to_owned());
     let opening = describe_stored_body(payload, StoredBody::new(body));
     Ok(PatchFileRows { opening, parts })
 }

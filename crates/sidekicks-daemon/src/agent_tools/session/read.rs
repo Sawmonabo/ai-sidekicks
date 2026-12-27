@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use sidekicks_agent::tools::session::more_trailer;
 use sidekicks_agent::tools::session::read::{
     Include, SessionReadArguments, nothing_yet, position_unknown, rest_of_changed_files,
-    rest_of_row, typed_in_terminal,
+    rest_of_row, terminal_history_unavailable,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
@@ -21,6 +21,8 @@ use sidekicks_contracts::transcript::content::{TranscriptBodyReadResponse, Trans
 use sidekicks_contracts::transcript::operations::{TranscriptReadRequest, TranscriptReadResponse};
 use sidekicks_contracts::transcript::row::TranscriptReadRow;
 use sidekicks_contracts::wire::text::FreeFormText;
+pub(super) use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
+use sidekicks_provider::driver::import::terminal::TerminalRow;
 use sidekicks_session::service::SessionService;
 use sidekicks_session::transcript::window::TranscriptReadError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -37,10 +39,7 @@ use crate::orchestration::session_directory::{
 };
 
 pub(crate) mod output;
-
-/// The most text one result carries, in UTF-8 bytes, so a read stays a small part of the calling
-/// model's context; the rest follows a page at a time.
-pub(super) const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
+mod terminal;
 
 // One session being read: the directory and store it is read through, the key its line cursors
 // are drawn under, its id and the name a result uses.
@@ -50,6 +49,7 @@ struct SessionReading<'read> {
     cursor_key: &'read LineCursorKey,
     session_id: SessionId,
     name: String,
+    terminal_output: Option<TerminalRow>,
 }
 
 // Which rows a read shows: the answers alone, or the messages and what `include` names.
@@ -91,12 +91,18 @@ struct RowParts<'row> {
     id: &'row str,
     event_type: &'row str,
     payload: &'row Map<String, Value>,
-    content: &'row TranscriptRowContent,
+    content: RowContent<'row>,
+}
+
+enum RowContent<'row> {
+    Available(&'row str),
+    Large(u64),
+    Unavailable,
 }
 
 /// `session_read` for a call `caller` makes, its line cursors drawn under `cursor_key`. Refuses,
-/// in the text the model reads, a name the directory does not resolve to one session, a session
-/// typed in a terminal, an output, hit or cursor the session does not hold; fails as a read fails.
+/// in the text the model reads, a name the directory does not resolve to one session, or an
+/// output, hit or cursor the session does not hold. Provider records remain read-only.
 pub(crate) async fn read_session(
     directory: &SessionDirectory,
     sessions: &SessionService,
@@ -119,17 +125,45 @@ pub(crate) async fn read_session(
     )
     .map_err(AgentToolError::Refused)?;
     let name = target.name.clone().unwrap_or_else(|| target.id.clone());
-    if !target.has_record {
-        return Err(AgentToolError::Refused(typed_in_terminal(&name)));
-    }
-    let session_id = SessionId::new(&target.id).map_err(AgentToolError::failed)?;
+    let include = arguments
+        .include
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>();
+    let shown = ShownRows {
+        is_answer_only: arguments.turns.is_none()
+            && arguments.around.is_none()
+            && include.is_empty(),
+        include,
+    };
+    let terminal = !target.has_record
+        || (target.origin.is_typed_in_terminal() && terminal::reads_provider(&arguments));
+    let session_id = if terminal {
+        target
+            .recipient()
+            .ok_or_else(|| AgentToolError::Refused(terminal_history_unavailable(&name)))?
+    } else {
+        SessionId::new(&target.id).map_err(AgentToolError::failed)?
+    };
     let reading = SessionReading {
         directory,
         sessions,
         cursor_key,
         session_id,
         name,
+        terminal_output: None,
     };
+    if terminal {
+        let driver = directory
+            .providers
+            .lookup(&target.provider)
+            .map_err(AgentToolError::failed)?;
+        let reader = driver
+            .conversation_reader()
+            .ok_or_else(|| AgentToolError::Refused(terminal_history_unavailable(&reading.name)))?;
+        return reading.read_terminal(reader, arguments, shown).await;
+    }
     if let Some(output) = &arguments.output {
         let search = arguments.search.as_ref().map(FreeFormText::as_str);
         return reading
@@ -141,13 +175,6 @@ pub(crate) async fn read_session(
             )
             .await;
     }
-    let include: HashSet<Include> = arguments.include.unwrap_or_default().into_iter().collect();
-    let shown = ShownRows {
-        is_answer_only: arguments.turns.is_none()
-            && arguments.around.is_none()
-            && include.is_empty(),
-        include,
-    };
     let (rows, continues_after) = if let Some(cursor) = &arguments.cursor {
         let after = reading.event_cursor(cursor.as_str())?;
         let window = reading
@@ -170,7 +197,14 @@ pub(crate) async fn read_session(
     if rows.is_empty() {
         return Ok(nothing_yet(&reading.name));
     }
-    reading.render(&rows, &shown, continues_after).await
+    reading
+        .render(
+            rows.iter()
+                .map(|row| (parts_of(row), row_cursor(row).as_str().to_owned())),
+            &shown,
+            continues_after.map(|cursor| cursor.as_str().to_owned()),
+        )
+        .await
 }
 
 impl SessionReading<'_> {
@@ -286,23 +320,23 @@ impl SessionReading<'_> {
 
     // The rows `shown` keeps as text, cut at a page's size with the cursor of the last row taken;
     // `continues_after` names where a window that holds more goes on.
-    async fn render(
+    async fn render<'row>(
         &self,
-        rows: &[TranscriptReadRow],
+        rows: impl IntoIterator<Item = (Option<RowParts<'row>>, String)>,
         shown: &ShownRows,
-        continues_after: Option<EventCursor>,
+        continues_after: Option<String>,
     ) -> Result<String, AgentToolError> {
         let mut pieces: Vec<String> = Vec::new();
         let mut length = 0;
-        let mut taken: Option<&EventCursor> = None;
-        for row in rows {
-            let Some(parts) = parts_of(row) else {
-                taken = Some(row_cursor(row));
+        let mut taken: Option<String> = None;
+        for (parts, cursor) in rows {
+            let Some(parts) = parts else {
+                taken = Some(cursor);
                 continue;
             };
             if let Some(piece) = self.piece_of(&parts, shown).await? {
                 if !pieces.is_empty() && length + piece.text.len() > READ_PAGE_MAX_BYTES {
-                    let cursor = taken.map_or("", |cursor| cursor.as_str());
+                    let cursor = taken.as_deref().unwrap_or_default();
                     pieces.push(more_trailer(cursor));
                     return Ok(pieces.join("\n"));
                 }
@@ -319,7 +353,7 @@ impl SessionReading<'_> {
                     pieces.push(piece.text);
                 }
             }
-            taken = Some(row_cursor(row));
+            taken = Some(cursor);
         }
         if let Some(cursor) = continues_after {
             pieces.push(more_trailer(cursor.as_str()));
@@ -402,10 +436,10 @@ impl SessionReading<'_> {
             return Ok(None);
         }
         if event_type == SessionEventType::UserMessageSent.as_str() {
-            return Ok(Some(lines_after(
-                "message: ",
-                message_text_of(parts.payload),
-            )));
+            let RowContent::Available(message) = parts.content else {
+                return Ok(None);
+            };
+            return Ok(Some(lines_after("message: ", message)));
         }
         if event_type == SessionEventType::AgentToolCallInvoked.as_str() && includes(Include::Tools)
         {
@@ -414,15 +448,14 @@ impl SessionReading<'_> {
                 .get("toolName")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let text = match parts.content {
-                TranscriptRowContent::Available { body, .. } => {
-                    format!("tool {tool}: {}", body.as_str())
-                }
-                TranscriptRowContent::Large { .. } | TranscriptRowContent::Unavailable { .. } => {
-                    format!("tool {tool}")
-                }
+            let piece = match parts.content {
+                RowContent::Available(body) => lines_after(&format!("tool {tool}: "), body),
+                RowContent::Large(_) | RowContent::Unavailable => RowPiece {
+                    text: format!("tool {tool}"),
+                    served: None,
+                },
             };
-            return Ok(Some(RowPiece { text, served: None }));
+            return Ok(Some(piece));
         }
         let is_tool_end = event_type == SessionEventType::AgentToolCallCompleted.as_str()
             || event_type == SessionEventType::AgentToolCallFailed.as_str();
@@ -431,16 +464,14 @@ impl SessionReading<'_> {
         }
         let mut text = if includes(Include::Outputs) && !is_patch_body(parts.payload) {
             match parts.content {
-                TranscriptRowContent::Available { body, .. } => {
-                    format!("output {}: {}", parts.id, body.as_str())
+                RowContent::Available(body) => {
+                    format!("output {}: {}", parts.id, body)
                 }
-                TranscriptRowContent::Large { content_length } => format!(
+                RowContent::Large(content_length) => format!(
                     "output {}: {} bytes, read it with output \"{}\"",
-                    parts.id,
-                    content_length.get(),
-                    parts.id
+                    parts.id, content_length, parts.id
                 ),
-                TranscriptRowContent::Unavailable { .. } => format!("output {}", parts.id),
+                RowContent::Unavailable => format!("output {}", parts.id),
             }
         } else {
             String::new()
@@ -466,9 +497,9 @@ impl SessionReading<'_> {
     // by part until it runs past a page.
     async fn body_of(&self, parts: &RowParts<'_>) -> Result<Option<String>, AgentToolError> {
         match parts.content {
-            TranscriptRowContent::Available { body, .. } => Ok(Some(body.as_str().to_owned())),
-            TranscriptRowContent::Unavailable { .. } => Ok(None),
-            TranscriptRowContent::Large { .. } => {
+            RowContent::Available(body) => Ok(Some(body.to_owned())),
+            RowContent::Unavailable => Ok(None),
+            RowContent::Large(_) => {
                 let mut body = String::new();
                 let read = self
                     .read_body_parts(parts.id, 0, |part| {
@@ -533,6 +564,17 @@ fn parts_of(row: &TranscriptReadRow) -> Option<RowParts<'_>> {
             &entry.payload,
             &entry.content,
         ),
+    };
+    let content = if event_type == SessionEventType::UserMessageSent.as_str() {
+        RowContent::Available(message_text_of(payload))
+    } else {
+        match content {
+            TranscriptRowContent::Available { body, .. } => RowContent::Available(body.as_str()),
+            TranscriptRowContent::Unavailable { .. } => RowContent::Unavailable,
+            TranscriptRowContent::Large { content_length } => {
+                RowContent::Large(content_length.get())
+            }
+        }
     };
     Some(RowParts {
         id,

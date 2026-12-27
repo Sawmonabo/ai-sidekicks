@@ -252,10 +252,9 @@ impl JsonSchema for LineRange {
     }
 }
 
-/// The refusal for a session a person typed in a terminal, whose record its provider keeps and
-/// this computer's daemon does not.
-pub fn typed_in_terminal(session: &str) -> String {
-    format!("{session} runs in a terminal, so its record cannot be read here.")
+/// The provider could not establish which terminal record belongs to this session.
+pub fn terminal_history_unavailable(session: &str) -> String {
+    format!("The terminal record for {session} is unavailable.")
 }
 
 /// The refusal for an output id the read session holds neither a tool output nor a message under.

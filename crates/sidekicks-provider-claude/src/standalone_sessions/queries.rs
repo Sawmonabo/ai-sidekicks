@@ -11,9 +11,13 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::MAX_FRAME_BYTES;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     StandaloneTerminalActivity, StandaloneTerminalSession,
+};
+use sidekicks_provider::driver::import::terminal::{
+    READ_PAGE_MAX_BYTES, TerminalPage, TerminalRead,
 };
 use sidekicks_provider::driver::session_messages::{
     SessionWaitEnd, TerminalSessionQueries, TerminalTurn, conversation_reference,
@@ -30,11 +34,13 @@ use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::live_sessions::{ClaudeRegistryHome, TerminalSession, terminal_session};
-use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::conversation_file::peer_replies::{distribution::measure, read_terminal_turn};
+use crate::session::conversation_file::{find_claude_conversation_file, terminal_page};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::distribution::Request;
+use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 use crate::session::rules::deny_list::read_claude_deny_list;
+use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::launch::questions::{QuestionSource, run_question};
@@ -219,6 +225,51 @@ struct TerminalEntry {
 }
 
 impl ClaudeDriver {
+    /// Resolve the live terminal again before every page. Never reopen its path from a cursor.
+    pub(crate) async fn terminal_history(
+        &self,
+        request: TerminalRead,
+    ) -> Result<Option<TerminalPage>, DriverError> {
+        let target = self
+            .terminal_entry(&request.reference.to_string(), None)
+            .await?
+            .ok_or_else(gone)?;
+        let folder = target.home.config_folder();
+        let Some(guest) = &target.guest else {
+            return terminal_page(folder, &target.native, &request).await;
+        };
+        let mut stream = guest
+            .open(TerminalOperation::History {
+                folder: folder.to_owned(),
+                session: target.native,
+                request,
+            })
+            .await
+            .map_err(internal)?;
+        // A single large tool output can exceed one guest frame. Bound the encoded
+        // page by one provider line, allowing JSON escapes and the row metadata.
+        let size = tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, stream.read_reply::<usize>())
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        if size > 6 * CLAUDE_OUTPUT_LINE_MAX_BYTES + READ_PAGE_MAX_BYTES {
+            return Err(internal(std::io::Error::from(
+                std::io::ErrorKind::InvalidData,
+            )));
+        }
+        let mut bytes = Vec::new();
+        while bytes.len() < size {
+            let part = stream.read_bytes_reply().await.map_err(internal)?;
+            if part.len() != MAX_FRAME_BYTES.min(size - bytes.len()) {
+                return Err(internal(std::io::Error::from(
+                    std::io::ErrorKind::InvalidData,
+                )));
+            }
+            bytes.extend_from_slice(&part);
+        }
+        serde_json::from_slice(&bytes).map_err(internal)
+    }
+
     /// Compare the current registry socket with the process in the supported listing.
     pub(crate) async fn terminal_receiver(
         &self,

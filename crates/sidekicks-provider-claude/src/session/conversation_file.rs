@@ -35,6 +35,7 @@ use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_fol
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
 mod import;
+pub(crate) use import::terminal_page;
 pub(crate) mod lines;
 pub(crate) mod peer_replies;
 pub(crate) mod plans;
