@@ -6,6 +6,9 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::record::RecordKey;
 use crate::wire::text::pattern_text;
 
+/// Maximum byte length of the ASCII id carried in a provider field.
+pub const PROVIDER_ID_MAX_LEN: usize = 32;
+
 pattern_text! {
     /// A provider's id as its driver declares it: a lowercase letter, then up to 31 lowercase
     /// letters, digits or hyphens. Opaque to every client, which never branches on its value.
@@ -16,7 +19,7 @@ pattern_text! {
 /// can call, so a table of ids is checked when it compiles.
 pub const fn is_provider_id(id: &str) -> bool {
     let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 || !bytes[0].is_ascii_lowercase() {
+    if bytes.is_empty() || bytes.len() > PROVIDER_ID_MAX_LEN || !bytes[0].is_ascii_lowercase() {
         return false;
     }
     let mut i = 1;

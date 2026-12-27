@@ -197,7 +197,7 @@ macro_rules! workflow_definition_read {
         pub struct $name {
             /// The workflow.
             pub id: WorkflowDefinitionId,
-            /// Its name.
+            /// Its name in this version.
             pub name: NonEmptyText,
             /// The version read's number.
             pub version_number: SafeInt<1>,
@@ -290,9 +290,9 @@ workflow_definition_read! {
     }
 }
 
-/// The `workflow.definition.read` result, its tags riding the document. The webhook token is never
-/// read back, only its hash is kept, so the reply carries the token's dates and the last fire's
-/// outcome, a last use only beside the token's creation.
+/// The `workflow.definition.read` result. Only the latest version includes live pins and tags.
+/// Older documents retain their saved name and layout. Only the token's hash is kept, so the
+/// reply carries its dates and the last fire's outcome, never the token itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 #[garde(allow_unvalidated)]

@@ -53,7 +53,7 @@ interface WorkflowDefinitionCreateResponse {
 // WorkflowDefinitionRead — workflow.definition.read
 interface WorkflowDefinitionReadRequest {
   definitionId: WorkflowDefinitionId;
-  version?: number; // omit for latest
+  version?: number; // Older versions retain name and layout. Only the latest has live pins and tags.
 }
 interface WorkflowDefinitionReadResponse {
   id: WorkflowDefinitionId;

@@ -18,8 +18,8 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentHashedBody,
-    WorkflowDocumentSchemaVersion, WorkflowVersionId,
+    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentSchemaVersion, WorkflowName,
+    WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::layout::WorkflowLayoutError;
 use sidekicks_contracts::workflow::definition::methods::{
@@ -51,6 +51,7 @@ use crate::definitions::library::{
     PreparedVersion, WorkflowLibrary, checked_definition, name_holder_statement,
 };
 use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
+use crate::definitions::stored_document::StoredDocumentError;
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::expressions::save_check::DocumentReferences;
 use crate::kinds::NodeKindTable;
@@ -183,6 +184,9 @@ pub(crate) enum WorkflowDefinitionStoreError {
     /// The document's hashed body cannot be canonicalized, such as one nesting past the ceiling.
     #[error("the workflow document cannot be hashed")]
     Canonicalization(#[from] CanonicalizationRefusal),
+    /// The canonical body cannot be read back as a stored document.
+    #[error(transparent)]
+    StoredDocument(#[from] StoredDocumentError),
     /// The writer did not keep the write.
     #[error("the workflow library's write was not kept")]
     Write(#[from] WriteError),
@@ -229,9 +233,9 @@ pub(crate) struct WorkflowDefinitionStore {
     pub(crate) changes_for_clients: crate::subscription::WorkflowChanges,
 }
 
-/// A create's bound body, its hash and the locks of its full-tier Code steps.
+/// A create's name, canonical body and hash, and the locks of its full-tier Code steps.
 struct FirstVersion<'a> {
-    body: WorkflowDocumentHashedBody,
+    name: &'a WorkflowName,
     hash: WorkflowDocumentHash,
     locks: &'a CodeLocks,
 }
@@ -313,10 +317,9 @@ impl WorkflowDefinitionStore {
                     .ok_or_else(|| DefinitionRefusal::Expired(crate::agent_tools::expired()))??,
                 None => validate.await?,
             };
-            let body = references.bind(document);
             let first_version = FirstVersion {
-                hash: hash_workflow_body(&body)?,
-                body,
+                name: &document.name,
+                hash: hash_workflow_body(&references.bind(document))?,
                 locks: &self
                     .packages
                     .lock(&document.nodes, imported, &mut author.cancel_before_queue)
@@ -368,7 +371,7 @@ impl WorkflowDefinitionStore {
             hashed_body.name = copy_name;
             let first_version = FirstVersion {
                 hash: hash_workflow_body(&hashed_body)?,
-                body: hashed_body.clone(),
+                name: &hashed_body.name,
                 locks: &locks,
             };
             if let Some(created) = self
@@ -424,11 +427,10 @@ impl WorkflowDefinitionStore {
     ) -> Result<WorkflowDefinitionUpdateResponse, WorkflowDefinitionStoreError> {
         let definition_id = request.definition_id;
         let document = &request.document;
-        let body = references.bind(document);
         let WorkflowDocumentHash {
             canonical_body,
             content_hash,
-        } = hash_workflow_body(&body)?;
+        } = hash_workflow_body(&references.bind(document))?;
         let retry_packages = request.builder_save == Some(WorkflowBuilderSave::RetryPackages);
         let restored = request.restored_version_number.filter(|_| !retry_packages);
         let mut cancel = author.cancel_before_queue.clone();
@@ -558,7 +560,7 @@ impl WorkflowDefinitionStore {
             definition_id,
             Some(workflow_version_id),
         ));
-        let prepared = PreparedVersion::new(body, &locks);
+        let prepared = PreparedVersion::new(&canonical_body, &locks)?;
         let publication = self.version_changes.acquire(definition_id).await;
         crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
         let result = self
@@ -621,7 +623,7 @@ impl WorkflowDefinitionStore {
         let document = &request.document;
         let origin = request.origin;
         let FirstVersion {
-            body,
+            name,
             hash:
                 WorkflowDocumentHash {
                     canonical_body,
@@ -629,7 +631,6 @@ impl WorkflowDefinitionStore {
                 },
             locks,
         } = first_version;
-        let name = &body.name;
         let workflow_version_id = mint_workflow_version_id();
         let created_at = WireInstant::now();
         let name_folded = fold_name(name.as_str());
@@ -703,7 +704,7 @@ impl WorkflowDefinitionStore {
             statements.push(check_new_draft(request.expected_draft.as_deref()));
             statements.push(clear_workflow_draft_statement(None));
         }
-        let prepared = PreparedVersion::new(body, locks);
+        let prepared = PreparedVersion::new(&canonical_body, locks)?;
         crate::agent_tools::admit(author.cancel_before_queue.as_ref())
             .map_err(DefinitionRefusal::Expired)?;
         let result = self

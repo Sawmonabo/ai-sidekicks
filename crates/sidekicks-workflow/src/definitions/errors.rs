@@ -150,6 +150,7 @@ impl From<WorkflowDefinitionStoreError> for HandlerError {
             WorkflowDefinitionStoreError::Refused(refusal) => Self::Refused(refusal.into()),
             WorkflowDefinitionStoreError::NotFound(not_found) => Self::Refused(not_found.into()),
             fault @ (WorkflowDefinitionStoreError::Canonicalization(_)
+            | WorkflowDefinitionStoreError::StoredDocument(_)
             | WorkflowDefinitionStoreError::Write(_)
             | WorkflowDefinitionStoreError::Database(_)
             | WorkflowDefinitionStoreError::Pool(_)

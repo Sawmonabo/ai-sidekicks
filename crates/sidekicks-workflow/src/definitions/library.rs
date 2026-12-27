@@ -7,13 +7,13 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
-use sidekicks_contracts::jsonrpc::byte_length::fits_response;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowWebhookActivity, WorkflowWebhookDates, WorkflowWebhookGenerationId,
     WorkflowWebhookLastFire,
@@ -81,12 +81,15 @@ const WEBHOOK_SQL: &str = "SELECT version.id AS version_id,
   ORDER BY version.version_number DESC LIMIT 1";
 
 // One statement, so the definition, its version and its token are read from one snapshot. The
-// layout a read serves is the definition's own at the latest version and the snapshot otherwise.
+// latest document carries live layout, pins and tags. An older document follows the immutable
+// version read, including its own layout and no later pins or tags.
 const READ_DEFINITION_SQL: &str = "WITH latest AS (
     SELECT MAX(version_number) AS number FROM workflow_versions WHERE definition_id = @definition_id
   )
-  SELECT definition.name,
-    definition.layout_json AS definition_layout_json, definition.pin_data_json, definition.tags,
+  SELECT definition.layout_json AS definition_layout_json,
+    CASE WHEN version.version_number = latest.number
+      THEN definition.pin_data_json END AS pin_data_json,
+    CASE WHEN version.version_number = latest.number THEN definition.tags END AS tags,
     definition.permission_level, definition.background_browser, definition.provider,
     definition.webhook_last_fire_at, definition.webhook_last_fire_outcome,
     definition.created_at, definition.deleted_at,
@@ -530,7 +533,7 @@ fn document_from_row(
 ) -> Result<WorkflowDocument, WorkflowLibraryError> {
     let layout_json: Option<String> = row.get(layout_column(row)?)?;
     let pin_data_json: Option<String> = row.get(column(row, "pin_data_json")?)?;
-    let tags_json: String = row.get(column(row, "tags")?)?;
+    let tags_json: Option<String> = row.get(column(row, "tags")?)?;
     let schema_version: String = row.get(column(row, "schema_version")?)?;
     let body = match bound {
         Some(body) => body,
@@ -544,7 +547,7 @@ fn document_from_row(
             body,
             layout_json: layout_json.as_deref(),
             pin_data_json: pin_data_json.as_deref(),
-            tags_json: Some(&tags_json),
+            tags_json: tags_json.as_deref(),
         },
     )?)
 }
@@ -574,7 +577,8 @@ fn read_definition_from_row(
     let read = WorkflowDefinitionReadWithoutWebhookToken {
         package_warnings,
         id: definition_id,
-        name: text_column(row, column(row, "name")?, closed_word)?,
+        name: NonEmptyText::new(document.name.as_str().to_owned())
+            .expect("a workflow name has at least one character"),
         version_number: safe_int_column(row, column(row, "version_number")?)?,
         workflow_version_id: webhook.workflow_version_id,
         content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
@@ -620,12 +624,17 @@ pub(super) struct PreparedVersion {
 }
 
 impl PreparedVersion {
-    /// Take the exact body used to compute the version hash.
-    pub(super) fn new(body: WorkflowDocumentHashedBody, locks: &CodeLocks) -> Self {
-        Self {
+    /// Parse the same canonical bytes the next read will see. Number spellings in
+    /// the author's request can change when the body is canonicalized.
+    pub(super) fn new(
+        canonical_body: &str,
+        locks: &CodeLocks,
+    ) -> Result<Self, StoredDocumentError> {
+        let body = parse_stored_workflow_body(canonical_body)?;
+        Ok(Self {
             warnings: locks.warnings(&body.nodes),
             body,
-        }
+        })
     }
 }
 
@@ -667,7 +676,7 @@ pub(super) fn checked_definition(
                         Box::new(error),
                     )
                 })?;
-            if !fits_response(&response) {
+            if !response.fits_after_edits() {
                 return Err(rusqlite::Error::FromSqlConversionFailure(
                     index,
                     rusqlite::types::Type::Text,

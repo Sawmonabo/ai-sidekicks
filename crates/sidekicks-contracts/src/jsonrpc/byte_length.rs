@@ -164,19 +164,21 @@ pub fn fits_budget<T: Serialize>(value: &T, budget_bytes: usize) -> garde::Resul
 
 /// Whether a result fits a success reply with the largest legal request id. Check the
 /// desktop's measurement and the actual JSON written by the service, whose number spellings
-/// can take more bytes. Neither measurement materializes the reply.
-pub fn fits_response<T: Serialize>(result: &T) -> bool {
+/// can take more bytes. Leave room for later growth in fields that can change independently.
+/// Neither measurement materializes the reply.
+pub(crate) fn fits_response<T: Serialize>(result: &T, growth: usize) -> bool {
     const RESULT_BYTES: usize = MAX_MESSAGE_BYTES
         - JSON_RPC_ID_MAX_BYTES
         - JSONRPC_VERSION.len()
         - r#"{"jsonrpc":"","id":,"result":}"#.len();
-    if fits_budget(result, RESULT_BYTES).is_err() {
+    let budget = RESULT_BYTES.saturating_sub(growth);
+    if fits_budget(result, budget).is_err() {
         return false;
     }
     let mut count = ByteCount::default();
     let (written, attachments) = collect_attachments(|| serde_json::to_writer(&mut count, result));
     written.is_ok()
-        && count.bytes + attachments.iter().map(bytes::Bytes::len).sum::<usize>() <= RESULT_BYTES
+        && count.bytes + attachments.iter().map(bytes::Bytes::len).sum::<usize>() <= budget
 }
 
 #[cfg(test)]
