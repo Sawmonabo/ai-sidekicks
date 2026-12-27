@@ -49,7 +49,7 @@ pub struct TerminalScreen<L: EventListener> {
     /// The listener's own copy, which finds and answers the questions the screen leaves.
     listener: L,
     scrollback: ScrollbackWindow,
-    /// How many bytes of output the screen has taken since the shell started.
+    /// The end of this shell's output, including any initial display history.
     output_offset: u64,
     /// The ends of the questions the listener found in the chunk being drawn, kept for its room.
     question_ends: Vec<usize>,
@@ -65,7 +65,7 @@ pub(crate) struct TerminalSize {
 
 /// Refuses a screen size the terminal cannot take: rows below one or columns below two, or either
 /// past `i16::MAX`, which Windows' console cannot hold. Fails with `InvalidInput`.
-pub(crate) fn check_screen_size(rows: u16, columns: u16) -> io::Result<()> {
+pub fn check_screen_size(rows: u16, columns: u16) -> io::Result<()> {
     let largest = i16::MAX.cast_unsigned();
     let is_valid_rows = (MIN_SCREEN_LINES..=usize::from(largest)).contains(&usize::from(rows));
     let is_valid_columns = (MIN_COLUMNS..=usize::from(largest)).contains(&usize::from(columns));
@@ -82,7 +82,10 @@ pub(crate) fn check_screen_size(rows: u16, columns: u16) -> io::Result<()> {
 impl<L: ScreenListener> TerminalScreen<L> {
     /// A blank screen of `rows` by `columns` cells that keeps no history of its own, since the
     /// scrollback window holds it.
-    pub(crate) fn new(rows: u16, columns: u16, listener: L) -> Self {
+    pub(crate) fn new(rows: u16, columns: u16, listener: L, history: Bytes) -> Self {
+        let mut scrollback = ScrollbackWindow::new();
+        let output_offset = u64::try_from(history.len()).expect("a window fits in 64 bits");
+        scrollback.append(history);
         let config = Config {
             scrolling_history: 0,
             ..Config::default()
@@ -90,8 +93,8 @@ impl<L: ScreenListener> TerminalScreen<L> {
         Self {
             term: Term::new(config, &TerminalSize { rows, columns }, listener.clone()),
             listener,
-            scrollback: ScrollbackWindow::new(),
-            output_offset: 0,
+            scrollback,
+            output_offset,
             question_ends: Vec::new(),
         }
     }

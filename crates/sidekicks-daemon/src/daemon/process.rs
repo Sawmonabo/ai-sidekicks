@@ -20,6 +20,7 @@ use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_session::run::turn_capture::TurnCapturing;
 use sidekicks_session::search::index::live::LiveIndex;
 use sidekicks_shell::orphan::guard::OrphanGuard;
+use sidekicks_shell::table::ShellTable;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::data_folder;
@@ -165,6 +166,8 @@ pub(crate) struct DaemonProcess {
     /// The session services: the stop ends the queue, the renames' name pushes, the highlighter
     /// and the terminals, and lets the rest go before the database file closes.
     pub(crate) session: Option<SessionServices>,
+    /// The gateway's live shell table, retained until the terminal drain.
+    shells: Option<Arc<ShellTable>>,
     /// What a restart or the person's Stop left in the sessions, settled; the person's Stop
     /// drains the live runs through it once the drivers are shut down.
     pub(crate) restart_settle: Option<Arc<RestartSettle>>,
@@ -274,6 +277,7 @@ impl DaemonProcess {
             repo: None,
             repo_attachments: None,
             session: None,
+            shells: None,
             restart_settle: None,
             session_attachments: None,
             turn_capturing: None,

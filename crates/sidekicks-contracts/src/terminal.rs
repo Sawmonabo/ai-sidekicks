@@ -232,6 +232,14 @@ pub struct TerminalListEntry {
     pub is_conversation: Option<True>,
     /// The shell.
     pub terminal_id: TerminalId,
+    /// The original tab across deliberate restarts. Only `terminal_id` addresses a process.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TerminalId")]
+    pub restored_tab_id: Option<TerminalId>,
     /// Its title.
     pub title: BoundedText<1, SHELL_TITLE_MAX_LEN>,
     /// Where its process stands.

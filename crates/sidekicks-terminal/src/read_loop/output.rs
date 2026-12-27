@@ -12,6 +12,12 @@ use crate::read_loop::control::TerminalControl;
 
 /// Takes a shell's output before the screen copy, the scrollback and the caller see it.
 pub trait OutputFilter: Send + 'static {
+    /// Take any display history before the first read. It never goes through the
+    /// new terminal's parser, question handlers, or live output channel.
+    fn take_history(&mut self) -> Bytes {
+        Bytes::new()
+    }
+
     /// Appends to `kept` what stays of `chunk`; it may hold bytes back for a later chunk.
     fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>);
 

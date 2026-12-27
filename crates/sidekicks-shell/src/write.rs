@@ -570,6 +570,12 @@ impl ShellInput {
             .expect("no panic holds a shell's pastes, since a panic ends the daemon")
     }
 
+    /// Includes partial pastes and input which has not yet reached the prompt tracker.
+    pub(crate) fn has_pending_input(&self) -> bool {
+        let waiting = !self.lock_waiting_writes().is_empty();
+        waiting || self.lock_pastes().is_busy()
+    }
+
     fn lock_waiting_writes(&self) -> MutexGuard<'_, HashMap<TransportId, usize>> {
         self.waiting_writes
             .lock()

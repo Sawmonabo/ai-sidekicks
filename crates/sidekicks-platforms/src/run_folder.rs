@@ -307,6 +307,22 @@ impl DaemonRunFolder {
         Ok(())
     }
 
+    /// Consume the previous restart's private history before interpreting it.
+    /// A failed read or a later crash cannot reopen the same tabs a second time.
+    pub fn take_terminal_history(&self) -> io::Result<Option<File>> {
+        let Some(parent) = self.hold_private_if_present().map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let history = RunFile::TerminalHistory;
+        let Some((file, facts)) =
+            parent.open_isolated_file(&self.folder_path, Path::new(history.name()))?
+        else {
+            return Ok(None);
+        };
+        self.remove_selected_file(&parent, &history.path(self), &file, facts)?;
+        Ok(Some(file))
+    }
+
     /// Remove a private run file only while it still names the selected entry.
     /// Refuse a change in parent, identity, access or file metadata during cleanup.
     pub(crate) fn remove_file(&self, parent: &HeldFolder, path: &Path) -> io::Result<()> {

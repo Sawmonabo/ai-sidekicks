@@ -253,6 +253,7 @@ async fn start_terminal(
         .map(String::as_str)
         .collect::<Vec<_>>();
     let mut start = plan_shell_start(ShellStartInput {
+        size: crate::start::INITIAL_SHELL_SIZE,
         program: &startup.program,
         folder: &folder,
         environment: SessionEnvironment {

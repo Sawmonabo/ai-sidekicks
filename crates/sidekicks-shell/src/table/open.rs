@@ -38,7 +38,8 @@ use crate::integration::injection::{ShellMarkNonce, discard_mark_nonce_file, min
 use crate::list::ShellListFollowers;
 use crate::output::screen::ShellScreenListener;
 use crate::output::stream::ShellOutputEnd;
-use crate::record::{ShellOpenKey, ShellRecord};
+use crate::output::stream::ShellOutputSource as _;
+use crate::record::{ShellOpenKey, ShellOrigin, ShellRecord};
 use crate::refusals::chat_unsupported;
 use crate::sandbox::{Sandbox, SandboxStartError};
 use crate::start::{
@@ -176,7 +177,13 @@ impl ShellTable {
             .runtime
             .spawn(async move {
                 let started = table
-                    .start_shell(&session_id, key.clone(), sandbox.as_ref(), open_sequence)
+                    .start_shell(
+                        &session_id,
+                        key.clone(),
+                        sandbox.as_ref(),
+                        open_sequence,
+                        None,
+                    )
                     .await;
                 {
                     let mut sessions = table.lock_sessions();
@@ -194,12 +201,13 @@ impl ShellTable {
 }
 
 impl TableShared {
-    async fn start_shell(
+    pub(super) async fn start_shell(
         self: &Arc<Self>,
         session_id: &SessionId,
         key: ShellOpenKey,
         sandbox: Option<&Sandbox>,
         open_sequence: u64,
+        restored: Option<super::restart::SavedTab>,
     ) -> Result<TerminalOpenResponse, HandlerError> {
         self.refuse_if_closing(session_id)?;
         let terminal_id =
@@ -210,14 +218,25 @@ impl TableShared {
                 .await;
         }
         let mut program = None;
-        let mut folder = PathBuf::new();
+        let (mut origin, history) = match restored {
+            Some(tab) => tab.into_launch(),
+            None => (
+                ShellOrigin {
+                    folder: PathBuf::new(),
+                    place: None,
+                    size: INITIAL_SHELL_SIZE,
+                    restored_tab_id: None,
+                },
+                bytes::Bytes::new(),
+            ),
+        };
         let launch = match self
             .prepare_launch(
                 session_id,
                 &terminal_id,
                 open_sequence,
                 &mut program,
-                &mut folder,
+                &mut origin,
                 sandbox,
             )
             .await
@@ -249,12 +268,12 @@ impl TableShared {
             terminal_id.clone(),
             key,
             title,
-            folder,
+            origin,
             Arc::clone(&self.record_deps),
             list.clone(),
         );
         match launch {
-            Ok(launch) => self.launch_shell(&record, list, launch).await,
+            Ok(launch) => self.launch_shell(&record, list, launch, history).await,
             Err(HandlerError::Internal(error)) => record_failure(&record, error.as_ref()),
             Err(error @ (HandlerError::Canceled | HandlerError::Refused(_))) => {
                 record_failure(&record, &error)
@@ -343,7 +362,12 @@ impl TableShared {
                     id,
                     key,
                     program.title.clone(),
-                    folder,
+                    ShellOrigin {
+                        folder,
+                        place: working.place,
+                        size: INITIAL_SHELL_SIZE,
+                        restored_tab_id: None,
+                    },
                     Arc::clone(&table.record_deps),
                     list,
                 );
@@ -446,13 +470,20 @@ impl TableShared {
         terminal_id: &TerminalId,
         open_sequence: u64,
         program: &mut Option<String>,
-        folder: &mut PathBuf,
+        origin: &mut ShellOrigin,
         sandbox: Option<&Sandbox>,
     ) -> Result<Launch, HandlerError> {
         let place = loop {
-            let working = (self.deps.read_working_folder)(*session_id).await?;
+            let mut working = (self.deps.read_working_folder)(*session_id).await?;
             if working.shape == SessionShape::Chat {
                 return Err(chat_unsupported(session_id).into());
+            }
+            if origin.restored_tab_id.is_some() {
+                // Never reinterpret a saved path in a different distribution or on the host.
+                if working.place != origin.place || working.working_folder.is_none() {
+                    return Err(session_not_found(session_id).into());
+                }
+                working.working_folder = Some(origin.folder.clone());
             }
             let inspection = match &working.place {
                 Some(Place::Wsl(place)) => crate::wsl::inspect(
@@ -489,9 +520,11 @@ impl TableShared {
             if let Some(error) = failure {
                 return Err(internal(error));
             }
-            *folder = working.working_folder.expect("the inspected folder exists");
+            origin.folder = working.working_folder.expect("the inspected folder exists");
+            origin.place = working.place.clone();
             break working.place;
         };
+        let folder = &mut origin.folder;
         let program = program.as_deref().expect("the account's program was read");
         let settings = (self.deps.read_shell_settings)(*session_id).await?;
         if let Some(sandbox) = sandbox {
@@ -523,6 +556,7 @@ impl TableShared {
                 folder,
                 terminal_id.clone(),
                 program,
+                origin.size,
             )
             .await
             .map_err(internal)?;
@@ -546,6 +580,7 @@ impl TableShared {
             }
         };
         let request = plan_shell_start(ShellStartInput {
+            size: origin.size,
             program,
             environment: SessionEnvironment {
                 base: &self.deps.base_environment.snapshot(),
@@ -583,6 +618,7 @@ impl TableShared {
         record: &Arc<ShellRecord>,
         list: ShellListFollowers,
         launch: Launch,
+        history: bytes::Bytes,
     ) {
         let listening = Arc::clone(record);
         let listen = move |answers| listening.listen(answers);
@@ -592,7 +628,10 @@ impl TableShared {
                 marks,
                 spawn_nonce,
             } => {
-                let filter = record.marks.mark_filter(&marks.nonce, list);
+                let filter = record
+                    .marks
+                    .mark_filter(&marks.nonce, list)
+                    .with_history(history);
                 let started = self.deps.terminals.spawn(*request, listen, filter).await;
                 (started, Some(marks), Some(spawn_nonce))
             }
@@ -601,12 +640,13 @@ impl TableShared {
                 stream,
                 rules,
             } => {
-                let filter = record.marks.mark_filter(&nonce, list);
+                let filter = record.marks.mark_filter(&nonce, list).with_history(history);
+                let size = record.size();
                 let started = self.deps.terminals.attach(
                     stream,
                     rules,
-                    INITIAL_SHELL_SIZE.rows,
-                    INITIAL_SHELL_SIZE.columns,
+                    size.rows,
+                    size.columns,
                     listen,
                     filter,
                 );

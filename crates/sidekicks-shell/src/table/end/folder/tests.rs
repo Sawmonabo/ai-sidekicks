@@ -320,7 +320,12 @@ fn record_carrying(shared: &Arc<TableShared>, spawn_nonce: &str) -> Arc<ShellRec
             sandbox: None,
         },
         "sh".to_owned(),
-        std::env::temp_dir(),
+        crate::record::ShellOrigin {
+            folder: std::env::temp_dir(),
+            place: None,
+            size: crate::start::INITIAL_SHELL_SIZE,
+            restored_tab_id: None,
+        },
         Arc::clone(&shared.record_deps),
         list,
     );

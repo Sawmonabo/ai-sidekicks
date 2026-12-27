@@ -24,7 +24,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followShellList } from "#renderer/services/daemon/terminal/list.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
-import type { ShellHistory } from "../history.js";
+import { tabIdOf, type ShellHistory } from "../history.js";
 import { isLinkLoss } from "../link.js";
 import { forgetUnlistedShells } from "../bridge-shells.js";
 import { useShellFocus, type TakeShellFocus } from "./useShellFocus.js";
@@ -204,14 +204,17 @@ export function useSessionShells(
         : frame.terminals;
       const deliberateOpen = isFirstRead && !isPassive && requested === undefined;
       const focus = deliberateOpen ? visitFocus.current : undefined;
-      publish((current) => ({
-        ...current,
-        ...activeShellAfter(current, terminals, focus),
-        terminals,
-        heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
-          terminals.some((shell) => shell.terminalId === asked),
-        ),
-      }));
+      publish((current) => {
+        const view = restoreLayout(current, terminals);
+        return {
+          ...view,
+          ...activeShellAfter(view, terminals, focus),
+          terminals,
+          heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
+            terminals.some((shell) => shell.terminalId === asked),
+          ),
+        };
+      });
       if (deliberateOpen && terminals.length === 0) {
         requestShell(focus, { endedOnArrival: [...endedOnArrival] });
       }
@@ -444,6 +447,39 @@ function shownAfterOpen(
     splitFrom: undefined,
     activeTerminalId: terminalId,
     awaitedTerminalId: undefined,
+  };
+}
+
+// Only remap view state. A reply may have named a tab just before its first list was lost.
+// Never retarget a pending close, control change or input binding.
+function restoreLayout(
+  current: SessionShellsState,
+  terminals: readonly TerminalListEntry[],
+): SessionShellsState {
+  if (!terminals.some((entry) => entry.restoredTabId !== undefined)) return current;
+  const idNow = (id: TerminalId): TerminalId => {
+    const tab = tabIdOf(current.terminals, id);
+    return terminals.find((entry) => entry.restoredTabId === tab)?.terminalId ?? id;
+  };
+  const { activeTerminalId, awaitedTerminalId, split, splitFrom } = current;
+  const active = activeTerminalId === undefined ? undefined : idNow(activeTerminalId);
+  const awaited = awaitedTerminalId === undefined ? undefined : idNow(awaitedTerminalId);
+  const pair: ShellPair | undefined = split && [idNow(split[0]), idNow(split[1])];
+  if (
+    active === activeTerminalId &&
+    awaited === awaitedTerminalId &&
+    pair?.[0] === split?.[0] &&
+    pair?.[1] === split?.[1]
+  ) {
+    return current;
+  }
+  return {
+    ...current,
+    activeTerminalId: active,
+    awaitedTerminalId: awaited,
+    splitFrom: splitFrom === undefined ? undefined : idNow(splitFrom),
+    split: pair,
+    shownTerminalIds: pair ?? [],
   };
 }
 

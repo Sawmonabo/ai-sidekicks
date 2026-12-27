@@ -43,6 +43,8 @@ const FALLBACK_SHELL_LANG: &str = "en_US.UTF-8";
 
 /// What one shell's start is prepared from, read at each open.
 pub(crate) struct ShellStartInput<'a> {
+    /// The tab's last size on restore, or the initial size for a new tab.
+    pub(crate) size: ShellSize,
     /// The login program read on the host that starts this shell.
     pub(crate) program: &'a str,
     /// The captured base environment with the session's rows, as a project's command gets it.
@@ -144,8 +146,8 @@ pub(crate) async fn plan_shell_start(
         starts_with_agent: false,
         shell: shell_command(&input).await?,
         working_directory: input.folder.to_path_buf(),
-        rows: INITIAL_SHELL_SIZE.rows,
-        columns: INITIAL_SHELL_SIZE.columns,
+        rows: input.size.rows,
+        columns: input.size.columns,
         shell_start: input.shell_mode,
     };
     Ok(translate_spawn_cwd(
@@ -282,6 +284,7 @@ mod tests {
         let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
 
         let plan = plan_shell_start(ShellStartInput {
+            size: super::INITIAL_SHELL_SIZE,
             program: "/bin/sh",
             environment: SessionEnvironment {
                 base: &[],

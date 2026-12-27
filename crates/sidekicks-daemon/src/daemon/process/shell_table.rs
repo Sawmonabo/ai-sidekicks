@@ -40,6 +40,8 @@ use tokio::runtime::Handle;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::process::providers::Providers;
 
+pub(super) mod restart;
+
 /// What the shell table is built from.
 pub(crate) struct ShellTableStart<'start> {
     /// Terminal and provider ownership are scoped to these session services.

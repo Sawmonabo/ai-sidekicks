@@ -73,9 +73,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   );
   useLayoutEffect(() => {
     if (terminals !== undefined && isFocused) {
-      history.active = activeTerminalId;
-      history.split = split;
-      history.keepListed(terminals);
+      history.remember(terminals, activeTerminalId, split);
     }
   }, [terminals, activeTerminalId, split, history, isFocused]);
   const splitId = useId();

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 
 /// The most output one shell's scrollback window holds, in bytes.
-pub(crate) const SCROLLBACK_WINDOW_BYTES: usize = 1024 * 1024;
+pub const SCROLLBACK_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// One appended chunk and where its first line feed is, so a trim finds the next line's start
 /// without scanning the whole window again.

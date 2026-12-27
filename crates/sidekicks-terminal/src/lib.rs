@@ -48,7 +48,8 @@ pub use kill::KillError;
 pub use pty::{CommandLine, ShellCommand, SpawnRequest};
 pub use read_loop::control::WriteTaken;
 pub use read_loop::output::{OutputFilter, TerminalEvent, TerminalOutput};
-pub use screen::{ScreenListener, ScrollbackRead, TerminalScreen};
+pub use screen::{ScreenListener, ScrollbackRead, TerminalScreen, check_screen_size};
+pub use scrollback::SCROLLBACK_WINDOW_BYTES;
 pub use sidekicks_platforms::TerminalSignal;
 
 /// One terminal's handle for its life, minted at its spawn and stored nowhere.
@@ -195,7 +196,7 @@ impl Terminals {
         &self,
         request: SpawnRequest,
         listen: impl FnOnce(TerminalAnswers) -> L,
-        filter: F,
+        mut filter: F,
     ) -> Result<SpawnedTerminal<L>, TerminalError>
     where
         L: ScreenListener,
@@ -220,12 +221,13 @@ impl Terminals {
         let console_read = sidekicks_platforms::child_process_id(&opened.pty)
             .filter(|_| sidekicks_platforms::DOES_CONSOLE_COUNT_WAITING_INPUT)
             .map(|process_id| self.console_input_read(process_id));
+        let history = filter.take_history();
         let started = read_loop::start_read_loop(
             &runtime,
             &format!("terminal {handle}"),
             opened,
             console_read,
-            move |answers| TerminalScreen::new(rows, columns, listen(answers)),
+            move |answers| TerminalScreen::new(rows, columns, listen(answers), history),
             filter,
         )
         .map_err(TerminalError::Spawn)?;

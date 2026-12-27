@@ -70,6 +70,7 @@ use crate::write::run_command::{CommandShell, ShellRunRequest, ShellRunStart, st
 pub(crate) mod end;
 mod open;
 mod output;
+pub mod restart;
 
 /// Reads a session's shape and working folder; refuses a session this daemon does not hold
 /// `session.notFound`.
@@ -864,6 +865,7 @@ fn read_entry(
     Some(TerminalListEntry {
         is_conversation: shell.key.is_conversation().then(Default::default),
         terminal_id: shell.terminal_id.clone(),
+        restored_tab_id: shell.restored_tab_id.clone(),
         title,
         status: shell.status(),
         holder,

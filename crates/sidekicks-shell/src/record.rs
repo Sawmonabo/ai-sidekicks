@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use bytes::Bytes;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::control::TerminalControlChangedPayload;
 use sidekicks_contracts::terminal::{
@@ -22,12 +22,11 @@ use sidekicks_contracts::terminal::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{
-    OutputFilter, PasteCut, PastePart, ScrollbackRead, TerminalAnswers, TerminalError,
-    TerminalHandle, TerminalScreen, TerminalWriteError, Terminals,
+    PasteCut, PastePart, ScrollbackRead, TerminalAnswers, TerminalError, TerminalHandle,
+    TerminalScreen, TerminalWriteError, Terminals,
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -47,10 +46,10 @@ use crate::output::stream::{ShellOutputEnd, ShellOutputSource};
 use crate::paste::HolderAfterChange;
 use crate::refusals::{output_subscription_not_found, terminal_not_found};
 use crate::resize::{ResizeTerminal, ShellResizeError, ShellResizeQueue, ShellSize};
-use crate::start::INITIAL_SHELL_SIZE;
 use crate::table::end::ClosingShell;
 use crate::write::{ShellInput, ShellInputHooks};
 
+mod marks;
 mod recent_output;
 
 /// A shell's screen copy and scrollback window, as the terminal shares them with its read loop.
@@ -76,6 +75,8 @@ pub(crate) struct ShellRecordDeps {
 /// How many of each mark a shell has reported, and the exit code its last end mark carried.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShellMarksSeen {
+    /// A command end alone does not prove the next prompt is ready.
+    pub(crate) at_prompt: bool,
     /// Its prompt marks.
     pub(crate) prompts: u64,
     /// Its command start marks.
@@ -110,6 +111,7 @@ pub(crate) struct ShellMarkState {
 /// again when a read changes the command marks.
 pub(crate) struct ShellMarkFilter {
     reader: ShellMarkReader,
+    history: Bytes,
     offset: u64,
     marks: Vec<ShellMark>,
     state: Arc<ShellMarkState>,
@@ -161,6 +163,18 @@ impl ShellOpenKey {
     }
 }
 
+/// Launch details resolved before admitting the tab. Restoring a tab grants no process rights.
+pub(crate) struct ShellOrigin {
+    /// The folder used by the launch, resolved in the selected place.
+    pub(crate) folder: PathBuf,
+    /// The host or selected distribution.
+    pub(crate) place: Option<Place>,
+    /// Initial dimensions of this PTY.
+    pub(crate) size: ShellSize,
+    /// The original tab on a restart, absent on an ordinary open.
+    pub(crate) restored_tab_id: Option<TerminalId>,
+}
+
 /// One shell of a session, as the shell table holds it.
 pub(crate) struct ShellRecord {
     /// The shell's session.
@@ -173,6 +187,10 @@ pub(crate) struct ShellRecord {
     pub(crate) program_name: String,
     /// Its initial folder, already canonicalized for a terminal held by a sandbox.
     pub(crate) start_folder: PathBuf,
+    /// The launch location, even if the session moves while the terminal is open.
+    pub(crate) place: Option<Place>,
+    /// Original tab identity for view restoration only.
+    pub(crate) restored_tab_id: Option<TerminalId>,
     /// Who may write to it, size it and close it.
     pub(crate) lease: Arc<ShellControlLease>,
     /// Its input on its way to the terminal.
@@ -195,14 +213,14 @@ pub(crate) struct ShellRecord {
 }
 
 impl ShellRecord {
-    /// A new shell's record, not yet started, at the size every shell starts at; `list` is its
+    /// A new shell's record, not yet started, at its launch size. `list` is its
     /// session's list, sent again on each change of holder or title.
     pub(crate) fn new(
         session_id: SessionId,
         terminal_id: TerminalId,
         key: ShellOpenKey,
         program_name: String,
-        start_folder: PathBuf,
+        origin: ShellOrigin,
         deps: Arc<ShellRecordDeps>,
         list: ShellListFollowers,
     ) -> Arc<Self> {
@@ -220,14 +238,15 @@ impl ShellRecord {
                 input_hooks(record.clone()),
                 deps.runtime.clone(),
             );
-            let listener =
-                ShellScreenListener::new(screen_hooks(record, &deps), INITIAL_SHELL_SIZE);
+            let listener = ShellScreenListener::new(screen_hooks(record, &deps), origin.size);
             Self {
                 session_id,
                 terminal_id,
                 key,
                 program_name,
-                start_folder,
+                start_folder: origin.folder,
+                place: origin.place,
+                restored_tab_id: origin.restored_tab_id,
                 lease,
                 input,
                 listener,
@@ -241,7 +260,7 @@ impl ShellRecord {
                     status: TerminalShellStatus::Running {},
                     handle: None,
                     screen: None,
-                    size: INITIAL_SHELL_SIZE,
+                    size: origin.size,
                     pane_appearance: None,
                     mark_nonce: None,
                     spawn_nonce: None,
@@ -387,6 +406,10 @@ impl ShellRecord {
         &self,
         size: ShellSize,
     ) -> BoxFuture<'static, Result<(), ShellResizeError>> {
+        if let Err(error) = sidekicks_terminal::check_screen_size(size.rows, size.columns) {
+            let failed = ShellResizeError::Failed(Arc::new(TerminalError::Resize(error)));
+            return futures::future::ready(Err(failed)).boxed();
+        }
         self.lock_state().size = size;
         self.listener.record_size(size);
         if let Some(command) = lock(&self.marks.command).as_ref() {
@@ -554,6 +577,7 @@ impl ShellMarkState {
         ShellMarkFilter {
             reader: ShellMarkReader::new(nonce),
             offset: 0,
+            history: Bytes::new(),
             marks: Vec::new(),
             state: Arc::clone(self),
             list,
@@ -619,83 +643,6 @@ impl ShellOutputSource for ShellRecord {
                 );
             }
         });
-    }
-}
-
-impl OutputFilter for ShellMarkFilter {
-    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
-        self.marks.clear();
-        self.reader.read(chunk, kept, &mut self.marks);
-        self.note_output(kept.len());
-        if let Some(folder) = self.reader.take_prompt_folder() {
-            *lock(&self.state.prompt_folder) = Some(folder);
-        }
-        // Write admission must see a command and the marks from the same output chunk.
-        let command = lock(&self.state.command);
-        if let Some(command) = command.as_ref() {
-            command.read(kept, &self.marks);
-        }
-        if self.marks.is_empty() {
-            return;
-        }
-        if self
-            .marks
-            .iter()
-            .any(|mark| matches!(mark, ShellMark::Prompt { .. }))
-        {
-            self.state
-                .has_input_since_prompt
-                .store(false, Ordering::SeqCst);
-            self.state.is_reporting.store(true, Ordering::SeqCst);
-        }
-        // An end mark with no exit code follows a prompt at which no command ran, so it ends none.
-        let last_exit_code = self.marks.iter().rev().find_map(|mark| match mark {
-            ShellMark::CommandEnd {
-                exit_code: Some(exit_code),
-                ..
-            } => Some(*exit_code),
-            ShellMark::Prompt { .. }
-            | ShellMark::CommandStart { .. }
-            | ShellMark::CommandEnd {
-                exit_code: None, ..
-            } => None,
-        });
-        if let Some(exit_code) = last_exit_code {
-            *lock(&self.state.last_command_end) = Some(TerminalCommandEnd {
-                exit_code: ExitCode::new(exit_code)
-                    .expect("a mark's exit code has at most ten digits, far inside 2^53"),
-                ended_at: WireInstant::now(),
-            });
-        }
-        self.list.mark_changed();
-        let marks = &self.marks;
-        self.state.seen.send_modify(|seen| {
-            for mark in marks {
-                match *mark {
-                    ShellMark::Prompt { .. } => {
-                        seen.is_running = false;
-                        seen.prompts += 1;
-                    }
-                    ShellMark::CommandStart { .. } => {
-                        self.state.no_command_marks.store(false, Ordering::SeqCst);
-                        seen.is_running = true;
-                        seen.command_starts += 1;
-                    }
-                    ShellMark::CommandEnd { exit_code, .. } => {
-                        seen.is_running = false;
-                        seen.command_ends += 1;
-                        seen.last_exit_code = exit_code;
-                    }
-                }
-            }
-        });
-    }
-
-    fn finish(&mut self, kept: &mut Vec<u8>) {
-        self.reader.finish(kept);
-        if let Some(command) = lock(&self.state.command).as_ref() {
-            command.read(kept, &[]);
-        }
     }
 }
 

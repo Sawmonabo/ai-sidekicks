@@ -44,7 +44,6 @@ use crate::daemon::backup::roots::mirror_roots_reader;
 use crate::daemon::backup::run::{BackupDeps, Backups, backup_manifest_facts};
 use crate::daemon::configuration::ConfigurationStore;
 use crate::daemon::keep_awake::{KeepAwakeDeps, keep_machine_awake};
-use crate::daemon::process::DaemonProcess;
 use crate::daemon::process::damage_gate::DispatchDamageWatch;
 use crate::daemon::process::database::{DatabaseFileStart, open_database_file};
 use crate::daemon::process::jobs::{IdleMemoryCollect, JobDeps, schedule_jobs};
@@ -71,6 +70,7 @@ use crate::daemon::process::tool_server::{
     ToolServerStart, bind_tool_server_listener, read_tool_server_key, register_tool_server,
 };
 use crate::daemon::process::workspace_services::settle_interrupted_creations;
+use crate::daemon::process::{DaemonProcess, shell_table::restart};
 use crate::daemon::run_folder::bind_socket;
 use crate::daemon::service_status::remove_service_status;
 use crate::daemon::start_stopped_error::DaemonStartStoppedError;
@@ -680,7 +680,7 @@ impl DaemonProcess {
             presence: inputs.presence,
             hooks: Arc::new(ServingSocketHooks {
                 process_state: Arc::clone(&self.process_state),
-                shells: inputs.shells,
+                shells: restart::attach(&mut self.shells, inputs.shells, run_folder).await,
             }),
             page_host,
         };

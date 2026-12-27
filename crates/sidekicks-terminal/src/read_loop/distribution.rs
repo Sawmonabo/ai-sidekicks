@@ -141,7 +141,7 @@ impl Terminals {
         rows: u16,
         columns: u16,
         listen: impl FnOnce(TerminalAnswers) -> L,
-        filter: F,
+        mut filter: F,
     ) -> Result<SpawnedTerminal<L>, TerminalError> {
         if self.is_draining.load(Ordering::SeqCst) {
             return Err(TerminalError::Draining);
@@ -172,7 +172,7 @@ impl Terminals {
             waker,
             None,
             None,
-            |answers| TerminalScreen::new(rows, columns, listen(answers)),
+            |answers| TerminalScreen::new(rows, columns, listen(answers), filter.take_history()),
             Some(remote),
         );
         let control = Arc::clone(&channels.control);

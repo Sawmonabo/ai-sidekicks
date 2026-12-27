@@ -35,10 +35,11 @@ import { openObservedSubscription } from "./observed-subscription.js";
 import type { TransportReconnectSignal } from "./reconnect.js";
 import { ReopenBackoff } from "./reopen-backoff.js";
 
-/** One open of the stream: its frames go to `deliver`, and its end, if it ends, to `onEnded`. */
+/** One open of the stream. Extra callbacks such as an input binding check `isCurrent` too. */
 export type ReopenableStreamOpen<Payload = unknown> = (
   deliver: (payload: Payload) => void,
   onEnded: (end: DaemonSubscriptionEnd) => void,
+  isCurrent: () => boolean,
 ) => Unsubscribe;
 
 /**
@@ -142,9 +143,11 @@ class ReopeningSubscription<Payload> {
     const openedAt = this.#clock.now();
     let hasDelivered = false;
     let hasEnded = false;
+    const isCurrent = (): boolean => !hasEnded && !this.#isReleased;
     const handle = openObservedSubscription(signal, () =>
       open(
         (payload) => {
+          if (!isCurrent()) return;
           if (!hasDelivered) {
             this.#options.retries?.noteRead();
           }
@@ -152,6 +155,7 @@ class ReopeningSubscription<Payload> {
           onFrame(payload);
         },
         (end) => {
+          if (!isCurrent()) return;
           hasEnded = true;
           this.#release = undefined;
           recordStreamFact(
@@ -183,9 +187,12 @@ class ReopeningSubscription<Payload> {
           }
           this.#reopenOnReconnect();
         },
+        isCurrent,
       ),
     );
-    if (!hasEnded) {
+    if (this.#isReleased) {
+      handle();
+    } else if (!hasEnded) {
       this.#release = handle;
     }
   }

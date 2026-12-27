@@ -408,6 +408,19 @@ impl ShellControlLease {
         }
     }
 
+    /// Check a prompt between writes. An outstanding change of holder, run or
+    /// write makes the terminal unsafe to restart, even before a command starts.
+    pub(crate) fn restart_prompt(&self, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let state = self.shared.lock();
+        if state.pending.is_some()
+            || !state.waiting_writes.is_empty()
+            || matches!(&state.holder, Some(LeaseHolder::Run(_)))
+        {
+            return None;
+        }
+        read()
+    }
+
     /// Runs `between` under the lease's lock, which each write holds across its last check and its
     /// hand-over, so `between` falls wholly before or wholly after both; a write in line behind a
     /// change of holder is checked again as it is admitted. `between` must not block or call into

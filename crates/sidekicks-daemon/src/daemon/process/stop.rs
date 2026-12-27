@@ -31,7 +31,7 @@ use crate::daemon::process::providers::{ProvidersRegistrationStopFailure, shut_d
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::data_folder::close_data_folder_contents;
 use crate::daemon::process::stop::mcp::{stop_mcp_settle, stop_mcp_sign_ins};
-use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
+use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess, shell_table::restart};
 use crate::daemon::service_status::record_manual_stop;
 use crate::daemon::stop_drain::describe_drain;
 use crate::data_acts::erase::EraseStep;
@@ -56,6 +56,9 @@ pub(crate) enum DaemonStopReason {
 /// Why a step of the stop failed; every other step still ran.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonStopFailure {
+    /// Idle tabs could not be handed to the next service.
+    #[error("the terminal history could not be saved")]
+    TerminalHistory(#[source] std::io::Error),
     /// A distribution's server did not stop cleanly.
     #[error("the WSL server did not stop cleanly")]
     Wsl(#[source] std::io::Error),
@@ -498,6 +501,14 @@ pub(crate) async fn stop_work(
             .stop_record
             .write_step(DaemonStopStep::Terminals)
             .await;
+        if let Some(shells) = process.shells.take()
+            && reason == DaemonStopReason::Restart
+            && asked == Some(reason)
+            && let Err(error) =
+                restart::save(shells, &process.stop_record.run_folder, remaining()).await
+        {
+            failures.push(DaemonStopFailure::TerminalHistory(error));
+        }
         // Before the orphan guard goes, so every child the drain ended is still retired. Capped at
         // the terminals' own drain, so the drivers keep the rest when a shell ignores its stop.
         let terminals_bound = remaining().min(Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS));

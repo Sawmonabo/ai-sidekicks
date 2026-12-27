@@ -85,7 +85,7 @@ class ShellOutputFollower {
       signal: this.#bridge.transportReconnect,
       subject: TERMINAL_OUTPUT_STREAM,
       firstOpenFailure: "refuseAndRetry",
-      open: (deliver, onEnded) =>
+      open: (deliver, onEnded, isCurrent) =>
         this.#bridge.daemon.subscribe(
           TERMINAL_OUTPUT_STREAM,
           {
@@ -96,12 +96,14 @@ class ShellOutputFollower {
             deliver({ payload, attachments });
           },
           (end) => {
+            if (!isCurrent()) return;
             this.#onDelivery({ kind: "ended" });
             // A process that exited finishes this stream permanently. Reopening at its final
             // offset would deliver the same exit and immediately finish again.
             if (!this.#hasExited) onEnded(end);
           },
           (subscriptionId) => {
+            if (!isCurrent() || this.#hasExited) return;
             this.#onDelivery({ kind: "opened", subscriptionId });
           },
         ),
@@ -120,8 +122,9 @@ class ShellOutputFollower {
   }
 
   #receive({ payload, attachments }: DeliveredFrame): void {
+    if (this.#hasExited) return;
     const frame = withBytesPlaced(payload, attachments) as TerminalOutputFrame;
-    this.#afterOffset = outputOffsetAfter(frame);
+    this.#afterOffset = outputOffsetAfter(frame) ?? this.#afterOffset;
     this.#hasExited = frame.changes.at(-1)?.kind === "exited";
     this.#onDelivery({ kind: "frame", frame });
   }

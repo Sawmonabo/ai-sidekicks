@@ -40,10 +40,16 @@ static STARTUP: OnceCell<ShellStartupFolders> = OnceCell::const_new();
 pub enum Request {
     /// Read this account's shell and check the folder before opening the terminal.
     Inspect(Option<PathBuf>),
+    /// Read only the folder of this distribution's still-registered PTY.
+    WorkingFolder(TerminalId),
     /// End processes in this distribution's folder before it moves.
     CloseFolder(PathBuf),
     /// Start the user's login shell with the session's environment overrides.
     Open {
+        /// Launch dimensions for this tab.
+        rows: u16,
+        /// Launch width.
+        columns: u16,
         /// The daemon's id for the shell, used to finish a folder close.
         terminal_id: TerminalId,
         /// The session's Linux working directory.
@@ -96,6 +102,7 @@ pub(crate) async fn open(
     folder: &Path,
     terminal_id: TerminalId,
     program: &str,
+    size: crate::resize::ShellSize,
 ) -> io::Result<(String, WslStream)> {
     let overrides = build_project_command_environment(&SessionEnvironment {
         base: &[],
@@ -105,6 +112,8 @@ pub(crate) async fn open(
         rules: PathRules::Posix,
     });
     let request = Request::Open {
+        rows: size.rows,
+        columns: size.columns,
         terminal_id,
         program: program.to_owned(),
         folder: folder.to_owned(),
@@ -165,10 +174,19 @@ pub async fn serve(
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
-    let (terminal_id, folder, login, overrides, reader_names, screen_reader, version) =
+    let (terminal_id, folder, login, overrides, reader_names, screen_reader, version, size) =
         match serde_json::from_value(arguments)? {
             Request::Inspect(folder) => {
                 return stream.reply(&inspect_shell(folder.as_deref()).await).await;
+            }
+            Request::WorkingFolder(id) => {
+                let folder = tokio::task::spawn_blocking(move || {
+                    crate::table::restart::process_folder(|| {
+                        shell_process_ids(std::slice::from_ref(&id)).pop()
+                    })
+                })
+                .await?;
+                return stream.reply(&folder).await;
             }
             Request::CloseFolder(folder) => {
                 return stream
@@ -176,6 +194,8 @@ pub async fn serve(
                     .await;
             }
             Request::Open {
+                rows,
+                columns,
                 terminal_id,
                 folder,
                 program,
@@ -191,6 +211,7 @@ pub async fn serve(
                 reader_names,
                 screen_reader,
                 version,
+                crate::resize::ShellSize { rows, columns },
             ),
         };
     let mut marks = None;
@@ -213,6 +234,7 @@ pub async fn serve(
         let reader_names = reader_names.iter().map(String::as_str).collect::<Vec<_>>();
         let spawn_nonce = mint_uuid_v7().to_string();
         let input = ShellStartInput {
+            size,
             program: &login,
             folder: &folder,
             environment: SessionEnvironment {
