@@ -8,8 +8,8 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use sidekicks_contracts::cloud::{
-    CloudAccountNotEntitledReason, CloudEnvironmentLabel, CloudTaskAttempt, CloudTaskId,
-    CloudWorkKind,
+    CloudAccountNotEntitledReason, CloudEnvironment, CloudEnvironmentLabel, CloudTaskAttempt,
+    CloudTaskId, CloudWorkKind,
 };
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_provider::account::read_folder::ReadFolder;
@@ -37,8 +37,15 @@ struct Page {
 #[derive(Deserialize)]
 struct Entry {
     id: String,
+    environment_id: Option<String>,
     environment_label: Option<String>,
     status: Option<String>,
+}
+
+fn environment_text(text: String) -> Option<CloudEnvironmentLabel> {
+    CloudEnvironmentLabel::new(text)
+        .ok()
+        .filter(|value| !value.as_str().trim().is_empty())
 }
 
 impl CloudEntitlement for CodexAccountLegs {
@@ -136,11 +143,15 @@ impl CloudAttempts for CodexAccountLegs {
                         Some("error") => Some(TaskReport::Failed),
                         _ => None,
                     };
+                    let id = entry.environment_id.and_then(environment_text);
+                    let environment = entry
+                        .environment_label
+                        .and_then(environment_text)
+                        .or_else(|| id.clone())
+                        .map(|label| CloudEnvironment { label, id });
                     Some(ListedTask {
                         id: CloudTaskId::new(entry.id)?,
-                        environment: entry
-                            .environment_label
-                            .and_then(|label| CloudEnvironmentLabel::new(label).ok()),
+                        environment,
                         report,
                     })
                 })

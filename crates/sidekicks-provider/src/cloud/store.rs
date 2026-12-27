@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params, params};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::cloud::{
-    CloudEnvironmentLabel, CloudEnvironmentListResponse, CloudTaskCheckpointedPayload, CloudTaskId,
-    CloudTaskReported, CloudTaskRevision, CloudTaskState, CloudTaskSubmission,
-    CloudTaskSubscribeFrame, CloudTaskView, CloudWork,
+    CloudEnvironment, CloudEnvironmentLabel, CloudEnvironmentListResponse,
+    CloudTaskCheckpointedPayload, CloudTaskId, CloudTaskReported, CloudTaskRevision,
+    CloudTaskState, CloudTaskSubmission, CloudTaskSubscribeFrame, CloudTaskView, CloudWork,
 };
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -24,7 +24,9 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::database::statement::place_value;
-use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
@@ -33,8 +35,9 @@ use super::{CloudCommands, CloudOperation, CloudTarget};
 use crate::driver::registry::ProviderRegistry;
 use crate::installation::read_place_reading;
 
-/// The task and frame, two label reads, two polling reads, three recovery reads and Undo.
-pub const CLOUD_STORE_STATEMENT_CAPACITY: usize = 10;
+/// The task and frame, a submission receipt, two environment reads, two polling reads,
+/// three recovery reads and Undo.
+pub const CLOUD_STORE_STATEMENT_CAPACITY: usize = 11;
 
 /// The checkpoints whose changes still belong to a session, including after partial Undo.
 pub const ACTIVE_BRING_BACKS: &str =
@@ -58,12 +61,14 @@ pub struct BringBackCutoff(i64);
 #[derive(Clone)]
 pub struct PendingBringBack(String);
 
-static PROJECT_LABEL: LazyLock<String> = LazyLock::new(|| {
+static PROJECT_ENVIRONMENT: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT c.environment FROM cloud_tasks c WHERE c.environment IS NOT NULL
+        "SELECT json_extract(coalesce(c.work,c.submission), '$.environment'),
+                json_extract(coalesce(c.work,c.submission), '$.environmentId')
+           FROM cloud_tasks c WHERE c.account_id = @account AND c.environment IS NOT NULL
            AND {} = {} ORDER BY c.submitted_at DESC, c.message_id DESC LIMIT 1",
         session_project_sql("c.session_id"),
-        session_project_sql("?"),
+        session_project_sql("@session"),
     )
 });
 
@@ -343,32 +348,36 @@ impl CloudStore {
             .await
     }
 
-    /// The last label of this project and the labels on the current account. Fails on a read error.
-    pub async fn labels(
+    /// The last choice in this project and the prior choices on the same account.
+    /// Fails on a read error.
+    pub async fn environments(
         &self,
         session: SessionId,
         account: ProviderAccountId,
     ) -> Result<CloudEnvironmentListResponse, CloudReadError> {
         self.reads
             .read(ReadLength::Short, move |reader| {
-                let project_label = reader
-                    .prepare_cached(&PROJECT_LABEL)?
-                    .query_row([session.text().as_str()], |row| {
-                        text_column(row, 0, CloudEnvironmentLabel::new)
-                    })
-                    .optional()?;
-                let labels = reader
-                    .prepare_cached(
-                        "SELECT DISTINCT environment FROM cloud_tasks
-                WHERE account_id = ? AND environment IS NOT NULL ORDER BY environment",
+                let project_environment = reader
+                    .prepare_cached(&PROJECT_ENVIRONMENT)?
+                    .query_row(
+                        named_params! {
+                            "@account": account.as_str(),
+                            "@session": session.text().as_str(),
+                        },
+                        environment,
                     )?
-                    .query_map([account.as_str()], |row| {
-                        text_column(row, 0, CloudEnvironmentLabel::new)
-                    })?
+                    .optional()?;
+                let environments = reader
+                    .prepare_cached(
+                        "SELECT DISTINCT json_extract(coalesce(work,submission), '$.environment'),
+                                 json_extract(coalesce(work,submission), '$.environmentId')
+                         FROM cloud_tasks WHERE account_id = ? AND environment IS NOT NULL ORDER BY 1,2",
+                    )?
+                    .query_map([account.as_str()], environment)?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(CloudEnvironmentListResponse {
-                    project_label,
-                    labels,
+                    project_environment,
+                    environments,
                 })
             })
             .await
@@ -433,6 +442,13 @@ impl CloudStore {
             })
             .await
     }
+}
+
+fn environment(row: &Row<'_>) -> rusqlite::Result<CloudEnvironment> {
+    Ok(CloudEnvironment {
+        label: text_column(row, 0, CloudEnvironmentLabel::new)?,
+        id: optional_text_column(row, 1, CloudEnvironmentLabel::new)?,
+    })
 }
 
 // Native checks share one row even when the session carries the Windows display label.

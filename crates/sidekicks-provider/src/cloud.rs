@@ -7,8 +7,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::cloud::{
-    CloudAccountNotEntitledReason, CloudEnvironmentLabel, CloudSession, CloudTaskAttempt,
-    CloudTaskId, CloudWorkKind,
+    CloudAccountNotEntitledReason, CloudEnvironment, CloudEnvironmentLabel, CloudSession,
+    CloudTaskAttempt, CloudTaskId, CloudWorkKind,
 };
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
@@ -225,7 +225,7 @@ pub struct ListedTask {
     /// The task's id.
     pub id: CloudTaskId,
     /// Its environment, when named.
-    pub environment: Option<CloudEnvironmentLabel>,
+    pub environment: Option<CloudEnvironment>,
     /// A recognized state, if any.
     pub report: Option<TaskReport>,
 }

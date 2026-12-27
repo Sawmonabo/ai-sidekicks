@@ -7,11 +7,12 @@ use std::sync::Arc;
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
 use sidekicks_contracts::cloud::{
-    CloudAccountNotEntitledDetails, CloudEnvironmentList, CloudEnvironmentListResponse,
-    CloudTaskApply, CloudTaskAttempt, CloudTaskAvailability, CloudTaskAvailabilityRead,
-    CloudTaskDiffRead, CloudTaskId, CloudTaskLink, CloudTaskRead, CloudTaskRevision,
-    CloudTaskStart, CloudTaskStartRequest, CloudTaskStartResponse, CloudTaskSubmission,
-    CloudTaskSubscribe, CloudTaskSubscribeFrame, CloudTaskUpdatedPayload, CloudWork,
+    CloudAccountNotEntitledDetails, CloudDestination, CloudEnvironmentList,
+    CloudEnvironmentListRequest, CloudEnvironmentListResponse, CloudTaskApply, CloudTaskAttempt,
+    CloudTaskAvailability, CloudTaskAvailabilityRead, CloudTaskDiffRead, CloudTaskId,
+    CloudTaskLink, CloudTaskRead, CloudTaskRevision, CloudTaskStart, CloudTaskStartRequest,
+    CloudTaskStartResponse, CloudTaskSubmission, CloudTaskSubscribe, CloudTaskSubscribeFrame,
+    CloudTaskUpdatedPayload, CloudWork,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -45,6 +46,7 @@ use sidekicks_session::auto_title::message_first_words;
 use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::admission::StartingWork;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
@@ -62,11 +64,14 @@ use poll::CloudPoller;
 
 pub(crate) mod bring_back;
 pub(crate) mod poll;
+mod submission;
 
 /// Services the cloud methods read and act through.
 pub(crate) struct CloudMethods {
     /// Reads and writes of the projection and the account's shared task lists.
     pub(crate) poller: Arc<CloudPoller>,
+    /// Reserves one key before dispatching a cloud message.
+    pub(crate) writer: Arc<DatabaseWriter>,
     /// The session log's readable prefix.
     pub(crate) read_bound: Arc<DamagedFromSequenceReader>,
     /// The current account and stored sign-in for the session's provider.
@@ -84,6 +89,31 @@ struct Destination {
     target: CloudTarget,
     folder: SessionWorkingFolder,
     cloud: ProviderCloudTasks,
+}
+
+impl Destination {
+    fn selection(&self) -> CloudDestination {
+        CloudDestination {
+            provider: self.provider.clone(),
+            provider_account_id: self.target.account.clone(),
+            kind: self.cloud.kind(),
+        }
+    }
+
+    fn selected(self, target: &CloudDestination) -> Result<Self, HandlerError> {
+        if self.selection() != *target {
+            return Err(changed_destination());
+        }
+        Ok(self)
+    }
+}
+
+fn changed_destination() -> HandlerError {
+    DomainError::new(
+        "Cloud access changed. Cancel and choose Send to the cloud again.",
+        RefusalCode::ProviderUnavailable,
+    )
+    .into()
 }
 
 enum Access {
@@ -112,7 +142,7 @@ pub(crate) fn register_cloud(
                 Access::Chat | Access::Unsupported(_) => CloudTaskAvailability::Absent {},
                 Access::Denied(reason) => reason,
                 Access::Allowed(destination) => CloudTaskAvailability::Available {
-                    kind: destination.cloud.kind(),
+                    target: destination.selection(),
                 },
             })
         }
@@ -121,7 +151,7 @@ pub(crate) fn register_cloud(
     let labels = Arc::clone(&methods);
     registry.register::<CloudEnvironmentList, _>(move |request, _: HandlerContext| {
         let methods = Arc::clone(&labels);
-        async move { methods.environments(request.session_id).await }.boxed()
+        async move { methods.environments(request).await }.boxed()
     })?;
     let start = Arc::clone(&methods);
     registry.register::<CloudTaskStart, _>(move |request, context: HandlerContext| {
@@ -384,24 +414,25 @@ impl CloudMethods {
 
     async fn environments(
         &self,
-        session: SessionId,
+        request: CloudEnvironmentListRequest,
     ) -> Result<CloudEnvironmentListResponse, HandlerError> {
-        let Access::Allowed(Destination {
+        let session = request.session_id;
+        let Access::Allowed(destination) = self.access(session, false).await? else {
+            return Err(changed_destination());
+        };
+        let Destination {
             provider,
             target,
             cloud: ProviderCloudTasks::Tasks(driver),
             ..
-        }) = self.access(session, false).await?
+        } = destination.selected(&request.target)?
         else {
-            return Ok(CloudEnvironmentListResponse {
-                project_label: None,
-                labels: Vec::new(),
-            });
+            return Err(changed_destination());
         };
         let mut response = self
             .poller
             .store
-            .labels(session, target.account.clone())
+            .environments(session, target.account.clone())
             .await
             .map_err(internal)?;
         if !target.supports(CloudOperation::List) {
@@ -411,9 +442,9 @@ impl CloudMethods {
             .list(target, None, None)
             .await
             .map_err(|error| unavailable(&provider, error))?;
-        for label in page.tasks.into_iter().filter_map(|task| task.environment) {
-            if !response.labels.contains(&label) {
-                response.labels.push(label);
+        for environment in page.tasks.into_iter().filter_map(|task| task.environment) {
+            if !response.environments.contains(&environment) {
+                response.environments.push(environment);
             }
         }
         Ok(response)
@@ -455,8 +486,13 @@ impl CloudMethods {
         request: CloudTaskStartRequest,
         device: DeviceId,
     ) -> Result<CloudTaskStartResponse, HandlerError> {
-        let _admission = self.begin_action()?;
         let session = request.session_id;
+        let send = submission::Submission::new(&request, &device)?;
+        if let Some(receipt) = send.prior(self).await? {
+            return Ok(receipt);
+        }
+        let _admission = self.begin_action()?;
+        let _transition = self.active_session(session).await?;
         let Destination {
             target,
             provider,
@@ -492,7 +528,7 @@ impl CloudMethods {
                 );
             }
             Access::Denied(_) => unreachable!("access denies only a sign-in or remote"),
-            Access::Allowed(destination) => destination,
+            Access::Allowed(destination) => destination.selected(&request.target)?,
         };
         let message = MessageText::new(request.prompt.as_str().to_owned()).map_err(internal)?;
         let account = target.account.clone();
@@ -508,39 +544,50 @@ impl CloudMethods {
         };
         let (task_id, submission, receipt) = match cloud {
             ProviderCloudTasks::Tasks(driver) => {
-                let environment = match request
-                    .environment
-                    .filter(|label| !is_blank(label.as_str()))
-                {
-                    Some(label) => label,
-                    None => self
-                        .poller
-                        .store
-                        .labels(session, account.clone())
-                        .await
-                        .map_err(internal)?
-                        .project_label
-                        .ok_or_else(|| {
-                            DomainError::new(
-                                "Choose a cloud environment.",
-                                RefusalCode::CloudTaskEnvironmentRequired,
-                            )
-                        })?,
-                };
+                let environment = match request.environment {
+                    Some(choice) => Some(choice),
+                    None => {
+                        self.poller
+                            .store
+                            .environments(session, account.clone())
+                            .await
+                            .map_err(internal)?
+                            .project_environment
+                    }
+                }
+                .filter(|choice| {
+                    !is_blank(choice.label.as_str())
+                        && choice.id.as_ref().is_none_or(|id| !is_blank(id.as_str()))
+                })
+                .ok_or_else(|| {
+                    DomainError::new(
+                        "Choose a cloud environment.",
+                        RefusalCode::CloudTaskEnvironmentRequired,
+                    )
+                })?;
                 let attempts = request.attempts.unwrap_or_else(first_attempt);
                 let (git_folder, branch) =
                     read_remote_source(&self.bring_back.git, folder.place.as_ref(), &prompt.folder)
                         .await
                         .map_err(internal)?;
+                if let Some(receipt) = send.reserve(self).await? {
+                    return Ok(receipt);
+                }
+                let selected = environment
+                    .id
+                    .as_ref()
+                    .unwrap_or(&environment.label)
+                    .clone();
                 let receipt = driver
-                    .submit(prompt, environment.clone(), attempts, git_folder, branch)
+                    .submit(prompt, selected, attempts, git_folder, branch)
                     .await
                     .map_err(|error| unavailable(&provider, error))?;
                 (
                     receipt.task_id,
                     Some(CloudTaskSubmission {
                         provider,
-                        environment,
+                        environment: environment.label,
+                        environment_id: environment.id,
                         attempts,
                         url: receipt.url,
                     }),
@@ -548,6 +595,12 @@ impl CloudMethods {
                 )
             }
             ProviderCloudTasks::Sessions(driver) => {
+                if request.environment.is_some() || request.attempts.is_some() {
+                    return Err(changed_destination());
+                }
+                if let Some(receipt) = send.reserve(self).await? {
+                    return Ok(receipt);
+                }
                 let receipt = driver
                     .submit(self.terminal.clone(), prompt)
                     .await
@@ -563,7 +616,11 @@ impl CloudMethods {
             provider: details.provider.clone(),
             place: folder.place,
             account: account.clone(),
-            environment: details.environment.clone(),
+            environment: details
+                .environment_id
+                .as_ref()
+                .unwrap_or(&details.environment)
+                .clone(),
         });
         let sent = SessionEventDraft::new(
             UserMessageSentPayload {
@@ -592,6 +649,7 @@ impl CloudMethods {
         )
         .map_err(internal)?;
         let mut linkage = SessionEventLinkage::default();
+        linkage.transactional_prelude.push(send.receipt(&task_id));
         let draft = if let Some(report) = receipt {
             linkage.preceding_events.push(sent);
             update(session, report)?

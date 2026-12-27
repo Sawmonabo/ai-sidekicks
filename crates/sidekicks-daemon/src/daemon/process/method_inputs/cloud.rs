@@ -12,6 +12,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_terminal::CommandLine;
@@ -31,6 +32,7 @@ use crate::ipc::handlers::session::import::SessionImports;
 /// Shared inputs held until the sessions and worktrees are ready.
 pub(super) struct CloudStart {
     store: CloudStore,
+    writer: Arc<DatabaseWriter>,
     read_bound: Arc<DamagedFromSequenceReader>,
     followers: Arc<SessionEventFollowers>,
     providers: Arc<ProviderRegistry>,
@@ -51,6 +53,7 @@ impl CloudStart {
             store: CloudStore {
                 reads: Arc::clone(&start.database.pool),
             },
+            writer: Arc::clone(&start.database.writer),
             read_bound: Arc::clone(&start.database.read_damaged_from_sequence),
             followers: Arc::clone(&start.database.followers),
             providers: Arc::clone(&start.providers.registry),
@@ -84,6 +87,7 @@ impl CloudStart {
         );
         let methods = Arc::new(CloudMethods {
             poller,
+            writer: self.writer,
             read_bound: self.read_bound,
             accounts: self.accounts,
             followers: self.followers,

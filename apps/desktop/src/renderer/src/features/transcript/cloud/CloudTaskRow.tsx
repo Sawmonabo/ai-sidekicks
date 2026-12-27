@@ -51,10 +51,21 @@ export function CloudTaskRow({
   const [failure, setFailure] = useState<{
     readonly revision: string | undefined;
     readonly message: string;
+    readonly patchAttempt?: number;
   }>();
   const applied = task?.kind === "task" ? task.bringBack : null;
   const checkpoint =
     applied === null || applied.outcome === "error" ? undefined : applied.snapshotId;
+  // Claiming a patch advances the revision before the merge. Its refusal remains
+  // relevant until a result commits, including after recovery, or another attempt is chosen.
+  if (
+    failure !== undefined &&
+    (failure.patchAttempt === undefined
+      ? failure.revision !== view?.revision
+      : checkpoint !== undefined || failure.patchAttempt !== attempt)
+  ) {
+    setFailure(undefined);
+  }
   const canApply = view?.canBringBack === true && refusal === undefined;
   const ready = task?.state === "ready" && view?.canReadDiff === true && refusal === undefined;
   const url = task?.url ?? link.submission?.url;
@@ -78,18 +89,22 @@ export function CloudTaskRow({
       revision: view.revision,
     });
     setBusy(false);
+    const source = {
+      revision: view.revision,
+      ...(task?.kind === "task" ? { patchAttempt: attempt } : {}),
+    };
     if (reply.status === "refused") {
       const { code, reason, detail } = reply.refusal;
-      setFailure({ revision: view.revision, message: refusalCause(code, reason, detail) });
+      setFailure({ ...source, message: refusalCause(code, reason, detail) });
     } else if (reply.value.kind === "session") {
       destinations.openSession(reply.value.sessionId);
     } else if (reply.value.bringBack.outcome === "error") {
-      setFailure({ revision: view.revision, message: reply.value.bringBack.message });
+      setFailure({ ...source, message: reply.value.bringBack.message });
     }
   }
 
   const error =
-    (failure?.revision === view?.revision ? failure?.message : undefined) ??
+    failure?.message ??
     unavailable ??
     (applied?.outcome === "error"
       ? applied.message

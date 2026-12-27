@@ -231,7 +231,8 @@ impl CloudMethods {
         Ok(CloudTaskApplyResponse::Task { bring_back })
     }
 
-    async fn active_session(
+    /// Protect the local effect and receipt from concurrent removal of the source session.
+    pub(super) async fn active_session(
         &self,
         session: SessionId,
     ) -> Result<KeyHold<'_, SessionId>, HandlerError> {
@@ -245,7 +246,11 @@ impl CloudMethods {
                 None | Some(SessionState::PurgeRequested | SessionState::Closed)
             )
         {
-            return Err(not_ready().into());
+            return Err(DomainError::new(
+                "This session can no longer change cloud work.",
+                RefusalCode::ProviderUnavailable,
+            )
+            .into());
         }
         Ok(hold)
     }

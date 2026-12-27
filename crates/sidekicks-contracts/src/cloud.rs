@@ -19,6 +19,7 @@ use crate::session::methods::SessionTargetRequest;
 use crate::session::restore::SnapshotId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
+use crate::wire::id::ClientUuid;
 use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::literal;
 use crate::wire::text::{FreeFormText, NonBlankText, NonEmptyText, branded_text};
@@ -145,6 +146,10 @@ macro_rules! cloud_task {
             pub url: HttpsAddress<{ usize::MAX }>,
             /// The environment it runs in.
             pub environment: CloudEnvironmentLabel,
+            /// The selected native environment when the list supplied its id.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "CloudEnvironmentLabel")]
+            pub environment_id: Option<CloudEnvironmentLabel>,
             /// How many attempts it runs.
             pub attempts: CloudTaskAttempt,
             /// The last bring-back of this task, or `null` before the first.
@@ -249,29 +254,67 @@ pub struct CloudTaskSubmission {
     pub url: HttpsAddress<{ usize::MAX }>,
     /// The environment the task runs in.
     pub environment: CloudEnvironmentLabel,
-    /// How many attempts were requested.
-    pub attempts: CloudTaskAttempt,
-}
-
-/// `cloud.task.start`: sends one message to the session's provider's cloud instead of to the
-/// agent. `environment` and `attempts` belong to a task with attempts: the environment's label and
-/// how many attempts to run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct CloudTaskStartRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The message.
-    pub prompt: NonBlankText,
-    /// The environment's label.
+    /// The exact environment selected in the provider's list, absent for a typed label.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
     #[schemars(with = "CloudEnvironmentLabel")]
-    pub environment: Option<CloudEnvironmentLabel>,
+    pub environment_id: Option<CloudEnvironmentLabel>,
+    /// How many attempts were requested.
+    pub attempts: CloudTaskAttempt,
+}
+
+/// The destination offered when the person armed their next message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudDestination {
+    /// Which cloud operation the person chose.
+    pub kind: CloudWorkKind,
+    /// The session's provider.
+    pub provider: ProviderId,
+    /// The account whose environments and cloud work the composer can use.
+    pub provider_account_id: ProviderAccountId,
+}
+
+/// A typed label or an environment from this account's task list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudEnvironment {
+    /// The name the person sees.
+    pub label: CloudEnvironmentLabel,
+    /// When present the command uses this id even if another environment has the same name.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CloudEnvironmentLabel")]
+    pub id: Option<CloudEnvironmentLabel>,
+}
+
+/// `cloud.task.start` sends one message to the session's provider's cloud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct CloudTaskStartRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The selected session binding and operation.
+    pub target: CloudDestination,
+    /// Retries of the same send keep this key.
+    pub client_idempotency_key: ClientUuid,
+    /// The message.
+    pub prompt: NonBlankText,
+    /// The chosen environment.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CloudEnvironment")]
+    pub environment: Option<CloudEnvironment>,
     /// How many attempts to run.
     #[serde(
         default,
@@ -328,9 +371,20 @@ pub enum CloudTaskAvailability {
     GithubRemoteRequired {},
     /// The session can send to its provider's cloud.
     Available {
-        /// Which controls the composer offers.
-        kind: CloudWorkKind,
+        /// The selection to keep until the person cancels or sends.
+        target: CloudDestination,
     },
+}
+
+/// Read only the environments of the selected account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct CloudEnvironmentListRequest {
+    /// The session that armed this message.
+    pub session_id: SessionId,
+    /// The selected account and operation.
+    pub target: CloudDestination,
 }
 
 /// The environment labels the composer offers.
@@ -338,12 +392,12 @@ pub enum CloudTaskAvailability {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct CloudEnvironmentListResponse {
-    /// The label of the project's newest task, offered first, or `null` before its first.
+    /// The last choice for this project and account, or `null` before its first.
     #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<CloudEnvironmentLabel>")]
-    pub project_label: Option<CloudEnvironmentLabel>,
-    /// Every label this account's tasks already name, each once.
-    pub labels: Vec<CloudEnvironmentLabel>,
+    #[schemars(with = "NullableSchema<CloudEnvironment>")]
+    pub project_environment: Option<CloudEnvironment>,
+    /// The environments this account's tasks already name.
+    pub environments: Vec<CloudEnvironment>,
 }
 
 /// A stored report with the actions the submitting installation can perform now.
@@ -528,7 +582,7 @@ methods! {
         /// Lists the environment labels the composer offers.
         CloudEnvironmentList = query "cloud.environment.list" {
             mutating: false,
-            params: SessionTargetRequest,
+            params: CloudEnvironmentListRequest,
             result: CloudEnvironmentListResponse,
             refusals: [SessionNotFound, ProviderUnavailable],
         },
@@ -587,12 +641,15 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CloudBringBack>(),
         Definition::read::<CloudTaskState>(),
         Definition::read::<CloudWork>(),
+        Definition::read::<CloudDestination>(),
+        Definition::read::<CloudEnvironment>(),
         Definition::read::<CloudTaskStartRequest>(),
         Definition::read::<CloudTaskStartResponse>(),
         Definition::read::<CloudTaskLink>(),
         Definition::read::<CloudTaskSubmission>(),
         Definition::read::<CloudWorkKind>(),
         Definition::read::<CloudTaskAvailability>(),
+        Definition::read::<CloudEnvironmentListRequest>(),
         Definition::read::<CloudEnvironmentListResponse>(),
         Definition::read::<CloudTaskView>(),
         Definition::read::<CloudTaskSubscribeFrame>(),

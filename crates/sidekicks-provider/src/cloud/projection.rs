@@ -43,7 +43,8 @@ CREATE TABLE cloud_tasks (
   bring_back_claim TEXT,
   retained_file_count INTEGER CHECK(retained_file_count > 0),
   environment TEXT GENERATED ALWAYS AS
-    (json_extract(coalesce(work, submission), '$.environment')) VIRTUAL,
+    (coalesce(json_extract(coalesce(work, submission), '$.environmentId'),
+              json_extract(coalesce(work, submission), '$.environment'))) VIRTUAL,
   state TEXT GENERATED ALWAYS AS (json_extract(work, '$.state')) VIRTUAL
 ) STRICT;
 CREATE INDEX idx_cloud_tasks_session ON cloud_tasks(session_id, submitted_at, message_id);
@@ -52,6 +53,15 @@ CREATE INDEX idx_cloud_tasks_poll ON cloud_tasks(account_id, environment)
   WHERE state IS NULL OR state = 'pending';
 CREATE UNIQUE INDEX idx_cloud_tasks_claims ON cloud_tasks(revision)
   WHERE bring_back_claim IS NOT NULL;
+
+-- An external send can precede its message. Only the original key can recover its receipt.
+CREATE TABLE cloud_submissions (
+  session_id TEXT NOT NULL,
+  client_idempotency_key TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  task_id TEXT,
+  PRIMARY KEY(session_id, client_idempotency_key)
+) STRICT, WITHOUT ROWID;
 ",
     )
 }
