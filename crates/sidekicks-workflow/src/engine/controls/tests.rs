@@ -139,7 +139,9 @@ async fn stop_them_all_cancels_every_going_run_of_the_chain() {
 impl ControlsTest {
     async fn new(cancel: RunCancelRefusal, resume: RunResumeRefusal) -> Self {
         let database = TestDatabase::new(schema_parts());
-        let TestLog { service, .. } = open_log(&database, None).await;
+        let TestLog {
+            service, writer, ..
+        } = open_log(&database, None).await;
         let pool = Arc::new(DatabaseReadPool::new(
             database.path(),
             EVENT_LOG_STATEMENT_CAPACITY,
@@ -152,6 +154,7 @@ impl ControlsTest {
             appender: SessionEventAppender::new(service, SESSION_EVENT_VERSION.clone()),
             release: crate::engine::release::RunRelease {
                 binder: Arc::new(NoticedSessions::default()),
+                writer,
                 packages: crate::packages::test_packages(
                     database.path().with_extension("packages"),
                 ),

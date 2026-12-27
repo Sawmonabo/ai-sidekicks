@@ -199,6 +199,7 @@ impl WorkflowEngine {
             git,
             Arc::clone(&packages),
             Arc::clone(&pool),
+            Arc::clone(&writer),
             Arc::clone(&children),
         )?);
         let recorder = Arc::new(EngineRecorder::new(Arc::clone(&ports.records)));
@@ -249,6 +250,7 @@ impl WorkflowEngine {
         let (reports, received_reports) = mpsc::channel(TURN_REPORT_LIMIT);
         let release = release::RunRelease {
             binder,
+            writer: Arc::clone(&writer),
             packages: Arc::clone(&packages),
         };
         let controls = WorkflowRunControls {

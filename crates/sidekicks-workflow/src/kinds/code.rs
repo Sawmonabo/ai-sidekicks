@@ -15,6 +15,7 @@ use sidekicks_contracts::workflow::definition::params::{
     DEFAULT_CODE_MEMORY_MIB, code_budget_bytes,
 };
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::writer::DatabaseWriter;
 
 use super::step_context::{StepContext, read_step_timeout};
 use super::{
@@ -49,10 +50,15 @@ pub(crate) struct Program<'a> {
 struct Code {
     packages: Arc<CodePackages>,
     pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
 }
 
 /// The Code kind, including its callable tool output and the tier requiring a sandbox.
-pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> NodeKind {
+pub(crate) fn kind(
+    packages: Arc<CodePackages>,
+    pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+) -> NodeKind {
     let spec = json!({
         "kind": CODE_KIND, "version": 1, "category": "developer",
         "displayName": "Code", "icon": "code",
@@ -102,7 +108,11 @@ pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> 
         spec: serde_json::from_value(spec).expect("the Code kind's specification reads"),
         shell_line_param: None,
         loop_output: None,
-        executor: Box::new(Code { packages, pool }),
+        executor: Box::new(Code {
+            packages,
+            pool,
+            writer,
+        }),
     }
 }
 

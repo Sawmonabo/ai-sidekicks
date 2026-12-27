@@ -3,10 +3,11 @@
 
 use std::borrow::Cow;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::Row;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowVersionId,
@@ -25,6 +26,17 @@ use crate::packages::CodePackages;
 
 const PAGE_SIZE: usize = 64;
 
+const REFRESH_POSITION: &str = "ON CONFLICT(definition_id) WHERE artifact_id IS NULL
+    DO UPDATE SET position = excluded.position";
+
+static RECONNECT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO workflow_definition_removals (definition_id)
+         {} {REFRESH_POSITION}",
+        CodePackages::retired_definitions_sql()
+    )
+});
+
 enum Removal {
     Prune(WorkflowDefinitionId),
     Artifact(ArtifactId, WorkflowRunId),
@@ -42,6 +54,23 @@ impl CleanupRequests {
     pub(crate) fn on_commit(&self) -> CommitHook {
         let ready = Arc::clone(&self.ready);
         Box::new(move |_| ready.notify_one())
+    }
+
+    /// A guest can have stopped while a run still pinned an old version. Revisit only
+    /// registered installations on connected guests, including after a host restart.
+    pub(crate) async fn reconnect(&self, writer: &DatabaseWriter, places: &[WslPlace]) {
+        let names: Vec<_> = places.iter().map(|place| place.distro.as_str()).collect();
+        let request = WriteStatement {
+            sql: Cow::Borrowed(&RECONNECT),
+            bindings: StatementBindings::Positional(vec![json_list_value(&names)]),
+            expected_row_count: None,
+        };
+        if let Err(error) = writer.write_then(vec![request], self.on_commit()).await {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "could not resume guest workflow package cleanup"
+            );
+        }
     }
 
     /// Try one page once, returning the last position examined even when some removals failed.
@@ -84,7 +113,7 @@ impl CleanupRequests {
             examined = position;
             let result = match action {
                 Ok(Removal::Artifact(id, run)) => payloads.delete(&id, Some(run)).await,
-                Ok(Removal::Prune(definition)) => packages.prune(pool, definition).await,
+                Ok(Removal::Prune(definition)) => packages.prune(pool, writer, definition).await,
                 Err(error) => Err(error.into()),
             };
             match result {
@@ -139,14 +168,13 @@ pub(super) fn prune_statement(
 ) -> WriteStatement {
     let version = proposed.map(|id| id.text());
     WriteStatement {
-        sql: Cow::Borrowed(
+        sql: Cow::Owned(format!(
             "INSERT INTO workflow_definition_removals (definition_id)
              SELECT @definition WHERE @version IS NULL OR EXISTS (
                  SELECT 1 FROM workflow_versions
                  WHERE definition_id = @definition AND id = @version)
-             ON CONFLICT(definition_id) WHERE artifact_id IS NULL
-             DO UPDATE SET position = excluded.position",
-        ),
+             {REFRESH_POSITION}"
+        )),
         bindings: StatementBindings::Named(vec![
             text_binding("@definition", definition.text().as_str()),
             nullable_text_binding("@version", version.as_ref().map(UuidText::as_str)),

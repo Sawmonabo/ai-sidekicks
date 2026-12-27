@@ -184,6 +184,16 @@ CREATE TABLE workflow_run_removals (
   storage         TEXT NOT NULL CHECK(json_valid(storage) AND json_type(storage) = 'object')
 ) STRICT;
 
+-- The host registers each guest install before the installer may write. A partial
+-- install needs the same cleanup as a complete one. Forget the location only after
+-- the distribution confirms removal of that retired version.
+CREATE TABLE workflow_package_installations (
+  version_id TEXT NOT NULL REFERENCES workflow_versions(id),
+  distro     TEXT NOT NULL,
+  PRIMARY KEY(version_id, distro)
+) STRICT;
+CREATE INDEX idx_workflow_package_distro ON workflow_package_installations(distro, version_id);
+
 -- A committed library edit leaves the exact work to finish after a failure or restart.
 -- NULL artifact_id asks for pruning against the current version and unfinished runs.
 CREATE TABLE workflow_definition_removals (

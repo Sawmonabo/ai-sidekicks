@@ -129,6 +129,7 @@ impl DaemonLife {
             snapshot_points: Arc::clone(points) as Arc<dyn RunSnapshotPoints>,
             release: crate::engine::release::RunRelease {
                 binder: Arc::clone(notices) as Arc<dyn SessionRunBinder>,
+                writer: Arc::clone(&log.writer),
                 packages: crate::packages::test_packages(
                     database.path().with_extension("packages"),
                 ),

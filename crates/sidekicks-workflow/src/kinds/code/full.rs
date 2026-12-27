@@ -11,6 +11,7 @@ use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStep
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_platforms::wsl::WslStream;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_workspace::wsl::distribution_place;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
@@ -100,6 +101,13 @@ impl Code {
                 )
                 .await
                 .map_err(failed)?;
+                // An interrupted install can leave a partial folder. Record its exact location
+                // under the same lock as pruning, before the guest can start writing.
+                let place = distribution_place(context.place.as_ref())
+                    .expect("opening a guest stream requires a distribution");
+                CodePackages::record_installation(&self.writer, version_id, place)
+                    .await
+                    .map_err(failed)?;
                 // Releasing the guest installer starts the approved Code action.
                 if let Some(caller) = &context.tool_call {
                     caller.admit().map_err(failed)?;

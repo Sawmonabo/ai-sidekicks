@@ -302,6 +302,11 @@ impl EngineTick {
     pub(crate) async fn run(mut self, stop: tokio_util::sync::CancellationToken) {
         // One outstanding page. A notification while it runs waits for the next page.
         let mut cleanup = JoinSet::<i64>::new();
+        let mut guests = self.release.packages.tools.host().map(|host| {
+            let mut guests = sidekicks_platforms::wsl::running_distributions(host);
+            guests.mark_changed();
+            guests
+        });
         let mut after = 0;
         let mut reports = Vec::with_capacity(TURN_REPORT_LIMIT);
         let mut inputs = Vec::new();
@@ -315,6 +320,21 @@ impl EngineTick {
                 () = stop.cancelled() => break 'turns,
                 // A pinned step or an at-once failure has no driver to wake the loop.
                 () = std::future::ready(()), if !self.batched.is_empty() => {}
+                Some(places) = async {
+                    let live = guests.as_mut()?;
+                    live.changed().await.ok()?;
+                    Some(live.borrow_and_update().clone())
+                }, if cleanup.is_empty() => {
+                    if !places.is_empty() {
+                        let requests = self.cleanup.clone();
+                        let writer = Arc::clone(&self.writer);
+                        cleanup.spawn(async move {
+                            requests.reconnect(&writer, &places).await;
+                            after
+                        });
+                    }
+                    continue;
+                }
                 () = self.cleanup.ready.notified(), if cleanup.is_empty() => {
                     let requests = self.cleanup.clone();
                     let pool = Arc::clone(&self.pool);

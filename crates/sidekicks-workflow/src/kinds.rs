@@ -11,6 +11,7 @@ use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose
 use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::writer::DatabaseWriter;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -305,12 +306,13 @@ impl NodeKindTable {
         git: sidekicks_workspace::git::process::GitRunner,
         packages: Arc<CodePackages>,
         pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
         children: Arc<crate::engine::children::ChildWorkflows>,
     ) -> Result<Self, NodeKindTableError> {
         let mut kinds = vec![
             execute::kind(children),
             shell::developer_shell(),
-            code::kind(packages, pool),
+            code::kind(packages, pool, writer),
         ];
         kinds.extend(agent::kinds());
         kinds.extend(triggers::kinds());
