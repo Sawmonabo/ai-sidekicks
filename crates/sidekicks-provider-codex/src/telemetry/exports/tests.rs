@@ -13,7 +13,6 @@ use sidekicks_provider::driver::diagnostics::RecordedEvents;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::pricing::receiver::{TelemetryExport, TelemetryExportReader as _};
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
-use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use tokio::sync::watch;
@@ -168,8 +167,7 @@ impl TwoLaunches {
         ));
         let exports = Arc::new(CodexExports::new(
             Arc::clone(&scheduler),
-            Arc::new(PortRegistration::new("request held")),
-            Arc::new(PortRegistration::new("usage")),
+            &DriverPorts::new(),
             compose_codex_live_pricing(&DriverPorts::new()),
             TaskTracker::new(),
         ));

@@ -10,9 +10,14 @@
 //! its reading with `is_compacting: false`, which the intake replaces. The compacting state is
 //! never kept.
 
+use std::collections::HashMap;
+
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionContextReading;
+use sidekicks_contracts::session::inspector::{SessionContextReading, UsageFileName};
+
+use crate::pricing::receiver::bearers::TelemetryHolderId;
 
 /// The session's latest reading, kept across a restart and stamped with the live compacting
 /// state. Drivers that cannot read back a cut also keep each turn's last report.
@@ -27,6 +32,14 @@ pub trait ContextReadingPublisher: Send + Sync {
     /// The session's window and stops with no usage, sent as its provider's process opens it and
     /// as they change. The intake carries usage forward only for the same provider and window.
     fn publish_settings_reading(&self, reading: SessionContextReading);
+
+    /// Replace this launch's live file warnings. An empty map clears them.
+    fn publish_usage_files(
+        &self,
+        provider: ProviderId,
+        holder: TelemetryHolderId,
+        files: HashMap<SessionId, UsageFileName>,
+    );
 
     /// Sets whether a compaction of the session's conversation runs now.
     fn publish_compacting(&self, session_id: SessionId, is_compacting: bool);

@@ -1,14 +1,16 @@
 //! Whether one provider process's telemetry exports are arriving: each export marks them arriving,
 //! and a turn that made a model request with no export from its start to two export intervals
-//! after its settle marks them stopped. The status published beside it names the files its driver
-//! reads in the exports' place and cannot. It also holds one wake its driver asks for while a read
+//! after its settle marks them stopped. The tracker clears its driver's file warnings
+//! when exports resume. It also holds one wake its driver asks for while a read
 //! in the exports' place waits on a turn's end. One tracker per process, dropped with it.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::UsageFileName;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
 use tokio::sync::watch;
@@ -28,8 +30,7 @@ pub enum ExportStatus {
     Stopped,
 }
 
-/// What one process's export status publishes: whether its exports arrive, and the files its
-/// driver reads in their place but cannot, which the export status line names.
+/// What one process's export status publishes to its fallback reader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PublishedExportStatus {
     /// `None` until an export arrives or a request turn's check finds none.
@@ -37,8 +38,6 @@ pub struct PublishedExportStatus {
     /// How many times the status turned stopped, so a stop an export ended before a reader looked
     /// is still seen.
     pub stops: u64,
-    /// The files read in the exports' place that cannot be read, by path.
-    pub(crate) unreadable_files: Vec<PathBuf>,
 }
 
 /// One provider process's export status, fed by its driver's telemetry: an export arriving, and a
@@ -51,6 +50,8 @@ pub struct ExportStatusTracker {
     status: watch::Receiver<PublishedExportStatus>,
 }
 
+type UsageFileReport = Box<dyn Fn(HashMap<SessionId, UsageFileName>) + Send>;
+
 // What the tracker and its scheduled check share.
 struct TrackerState {
     last_export_at: Option<Instant>,
@@ -58,6 +59,7 @@ struct TrackerState {
     wake: Option<ScheduledJobHandle>,
     next_check_id: u64,
     status: watch::Sender<PublishedExportStatus>,
+    files: Option<UsageFileReport>,
 }
 
 // The check armed for a request turn that settled unexported, its id telling a run of a check an
@@ -81,6 +83,7 @@ impl ExportStatusTracker {
                 wake: None,
                 next_check_id: 0,
                 status: sender,
+                files: None,
             })),
             status,
         }
@@ -97,11 +100,14 @@ impl ExportStatusTracker {
         if let Some(check) = state.check.take() {
             check.job.cancel();
         }
-        state.status.send_if_modified(|published| {
+        if state.status.send_if_modified(|published| {
             let was_arriving = published.status == Some(ExportStatus::Arriving);
             published.status = Some(ExportStatus::Arriving);
             !was_arriving
-        });
+        }) && let Some(report) = &state.files
+        {
+            report(HashMap::new());
+        }
     }
 
     /// A turn that began at `started_at` settled. One that made a model request and saw no export
@@ -183,25 +189,44 @@ impl ExportStatusTracker {
         self.status.clone()
     }
 
-    /// Publishes `files`, by path, as the files read in the exports' place that cannot be read.
-    pub fn publish_unreadable_files(&self, files: Vec<PathBuf>) {
-        lock(&self.state).status.send_if_modified(|published| {
-            let is_changed = published.unreadable_files != files;
-            if is_changed {
-                published.unreadable_files = files;
-            }
-            is_changed
-        });
+    /// Connects this launch's live file warnings before the first export. Reporting
+    /// under the status lock orders a slow fallback pass against resumption and exit.
+    pub fn on_usage_files(
+        &self,
+        report: impl Fn(HashMap<SessionId, UsageFileName>) + Send + 'static,
+    ) {
+        lock(&self.state).files = Some(Box::new(report));
+    }
+
+    /// A retiring launch can still drain admitted exports but no longer owns live warnings.
+    pub fn end_usage_files(&self) {
+        if let Some(report) = lock(&self.state).files.take() {
+            report(HashMap::new());
+        }
+    }
+
+    /// A late pass cannot reinstate a warning after an export or a newer stop.
+    pub fn publish_unreadable_files(&self, stop: u64, files: HashMap<SessionId, UsageFileName>) {
+        let state = lock(&self.state);
+        let current = state.status.borrow();
+        if current.status == Some(ExportStatus::Stopped)
+            && current.stops == stop
+            && let Some(report) = &state.files
+        {
+            report(files);
+        }
     }
 }
 
 impl Drop for ExportStatusTracker {
     // The process is gone, so its armed check would decide nothing and its wake read nothing.
     fn drop(&mut self) {
+        self.end_usage_files();
         let mut state = lock(&self.state);
         if let Some(check) = state.check.take() {
             check.job.cancel();
         }
+
         if let Some(wake) = state.wake.take() {
             wake.cancel();
         }

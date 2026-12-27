@@ -1,3 +1,4 @@
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -7,6 +8,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -14,6 +16,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
 import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
 import { voices } from "#renderer/services/voice/controller.js";
+import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
@@ -38,6 +41,8 @@ export function CostSection({
 }): React.JSX.Element {
   const clock = useClock();
   const bridge = usePlatformBridge();
+  const feed = sessionContextFeed(bridge, session, heldIdAsWireId<SessionId>(session.sessionId));
+  const unreadable = useSharedFeedState(feed, undefined, (current) => current?.unreadableUsageFile);
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
@@ -103,6 +108,15 @@ export function CostSection({
           detail={refusedActWords("load cost", state.refusal)}
           onTryAgain={refresh}
         />
+      ) : null}
+      {unreadable ? (
+        <div role="status" className="meridian-cost__row">
+          <HoverLabel text={unreadable} textRole="visible-text">
+            <span className="meridian-cost__name">
+              Couldn't read <bdi>{unreadable}</bdi>
+            </span>
+          </HoverLabel>
+        </div>
       ) : null}
       {rows.map((row) =>
         row.heading ? (

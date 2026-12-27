@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, Weak};
 use named_threads::CodexNamedThreads;
 use sessions_folder::{SESSIONS_FOLDER, find_rollouts, find_thread_rollout, is_rollout_of};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::UsageFileName;
 use sidekicks_provider::bounded_queue::remember;
 use sidekicks_provider::pricing::export_status::{ExportStatusTracker, PublishedExportStatus};
 use sidekicks_std::mutex_lock::lock;
@@ -456,7 +457,7 @@ impl CodexRolloutFallback {
                 self.stop_reading();
             }
         }
-        self.publish_unreadable();
+        self.publish_unreadable(charge);
     }
 
     // Whether a stop the fallback has not begun is counted, or an export was read or a thread
@@ -582,20 +583,45 @@ impl CodexRolloutFallback {
             .collect()
     }
 
-    // Publishes the files the fallback cannot read: one whose read failed, or whose settled turn
-    // left no record.
-    fn publish_unreadable(&self) {
-        let Some(tracker) = self.rollouts.tracker.upgrade() else {
+    // Name a file only for its own session. A read may fail before session_meta,
+    // in which case only a path Codex supplied for a known parent can place it.
+    fn publish_unreadable(&self, charge: &CodexLaunchCharge) {
+        let (Some(reading), Some(tracker)) = (&self.reading, self.rollouts.tracker.upgrade())
+        else {
             return;
         };
-        let mut names: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|(_path, followed)| followed.is_read_failed || followed.file.is_unreadable())
-            .map(|(path, _followed)| path.clone())
-            .collect();
-        names.sort();
-        tracker.publish_unreadable_files(names);
+        let mut names: HashMap<SessionId, UsageFileName> = HashMap::new();
+        for (path, followed) in &self.files {
+            if !followed.is_read_failed && !followed.file.is_unreadable() {
+                continue;
+            }
+            let session = match &followed.placement {
+                CodexRolloutPlacement::Streamed { session_id }
+                | CodexRolloutPlacement::Below { session_id, .. } => *session_id,
+                CodexRolloutPlacement::Unplaced { .. } if followed.file.thread().is_none() => {
+                    let Some(thread) = lock(&self.rollouts.parents).named_thread(path) else {
+                        continue;
+                    };
+                    let Some(session) = charge.joins().session(&thread) else {
+                        continue;
+                    };
+                    session
+                }
+                _ => continue,
+            };
+            let Some(name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.chars().any(char::is_control))
+                .and_then(|name| UsageFileName::new(name.to_owned()))
+            else {
+                continue;
+            };
+            if names.get(&session).is_none_or(|previous| previous > &name) {
+                names.insert(session, name);
+            }
+        }
+        tracker.publish_unreadable_files(reading.stop, names);
     }
 }
 

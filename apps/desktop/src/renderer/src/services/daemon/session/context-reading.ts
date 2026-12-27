@@ -26,6 +26,7 @@ export type SessionContextFrame =
   | { readonly kind: "lost" };
 
 interface SessionContextState {
+  readonly unreadableUsageFile?: string | null;
   readonly tags?: readonly Tag[];
   readonly frame?: SessionContextFrame;
   readonly addresses?: readonly SessionAddress[];
@@ -50,9 +51,22 @@ export function sessionContextFeed(
           initial: undefined,
           open: () => (state, update) => {
             if (update === "disconnected")
-              return { ...state, frame: { kind: "empty" }, addresses: [] };
-            if (update === "refused") return { ...state, frame: { kind: "lost" }, addresses: [] };
+              return {
+                ...state,
+                frame: { kind: "empty" },
+                addresses: [],
+                unreadableUsageFile: null,
+              };
+            if (update === "refused")
+              return {
+                ...state,
+                frame: { kind: "lost" },
+                addresses: [],
+                unreadableUsageFile: null,
+              };
             if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
+            if ("unreadableUsageFile" in update)
+              return { ...state, unreadableUsageFile: update.unreadableUsageFile };
             if ("tags" in update) return { ...state, tags: update.tags };
             if ("reading" in update) {
               return { ...state, frame: { kind: "read", reading: update.reading } };

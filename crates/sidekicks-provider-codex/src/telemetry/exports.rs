@@ -12,8 +12,8 @@ use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::is_within_length;
-use sidekicks_provider::driver::ports::RequestHeldListener;
-use sidekicks_provider::port::usage_sink::UsageSink;
+use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
 use sidekicks_provider::pricing::export_status::{ExportStatus, ExportStatusTracker};
 use sidekicks_provider::pricing::live::LivePricing;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::DESCRIPTOR;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 use crate::telemetry::completed_response::CodexCompletedResponse;
@@ -69,6 +70,7 @@ pub(crate) struct CodexExportTag {
     kind: CodexTagKind,
     resource_tag: u64,
     registered: Arc<()>,
+    warnings: Weak<ExportStatusTracker>,
 }
 
 /// The driver's register of its exporting Codex launches: the tag each carries and its export
@@ -78,6 +80,7 @@ pub(crate) struct CodexExports {
     /// The cost reports and their late settlement, shared by every launch.
     pub(crate) turn_costs: Arc<std::sync::OnceLock<super::turn_costs::TurnCosts>>,
     scheduler: Arc<Scheduler>,
+    context_readings: Arc<PortRegistration<Arc<dyn ContextReadingPublisher>>>,
     // Held only to read or change the map, never across an await or a call outside the register.
     launches: Mutex<CodexLaunchExports>,
     hand_off: mpsc::Sender<CodexExportItem>,
@@ -225,14 +228,21 @@ impl CodexExportTag {
     }
 }
 
+impl Drop for CodexExportTag {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.warnings.upgrade() {
+            tracker.end_usage_files();
+        }
+    }
+}
+
 impl CodexExports {
     /// A register whose launches' export checks run on `scheduler`, and whose responses no
-    /// session holds are handed to the repricing `request_held` registers, on a task of `tasks`,
+    /// session holds are handed to the repricing and usage ports on a task of `tasks`,
     /// a search's account's sign-in kind read through `pricing`.
     pub(crate) fn new(
         scheduler: Arc<Scheduler>,
-        request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
-        usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
+        ports: &DriverPorts,
         pricing: Arc<LivePricing>,
         tasks: TaskTracker,
     ) -> Self {
@@ -241,13 +251,14 @@ impl CodexExports {
         let turn_costs = Arc::new(std::sync::OnceLock::new());
         Self {
             sessionless: Arc::new(CodexSessionlessSpend::new(
-                request_held,
-                usage,
+                Arc::clone(&ports.request_held),
+                Arc::clone(&ports.usage),
                 pricing,
                 tasks,
                 Arc::clone(&turn_costs),
             )),
             turn_costs,
+            context_readings: Arc::clone(&ports.context_readings),
             scheduler,
             launches: Mutex::new(CodexLaunchExports {
                 next_number: 0,
@@ -342,6 +353,7 @@ impl CodexExports {
         let tag = CodexExportTag {
             number,
             kind: CodexTagKind::Exec,
+            warnings: Weak::new(),
             resource_tag: number,
             registered,
         };
@@ -599,6 +611,16 @@ impl CodexExports {
             let number = launches.next_number;
             launches.next_number += 1;
             let resource_tag = resource_tag.unwrap_or(number);
+            let readings = Arc::clone(&self.context_readings);
+            tracker.on_usage_files(move |files| {
+                if let Some(publisher) = readings.port() {
+                    publisher.publish_usage_files(
+                        DESCRIPTOR.provider_id(),
+                        TelemetryHolderId::new(number),
+                        files,
+                    );
+                }
+            });
             launches.by_number.insert(
                 number,
                 CodexLaunchExport {
@@ -606,7 +628,7 @@ impl CodexExports {
                     service: Arc::downgrade(service),
                     registered: Arc::downgrade(&registered),
                     resource_tag,
-                    tracker,
+                    tracker: Arc::clone(&tracker),
                     exports_read: 0,
                     placement,
                     charge,
@@ -618,6 +640,7 @@ impl CodexExports {
         CodexExportTag {
             number,
             kind: CodexTagKind::Service,
+            warnings: Arc::downgrade(&tracker),
             resource_tag,
             registered,
         }

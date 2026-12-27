@@ -3,7 +3,7 @@
 //! Both share the outage reader's offsets. No read starts a provider.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::bounded_queue::remember;
@@ -100,6 +100,12 @@ impl ParentReads {
         let response = pending.response.clone();
         remember(&mut self.paid, pending, KEPT_RESPONSES);
         response
+    }
+
+    pub(super) fn named_thread(&self, path: &Path) -> Option<String> {
+        let mut matched = self.files.iter().filter(|file| file.path == path);
+        let file = matched.next()?;
+        matched.next().is_none().then(|| file.thread.clone())
     }
 
     pub(super) fn next_read(&self) -> Option<Instant> {
@@ -313,6 +319,7 @@ impl CodexRolloutFallback {
             }
             selected
         };
+        let mut changed = false;
         for (thread, path) in selected {
             let Some(session_id) = charge.joins().session(&thread) else {
                 continue;
@@ -352,11 +359,19 @@ impl CodexRolloutFallback {
                     break;
                 }
             }
-            if was_active {
+            if was_active
+                || (self.reading.is_some()
+                    && followed.is_read_failed
+                    && self.files.len() < ROLLOUTS_KEPT)
+            {
+                changed = true;
                 self.files.insert(path, followed);
             } else {
                 self.let_go_of(path, followed);
             }
+        }
+        if changed {
+            self.publish_unreadable(charge);
         }
         let mut ready = Vec::new();
         {

@@ -1,4 +1,4 @@
-//! The session's context reading, inboxes and tags change independently. Reopening the
+//! The session's context reading, file warnings, inboxes and tags change independently. Reopening the
 //! stream replaces the lists even if the provider has no usage to report.
 
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_session::addresses::SessionInboxAddresses;
-use sidekicks_session::readings::context::ContextReadings;
+use sidekicks_session::readings::context::{ContextReadings, UsageFileFollow};
 use sidekicks_session::tags::{SessionTagFollow, SessionTagService};
 
 /// Registers `session.context.subscribe`, refusing missing sessions before following inboxes.
@@ -50,6 +50,7 @@ pub(crate) fn register_context_subscribe(
                     addresses,
                     previous: None,
                     tags: tags.follow(session_id),
+                    usage_files: readings.follow_usage_files(session_id),
                     needs_tags: true,
                     is_opening: true,
                 };
@@ -69,6 +70,7 @@ struct SessionContextFeed<Detach: FnOnce() + Send> {
     previous: Option<SessionAddresses>,
     is_opening: bool,
     tags: SessionTagFollow,
+    usage_files: UsageFileFollow,
     needs_tags: bool,
 }
 
@@ -97,6 +99,9 @@ impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
                     return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
                 } else {
                     tokio::select! {
+                        Ok(file) = self.usage_files.changed() => {
+                            return Ok(Some(SessionContextUpdate::UnreadableUsageFile(file)));
+                        },
                         () = self.tags.changed() => {
                             return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
                         },

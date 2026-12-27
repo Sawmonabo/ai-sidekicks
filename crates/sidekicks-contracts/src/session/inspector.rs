@@ -17,7 +17,7 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::integer::SafeInt;
 use crate::wire::number::{Percent, PositiveNumber};
-use crate::wire::text::{ComposedText, NulFreeText};
+use crate::wire::text::{BoundedText, ComposedText, NulFreeText};
 
 /// Where the session compacts and the slider's range. The top stop is the provider's own compaction
 /// point on this window; the bottom stop is the session's fixed start plus a tenth of the window,
@@ -193,12 +193,22 @@ pub struct SessionContextReading {
     pub is_compacting: bool,
 }
 
+/// A usage file's name without its folder. Only the owning session receives it.
+pub type UsageFileName = BoundedText<1, { crate::free_form_string::FILE_PATH_MAX_LEN }>;
+
 /// One complete replacement on the context stream. Each fact changes independently.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum SessionContextUpdate {
     /// The provider's latest context reading.
     Reading(#[garde(dive)] SessionContextReading),
+    /// One unreadable file during fallback, cleared when reading or export resumes.
+    UnreadableUsageFile(
+        #[garde(skip)]
+        #[serde(deserialize_with = "crate::wire::nullable")]
+        #[schemars(with = "crate::wire::NullableSchema<UsageFileName>")]
+        Option<UsageFileName>,
+    ),
     /// The inboxes answering now, including an empty list when the last listener ends.
     Addresses(#[garde(dive)] SessionAddresses),
     /// The session's complete tags at open and after edits.

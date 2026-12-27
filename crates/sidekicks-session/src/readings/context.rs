@@ -17,13 +17,14 @@ use sidekicks_contracts::provider::settings::{CompactPercent, ProviderAutoCompac
 use sidekicks_contracts::session::controls::methods::AutoCompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
-    SessionCompactionBound, SessionContextReading, SessionContextUsage,
+    SessionCompactionBound, SessionContextReading, SessionContextUsage, UsageFileName,
 };
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::number::Percent;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::port::context_reading_publisher::ContextReadingPublisher;
+use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -87,6 +88,39 @@ pub struct ContextReadings {
     settings_merges: Arc<Mutex<SettingsMerges>>,
     open_sessions: Arc<OpenSessions>,
     provider_stops: watch::Sender<ProviderCompactionStops>,
+    usage_files: watch::Sender<UsageFiles>,
+}
+
+// One launch ending must not clear another's warning for the same session.
+type UsageFiles = HashMap<(ProviderId, TelemetryHolderId), HashMap<SessionId, UsageFileName>>;
+
+/// The file currently preventing the session's usage from being read.
+pub struct UsageFileFollow {
+    session_id: SessionId,
+    files: watch::Receiver<UsageFiles>,
+    previous: Option<UsageFileName>,
+    is_opening: bool,
+}
+
+impl UsageFileFollow {
+    /// The initial state, even on a reread, then changes and clearances only.
+    /// Ends with the readings publisher.
+    pub async fn changed(&mut self) -> Result<Option<UsageFileName>, watch::error::RecvError> {
+        let current = |files: &UsageFiles| {
+            files
+                .values()
+                .filter_map(|names| names.get(&self.session_id))
+                .min()
+                .cloned()
+        };
+        let files = self
+            .files
+            .wait_for(|files| self.is_opening || current(files) != self.previous)
+            .await?;
+        self.is_opening = false;
+        self.previous = current(&files);
+        Ok(self.previous.clone())
+    }
 }
 
 /// The outer limits of the compaction points reported by drafts and sessions, one pair per
@@ -172,6 +206,7 @@ impl ContextReadings {
             settings_merges,
             open_sessions: Arc::clone(open_sessions),
             provider_stops: watch::Sender::new(ProviderCompactionStops::default()),
+            usage_files: watch::Sender::new(HashMap::new()),
         }
     }
 
@@ -256,6 +291,16 @@ impl ContextReadings {
             true
         });
         Ok(())
+    }
+
+    /// Live fallback failures only. No path or warning enters the saved reading.
+    pub fn follow_usage_files(&self, session_id: SessionId) -> UsageFileFollow {
+        UsageFileFollow {
+            session_id,
+            files: self.usage_files.subscribe(),
+            previous: None,
+            is_opening: true,
+        }
     }
 
     /// The latest reported limits and every change to them, coalesced for a slow reader.
@@ -422,6 +467,25 @@ impl ContextReadings {
 }
 
 impl ContextReadingPublisher for ContextReadings {
+    fn publish_usage_files(
+        &self,
+        provider: ProviderId,
+        holder: TelemetryHolderId,
+        files: HashMap<SessionId, UsageFileName>,
+    ) {
+        self.usage_files.send_if_modified(|all| {
+            let key = (provider, holder);
+            if files.is_empty() {
+                return all.remove(&key).is_some();
+            }
+            if all.get(&key) == Some(&files) {
+                return false;
+            }
+            all.insert(key, files);
+            true
+        });
+    }
+
     fn publish_context_reading(
         &self,
         reading: SessionContextReading,
