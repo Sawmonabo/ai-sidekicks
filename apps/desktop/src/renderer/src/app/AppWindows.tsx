@@ -196,15 +196,34 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   });
   useEffect(() => {
     if (!sizesReady) return undefined;
+    let approval: { id: string; current: () => boolean } | undefined;
     return bridge.window.subscribeToWindowAction?.(async (action) => {
       try {
         if (action === "new") windowStores.newWindow();
         else if (action === "close") windowStores.closeCurrent();
         else if (typeof action === "object") {
-          const current = windowStores
-            .list()
-            .find(({ openWindow }) => openWindow.windowId === action.returnPane);
-          if (current) windowStores.returnPane(current);
+          if ("closeWindow" in action) {
+            windowStores.closeWindow(action.closeWindow);
+          } else if ("prepareClose" in action) {
+            approval = undefined;
+            const current = await windowStores.approveLeaving();
+            if (!current || !current()) throw new Error("Closing was canceled.");
+            approval = { id: action.prepareClose, current };
+          } else {
+            const held = approval;
+            if (held?.id !== action.finishClose) throw new Error("The console changed.");
+            approval = undefined;
+            await pendingSaves.flush("flush");
+            if (
+              !held.current() ||
+              (action.forUpdate && hasTemporaryInput(draftStore, sessionStoreRegistry))
+            ) {
+              windowStores
+                .commandWindow()
+                ?.store.showFailure("Unsaved changes · Check the open windows");
+              throw new Error("The desktop has unsaved input.");
+            }
+          }
         } else {
           await pendingSaves.flush(action);
           if (import.meta.env.DEV && action === "flushForReload") {

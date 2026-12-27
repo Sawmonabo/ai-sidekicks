@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useEffect, useState } from "react";
 import type {
   DaemonRetentionBounds,
@@ -61,7 +62,10 @@ export function useRetention(): RetentionControls {
 
   async function save(change: DaemonRetentionUpdateRequest): Promise<void> {
     begin("save");
-    const reply = await callDaemon(bridge, "daemon.retention.update", change);
+    const reply = await pendingSaves.setting(
+      callDaemon(bridge, "daemon.retention.update", change),
+      (reply) => reply.status === "served",
+    );
     setPending(undefined);
     if (reply.status === "refused") setSaveFailure({ change, refusal: reply.refusal });
     else setBounds(reply.value);

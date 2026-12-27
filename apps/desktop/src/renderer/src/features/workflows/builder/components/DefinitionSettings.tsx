@@ -236,9 +236,10 @@ function SettingPicker<Value extends string>(props: {
             <Menu.RadioItem
               key={value}
               value={value}
+              disabled={props.disabled}
               label={label}
               onClick={() => {
-                if (value !== props.value) props.change(value);
+                if (!props.disabled && value !== props.value) props.change(value);
               }}
               closeOnClick
             >

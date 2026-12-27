@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useContext, useId, useState, type ReactNode } from "react";
 import type {
   ProviderSection,
@@ -107,7 +108,10 @@ export function ProviderCommands({
             ...(request.place === undefined ? {} : { place: request.place }),
             enabled: request.enabled,
           })
-        : await callDaemon(bridge, "provider.update", request);
+        : await pendingSaves.setting(
+            callDaemon(bridge, "provider.update", request),
+            (reply) => reply.status === "served",
+          );
     setSaving(false);
     if (reply.status === "refused") setFailure(reply.refusal);
   }

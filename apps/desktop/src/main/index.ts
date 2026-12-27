@@ -587,15 +587,10 @@ function startApplication(
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
         let handedToInstaller = false;
-        const saveWindows = async (): Promise<void> => {
-          const pending = await Promise.allSettled([
+        const saveWindows = (signal: AbortSignal, forUpdate = true): Promise<() => void> =>
+          openWindows.prepareClose(signal, forUpdate, helperProcess.flushWaitMs || 5_000, () =>
             previewPages.carry(),
-            openWindows.flushRenderer(),
-          ]);
-          for (const result of pending) {
-            if (result.status === "rejected") throw result.reason;
-          }
-        };
+          );
         const stopFollowing = (): void => {
           helperProcess.linkedAttention = undefined;
           notifications.dispose();
@@ -616,15 +611,14 @@ function startApplication(
         quitPending = installQuitFlush(
           app,
           async () => {
-            try {
-              updates.cancelRestart();
-              stopFollowing();
-              await saveWindows();
-            } finally {
-              await supervisor.flushAtQuit();
-            }
+            stopFollowing();
+            await supervisor.flushAtQuit();
           },
           {
+            prepare: async () => {
+              updates.cancelRestart();
+              await saveWindows(new AbortController().signal, false);
+            },
             handedToInstaller: () => handedToInstaller,
             flushWaitMs: () => helperProcess.flushWaitMs,
             log,

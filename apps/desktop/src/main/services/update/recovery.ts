@@ -23,24 +23,19 @@ export async function finishInstall(
     // launch after putting it back. Only the latter retires the failed release.
     if (copyId) await recovery?.discardPreviousInstall(copyId);
     const next: UpdateRecord =
-      install.phase === "rolledBack"
-        ? { latest, install: { ...install, copyId: undefined } }
+      install.phase !== "installing"
+        ? { latest, install: { ...install, phase: "rolledBack", copyId: undefined } }
         : { latest, staged: record.staged };
-    if (copyId || install.phase === "installing") await saveRecord(folder, next, system);
+    if (copyId || install.phase !== "rolledBack") await saveRecord(folder, next, system);
     return next;
   }
 
   // Degraded is the supervisor's terminal decision after its own attempts.
   // A disabled login item is a preference. Keep the copy and await a later start.
   const result = Promise.withResolvers<"connected" | "failed">();
-  const canRestore = recovery && copyId && install.phase === "installing";
   const stop = desktop.link.subscribe(({ connection, cannotStart }) => {
     if (connection.kind === "connected") result.resolve("connected");
-    else if (
-      connection.kind === "degraded" &&
-      canRestore &&
-      cannotStart?.reason !== "turnedOffInLoginItems"
-    )
+    else if (connection.kind === "degraded" && cannotStart?.reason !== "turnedOffInLoginItems")
       result.resolve("failed");
   });
   const outcome = await result.promise;
@@ -50,18 +45,20 @@ export async function finishInstall(
     await clearRecord(folder);
     return undefined;
   }
-  if (recovery && copyId) {
-    await desktop.supervisor.rollbackInstall(async () => {
-      await saveRecord(
-        folder,
-        { latest, install: { from, copyId, phase: "rolledBack", cause: "serviceStartFailed" } },
-        system,
-      );
-      await recovery.putBackPreviousInstall(copyId, from, () =>
-        app.relaunch({ args: relaunchArguments() }),
-      );
-      app.exit(0);
-    });
+  if (!recovery || !copyId) {
+    throw new Error("The updated background service failed to start.");
   }
+
+  await desktop.supervisor.rollbackInstall(async () => {
+    await saveRecord(
+      folder,
+      { latest, install: { from, copyId, phase: "restoring", cause: "serviceStartFailed" } },
+      system,
+    );
+    await recovery.putBackPreviousInstall(copyId, from, () =>
+      app.relaunch({ args: relaunchArguments() }),
+    );
+    app.exit(0);
+  });
   return record;
 }

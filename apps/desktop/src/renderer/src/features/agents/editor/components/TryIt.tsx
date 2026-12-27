@@ -1,3 +1,5 @@
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
@@ -34,6 +36,8 @@ export function TryIt(props: {
   const { definition, reading, context } = props;
   const { bridge, frameStore, sessionStoreRegistry } = context;
   const controls = scratchControls.renderer();
+  const sections = useDraftProviderRetry() ? undefined : reading.sections;
+  const live = useLatestRef(sections);
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ detail: string; retry?: Attempt }>();
@@ -44,10 +48,11 @@ export function TryIt(props: {
   const scroll = useDrawOverlayScrollbar<HTMLElement>();
   const binding = scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead;
   async function attempt(request: Attempt): Promise<void> {
-    if (definition === undefined || controls === undefined || busy) return;
+    if (definition === undefined || controls === undefined || busy || sections === undefined)
+      return;
     setBusy(true);
     setFailure(undefined);
-    let message: AgentQueueItemCreateRequest;
+    let next: Exclude<Attempt, { step: "start" }>;
     if (request.step === "start") {
       const created = await callDaemon(bridge, "session.create", {
         clientIdempotencyKey: request.clientIdempotencyKey,
@@ -66,7 +71,7 @@ export function TryIt(props: {
       if (sessionStoreRegistry.isDisposed) return;
       setScratch(created.value);
       setItem(undefined);
-      message = {
+      const message: AgentQueueItemCreateRequest = {
         sessionId: created.value.sessionId,
         content: request.content,
         clientIdempotencyKey: crypto.randomUUID(),
@@ -76,12 +81,24 @@ export function TryIt(props: {
           sessionMode: created.value.sessionMode,
         },
       };
+      next = { step: "created", message, scratch: created.value };
+    } else next = request;
+    const { message } = next;
+    if (next.step === "created") {
+      // Reuse the saved scratch after recovery, including the original first command.
+      const providers = live.current;
+      if (!providers) {
+        setFailure({ detail: "Load providers before sending", retry: next });
+        setBusy(false);
+        return;
+      }
+      const { scratch } = next;
       const command = controls.command(
         bridge,
         sessionStoreRegistry.open(message.sessionId),
-        created.value.agentId,
+        scratch.agentId,
         message.content,
-        reading.sections.find((section) => section.provider === created.value.lead.providerName),
+        providers.find((section) => section.provider === scratch.lead.providerName),
       );
       if (command !== undefined) {
         const reply = await command();
@@ -93,8 +110,6 @@ export function TryIt(props: {
         }
         return;
       }
-    } else {
-      message = request.message;
     }
     const sent = await callDaemon(bridge, "agent.queueItem.create", message);
     setBusy(false);
@@ -116,6 +131,7 @@ export function TryIt(props: {
         disabled={
           definition === undefined ||
           controls === undefined ||
+          sections === undefined ||
           busy ||
           running ||
           !content.trim() ||
@@ -222,6 +238,11 @@ export function TryIt(props: {
 
 type Attempt =
   | { readonly step: "start"; readonly clientIdempotencyKey: string; readonly content: string }
+  | {
+      readonly step: "created";
+      readonly message: AgentQueueItemCreateRequest;
+      readonly scratch: SessionCreateResponse;
+    }
   | {
       readonly step: "send";
       readonly message: AgentQueueItemCreateRequest;

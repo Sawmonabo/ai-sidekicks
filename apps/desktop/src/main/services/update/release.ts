@@ -33,7 +33,7 @@ const recordSchema = z.strictObject({
   install: z.optional(
     z.strictObject({
       from: version,
-      phase: z.enum(["installing", "rolledBack"]),
+      phase: z.enum(["installing", "restoring", "rolledBack"]),
       cause: z.optional(z.literal("serviceStartFailed")),
       copyId: z.optional(z.uuid()),
     }),
@@ -98,7 +98,7 @@ export async function readRecord(
     semver.gt(latest.version, install.from) &&
     (latest.version === installed || install.from === installed)
   ) {
-    if (installed === latest.version || install.phase === "rolledBack") return { latest, install };
+    if (installed === latest.version || install.phase !== "installing") return { latest, install };
   }
   if (!semver.gt(latest.version, installed)) return undefined;
   const offered: UpdateRecord = { latest, ...(install?.from === installed && { install }) };

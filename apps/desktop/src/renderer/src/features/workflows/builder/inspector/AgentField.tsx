@@ -187,7 +187,11 @@ export function AgentField(props: {
   const ready = general || (selected !== undefined && !loadError?.sourceUnavailable);
   const project = props.inspection.editing.document.trigger?.params["project"];
   return (
-    <fieldset inert={!!providerRetry} disabled={!!providerRetry}>
+    <fieldset
+      key={providerRetry ? "unavailable" : "ready"}
+      inert={!!providerRetry}
+      disabled={!!providerRetry}
+    >
       <legend>
         {field.label}
         {field.required === true ? " *" : ""}

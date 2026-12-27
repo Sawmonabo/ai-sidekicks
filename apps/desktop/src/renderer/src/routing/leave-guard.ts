@@ -12,6 +12,8 @@ import type { AppRoute } from "./routes.js";
  */
 export interface LeaveGuardRegistration {
   readonly ask: () => Promise<boolean>;
+  /** Identity of the edit an answer covers when several windows must agree. */
+  readonly edit?: () => unknown;
   readonly isStayingOn: (route: AppRoute) => boolean;
 }
 
@@ -57,6 +59,26 @@ export class LeaveGuard {
   /** A late restore may move an untouched screen only when leaving would require no answer. */
   public canLeaveNow(to: AppRoute): boolean {
     return this.#askingRegistration === undefined && (this.#registration?.isStayingOn(to) ?? true);
+  }
+
+  /** A later edit, a replacement screen or another question invalidates this answer. */
+  public async approve(to: AppRoute): Promise<(() => boolean) | undefined> {
+    const registration = this.#registration;
+    const edit = registration?.edit?.();
+    const accepted = await new Promise<boolean>((resolve) => {
+      this.leave(
+        to,
+        () => resolve(true),
+        () => resolve(false),
+      );
+    });
+    if (!accepted) return undefined;
+    return () =>
+      this.canLeaveNow(to) ||
+      (registration !== undefined &&
+        this.#registration === registration &&
+        !this.#askingRegistration &&
+        registration.edit?.() === edit);
   }
 
   /**

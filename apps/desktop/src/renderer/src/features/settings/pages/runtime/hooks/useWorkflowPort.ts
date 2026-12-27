@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { readPort } from "#renderer/lib/port.js";
 import { useState } from "react";
 
@@ -25,7 +26,7 @@ export function useWorkflowPort(config: RuntimeConfig) {
       edit();
       return;
     }
-    if (await setting.save({ workflowListenerPort: port })) {
+    if (await pendingSaves.setting(setting.save({ workflowListenerPort: port }), Boolean)) {
       setRevision((current) => current + 1);
       edit();
     }

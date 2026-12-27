@@ -15,7 +15,7 @@ use sidekicks_client::error::ClientError;
 use sidekicks_client::service_update::{DownloadProgress, ServiceUpdate, ready_service};
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::idle_restart::{
-    DaemonIdleRestartNotification, DaemonWorkInFlight, DaemonWorkTitle,
+    DaemonIdleRestartNotification, DaemonIdleRestartRequest, DaemonWorkInFlight, DaemonWorkTitle,
 };
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
@@ -259,7 +259,11 @@ impl Target {
         let (_, mut events) = interruptible(ctrl_c, async {
             Ok(timeout(
                 HANDSHAKE_DEADLINE,
-                open_idle_restart(connection.client(), &responder.identity),
+                open_idle_restart(
+                    connection.client(),
+                    &responder.identity,
+                    &DaemonIdleRestartRequest::default(),
+                ),
             )
             .await??)
         })
@@ -278,6 +282,9 @@ impl Target {
             match step {
                 DaemonIdleRestartNotification::Waiting { waiting_on } => {
                     waiting(progress, waiting_on)?;
+                }
+                DaemonIdleRestartNotification::Ready {} => {
+                    anyhow::bail!("The service did not commit its restart.");
                 }
                 DaemonIdleRestartNotification::Closed {} => break,
             }

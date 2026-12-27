@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { MessageChannelMain, type WebContents } from "electron";
+import type { RendererWindow } from "./factory.js";
 import { WINDOW_ACTION_CHANNEL } from "#shared/bridge-channels.js";
 import type { WindowSaveAction } from "#shared/preload-api.js";
 
@@ -31,4 +33,61 @@ export async function saveDocument(
     signal?.removeEventListener("abort", cancel);
     port1.close();
   }
+}
+
+/** Only re-enable windows that were accepting edits before this handoff. */
+export function pauseEditing(windows: readonly VisibleWindow[]): () => void {
+  const enabled = windows
+    .map(({ rendererWindow }) => rendererWindow.baseWindow)
+    .filter((window) => !window.isDestroyed() && window.isEnabled());
+  for (const window of enabled) window.setEnabled(false);
+  return () => {
+    for (const window of enabled) if (!window.isDestroyed()) window.setEnabled(true);
+  };
+}
+
+/** Wait for answers without a timeout. Freeze only the final, bounded save, on the original document. */
+export async function prepareDocuments(
+  windows: readonly VisibleWindow[],
+  current: () => WebContents | undefined,
+  signal: AbortSignal,
+  forUpdate: boolean,
+  waitMs: number,
+  carry: () => Promise<void>,
+): Promise<() => void> {
+  signal.throwIfAborted();
+  const document = current();
+  const id = randomUUID();
+  if (document && !document.isDestroyed())
+    await saveDocument(document, { prepareClose: id }, signal);
+  signal.throwIfAborted();
+  if (document && document.isDestroyed()) throw new Error("The desktop closed before saving.");
+  const before = new Set(windows);
+  const resume = pauseEditing(windows);
+  const saving = AbortSignal.any([signal, AbortSignal.timeout(waitMs)]);
+  const interrupted = Promise.withResolvers<never>();
+  const stop = (): void => interrupted.reject(new Error("Saving was interrupted."));
+  saving.addEventListener("abort", stop, { once: true });
+  try {
+    await Promise.race([
+      interrupted.promise,
+      Promise.all([
+        carry(),
+        document ? saveDocument(document, { finishClose: id, forUpdate }, saving) : undefined,
+      ]),
+    ]);
+    saving.throwIfAborted();
+    if (document !== current() || windows.some((window) => !before.has(window)))
+      throw new Error("The desktop changed while saving.");
+    return resume;
+  } catch (error) {
+    resume();
+    throw error;
+  } finally {
+    saving.removeEventListener("abort", stop);
+  }
+}
+
+interface VisibleWindow {
+  readonly rendererWindow: RendererWindow;
 }

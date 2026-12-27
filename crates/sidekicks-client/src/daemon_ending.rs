@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use futures::future::Either;
 use serde::Deserialize;
-use sidekicks_contracts::daemon::idle_restart::DaemonIdleRestartSubscribe;
+use sidekicks_contracts::daemon::idle_restart::{
+    DaemonIdleRestartRequest, DaemonIdleRestartSubscribe,
+};
 use sidekicks_contracts::daemon::lifecycle::{
     DAEMON_STOP_DRAIN_BOUND_MS, DaemonFlush, DaemonRestart, DaemonStop,
 };
@@ -210,6 +212,7 @@ pub async fn end_unanswered_process(
 pub async fn open_idle_restart(
     client: &JsonRpcClient,
     selected: &ProcessIdentity,
+    params: &DaemonIdleRestartRequest,
 ) -> Result<(RawReply, Subscription<RawReply>), DaemonEndingError> {
     let link = client.current_link()?;
     let identity = timeout(
@@ -219,7 +222,7 @@ pub async fn open_idle_restart(
     .await
     .map_err(|error| DaemonEndingError::Wait(io::Error::new(io::ErrorKind::TimedOut, error)))??;
     require_process(&identity, selected)?;
-    let request = typed_request::<DaemonIdleRestartSubscribe>(&EmptyPayload {})?;
+    let request = typed_request::<DaemonIdleRestartSubscribe>(params)?;
     Ok(client.subscribe_raw_on(request, Some(&link)).await?)
 }
 

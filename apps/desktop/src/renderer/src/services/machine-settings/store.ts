@@ -1,6 +1,7 @@
 // The store that folds the service's answers about the machine's settings file into a
 // snapshot; `holder.ts` owns its lifetime.
 
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import {
   MACHINE_WAKE_HELPER_CLEANUP_FAILED_CODE,
   type MachineSettings,
@@ -229,7 +230,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     let written: MachineSettings | undefined;
     let refusal: MachineSettingsWriteRefusal | undefined;
     try {
-      written = await this.#machineSettings.write(change);
+      written = await pendingSaves.writing(this.#machineSettings.write(change));
     } catch (error) {
       const failure = normalizeWireRejection(
         MACHINE_SETTINGS_WRITE_ORIGIN,

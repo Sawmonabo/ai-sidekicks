@@ -46,7 +46,7 @@ import { flushService } from "./quit-flush.js";
 import { serviceBackupList, restoreListedBackup } from "./service/backups.js";
 import { ServiceStatus, type SupervisorPhase } from "./service/status.js";
 import type { DaemonSupervisorOptions, ServiceEndingMethod } from "./service/supervision.js";
-import { waitForIdle, waitForRelease, type IdleRestart } from "./service/idle-restart.js";
+import { prepareRestart, waitForRelease, type IdleRestart } from "./service/idle-restart.js";
 import { describeExit, type StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
@@ -253,10 +253,17 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#maintenance = "update";
     this.#withdrawRestart = new AbortController();
     let handedOff = false;
+    let release: (() => void) | undefined;
     try {
       const signal = AbortSignal.any([request.signal, this.#withdrawRestart.signal]);
-      if (!(await waitForIdle(this.#helper, this.#link, identity, signal, request.onFrame)))
-        return false;
+      release = await prepareRestart(
+        this.#options,
+        identity,
+        request,
+        signal,
+        () => this.#connectedIdentity() === identity,
+      );
+      if (!release) return false;
       await this.#finishIdleRestart(identity);
       if (this.#isLettingGo()) return false;
       await request.install();
@@ -265,6 +272,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     } finally {
       this.#withdrawRestart = undefined;
       if (!handedOff) {
+        release?.();
         this.#maintenance = undefined;
         if (!this.#current) this.#startNow(false);
         else if (this.#current.isReconnecting) this.#endingFailed();

@@ -331,9 +331,18 @@ impl DaemonClient {
             match serde_json::from_str::<ProcessIdentity>(
                 restart_identity.as_deref().unwrap_or_default(),
             ) {
-                Ok(identity) => open_idle_restart(&self.client, &identity)
-                    .await
-                    .map_err(|error| ending_error(&error)),
+                Ok(identity) => {
+                    let params = request
+                        .params
+                        .as_ref()
+                        .expect("a checked subscription has params");
+                    match serde_json::from_str(params.get()) {
+                        Ok(params) => open_idle_restart(&self.client, &identity, &params)
+                            .await
+                            .map_err(|error| ending_error(&error)),
+                        Err(error) => Err(wire_value(&JsonRpcError::internal(error.to_string()))),
+                    }
+                }
                 Err(error) => Err(ending_error(&DaemonEndingError::Identity(error))),
             }
         } else {

@@ -263,11 +263,18 @@ interface DaemonLifecycleAccepted {
   accepted: true;
 }
 
-// `daemon.idleRestart.subscribe` takes EmptyPayload. A single local updater can wait.
+// Only one local updater can wait. An empty request waits for idle and commits the restart.
+// The desktop waits with prepare, then saves and freezes its windows on the same live link.
+// It uses ifIdle to close admission or return the current work and release the windows.
+interface DaemonIdleRestartRequest {
+  mode?: "prepare" | "ifIdle";
+}
+
 // Canceling while waiting releases the wait. Once admission closes, the service drains
 // as a restart even if the connection drops. The caller must observe the identified
 // process exit before installing. The final frame alone does not prove exit.
 type DaemonIdleRestartNotification =
+  | { kind: "ready" } // prepare ended, admission remains open
   | { kind: "waiting"; waitingOn: DaemonWorkInFlight }
   | { kind: "closed" };
 

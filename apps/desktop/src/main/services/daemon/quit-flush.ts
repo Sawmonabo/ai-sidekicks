@@ -1,4 +1,4 @@
-// A quit waits for the background service's flush and nothing more: the service, its runs and its
+// Once the windows approve, quit waits for the service flush: the service, its runs and its
 // shells keep running. It holds at `before-quit`, which Electron emits before the app starts
 // closing its windows. The event is synchronous, so the handler cancels the quit, runs the flush,
 // and quits again on the next tick; the one-shot guard lets that second `before-quit` through and
@@ -27,6 +27,8 @@ const LOG_SOURCE = "main/services/daemon";
  * that could not be.
  */
 export interface QuitFlushOptions {
+  /** A canceled editor prompt or incomplete desktop save leaves the app running. */
+  readonly prepare?: () => Promise<void>;
   /** A native update has already prepared the windows. Its quit must not be intercepted. */
   readonly handedToInstaller?: () => boolean;
   /** The daemon client's flush bound as it stands at the quit, in milliseconds. */
@@ -75,6 +77,14 @@ export function installQuitFlush(
     isFlushing = true;
 
     void (async (): Promise<void> => {
+      if (options.prepare) {
+        try {
+          await options.prepare();
+        } catch {
+          isFlushing = false;
+          return;
+        }
+      }
       const flushWaitMs = options.flushWaitMs();
       let waitTimer: NodeJS.Timeout | undefined;
       try {

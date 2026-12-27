@@ -63,7 +63,7 @@ export class AppUpdates {
         const install = updates.#record?.install;
         updates.#recovering =
           install !== undefined &&
-          (install.from !== app.getVersion() || install.phase === "installing" || !!install.copyId);
+          (install.from !== app.getVersion() || install.phase !== "rolledBack" || !!install.copyId);
         updates.#pending = updates.#record?.staged?.version;
       }
       if (blocked !== undefined) {
@@ -139,8 +139,10 @@ export class AppUpdates {
     const record = this.#record;
     const release = record?.latest;
     if (this.#recovering) {
-      if (record && desktop && this.#state.status === "error")
+      if (record && desktop && this.#state.status === "error") {
+        if (app.getVersion() === record.latest.version) desktop.supervisor.requestStart();
         await this.#finishInstall(record, desktop);
+      }
       return;
     }
     if (this.#state.status === "error" && this.#state.step === "restart" && !record?.staged) {
@@ -177,6 +179,7 @@ export class AppUpdates {
               : { status: "restarting" },
           );
         },
+        saveWindows: desktop.saveWindows,
         install: () => installRelease(feed, desktop, this.#options.system, staged),
       });
       if (!installed) this.#offer(release);

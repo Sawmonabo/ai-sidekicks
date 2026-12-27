@@ -80,7 +80,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const dirty = changes.length !== 0;
   const canSave =
     !providerRetry && !busy && !unavailable && !readOnly && !stale && dirty && !deleting;
-  const status = useLatestRef({ busy, dirty });
+  const status = useLatestRef({ busy, dirty, draft });
   const committed = useRef(false);
   const interrupt = useRef<(() => void) | undefined>(undefined);
   const names = useMemo(
@@ -91,6 +91,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({
+        edit: () => status.current.draft,
         isStayingOn: (next) =>
           committed.current ||
           (!status.current.busy &&
@@ -118,6 +119,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
     frameStore.navigate({ kind: "sidekicks" });
   }
   function change(patch: Partial<DefinitionDraft>): void {
+    committed.current = false;
     const next = { ...draft, ...patch };
     setEdit(editedFields(base, next).length === 0 ? undefined : { saved, base, draft: next });
     setFailure(undefined);
@@ -304,7 +306,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           </div>
           <TryIt
             definition={listed}
-            isUnavailable={unavailable || !!providerRetry}
+            isUnavailable={unavailable}
             dirty={dirty}
             reading={providers}
             context={props.context}

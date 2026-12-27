@@ -1,12 +1,11 @@
 //! The local updater waits for work before asking the service to end as a restart.
-//! The last frame is the point beyond which closing the subscription cannot cancel it.
+//! A closed frame is the point beyond which closing the subscription cannot cancel it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
-use crate::method_descriptor::EmptyPayload;
 use crate::session::id::SessionId;
 use crate::session::name::SESSION_NAME_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule};
@@ -58,7 +57,32 @@ pub struct DaemonWorkInFlight {
     pub terminal_count: SafeInt<0>,
 }
 
-/// The latest work, then one final confirmation that admission has closed.
+/// The desktop saves windows between two observations of the same service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DaemonIdleRestartMode {
+    /// Wait for idle without closing admission.
+    Prepare,
+    /// Close only if still idle. Return current work instead of waiting with windows frozen.
+    IfIdle,
+}
+
+/// An omitted mode waits and closes in one operation, for callers without windows to save.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DaemonIdleRestartRequest {
+    /// Which part of the desktop handoff to perform.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DaemonIdleRestartMode")]
+    pub mode: Option<DaemonIdleRestartMode>,
+}
+
+/// Work and the outcome of the requested idle check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "kind",
@@ -73,6 +97,8 @@ pub enum DaemonIdleRestartNotification {
         /// Work the service cannot carry through a restart.
         waiting_on: DaemonWorkInFlight,
     },
+    /// The preparation wait ended. Admission stays open for saving.
+    Ready {},
     /// Admission closed. Wait for the identified process to exit before installing.
     Closed {},
 }
@@ -80,10 +106,10 @@ pub enum DaemonIdleRestartNotification {
 methods! {
     /// The update's cancellable request to end the service on reaching idle.
     pub const DAEMON_IDLE_RESTART_METHOD_DESCRIPTORS = [
-        /// Follows the work in flight and ends the service as a restart when none remains.
+        /// Follow current work and prepare or commit a restart at idle.
         DaemonIdleRestartSubscribe = subscription "daemon.idleRestart.subscribe" {
             mutating: true,
-            params: EmptyPayload,
+            params: DaemonIdleRestartRequest,
             result: SubscribeAcknowledgmentResponse,
             emission: DaemonIdleRestartNotification,
             refusals: [],
@@ -98,6 +124,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<DaemonWorkTitle>(),
         Definition::read::<DaemonWorkInFlight>(),
+        Definition::read::<DaemonIdleRestartMode>(),
+        Definition::read::<DaemonIdleRestartRequest>(),
         Definition::read::<DaemonIdleRestartNotification>(),
     ],
     constants: &[],

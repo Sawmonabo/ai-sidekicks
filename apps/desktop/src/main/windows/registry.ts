@@ -56,7 +56,7 @@ import {
 import type { ChildWindowOpener } from "./navigation.js";
 import { applyWindowMode, bringWindowForward, type RevealState } from "./reveal.js";
 import { WindowActions, type WindowCommand } from "./actions.js";
-import { saveDocument } from "./saving.js";
+import { saveDocument, prepareDocuments, pauseEditing } from "./saving.js";
 import { reportLoadFailure } from "./load-failure/recovery.js";
 
 /** What the registry is built over. */
@@ -375,13 +375,10 @@ export class OpenWindows {
     if (!canReload()) return;
     const pending = new AbortController();
     const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(waitMs)]);
-    const enabled = this.#windows
-      .map(({ rendererWindow }) => rendererWindow.baseWindow)
-      .filter((window) => !window.isDestroyed() && window.isEnabled());
+    const resume = pauseEditing(this.#windows);
     this.#pendingReload = pending;
     try {
       // No edit can slip between the renderer's acknowledgment and navigation commit.
-      for (const window of enabled) window.setEnabled(false);
       await saveDocument(document, "flushForReload", signal);
       signal.throwIfAborted();
       if (!canReload()) return;
@@ -397,9 +394,7 @@ export class OpenWindows {
       const interrupted = signal.aborted && this.#finishReload !== undefined;
       this.#finishReload = undefined;
       this.#pendingReload = undefined;
-      for (const window of enabled) {
-        if (!window.isDestroyed()) window.setEnabled(true);
-      }
+      resume();
       if (interrupted && !this.#isRecoveryPending && !document.isDestroyed()) document.stop();
       this.#deliverOpeningRequests();
     }
@@ -412,11 +407,21 @@ export class OpenWindows {
     this.windowActions.deliver(action);
   }
 
-  /** Ask the shared renderer to commit all window and draft writes before it goes away. */
-  public async flushRenderer(): Promise<void> {
-    const document = this.#hiddenWindow?.view.webContents;
-    if (!document || document.isDestroyed() || !this.windowActions.ready) return;
-    await saveDocument(document, "flush");
+  /** Interactive decisions precede the bounded handoff to quit or update. */
+  public prepareClose(
+    signal: AbortSignal,
+    forUpdate: boolean,
+    waitMs: number,
+    carry: () => Promise<void>,
+  ): Promise<() => void> {
+    return prepareDocuments(
+      this.#windows,
+      () => (this.windowActions.ready ? this.#hiddenWindow?.view.webContents : undefined),
+      signal,
+      forUpdate,
+      waitMs,
+      carry,
+    );
   }
 
   /** Whether `webContents` is the console document, the one document that holds the bridge. */
@@ -681,16 +686,15 @@ export class OpenWindows {
     });
     // `close`, not `closed`: the window's rectangle is still readable. A safe start keeps no place.
     baseWindow.on("close", (event) => {
-      // Closing the last detached pane must open its session before this native window goes.
+      // The console checks unsaved edits or returns a pane before closing its child.
       if (
-        !isConsoleWindowId(windowId) &&
         this.windowActions.ready &&
         !this.#isQuitting &&
         !this.#closingWithTheirDocument.has(openWindow) &&
         !openWindow.rendererWindow.view.webContents.isDestroyed()
       ) {
         event.preventDefault();
-        this.requestWindowAction({ returnPane: windowId });
+        this.requestWindowAction({ closeWindow: windowId });
         return;
       }
       if (!this.#closingWithTheirDocument.has(openWindow) && !this.#isSafeStart) {

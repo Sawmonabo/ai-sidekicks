@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useMemo, useState, type ReactNode } from "react";
 import {
@@ -70,10 +71,13 @@ export function CommandRow({
     const result = await (() => {
       switch (action) {
         case "save":
-          return callDaemon(bridge, "provider.update", {
-            ...request,
-            commandPath: value.trim() === "" ? null : value,
-          });
+          return pendingSaves.setting(
+            callDaemon(bridge, "provider.update", {
+              ...request,
+              commandPath: value.trim() === "" ? null : value,
+            }),
+            (reply) => reply.status === "served",
+          );
         case "check":
           return callDaemon(bridge, "provider.probe", request);
         case "install":

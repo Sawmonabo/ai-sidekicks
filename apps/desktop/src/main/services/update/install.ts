@@ -5,15 +5,19 @@ import { app, autoUpdater } from "electron";
 import type { AppUpdater } from "electron-updater";
 
 import type { MainOperatingSystem } from "../../operating-system/contract.js";
+import type { IdleRestart } from "../daemon/service/idle-restart.js";
 import type { DaemonLink } from "../daemon/link/status.js";
 import type { DaemonSupervisor } from "../daemon/supervisor.js";
 import { saveRecord, type UpdateRecord } from "./release.js";
 
 /** The quit work of a running desktop. A CLI-only owner never installs. */
 export interface DesktopInstall {
-  readonly supervisor: Pick<DaemonSupervisor, "restartWhenIdle" | "rollbackInstall">;
+  readonly supervisor: Pick<
+    DaemonSupervisor,
+    "restartWhenIdle" | "rollbackInstall" | "requestStart"
+  >;
   readonly link: DaemonLink;
-  readonly saveWindows: () => Promise<void>;
+  readonly saveWindows: IdleRestart["saveWindows"];
   readonly beforeQuit: () => void;
 }
 
@@ -24,7 +28,6 @@ export async function installRelease(
   system: MainOperatingSystem,
   record: UpdateRecord,
 ): Promise<void> {
-  await desktop.saveWindows();
   const folder = app.getPath("userData");
   const recovery = system.installRecovery;
   const install = { from: app.getVersion(), phase: "installing" } as const;

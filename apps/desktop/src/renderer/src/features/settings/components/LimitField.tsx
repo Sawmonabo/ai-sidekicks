@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useId, useRef, useState, type ReactNode } from "react";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -43,7 +44,7 @@ export function LimitField(props: {
       return;
     }
     setError(undefined);
-    if (next === value || (await save(next))) setDraft(undefined);
+    if (next === value || (await pendingSaves.setting(save(next), Boolean))) setDraft(undefined);
   };
   return (
     <PreferenceRow

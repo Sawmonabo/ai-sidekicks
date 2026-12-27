@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
@@ -34,7 +33,7 @@ export function useMachineSwitch(
       const guarding = pending !== undefined;
       pending = commit;
       if (guarding) return;
-      const approved = new Set<WindowStore>();
+      let approved: (() => boolean) | undefined;
       const cancel = (): void => {
         pending = undefined;
       };
@@ -42,15 +41,7 @@ export function useMachineSwitch(
         if (!active()) return;
         const move = pending;
         pending = undefined;
-        if (
-          windows.drag ||
-          windows
-            .list()
-            .some(
-              ({ store }) => !approved.has(store) && !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE),
-            )
-        )
-          return;
+        if (!approved?.()) return;
         if (isSending(drafts, sessions)) {
           windows
             .commandWindow()
@@ -82,30 +73,15 @@ export function useMachineSwitch(
         };
         ask({ owner: owner.store, answer });
       };
-      const next = (): void => {
-        if (!active()) return;
-        const dirty = windows
-          .list()
-          .find(
-            ({ store }) => !approved.has(store) && !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE),
-          );
-        if (dirty) {
-          openWindows.open(dirty.openWindow.windowId);
-          dirty.store.leaveGuard.leave(
-            DEFAULT_ROUTE,
-            () => {
-              approved.add(dirty.store);
-              next();
-            },
-            cancel,
-          );
+      void windows.approveLeaving().then((check) => {
+        if (!check || !active()) {
+          cancel();
           return;
         }
-        // A failed draft stays with its composer. Recheck that live state after the flush;
-        // a window layout write may also have failed without losing any typed work.
+        approved = check;
+        // A failed draft stays with its composer. Recheck the live state after the flush.
         void pendingSaves.flush("flush").then(saved, saved);
-      };
-      next();
+      }, cancel);
     };
     const release = selection?.bind(windows, guard) ?? bridge.web?.guardSwitch(guard);
     return () => {

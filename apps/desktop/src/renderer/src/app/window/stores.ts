@@ -4,6 +4,7 @@
 // window opened on, so it never publishes its default route over that address; it goes when its
 // window closes.
 
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import {
@@ -305,7 +306,56 @@ export class WindowStores {
       return;
     }
     if (current.openWindow.window === window) store.navigate(DEFAULT_ROUTE);
-    else this.#windows.close(current.openWindow.windowId);
+    // A session view can move synchronously between windows, keeping its own store.
+    else if (isViewRoute(route) && store.leaveGuard.canLeaveNow(DEFAULT_ROUTE))
+      this.#windows.close(current.openWindow.windowId);
+    else this.closeWindow(current.openWindow.windowId);
+  }
+
+  /** A native close targets the whole window, even when it has several session views. */
+  public closeWindow(id: string): void {
+    const current = this.#usedLastFirst.find(({ openWindow }) => openWindow.windowId === id);
+    if (!current || this.#closing.has(id)) return;
+    if (current.store.getState().detachedPane) {
+      this.returnPane(current);
+      return;
+    }
+    const { store } = current;
+    const before = store.getState();
+    this.#closing.add(id);
+    void (async () => {
+      try {
+        const approved = await this.approveLeaving(current);
+        if (!approved) return;
+        await pendingSaves.flush("flush");
+        if (approved() && this.#stillShowing(store, before)) this.#windows.close(id);
+      } catch (failure) {
+        recordRejectedRequest("app/window", "window-save-failed", failure);
+        store.showFailure("Couldn’t save changes · Try closing again");
+      } finally {
+        this.#closing.delete(id);
+      }
+    })();
+  }
+
+  /** Ask each active editor once. Recheck those exact edits after deferred writes and dialogs. */
+  public async approveLeaving(only?: OpenWindowStore): Promise<(() => boolean) | undefined> {
+    const approved = new Map<WindowStore, () => boolean>();
+    const affected = () => (only ? [only] : this.list());
+    for (const { store, openWindow } of affected()) {
+      if (store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) continue;
+      if (openWindow.window.closed || !this.list().some((entry) => entry.store === store))
+        return undefined;
+      this.#windows.open(openWindow.windowId);
+      const check = await store.leaveGuard.approve(DEFAULT_ROUTE);
+      if (!check) return undefined;
+      approved.set(store, check);
+    }
+    return () =>
+      !this.drag &&
+      affected().every(
+        ({ store }) => approved.get(store)?.() ?? store.leaveGuard.canLeaveNow(DEFAULT_ROUTE),
+      );
   }
 
   /** Only the focused session of each window offers a pane to detach. */

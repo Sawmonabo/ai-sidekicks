@@ -16,8 +16,12 @@ type NavigationRequest = (
   | { kind: "workflowRun"; workflowRunId: WorkflowRunId }
 ) & { source?: MachineConnectionSubscribeRequest };
 
-type WindowSaveAction = "flush" | "flushForReload";
-type WindowAction = "new" | "close" | WindowSaveAction | { readonly returnPane: string };
+type WindowSaveAction =
+  | "flush"
+  | "flushForReload"
+  | { readonly prepareClose: string }
+  | { readonly finishClose: string; readonly forUpdate: boolean };
+type WindowAction = "new" | "close" | WindowSaveAction | { readonly closeWindow: string };
 
 // a Preview pane, named by its session; main maps it to that session's open page
 type PaneRef = { sessionId: SessionId };
@@ -190,7 +194,9 @@ interface PlatformBridge {
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
     // Subscribe once the first window is prepared. Close and pane returns apply only to the
     // current document. Main holds each New window request until the initial layout is ready.
-    // The handler's promise acknowledges a quit flush or a development reload flush.
+    // A native close names the exact window. The console returns a detached pane to its session.
+    // Quit and update await prepareClose for editor decisions. With editing disabled, finishClose
+    // flushes writes and checks the same approval again. Both carry the same one-use request ID.
     // Preload reports failure if a flush arrives without a handler or the promise rejects.
     // Main never replays a flush.
     subscribeToWindowAction(handler: (action: WindowAction) => Promise<void>): Unsubscribe;

@@ -242,7 +242,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   );
   const unsaved =
     unfinished.size > 0 ? "Finish editing the incomplete fields before saving." : changes;
+  const edit = useMemo(() => ({ current, unfinished }), [current, unfinished]);
   const status = useLatestRef({
+    edit,
     saving,
     unsaved,
     draftFailure,
@@ -263,6 +265,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   useEffect(
     () =>
       frameStore.leaveGuard.register({
+        edit: () => status.current.edit,
         isStayingOn: (next) =>
           (!status.current.saving &&
             status.current.unsaved === undefined &&

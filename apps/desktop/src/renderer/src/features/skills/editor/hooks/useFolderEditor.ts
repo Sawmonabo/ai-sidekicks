@@ -76,10 +76,11 @@ export function useFolderEditor(
     (nameRefused ? failure?.detail : hasTried && nameMissing ? "Enter a name." : undefined);
   const openPath = route.folder === "new" ? newPath : (route.filePath ?? SKILL_ENTRY_PATH);
   const skillId = route.folder === "existing" ? route.skillId : undefined;
-  const status = useLatestRef({ isSaving, isDirty });
+  const status = useLatestRef({ isSaving, isDirty, draft });
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({
+        edit: () => status.current.draft,
         isStayingOn: (next) => {
           if (
             next.kind === "skills" &&

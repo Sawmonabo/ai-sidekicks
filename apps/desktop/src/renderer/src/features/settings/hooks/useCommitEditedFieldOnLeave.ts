@@ -8,6 +8,7 @@
 // value to commit. Nothing presses a `Save`, so a draft that waits behind its own `Save` writes
 // nothing.
 
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useEffect } from "react";
 import { getWindow } from "@floating-ui/utils/dom";
 
@@ -23,15 +24,21 @@ export function useCommitEditedFieldOnLeave(
     if (pagePane === null) {
       return undefined;
     }
-    return frameStore.readable.subscribe((state, previousState) => {
-      if (!leavesSettingsPage(previousState.route, state.route)) {
-        return;
-      }
+    const owner = getWindow(pagePane);
+    const commit = (): void => {
       const focused = pagePane.ownerDocument.activeElement;
-      if (focused instanceof getWindow(pagePane).HTMLElement && pagePane.contains(focused)) {
-        focused.blur();
-      }
+      if (focused instanceof owner.HTMLElement && pagePane.contains(focused)) focused.blur();
+    };
+    const stop = frameStore.readable.subscribe((state, previousState) => {
+      if (leavesSettingsPage(previousState.route, state.route)) commit();
     });
+    owner.addEventListener("blur", commit);
+    const unregister = pendingSaves.register(commit);
+    return () => {
+      owner.removeEventListener("blur", commit);
+      unregister();
+      stop();
+    };
   }, [frameStore, pagePane]);
 }
 

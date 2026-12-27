@@ -6,7 +6,8 @@ use std::sync::{Arc, Weak};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, select_all};
 use sidekicks_contracts::daemon::idle_restart::{
-    DaemonIdleRestartNotification, DaemonIdleRestartSubscribe, DaemonWorkInFlight,
+    DaemonIdleRestartMode, DaemonIdleRestartNotification, DaemonIdleRestartSubscribe,
+    DaemonWorkInFlight,
 };
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSessionState;
@@ -37,7 +38,8 @@ struct Sources {
 }
 
 struct RestartWait {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    mode: Option<DaemonIdleRestartMode>,
     sources: Arc<Sources>,
     calls: Arc<InFlightMutations>,
     commits: watch::Receiver<CommitPosition>,
@@ -68,29 +70,32 @@ pub(super) fn register(
         accept_stop: Arc::clone(&lifecycle.accept_stop),
     });
     let available = Arc::new(Semaphore::new(1));
-    builder.register_subscription::<DaemonIdleRestartSubscribe, _>(move |_, _, subscription_id| {
-        let permit = Arc::clone(&available).try_acquire_owned();
-        let calls = calls.get().and_then(Weak::upgrade);
-        let sources = Arc::clone(&sources);
-        async move {
-            let feed: Box<dyn Feed<Emission = DaemonIdleRestartNotification>> =
-                Box::new(RestartWait {
-                    _permit: permit.map_err(|_| HandlerError::Canceled)?,
-                    commits: sources.writer.follow_commits(),
-                    starting: sources.admission.starting(),
-                    terminal_changes: sources.shells.restart_changes(),
-                    sources,
-                    calls: calls.ok_or(HandlerError::Canceled)?,
-                    provider_change: None,
-                    provider_count: 0,
-                    shells: None,
-                    sent: None,
-                    closed: false,
-                });
-            Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
-        }
-        .boxed()
-    })
+    builder.register_subscription::<DaemonIdleRestartSubscribe, _>(
+        move |request, _, subscription_id| {
+            let permit = Arc::clone(&available).try_acquire_owned();
+            let calls = calls.get().and_then(Weak::upgrade);
+            let sources = Arc::clone(&sources);
+            async move {
+                let feed: Box<dyn Feed<Emission = DaemonIdleRestartNotification>> =
+                    Box::new(RestartWait {
+                        permit: Some(permit.map_err(|_| HandlerError::Canceled)?),
+                        mode: request.mode,
+                        commits: sources.writer.follow_commits(),
+                        starting: sources.admission.starting(),
+                        terminal_changes: sources.shells.restart_changes(),
+                        sources,
+                        calls: calls.ok_or(HandlerError::Canceled)?,
+                        provider_change: None,
+                        provider_count: 0,
+                        shells: None,
+                        sent: None,
+                        closed: false,
+                    });
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )
 }
 
 impl RestartWait {
@@ -174,7 +179,11 @@ impl RestartWait {
                     terminal_count: SafeInt::from_usize(terminal_count),
                 };
                 if self.sent.as_ref() != Some(&waiting_on) {
-                    self.sent = Some(waiting_on.clone());
+                    if self.mode == Some(DaemonIdleRestartMode::IfIdle) {
+                        self.permit.take();
+                    } else {
+                        self.sent = Some(waiting_on.clone());
+                    }
                     return Ok(DaemonIdleRestartNotification::Waiting { waiting_on });
                 }
                 self.wait_for_change().await?;
@@ -195,8 +204,12 @@ impl RestartWait {
                 self.wait_for_change().await?;
                 continue;
             }
-            if self.close_if_current(calls, admission)? {
-                return Ok(DaemonIdleRestartNotification::Closed {});
+            if self.commit_if_current(calls, admission)? {
+                if self.closed {
+                    return Ok(DaemonIdleRestartNotification::Closed {});
+                }
+                self.permit.take();
+                return Ok(DaemonIdleRestartNotification::Ready {});
             }
             let current = Arc::clone(&self.calls);
             tokio::select! {
@@ -208,7 +221,7 @@ impl RestartWait {
 
     // No await or user callback under this guard. A stale reading lets admission
     // continue. Each new call, including a terminal write, takes this same gate.
-    fn close_if_current(
+    fn commit_if_current(
         &mut self,
         calls: RecordedCallId,
         admission: u64,
@@ -224,6 +237,9 @@ impl RestartWait {
         {
             self.shells = None;
             return Ok(false);
+        }
+        if self.mode == Some(DaemonIdleRestartMode::Prepare) {
+            return Ok(self.sources.admission.position() == Some(admission));
         }
         if self.sources.admission.close_at(admission) {
             idle.close();
@@ -245,7 +261,7 @@ impl Feed for RestartWait {
         gate: &'a dyn SendGate,
     ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
         async move {
-            if self.closed || gate.ready().await.is_err() {
+            if self.closed || self.permit.is_none() || gate.ready().await.is_err() {
                 return Ok(None);
             }
             self.read_next(gate).await.map(Some)

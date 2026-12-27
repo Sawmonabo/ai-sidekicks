@@ -1,3 +1,4 @@
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { useId, useState, type ReactNode } from "react";
 
@@ -178,7 +179,10 @@ function Overrides(
         pending={environment.pending}
         onChange={(environmentRows) =>
           environment.submit(() =>
-            callDaemon(bridge, "project.environment.update", { projectId, environmentRows }),
+            pendingSaves.setting(
+              callDaemon(bridge, "project.environment.update", { projectId, environmentRows }),
+              (reply) => reply.status === "served",
+            ),
           )
         }
       />
@@ -202,10 +206,13 @@ function Overrides(
           pending={branch.pending}
           onChange={(pattern) =>
             branch.submit(() =>
-              callDaemon(bridge, "project.branchPattern.update", {
-                projectId,
-                pattern: pattern === "" ? null : pattern,
-              }),
+              pendingSaves.setting(
+                callDaemon(bridge, "project.branchPattern.update", {
+                  projectId,
+                  pattern: pattern === "" ? null : pattern,
+                }),
+                (reply) => reply.status === "served",
+              ),
             )
           }
         />

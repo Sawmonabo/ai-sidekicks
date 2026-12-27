@@ -87,10 +87,14 @@ export type ExternalTarget =
   | { readonly accountSignInAttemptId: AccountSignInAttemptId };
 
 /** These actions require a reply before main can release the renderer. */
-export type WindowSaveAction = "flush" | "flushForReload";
+export type WindowSaveAction =
+  | "flush"
+  | "flushForReload"
+  | { readonly prepareClose: string }
+  | { readonly finishClose: string; readonly forUpdate: boolean };
 
 /** Acts directed to the shared console by a menu, a pane close or an app quit. */
-export type WindowAction = "new" | "close" | WindowSaveAction | { readonly returnPane: string };
+export type WindowAction = "new" | "close" | WindowSaveAction | { readonly closeWindow: string };
 
 /** Opaque reference to a file path; the renderer never sees the raw path, main dereferences it. */
 export type FilePathRef = string & { readonly __brand: "FilePathRef" };

@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import {
   PreferenceChoiceRow,
@@ -20,6 +20,7 @@ export function RetentionPeriod(props: {
 }): ReactNode {
   const { control, days, defaultDays, disabled, onChange } = props;
   const id = useId();
+  const canceled = useRef(false);
   const [draft, setDraft] = useState<string>();
   const lines = props.description === undefined ? [] : [props.description];
   const loading = { value: "", label: "", isHidden: true };
@@ -33,15 +34,7 @@ export function RetentionPeriod(props: {
         changedFromDefault={undefined}
         descriptionLines={lines}
         renderControl={(describedBy) => (
-          <form
-            className="meridian-settings-page__actions"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!isValid || disabled) return;
-              setDraft(undefined);
-              if (days !== value) onChange(value);
-            }}
-          >
+          <div className="meridian-settings-page__actions">
             <input
               id={id}
               className="meridian-form__input"
@@ -53,28 +46,28 @@ export function RetentionPeriod(props: {
               aria-describedby={describedBy}
               aria-invalid={!isValid}
               onChange={(event) => setDraft(event.currentTarget.value)}
+              disabled={disabled}
+              onBlur={() => {
+                if (canceled.current || disabled || !isValid) return;
+                setDraft(undefined);
+                if (days !== value) onChange(value);
+              }}
               onKeyDown={(event) => {
+                if (
+                  event.nativeEvent.isComposing ||
+                  (event.key !== "Escape" && event.key !== "Enter")
+                )
+                  return;
+                event.preventDefault();
+                event.stopPropagation();
                 if (event.key === "Escape") {
-                  event.stopPropagation();
+                  canceled.current = true;
                   setDraft(undefined);
                 }
+                event.currentTarget.blur();
               }}
             />
             days
-            <button
-              className="meridian-clickable-word"
-              type="submit"
-              disabled={!isValid || disabled}
-            >
-              Save
-            </button>
-            <button
-              className="meridian-clickable-word"
-              type="button"
-              onClick={() => setDraft(undefined)}
-            >
-              Cancel
-            </button>
             {!isValid && (
               <AnnouncedLine
                 element="span"
@@ -82,7 +75,7 @@ export function RetentionPeriod(props: {
                 politeness="assertive"
               />
             )}
-          </form>
+          </div>
         )}
       />
     );
@@ -103,8 +96,10 @@ export function RetentionPeriod(props: {
       options={options}
       isPending={disabled || days === undefined}
       onChoose={(choice) => {
-        if (choice === "custom") setDraft(String(days));
-        else onChange(Number(choice));
+        if (choice === "custom") {
+          canceled.current = false;
+          setDraft(String(days));
+        } else onChange(Number(choice));
       }}
     />
   );
