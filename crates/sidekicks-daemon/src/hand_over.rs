@@ -10,7 +10,7 @@
 //!   wins the name. Later attempts keep that copy and remove their own temporary files.
 //! - The storage folder goes with its session's purge.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +22,9 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{
+    AtomicWriteError, HeldFolder, HeldTemporary, Spawner, create_missing_private_folders,
+};
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::hand_over::canonical_transcript::{
     CanonicalToolResultOutcome, CanonicalToolResultProvenance, CanonicalTranscriptFoldError,
@@ -34,9 +36,8 @@ use sidekicks_provider::hand_over::session_transcript::{
 use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::publish_without_replacing::{
-    publish_without_replacing, require_published_file,
-};
+use sidekicks_std::file::publish_without_replacing::require_published_file;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::data_folder::session_storage_folder;
@@ -76,7 +77,7 @@ pub(crate) enum TranscriptFileError {
     Render(#[from] Box<CleanupFailures<TranscriptRenderError, io::Error>>),
     /// Publication or removal of the temporary file failed. A completed transcript may remain.
     #[error("the transcript file could not be given its name")]
-    Publish(#[source] CleanupFailures<io::Error>),
+    Publish(#[from] AtomicWriteError),
 }
 
 /// Why rendering a transcript into its temporary file stopped.
@@ -136,7 +137,7 @@ struct AttachmentNames<'reader> {
 
 /// Renders the transcript into the file as each piece is handed on.
 struct TranscriptFileSink<'reader> {
-    text: PlainTranscript<BufWriter<File>>,
+    text: PlainTranscript<BufWriter<&'reader File>>,
     attachments: AttachmentNames<'reader>,
     run: RunHeader,
     turn_role: Option<CanonicalTranscriptRole>,
@@ -167,34 +168,40 @@ impl TranscriptFileWriter {
         &self,
         planning_session_id: SessionId,
         fresh_session_id: SessionId,
+        copies: KeyReadHold<'static, SessionId>,
     ) -> Result<PathBuf, TranscriptFileError> {
         self.write_file(
             planning_session_id,
             fresh_session_id,
             PLANNING_TRANSCRIPT_FILE_NAME,
             None,
+            copies,
         )
         .await
     }
 
     /// Writes `source_session_id`'s transcript as `file_name` in `storage_session_id`'s storage
     /// folder and answers the file's path: the whole of it, or with `after_sequence` only the runs
-    /// created after that sequence. A competing writer's completed transcript counts as success.
+    /// created after that sequence. Only planning retries may share a completed file.
+    /// Both blocking jobs own the purge hold so cancellation cannot let purge overtake them.
     /// Reports failures reading the log, writing or publishing the transcript, verifying the
     /// final file or cleaning up the temporary file.
-    pub(crate) async fn write_file(
+    async fn write_file(
         &self,
         source_session_id: SessionId,
         storage_session_id: SessionId,
         file_name: &str,
         after_sequence: Option<i64>,
+        copies: KeyReadHold<'static, SessionId>,
     ) -> Result<PathBuf, TranscriptFileError> {
         let file_path = self.file_path(&storage_session_id, file_name);
-        if require_published_file(&file_path)
-            .await
-            .none_if_missing()
-            .map_err(TranscriptFileError::Check)?
-            .is_some()
+        let planning = file_name == PLANNING_TRANSCRIPT_FILE_NAME;
+        if planning
+            && require_published_file(&file_path)
+                .await
+                .none_if_missing()
+                .map_err(TranscriptFileError::Check)?
+                .is_some()
         {
             return Ok(file_path);
         }
@@ -203,25 +210,40 @@ impl TranscriptFileWriter {
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let read_file_path = file_path.clone();
-        let temporary_path = self
+        let (mut temporary, copies) = self
             .reads
             .read(ReadLength::Long, move |connection| {
-                write_temporary_file(
+                let temporary = write_temporary_file(
                     connection,
                     &*read_damaged_from_sequence,
                     source_session_id,
                     after_sequence,
                     &read_file_path,
                     &temporary_stem,
-                )
-                .map_err(TranscriptFileError::from)
+                )?;
+                Ok::<_, TranscriptFileError>((temporary, copies))
             })
             .await?;
         #[cfg(test)]
         self.publish_pause.pass().await;
-        publish_without_replacing(&temporary_path, &file_path)
-            .await
-            .map_err(TranscriptFileError::Publish)?;
+        let name = PathBuf::from(file_name);
+        let _copies = tokio::task::spawn_blocking(move || {
+            match temporary.publish_new_while(&name, || Ok(())) {
+                Ok(()) => temporary.keep(),
+                Err(failure) if planning && failure.kind() == io::ErrorKind::AlreadyExists => {
+                    temporary.discard()?;
+                }
+                Err(failure) => {
+                    return Err(AtomicWriteError {
+                        failure,
+                        removal_failure: temporary.discard().err(),
+                    });
+                }
+            }
+            Ok::<_, AtomicWriteError>(copies)
+        })
+        .await
+        .map_err(|failure| AtomicWriteError::from(io::Error::other(failure)))??;
         require_published_file(&file_path)
             .await
             .map_err(TranscriptFileError::Check)?;
@@ -269,8 +291,8 @@ impl TranscriptFileWriter {
 // What a rendering failure names as its operation.
 const RENDERING: &str = "writing a transcript file";
 // Renders `source_session_id`'s transcript, past `after_sequence` where given, into a new file
-// beside `file_path`, named `<temporary_stem>.<this attempt's own>.tmp`. Returns its path or
-// the rendering failure together with any failure to remove the unfinished file.
+// beside `file_path`. Keep the file until publication or return the rendering failure
+// together with any failure to remove the unfinished file.
 fn write_temporary_file(
     connection: &Connection,
     read_damaged_from_sequence: &DamagedFromSequenceReader,
@@ -278,33 +300,37 @@ fn write_temporary_file(
     after_sequence: Option<i64>,
     file_path: &Path,
     temporary_stem: &str,
-) -> Result<PathBuf, Box<CleanupFailures<TranscriptRenderError, io::Error>>> {
+) -> Result<HeldTemporary, Box<CleanupFailures<TranscriptRenderError, io::Error>>> {
     let unmade = |failure: TranscriptRenderError| {
         Box::new(CleanupFailures::new(failure, Vec::new(), RENDERING))
     };
     let storage_folder = file_path
         .parent()
         .expect("a file in a storage folder has a parent");
-    fs::create_dir_all(storage_folder).map_err(|failure| unmade(failure.into()))?;
+    create_missing_private_folders(storage_folder).map_err(|failure| unmade(failure.into()))?;
+    let parent = HeldFolder::open(storage_folder).map_err(|failure| unmade(failure.into()))?;
     let attempt = random_hex(ATTEMPT_NAME_BYTES)
         .map_err(|failure| unmade(TranscriptRenderError::TemporaryName(failure)))?;
-    let temporary_path = storage_folder.join(format!("{temporary_stem}.{attempt}.tmp"));
-    // A new file only, so an attempt never writes into another's.
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
-        .map_err(|failure| unmade(failure.into()))?;
+    let temporary = HeldTemporary::create_private(&parent, storage_folder, || {
+        PathBuf::from(format!("{temporary_stem}.{attempt}.tmp"))
+    })
+    .map_err(|error| {
+        Box::new(CleanupFailures::new(
+            TranscriptRenderError::Write(error.failure),
+            error.removal_failure.into_iter().collect(),
+            RENDERING,
+        ))
+    })?;
     match render_transcript(
         connection,
         read_damaged_from_sequence,
         source_session_id,
         after_sequence,
-        file,
+        temporary.file(),
     ) {
-        Ok(()) => Ok(temporary_path),
+        Ok(()) => Ok(temporary),
         Err(failure) => {
-            let removal_failures = fs::remove_file(&temporary_path).err().into_iter().collect();
+            let removal_failures = temporary.discard().err().into_iter().collect();
             Err(Box::new(CleanupFailures::new(
                 failure,
                 removal_failures,
@@ -321,7 +347,7 @@ fn render_transcript(
     read_damaged_from_sequence: &DamagedFromSequenceReader,
     session_id: SessionId,
     after_sequence: Option<i64>,
-    file: File,
+    file: &File,
 ) -> Result<(), TranscriptRenderError> {
     let mut sink = TranscriptFileSink {
         text: PlainTranscript::new(BufWriter::new(file)),
@@ -653,6 +679,7 @@ mod tests {
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
+    use sidekicks_session::checkpoints::copies::COPIES_LOCK;
     use sidekicks_store::data_folder::session_storage_folder;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::events::session::read::HYDRATED_PAGE_TEXT_BYTES;
@@ -789,7 +816,11 @@ mod tests {
         let held = writer.publish_pause.arm();
         let first = tokio::spawn({
             let writer = Arc::clone(&writer);
-            async move { writer.write_planning_transcript(planning, fresh).await }
+            async move {
+                writer
+                    .write_planning_transcript(planning, fresh, COPIES_LOCK.read(fresh).await)
+                    .await
+            }
         });
         held.reached.await.expect("the first attempt is held");
         let first_entries = entries(&storage);
@@ -797,7 +828,7 @@ mod tests {
         assert_ne!(first_entries[0], PLANNING_TRANSCRIPT_FILE_NAME);
 
         let second = writer
-            .write_planning_transcript(planning, fresh)
+            .write_planning_transcript(planning, fresh, COPIES_LOCK.read(fresh).await)
             .await
             .expect("the second attempt writes");
         assert_eq!(second, file_path);
@@ -825,7 +856,7 @@ mod tests {
 
         fs::write(&file_path, "kept\n").expect("the file is changed");
         writer
-            .write_planning_transcript(planning, fresh)
+            .write_planning_transcript(planning, fresh, COPIES_LOCK.read(fresh).await)
             .await
             .expect("a write with the file there answers it");
         assert_eq!(

@@ -30,7 +30,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 
 use super::apply::SwitchSettlement;
 use super::{ProviderSwitchError, ProviderSwitches};
-use crate::hand_over::brief::{compose_hand_over_brief, export_hand_over_brief};
+use crate::hand_over::brief::export_hand_over_brief;
 
 /// The old row and the destination whose first turn will settle this move.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,7 +166,7 @@ impl ProviderSwitches {
                 )
                 .await?
         };
-        let export = export_hand_over_brief(
+        Ok(export_hand_over_brief(
             driver.as_ref(),
             &self.transcripts,
             ExportHandoverBriefParams {
@@ -175,17 +175,10 @@ impl ProviderSwitches {
                 resume: resume.params,
             },
             after,
-        )
-        .await?;
-        Ok(compose_hand_over_brief(
-            &self.transcripts,
             &self.git,
-            session_id,
-            &export,
             self.providers
                 .descriptor(&target.lead.binding.provider_name)?,
             window,
-            after,
         )
         .await?)
     }

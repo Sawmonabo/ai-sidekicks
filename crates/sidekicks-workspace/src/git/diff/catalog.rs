@@ -78,9 +78,7 @@ impl FileWriter {
         &mut self,
         (entry, patch): (SelectedFile, Option<Patch>),
     ) -> Result<(), DiffError> {
-        let (added, deleted) = patch
-            .as_ref()
-            .map_or((0, 0), |patch| (patch.added, patch.removed));
+        let (added, deleted) = patch.as_ref().map_or((0, 0), Patch::line_counts);
         self.summary
             .add(entry.file.path().as_str(), added as u64, deleted as u64)?;
         self.rows

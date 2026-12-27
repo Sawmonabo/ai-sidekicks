@@ -79,8 +79,7 @@ pub enum BriefCoverage {
     SinceLastTurn,
 }
 
-/// The working folder's changes against its last commit, as `git diff HEAD --stat --patch` printed
-/// them.
+/// The working folder's changes against its last commit or a plain project's session start.
 #[derive(Clone, Copy, Debug)]
 pub enum WorkingDiff<'diff> {
     /// The repository has a commit: the diff's per-file counts and its patch, each empty when
@@ -93,6 +92,15 @@ pub enum WorkingDiff<'diff> {
     },
     /// The repository has no commit yet, so there is nothing to diff against.
     NoCommitYet,
+    /// A plain project's private comparison against the session's initial capture.
+    SinceStart {
+        /// The changed paths and line counts.
+        stat: &'diff str,
+        /// The patch when it fits the comparison reader's buffer.
+        patch: Option<&'diff str>,
+    },
+    /// A plain project for which no comparison is available.
+    ComparisonUnavailable,
 }
 
 /// Everything the frame holds besides the session's steps and exchanges, each read at the moment
@@ -109,7 +117,7 @@ pub struct BriefFrameParts<'parts> {
     pub branch: &'parts str,
     /// What `git status --short` printed.
     pub status: &'parts str,
-    /// The changes against the last commit.
+    /// Changes against the last commit or the plain folder's initial capture.
     pub diff: WorkingDiff<'parts>,
     /// The whole transcript's file, by its absolute path.
     pub transcript_file: &'parts Path,
@@ -188,7 +196,7 @@ impl BriefFrame {
             self.projection
                 .estimate_tokens(&frame_text(parts, is_diff_whole, &steps, ""));
         if spent_tokens > budget_tokens
-            && matches!(parts.diff, WorkingDiff::AgainstHead { patch, .. } if !patch.is_empty())
+            && matches!(parts.diff, WorkingDiff::AgainstHead { patch, .. } | WorkingDiff::SinceStart { patch: Some(patch), .. } if !patch.is_empty())
         {
             is_diff_whole = false;
             spent_tokens =
@@ -261,11 +269,53 @@ fn frame_text(
             SWITCH_BACK_TRANSCRIPT_HEADING,
         ),
     };
-    let branch = match parts.branch.trim() {
-        "" => "(none: HEAD is detached)".to_owned(),
-        branch => format!("`{branch}`"),
+    let steps = if steps.is_empty() {
+        "(no steps)".to_owned()
+    } else {
+        steps.join("\n")
     };
+    [
+        opening_line.to_owned(),
+        summary_heading.to_owned(),
+        parts.summary.trim().to_owned(),
+        working_changes(parts, is_diff_whole),
+        STEPS_HEADING.to_owned(),
+        steps,
+        EXCHANGES_HEADING.to_owned(),
+        or_placeholder(exchanges, "(no exchanges)").to_owned(),
+        transcript_heading.to_owned(),
+        format!(
+            "If you need specific details from the earlier conversation (like exact code \
+             snippets, error messages, or content you generated), read its whole transcript, one \
+             plain file at `{}`, with your file tools.",
+            parts.transcript_file.display()
+        ),
+    ]
+    .join("\n\n")
+}
+
+fn working_changes(parts: &BriefFrameParts<'_>, is_diff_whole: bool) -> String {
+    const PLAIN_HEADING: &str = "## 2. Working folder changes since the session started";
     let diff = match parts.diff {
+        WorkingDiff::SinceStart { stat, patch } => {
+            let changes = match patch {
+                Some(text) if is_diff_whole => text,
+                _ => {
+                    "The patch is too long for this message. Check the files in the working folder."
+                }
+            };
+            return format!(
+                "{PLAIN_HEADING}\n\n{}\n\n{changes}",
+                or_placeholder(stat, "(no changes)")
+            )
+            .trim_end_matches('\n')
+            .to_owned();
+        }
+        WorkingDiff::ComparisonUnavailable => {
+            return format!(
+                "{PLAIN_HEADING}\n\nThe comparison with the starting files is unavailable."
+            );
+        }
         WorkingDiff::AgainstHead { patch, .. } if is_diff_whole => {
             format!(
                 "`git diff HEAD`:\n\n{}",
@@ -280,31 +330,16 @@ fn frame_text(
             "`git diff HEAD`:\n\n(no commit yet, so the status above lists every change)".to_owned()
         }
     };
-    let steps = if steps.is_empty() {
-        "(no steps)".to_owned()
-    } else {
-        steps.join("\n")
+    let branch = match parts.branch.trim() {
+        "" => "(none: HEAD is detached)".to_owned(),
+        branch => format!("`{branch}`"),
     };
     [
-        opening_line.to_owned(),
-        summary_heading.to_owned(),
-        parts.summary.trim().to_owned(),
         CHANGES_HEADING.to_owned(),
         format!("Branch: {branch}"),
         "`git status --short`:".to_owned(),
         or_placeholder(parts.status, "(clean)").to_owned(),
         diff,
-        STEPS_HEADING.to_owned(),
-        steps,
-        EXCHANGES_HEADING.to_owned(),
-        or_placeholder(exchanges, "(no exchanges)").to_owned(),
-        transcript_heading.to_owned(),
-        format!(
-            "If you need specific details from the earlier conversation (like exact code \
-             snippets, error messages, or content you generated), read its whole transcript, one \
-             plain file at `{}`, with your file tools.",
-            parts.transcript_file.display()
-        ),
     ]
     .join("\n\n")
 }

@@ -172,9 +172,7 @@ impl FilePatch {
         let has_context = self.has_context();
         let path = FilesystemPath::new(self.path)?;
         let patch = (!self.binary && self.unreadable.is_none()).then_some(self.patch);
-        let (added, removed) = patch
-            .as_ref()
-            .map_or((0, 0), |patch| (patch.added, patch.removed));
+        let (added, removed) = patch.as_ref().map_or((0, 0), Patch::line_counts);
         // Unchanged lines are common to both sides. Use the destination even for a rename
         // so their numbering and the file in the working folder always agree.
         let gap = if has_context

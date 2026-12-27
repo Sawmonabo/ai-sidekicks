@@ -5,13 +5,15 @@
 //! an older one. The composition frames that summary with the working folder's branch and changes
 //! read from disk and the session's steps and newest exchanges read from its log, at that moment.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::named_params;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -24,15 +26,21 @@ use sidekicks_provider::hand_over::brief::frame::{
 };
 use sidekicks_provider::hand_over::canonical_transcript::CanonicalTranscriptFoldError;
 use sidekicks_provider::hand_over::session_transcript::SessionTranscriptError;
+use sidekicks_session::checkpoints::copies::COPIES_LOCK;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
+use sidekicks_workspace::git::diff::working::PlainCapture;
 use sidekicks_workspace::git::process::{GitCall, GitError, GitOutput, GitRunner, background_read};
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
 use crate::hand_over::{
     TranscriptFileError, TranscriptFileWriter, TranscriptPathError, stream_conversation,
 };
+
+mod plain;
 
 /// How a hand-over transcript's file name starts, before the export's own part.
 pub(crate) const HAND_OVER_TRANSCRIPT_FILE_STEM: &str = "hand-over-transcript";
@@ -43,11 +51,11 @@ const EXPORT_NAME_BYTES: usize = 8;
 /// What a hand-over brief is composed from: the old provider's summary and the transcript file
 /// beside it.
 #[derive(Debug)]
-pub(crate) struct HandOverBriefExport {
+struct HandOverBriefExport {
     /// The summary, which of the provider's own or the template's it is, and what it lost.
-    pub(crate) summary: DriverHandoverBriefResult,
+    summary: DriverHandoverBriefResult,
     /// The session's whole transcript, as one plain file in its storage folder.
-    pub(crate) transcript_file: PathBuf,
+    transcript_file: PathBuf,
 }
 
 /// Why a hand-over brief could not be exported.
@@ -59,6 +67,9 @@ pub(crate) enum HandOverBriefExportError {
     /// The system gave no random bytes to name the transcript file.
     #[error("the hand-over transcript's name could not be made")]
     FileName(#[source] getrandom::Error),
+    /// The working folder, destination or session history was unavailable.
+    #[error(transparent)]
+    Compose(#[from] HandOverBriefComposeError),
     /// The transcript file could not be written.
     #[error(transparent)]
     Transcript(#[from] TranscriptFileError),
@@ -74,8 +85,11 @@ pub(crate) enum HandOverBriefComposeError {
     #[error(transparent)]
     WorkingFolder(#[from] WorkingFolderReadError),
     /// The session has no working folder in place, so there is no branch or change to read.
-    #[error("the session has no working folder to read its branch and changes from")]
+    #[error("the session has no attached working folder")]
     NoWorkingFolder,
+    /// The folder changed or its checkout could not be verified.
+    #[error("the session's working folder could not be verified")]
+    Checkout(#[from] std::io::Error),
     /// The destination cannot resolve its transcript pointer.
     #[error(transparent)]
     TranscriptPath(#[from] TranscriptPathError),
@@ -137,41 +151,44 @@ impl TranscriptFileWriter {
     }
 }
 
-/// Takes `params`' session's summary through `driver`, then writes the session's transcript as a
-/// new file in its storage folder through `writer`, so the file holds the log as it stands once
-/// the summary is taken: the whole conversation, or with `after_sequence` the runs created after
-/// it, which a move back to a provider the session ran on passes. Fails as the summary, the file's
-/// name or the file fails; a failed summary writes no file.
+/// Publish a new transcript only after all the brief's inputs and its destination
+/// have been verified. A published snapshot belongs to the session until purge,
+/// including when the recipient's first turn has an uncertain outcome.
 pub(crate) async fn export_hand_over_brief(
     driver: &dyn ProviderDriver,
     writer: &TranscriptFileWriter,
     params: ExportHandoverBriefParams,
     after_sequence: Option<i64>,
-) -> Result<HandOverBriefExport, HandOverBriefExportError> {
+    git: &GitRunner,
+    target: &ProviderDescriptor,
+    window: u64,
+) -> Result<ComposedBrief, HandOverBriefExportError> {
     let session_id = params.session_id;
     let summary = driver.export_handover_brief(params).await?;
     let export_name = random_hex(EXPORT_NAME_BYTES).map_err(HandOverBriefExportError::FileName)?;
-    let transcript_file = writer
-        .write_file(
-            session_id,
-            session_id,
-            &format!("{HAND_OVER_TRANSCRIPT_FILE_STEM}-{export_name}.txt"),
-            after_sequence,
-        )
-        .await?;
-    Ok(HandOverBriefExport {
+    let name = format!("{HAND_OVER_TRANSCRIPT_FILE_STEM}-{export_name}.txt");
+    let export = HandOverBriefExport {
         summary,
-        transcript_file,
-    })
+        transcript_file: writer.file_path(&session_id, &name),
+    };
+    let (brief, copies) = compose_hand_over_brief(
+        writer,
+        git,
+        session_id,
+        &export,
+        target,
+        window,
+        after_sequence,
+    )
+    .await?;
+    writer
+        .write_file(session_id, session_id, &name, after_sequence, copies)
+        .await?;
+    Ok(brief)
 }
 
-/// Composes the hand-over brief of `session_id` for a target model whose context window is
-/// `target_context_window_tokens`, around `export`, this move's summary and the transcript file
-/// it wrote from the same `after_sequence`: `None` on a move to a provider the session has not
-/// run on, else the sequence after which a move back's brief begins. It reads the working folder
-/// once, its branch, status and diff through `git` once each, and the session's log in one pass
-/// through `writer`'s reads. Fails when any of those reads fails.
-pub(crate) async fn compose_hand_over_brief(
+// The prepared path is resolved on the receiving disk. No file is written on this path.
+async fn compose_hand_over_brief(
     writer: &TranscriptFileWriter,
     git: &GitRunner,
     session_id: SessionId,
@@ -179,7 +196,7 @@ pub(crate) async fn compose_hand_over_brief(
     target: &ProviderDescriptor,
     target_context_window_tokens: u64,
     after_sequence: Option<i64>,
-) -> Result<ComposedBrief, HandOverBriefComposeError> {
+) -> Result<(ComposedBrief, KeyReadHold<'static, SessionId>), HandOverBriefComposeError> {
     let working = writer
         .reads
         .read(ReadLength::Short, move |connection| {
@@ -188,47 +205,86 @@ pub(crate) async fn compose_hand_over_brief(
         .await?;
     let folder = working
         .working_folder
+        .as_deref()
+        .ok_or(HandOverBriefComposeError::NoWorkingFolder)?;
+    let repository = working
+        .repository
+        .as_ref()
         .ok_or(HandOverBriefComposeError::NoWorkingFolder)?;
     let place = working.place.as_ref();
-    let (branch, status, diff) = tokio::join!(
-        git.run(
-            place,
-            GitCall::read(background_read(&folder, &["branch", "--show-current"]))
-        ),
-        git.run(
-            place,
-            GitCall::live_index_read(&folder, &["status", "--short"])
-        ),
-        // The counts and the patch in one read, so a diff past the budget costs no second one.
-        git.run(
-            place,
-            GitCall::live_index_read(&folder, &["diff", "HEAD", "--stat", "--patch"])
-        ),
-    );
-    let branch = output_text(&branch.map_err(HandOverBriefComposeError::Git)?);
-    let status = output_text(&status.map_err(HandOverBriefComposeError::Git)?);
-    let diff = match diff {
-        Ok(output) => Some(output_text(&output)),
-        // A repository with no commit has no HEAD to diff against; any other failure stands.
-        Err(failure @ GitError::Exited { .. }) => {
-            let head = GitCall::read(background_read(
-                &folder,
-                &["rev-parse", "--verify", "--quiet", "HEAD"],
-            ));
-            match git.run(place, head).await {
-                Err(GitError::Exited { .. }) => None,
-                Ok(_) => return Err(HandOverBriefComposeError::Git(failure)),
-                Err(other) => return Err(HandOverBriefComposeError::Git(other)),
-            }
-        }
-        Err(failure) => return Err(HandOverBriefComposeError::Git(failure)),
+    let source = if repository.is_project() {
+        Some(
+            CheckoutSource::project(git, &writer.reads, &working)
+                .await?
+                .ok_or(HandOverBriefComposeError::NoWorkingFolder)?,
+        )
+    } else {
+        None
     };
-
+    let transcript_file = writer
+        .provider_path(&export.transcript_file, git.spawner(), target, place)
+        .await?;
+    let git_changes;
+    let plain_changes;
+    let (branch, status, diff) = match repository.vcs_type {
+        VcsType::Git => {
+            git_changes = read_git_changes(git, place, folder).await?;
+            let (branch, status, diff) = &git_changes;
+            let diff = match diff {
+                Some(output) => {
+                    let (stat, patch) = split_stat_and_patch(output);
+                    WorkingDiff::AgainstHead { stat, patch }
+                }
+                None => WorkingDiff::NoCommitYet,
+            };
+            (branch.as_str(), status.as_str(), diff)
+        }
+        VcsType::None => {
+            let capture = PlainCapture {
+                session_id,
+                lineage_id: repository.lineage_id,
+            };
+            plain_changes = plain::read(
+                git,
+                place,
+                repository.checkout(),
+                &writer.data_folder,
+                capture,
+            )
+            .await;
+            let diff = match &plain_changes {
+                Ok(changes) => WorkingDiff::SinceStart {
+                    stat: &changes.stat,
+                    patch: changes.patch.as_deref(),
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        error = error as &(dyn std::error::Error + 'static),
+                        "the session-start comparison was unavailable for hand-over"
+                    );
+                    WorkingDiff::ComparisonUnavailable
+                }
+            };
+            ("", "", diff)
+        }
+    };
+    if let Some(source) = source {
+        source
+            .require_selection(git, &writer.reads, &working)
+            .await?;
+    }
+    // Purge shares this order. Finish all provider and checkout calls first, then
+    // recheck the session's folder and keep the hold through local publication.
+    let copies = COPIES_LOCK.read(session_id).await;
     let summary = export.summary.summary.clone();
     let read_damaged_from_sequence = Arc::clone(&writer.read_damaged_from_sequence);
     let history = writer
         .reads
         .read(ReadLength::Long, move |connection| {
+            if read_working_folder(connection, &session_id)? != working {
+                return Err(HandOverBriefComposeError::NoWorkingFolder);
+            }
             let mut history = BriefHistory::new(summary);
             stream_conversation(
                 connection,
@@ -246,17 +302,6 @@ pub(crate) async fn compose_hand_over_brief(
             Ok::<_, HandOverBriefComposeError>(history)
         })
         .await?;
-
-    let diff = match &diff {
-        Some(output) => {
-            let (stat, patch) = split_stat_and_patch(output);
-            WorkingDiff::AgainstHead { stat, patch }
-        }
-        None => WorkingDiff::NoCommitYet,
-    };
-    let transcript_file = writer
-        .provider_path(&export.transcript_file, git.spawner(), target, place)
-        .await?;
     let parts = BriefFrameParts {
         coverage: match after_sequence {
             None => BriefCoverage::WholeConversation,
@@ -264,12 +309,57 @@ pub(crate) async fn compose_hand_over_brief(
         },
         summary: &export.summary.summary,
         summary_losses: &export.summary.declared_losses,
-        branch: &branch,
-        status: &status,
+        branch,
+        status,
         diff,
         transcript_file: &transcript_file,
     };
-    Ok(BriefFrame::for_context_window(target_context_window_tokens).render(&parts, history))
+    Ok((
+        BriefFrame::for_context_window(target_context_window_tokens).render(&parts, history),
+        copies,
+    ))
+}
+
+async fn read_git_changes(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<(String, String, Option<String>), HandOverBriefComposeError> {
+    let (branch, status, diff) = tokio::join!(
+        git.run(
+            place,
+            GitCall::read(background_read(folder, &["branch", "--show-current"]))
+        ),
+        git.run(
+            place,
+            GitCall::live_index_read(folder, &["status", "--short"])
+        ),
+        // The counts and the patch in one read, so a diff past the budget costs no second one.
+        git.run(
+            place,
+            GitCall::live_index_read(folder, &["diff", "HEAD", "--stat", "--patch"])
+        ),
+    );
+    let branch = output_text(&branch.map_err(HandOverBriefComposeError::Git)?);
+    let status = output_text(&status.map_err(HandOverBriefComposeError::Git)?);
+    let diff = match diff {
+        Ok(output) => Some(output_text(&output)),
+        // A repository with no commit has no HEAD to diff against; any other failure stands.
+        Err(failure @ GitError::Exited { .. }) => {
+            let head = GitCall::read(background_read(
+                folder,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+            ));
+            match git.run(place, head).await {
+                Err(GitError::Exited { .. }) => None,
+                Ok(_) => return Err(HandOverBriefComposeError::Git(failure)),
+                Err(other) => return Err(HandOverBriefComposeError::Git(other)),
+            }
+        }
+        Err(failure) => return Err(HandOverBriefComposeError::Git(failure)),
+    };
+
+    Ok((branch, status, diff))
 }
 
 // What git printed, as text.
@@ -315,6 +405,7 @@ pub(crate) mod tests {
     use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
     use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
     use sidekicks_session::agents::projection::test_fixture::binding;
+    use sidekicks_session::checkpoints::copies::COPIES_LOCK;
     use sidekicks_store::data_folder::session_storage_folder;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -371,6 +462,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_transcript_file_lands_beside_the_brief_in_the_sessions_storage() {
         let log = SessionTestLog::new(crate::daemon::schema::schema_parts());
+        insert_session_row(&log.writer, log.session_id.text().as_str(), None, None);
+        let git = test_git_runner();
+        let scratch = tempfile::tempdir().expect("the scratch folder is made");
+        let repository = make_test_repository(&git, scratch.path(), "app").await;
+        store_repository(&log.writer, log.session_id, &repository);
         log.run_queued(log.run_id, None);
         log.reply("m1", None, "Here is the plan.");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
@@ -396,29 +492,52 @@ pub(crate) mod tests {
             .times(2)
             .returning(move |_params| futures::future::ready(Ok(answered.clone())).boxed());
 
-        let first = export_hand_over_brief(&driver, &writer, export_params(session_id), None)
-            .await
-            .expect("the brief exports");
-        let second = export_hand_over_brief(&driver, &writer, export_params(session_id), None)
-            .await
-            .expect("a second brief exports");
+        let first = export_hand_over_brief(
+            &driver,
+            &writer,
+            export_params(session_id),
+            None,
+            &git,
+            STAND_IN_PROVIDERS[0],
+            200_000,
+        )
+        .await
+        .expect("the brief exports");
+        let second = export_hand_over_brief(
+            &driver,
+            &writer,
+            export_params(session_id),
+            None,
+            &git,
+            STAND_IN_PROVIDERS[0],
+            200_000,
+        )
+        .await
+        .expect("a second brief exports");
 
-        assert_eq!(first.summary, summary);
+        assert!(first.text.contains(&summary.summary));
+        assert!(second.text.contains(&summary.summary));
         let storage = session_storage_folder(data_folder.path(), &session_id);
-        for export in [&first, &second] {
-            assert_eq!(export.transcript_file.parent(), Some(storage.as_path()));
-            let name = export
-                .transcript_file
-                .file_name()
-                .expect("the file has a name")
-                .to_string_lossy();
-            assert!(name.starts_with(HAND_OVER_TRANSCRIPT_FILE_STEM), "{name}");
+        let files: Vec<_> = fs::read_dir(storage).expect("the storage reads").collect();
+        assert_eq!(files.len(), 2);
+        for entry in files {
+            let file = entry.expect("the file reads");
+            let path = file.path();
+            let pointer = path.to_string_lossy();
+            assert_ne!(
+                first.text.contains(pointer.as_ref()),
+                second.text.contains(pointer.as_ref())
+            );
+            assert!(
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with(HAND_OVER_TRANSCRIPT_FILE_STEM)
+            );
             assert_eq!(
-                fs::read_to_string(&export.transcript_file).expect("the file reads"),
+                fs::read_to_string(path).expect("the file reads"),
                 "[agent \u{b7} run 1]\nHere is the plan.\n"
             );
         }
-        assert_ne!(first.transcript_file, second.transcript_file);
     }
 
     fn queue_run(log: &SessionTestLog, agent_id: AgentId, run_id: RunId) {
@@ -507,6 +626,19 @@ pub(crate) mod tests {
                 .execute_batch(&row)
                 .expect("the project and its mount are stored");
         }
+        let repository =
+            sidekicks_platforms::real_path(repository).expect("the repository resolves");
+        connection
+            .execute(
+                "UPDATE repo_mounts SET local_path = ?1, canonical_root = ?1,
+             metadata = json_object('commonDir', ?2) WHERE id = ?3",
+                params![
+                    repository.to_string_lossy(),
+                    repository.join(".git").to_string_lossy(),
+                    mount_id
+                ],
+            )
+            .expect("the mount points at the repository");
         connection
             .execute(
                 "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
@@ -601,7 +733,7 @@ pub(crate) mod tests {
         };
 
         let target = STAND_IN_PROVIDERS[0];
-        let whole = compose_hand_over_brief(
+        let (whole, _) = compose_hand_over_brief(
             &writer,
             &git,
             log.session_id,
@@ -617,11 +749,17 @@ pub(crate) mod tests {
             .await
             .expect("the move reads");
         let path = writer
-            .write_file(log.session_id, log.session_id, "return.txt", start)
+            .write_file(
+                log.session_id,
+                log.session_id,
+                "return.txt",
+                start,
+                COPIES_LOCK.read(log.session_id).await,
+            )
             .await
             .expect("the return transcript exports");
         let transcript = fs::read_to_string(&path).expect("the transcript reads");
-        let since = compose_hand_over_brief(
+        let (since, _) = compose_hand_over_brief(
             &writer,
             &git,
             log.session_id,

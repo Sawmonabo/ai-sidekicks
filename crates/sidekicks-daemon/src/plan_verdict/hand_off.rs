@@ -298,7 +298,7 @@ impl HandOffSeeding for PlanHandOff {
         async move {
             // A timed-out finish still holds the create key. Serialize its actual
             // file publication with purge and check the destination after taking the hold.
-            let _copies = COPIES_LOCK.read(hand_off.session_id).await;
+            let copies = COPIES_LOCK.read(hand_off.session_id).await;
             let guard = hand_off.provisioning_guard();
             let current = self
                 .reads
@@ -312,7 +312,11 @@ impl HandOffSeeding for PlanHandOff {
                 return Err(PlanNotHandedOff.into());
             }
             self.transcripts
-                .write_planning_transcript(hand_off.planning_session_id, hand_off.session_id)
+                .write_planning_transcript(
+                    hand_off.planning_session_id,
+                    hand_off.session_id,
+                    copies,
+                )
                 .await?;
             Ok(())
         }

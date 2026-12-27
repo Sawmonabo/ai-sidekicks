@@ -27,9 +27,9 @@ pub struct Patch {
     restart: Option<usize>,
     gaps: bool,
     /// Added hunk lines across this file's sections.
-    pub(super) added: usize,
+    added: usize,
     /// Removed hunk lines across this file's sections.
-    pub(super) removed: usize,
+    removed: usize,
 }
 
 impl Patch {
@@ -89,6 +89,11 @@ impl Patch {
                 .min(self.range.end - start)
                 .min(sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES);
         Ok(selected.bytes(start..end).await?)
+    }
+
+    /// Added and removed hunk lines in this file, excluding both patch headers.
+    pub fn line_counts(&self) -> (usize, usize) {
+        (self.added, self.removed)
     }
 
     /// Whether there are no bytes for this path.
