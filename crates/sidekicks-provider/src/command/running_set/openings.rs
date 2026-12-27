@@ -79,7 +79,19 @@ impl RunningCommandSets {
             return;
         };
         let tool = payload.get("toolName").and_then(|name| name.as_str());
-        let shell = tool == Some(SHELL_RUN) || tool == Some(SHELL_TOOL.as_str());
+        let action = payload
+            .get("action")
+            .and_then(|action| action.get("kind"))
+            .and_then(|kind| kind.as_str());
+        let is_action = |kind: ToolCallActionKind| action == Some(kind.into());
+        let command = is_action(ToolCallActionKind::Command);
+        // Dynamic and foreign MCP tools can have the same bare name as a native item.
+        let shell = tool == Some(SHELL_TOOL.as_str())
+            && is_action(ToolCallActionKind::Tool)
+            && payload.get("mcpServerLabel").is_none();
+        let native = command
+            || is_action(ToolCallActionKind::FileRead)
+            || is_action(ToolCallActionKind::Search);
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session) {
             commands.openings.remove(run_id, id);
@@ -89,10 +101,11 @@ impl RunningCommandSets {
                     row.start.run_id == run_id
                         && row.opening_sequence.is_none()
                         && (row.shell.is_some() && shell
-                            || row
-                                .start
-                                .expected_invocation
-                                .is_some_and(|name| Some(name) == tool))
+                            || native
+                                && row
+                                    .start
+                                    .expected_invocation
+                                    .is_some_and(|name| Some(name) == tool))
                         && row
                             .start
                             .tool_call_id
@@ -113,14 +126,7 @@ impl RunningCommandSets {
             return;
         }
         // Only a native command or a shared shell can acquire a command row after invocation.
-        let command: &'static str = ToolCallActionKind::Command.into();
-        if shell
-            || payload
-                .get("action")
-                .and_then(|action| action.get("kind"))
-                .and_then(|kind| kind.as_str())
-                == Some(command)
-        {
+        if shell || command {
             let pending = &mut sessions.entry(session).or_default().openings.0;
             if pending.len() == COMMAND_CALLS_KEPT {
                 pending.pop_front();
