@@ -207,7 +207,7 @@ pub trait ConversationReader: Send + Sync {
         request: terminal::TerminalRead,
     ) -> BoxFuture<'_, Result<Option<terminal::TerminalPage>, DriverError>>;
 
-    /// Recover only the arguments of a previously admitted terminal callback.
+    /// Recover one admitted terminal callback and its result when explicitly requested.
     /// Returns no input for an unsupported or unverified call. Fails on a read error.
     fn read_terminal_invocation(
         &self,

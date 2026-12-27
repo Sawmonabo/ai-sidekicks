@@ -28,14 +28,19 @@ pub struct TerminalInvocation {
     pub call: ToolCallId,
     /// The registered tool's name, before provider-specific spelling.
     pub tool: String,
+    /// Only a repeat of an admitted wait can request the result.
+    pub include_result: bool,
 }
 
 /// One matched tool input, with the caller's display label when still registered.
+#[derive(Serialize, Deserialize)]
 pub struct TerminalInput {
     /// Only for presentation, never for resolving an address.
     pub name: Option<String>,
     /// The original JSON arguments. No surrounding transcript or shell history.
     pub arguments: Box<serde_json::value::RawValue>,
+    /// The exact successful tool reply, when requested and uniquely attributable.
+    pub result: Option<String>,
 }
 
 /// One read of a previously resolved terminal conversation.

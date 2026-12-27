@@ -25,7 +25,9 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{
     ProviderAttachment, ResolvedAttachment, compose_attachment_text,
 };
-use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, TerminalCaller};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolStanding, TerminalCaller,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -604,8 +606,10 @@ impl SessionMessageService {
         &self,
         id: QueueItemId,
         saved: &receipts::Submission,
-        terminal: bool,
+        call: &CallbackToolInvocation,
+        wait: bool,
     ) -> Result<String, SessionSendError> {
+        let terminal = call.terminal.is_some();
         let target = saved
             .target
             .filter(|_| saved.admitted)
@@ -645,9 +649,13 @@ impl SessionMessageService {
         if let Some(answer) = answer {
             return Ok(answer);
         }
-        let words = replay_words(state.ok_or_else(|| {
+        let state = state.ok_or_else(|| {
             SessionSendError::Refused("The original delivery could not be confirmed.".into())
-        })?)?;
+        })?;
+        if wait && let Some(answer) = self.terminal_wait_result(call, &saved.digest).await {
+            return Ok(answer);
+        }
+        let words = replay_words(state)?;
         Ok(saved.created.clone().unwrap_or_else(|| words.into()))
     }
 

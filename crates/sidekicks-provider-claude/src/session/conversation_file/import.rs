@@ -6,6 +6,8 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
@@ -182,29 +184,42 @@ pub(crate) async fn terminal_page(
         .transpose()
 }
 
-/// Find one exact tool use without retaining unrelated calls, messages or tool results.
+/// Find one exact tool use and, on an explicit retry, its own successful reply.
 /// A repeated id is ambiguous. A damaged or changing record fails the read.
 pub(crate) async fn terminal_input(
     folder: &Path,
     request: &TerminalInvocation,
-) -> Result<Option<Box<serde_json::value::RawValue>>, DriverError> {
+) -> Result<Option<TerminalInput>, DriverError> {
     let file = find_claude_conversation_file(folder, &request.conversation)
         .await
         .map_err(internal)?
         .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?;
     let active = active_chain(&file, None).await.map_err(internal)?;
     let tool = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &request.tool);
+    let result_row = request
+        .include_result
+        .then(|| active.result_row(request.call.as_str()))
+        .flatten();
     let mut seen = false;
-    let mut input = Ok(None);
+    let mut input: Result<Option<TerminalInput>, DriverError> = Ok(None);
     active
         .visit(&file, |entry, text| {
             if entry.belongs_to_another_session(&request.conversation) {
                 input = Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
                 return ControlFlow::Break(());
             }
-            if entry.entry_type.as_deref() != Some("assistant")
-                || entry.links.is_compact_summary == Some(true)
+            if entry.links.is_compact_summary == Some(true) {
+                return ControlFlow::Continue(());
+            }
+            if entry.entry_type.as_deref() == Some("user")
+                && result_row.is_some()
+                && entry.uuid.as_deref() == result_row
+                && entry.forked_from.is_none()
+                && let Ok(Some(input)) = &mut input
             {
+                input.result = terminal_result(text, request.call.as_str());
+            }
+            if entry.entry_type.as_deref() != Some("assistant") {
                 return ControlFlow::Continue(());
             }
             let frame = match serde_json::from_str::<ClaudeMessageFrame>(text) {
@@ -226,13 +241,73 @@ pub(crate) async fn terminal_input(
                     return ControlFlow::Break(());
                 }
                 seen = true;
-                input = Ok(args.map(ToOwned::to_owned));
+                input = Ok(args.map(|args| TerminalInput {
+                    arguments: args.to_owned(),
+                    name: None,
+                    result: None,
+                }));
             }
             ControlFlow::Continue(())
         })
         .await
         .map_err(internal)?;
     input
+}
+
+// The terminal bridge returns one text value. Require a whole result and a valid
+// success flag where present. Display excerpts may tolerate malformed blocks.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResultRow<'a> {
+    #[serde(default)]
+    is_synthetic: bool,
+    #[serde(default)]
+    is_meta: bool,
+    #[serde(default)]
+    is_sidechain: bool,
+    #[serde(borrow)]
+    message: ResultMessage<'a>,
+}
+
+#[derive(Deserialize)]
+struct ResultMessage<'a> {
+    #[serde(borrow)]
+    content: Vec<ResultBlock<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ResultBlock<'a> {
+    #[serde(rename = "type")]
+    kind: String,
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+fn terminal_result(text: &str, call: &str) -> Option<String> {
+    let row: ResultRow<'_> = serde_json::from_slice(text.as_bytes()).ok()?;
+    if row.is_synthetic || row.is_meta || row.is_sidechain {
+        return None;
+    }
+    let result =
+        row.message.content.into_iter().find(|block| {
+            block.kind == "tool_result" && block.tool_use_id.as_deref() == Some(call)
+        })?;
+    if result.is_error {
+        return None;
+    }
+    let content = result.content?.get().as_bytes();
+    let text = if let Ok(text) = serde_json::from_slice::<String>(content) {
+        text
+    } else {
+        let [block] = serde_json::from_slice::<[super::ContentBlock; 1]>(content).ok()?;
+        block
+            .text
+            .filter(|_| block.block_type.as_deref() == Some("text"))?
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 async fn mapped_turns(

@@ -486,9 +486,9 @@ impl ClaudeDriver {
                 std::io::ErrorKind::WouldBlock,
             )));
         }
-        Ok(input.map(|arguments| TerminalInput {
-            name: target.listed.and_then(|listed| listed.name),
-            arguments,
+        Ok(input.map(|mut input| {
+            input.name = target.listed.and_then(|listed| listed.name);
+            input
         }))
     }
 

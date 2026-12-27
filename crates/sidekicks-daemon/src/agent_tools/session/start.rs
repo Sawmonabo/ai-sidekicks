@@ -101,7 +101,8 @@ impl SessionToolExecutor {
         links: &mut Vec<CallbackToolSessionLink>,
         row: &mut Option<SessionToolUpdatedPayload>,
     ) -> ToolResult {
-        let (hold, digest, prior) = match self.submission(call, &request, row).await? {
+        let wait = request.wait.unwrap_or(false);
+        let (hold, digest, prior) = match self.submission(call, &request, wait, row).await? {
             Submission::Replay(answer) => return Ok(answer),
             Submission::Submit {
                 hold,
@@ -241,7 +242,7 @@ impl SessionToolExecutor {
                     digest,
                     body: request.message.into_string(),
                     files,
-                    wait: request.wait.unwrap_or(false),
+                    wait,
                     started: Some(started),
                 },
                 links,

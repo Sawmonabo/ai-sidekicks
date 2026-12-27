@@ -333,6 +333,8 @@ pub enum BrowserToolCall {
 pub struct TerminalCaller {
     /// The process that owns this registration, authenticated by the local bridge.
     pub process: sidekicks_platforms::ProcessRecord,
+    /// Native conversation verified on the registered process for this call.
+    pub conversation: SessionId,
     /// The provider running the terminal session.
     pub provider: ProviderId,
     /// Working directory in the terminal's own path syntax.

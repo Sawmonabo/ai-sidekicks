@@ -272,7 +272,8 @@ impl Tools {
     /// Checks the registered tool and its arguments before calling the shared dispatcher.
     pub(super) async fn run(&self, owner: Caller, request: Run) -> Reply {
         let entry = self.entry(&owner, &request.entry)?;
-        if self.terminal_owner(&owner, &entry.provider).await?.1 != entry.session {
+        let (conversation, reference) = self.terminal_owner(&owner, &entry.provider).await?;
+        if reference != entry.session {
             return Err(Failure::forbidden());
         }
         let tool = entry
@@ -312,6 +313,7 @@ impl Tools {
             standing: None,
             terminal: Some(TerminalCaller {
                 process: owner.process,
+                conversation,
                 provider: entry.provider.clone(),
                 folder: entry.folder.clone(),
                 place: owner.place,

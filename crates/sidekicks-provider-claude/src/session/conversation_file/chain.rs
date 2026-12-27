@@ -552,6 +552,39 @@ impl ActiveChain {
         selected
     }
 
+    // A result in a sibling or compacted branch must still belong to this
+    // one invocation. Repeated ids cannot prove which answer was returned.
+    pub(super) fn result_row(&self, call: &str) -> Option<&str> {
+        let mut opened = None;
+        let mut answered = None;
+        for row in &self.rows {
+            for id in &row.calls {
+                if id == call && opened.replace(row).is_some() {
+                    return None;
+                }
+            }
+            for id in &row.results {
+                if id != call {
+                    continue;
+                }
+                let owner = opened?;
+                if answered.is_some()
+                    || row.id == owner.id
+                    || row.writer != owner.writer
+                    || row.generation != owner.generation
+                    || row
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source != &owner.id)
+                {
+                    return None;
+                }
+                answered = Some(row.id.as_str());
+            }
+        }
+        answered
+    }
+
     pub(super) fn position(&self, id: &str) -> Option<usize> {
         self.positions.get(id).copied()
     }

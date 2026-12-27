@@ -5,6 +5,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::send::PeerMessage;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, TerminalCaller};
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageTarget,
 };
@@ -34,8 +35,7 @@ pub(crate) struct Submission {
     pub(crate) name: String,
     pub(crate) run: Option<RunId>,
     pub(crate) tool: ToolCallId,
-    pub(crate) terminal: Option<sidekicks_provider::driver::callback_tool::TerminalCaller>,
-    pub(crate) terminal_conversation: Option<String>,
+    pub(crate) terminal: Option<TerminalCaller>,
     pub(crate) wait: Option<WriteStatement>,
 }
 
@@ -220,10 +220,11 @@ impl SessionMessageService {
     /// A provider retry cannot turn an admitted message into a second send.
     pub(crate) async fn previous_submission(
         &self,
-        local: SessionId,
+        call: &CallbackToolInvocation,
         id: QueueItemId,
         hash: &str,
     ) -> Result<Option<String>, SessionSendError> {
+        let local = call.session_id;
         let Some(claim) = self
             .directory
             .pool
@@ -262,6 +263,16 @@ impl SessionMessageService {
         }
         let replay = async {
             let state = if let Some(state) = row.terminal_state {
+                if row.binding.waiting
+                    && let Some(terminal) = &call.terminal
+                    && row.binding.terminal_provider.as_ref() == Some(&terminal.provider)
+                    && row.binding.terminal_call.as_ref() == Some(&call.tool_call_id)
+                    && row.binding.terminal_conversation.as_deref()
+                        == Some(terminal.conversation.text().as_str())
+                    && let Some(answer) = self.terminal_wait_result(call, hash).await
+                {
+                    return Ok(Some(answer));
+                }
                 state
             } else {
                 let send = self.original(&row).await?;
@@ -331,7 +342,6 @@ impl SessionMessageService {
             run,
             tool,
             terminal,
-            terminal_conversation,
             wait,
         } = submission;
         let route = message.route;
@@ -364,7 +374,9 @@ impl SessionMessageService {
             route,
             reply_id,
             terminal_provider: terminal.as_ref().map(|caller| caller.provider.clone()),
-            terminal_conversation,
+            terminal_conversation: terminal
+                .as_ref()
+                .map(|caller| caller.conversation.to_string()),
             terminal_call: run.is_none().then(|| tool.clone()),
             terminal_level: run.is_none().then_some(message.mode),
             peer: target,

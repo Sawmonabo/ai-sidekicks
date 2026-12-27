@@ -159,13 +159,6 @@ impl SessionToolExecutor {
             run,
             tool: call.tool_call_id.clone(),
             terminal: call.terminal.clone(),
-            terminal_conversation: call.terminal.as_ref().and_then(|_| {
-                listing
-                    .caller(call)
-                    .filter(|e| e.reference() == Some(call.session_id))
-                    .and_then(SessionDirectoryEntry::native_id)
-                    .map(str::to_owned)
-            }),
             wait: ticket
                 .as_mut()
                 .and_then(|held| held.ticket.registration.take()),

@@ -56,6 +56,7 @@ impl SessionToolExecutor {
         &'a self,
         call: &CallbackToolInvocation,
         request: &impl serde::Serialize,
+        wait: bool,
         row: &mut Option<SessionToolUpdatedPayload>,
     ) -> ToolResult<Submission<'a>> {
         let opening = row.take();
@@ -77,7 +78,7 @@ impl SessionToolExecutor {
             .map_err(send_error)?;
         if let Some(saved) = prior.as_ref().filter(|prior| prior.admitted) {
             return messages
-                .replay_tool(id, saved, call.terminal.is_some())
+                .replay_tool(id, saved, call, wait)
                 .await
                 .map(Submission::Replay)
                 .map_err(|error| {
@@ -104,7 +105,7 @@ impl SessionToolExecutor {
         }
         if prior.is_none()
             && let Some(result) = messages
-                .previous_submission(call.session_id, id, &digest)
+                .previous_submission(call, id, &digest)
                 .await
                 .map_err(send_error)?
         {
@@ -142,7 +143,7 @@ impl SessionToolExecutor {
         } else {
             |name| format!("Not sent: {name} is this session.")
         });
-        let (hold, digest, prior) = match self.submission(call, &request, row).await? {
+        let (hold, digest, prior) = match self.submission(call, &request, wait, row).await? {
             Submission::Replay(answer) => return Ok(answer),
             Submission::Submit {
                 hold,
