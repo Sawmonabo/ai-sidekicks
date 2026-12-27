@@ -15,6 +15,8 @@ export interface AttachmentDropOptions {
   readonly region: React.RefObject<HTMLElement | null>;
   /** Where the chosen files go. Called with at least one file, never with none. */
   readonly onFilesChosen: (files: readonly ChosenFile[], source: FileSource) => void;
+  /** Check a Review drag over this line. Only a drop may insert the path. */
+  readonly reviewFolder?: (transfer: DataTransfer, isDrop: boolean) => boolean;
 }
 
 /** How files reached the composer. */
@@ -40,7 +42,7 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   // Listeners are bound once per region, so they read the newest handler through a ref;
   // re-binding on a caller's inline arrow would tear down a live drag.
-  const onFilesChosenRef = useLatestRef(options.onFilesChosen);
+  const latest = useLatestRef(options);
   // Nested `dragenter` / `dragleave` pairs, counted rather than flagged.
   const dragDepthRef = useRef(0);
   const { region } = options;
@@ -52,7 +54,7 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
       }
       // A transfer lists its file items in the order of its files, and reads them only now.
       const fileItems = Array.from(transfer.items).filter((item) => item.kind === "file");
-      onFilesChosenRef.current(
+      latest.current.onFilesChosen(
         Array.from(transfer.files, (file, index) => ({
           file,
           isFolder: fileItems[index]?.webkitGetAsEntry()?.isDirectory === true,
@@ -61,7 +63,7 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
       );
       return true;
     },
-    [onFilesChosenRef],
+    [latest],
   );
 
   useEffect(() => {
@@ -69,18 +71,20 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
     if (element === null) {
       return;
     }
-    const carriesFiles = (transfer: DataTransfer | null): boolean =>
-      transfer !== null && transfer.types.includes(FILE_TRANSFER_TYPE);
+    const accepts = (transfer: DataTransfer | null, isDrop = false): boolean =>
+      transfer !== null &&
+      (transfer.types.includes(FILE_TRANSFER_TYPE) ||
+        latest.current.reviewFolder?.(transfer, isDrop) === true);
 
     const onDragEnter = (event: DragEvent): void => {
-      if (!carriesFiles(event.dataTransfer)) {
+      if (!accepts(event.dataTransfer)) {
         return;
       }
       dragDepthRef.current += 1;
       setIsDraggingFiles(true);
     };
     const onDragOver = (event: DragEvent): void => {
-      if (!carriesFiles(event.dataTransfer)) {
+      if (!accepts(event.dataTransfer)) {
         return;
       }
       // Without the prevented default the browser treats the region as a non-target, and
@@ -90,25 +94,22 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
         event.dataTransfer.dropEffect = "copy";
       }
     };
-    const onDragLeave = (event: DragEvent): void => {
-      if (!carriesFiles(event.dataTransfer)) {
-        return;
-      }
+    const onDragLeave = (): void => {
+      if (!dragDepthRef.current) return;
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
       if (dragDepthRef.current === 0) {
         setIsDraggingFiles(false);
       }
     };
     const onDrop = (event: DragEvent): void => {
-      if (!carriesFiles(event.dataTransfer)) {
-        return;
-      }
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+      if (!accepts(event.dataTransfer, true)) return;
       // Prevented even when the transfer carries no files, or the window navigates away to
       // render whatever was dropped.
       event.preventDefault();
-      dragDepthRef.current = 0;
-      setIsDraggingFiles(false);
-      deliver(event.dataTransfer, "drop");
+      if (event.dataTransfer?.types.includes(FILE_TRANSFER_TYPE))
+        deliver(event.dataTransfer, "drop");
     };
     const onPaste = (event: ClipboardEvent): void => {
       // The default is left alone unless files traveled, so pasting text still works.
@@ -130,7 +131,7 @@ export function useAttachmentDropTarget(options: AttachmentDropOptions): boolean
       element.removeEventListener("paste", onPaste);
       dragDepthRef.current = 0;
     };
-  }, [deliver, region]);
+  }, [deliver, latest, region]);
 
   return isDraggingFiles;
 }

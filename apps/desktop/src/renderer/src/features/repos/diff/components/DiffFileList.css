@@ -68,6 +68,10 @@
   text-align: left;
 }
 
+.meridian-diff-files__folder[draggable="true"] {
+  cursor: grab;
+}
+
 /*
  * Minimum block size is the WCAG 2.2 2.5.8 target size (24 CSS pixels), which padding alone did
  * not reach at this text size (the accessibility tier measured it). This list is the pane's

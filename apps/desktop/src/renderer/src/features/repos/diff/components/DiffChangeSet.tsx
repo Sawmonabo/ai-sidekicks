@@ -231,6 +231,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
             </span>
             <DiffFileList
               diff={initial}
+              session={props.paused || review?.checking ? undefined : review?.session.session}
               onMove={navigation.interrupt}
               reload={props.reload}
               selectedFilePath={selectedFilePath}

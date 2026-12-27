@@ -2,6 +2,9 @@ import "./DiffFileList.css";
 
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { watchSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { beginFolderDrag } from "#renderer/store/session/folder-drag.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRowBand } from "../hooks/useRowBand.js";
@@ -21,6 +24,8 @@ import { DiffFileEntryButton, type DiffFileEntryButtonProps } from "./DiffFileEn
 /** What the changed-file list is drawn from. */
 export interface DiffFileListProps {
   readonly diff: DiffModel;
+  /** Only a live session comparison can supply a path to the composer. */
+  readonly session?: SessionStore | undefined;
   readonly onMove?: () => void;
   readonly reload?: (() => void) | undefined;
   /** The last file chosen for navigation, or `undefined` at All files. */
@@ -168,9 +173,11 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
                 {(targetProps) => (
                   <>
                     {heading && (
-                      <span role="heading" aria-level={3} className="meridian-diff-files__folder">
-                        <bdi>{heading}</bdi>
-                      </span>
+                      <FolderHeading
+                        path={heading}
+                        session={props.session}
+                        checkout={props.diff.checkout}
+                      />
                     )}
                     <DiffFileEntryButton
                       grouped={grouped}
@@ -195,6 +202,44 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
         <p className="meridian-diff-files__hidden-selection">{HIDDEN_SELECTION_COPY}</p>
       ) : null}
     </div>
+  );
+}
+
+function FolderHeading({
+  path,
+  session,
+  checkout,
+}: {
+  readonly path: string;
+  readonly session: SessionStore | undefined;
+  readonly checkout: DiffModel["checkout"];
+}): React.JSX.Element {
+  const finish = useRef<(() => void) | undefined>(undefined);
+  const cancel = useCallback(() => {
+    finish.current?.();
+    finish.current = undefined;
+  }, []);
+  useLayoutEffect(() => cancel, [cancel, session, checkout, path]);
+  return (
+    <span
+      role="heading"
+      aria-level={3}
+      className="meridian-diff-files__folder"
+      draggable={!!session && !!checkout}
+      onDragStart={(event) => {
+        if (!session || !checkout) return;
+        cancel();
+        const end = beginFolderDrag(session, checkout, path, event.dataTransfer);
+        const stop = watchSessionWorkspace(session, cancel);
+        finish.current = () => {
+          end();
+          stop();
+        };
+      }}
+      onDragEnd={cancel}
+    >
+      <bdi>{path}</bdi>
+    </span>
   );
 }
 

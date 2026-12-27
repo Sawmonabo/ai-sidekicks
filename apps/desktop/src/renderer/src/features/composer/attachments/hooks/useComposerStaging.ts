@@ -1,11 +1,17 @@
 // The composer's file staging: files dropped or pasted over the composer, or picked with Attach,
 // reach the daemon as main's tokens for their paths, and the daemon copies and holds them with the
 // session. A dropped file's token is main's; a pasted picture is written to a file first. A
-// dropped folder is never offered, since an agent reads a folder where it is.
+// folder picked in Review enters the draft as a mention. Outside folders cannot be staged.
 
 import { useCallback, useSyncExternalStore } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { DraftStore } from "#renderer/store/drafts.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { fileMention } from "#renderer/store/session/mentions.js";
+import { draggedFolder } from "#renderer/store/session/folder-drag.js";
+import type { ComposerHeldDraft } from "../../held-draft/holder.js";
+import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
 
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -37,6 +43,13 @@ export function useComposerStaging(
   bridge: PlatformBridge,
   staging: ComposerStaging | undefined,
   region: React.RefObject<HTMLElement | null>,
+  draft?: {
+    readonly session: SessionStore;
+    readonly draftStore: DraftStore;
+    readonly draftKey: string;
+    readonly heldDraft: ComposerHeldDraft;
+    readonly lineCaret: DraftLineCaret;
+  },
 ): ComposerStagingBinding | undefined {
   const snapshot = useSyncExternalStore(
     staging?.subscribe ?? subscribeToNothing,
@@ -65,7 +78,41 @@ export function useComposerStaging(
     },
     [bridge, staging],
   );
-  const isDraggingFiles = useAttachmentDropTarget({ region, onFilesChosen });
+  const isDraggingFiles = useAttachmentDropTarget({
+    region,
+    onFilesChosen,
+    reviewFolder: (transfer, isDrop) => {
+      if (!draft || !region.current || !staging) return false;
+      const { session, draftKey, draftStore, heldDraft, lineCaret } = draft;
+      const folder = draggedFolder(session, transfer);
+      const workspace = heldDraft.snapshot().extras.workspaceId;
+      if (!folder || (workspace !== undefined && workspace !== folder.checkout.workspaceId))
+        return false;
+      const line = draftLineIn(region.current);
+      if (!line || line.disabled || line.readOnly || line.closest("[inert]")) return false;
+      if (!isDrop) return true;
+      const text = draftStore.read(draftKey)?.text ?? "";
+      if (line.value !== text) return false;
+      const left = text.slice(0, line.selectionEnd);
+      const right = text.slice(left.length);
+      const before = left + (/\S$/u.test(left) ? " " : "") + fileMention(folder.path) + " ";
+      const value = before + (right.startsWith(" ") ? right.slice(1) : right);
+      draftStore.write(draftKey, value);
+      heldDraft.updateFileMentions(value, folder.path);
+      lineCaret.place(
+        () =>
+          line.isConnected && line.value === value
+            ? {
+                selectionStart: before.length,
+                selectionEnd: before.length,
+                textLength: value.length,
+              }
+            : undefined,
+        true,
+      );
+      return true;
+    },
+  });
   const pickFiles = useCallback(() => {
     if (staging === undefined) {
       return;

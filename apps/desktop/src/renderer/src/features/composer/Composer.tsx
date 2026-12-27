@@ -219,7 +219,13 @@ function ComposerBody({
     sessionContext,
   });
   const wireSessionId = readSessionId(props.sessionStore.sessionId);
-  const staging = useComposerStaging(props.bridge, files, regionRef);
+  const staging = useComposerStaging(props.bridge, files, regionRef, {
+    session: props.sessionStore,
+    draftKey,
+    draftStore,
+    heldDraft,
+    lineCaret,
+  });
   const ordinary = useComposerSendController({
     ...props,
     draftStore,
