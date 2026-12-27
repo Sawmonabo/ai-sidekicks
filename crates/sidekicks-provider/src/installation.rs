@@ -346,6 +346,15 @@ pub fn read_place_reading(
         .optional()
 }
 
+// Once a guest has a reading, the provider-wide report may belong to it. Check this
+// again at commit, since command checks run independently of capability refresh.
+macro_rules! driver_reports_native {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM provider_place_readings WHERE provider_name = @provider_name)"
+    };
+}
+pub(crate) use driver_reports_native;
+
 /// The native command's last check. Before any place has been checked, use the driver's
 /// own report. Once a guest has a reading, the provider-wide report may belong to it.
 pub fn read_native_installation(
@@ -356,13 +365,12 @@ pub fn read_native_installation(
         return Ok(Some((reading.installation, reading.checked_at)));
     }
     connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT cli_version_raw, cli_version_semver, refreshed_at
                FROM driver_contract_meta
-              WHERE provider_name = ?1 AND NOT EXISTS (
-                SELECT 1 FROM provider_place_readings WHERE provider_name = ?1
-              )",
-        )?
+              WHERE provider_name = @provider_name AND ",
+            driver_reports_native!(),
+        ))?
         .query_row([provider.as_str()], |row| {
             Ok((
                 ProviderInstallation::Installed {

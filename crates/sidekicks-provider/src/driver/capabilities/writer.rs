@@ -23,7 +23,6 @@ use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
@@ -33,11 +32,11 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use strum::VariantArray;
 
 use crate::build_record::{
-    BuildRecordReaders, RecordedArrival, RecordedProviderBuild, record_statements, recorded_arrival,
+    BuildChange, BuildRecordReaders, RecordedProviderBuild, write_observation,
 };
 use crate::driver::ProviderDescriptor;
 use crate::driver::capabilities::{
@@ -340,6 +339,8 @@ async fn store_declared(
 ) -> Result<DeclaredCapabilities, DriverCapabilitiesWriterError> {
     let stored_provider = provider.clone();
     let declared_version = declared_cli_version.parsed_version.clone();
+    let refreshed_at = WireInstant::now();
+    let recorded_at = refreshed_at.clone();
     let (stored, movement) = reads
         .read(ReadLength::Short, move |reader| {
             let stored = read_stored_capabilities(reader, &stored_provider)?;
@@ -348,9 +349,17 @@ async fn store_declared(
                 .and_then(|stored| stored.cli_version.parsed_version.as_ref());
             let movement = match previous.zip(declared_version) {
                 Some((previous, current)) if previous != &current => {
-                    (recorded_arrival(reader, &stored_provider, &current)?
-                        != Some(RecordedArrival::Installed))
-                    .then(|| (previous.clone(), current))
+                    let build = RecordedProviderBuild {
+                        provider: stored_provider,
+                        place: None,
+                        command_path: String::new(),
+                        version: current,
+                        from_version: Some(previous.clone()),
+                        recorded_at,
+                    };
+                    build
+                        .needs_recording(reader)?
+                        .then_some(BuildChange::Record(build))
                 }
                 _ => None,
             };
@@ -360,40 +369,24 @@ async fn store_declared(
     let is_cli_version_refreshed = stored
         .as_ref()
         .is_none_or(|stored| stored.cli_version != declared_cli_version);
-    let refreshed_at = WireInstant::now();
-    let is_build_recorded = movement.is_some();
-    let build_record = movement.map_or_else(Vec::new, |(from_version, version)| {
-        record_statements(
-            &RecordedProviderBuild {
-                provider: provider.clone(),
-                version,
-                from_version: Some(from_version),
-                recorded_at: refreshed_at.clone(),
-            },
-            record_readers.change_statements(),
-        )
-    });
-
     let snapshot_change = match &stored {
         Some(stored) if stored.snapshot == declared => {
             // A new build with the same capabilities still refreshes the pair, or the stored
             // version would name a build no longer installed.
             if is_cli_version_refreshed {
-                let mut statements = vec![refresh_cli_version_statement(
+                let statements = vec![refresh_cli_version_statement(
                     &provider,
                     &declared_cli_version,
                     &refreshed_at,
                 )];
-                statements.extend(build_record);
-                write_declared(&writer, &record_readers, statements, is_build_recorded).await?;
+                write_observation(&writer, &record_readers, statements, movement).await?;
             }
             CapabilitySnapshotChange::Unchanged
         }
         Some(_) | None => {
-            let mut statements =
+            let statements =
                 snapshot_statements(&provider, &declared, &declared_cli_version, &refreshed_at);
-            statements.extend(build_record);
-            write_declared(&writer, &record_readers, statements, is_build_recorded).await?;
+            write_observation(&writer, &record_readers, statements, movement).await?;
             if stored.is_some() {
                 CapabilitySnapshotChange::Changed
             } else {
@@ -405,25 +398,6 @@ async fn store_declared(
         snapshot_change,
         is_cli_version_refreshed,
     })
-}
-
-// Runs `statements` as one write; one that records a build tells the record's readers once it
-// commits, whether or not the declare is still awaited then.
-async fn write_declared(
-    writer: &DatabaseWriter,
-    record_readers: &Arc<dyn BuildRecordReaders>,
-    statements: Vec<WriteStatement>,
-    is_build_recorded: bool,
-) -> Result<(), WriteError> {
-    if is_build_recorded {
-        let record_readers = Arc::clone(record_readers);
-        let hook: CommitHook =
-            Box::new(move |_sequences: &[SafeInt<0>]| record_readers.build_recorded());
-        writer.write_then(statements, hook).await?;
-    } else {
-        writer.write(statements).await?;
-    }
-    Ok(())
 }
 
 // The three reads in one transaction, so a declare committing between them cannot tear the read.

@@ -9,12 +9,9 @@ use futures::FutureExt as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::wsl::{self, is_live, running_distributions};
-use sidekicks_provider::build_record::{
-    RecordedProviderBuild, record_statements, recorded_arrival,
-};
+use sidekicks_provider::build_record::{BuildChange, write_observation};
 use sidekicks_provider::installation::{
     MarkerAnswer, MarkerEtag, StoredPlaceReading, is_newer, record_check, record_marker,
 };
@@ -22,13 +19,12 @@ use sidekicks_provider::wsl::CommandCheck;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::{outbound_client_builder, read_capped_body};
 use sidekicks_std::scheduler::{JobCondition, ScheduleError};
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::check::Installed;
 use super::jobs::{Attempt, UpdateRequest};
-use super::{DriverMethodReadError, Installations, Key};
+use super::{Installations, Key};
 
 const INTERVAL: Duration = Duration::from_mins(10);
 const MARKER_BOUND: usize = 1024 * 1024;
@@ -454,6 +450,7 @@ impl Installations {
             _ => None,
         };
         let mut statements = Vec::new();
+        let withdraw = latest_version.is_some() && *latest_version != available;
         if *latest_version != available {
             latest_version.clone_from(&available);
             statements.push(record_check(
@@ -472,45 +469,23 @@ impl Installations {
                 &MarkerAnswer { etag, build },
             ));
         }
-        let mut recorded = false;
-        if let MarkerReading::Available {
-            version,
-            automatic: false,
-        } = &reading
-        {
-            let provider = key.0.clone();
-            let printed = version.as_str().to_owned();
-            let arrival = self
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, DriverMethodReadError>(recorded_arrival(reader, &provider, &printed)?)
-                })
+        let record = match &reading {
+            MarkerReading::Available {
+                version,
+                automatic: false,
+            } => {
+                self.build_change(key, &current.build.target, version, None)
+                    .await?
+            }
+            _ if withdraw => Some(BuildChange::Withdraw(key.0.clone(), key.1.clone())),
+            _ => None,
+        };
+        if !statements.is_empty() || record.is_some() {
+            write_observation(&self.writer, &self.readers, statements, record)
                 .await
                 .map_err(io::Error::other)?;
-            if arrival.is_none() {
-                statements.extend(record_statements(
-                    &RecordedProviderBuild {
-                        provider: key.0.clone(),
-                        version: version.as_str().to_owned(),
-                        from_version: None,
-                        recorded_at: WireInstant::now(),
-                    },
-                    self.readers.change_statements(),
-                ));
-                recorded = true;
-            }
+            self.changes.send_replace(());
         }
-        if statements.is_empty() {
-            return Ok(reading);
-        }
-        self.writer
-            .write(statements)
-            .await
-            .map_err(io::Error::other)?;
-        if recorded {
-            self.readers.build_recorded();
-        }
-        self.changes.send_replace(());
         Ok(reading)
     }
 }

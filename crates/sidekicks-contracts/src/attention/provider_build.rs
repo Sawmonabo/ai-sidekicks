@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::attention::{AttentionId, InformationalSeverity};
+use crate::place::Place;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::ProviderVersion;
 use crate::web_address::HttpsAddress;
@@ -43,6 +44,14 @@ fn release_notes_go_with_a_move(has_from_version: bool, has_address: bool) -> ga
 pub struct AttentionProviderBuild {
     /// The provider.
     pub provider: ProviderId,
+    /// The installation's place on Windows, absent on a single-place system.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub place: Option<Place>,
     /// The build the command moved from; absent on a build only available.
     #[serde(
         default,
@@ -77,7 +86,7 @@ pub struct AttentionProviderBuild {
 pub struct AttentionProviderBuildItem {
     /// The entry, the same as its moment id.
     pub id: AttentionId,
-    /// `providerBuild:` and 32 hex digits of the BLAKE3 hash of the provider and the build.
+    /// `providerBuild:` and 32 hex digits of the BLAKE3 hash of the installation and build.
     pub moment_id: AttentionId,
     /// Always `providerBuild`.
     pub trigger: ProviderBuildTrigger,

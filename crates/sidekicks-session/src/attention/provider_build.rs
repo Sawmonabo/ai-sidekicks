@@ -9,6 +9,7 @@ use sidekicks_contracts::attention::provider_build::{
     AttentionProviderBuild, AttentionProviderBuildItem, ProviderBuildTrigger, WithheldBannerState,
 };
 use sidekicks_contracts::attention::{AttentionId, InformationalSeverity};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -21,14 +22,17 @@ use crate::attention::moment::hashed_moment_id;
 use crate::attention::projection::{MACHINE_VERSION_BUMP_SQL, statement};
 use crate::attention::read::AttentionReadError;
 
-/// The moment id of `provider`'s build `version`, which is also its entry's id: `providerBuild:`
-/// and 32 hex digits of the BLAKE3 hash of the two. A provider id holds no `|`, so no two pairs
-/// share a key.
-pub(crate) fn provider_build_moment_id(provider: &ProviderId, version: &str) -> AttentionId {
-    hashed_moment_id(
-        "providerBuild:",
-        &format!("{}|{version}", provider.as_str()),
-    )
+/// The same release on two commands has two independent actions. Use the storage
+/// place so adding a Windows label leaves the native command's identity intact.
+pub(crate) fn provider_build_moment_id(
+    provider: &ProviderId,
+    place: Option<&Place>,
+    command_path: &str,
+    version: &str,
+) -> AttentionId {
+    let key = serde_json::to_string(&(provider, place, command_path, version))
+        .expect("the installation and version are text");
+    hashed_moment_id("providerBuild:", &key)
 }
 
 /// The statements a write to the record of each provider's builds carries so the projection's
@@ -96,17 +100,28 @@ fn provider_build_item(
     let release_notes_address = from_version
         .as_ref()
         .map(|_| descriptor.release_notes_for(&to_version));
-    let id = provider_build_moment_id(&build.provider, &build.version);
+    let id = provider_build_moment_id(
+        &build.provider,
+        build.place.as_ref(),
+        &build.command_path,
+        &build.version,
+    );
+    let place = build.place.or_else(sidekicks_workspace::wsl::native_place);
+    let display_name = match &place {
+        Some(Place::Wsl(guest)) => format!("{} · {}", descriptor.name, guest.distro.as_str()),
+        Some(Place::Windows(_)) => format!("{} · Windows", descriptor.name),
+        None => descriptor.name.to_owned(),
+    };
     Ok(AttentionProviderBuildItem {
         id: id.clone(),
         moment_id: id,
         trigger: ProviderBuildTrigger::Value,
         severity: InformationalSeverity::Value,
-        display_name: NonEmptyText::new(descriptor.name.to_owned())
-            .expect("a provider's name is not empty"),
+        display_name: NonEmptyText::new(display_name).expect("a provider's name is not empty"),
         state_word: NonEmptyText::new(state_word).expect("a build's state word is not empty"),
         provider_build: AttentionProviderBuild {
             provider: build.provider,
+            place,
             from_version,
             to_version,
             release_notes_address,

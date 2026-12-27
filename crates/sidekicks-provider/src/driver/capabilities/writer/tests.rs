@@ -285,6 +285,8 @@ async fn a_new_printed_version_is_recorded_once_with_the_pair_it_moves() {
     let available = record_statements(
         &RecordedProviderBuild {
             provider: provider.clone(),
+            place: None,
+            command_path: String::new(),
             version: "2.1.295".to_owned(),
             from_version: None,
             recorded_at: WireInstant::now(),

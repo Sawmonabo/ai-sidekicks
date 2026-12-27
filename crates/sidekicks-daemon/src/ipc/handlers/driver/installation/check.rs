@@ -9,14 +9,15 @@ use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVers
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::build_record::{BuildChange, RecordedProviderBuild, write_observation};
 use sidekicks_provider::command_search::typed_command;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::install_table::ProviderCommandLookup;
 use sidekicks_provider::driver::session_control::ProviderBuildChange;
 use sidekicks_provider::installation::{
-    CheckedBuild, StoredPlaceReading, installation_environment, read_build, read_place_reading,
-    record_check, record_update,
+    CheckedBuild, CommandTarget, StoredPlaceReading, installation_environment, read_build,
+    read_place_reading, record_check, record_update,
 };
 use sidekicks_provider::spawned_version::resolve_provider_executable;
 use sidekicks_provider::wsl::{CommandCheck, inspect};
@@ -50,6 +51,35 @@ pub(in crate::ipc::handlers::driver) struct Inspection {
 }
 
 impl Installations {
+    // Both release markers and command checks reach here under the command lock.
+    // The path names the selected command, not the file a versioned shim ran.
+    pub(super) async fn build_change(
+        &self,
+        key: &Key,
+        target: &CommandTarget,
+        version: &ProviderVersion,
+        from: Option<&ProviderVersion>,
+    ) -> io::Result<Option<BuildChange>> {
+        let build = RecordedProviderBuild {
+            provider: key.0.clone(),
+            place: key.1.clone(),
+            command_path: target.command_path.to_string_lossy().into_owned(),
+            version: version.as_str().to_owned(),
+            from_version: from.map(|version| version.as_str().to_owned()),
+            recorded_at: WireInstant::now(),
+        };
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, DriverMethodReadError>(
+                    build
+                        .needs_recording(reader)?
+                        .then_some(BuildChange::Record(build)),
+                )
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// The install table for the system running the command.
     pub(super) fn lookup(
         &self,
@@ -339,8 +369,20 @@ impl Installations {
         if replaced && previous.is_some() {
             statements.push(record_update(&key.0, key.1.as_ref(), None));
         }
-        self.writer
-            .write(statements)
+        let change = before
+            .zip(after)
+            .filter(|(old, new)| same_command && old != new);
+        let record = match (target, change) {
+            (Some(target), Some((from, to))) => self
+                .build_change(key, target, to, Some(from))
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?,
+            _ if prior.is_some_and(has_offer) && !has_offer(&installation) => {
+                Some(BuildChange::Withdraw(key.0.clone(), key.1.clone()))
+            }
+            _ => None,
+        };
+        write_observation(&self.writer, &self.readers, statements, record)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         lock(&self.checks).entry(key.clone()).or_default().policy = installed
@@ -367,9 +409,6 @@ impl Installations {
         if refresh_build || (refresh && (key.1.is_none() || installed.is_some())) {
             self.refresher.refresh_now().await;
         }
-        let change = before
-            .zip(after)
-            .filter(|(old, new)| same_command && old != new);
         if let Some((from_version, to_version)) = change {
             self.providers
                 .lookup(&key.0)?
@@ -437,6 +476,16 @@ fn command_path(key: &Key, inputs: &MachineSettings) -> Option<String> {
         key.1.as_ref(),
     )
     .map(|path| path.as_str().to_owned())
+}
+
+fn has_offer(installation: &ProviderInstallation) -> bool {
+    matches!(
+        installation,
+        ProviderInstallation::Installed {
+            latest_version: Some(_),
+            ..
+        }
+    )
 }
 
 fn identified_version(installation: &ProviderInstallation) -> Option<&ProviderVersion> {

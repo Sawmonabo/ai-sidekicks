@@ -145,17 +145,17 @@ CREATE TABLE driver_contract_meta (
   refreshed_at        TEXT NOT NULL
 ) STRICT;
 
--- The record of each provider's builds: one row per provider and build. A row with a from_version
--- is a build the provider's command moved to; one without is a build only available. A provider's
--- next build takes the place of its earlier rows. A retired row is listed no more and stays, so the
--- same build named again lists nothing.
+-- A checked command keeps its identity across an in-place upgrade. The driver
+-- report before the first command check has neither a place nor a path.
 CREATE TABLE provider_builds (
   provider_name  TEXT NOT NULL,
+  place          TEXT NOT NULL DEFAULT '',
+  command_path   TEXT NOT NULL DEFAULT '',
   version        TEXT NOT NULL CHECK({build_version_bound}), -- as the command printed it
   from_version   TEXT CHECK(from_version IS NULL OR ({from_version_bound})),
   recorded_at    TEXT NOT NULL,
   retired_at     TEXT,
-  PRIMARY KEY (provider_name, version)
+  PRIMARY KEY (provider_name, place, command_path, version)
 ) STRICT;
 "
     )
