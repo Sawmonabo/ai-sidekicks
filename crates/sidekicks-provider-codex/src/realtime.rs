@@ -46,17 +46,30 @@ mod voices;
 
 pub(crate) use voices::thread_call_model;
 
+/// All call operations and events, including extensions not recognized by this driver.
+pub(crate) fn is_realtime_method(method: &str) -> bool {
+    method.starts_with("thread/realtime/")
+}
+
 type Answer = Result<VoiceCallStartResponse, DriverError>;
 
 /// The live route, installed before the request is sent and removed when its service ends.
 #[derive(Default)]
 pub(crate) struct Calls(Mutex<Option<Arc<Active>>>);
 
+#[derive(Default)]
+enum Settlement {
+    #[default]
+    Open,
+    Failed(NonEmptyText),
+    Claimed,
+}
+
 struct Active {
     call: Arc<Call>,
     tasks: TaskTracker,
     route: Weak<Calls>,
-    failure: Mutex<Option<NonEmptyText>>,
+    settlement: Mutex<Settlement>,
     thread: String,
     service: Arc<CodexService>,
     connection: Arc<CodexAppServerConnection>,
@@ -235,7 +248,7 @@ impl VoiceCallLeg for CodexDriver {
                 call: request.call,
                 tasks: parts.tasks.clone(),
                 route: Arc::downgrade(&parts.voice_calls),
-                failure: Mutex::default(),
+                settlement: Mutex::default(),
                 thread: view.thread_id,
                 service: view.service,
                 connection,
@@ -407,10 +420,10 @@ impl Active {
             return false;
         }
         if let Some(message) = failure {
-            let mut first = lock(&self.failure);
-            if first.is_none() {
+            let mut settlement = lock(&self.settlement);
+            if matches!(*settlement, Settlement::Open) {
                 self.answer(Err(start_failed(message.as_str())));
-                *first = Some(message);
+                *settlement = Settlement::Failed(message);
             }
         }
         if self.stopping.is_cancelled() {
@@ -421,29 +434,43 @@ impl Active {
     }
 
     async fn cancel_offer(self: &Arc<Self>, accepted: bool) {
-        if let Err(error) = self.stop(accepted).await {
-            tracing::warn!(%error, "could not close a failed voice start");
+        if self.stop(accepted).await.is_err() {
+            tracing::warn!("could not close a failed voice start");
         }
     }
 
     async fn stop(self: &Arc<Self>, accepted: bool) -> Result<(), DriverError> {
-        if !self.begin_stop(None) {
-            return self.wait_for_close().await;
+        if self.begin_stop(None) {
+            return self.complete_stop(accepted).await;
         }
-        self.complete_stop(accepted).await
+        // The first sender owns both bounded waits. A joining End must not
+        // settle the call itself while that sender is still awaiting a reply.
+        if self.stopping.is_cancelled() {
+            self.call.wait_for_end().await;
+        }
+        if self.closed.is_cancelled() {
+            Ok(())
+        } else {
+            Err(timeout())
+        }
     }
 
     async fn complete_stop(self: &Arc<Self>, accepted: bool) -> Result<(), DriverError> {
         let result = self.stop_original(accepted).await;
-        if !self.closed.is_cancelled() {
-            // A local deadline releases the media hold but cannot confirm a
-            // native close to another caller joining this stop.
-            self.settle(End::Stopped).await;
+        if let Some(settlement) = self.settle(End::Stopped) {
+            // A local deadline releases the media hold without confirming close.
+            settlement.await;
+        } else {
+            self.call.wait_for_end().await;
         }
         if let Some(route) = self.route.upgrade() {
             route.remove(self);
         }
-        result
+        if self.closed.is_cancelled() {
+            Ok(())
+        } else {
+            result
+        }
     }
 
     // The stop reply only acknowledges submission. A started call can still be running,
@@ -493,17 +520,29 @@ impl Active {
         }
     }
 
-    fn finish(&self, end: End) -> impl Future<Output = ()> + Send + use<> {
-        let closed = self.closed.clone();
-        let settlement = self.settle(end);
-        async move {
+    // Called under the route lock. A native close can arrive while the
+    // sender still awaits submission. Neither path waits on the receiving actor.
+    fn finish(self: &Arc<Self>, end: End, tasks: &TaskTracker) {
+        let local_stop = self.stopping.is_cancelled();
+        let Some(settlement) = self.settle(end) else {
+            return;
+        };
+        self.closed.cancel();
+        let active = Arc::clone(self);
+        tasks.spawn(async move {
             settlement.await;
-            closed.cancel();
-        }
+            if !local_stop && let Some(route) = active.route.upgrade() {
+                route.remove(&active);
+            }
+        });
     }
 
-    fn settle(&self, end: End) -> impl Future<Output = ()> + Send + use<> {
-        let end = lock(&self.failure).clone().map_or(end, End::Error);
+    fn settle(&self, end: End) -> Option<impl Future<Output = ()> + Send + use<>> {
+        let end = match std::mem::replace(&mut *lock(&self.settlement), Settlement::Claimed) {
+            Settlement::Open => end,
+            Settlement::Failed(message) => End::Error(message),
+            Settlement::Claimed => return None,
+        };
         let message = match &end {
             End::Error(message) => message.as_str(),
             End::Closed(Some(reason)) => reason,
@@ -514,11 +553,11 @@ impl Active {
         self.stopping.cancel();
         self.answer(Err(start_failed(message)));
         let settlement = self.call.end(end);
-        async move {
+        Some(async move {
             if let Err(error) = settlement.await {
                 tracing::error!(%error,"could not record a voice call's time");
             }
-        }
+        })
     }
 }
 

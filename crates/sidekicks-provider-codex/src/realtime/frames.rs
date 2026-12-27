@@ -25,9 +25,12 @@ use crate::session::state::CodexSessionRecord;
 impl Calls {
     /// A service that went away cannot deliver a closing frame after recovery.
     pub(crate) fn service_closed(&self, service: &Arc<CodexService>, tasks: &TaskTracker) {
-        let active = lock(&self.0).take_if(|active| Arc::ptr_eq(&active.service, service));
-        if let Some(active) = active {
-            tasks.spawn(active.finish(End::Closed(Some("transport_closed".to_owned()))));
+        let route = lock(&self.0);
+        if let Some(active) = route
+            .as_ref()
+            .filter(|active| Arc::ptr_eq(&active.service, service))
+        {
+            active.finish(End::Closed(Some("transport_closed".to_owned())), tasks);
         }
     }
 
@@ -38,7 +41,7 @@ impl Calls {
         method: &str,
         members: &Map<String, Value>,
     ) {
-        let realtime = method.starts_with("thread/realtime/");
+        let realtime = super::is_realtime_method(method);
         if !realtime
             && !matches!(
                 method,
@@ -80,15 +83,7 @@ impl Calls {
             // Mark the terminal frame in order. The actor must not wait for
             // storage or a stop request whose answer is still on this route.
             let _route = lock(&self.0);
-            let local_stop = active.stopping.is_cancelled();
-            let settlement = active.finish(end);
-            let tasks = active.tasks.clone();
-            tasks.spawn(async move {
-                settlement.await;
-                if !local_stop && let Some(route) = active.route.upgrade() {
-                    route.remove(&active);
-                }
-            });
+            active.finish(end, &active.tasks);
         }
     }
 }
@@ -101,8 +96,8 @@ impl Active {
         }
         let active = Arc::clone(self);
         self.tasks.spawn(async move {
-            if let Err(error) = active.complete_stop(true).await {
-                tracing::warn!(%error, "the failed call did not confirm a stop");
+            if active.complete_stop(true).await.is_err() {
+                tracing::warn!("the failed call did not confirm a stop");
             }
         });
     }
@@ -196,10 +191,8 @@ impl Active {
                                 &active.guards(),
                             )
                             .await;
-                        if let Err(error) = response
-                            && active.live()
-                        {
-                            tracing::warn!(%error, "could not speak the completed answer");
+                        if response.is_err() && active.live() {
+                            tracing::warn!("could not speak the completed answer");
                             active.fail(failure("The voice service could not speak the answer."));
                         }
                     });

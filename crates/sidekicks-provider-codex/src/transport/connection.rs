@@ -36,7 +36,7 @@ use crate::app_server_protocol::{
     ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
     CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
     MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD, THREAD_FORK_METHOD,
-    THREAD_RESUME_METHOD, THREAD_START_METHOD,
+    THREAD_RESUME_METHOD, THREAD_START_METHOD, THREAD_TIMELINE_LIST_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::plugins::accounts::files::generation::{FileGeneration, ThreadInputs};
@@ -662,11 +662,13 @@ fn is_private_method(method: &str) -> bool {
         )
 }
 
-// Exclude whole account and configuration families, including new
-// operations whose request and response shapes this build does not know.
+// Classify both notifications and pending replies before raw recording.
+// The mixed timeline also carries speech from the realtime channel.
 fn permits_recording(method: &str) -> bool {
     !method.starts_with("account/")
         && !method.starts_with("config/")
+        && !crate::realtime::is_realtime_method(method)
+        && method != THREAD_TIMELINE_LIST_METHOD
         && method != MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD
         && !is_private_method(method)
 }
