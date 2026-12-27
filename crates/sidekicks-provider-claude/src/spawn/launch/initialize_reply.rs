@@ -38,28 +38,37 @@ struct InitializeReply {
     agents: Option<LenientList<AgentRow>>,
 }
 
+/// A model from either the launch declaration or the picker. Preserve explicitly
+/// malformed optional members so the picker can skip that row alone.
 #[derive(Deserialize)]
-struct ModelRow {
-    #[serde(default, deserialize_with = "read_lenient")]
-    value: Option<String>,
-    #[serde(rename = "resolvedModel", default, deserialize_with = "read_lenient")]
-    resolved_model: Option<String>,
+pub(crate) struct ModelRow {
+    /// The spelling the provider accepts, required even on a resolved alias.
+    #[serde(default, deserialize_with = "read_model_value")]
+    pub(crate) value: Option<String>,
+    /// An absent resolution leaves the accepted spelling as the identifier.
+    #[serde(rename = "resolvedModel", default, deserialize_with = "read_member")]
+    pub(crate) resolved_model: Option<LenientElement<String>>,
+    /// The picker requires a display name. Initialization can use an unnamed model.
     #[serde(rename = "displayName", default, deserialize_with = "read_lenient")]
-    display_name: Option<String>,
+    pub(crate) display_name: Option<String>,
     #[serde(
         rename = "supportsAutoMode",
         default,
         deserialize_with = "read_lenient"
     )]
     supports_auto_mode: Option<bool>,
-    #[serde(
-        rename = "supportsFastMode",
-        default,
-        deserialize_with = "read_lenient"
-    )]
-    supports_fast_mode: Option<bool>,
+    /// Availability for this exact model.
+    #[serde(rename = "supportsFastMode", default, deserialize_with = "read_member")]
+    pub(crate) supports_fast_mode: Option<LenientElement<bool>>,
+    /// The provider's effort declarations.
     #[serde(flatten)]
-    effort: ClaudeModelEffort,
+    pub(crate) effort: ClaudeModelEffort,
+}
+
+fn read_model_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(String::read(deserializer)?.filter(|value| !value.trim().is_empty()))
 }
 
 /// A model row's effort axis, as the `initialize` reply and the model catalog both read it: the
@@ -150,10 +159,10 @@ pub(crate) fn read_claude_initialize_declaration(
     let mut models = Vec::new();
     let mut auto_mode_models = HashSet::new();
     for row in reply.models.map_or_default(|models| models.0) {
-        let Some(value) = filter_non_empty(row.value) else {
+        let Some(value) = row.value else {
             continue;
         };
-        let resolved_model = filter_non_empty(row.resolved_model);
+        let resolved_model = filter_non_empty(row.resolved_model.and_then(|id| id.0));
         if row.supports_auto_mode == Some(true) {
             auto_mode_models.insert(value.clone());
             auto_mode_models.extend(resolved_model.clone());
@@ -162,7 +171,7 @@ pub(crate) fn read_claude_initialize_declaration(
             value,
             resolved_model,
             display_name: filter_non_empty(row.display_name),
-            supports_fast_mode: row.supports_fast_mode == Some(true),
+            supports_fast_mode: row.supports_fast_mode.and_then(|flag| flag.0) == Some(true),
             effort_levels: row.effort.into_levels(Some).0,
         });
     }

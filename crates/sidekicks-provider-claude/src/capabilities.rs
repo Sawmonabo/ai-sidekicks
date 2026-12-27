@@ -25,9 +25,7 @@ use super::session::model_figures::ClaudeModelFigures;
 use super::session::permission_level::ClaudeOfferedLevels;
 use super::session::transport::inbound::read_object;
 use super::session::transport::readings::{ClaudeModelCatalogReading, ClaudeModelContextRead};
-use super::spawn::launch::initialize_reply::{
-    ClaudeModelEffort, read_claude_initialize_declaration,
-};
+use super::spawn::launch::initialize_reply::{ModelRow, read_claude_initialize_declaration};
 use super::tools::claude_tool_metadata;
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -52,21 +50,7 @@ struct ModelListReply {
     models: Vec<Box<RawValue>>,
 }
 
-/// A malformed identity or speed flag invalidates only this row.
-#[derive(Deserialize)]
-struct CatalogRow {
-    value: Option<String>,
-    #[serde(rename = "resolvedModel")]
-    resolved_model: Option<String>,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    #[serde(rename = "supportsFastMode", default)]
-    supports_fast_mode: Option<bool>,
-    #[serde(flatten)]
-    effort: ClaudeModelEffort,
-}
-
-lenient_object!(ModelListReply, CatalogRow);
+lenient_object!(ModelListReply);
 
 /// Reads the capabilities of the build `version` describes: probes that same build through
 /// `exchange`, reports each flag the probe withdrew, and composes the driver's flags, tools and
@@ -187,7 +171,7 @@ pub(crate) fn has_larger_window_mark(model: &str) -> bool {
     model.ends_with(CLAUDE_LARGER_WINDOW_MARK)
 }
 
-/// `model` without the larger-window mark, the id the model is priced and attributed under.
+/// A fallback pricing id without the larger-window mark when Claude gives no canonical id.
 pub(crate) fn without_larger_window_mark(model: &str) -> &str {
     model
         .strip_suffix(CLAUDE_LARGER_WINDOW_MARK)
@@ -230,9 +214,17 @@ const fn is_claude_flag_declared(flag: DriverCapabilityFlag) -> bool {
 }
 
 // One catalog row as a model, with whether it is the `default` pointer's row.
-fn read_catalog_row(row: CatalogRow, speed_available: bool) -> Option<(ProviderModel, bool)> {
-    let from_pointer = row.value.as_deref() == Some(CLAUDE_DEFAULT_MODEL_POINTER);
-    let id = catalog_text(row.resolved_model.or(row.value))?;
+fn read_catalog_row(row: ModelRow, speed_available: bool) -> Option<(ProviderModel, bool)> {
+    let value = catalog_text(row.value)?;
+    let from_pointer = value.as_str() == CLAUDE_DEFAULT_MODEL_POINTER;
+    let id = match row.resolved_model {
+        Some(id) => catalog_text(id.0)?,
+        None => value,
+    };
+    let fast = match row.supports_fast_mode {
+        Some(flag) => flag.0?,
+        None => false,
+    };
     let name = catalog_text(row.display_name)?;
     let (effort_levels, effort_levels_incomplete) =
         row.effort.into_levels(|level| CatalogText::new(level).ok());
@@ -246,7 +238,7 @@ fn read_catalog_row(row: CatalogRow, speed_available: bool) -> Option<(ProviderM
         effort_levels_incomplete,
         effort_toggle: None,
         output_speed_levels: DESCRIPTOR
-            .static_output_speed_levels(speed_available && row.supports_fast_mode == Some(true))
+            .static_output_speed_levels(speed_available && fast)
             .map(|levels| {
                 levels
                     .into_iter()
