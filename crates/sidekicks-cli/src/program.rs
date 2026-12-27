@@ -33,6 +33,7 @@ use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::mcp::{McpArgs, run_mcp_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::commands::provider_account::{ProviderCommand, run_provider_command};
+use crate::commands::relay::{RelayArgs, run_relay_command};
 use crate::commands::session::{SessionArgs, run_session_command};
 use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
 use crate::connected_command::run_on_host;
@@ -80,6 +81,8 @@ enum Command {
     /// Manage provider accounts and usage.
     #[command(subcommand)]
     Provider(ProviderCommand),
+    /// Recover this computer's connection to the relay.
+    Relay(RelayArgs),
     /// List, inspect and follow local sessions, create one or send a message.
     Session(SessionArgs),
     /// Manage saved workflows and their runs.
@@ -113,6 +116,17 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
                 refusal.kind(),
                 "Check sidekicks provider account --help · Enter tokens and codes only at \
                  the hidden prompt or through standard input",
+            );
+            return report_parse_refusal(&safe, context);
+        }
+        Err(refusal)
+            if refusal.use_stderr()
+                && args.get(1).is_some_and(|arg| arg == "relay")
+                && args.iter().any(|arg| arg == "repin") =>
+        {
+            let safe = Cli::command().error(
+                refusal.kind(),
+                "Run sidekicks relay repin --force and paste the new hash when asked",
             );
             return report_parse_refusal(&safe, context);
         }
@@ -293,6 +307,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
             | Command::Mcp(_)
             | Command::Open(_)
             | Command::Provider(_)
+            | Command::Relay(_)
             | Command::Session(_)
             | Command::Workflow(_) => {}
         }
@@ -306,6 +321,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Mcp(args) => run_mcp_command(&args, guest, context),
         Command::Open(args) => open(&args, guest),
         Command::Provider(command) => run_provider_command(&command, guest, context),
+        Command::Relay(args) => run_relay_command(&args, guest, context),
         Command::Session(args) => run_session_command(&args, guest, context),
         Command::Workflow(args) => run_workflow_command(&args, guest, context),
     }

@@ -1,6 +1,6 @@
 //! One sign-in may finish in the browser or with a pasted code. The service owns both paths.
 
-use std::io::{BufRead as _, Read as _, Write};
+use std::io::Write;
 use std::pin::pin;
 
 use anyhow::Context as _;
@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use super::next_state;
 use super::show::signed_in_as;
 use crate::exit_codes::CommandFailure;
-use crate::input::read_stdin;
+use crate::input::read_line;
 
 /// Returns the signed-in name or no line after cancellation elsewhere. A Ctrl-C or terminal error
 /// cancels only the attempt this command started.
@@ -212,11 +212,8 @@ async fn prompt(
 async fn read_field<const MAX: usize>(
     field: &'static str,
 ) -> anyhow::Result<Option<FreeFormText<MAX>>> {
-    let line = read_stdin(|input| {
-        // Allow four UTF-8 bytes per code point and a CRLF. An overlong answer ends the command.
-        input.take((MAX * 4 + 2) as u64).lines().next().transpose()
-    })
-    .await?;
+    // Allow four UTF-8 bytes per code point.
+    let line = read_line((MAX * 4) as u64).await?;
     Ok(line
         .map(FreeFormText::new)
         .transpose()

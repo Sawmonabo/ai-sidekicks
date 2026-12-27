@@ -24,6 +24,7 @@ mod input;
 pub(crate) mod mcp;
 pub(crate) mod open;
 pub(crate) mod provider_account;
+pub(crate) mod relay;
 pub(crate) mod session;
 pub(crate) mod workflow;
 
