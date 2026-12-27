@@ -195,7 +195,7 @@ pub(super) fn register(
     let issuing = Arc::clone(ports);
     registry.register::<PreviewPortTicketIssue, _>(move |request, context| {
         let ports = Arc::clone(&issuing);
-        async move { ports.issue_ticket(request.port, &context.origin) }.boxed()
+        async move { ports.issue_ticket(request, &context.origin) }.boxed()
     })?;
     let opening = Arc::clone(ports);
     registry.register_subscription::<PreviewPortTunnelOpen, _>(

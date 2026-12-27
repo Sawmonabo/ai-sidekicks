@@ -16,7 +16,7 @@ use crate::wire::True;
 use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{Port, SafeInt};
-use crate::wire::text::NonEmptyText;
+use crate::wire::text::{NonEmptyText, pattern_text};
 
 /// Bytes to read at once on either socket. The tunnel window spans multiple reads.
 pub const PORT_TUNNEL_CHUNK: usize = 16 * 1024;
@@ -38,6 +38,14 @@ pub struct PreviewPortRefusalDetails {
 pub struct PreviewSharedPort {
     /// The port.
     pub port: Port,
+    /// Bound localhost port on a receiving desktop. Only the local service adds this.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Port")]
+    pub local_port: Option<Port>,
     /// The framework discovery named.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<NonEmptyText>")]
@@ -59,7 +67,7 @@ pub struct PreviewPortShareListFrame {
     pub ports: Vec<PreviewSharedPort>,
 }
 
-/// Names one port: share it, stop sharing it, or issue the web address's ticket for it.
+/// Names one port to share, stop sharing or forward.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
 )]
@@ -94,6 +102,28 @@ pub struct PreviewPortShareRemoveResponse {
     pub port: Port,
     /// Always `true`.
     pub removed: True,
+}
+
+pattern_text! {
+    /// The serialized path, query and fragment. Only the machine supplies the origin.
+    pub struct PreviewPortPath("^/[!-~]*$", max = super::page::PREVIEW_ADDRESS_MAX_LEN) redacted;
+}
+
+/// Open the shared port at its root, or retain a link into the same development server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTicketIssueRequest {
+    /// The shared port.
+    pub port: Port,
+    /// Kept on the machine until redemption, never embedded in the ticket.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PreviewPortPath")]
+    pub path: Option<PreviewPortPath>,
 }
 
 /// The shared port's own web address for a browser tab, carrying a one-time ticket good for 60
@@ -263,7 +293,7 @@ methods! {
         /// Issues a shared port's web address with its ticket.
         PreviewPortTicketIssue = mutation "preview.portTicket.issue" {
             mutating: true,
-            params: PreviewPortRequest,
+            params: PreviewPortTicketIssueRequest,
             result: PreviewPortTicketIssueResponse,
             refusals: [
                 AuthCallerRefused, PreviewPortNotShared, PreviewPortUnreachable,
@@ -274,6 +304,10 @@ methods! {
 }
 
 ts_constants! {
+    /// The machine consumes a one-use web ticket at this path prefix.
+    pub const PREVIEW_PORT_TICKET_PATH: &str = "/.well-known/sidekicks-port/";
+    /// Random bytes encoded as lower-case hex in a port ticket.
+    pub const PREVIEW_PORT_TICKET_BYTES: usize = 32;
     /// Maximum unacknowledged bytes in each direction on a port connection.
     pub const PORT_TUNNEL_WINDOW: usize = 256 * 1024;
     /// Time after a transport loss to resume a tunnel on another connection.
@@ -309,6 +343,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewPortTunnelFrame>(),
         Definition::read::<PreviewPortTunnelWriteRequest>(),
         Definition::read::<PreviewPortTunnelWriteResponse>(),
+        Definition::read::<PreviewPortPath>(),
+        Definition::read::<PreviewPortTicketIssueRequest>(),
         Definition::read::<PreviewPortTicketIssueResponse>().checked(),
     ],
     constants: TS_CONSTANTS,

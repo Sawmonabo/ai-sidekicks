@@ -50,6 +50,8 @@ export class RelayError extends ChannelError {
 /** Remains live through direct-path use. Closing this socket ends only this pipe. */
 export interface RelaySocket extends MessagePipe {
   readonly stunAddress: string;
+  /** An offered zone still needs to match the enrolled machine and issuer. */
+  readonly webPortZone: string | undefined;
   readonly closed: Promise<RelayError>;
   /** Called once per wake or network change, including while all data uses another pipe. */
   probe(): void;
@@ -72,7 +74,13 @@ export async function openRelay(
   );
   if (!(requestedAt >= 0 && requestedAt <= now && now < deadline)) throw new RelayError("lost");
   const socket = upgrade(issuer, answer);
-  return new Connection(socket, signal, deadline, answer.stunAddress).opening;
+  return new Connection(
+    socket,
+    signal,
+    deadline,
+    answer.stunAddress,
+    answer.forwardingObject === undefined ? answer.webPortZone : undefined,
+  ).opening;
 }
 
 function upgrade(issuer: SiteOrigin, answer: RelayNegotiationResponse): WebSocket {
@@ -131,11 +139,19 @@ class Connection implements RelaySocket {
   #unanswered = 0;
   readonly #inbox = new Inbox();
   readonly stunAddress: string;
+  readonly webPortZone: string | undefined;
   #drain: PromiseWithResolvers<void> | undefined;
   #drainTimer: number | undefined;
 
-  constructor(socket: WebSocket, signal: AbortSignal, deadline: number, stunAddress: string) {
+  constructor(
+    socket: WebSocket,
+    signal: AbortSignal,
+    deadline: number,
+    stunAddress: string,
+    webPortZone: string | undefined,
+  ) {
     this.stunAddress = stunAddress;
+    this.webPortZone = webPortZone;
     this.#socket = socket;
     this.#signal = signal;
     signal.addEventListener("abort", this.#abort, { once: true });

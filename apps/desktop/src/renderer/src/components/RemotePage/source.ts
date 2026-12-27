@@ -13,7 +13,7 @@ export interface RemotePageSource {
   readonly restart: DaemonStartCall;
   watch(surface: PageSurface): () => void;
   type(): void;
-  external(address: string | undefined): (() => void) | undefined;
+  external(open: () => Promise<void>): () => void;
   capture(zoom: number): Promise<PreviewPicture | undefined>;
 }
 

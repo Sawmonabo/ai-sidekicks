@@ -1,4 +1,5 @@
 import { APP_LINK_SCHEME } from "@ai-sidekicks/contracts/app-link/target";
+import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 
 const LOCAL_HOST = /(?:localhost\.?|127(?:\.\d+){3}|\[::1?\]|0\.0\.0\.0)/iu;
 const LOCAL_HOST_NAME = new RegExp(`^${LOCAL_HOST.source}$`, "iu");
@@ -16,6 +17,19 @@ export const PRINTED_ADDRESS: RegExp = new RegExp(
 /** Output addresses on a local development server can open in the project's preview. */
 export function isLocalServer(address: URL): boolean {
   return LOCAL_HOST_NAME.test(address.hostname);
+}
+
+/** The share lookup always uses the machine's original port. Never transfer credentials
+ * from the machine's loopback to a different listener or browser origin. */
+export function localServerPort(address: URL): number | undefined {
+  if (
+    webAddressFault(address) !== null ||
+    !isLocalServer(address) ||
+    address.username ||
+    address.password
+  )
+    return undefined;
+  return address.port ? Number(address.port) : address.protocol === "https:" ? 443 : 80;
 }
 
 /** A loopback server can be written without its scheme in prose or a named link. */

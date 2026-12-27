@@ -4,6 +4,7 @@ import { useMemo } from "react";
 
 import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
 import { WebLinkProvider } from "#renderer/components/Markdown/WebLink.js";
+import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
@@ -55,6 +56,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
     connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
   const { bridge } = context;
   const navigation = useLinkNavigation(context);
+  const machine = useMachineName(bridge.remote ? bridge : undefined);
   const openLink = useOpenWebLink(bridge, context.frameStore, context.sessionStore);
   const readTranscriptPage = useMemo(() => transcriptPageReadThroughDaemon(bridge), [bridge]);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
@@ -64,7 +66,11 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       kind="transcript"
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
-      <WebLinkProvider open={openLink} navigation={navigation}>
+      <WebLinkProvider
+        open={openLink}
+        navigation={navigation}
+        machine={bridge.remote ? machine : undefined}
+      >
         <ConversationFiles session={context.sessionStore} frameStore={context.frameStore}>
           <WorkflowWindow value={context.frameStore}>
             <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
@@ -91,11 +97,16 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
 export function ChildTranscript(props: ChildConversationProps): React.JSX.Element {
   const { frameStore, bridge } = props.context;
   const navigation = useLinkNavigation(props.context);
+  const machine = useMachineName(bridge.remote ? bridge : undefined);
   const openLink = useOpenWebLink(bridge, frameStore, props.sessionStore);
   const { connection } = useMainProcessState(frameStore);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
-    <WebLinkProvider open={openLink} navigation={navigation}>
+    <WebLinkProvider
+      open={openLink}
+      navigation={navigation}
+      machine={bridge.remote ? machine : undefined}
+    >
       <ConversationFiles session={props.context.sessionStore} frameStore={frameStore}>
         <ChatArtifacts value={undefined}>
           <WorkflowWindow value={frameStore}>

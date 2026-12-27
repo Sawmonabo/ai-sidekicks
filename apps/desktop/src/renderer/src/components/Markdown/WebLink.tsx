@@ -5,6 +5,7 @@ import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import {
   PRINTED_ADDRESS,
+  isLocalServer,
   printedLinkText,
   webDestination,
 } from "#renderer/lib/text/printed-address.js";
@@ -21,6 +22,7 @@ import "./WebLink.css";
 interface LinkActions {
   readonly open: (address: URL, inPreview?: boolean) => Promise<Refusal | undefined>;
   readonly navigation: RouteNavigation;
+  readonly machine?: string | undefined;
 }
 
 const LinkContext = createContext<LinkActions | undefined>(undefined);
@@ -29,9 +31,10 @@ const LinkContext = createContext<LinkActions | undefined>(undefined);
 export function WebLinkProvider({
   open,
   navigation,
+  machine,
   children,
 }: React.PropsWithChildren<LinkActions>): React.JSX.Element {
-  const actions = useMemo(() => ({ open, navigation }), [open, navigation]);
+  const actions = useMemo(() => ({ open, navigation, machine }), [open, navigation, machine]);
   return <LinkContext value={actions}>{children}</LinkContext>;
 }
 
@@ -97,6 +100,12 @@ export function WebLink(props: {
           {props.children}
         </button>
       </HoverLabel>
+      {links.machine && isLocalServer(address) && (
+        <span data-copy-excluded="">
+          {" "}
+          · Runs on <bdi>{links.machine}</bdi>
+        </span>
+      )}
       {refusal && (
         <span data-copy-excluded="">
           <InlineRefusal {...refusal} />

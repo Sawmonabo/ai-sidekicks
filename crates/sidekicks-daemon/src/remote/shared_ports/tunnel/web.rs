@@ -15,7 +15,10 @@ use rustls::ServerConfig;
 use rustls::sign::SingleCertAndKey;
 use secrecy::ExposeSecret as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::preview::port::{PORT_TUNNEL_WINDOW, PreviewPortTicketIssueResponse};
+use sidekicks_contracts::preview::port::{
+    PORT_TUNNEL_WINDOW, PREVIEW_PORT_TICKET_PATH, PreviewPortTicketIssueRequest,
+    PreviewPortTicketIssueResponse,
+};
 use sidekicks_contracts::relay::negotiation::RELAY_UPGRADE_SECONDS;
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::integer::Port;
@@ -34,13 +37,12 @@ mod tickets;
 pub(super) use tickets::Tickets;
 
 const OPEN_WAIT: Duration = Duration::from_secs(RELAY_UPGRADE_SECONDS);
-const TICKET_PATH: &str = "/.well-known/sidekicks-port/";
 const COOKIE: &str = "__Host-sidekicks-port";
 
 impl SharedPorts {
     pub(super) fn issue_ticket(
         &self,
-        port: Port,
+        request: PreviewPortTicketIssueRequest,
         origin: &CallOrigin,
     ) -> Result<PreviewPortTicketIssueResponse, HandlerError> {
         if !matches!(origin, CallOrigin::ForwardedDevice { .. }) {
@@ -50,6 +52,7 @@ impl SharedPorts {
             )
             .into());
         }
+        let PreviewPortTicketIssueRequest { port, path } = request;
         let registration = lock(&self.tunnels.active).upgrade().ok_or_else(closed)?;
         let _hold = registration.grant.hold().ok_or_else(closed)?;
         let authority = registration.authority(origin)?;
@@ -62,9 +65,11 @@ impl SharedPorts {
         })?;
         let number = NonZeroU16::new(port.get()).expect("a port is nonzero");
         let host = certificate.zone.port_host(number);
-        let token = registration.tickets.issue(&shared, &host, authority)?;
+        let token = registration
+            .tickets
+            .issue(&shared, &host, authority, path)?;
         let address = HttpsAddress::new(&format!(
-            "https://{host}{TICKET_PATH}{}",
+            "https://{host}{PREVIEW_PORT_TICKET_PATH}{}",
             token.expose_secret()
         ))
         .expect("a validated zone and hex ticket form an HTTPS address");
@@ -199,14 +204,23 @@ impl Registration {
         host: &str,
         request: &mut Request<Incoming>,
     ) -> Option<Access<'a>> {
-        if let Some(ticket) = request.uri().path().strip_prefix(TICKET_PATH) {
+        if let Some(ticket) = request.uri().path().strip_prefix(PREVIEW_PORT_TICKET_PATH) {
             if request.method() != Method::GET || request.uri().query().is_some() {
                 return None;
             }
-            let token = self.tickets.redeem(shared, host, ticket)?;
+            let (token, path) = self.tickets.redeem(shared, host, ticket)?;
             let mut response = empty(StatusCode::SEE_OTHER);
             let headers = response.headers_mut();
-            headers.insert(header::LOCATION, header::HeaderValue::from_static("/"));
+            // Always prefix the verified origin, even for a path beginning with two slashes.
+            let origin = url::Url::parse(&format!("https://{host}")).ok()?;
+            let path = path.as_ref().map_or("/", |path| path.as_str());
+            let address = url::Url::parse(&format!("https://{host}{path}")).ok()?;
+            if origin.origin() != address.origin() {
+                return None;
+            }
+            let mut destination = header::HeaderValue::from_str(address.as_str()).ok()?;
+            destination.set_sensitive(true);
+            headers.insert(header::LOCATION, destination);
             headers.insert(
                 header::REFERRER_POLICY,
                 header::HeaderValue::from_static("no-referrer"),

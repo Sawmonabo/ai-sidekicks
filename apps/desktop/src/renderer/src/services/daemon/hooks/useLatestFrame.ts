@@ -1,10 +1,6 @@
 import { useEffect, useState } from "react";
 
-import type {
-  PORT_SHARE_STREAM,
-  WORKTREE_COPY_STREAM,
-  WORKTREE_SETUP_STREAM,
-} from "#shared/daemon/streams.js";
+import type { WORKTREE_COPY_STREAM, WORKTREE_SETUP_STREAM } from "#shared/daemon/streams.js";
 import type { DaemonWirePayload, DaemonWireRequest } from "#shared/preload-api.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 
@@ -15,10 +11,7 @@ import type { DaemonReply } from "../reply.js";
 
 /** Follow a stream whose newest frame replaces the whole reading, for one stable request. */
 export function useLatestFrame<
-  Stream extends
-    | typeof PORT_SHARE_STREAM
-    | typeof WORKTREE_COPY_STREAM
-    | typeof WORKTREE_SETUP_STREAM,
+  Stream extends typeof WORKTREE_COPY_STREAM | typeof WORKTREE_SETUP_STREAM,
 >(
   bridge: PlatformBridge,
   stream: Stream,

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::framing::incoming::MAX_OPEN_LANES;
+use sidekicks_contracts::preview::port::{PREVIEW_PORT_TICKET_BYTES, PreviewPortPath};
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::subscriptions::subscription_limit_reached;
@@ -35,6 +36,7 @@ struct Access {
 
 struct Ticket {
     digest: blake3::Hash,
+    path: Option<PreviewPortPath>,
     issued: Instant,
     wall: SystemTime,
 }
@@ -62,6 +64,7 @@ impl Tickets {
         shared: &Arc<SharedPort>,
         host: &str,
         authority: Authority,
+        path: Option<PreviewPortPath>,
     ) -> Result<SecretString, HandlerError> {
         let token = random()?;
         let mut entries = lock(&self.by_device);
@@ -96,6 +99,7 @@ impl Tickets {
             return Err(super::closed());
         }
         access.pending.push(Ticket {
+            path,
             digest: blake3::hash(token.expose_secret().as_bytes()),
             issued: Instant::now(),
             wall: SystemTime::now(),
@@ -110,7 +114,7 @@ impl Tickets {
         shared: &Arc<SharedPort>,
         host: &str,
         token: &str,
-    ) -> Option<SecretString> {
+    ) -> Option<(SecretString, Option<PreviewPortPath>)> {
         let digest = blake3::hash(token.as_bytes());
         let mut entries = lock(&self.by_device);
         for access in entries
@@ -122,13 +126,14 @@ impl Tickets {
                 .iter()
                 .position(|ticket| bool::from(ticket.digest.as_bytes().ct_eq(digest.as_bytes())))
             {
-                if !access.pending.swap_remove(index).current() {
+                let ticket = access.pending.swap_remove(index);
+                if !ticket.current() {
                     return None;
                 }
                 if access.cookie.is_none() {
                     access.cookie = Some(random().ok()?);
                 }
-                return access.cookie.clone();
+                return Some((access.cookie.clone()?, ticket.path));
             }
         }
         None
@@ -149,7 +154,7 @@ impl Tickets {
 }
 
 fn random() -> Result<SecretString, HandlerError> {
-    let mut bytes = [0; 32];
+    let mut bytes = [0; PREVIEW_PORT_TICKET_BYTES];
     getrandom::fill(&mut bytes).map_err(|error| HandlerError::Internal(Box::new(error)))?;
     Ok(base16ct::lower::encode_string(&bytes).into())
 }

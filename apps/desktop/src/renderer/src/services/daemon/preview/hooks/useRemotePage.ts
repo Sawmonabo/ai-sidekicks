@@ -1,5 +1,4 @@
 import { useMemo } from "react";
-import { isLocalServer } from "#renderer/lib/text/printed-address.js";
 import {
   PREVIEW_SCREENCAST_MAX_EDGE,
   type PreviewPageId,
@@ -32,14 +31,11 @@ export function useRemotePage(
         if (!remote.view.aborted && bridge.transportReconnect.reachability !== "reachable")
           await bridge.daemon.requestStart();
       },
-      external(address: string | undefined) {
-        const url = address ? URL.parse(address) : null;
-        if (!url || !(url.protocol === "https:" || url.protocol === "http:") || isLocalServer(url))
-          return undefined;
+      external(open: () => Promise<void>) {
         return () => {
           if (!shown || remote.view.aborted) return;
           const owner = shown;
-          void bridge.native.openExternal(url.href).catch(() => {
+          void open().catch(() => {
             if (owner.surface === shown?.surface)
               owner.surface.report("Couldn’t open the address in the default browser.");
           });

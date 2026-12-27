@@ -1,5 +1,6 @@
 import type {
   ATTENTION_STREAM,
+  PORT_SHARE_STREAM,
   PROJECT_LIST_STREAM,
   SESSION_LIST_STREAM,
 } from "#shared/daemon/streams.js";
@@ -34,7 +35,11 @@ export class BridgeFeeds<Feed, Bridge extends object = PlatformBridge> {
 /** A list can stay visible during reconnect. Only its current stream can authorize an action. */
 export function currentListFeed<Frame>(
   bridge: Pick<PlatformBridge, "daemon" | "transportReconnect">,
-  subject: typeof PROJECT_LIST_STREAM | typeof SESSION_LIST_STREAM | typeof ATTENTION_STREAM,
+  subject:
+    | typeof PROJECT_LIST_STREAM
+    | typeof SESSION_LIST_STREAM
+    | typeof ATTENTION_STREAM
+    | typeof PORT_SHARE_STREAM,
   readers: { reread(feed: ListFeed<Frame>): void },
   received: (payload: unknown, isCurrent: () => boolean) => Frame,
   lost: (refusal: Refusal, retryStanding: RetryStanding) => Frame,

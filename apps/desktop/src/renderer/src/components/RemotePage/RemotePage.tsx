@@ -1,6 +1,8 @@
 import "./RemotePage.css";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useExternalAddress } from "./hooks/useExternalAddress.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -89,7 +91,11 @@ export function RemotePage({
   };
   const selection = menu?.selectionText;
   const link = menu?.linkUrl;
-  const openAddress = menu ? source.external(link ?? navigation?.address) : undefined;
+  const openAddress = useExternalAddress(
+    usePlatformBridge(),
+    source,
+    menu ? (link ?? navigation?.address) : undefined,
+  );
   return (
     <div className="meridian-remote-page" inert={blocked}>
       <canvas

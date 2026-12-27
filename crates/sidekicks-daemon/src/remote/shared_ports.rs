@@ -283,6 +283,7 @@ impl SharedPortList {
                 let listener = self.listening.get(&shared.port);
                 PreviewSharedPort {
                     port: shared.port,
+                    local_port: None,
                     framework: listener.and_then(|listener| listener.framework.clone()),
                     listening: listener.is_some(),
                     added_at: shared.added_at.clone(),

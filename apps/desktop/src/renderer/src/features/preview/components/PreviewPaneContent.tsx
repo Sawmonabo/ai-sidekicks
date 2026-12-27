@@ -2,6 +2,7 @@ import "./PreviewPaneContent.css";
 
 import { useContext, useEffect, useCallback, useId, useRef } from "react";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import { useExternalAddress } from "#renderer/components/RemotePage/hooks/useExternalAddress.js";
 import { RemotePage } from "#renderer/components/RemotePage/RemotePage.js";
 import type { RemotePageSource } from "#renderer/components/RemotePage/source.js";
 
@@ -109,7 +110,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   // and the address field with nothing to follow.
   const reported = navigation.kind === "served" ? navigation.state : undefined;
   const reportedUrl = reported?.address;
-  const remoteOpen = props.remote?.external(reportedUrl);
+  const remoteOpen = useExternalAddress(bridge, props.remote, reportedUrl);
   const canOpen =
     reported &&
     !reported.released &&

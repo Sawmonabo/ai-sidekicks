@@ -11,7 +11,11 @@ use crate::relay::{HOSTNAME_MAX_LEN, Hostname};
 pub const CHALLENGE_PREFIX: &str = "_acme-challenge";
 
 /// The first 128 bits of the id digest, represented by 32 lower-case hex digits.
-const LABEL_BYTES: usize = 16;
+pub(crate) const LABEL_BYTES: usize = 16;
+
+/// Reserve both the machine label and the DNS-01 owner within one hostname.
+pub(crate) const RELAY_DOMAIN_MAX_LEN: usize =
+    HOSTNAME_MAX_LEN - (2 * LABEL_BYTES + CHALLENGE_PREFIX.len() + 2);
 
 /// The stable, single DNS label indexed by the relay when this machine opts in.
 pub fn machine_label(machine_id: &MachineId) -> String {
@@ -33,8 +37,7 @@ impl MachineZone {
     /// the DNS-01 challenge (longer than a five-digit port or a wildcard).
     pub fn relay_domain(host: &str) -> Option<&str> {
         let domain = host.strip_suffix('.').unwrap_or(host);
-        let max = HOSTNAME_MAX_LEN - (2 * LABEL_BYTES + CHALLENGE_PREFIX.len() + 2);
-        if domain.len() > max
+        if domain.len() > RELAY_DOMAIN_MAX_LEN
             || !domain.contains('.')
             || domain.bytes().any(|byte| byte.is_ascii_uppercase())
             || !matches!(url::Host::parse(domain), Ok(url::Host::Domain(_)))

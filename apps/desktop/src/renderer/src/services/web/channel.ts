@@ -1,11 +1,17 @@
 import { DEVICE_METHOD_DESCRIPTORS, type DeviceMethodTypes } from "@ai-sidekicks/contracts/device";
 import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import { remoteSettings, remoteEditors } from "../platform/remote.js";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import {
   PRESENCE_METHOD_DESCRIPTORS,
   type PresenceHeartbeatSendRequest,
 } from "@ai-sidekicks/contracts/presence";
+import {
+  PREVIEW_PORT_METHOD_DESCRIPTORS,
+  PREVIEW_PORT_TICKET_BYTES,
+  PREVIEW_PORT_TICKET_PATH,
+  validatePreviewPortTicketIssueResponse,
+  type PreviewPortTicketIssueRequest,
+} from "@ai-sidekicks/contracts/preview/port";
 import type { TerminalOutputSubscribeRequest } from "@ai-sidekicks/contracts/terminal";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import {
@@ -21,6 +27,8 @@ import {
 } from "#shared/daemon/status-topic.js";
 import { TERMINAL_OUTPUT_STREAM } from "#shared/daemon/streams.js";
 import type { DaemonWire, PreloadApi } from "#shared/preload-api.js";
+import { localServerPort } from "#renderer/lib/text/printed-address.js";
+import { remoteEditors, remoteSettings } from "../platform/remote.js";
 import { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { WebAccount } from "./account.js";
 import { MachineLink } from "./channel/link.js";
@@ -75,6 +83,54 @@ export class WebMachine {
       this.#link.call.bind(this.#link),
       (descriptor, deliver, onEnded) => this.#subscribe(descriptor, {}, deliver, onEnded),
     );
+  }
+
+  public get portZone(): string | undefined {
+    return this.#link.delegation?.zone;
+  }
+
+  /** Only open the checked ticket on this device's live, delegated port host. */
+  public async issuePortTicket(
+    port: PreviewPortTicketIssueRequest["port"],
+    signal: AbortSignal,
+    destination?: URL,
+  ): Promise<string> {
+    const current = this.#link.current;
+    const delegation = this.#link.delegation;
+    const unavailable = new Error("The web address for this port isn’t available.");
+    if (
+      !current ||
+      !delegation ||
+      !Number.isInteger(port) ||
+      (destination && localServerPort(destination) !== port)
+    )
+      throw unavailable;
+    signal.throwIfAborted();
+    const request: PreviewPortTicketIssueRequest = {
+      port,
+      ...(destination ? { path: destination.href.slice(destination.origin.length) } : {}),
+    };
+    const { value } = await current.call<unknown>(
+      PREVIEW_PORT_METHOD_DESCRIPTORS["preview.portTicket.issue"],
+      request,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (
+      current !== this.#link.current ||
+      this.#link.delegation !== delegation ||
+      !validatePreviewPortTicketIssueResponse(value)
+    )
+      throw unavailable;
+    const prefix = `https://${port}.${delegation.zone}${PREVIEW_PORT_TICKET_PATH}`;
+    const ticket = value.address.slice(prefix.length);
+    if (
+      !value.address.startsWith(prefix) ||
+      ticket.length !== PREVIEW_PORT_TICKET_BYTES * 2 ||
+      !/^[a-f0-9]+$/u.test(ticket)
+    )
+      throw unavailable;
+    return value.address;
   }
 
   public listEditors(): ReturnType<typeof remoteEditors> {

@@ -17,6 +17,10 @@ import {
   LINK_REOPEN_WINDOW_MS,
 } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import {
+  RELAY_DOMAIN_MAX_LEN,
+  RELAY_MACHINE_LABEL_BYTES,
+} from "@ai-sidekicks/contracts/relay/negotiation";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
 import {
   remoteCompatibility,
@@ -29,6 +33,7 @@ import { RealClock } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { ReopenBackoff } from "../../transport/reopen-backoff.js";
 import type { WebAccount } from "../account.js";
+import { digest, hex, utf8 } from "../encoding.js";
 import { Connection, LostCall } from "./connection.js";
 import { subscribeNetworkChange } from "./network.js";
 
@@ -44,6 +49,7 @@ export class MachineLink {
   #attempt: AbortController | undefined;
   #links: ChannelLinks | undefined;
   #current: Connection | undefined;
+  #delegation: { readonly zone: string } | undefined;
   #parked = false;
   #closed = false;
   #wake: (() => void) | undefined;
@@ -73,6 +79,18 @@ export class MachineLink {
 
   public get current(): Connection | undefined {
     return this.#current;
+  }
+
+  /** A fresh negotiation replaces even a delegation with the same DNS name. */
+  public get delegation(): { readonly zone: string } | undefined {
+    if (
+      !this.#current ||
+      !this.#links ||
+      !this.#account.current(this.#links) ||
+      this.#state.remote?.state !== "connected"
+    )
+      return undefined;
+    return this.#delegation;
   }
 
   public get connecting(): boolean {
@@ -262,7 +280,39 @@ export class MachineLink {
   async #dial(signal: AbortSignal): Promise<RelaySocket> {
     const requestedAt = performance.now();
     const answer = await this.#account.negotiate(this.#machineId, signal);
-    return openRelay(this.#account.issuer, answer, requestedAt, signal);
+    const socket = await openRelay(this.#account.issuer, answer, requestedAt, signal);
+    const zone = socket.webPortZone;
+    if (zone !== undefined) {
+      let live = true;
+      const delegation = { zone };
+      void socket.closed.then(() => {
+        live = false;
+        if (this.#delegation === delegation) this.#delegate(undefined);
+      });
+      // A failed optional address check cannot interrupt the ordinary relay.
+      void this.#verifiedZone(zone).then(
+        (valid) => {
+          if (valid && live && !signal.aborted) this.#delegate(delegation);
+        },
+        () => undefined,
+      );
+    }
+    return socket;
+  }
+
+  async #verifiedZone(zone: string): Promise<boolean> {
+    const domain = new URL(this.#account.issuer).hostname.replace(/\.$/u, "");
+    // URL canonicalizes IPv4 to dotted decimal. The negotiated DNS grammar excludes IPv6.
+    if (!domain.includes(".") || domain.length > RELAY_DOMAIN_MAX_LEN || /^[0-9.]+$/u.test(domain))
+      return false;
+    const label = hex((await digest(utf8(this.#machineId))).subarray(0, RELAY_MACHINE_LABEL_BYTES));
+    return zone === `${label}.${domain}`;
+  }
+
+  #delegate(delegation: { readonly zone: string } | undefined): void {
+    this.#delegation = delegation;
+    // The backup may change while a direct carrier keeps the channel connected.
+    if (this.#current && this.#state.remote?.state === "connected") this.#publish("connected");
   }
 
   /** The retained direct pipe still owns all work. Only the backup reconnects. */

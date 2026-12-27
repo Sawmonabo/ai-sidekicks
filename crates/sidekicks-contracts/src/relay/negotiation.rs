@@ -24,6 +24,10 @@ ts_constants! {
     pub const RELAY_UPGRADE_SECONDS: u64 = 10;
     /// Maximum wait for the relay to answer a network change probe.
     pub const RELAY_NETWORK_PONG_SECONDS: u64 = 5;
+    /// Bytes from the machine id's SHA-256 digest in its delegated DNS label.
+    RELAY_MACHINE_LABEL_BYTES = crate::machine::zone::LABEL_BYTES;
+    /// Longest relay domain which can delegate a machine zone.
+    RELAY_DOMAIN_MAX_LEN = crate::machine::zone::RELAY_DOMAIN_MAX_LEN;
     /// Text sent over an otherwise idle WebSocket.
     RELAY_PING = forwarding::PING;
     /// Text the forwarding service returns without waking the machine.
