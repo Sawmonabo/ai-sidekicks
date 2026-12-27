@@ -270,7 +270,6 @@ impl<'a> CodexRequests<'a> {
     ) -> Result<Self, CodexError> {
         let Some(Dispatch::Guarded {
             selection: Some(Selection::Pass { window, .. }),
-            on_queued,
             ..
         }) = &mut self.dispatch
         else {
@@ -280,8 +279,28 @@ impl<'a> CodexRequests<'a> {
             });
         };
         *window = Some(receipt);
-        *on_queued = Some(record);
-        Ok(self)
+        self.on_queued(record)
+    }
+
+    /// Record the first queue on the writer, before flushing. The callback runs
+    /// under the transport lock and must never enter routing. Reject a second
+    /// receipt instead of replacing a dispatch guard's existing callback.
+    pub(crate) fn on_queued(mut self, record: &'a (dyn Fn() + Sync)) -> Result<Self, CodexError> {
+        let dispatch = self.dispatch.get_or_insert(Dispatch::Guarded {
+            guards: &[],
+            selection: None,
+            on_queued: None,
+        });
+        if let Dispatch::Guarded { on_queued, .. } = dispatch
+            && on_queued.is_none()
+        {
+            *on_queued = Some(record);
+            return Ok(self);
+        }
+        Err(CodexError::Transport {
+            detail: "The Codex request already has a dispatch receipt.".to_owned(),
+            cause: None,
+        })
     }
 
     /// Wait for the reply once queued, as in [`CodexAppServerConnection::request`].

@@ -75,9 +75,13 @@ pub(super) async fn observe_codex_limits(
             .hold_credential_service(home, &folders)
             .await?;
         let selected = &held;
+        let account = &registered;
         selected
             .access(|service| async move {
-                let limits = legs.rate_limits.read_whole(&service, workspace).await;
+                let limits = legs
+                    .rate_limits
+                    .read_whole(&service, account, workspace)
+                    .await;
                 // A second account request must still use the selected home.
                 selected.verify().await?;
                 finish_limits_read(limits, &service).await

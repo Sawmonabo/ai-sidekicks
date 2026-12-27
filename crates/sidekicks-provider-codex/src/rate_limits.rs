@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -20,6 +20,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::run_host::{
     LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
@@ -275,17 +276,20 @@ struct FiledRateLimits {
 }
 
 // Identical numbers on a replacement credential are still a new reading.
+#[derive(Default)]
 struct FiledAccountLimits {
     credential: Weak<CatalogCredential>,
     windows: Vec<FiledWindow>,
     // A complete reply retires every older slot, including ones it omitted.
     boundary: u64,
-    whole: Option<WholeRead>,
+    // Only the observer owns this receipt. A timed-out read leaves no live login.
+    whole: Weak<OnceLock<WholeRead>>,
 }
 
 // The observer preserves the order of the returned windows through preparation.
-// Only the orders are needed while it checks the account before committing.
+// Its transient service and any other holder of this login may already have left.
 struct WholeRead {
+    credential: Arc<CatalogCredential>,
     sent: u64,
     orders: Vec<u64>,
 }
@@ -302,26 +306,27 @@ impl FiledRateLimits {
         account: ProviderAccountId,
         login: Weak<CatalogCredential>,
     ) -> &mut FiledAccountLimits {
-        let entry = self
-            .accounts
-            .entry(account)
-            .or_insert_with(|| FiledAccountLimits {
-                credential: login.clone(),
-                windows: Vec::new(),
-                boundary: 0,
-                whole: None,
-            });
+        let entry = self.accounts.entry(account).or_default();
         if !entry.credential.ptr_eq(&login) {
             entry.credential = login;
             entry.windows.clear();
             entry.boundary = 0;
-            entry.whole = None;
         }
         entry
     }
 }
 
 impl QuotaFiling for CodexRateLimitFiling {
+    fn track_read(&self, account: &ProviderAccountId) -> Arc<dyn Send + Sync> {
+        let receipt = Arc::new(OnceLock::new());
+        lock(&self.filed)
+            .accounts
+            .entry(account.clone())
+            .or_default()
+            .whole = Arc::downgrade(&receipt);
+        receipt
+    }
+
     fn prepare(
         &self,
         account: ProviderAccountId,
@@ -333,18 +338,17 @@ impl QuotaFiling for CodexRateLimitFiling {
             let mut accepted = Vec::new();
             let mut sent = None;
             if let Some(prior) = lock(&self.filed).accounts.get_mut(&account)
-                && let Some(whole) = prior.whole.take()
-                && prior
-                    .credential
-                    .upgrade()
-                    .is_some_and(|login| login.matches_generation(observed_generation))
+                && let Some(receipt) = prior.whole.upgrade()
+                && let Some(whole) = receipt.get()
+                && prior.credential.ptr_eq(&Arc::downgrade(&whole.credential))
+                && whole.credential.matches_generation(observed_generation)
             {
                 sent = Some(whole.sent);
                 accepted.extend(
                     windows
                         .iter()
                         .cloned()
-                        .zip(whole.orders)
+                        .zip(whole.orders.iter().copied())
                         .map(|(window, order)| FiledWindow { window, order }),
                 );
                 for pushed in prior.windows.iter().filter(|row| row.order > whole.sent) {
@@ -527,28 +531,37 @@ impl CodexRateLimitFiling {
     pub(crate) async fn read_whole(
         &self,
         service: &CodexService,
+        registered: &RegisteredAccount,
         workspace: Option<&str>,
     ) -> Result<CodexRateLimitRead, CodexError> {
+        let superseded = || CodexError::Transport {
+            detail: "The Codex usage reading was superseded.".to_owned(),
+            cause: None,
+        };
         let connection = service.connection()?;
-        let account = service.provider_account_id();
+        let account = &registered.account_id;
+        if service.provider_account_id().as_ref() != Some(account) {
+            return Err(superseded());
+        }
+        let receipt = lock(&self.filed)
+            .accounts
+            .get(account)
+            .and_then(|prior| prior.whole.upgrade());
         let (ticket, mut read) =
             Self::request(service, (&connection).into(), workspace, false).await?;
         if read.windows.is_empty() {
             return Ok(read);
         }
         let reading = service.rate_limit_reading();
-        if reading.provider_account_id != account
+        if reading.provider_account_id.as_ref() != Some(account)
             || reading.applied != Some(ticket)
             || service.uses_handed_login()
-                && !account
+                && !reading
+                    .credential
                     .as_ref()
-                    .zip(reading.credential.as_ref())
-                    .is_some_and(|(id, login)| login.owns_reading(service, id))
+                    .is_some_and(|login| login.owns_reading(service, account))
         {
-            return Err(CodexError::Transport {
-                detail: "The Codex usage reading was superseded.".to_owned(),
-                cause: None,
-            });
+            return Err(superseded());
         }
         let (windows, orders) = compose_codex_quota_windows(&reading.observation)
             .map(|(window, secondary)| {
@@ -557,15 +570,31 @@ impl CodexRateLimitFiling {
             })
             .unzip();
         read.windows = windows;
-        if let (Some(account), Some(credential)) = (account, reading.credential) {
+        if let Some(receipt) = receipt {
             let _hold = self.filings.acquire(account.clone()).await;
-            let whole = WholeRead {
-                sent: ticket,
-                orders,
-            };
-            lock(&self.filed)
-                .for_login(account, Arc::downgrade(&credential))
-                .whole = Some(whole);
+            let credential = reading.credential.ok_or_else(superseded)?;
+            if !credential.available(service, account)
+                || !credential.matches_generation(registered.credential_generation)
+            {
+                return Err(superseded());
+            }
+            let mut filed = lock(&self.filed);
+            if !filed
+                .accounts
+                .get(account)
+                .is_some_and(|prior| prior.whole.ptr_eq(&Arc::downgrade(&receipt)))
+            {
+                return Err(superseded());
+            }
+            let login = Arc::downgrade(&credential);
+            receipt
+                .set(WholeRead {
+                    credential,
+                    sent: ticket,
+                    orders,
+                })
+                .map_err(|_| superseded())?;
+            filed.for_login(account.clone(), login);
         }
         Ok(read)
     }
@@ -576,10 +605,15 @@ impl CodexRateLimitFiling {
         workspace: Option<&str>,
         params: GetAccountRateLimitsParams,
     ) -> Result<(u64, Box<serde_json::value::RawValue>), CodexError> {
-        let (ticket, hook) = service.rate_limit_read_hook(workspace.map(str::to_owned));
+        let (order, hook) = service.rate_limit_read_hook(workspace.map(str::to_owned));
         let reply = requests
+            .on_queued(&|| order.queued())?
             .request_ordered(ACCOUNT_RATE_LIMITS_READ_METHOD, &params, hook)
             .await?;
+        let ticket = order.ticket().ok_or_else(|| CodexError::Transport {
+            detail: "The Codex usage reply has no matching dispatch.".to_owned(),
+            cause: None,
+        })?;
         Ok((ticket, reply))
     }
 

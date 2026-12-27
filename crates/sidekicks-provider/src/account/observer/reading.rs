@@ -287,10 +287,18 @@ impl ObserverShared {
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
         }
+        let quota_read = legs
+            .quota_filing()
+            .map(|filing| filing.track_read(&account.account_id));
         let reading = AccountReading {
             observation: self.observe(&account, &*legs, folders).await,
             read_at: ladder::wire_instant(self.wall_clock.now()),
         };
+        // Even a failed read can spend time updating health. Release the
+        // provider's original login immediately when there is nothing to file.
+        if !matches!(&reading.observation, Some(ProviderObservation::Figures(_))) {
+            drop(quota_read);
+        }
         self.store(&account, &reading, writer).await?;
         Ok(ControlFlow::Continue(reading))
     }

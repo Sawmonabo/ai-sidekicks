@@ -4,11 +4,11 @@
 //! Complete reads keep Codex's own client's order: each is numbered as it is sent, its answer
 //! dropped where a read sent after it was applied first; the pushes that arrive while it is out
 //! are laid back over its answer, field by field per limit; and a hard-stop push or a switch drops
-//! every read still out, since each left before it.
+//! every read already sent. A switch also invalidates reads still waiting for the writer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -20,8 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::rate_limits::next_quota_order;
 use crate::service::command::catalog::CatalogCredential;
+use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
-use crate::service::supervisor::start::{LOADED_THREADS_PAGE_BOUND, LOADED_THREADS_PAGE_LIMIT};
+use crate::service::supervisor::start::{
+    LOADED_THREADS_PAGE_BOUND, LOADED_THREADS_PAGE_LIMIT, read_codex_loaded_threads,
+};
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
     CodexRateLimitObservation, CodexUsageAtReceipt, is_codex_hard_stop,
@@ -37,6 +40,9 @@ pub(super) struct QuotaThreads {
     // A retained process can have conversations we have not seen on this dial.
     unknown: bool,
     revision: u64,
+    // Coalesce close notifications while one listing is already on this dial.
+    checking_dial: Option<u64>,
+    check_requested: Option<u64>,
 }
 
 impl QuotaThreads {
@@ -74,6 +80,7 @@ impl QuotaThreads {
         if self.revision != revision {
             return;
         }
+        self.check_requested = None;
         let prior = mem::take(&mut self.loaded);
         let unknown = mem::take(&mut self.unknown);
         self.revision += 1;
@@ -90,6 +97,29 @@ impl QuotaThreads {
     }
 }
 
+/// The writer stamps a read at the first queue, without entering service routing.
+/// The reader sees the stamp and its publication together, even on another worker.
+#[derive(Default)]
+pub(crate) struct ReadOrder(Mutex<Option<u64>>);
+
+impl ReadOrder {
+    /// Called exactly once by the transport while the writer owns the request.
+    pub(crate) fn queued(&self) {
+        let mut sent = lock(&self.0);
+        *sent = Some(next_quota_order());
+    }
+
+    /// A read waiting for the writer cannot yet supersede or overlay a push.
+    pub(crate) fn ticket(&self) -> Option<u64> {
+        *lock(&self.0)
+    }
+}
+
+struct PendingRead {
+    order: Weak<ReadOrder>,
+    pushed: CodexRateLimitObservation,
+}
+
 /// One account's readings across reconnects, until the next account or credential takes over.
 #[derive(Default)]
 pub(super) struct CodexRateLimitReadings {
@@ -104,9 +134,8 @@ pub(super) struct CodexRateLimitReadings {
     taken: u64,
     // Raised at each change, on the reader, so its order is the frames' order.
     arrival: u64,
-    // Each complete read still out, by the number it was sent under, with the pushes merged since
-    // it was sent. One unanswered goes once a later read is applied.
-    reads_out: BTreeMap<u64, CodexRateLimitObservation>,
+    // Registration binds the payer before waiting. Only the writer determines send order.
+    reads_out: Vec<PendingRead>,
     // Only a surviving opted-in reply can authorize an automatic model change.
     applied: Option<u64>,
     // One receiver for all attached leads. Increment for a new payer or a usage failure.
@@ -168,9 +197,8 @@ impl CodexRateLimitReadings {
         workspace
     }
 
-    /// Merges a pushed `account/rateLimits/updated` into the readings, and into what each read
-    /// still out lays over its answer, or drops every such read where it is a hard stop; answers
-    /// whether any slots should be compared with the shared account record.
+    /// Lay a push over each earlier queued read, or drop those reads on a hard stop.
+    /// Return whether any slots should be compared with the shared account record.
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
         let arrival = next_quota_order();
         if self.threads.ambiguous() {
@@ -191,14 +219,23 @@ impl CodexRateLimitReadings {
             return false;
         }
         let frame = observe_codex_rate_limit_update(CodexRateLimitObservation::default(), update);
-        if is_codex_hard_stop(update) {
+        let stopped = is_codex_hard_stop(update);
+        if stopped {
             self.applied = None;
-            self.reads_out.clear();
-        } else {
-            for pushed in self.reads_out.values_mut() {
-                *pushed = observe_codex_rate_limit_update(mem::take(pushed), update);
-            }
         }
+        self.reads_out.retain_mut(|read| {
+            let Some(order) = read.order.upgrade() else {
+                return false;
+            };
+            if order.ticket().is_none_or(|sent| sent > arrival) {
+                return true;
+            }
+            if stopped {
+                return false;
+            }
+            read.pushed = observe_codex_rate_limit_update(mem::take(&mut read.pushed), update);
+            true
+        });
         let merged = observe_codex_rate_limit_update(self.observation.clone(), update);
         if merged != self.observation {
             self.observation = merged;
@@ -214,28 +251,39 @@ impl CodexRateLimitReadings {
         supplied
     }
 
-    // Numbers a complete read as it is sent and keeps it out.
-    fn send_read(&mut self) -> u64 {
-        let sent = next_quota_order();
-        self.reads_out
-            .insert(sent, CodexRateLimitObservation::default());
-        sent
+    // A withdrawn transport slot drops the hook. Never take routing on that drop.
+    fn reserve_read(&mut self) -> Arc<ReadOrder> {
+        let order = Arc::new(ReadOrder::default());
+        self.reads_out.retain(|read| read.order.strong_count() != 0);
+        self.reads_out.push(PendingRead {
+            order: Arc::downgrade(&order),
+            pushed: CodexRateLimitObservation::default(),
+        });
+        order
     }
 
-    // Takes read `sent`'s answer, `None` where Codex answered with an error: the read's set with
-    // every push since it was sent laid over it replaces the readings, and every read sent before
-    // it is dropped; a read dropped already, by a hard stop or a later read applied first, changes
-    // nothing.
-    fn answer_read(&mut self, sent: u64, reply: Option<&Value>) {
-        let Some(pushed) = self.reads_out.remove(&sent) else {
+    // Only a successful answer still outstanding can supersede earlier queued reads.
+    fn answer_read(&mut self, order: &Arc<ReadOrder>, reply: Option<&Value>) {
+        let id = Arc::downgrade(order);
+        let Some(index) = self
+            .reads_out
+            .iter()
+            .position(|read| read.order.ptr_eq(&id))
+        else {
             return;
         };
-        let Some(reply) = reply else {
+        let read = self.reads_out.swap_remove(index);
+        let (Some(reply), Some(sent)) = (reply, order.ticket()) else {
             return;
         };
-        self.reads_out = self.reads_out.split_off(&sent);
+        self.reads_out.retain(|other| {
+            other
+                .order
+                .upgrade()
+                .is_some_and(|order| order.ticket().is_none_or(|other_sent| other_sent > sent))
+        });
         let mut observation = observe_codex_rate_limit_read(reply);
-        observation.lay_pushes_over(&pushed);
+        observation.lay_pushes_over(&read.pushed);
         // Pending pushes older than the answer's request have been superseded.
         self.pushed.retain(|_, received| *received > sent);
         self.applied = Some(sent);
@@ -299,6 +347,67 @@ impl CodexRateLimitReadings {
 }
 
 impl CodexService {
+    /// A thread may close before or after a payer change, or while disconnected.
+    /// Only a current list proves its cached allowance can no longer be replayed.
+    pub(super) fn check_quota_threads(self: &Arc<Self>, dial: u64, closed: Option<&str>) {
+        if self.kind() != CodexServiceKind::Account {
+            return;
+        }
+        let Ok(connection) = self.connection() else {
+            return;
+        };
+        let mut routing = self.lock_routing();
+        let threads = &mut routing.rate_limits.threads;
+        if !self.is_routed_dial(dial)
+            || !self.has_primary(&connection)
+            || !threads.unknown
+                && closed.map_or_else(
+                    || threads.loaded.is_empty(),
+                    |id| !threads.loaded.contains_key(id),
+                )
+        {
+            return;
+        }
+        threads.revision += 1;
+        let mut requested = threads.revision;
+        threads.check_requested = Some(requested);
+        if threads.checking_dial.replace(dial) == Some(dial) {
+            return;
+        }
+        drop(routing);
+        let service = Arc::clone(self);
+        self.dependencies.tasks.spawn(async move {
+            let mut retried = false;
+            loop {
+                let result = read_codex_loaded_threads(&connection, Some(&service)).await;
+                if let Err(error) = &result {
+                    tracing::debug!(
+                        error = error as &(dyn std::error::Error + 'static),
+                        "Codex did not confirm which threads still hold cached usage"
+                    );
+                }
+                let mut routing = service.lock_routing();
+                let threads = &mut routing.rate_limits.threads;
+                if threads.checking_dial != Some(dial) {
+                    return;
+                }
+                if let Some(latest) = threads.check_requested
+                    && service.is_routed_dial(dial)
+                    && service.has_primary(&connection)
+                    && (latest != requested || result.is_ok() && !retried)
+                {
+                    // Another close deserves its own list. Retry a successful
+                    // but invalidated list only once for the same close.
+                    retried = latest == requested;
+                    requested = latest;
+                    continue;
+                }
+                threads.checking_dial = None;
+                return;
+            }
+        });
+    }
+
     /// The detached sign-in reserves this launch before the provider request. An old
     /// model request can still send a quota push on the primary connection afterwards.
     pub(crate) fn signing_in(&self, account: &ProviderAccountId) {
@@ -420,22 +529,21 @@ impl CodexService {
         Some(readings.snapshot(payer, supplied))
     }
 
-    /// Numbers a complete `account/rateLimits/read` about to be sent and answers the hook it is
-    /// sent with: at its answer's place among the service's frames the read's set, with every push
-    /// since it was sent laid over it, replaces the readings, unless a hard stop or a read sent
-    /// after it was taken first; a push after the answer is merged over it. An answer that cannot
-    /// be read changes nothing.
-    pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> (u64, CodexAnswerHook) {
-        let (sent, carried) = {
+    /// Bind the current payer and return the writer's receipt and ordered answer hook.
+    pub(crate) fn rate_limit_read_hook(
+        &self,
+        workspace: Option<String>,
+    ) -> (Arc<ReadOrder>, CodexAnswerHook) {
+        let (order, carried) = {
             let mut routing = self.lock_routing();
             let carried = routing
                 .rate_limits
                 .select_login(self, CatalogCredential::fixed(self));
-            (routing.rate_limits.send_read(), carried)
+            (routing.rate_limits.reserve_read(), carried)
         };
         let routing = Arc::clone(&self.routing);
         (
-            sent,
+            Arc::clone(&order),
             Box::new(move |answer: Option<&RawValue>| {
                 let reply =
                     answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
@@ -443,7 +551,7 @@ impl CodexService {
                     crate::rate_limits::matches_workspace(value, workspace.as_deref())
                         && crate::rate_limits::matches_workspace(value, carried.as_deref())
                 });
-                lock(&routing).rate_limits.answer_read(sent, reply);
+                lock(&routing).rate_limits.answer_read(&order, reply);
             }),
         )
     }
@@ -508,10 +616,11 @@ mod tests {
     fn a_read_sent_before_a_switch_and_answered_after_it_changes_nothing() {
         let mut readings = CodexRateLimitReadings::default();
 
-        let sent_before = readings.send_read();
+        let sent_before = readings.reserve_read();
+        sent_before.queued();
         readings.restart();
         let after_the_switch = (readings.observation.clone(), readings.arrival);
-        readings.answer_read(sent_before, Some(&whole_set(40)));
+        readings.answer_read(&sent_before, Some(&whole_set(40)));
 
         assert_eq!(
             (readings.observation.clone(), readings.arrival),

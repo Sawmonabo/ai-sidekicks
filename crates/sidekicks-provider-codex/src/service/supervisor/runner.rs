@@ -610,6 +610,11 @@ impl ServiceRunner {
             .earlier_record_file
             .as_ref()
             .is_some_and(|prior| prior.is_joining());
+        // A planned stop can leave the process running. Only adopting a
+        // newly started process proves all of its predecessor's caches are gone.
+        if started.process.is_some() && !retained {
+            service.lock_routing().rate_limits.threads = Default::default();
+        }
         if started.earlier_record_file.is_none() || retained {
             // A rejoined process has only its record. A transient child uses
             // pipes. Neither writes through a previous launch's log handle.
@@ -633,6 +638,9 @@ impl ServiceRunner {
             credential: started.credential,
         };
         self.process = started.process;
+        if retained {
+            service.check_quota_threads(launch, None);
+        }
         if (started.terminal.restart || started.telemetry_moved) && !service.is_retiring_terminal()
         {
             service.request_planned_restart();
@@ -660,6 +668,7 @@ impl ServiceRunner {
         live.connection = Some(connection);
         live.hook_commands = terminal.commands;
         drop(live);
+        service.check_quota_threads(dial, None);
         if terminal.restart && !service.is_retiring_terminal() {
             service.request_planned_restart();
         }

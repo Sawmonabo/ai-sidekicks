@@ -457,6 +457,9 @@ impl CodexService {
         // Codex sends every client each unload, so a conversation of the person's ending in their
         // terminal may leave a joined service free.
         if method == THREAD_CLOSED_METHOD {
+            if let Some(thread) = thread_id.as_deref() {
+                self.check_quota_threads(dial, Some(thread));
+            }
             self.last_conversation_closed();
         }
         if let FrameAudience::Sessions(sessions) = audience {

@@ -8,6 +8,7 @@
 //! nowhere.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use jiff::Timestamp;
@@ -27,6 +28,10 @@ use crate::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
 
 /// A provider that also files sparse pushes can order a complete account write with them.
 pub trait QuotaFiling: Send + Sync {
+    /// Keep the read's dispatch evidence until this home flight files or abandons it.
+    /// Dropping the handle releases only this read, including on timeout or cancellation.
+    fn track_read(&self, account: &ProviderAccountId) -> Arc<dyn Send + Sync>;
+
     /// Incorporate any pushes that arrived during this read. The returned receipt
     /// holds only the filing turn. Drop it on failure or call it after the write.
     fn prepare(
