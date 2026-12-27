@@ -1,10 +1,10 @@
-// The stock updater owns native verification and installation. A thrown
-// error or an asynchronous refusal leaves the running bundle in charge.
+// A thrown error or an asynchronous refusal leaves the running release in charge.
 import { randomUUID } from "node:crypto";
 import { app, autoUpdater } from "electron";
-import type { AppUpdater } from "electron-updater";
+import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 
-import type { MainOperatingSystem } from "../../operating-system/contract.js";
+import type { MainOperatingSystem, RelaunchInstaller } from "../../operating-system/contract.js";
+import { relaunchArguments } from "../app-link.js";
 import type { IdleRestart } from "../daemon/service/idle-restart.js";
 import type { DaemonLink } from "../daemon/link/status.js";
 import type { DaemonSupervisor } from "../daemon/supervisor.js";
@@ -27,26 +27,39 @@ export async function installRelease(
   desktop: DesktopInstall,
   system: MainOperatingSystem,
   record: UpdateRecord,
+  staged: UpdateDownloadedEvent,
 ): Promise<void> {
   const folder = app.getPath("userData");
   const recovery = system.installRecovery;
-  const install = { from: app.getVersion(), phase: "installing" } as const;
-  const copyId = recovery && randomUUID();
-  await saveRecord(folder, { ...record, install: { ...install, copyId } }, system);
+  const copyId = randomUUID();
+  const install = { from: app.getVersion(), phase: "installing", copyId } as const;
+  await saveRecord(folder, { ...record, install }, system);
   try {
-    if (recovery && copyId && !(await recovery.keepPreviousInstall(copyId))) {
-      await saveRecord(folder, { ...record, install }, system);
+    const { fingerprint, checkFiles, swap } = await recovery.keepPreviousInstall(copyId, staged);
+    await saveRecord(folder, { ...record, install: { ...install, fingerprint } }, system);
+    checkFiles?.();
+    if (!swap) {
+      await handOff(feed, desktop);
+      return;
     }
-    await handOff(feed, desktop);
+    swap(relaunchInstaller);
   } catch (failure) {
     try {
-      if (copyId) await recovery?.discardPreviousInstall(copyId);
+      await recovery.discardPreviousInstall(copyId);
     } finally {
       await saveRecord(folder, record, system);
     }
     throw failure;
   }
+  desktop.beforeQuit();
+  app.quit();
 }
+
+/** Native Electron reports scheduling failures even though the declaration returns void. */
+export const relaunchInstaller: RelaunchInstaller = (options) => {
+  const scheduled: unknown = app.relaunch({ args: relaunchArguments(), ...options });
+  if (scheduled === false) throw new Error("The app could not be launched.");
+};
 
 /** Wait for the OS handoff. On macOS this event precedes all window closes. */
 async function handOff(feed: AppUpdater, desktop: DesktopInstall): Promise<void> {

@@ -17,6 +17,7 @@ import type { MainOperatingSystem } from "./contract.js";
 export type PcMainOperatingSystem = Omit<
   MainOperatingSystem,
   | "platform"
+  | "installRecovery"
   | "daemon"
   | "flushesFolderAfterRename"
   | "clipboardHost"

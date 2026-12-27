@@ -9,7 +9,9 @@ import type {
   BaseWindowConstructorOptions,
   WebContents,
   MenuItemConstructorOptions,
+  RelaunchOptions,
 } from "electron";
+import type { UpdateDownloadedEvent } from "electron-updater";
 
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
@@ -80,12 +82,29 @@ export interface LoginAgent {
   onActive(refresh: () => void): () => void;
 }
 
+/** The native relauncher waits for this desktop to exit. */
+export type RelaunchInstaller = (options?: RelaunchOptions) => void;
+
 /** A previous installation, kept privately until the replacement service answers. */
 export interface InstallRecovery {
-  /** Keep a checked copy on the installation's volume when available. */
-  keepPreviousInstall(copyId: string): Promise<boolean>;
-  /** Verify the copy, schedule a launch and swap it back into place. */
-  putBackPreviousInstall(copyId: string, version: string, relaunch: () => void): Promise<void>;
+  /** Retain the authenticated installation and bind this attempt to its destination. */
+  keepPreviousInstall(
+    copyId: string,
+    staged: UpdateDownloadedEvent,
+  ): Promise<{
+    readonly fingerprint: string;
+    /** Refuse a replacement of a verified file while the receipt was being written. */
+    readonly checkFiles?: () => void;
+    /** An image can be exchanged in place without an external installer. */
+    readonly swap?: (relaunch: RelaunchInstaller) => void;
+  }>;
+  /** Reauthenticate the bytes independently of the receipt before scheduling the launch. */
+  putBackPreviousInstall(
+    copyId: string,
+    version: string,
+    fingerprint: string,
+    relaunch: RelaunchInstaller,
+  ): Promise<void>;
   /** Discard only the copy made for this attempt. */
   discardPreviousInstall(copyId: string): Promise<void>;
 }
@@ -100,7 +119,7 @@ export interface MainOperatingSystem
   readonly daemon: DaemonOperatingSystem;
   /** Check ownership and installation before opening the bundled update feed. */
   readonly updateBlock?: () => Promise<UpdateSelfBlock | undefined>;
-  readonly installRecovery?: InstallRecovery;
+  readonly installRecovery: InstallRecovery;
   /** Register only the installed desktop, never an isolated service or development run. */
   readonly loginAgent?: (
     helper: Pick<ClientHelperProcess, "loginAgent" | "wasStopped">,

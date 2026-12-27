@@ -25,14 +25,6 @@ const CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
 const NO_UPDATER = { kind: "noUpdater" } as const;
 const SOURCE = "main/update";
 
-interface UpdateOptions {
-  readonly system: MainOperatingSystem;
-  readonly log: Pick<MainDiagnosticLog, "write">;
-  readonly publish: (state: UpdateState) => void;
-}
-
-type Request = "check" | "inspect" | "stage" | "download";
-
 /** The app's own release feed and the single flight allowed to change its selected asset. */
 export class AppUpdates {
   readonly #options: UpdateOptions;
@@ -44,7 +36,7 @@ export class AppUpdates {
   #state: UpdateState = { status: "idle" };
   #feed: AppUpdater | undefined;
   #selected: Release | undefined;
-  #staged: Release | undefined;
+  #staged: { release: Release; event: UpdateDownloadedEvent } | undefined;
   #automatic: ReturnType<typeof setInterval> | undefined;
   #desktop: DesktopInstall | undefined;
   #restart: AbortController | undefined;
@@ -59,23 +51,22 @@ export class AppUpdates {
     const updates = new AppUpdates(options);
     try {
       const blocked = await installBlock(options.system);
-      if (app.isPackaged && !app.commandLine.hasSwitch("user-data-dir")) {
+      if (blocked !== undefined) {
+        updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
+      } else {
         updates.#record = await readRecord(updates.#userData, app.getVersion());
         const install = updates.#record?.install;
         updates.#recovering =
           install !== undefined &&
-          (install.from !== app.getVersion() || install.phase !== "rolledBack" || !!install.copyId);
+          (install.from !== app.getVersion() || install.phase !== "rolledBack");
         updates.#pending = updates.#record?.staged?.version;
-      }
-      if (blocked !== undefined) {
-        updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
-      } else {
         // CJS exposes autoUpdater through a lazy getter on its default export.
         const { default: library } = await import("electron-updater");
         const feed = library.autoUpdater;
         feed.autoDownload = false;
         feed.autoInstallOnAppQuit = false;
         feed.allowDowngrade = false;
+        feed.disableWebInstaller = true;
         feed.logger = null;
         feed.on("download-progress", ({ percent }) => updates.#progress(percent));
         updates.#feed = feed;
@@ -141,8 +132,7 @@ export class AppUpdates {
     const release = record?.latest;
     if (this.#recovering) {
       if (record && desktop && this.#state.status === "error") {
-        if (app.getVersion() === record.latest.version) desktop.supervisor.requestStart();
-        await this.#finishInstall(record, desktop);
+        await this.#finishInstall(record, desktop, true);
       }
       return;
     }
@@ -164,12 +154,18 @@ export class AppUpdates {
     const controller = new AbortController();
     this.#restart = controller;
     try {
-      if (this.#staged !== release) {
+      if (this.#staged?.release !== release) {
         const answer = await this.#run("download", release);
         if (answer.kind !== "ready" || answer.version !== release.version) return;
       }
       const staged = this.#record;
-      if (staged?.latest !== release || staged.staged?.version !== release.version)
+      const download = this.#staged;
+      if (
+        staged?.latest !== release ||
+        staged.staged?.version !== release.version ||
+        download?.release !== release ||
+        download.event.downloadedFile !== staged.staged.cacheFile
+      )
         throw new Error("The staged update changed.");
       const installed = await desktop.supervisor.restartWhenIdle({
         signal: controller.signal,
@@ -181,7 +177,7 @@ export class AppUpdates {
           );
         },
         saveWindows: desktop.saveWindows,
-        install: () => installRelease(feed, desktop, this.#options.system, staged),
+        install: () => installRelease(feed, desktop, this.#options.system, staged, download.event),
       });
       if (!installed) this.#offer(release);
     } catch (failure) {
@@ -201,12 +197,17 @@ export class AppUpdates {
     if (this.#state.status !== "restarting") this.#restart?.abort();
   }
 
-  async #finishInstall(record: UpdateRecord, desktop: DesktopInstall): Promise<void> {
+  async #finishInstall(
+    record: UpdateRecord,
+    desktop: DesktopInstall,
+    retry = false,
+  ): Promise<void> {
     this.#stopRecoveryWatch?.();
     this.#stopRecoveryWatch = undefined;
     try {
       if (this.#feed) this.#show({ status: "restarting" });
-      this.#record = await finishInstall(record, desktop, this.#options.system);
+      if (retry) desktop.supervisor.requestStart();
+      this.#record = await finishInstall(record, desktop, this.#options.system, retry);
       this.#recovering = false;
       if (!this.#feed) return;
       if (this.#record?.install?.phase === "rolledBack") {
@@ -226,10 +227,7 @@ export class AppUpdates {
       this.#show({ status: "error", step: "restart" });
       // Retry in the service cover starts the supervisor directly. Settle this
       // same install when its verified link opens, without requesting a start.
-      if (
-        app.getVersion() === record.latest.version &&
-        desktop.link.state.connection.kind !== "connected"
-      ) {
+      if (desktop.link.state.connection.kind !== "connected") {
         this.#stopRecoveryWatch = desktop.link.subscribe(({ connection }) => {
           if (connection.kind === "connected") void this.#finishInstall(record, desktop);
         });
@@ -291,7 +289,7 @@ export class AppUpdates {
         this.#offer(release);
         return { kind: "available", version: release.version };
       }
-      if (release !== this.#staged) {
+      if (release !== this.#staged?.release) {
         step = "download";
         await this.#stage(feed, release);
       }
@@ -314,9 +312,9 @@ export class AppUpdates {
 
   async #stage(feed: AppUpdater, release: Release): Promise<void> {
     this.#show({ status: "downloading", percent: 0 }, release);
-    let cacheFile: string | undefined;
+    let download: UpdateDownloadedEvent | undefined;
     const downloaded = (event: UpdateDownloadedEvent): void => {
-      if (event.version === release.version) cacheFile = event.downloadedFile;
+      if (event.version === release.version) download = event;
     };
     feed.once("update-downloaded", downloaded);
     try {
@@ -324,12 +322,14 @@ export class AppUpdates {
     } finally {
       feed.removeListener("update-downloaded", downloaded);
     }
-    if (!cacheFile) throw new UnverifiedRelease("The updater did not confirm the download.");
+    if (!download?.downloadedFile)
+      throw new UnverifiedRelease("The updater did not confirm the download.");
+    const cacheFile = download.downloadedFile;
     this.#show({ status: "verifying" }, release);
     const record = { latest: release, staged: { version: release.version, cacheFile } };
     await saveRecord(this.#userData, record, this.#options.system);
     this.#record = record;
-    this.#staged = release;
+    this.#staged = { release, event: download };
   }
 
   #progress(percent: number): void {
@@ -388,3 +388,11 @@ function isVerificationFailure(error: unknown): boolean {
         error.code === "ERR_UPDATER_NO_FILES_PROVIDED"))
   );
 }
+
+interface UpdateOptions {
+  readonly system: MainOperatingSystem;
+  readonly log: Pick<MainDiagnosticLog, "write">;
+  readonly publish: (state: UpdateState) => void;
+}
+
+type Request = "check" | "inspect" | "stage" | "download";

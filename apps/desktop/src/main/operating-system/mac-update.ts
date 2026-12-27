@@ -8,10 +8,56 @@ import { runProgram } from "../bridge/native/editors/program-runner.js";
 import { OWNER_ONLY_FOLDER_MODE } from "../services/owner-only-file.js";
 import type { InstallRecovery } from "./contract.js";
 import { readOwnedPath } from "./ownership.js";
+import { installFingerprint } from "./update/artifact.js";
 
 const SIGN = "/usr/bin/codesign";
 const PREVIOUS = "previous.app";
 const REJECTED = "rejected.app";
+
+/** Clone the running bundle on its volume and put it back only after verifying it again. */
+export const macInstallRecovery: InstallRecovery = {
+  async keepPreviousInstall(copyId, staged) {
+    const bundle = await installedBundle();
+    const root = folder(copyId);
+    if ((await lstat(bundle)).dev !== (await lstat(path.dirname(root))).dev)
+      throw new Error("The app cannot be recovered across volumes.");
+    await mkdir(root, { mode: OWNER_ONLY_FOLDER_MODE });
+    const copy = path.join(root, PREVIOUS);
+    await runProgram("/bin/cp", ["-c", "-R", bundle, copy]);
+    await verifyCopy(copy, bundle, app.getVersion());
+    return { fingerprint: installFingerprint(copyId, app.getVersion(), staged.version, bundle) };
+  },
+
+  async putBackPreviousInstall(copyId, version, fingerprint, relaunch) {
+    const bundle = await installedBundle();
+    if (installFingerprint(copyId, version, app.getVersion(), bundle) !== fingerprint)
+      throw new Error("The installation changed during the update.");
+    const root = folder(copyId);
+    if (!readOwnedPath(root, "privateFolder")) throw new Error("The previous app is unavailable.");
+    const copy = path.join(root, PREVIOUS);
+    const rejected = path.join(root, REJECTED);
+    if (readOwnedPath(rejected, "folder")) throw new Error("An earlier restore did not finish.");
+    await verifyCopy(copy, bundle, version);
+    relaunch();
+    await rename(bundle, rejected);
+    try {
+      await rename(copy, bundle);
+    } catch (failure) {
+      await rename(rejected, bundle);
+      throw failure;
+    }
+  },
+
+  async discardPreviousInstall(copyId) {
+    const root = folder(copyId);
+    if (!readOwnedPath(root, "privateFolder")) return;
+    for (const name of [PREVIOUS, REJECTED]) {
+      const copy = path.join(root, name);
+      if (readOwnedPath(copy, "folder")) await rm(copy, { recursive: true });
+    }
+    await rmdir(root);
+  },
+};
 
 function folder(copyId: string): string {
   const profile = app.getPath("userData");
@@ -56,45 +102,3 @@ async function verifyCopy(copy: string, bundle: string, version: string): Promis
   ]);
   if (previous.trim() !== version) throw new Error("The previous app version changed.");
 }
-
-/** Clone the running bundle on its volume and put it back only after verifying it again. */
-export const macInstallRecovery: InstallRecovery = {
-  async keepPreviousInstall(copyId) {
-    const bundle = await installedBundle();
-    const root = folder(copyId);
-    if ((await lstat(bundle)).dev !== (await lstat(path.dirname(root))).dev) return false;
-    await mkdir(root, { mode: OWNER_ONLY_FOLDER_MODE });
-    const copy = path.join(root, PREVIOUS);
-    await runProgram("/bin/cp", ["-c", "-R", bundle, copy]);
-    await verifyCopy(copy, bundle, app.getVersion());
-    return true;
-  },
-
-  async putBackPreviousInstall(copyId, version, relaunch) {
-    const bundle = await installedBundle();
-    const root = folder(copyId);
-    if (!readOwnedPath(root, "privateFolder")) throw new Error("The previous app is unavailable.");
-    const copy = path.join(root, PREVIOUS);
-    const rejected = path.join(root, REJECTED);
-    if (readOwnedPath(rejected, "folder")) throw new Error("An earlier restore did not finish.");
-    await verifyCopy(copy, bundle, version);
-    relaunch();
-    await rename(bundle, rejected);
-    try {
-      await rename(copy, bundle);
-    } catch (failure) {
-      await rename(rejected, bundle);
-      throw failure;
-    }
-  },
-
-  async discardPreviousInstall(copyId) {
-    const root = folder(copyId);
-    if (!readOwnedPath(root, "privateFolder")) return;
-    for (const name of [PREVIOUS, REJECTED]) {
-      const copy = path.join(root, name);
-      if (readOwnedPath(copy, "folder")) await rm(copy, { recursive: true });
-    }
-    await rmdir(root);
-  },
-};

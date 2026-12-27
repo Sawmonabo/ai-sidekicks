@@ -1,5 +1,5 @@
-// Main keeps only release identity and presentation. The stock updater owns its
-// cache, the selected asset, the SHA-512 check and the platform's install handoff.
+// Main keeps release identity, presentation and recovery state. Only the
+// stock updater supplies a selected download from its own cache.
 import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { RELEASE_VERSION_MAX_LEN } from "@ai-sidekicks/contracts/release-manifest";
@@ -31,16 +31,29 @@ const recordSchema = z.strictObject({
   staged: z.optional(z.strictObject({ version, cacheFile: z.string() })),
   // The target is always latest.version. No executable or restore path is read from disk.
   install: z.optional(
-    z.strictObject({
-      from: version,
-      phase: z.enum(["installing", "restoring", "rolledBack"]),
-      cause: z.optional(z.literal("serviceStartFailed")),
-      copyId: z.optional(z.uuid()),
-    }),
+    z
+      .strictObject({
+        from: version,
+        phase: z.enum(["installing", "restoring", "rolledBack"]),
+        cause: z.optional(z.literal("serviceStartFailed")),
+        copyId: z.optional(z.uuid()),
+        fingerprint: z.optional(z.string().check(z.regex(/^[0-9a-f]{64}$/u))),
+      })
+      .check(
+        z.refine((install) => {
+          if (install.phase === "installing") return !!install.copyId && !install.cause;
+          if (!install.cause) return false;
+          return install.phase === "restoring"
+            ? !!install.copyId && !!install.fingerprint
+            : !install.copyId && !install.fingerprint;
+        }),
+      ),
   ),
 });
 
+/** The release identity used for display and update ordering. */
 export type Release = z.infer<typeof releaseSchema>;
+/** The last accepted release and any staged or unfinished installation. */
 export type UpdateRecord = z.infer<typeof recordSchema>;
 /** A release without verified identity or unchanged checksums. */
 export class UnverifiedRelease extends Error {

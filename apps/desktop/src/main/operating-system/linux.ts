@@ -1,7 +1,7 @@
 // What main takes from Linux.
 
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { release } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,7 @@ import { isMissingPath } from "../services/missing-path.js";
 import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
+import { installedAppImage, linuxInstallRecovery } from "./update/linux.js";
 import { frontmostWindow } from "./window-order/linux.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
@@ -23,6 +24,7 @@ export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   wakeHelper: WAKE_HELPER,
   daemon: DAEMON_OPERATING_SYSTEMS.linux,
   updateBlock,
+  installRecovery: linuxInstallRecovery,
   readHostColorScheme,
   frontmostWindow,
   get usesNativeViewDrag() {
@@ -47,9 +49,7 @@ async function updateBlock(): ReturnType<NonNullable<MainOperatingSystem["update
   } catch (error) {
     if (!isMissingPath(error)) throw error;
   }
-  const image = process.env["APPIMAGE"];
-  if (image && path.isAbsolute(image) && (await stat(image)).isFile()) return undefined;
-  return { kind: "noUpdater" };
+  return (await installedAppImage()) ? undefined : { kind: "noUpdater" };
 }
 
 function usesWayland(): boolean {

@@ -11,6 +11,7 @@ import { WindowsInstalledEditors } from "../bridge/native/editors/windows.js";
 import type { MainOperatingSystem } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
+import { windowsInstallRecovery } from "./update/windows.js";
 import { frontmostWindow } from "./window-order/windows.js";
 
 // The Start menu shortcut needs a stable toast activator for Action Center. The toast itself
@@ -27,6 +28,7 @@ export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
     wslSignIn: "Windows and the Linux app in WSL have separate sign-ins.",
   }),
   platform: "win32",
+  installRecovery: windowsInstallRecovery,
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.win32,
   configureWindowRendering: (window, contents) => {

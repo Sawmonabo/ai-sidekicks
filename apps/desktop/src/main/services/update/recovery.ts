@@ -1,63 +1,64 @@
-// Only the running desktop resolves a pending install. Inspecting the feed from
-// the command line must never start the service, swap an app or clear a failure.
+// A command-only process never starts the service, swaps the app or clears a failure.
 import { app } from "electron";
-
 import type { MainOperatingSystem } from "../../operating-system/contract.js";
-import { relaunchArguments } from "../app-link.js";
-import type { DesktopInstall } from "./install.js";
+import { relaunchInstaller, type DesktopInstall } from "./install.js";
 import { clearRecord, saveRecord, type UpdateRecord } from "./release.js";
 
-/** Resolve the native handoff or watch the newly installed service's first start. */
+/** Reconcile the running release with the installer and the supervisor's actual startup result. */
 export async function finishInstall(
   record: UpdateRecord,
   desktop: DesktopInstall,
   system: MainOperatingSystem,
+  retry: boolean,
 ): Promise<UpdateRecord | undefined> {
   const { install, latest } = record;
   if (!install) return record;
-  const { from, copyId } = install;
+  const { from, copyId, fingerprint } = install;
   const recovery = system.installRecovery;
   const folder = app.getPath("userData");
-  if (app.getVersion() === from) {
-    // Either the native installer never swapped the app or this is the first
-    // launch after putting it back. Only the latter retires the failed release.
-    if (copyId) await recovery?.discardPreviousInstall(copyId);
-    const next: UpdateRecord =
-      install.phase !== "installing"
-        ? { latest, install: { ...install, phase: "rolledBack", copyId: undefined } }
-        : { latest, staged: record.staged };
-    if (copyId || install.phase !== "rolledBack") await saveRecord(folder, next, system);
-    return next;
-  }
+  const previous = app.getVersion() === from;
 
-  // Degraded is the supervisor's terminal decision after its own attempts.
-  // A disabled login item is a preference. Keep the copy and await a later start.
-  const result = Promise.withResolvers<"connected" | "failed">();
+  // Only a compatible, version-matched service can reach connected. A disabled
+  // login item is a preference, so retain the copy until a later start.
+  const result = Promise.withResolvers<void>();
   const stop = desktop.link.subscribe(({ connection, cannotStart }) => {
-    if (connection.kind === "connected") result.resolve("connected");
-    else if (connection.kind === "degraded" && cannotStart?.reason !== "turnedOffInLoginItems")
-      result.resolve("failed");
+    if (
+      connection.kind === "connected" ||
+      (connection.kind === "degraded" && cannotStart?.reason !== "turnedOffInLoginItems")
+    )
+      result.resolve();
   });
-  const outcome = await result.promise;
+  await result.promise;
   stop();
-  if (outcome === "connected") {
-    if (copyId) await recovery?.discardPreviousInstall(copyId);
+  if (desktop.link.state.connection.kind === "connected" && desktop.link.client) {
+    if (copyId) await recovery.discardPreviousInstall(copyId);
+    if (previous) {
+      // A refused install leaves the staged release available. Only the old
+      // pair returning after a service failure retires that release.
+      const next: UpdateRecord =
+        install.phase === "installing"
+          ? { latest, staged: record.staged }
+          : { latest, install: { from, phase: "rolledBack", cause: "serviceStartFailed" } };
+      await saveRecord(folder, next, system);
+      return next;
+    }
     await clearRecord(folder);
     return undefined;
   }
-  if (!recovery || !copyId) {
-    throw new Error("The updated background service failed to start.");
+
+  // The restored app itself may fail to start its service. Also, a scheduled
+  // installer can exit without replacing anything. Neither warrants a restart loop.
+  if (previous || !copyId || !fingerprint || (install.phase !== "installing" && !retry)) {
+    throw new Error("The background service failed to start after the update.");
   }
 
   await desktop.supervisor.rollbackInstall(async () => {
     await saveRecord(
       folder,
-      { latest, install: { from, copyId, phase: "restoring", cause: "serviceStartFailed" } },
+      { latest, install: { ...install, phase: "restoring", cause: "serviceStartFailed" } },
       system,
     );
-    await recovery.putBackPreviousInstall(copyId, from, () =>
-      app.relaunch({ args: relaunchArguments() }),
-    );
+    await recovery.putBackPreviousInstall(copyId, from, fingerprint, relaunchInstaller);
     app.exit(0);
   });
   return record;
