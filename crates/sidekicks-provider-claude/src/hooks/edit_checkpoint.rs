@@ -94,14 +94,14 @@ pub(super) fn read_claude_edit(
 }
 
 /// Answer only once the copy is kept. Release the receipt to its own result
-/// only if the provider was told to proceed.
+/// only if the provider was told to proceed. Return whether the answer reached it.
 pub(crate) async fn keep_copy_then_answer(
     edit_checkpoint: Option<&Arc<dyn EditCheckpoint>>,
     channel: &dyn ClaudeProcessChannel,
     provider_account_id: &ProviderAccountId,
     request_id: ClaudeInboundRequestId,
     mut held: HeldEdit,
-) {
+) -> bool {
     let (session_id, receipt, unnamed) = match held.edit {
         ClaudeEdit::Named(_, edit) => {
             let session_id = edit.session_id;
@@ -155,7 +155,7 @@ pub(crate) async fn keep_copy_then_answer(
     )
     .await
     {
-        return;
+        return false;
     }
     if let Some((tool, tool_use_id)) = unnamed {
         tracing::warn!(
@@ -171,6 +171,7 @@ pub(crate) async fn keep_copy_then_answer(
             tracing::debug!(%session_id, "the tool result ended before the copy was ready");
         }
     }
+    true
 }
 
 #[cfg(test)]

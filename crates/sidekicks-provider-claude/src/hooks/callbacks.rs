@@ -21,23 +21,20 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::native_helpers::HelperMessages;
+use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
 use sidekicks_provider::lenient_object;
-use sidekicks_provider::port::edit_checkpoint::{EditCaller, EditCheckpoint};
-use sidekicks_provider::process_identity::ProviderProcessIdentity;
+use sidekicks_provider::port::edit_checkpoint::EditCaller;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
-use crate::delivery::stream::ClaudeSessionStream;
 use crate::hooks::command_capture::{
     CLAUDE_BASH_TOOLS, CLAUDE_MONITOR_TOOL_NAME, ClaudeCommandEnd, ClaudeCommandTarget,
-    ClaudeCommandWindows, read_claude_command_target,
+    read_claude_command_target,
 };
-use crate::hooks::edit_checkpoint::{ClaudeEdit, keep_copy_then_answer, read_claude_edit};
+use crate::hooks::edit_checkpoint::{ClaudeEdit, read_claude_edit};
 use crate::hooks::helper_steers::ClaudeHelperSteers;
-use crate::hooks::pause::{
-    ClaudeHookAnswer, ClaudePauseAnswer, ClaudeReleasedCallback, ClaudeRunPauses,
-};
+use crate::hooks::pause::{ClaudeHookAnswer, ClaudePauseAnswer, ClaudeRunPauses};
 use crate::hooks::plan_resupply::ClaudePlanRequest;
 use crate::hooks::registration::{
     CLAUDE_HELPER_TOOL_NAME, CLAUDE_MESSAGE_TOOL_NAME, ClaudeHookCallback as RegisteredHook,
@@ -92,8 +89,8 @@ pub(crate) enum ClaudeRequestRoute {
         helper: Option<ClaudeHeldHelper>,
     },
     /// Answer it with no decision once its call is captured: an edit's file copied through
-    /// [`keep_copy_then_answer`], a command's window opened through
-    /// [`ClaudeCommandWindows::open_then_answer`].
+    /// [`crate::hooks::edit_checkpoint::keep_copy_then_answer`], a command's window opened through
+    /// [`crate::hooks::command_capture::ClaudeCommandWindows::open_then_answer`].
     CaptureBeforeTool {
         /// The request's id.
         request_id: ClaudeInboundRequestId,
@@ -101,8 +98,8 @@ pub(crate) enum ClaudeRequestRoute {
         capture: ClaudeToolCapture,
     },
     /// Answer it with no decision, then close the window of the command call `tool_use_id` as
-    /// [`ClaudeCommandWindows::take_post_hook`] says: a post-tool hook on a command that runs
-    /// with no wrapper.
+    /// [`crate::hooks::command_capture::ClaudeCommandWindows::take_post_hook`] says for a
+    /// post-tool hook on a command that runs with no wrapper.
     CaptureAfterTool {
         /// The request's id.
         request_id: ClaudeInboundRequestId,
@@ -442,7 +439,14 @@ pub(crate) fn route_claude_request(
                     legs,
                     executing_run_id,
                 );
-                route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
+                route_before_tool(
+                    pauses,
+                    session_id,
+                    request.request_id,
+                    agent_id,
+                    capture,
+                    None,
+                )
             }
         }
         RegisteredHook::PauseAfterBatch => pause_route(
@@ -482,7 +486,13 @@ pub(crate) fn route_claude_request(
         RegisteredHook::HelperSteerAfterTool | RegisteredHook::HelperSteerAtStop => {
             let waiting = agent_id
                 .as_deref()
-                .filter(|agent| !pauses.is_helper_held(session_id, agent))
+                .filter(|agent| {
+                    !pauses.is_helper_held(session_id, agent)
+                        && !matches!(
+                            pauses.helper_stop_reason(session_id, agent),
+                            Some(HelperStopReason::StopAll)
+                        )
+                })
                 .and_then(|agent| helper_steers.take(*session_id, agent))
                 .and_then(|messages| Some((messages.words()?, messages)));
             let request_id = request.request_id;
@@ -600,9 +610,15 @@ fn route_before_tool(
     request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
     mut capture: Option<ClaudeToolCapture>,
+    message_target: Option<String>,
 ) -> ClaudeRequestRoute {
-    let answer =
-        pauses.answer_before_tool(session_id, agent_id.as_deref(), &request_id, &mut capture);
+    let answer = pauses.answer_before_tool(
+        session_id,
+        agent_id.as_deref(),
+        &request_id,
+        &mut capture,
+        message_target,
+    );
     match (answer, capture) {
         (ClaudePauseAnswer::Answer(ClaudeHookAnswer::Pass), Some(capture)) => {
             ClaudeRequestRoute::CaptureBeforeTool {
@@ -676,57 +692,6 @@ pub(crate) async fn answer_claude_request(
     });
     channel.terminate().await;
     false
-}
-
-/// Answers the callbacks a helper's continue `released`, in order: one carrying an edit once its
-/// file's copy is kept through `edit_checkpoint`, one carrying a command once its window is open
-/// through `command_windows` as a window of `process`, the rest with their own answers. An answer
-/// that cannot be written stops the process, as [`answer_claude_request`] does.
-pub(crate) async fn answer_released_callbacks(
-    (edit_checkpoint, stream): (
-        Option<&Arc<dyn EditCheckpoint>>,
-        Option<Arc<ClaudeSessionStream>>,
-    ),
-    command_windows: &ClaudeCommandWindows,
-    channel: &dyn ClaudeProcessChannel,
-    session_id: &SessionId,
-    process: ProviderProcessIdentity,
-    provider_account_id: &ProviderAccountId,
-    released: Vec<ClaudeReleasedCallback>,
-) {
-    for callback in released {
-        if callback.request_id.withdrawn.is_cancelled() {
-            continue;
-        }
-        match callback.capture {
-            Some(ClaudeToolCapture::Command(target)) => {
-                let opening = command_windows.begin_open(*session_id, process, target);
-                command_windows
-                    .open_then_answer(opening, channel, provider_account_id, callback.request_id)
-                    .await;
-            }
-            Some(ClaudeToolCapture::Edit(edit)) => {
-                keep_copy_then_answer(
-                    edit_checkpoint,
-                    channel,
-                    provider_account_id,
-                    callback.request_id,
-                    edit.begin(stream.as_ref().map(|stream| &stream.file_tool_writes)),
-                )
-                .await;
-            }
-            None => {
-                answer_claude_request(
-                    channel,
-                    session_id,
-                    provider_account_id,
-                    callback.request_id,
-                    &callback.answer,
-                )
-                .await;
-            }
-        }
-    }
 }
 
 // What the helper call `call_id` asks for: `None` where it names no call id, or names no ask and no

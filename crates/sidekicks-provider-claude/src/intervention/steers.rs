@@ -201,14 +201,17 @@ impl ClaudeInterventions {
             };
             (resumed, waiting)
         };
+        let mut lost = resumed.had_lost_hold;
         if let Some(waiting) = waiting {
             let stream = start.streams.get(session_id);
+            // Only the first released callback carries the steer. Never acknowledge or retry
+            // the words on the strength of another tool's denial.
             let mut reached = false;
-            for callback in resumed.released {
+            for (index, callback) in resumed.released.into_iter().enumerate() {
                 if let Some(stream) = &stream {
                     stream.forget_helper_call_of_request(&callback.request_id.wire);
                 }
-                reached |= answer_claude_request(
+                let delivered = answer_claude_request(
                     &*live.channel,
                     &session_id,
                     &live.admitted_provider_account_id(),
@@ -216,15 +219,17 @@ impl ClaudeInterventions {
                     &callback.answer,
                 )
                 .await;
+                if index == 0 && delivered {
+                    reached = true;
+                    self.report_helper_messages(&waiting);
+                }
+                lost |= !delivered;
             }
             if !reached {
                 return Err(no_live_run(run_id).into());
             }
-            self.report_helper_messages(&waiting);
         }
-        Ok(ResumeRunOutcome {
-            is_hold_lost: resumed.had_lost_hold,
-        })
+        Ok(ResumeRunOutcome { is_hold_lost: lost })
     }
 
     /// Tells the queue which words went out on a successful callback answer.

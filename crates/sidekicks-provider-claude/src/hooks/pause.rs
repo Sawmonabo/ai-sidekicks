@@ -95,12 +95,15 @@ pub(crate) struct ClaudeReleasedCallback {
     /// The capture its call takes before the answer, an edit's copy or a command's window; set
     /// only on a call the continue lets run.
     pub(crate) capture: Option<ClaudeToolCapture>,
+    /// A passed SendMessage checks this recipient again just before its answer.
+    pub(crate) message_target: Option<String>,
 }
 
 // One callback a paused helper's pause holds, with the capture its call takes.
 struct ClaudeHeldCallback {
     request_id: ClaudeInboundRequestId,
     capture: Option<ClaudeToolCapture>,
+    message_target: Option<String>,
 }
 
 /// What a helper's continue answers: the held callbacks it releases, and whether its pause lost a
@@ -265,11 +268,15 @@ impl ClaudeRunPauses {
         agent_id: Option<&str>,
         request_id: &ClaudeInboundRequestId,
         capture: &mut Option<ClaudeToolCapture>,
+        message_target: Option<String>,
     ) -> ClaudePauseAnswer {
-        if let Some(denial) = self
-            .stopped_helpers
-            .answer_before_tool(*session_id, agent_id)
-        {
+        let denial = match &message_target {
+            Some(to) => self.answer_aimed_call(session_id, agent_id, to),
+            None => self
+                .stopped_helpers
+                .answer_before_tool(*session_id, agent_id),
+        };
+        if let Some(denial) = denial {
             return ClaudePauseAnswer::Answer(denial);
         }
         let Some(agent_id) = agent_id else {
@@ -286,6 +293,7 @@ impl ClaudeRunPauses {
         let held = ClaudeHeldCallback {
             request_id: request_id.clone(),
             capture: capture.take(),
+            message_target,
         };
         let has_taken_effect = self
             .helper_pauses
@@ -338,15 +346,14 @@ impl ClaudeRunPauses {
             .is_some_and(|ended| ended.had_lost_hold)
     }
 
-    /// Continues one helper and answers the callbacks it was held on: with no decision, each
-    /// carrying its capture, or denied with `steer` as the reason, which the helper reads as the
-    /// person's words, so no call runs and none is captured. Also answers whether its pause lost a
-    /// callback Claude Code withdrew while it held.
+    /// A continue releases every held call. A steer denies the batch, with the person's words
+    /// on the first live callback only. A withdrawal can reach the process reader before the
+    /// cancellation event reaches the pause.
     pub(crate) fn resume_helper(
         &mut self,
         session_id: &SessionId,
         agent_id: &str,
-        steer: Option<&str>,
+        mut steer: Option<&str>,
     ) -> ClaudeResumedHelper {
         if let Some(renewal) = self.renewals.remove(&(*session_id, agent_id.to_owned())) {
             renewal.job.cancel();
@@ -357,31 +364,47 @@ impl ClaudeRunPauses {
         else {
             return ClaudeResumedHelper::default();
         };
-        let is_passed = steer.is_none();
-        let answer = match steer {
-            Some(steer) => ClaudeHookAnswer::Deny {
-                reason: steer.to_owned(),
-            },
-            None => ClaudeHookAnswer::Pass,
-        };
-        ClaudeResumedHelper {
-            released: ended
-                .held
-                .into_iter()
-                .map(|held| ClaudeReleasedCallback {
-                    request_id: held.request_id,
-                    answer: answer.clone(),
-                    capture: held.capture.filter(|_| is_passed),
-                })
-                .collect(),
+        let mut resumed = ClaudeResumedHelper {
+            released: Vec::with_capacity(ended.held.len()),
             had_lost_hold: ended.had_lost_hold,
+        };
+        let is_passed = steer.is_none();
+        for held in ended.held {
+            if held.request_id.withdrawn.is_cancelled() {
+                resumed.had_lost_hold = true;
+                continue;
+            }
+            let answer = if is_passed {
+                ClaudeHookAnswer::Pass
+            } else {
+                ClaudeHookAnswer::Deny {
+                    reason: steer
+                        .take()
+                        .unwrap_or("The person redirected this step.")
+                        .to_owned(),
+                }
+            };
+            resumed.released.push(ClaudeReleasedCallback {
+                request_id: held.request_id,
+                answer,
+                capture: held.capture.filter(|_| is_passed),
+                message_target: held.message_target.filter(|_| is_passed),
+            });
         }
+        resumed
     }
 
-    /// Whether a renewal stands for the helper `agent_id`'s held calls.
-    pub(crate) fn has_renewal(&self, session_id: &SessionId, agent_id: &str) -> bool {
-        self.renewals
-            .contains_key(&(*session_id, agent_id.to_owned()))
+    /// The first hold reports the pause before scheduling. A continue, withdrawal or stop
+    /// during that report can leave no live callback to renew.
+    pub(crate) fn needs_renewal(&self, session_id: &SessionId, agent_id: &str) -> bool {
+        let helper = (*session_id, agent_id.to_owned());
+        !self.renewals.contains_key(&helper)
+            && self.helper_pauses.get(&helper).is_some_and(|pause| {
+                pause
+                    .held()
+                    .iter()
+                    .any(|held| !held.request_id.withdrawn.is_cancelled())
+            })
     }
 
     /// Mints the id of the next renewal job, which its run and its refusal name it by.
@@ -436,6 +459,9 @@ impl ClaudeRunPauses {
             return Vec::new();
         }
         let helper = (*session_id, agent_id.to_owned());
+        // Record withdrawals already observed by the reader before draining their requests.
+        self.helper_pauses
+            .withdraw_held(session_id, |held| held.request_id.withdrawn.is_cancelled());
         self.helper_pauses
             .take_held(&helper)
             .into_iter()
@@ -446,6 +472,7 @@ impl ClaudeRunPauses {
                 },
                 // The call is denied, and the one the helper makes again is read afresh.
                 capture: None,
+                message_target: None,
             })
             .collect()
     }
@@ -559,8 +586,8 @@ mod tests {
         let mut second = Some(ClaudeToolCapture::Edit(edit_of("/work/b.rs", "toolu_2")));
         let r1 = ClaudeInboundRequestId::new("r1".to_owned());
         let r2 = ClaudeInboundRequestId::new("r2".to_owned());
-        pauses.answer_before_tool(&session_id, Some("helper"), &r1, &mut first);
-        pauses.answer_before_tool(&session_id, Some("helper"), &r2, &mut second);
+        pauses.answer_before_tool(&session_id, Some("helper"), &r1, &mut first, None);
+        pauses.answer_before_tool(&session_id, Some("helper"), &r2, &mut second, None);
         assert_eq!((first, second), (None, None));
 
         pauses.withdraw_callback(&session_id, "r1");
@@ -570,6 +597,7 @@ mod tests {
             ClaudeResumedHelper {
                 released: vec![ClaudeReleasedCallback {
                     request_id: r2,
+                    message_target: None,
                     answer: ClaudeHookAnswer::Pass,
                     capture: Some(ClaudeToolCapture::Edit(edit_of("/work/b.rs", "toolu_2"))),
                 }],

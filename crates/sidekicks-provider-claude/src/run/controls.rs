@@ -38,7 +38,7 @@ use crate::delivery::commands::{ClaudeCommandChannels, ClaudeHeldCommand, Claude
 use crate::delivery::dialogs::{ClaudeDialogSession, ClaudeProviderDialogs};
 use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
-use crate::hooks::callbacks::answer_released_callbacks;
+use crate::hooks::callbacks::helper_calls::answer_released_callbacks;
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
@@ -391,22 +391,20 @@ impl ClaudeRunControls {
                 }
                 pauses.resume_helper(&session_id, route.agent_id.as_str(), None)
             };
-            answer_released_callbacks(
+            let is_hold_lost = answer_released_callbacks(
                 (
                     self.edit_checkpoint.port(),
                     self.start.streams.get(session_id),
                 ),
                 &self.command_windows,
                 &*live.channel,
-                &session_id,
+                (&session_id, route.agent_id.as_str(), &self.pauses),
                 live.process_identity,
                 &live.admitted_provider_account_id(),
-                resumed.released,
+                resumed,
             )
             .await;
-            return Ok(ResumeRunOutcome {
-                is_hold_lost: resumed.had_lost_hold,
-            });
+            return Ok(ResumeRunOutcome { is_hold_lost });
         }
         // Check the whole batch before reserving messages and again when the turn
         // becomes available. The process can update its commands during either wait.

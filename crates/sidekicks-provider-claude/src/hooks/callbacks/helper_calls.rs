@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::session::id::SessionId;
@@ -11,17 +12,24 @@ use sidekicks_provider::driver::native_helpers::side_question_denial;
 use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::driver::session_messages::target_unread_reason;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
+use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
+use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::run::posture::resolve_posture;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::{
-    ClaudeRequestRoute, hook_agent_id, message_recipient, read_hook_input, route_before_tool,
+    ClaudeRequestRoute, ClaudeToolCapture, answer_claude_request, hook_agent_id, message_recipient,
+    read_hook_input, route_before_tool,
 };
 use crate::DESCRIPTOR;
-use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
+use crate::delivery::stream::ClaudeSessionStream;
+use crate::hooks::command_capture::ClaudeCommandWindows;
+use crate::hooks::edit_checkpoint::keep_copy_then_answer;
+use crate::hooks::pause::{ClaudeHookAnswer, ClaudeResumedHelper, ClaudeRunPauses};
 use crate::hooks::registration::ClaudeHookCallback;
+use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{ClaudeInboundRequestBody, ClaudeInboundRequestId};
 
 /// A side question's copy checks messages against the same stops and pauses as the session.
@@ -82,7 +90,14 @@ pub(crate) async fn route_helper_start(
             },
         };
     }
-    route_before_tool(&mut lock(pauses), session_id, request_id, agent_id, None)
+    route_before_tool(
+        &mut lock(pauses),
+        session_id,
+        request_id,
+        agent_id,
+        None,
+        None,
+    )
 }
 
 // The reason a refused helper start gives the agent, `cause` saying why the level cannot run.
@@ -118,7 +133,9 @@ async fn check_message_target(
         Ok(Some(helper)) if is_side_question => side_question_denial(&helper)
             .map(|reason| ClaudeHookAnswer::Deny { reason })
             .or_else(|| lock(pauses).answer_aimed_call(session_id, agent_id, to)),
-        Ok(_) => lock(pauses).answer_aimed_call(session_id, agent_id, to),
+        Ok(_) if is_side_question => lock(pauses).answer_aimed_call(session_id, agent_id, to),
+        // Session calls check both parties under the same lock as the hold.
+        Ok(_) => None,
         Err(error) => Some(ClaudeHookAnswer::Deny {
             reason: target_unread_reason(&describe_error(&*error)),
         }),
@@ -136,6 +153,72 @@ pub(crate) async fn route_message_target(
 ) -> ClaudeRequestRoute {
     match check_message_target(lookup, pauses, session_id, agent_id.as_deref(), &to, false).await {
         Some(answer) => ClaudeRequestRoute::Answer { request_id, answer },
-        None => route_before_tool(&mut lock(pauses), session_id, request_id, agent_id, None),
+        None => route_before_tool(
+            &mut lock(pauses),
+            session_id,
+            request_id,
+            agent_id,
+            None,
+            Some(to),
+        ),
     }
+}
+
+/// Return whether any hold was lost. Keep the original order, taking each edit's copy or
+/// opening its command window before answering. A message's recipient can be paused or
+/// stopped during those waits, so check again immediately before its answer.
+pub(crate) async fn answer_released_callbacks(
+    (edit_checkpoint, stream): (
+        Option<&Arc<dyn EditCheckpoint>>,
+        Option<Arc<ClaudeSessionStream>>,
+    ),
+    command_windows: &ClaudeCommandWindows,
+    channel: &dyn ClaudeProcessChannel,
+    (session_id, agent_id, pauses): (&SessionId, &str, &Mutex<ClaudeRunPauses>),
+    process: ProviderProcessIdentity,
+    provider_account_id: &ProviderAccountId,
+    resumed: ClaudeResumedHelper,
+) -> bool {
+    let mut lost = resumed.had_lost_hold;
+    for callback in resumed.released {
+        if callback.request_id.withdrawn.is_cancelled() {
+            lost = true;
+            continue;
+        }
+        let reached = match callback.capture {
+            Some(ClaudeToolCapture::Command(target)) => {
+                let opening = command_windows.begin_open(*session_id, process, target);
+                command_windows
+                    .open_then_answer(opening, channel, provider_account_id, callback.request_id)
+                    .await
+            }
+            Some(ClaudeToolCapture::Edit(edit)) => {
+                keep_copy_then_answer(
+                    edit_checkpoint,
+                    channel,
+                    provider_account_id,
+                    callback.request_id,
+                    edit.begin(stream.as_ref().map(|stream| &stream.file_tool_writes)),
+                )
+                .await
+            }
+            None => {
+                let answer = callback
+                    .message_target
+                    .as_ref()
+                    .and_then(|to| lock(pauses).answer_aimed_call(session_id, Some(agent_id), to))
+                    .unwrap_or(callback.answer);
+                answer_claude_request(
+                    channel,
+                    session_id,
+                    provider_account_id,
+                    callback.request_id,
+                    &answer,
+                )
+                .await
+            }
+        };
+        lost |= !reached;
+    }
+    lost
 }

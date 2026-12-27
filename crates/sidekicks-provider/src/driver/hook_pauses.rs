@@ -216,6 +216,11 @@ impl<Detail, Held> HookPause<Detail, Held> {
         &self.detail
     }
 
+    /// The calls still parked on this pause, in arrival order.
+    pub fn held(&self) -> &[Held] {
+        &self.held
+    }
+
     // Ends the pause, handing back what it kept, held and marked.
     fn end(self) -> EndedHookPause<Detail, Held> {
         EndedHookPause {

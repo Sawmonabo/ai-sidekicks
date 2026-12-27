@@ -36,7 +36,7 @@ pub(crate) fn arm_hold_renewal(
     agent_id: String,
 ) {
     let mut held = lock(pauses);
-    if held.has_renewal(&session_id, &agent_id) {
+    if !held.needs_renewal(&session_id, &agent_id) {
         return;
     }
     let renewal_id = held.mint_renewal_id();

@@ -297,14 +297,14 @@ impl ClaudeCommandWindows {
     /// `request_id` through `channel` with no decision, so the command runs only once its window
     /// is open; a noted or a refused call is answered at once. An open that fails, or no capture
     /// registered, answers with no window; an answer that cannot be written stops the process, as
-    /// every answer's.
+    /// every answer's. Returns whether the answer reached the provider.
     pub(crate) async fn open_then_answer(
         &self,
         opening: ClaudeCommandOpening,
         channel: &dyn ClaudeProcessChannel,
         provider_account_id: &ProviderAccountId,
         request_id: ClaudeInboundRequestId,
-    ) {
+    ) -> bool {
         let ClaudeCommandOpening { session_id, target } = opening;
         if let Some((target, unrun)) = target {
             self.open(session_id, target, unrun).await;
@@ -316,7 +316,7 @@ impl ClaudeCommandWindows {
             request_id,
             &ClaudeHookAnswer::Pass,
         )
-        .await;
+        .await
     }
 
     // The open: told covered before the entry turns open, since once the hook is answered a close

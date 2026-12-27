@@ -18,7 +18,8 @@ use sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{answer_value, route_hook_input};
-use crate::hooks::callbacks::{ClaudeRequestRoute, answer_released_callbacks};
+use crate::hooks::callbacks::ClaudeRequestRoute;
+use crate::hooks::callbacks::helper_calls::answer_released_callbacks;
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::edit_checkpoint::tests::{GatedEditCheckpoint, is_answered};
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
@@ -119,10 +120,10 @@ async fn a_released_helper_edit_is_copied_before_its_answer_only_when_passed() {
         (Some(&port), None),
         &command_windows,
         &*channel,
-        &session_id,
+        (&session_id, "helper-b", &pauses),
         TEST_PROVIDER_PROCESS,
         &account,
-        steered.released,
+        steered,
     )
     .await;
     assert_eq!(
@@ -140,10 +141,10 @@ async fn a_released_helper_edit_is_copied_before_its_answer_only_when_passed() {
                 (Some(&port), None),
                 &command_windows,
                 &*channel,
-                &session_id,
+                (&session_id, "helper-a", &pauses),
                 TEST_PROVIDER_PROCESS,
                 &account,
-                passed.released,
+                passed,
             )
             .await;
         }
