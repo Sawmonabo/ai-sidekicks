@@ -1,4 +1,5 @@
 import type { ComponentType, HTMLAttributes, ReactNode } from "react";
+import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { DeviceSource } from "#renderer/services/daemon/devices.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -13,6 +14,7 @@ export interface DevicesPageProps {
   readonly here: string | undefined;
   readonly remoteControl: boolean | undefined;
   readonly localControls: ReactNode;
+  readonly renderLinkedAwake: (machine: MachineEntry) => ReactNode;
   readonly renderRemoteOff: (id: string, pending: boolean, turnOff: () => void) => ReactNode;
   readonly renderPasskeys: (head: string | null, changed: () => void) => ReactNode;
   readonly anchor: (id: string) => HTMLAttributes<HTMLElement>;

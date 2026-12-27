@@ -1,4 +1,6 @@
 import type { WebAccount } from "#renderer/services/web/account.js";
+import type { MachineEntry } from "@ai-sidekicks/contracts/device";
+import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { machineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SettingsControl } from "../../types.js";
@@ -45,11 +47,12 @@ export function deviceAwakeControl(bridge: PlatformBridge) {
   const target = bridge.web
     ? machineName(bridge.web, bridge.web.machine.machineId, "the selected computer")
     : `this ${bridge.app.hostWords.device}`;
-  return {
-    id: "keep-awake-for-devices",
-    label: `Keep ${target} awake for other devices`,
-    hint: "Only while it is plugged in. Closing the lid still puts it to sleep.",
-  } satisfies SettingsControl;
+  return awakeControl(target, bridge.web?.machine.machineId);
+}
+
+/** A linked computer's own name distinguishes its switch from every other card's. */
+export function linkedAwakeControl(machine: MachineEntry) {
+  return awakeControl(formatWireString(machine.name), machine.machineId);
 }
 
 export function remoteOffControl(account: WebAccount | undefined, id: string) {
@@ -61,4 +64,12 @@ export function remoteOffControl(account: WebAccount | undefined, id: string) {
       ? `Turn off access to ${machineName({ account }, id, "the selected computer")} from other devices`
       : remote.hint,
   };
+}
+
+function awakeControl(target: string, id?: string) {
+  return {
+    id: id === undefined ? "keep-awake-for-devices" : `keep-awake-for-devices-${id}`,
+    label: `Keep ${target} awake for other devices`,
+    hint: "Only while it is plugged in. Closing the lid still puts it to sleep.",
+  } satisfies SettingsControl;
 }

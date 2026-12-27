@@ -12,7 +12,7 @@ import type { DevicesPageProps } from "#renderer/registries/devices.js";
 import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
-/** The local switches are settings on this machine. Another machine can only be switched off. */
+/** Only this computer can enable access. Each machine owns its own keep-awake setting. */
 export function MachineCard({
   machine,
   replacement,
@@ -26,14 +26,14 @@ export function MachineCard({
   readonly replacement: string | undefined;
 }): ReactNode {
   const { machineId, name } = machine;
-  const local = machineId === page.here;
+  const local = "daemon" in page.source && machineId === page.here;
   return (
     <article className="meridian-settings-page__block" {...page.anchor(machineId)}>
       <div className="meridian-settings-page__actions">
         <strong>
           <bdi>{name}</bdi>
         </strong>
-        {local && "daemon" in page.source && <span>This computer</span>}
+        {local && <span>This computer</span>}
       </div>
       <p className="meridian-settings-page__state">
         <bdi>{machine.platform}</bdi> · version <WireFigure value={machine.serviceVersion} /> ·{" "}
@@ -48,7 +48,7 @@ export function MachineCard({
           attempt={replacement}
         />
       )}
-      {local && page.localControls}
+      {local ? page.localControls : page.renderLinkedAwake(machine)}
       {statementHead !== null && (
         <Actions
           key={statementHead}

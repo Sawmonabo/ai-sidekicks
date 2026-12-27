@@ -50,11 +50,10 @@ function Connected(props: DevicesPageProps): ReactNode {
   const clock = props.clock;
   const { reply, retry } = useDeviceList(props.remoteControl);
   const bridge = usePlatformBridge();
-  if (!reply) return <LoadingNotice clock={clock} title="Loading…" />;
   const reading =
     bridge.web && props.browserDisplaced
       ? bridge.web.account.reading(true)
-      : reply.status === "served"
+      : reply?.status === "served"
         ? reply.value
         : undefined;
   return (
@@ -62,7 +61,19 @@ function Connected(props: DevicesPageProps): ReactNode {
       {reading?.displaced && (
         <Reconnect asOf={reading.type === "held" ? reading.asOf : undefined} />
       )}
-      {reading === undefined || reading.type === "unread" ? (
+      {props.remoteControl &&
+        "daemon" in props.source &&
+        (!reading ||
+          reading.type === "unread" ||
+          !reading.list.machines.some(({ machineId }) => machineId === props.here)) && (
+          <article className="meridian-settings-page__block">
+            <strong>This computer</strong>
+            {props.localControls}
+          </article>
+        )}
+      {!reply ? (
+        <LoadingNotice clock={clock} title="Loading…" />
+      ) : reading === undefined || reading.type === "unread" ? (
         <InlineRefusal
           code={reply.status === "refused" ? reply.refusal.code : "devices-unread"}
           detail="Couldn't load devices"

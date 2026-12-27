@@ -32,6 +32,16 @@
   pointer-events: none;
 }
 
+.meridian-boot-cover__devices {
+  min-block-size: 0;
+  inline-size: min(100%, var(--meridian-settings-description-measure, 62ch));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  text-align: start;
+  color: var(--meridian-text);
+  app-region: no-drag;
+}
+
 .meridian-boot-cover__line,
 .meridian-boot-cover__card-line {
   margin: 0;

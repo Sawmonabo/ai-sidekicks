@@ -1,13 +1,25 @@
 import { Suspense, type ReactNode } from "react";
 import type { AccountSelection } from "@ai-sidekicks/contracts/account/sign-in";
-import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import type { MachineEntry } from "@ai-sidekicks/contracts/device";
+import {
+  useLinkedMachineSettings,
+  useMachineSettings,
+} from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { linkedSettingsTarget } from "#renderer/services/machine-settings/holder.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { LinkedSettingsTarget } from "#renderer/services/platform/bridge.js";
 import { MachineSettingSwitchRow } from "../../components/MachineSettingSwitchRow.js";
 import { PreferenceToggleRow } from "../../components/PreferenceToggleRow.js";
 import { Rename } from "../../components/Rename.js";
 import { SignInAddress, BrowserAddress } from "../../components/SignInAddress.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
-import { DEVICES_CONTROLS, deviceAwakeControl, remoteOffControl } from "./controls.js";
+import {
+  DEVICES_CONTROLS,
+  deviceAwakeControl,
+  linkedAwakeControl,
+  remoteOffControl,
+} from "./controls.js";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
@@ -39,10 +51,12 @@ export function AccountDevices({
   account,
   clock,
   locale,
+  settingsTarget,
 }: {
   readonly account: WebAccount;
   readonly clock: Clock;
   readonly locale: string;
+  readonly settingsTarget: LinkedSettingsTarget;
 }): ReactNode {
   const profile = account.snapshot().account;
   return (
@@ -59,6 +73,7 @@ export function AccountDevices({
           here={undefined}
           remoteControl={undefined}
           localControls={null}
+          settingsTarget={settingsTarget}
         />
       </div>
     </StandingContent>
@@ -134,6 +149,7 @@ function SignedIn({
   readonly browserDisplaced: boolean;
   readonly account: AccountSelection;
 }): ReactNode {
+  const selected = usePlatformBridge();
   const preferences = useMachineSettings(bridge);
   const clock = useClock();
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
@@ -148,10 +164,11 @@ function SignedIn({
       locale={locale}
       here={here}
       browserDisplaced={browserDisplaced}
-      remoteControl={preferences.snapshot.reading?.settings.remoteControl}
+      settingsTarget={linkedSettingsTarget(selected)}
+      remoteControl={bridge.web ? undefined : preferences.snapshot.reading?.settings.remoteControl}
       localControls={
-        <>
-          {!bridge.web && (
+        !bridge.web && (
+          <>
             <MachineSettingSwitchRow
               member="remoteControl"
               control={remote}
@@ -159,22 +176,48 @@ function SignedIn({
               isPastLoadingDelay={isPastLoadingDelay}
               descriptionLines={[remote.hint]}
             />
-          )}
-          <MachineSettingSwitchRow
-            member="keepAwakeForOtherDevices"
-            control={awake}
-            preferences={preferences}
-            isPastLoadingDelay={isPastLoadingDelay}
-            descriptionLines={[awake.hint]}
-          />
-        </>
+            <MachineSettingSwitchRow
+              member="keepAwakeForOtherDevices"
+              control={awake}
+              preferences={preferences}
+              isPastLoadingDelay={isPastLoadingDelay}
+              descriptionLines={[awake.hint]}
+            />
+          </>
+        )
       }
+    />
+  );
+}
+
+function LinkedAwake({
+  machine,
+  clock,
+  settingsTarget,
+}: {
+  readonly machine: MachineEntry;
+  readonly clock: Clock;
+  readonly settingsTarget: LinkedSettingsTarget;
+}): ReactNode {
+  const control = linkedAwakeControl(machine);
+  const { preferences, connected } = useLinkedMachineSettings(() =>
+    machine.remoteControl ? settingsTarget(machine.machineId) : undefined,
+  );
+  const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
+  return (
+    <MachineSettingSwitchRow
+      member="keepAwakeForOtherDevices"
+      control={control}
+      preferences={preferences}
+      isPastLoadingDelay={connected && isPastLoadingDelay}
+      descriptionLines={[control.hint]}
     />
   );
 }
 
 function Directory({
   selection,
+  settingsTarget,
   ...props
 }: Pick<
   DevicesPageProps,
@@ -186,7 +229,10 @@ function Directory({
   | "localControls"
   | "standalone"
   | "browserDisplaced"
-> & { readonly selection?: AccountSelection }): ReactNode {
+> & {
+  readonly selection?: AccountSelection;
+  readonly settingsTarget: LinkedSettingsTarget;
+}): ReactNode {
   const { source, clock, locale } = props;
   const account = "daemon" in source ? undefined : source;
   const Devices = findSettingsPageBody("devices");
@@ -212,6 +258,9 @@ function Directory({
         ports={ports}
         Address={props.standalone ? BrowserAddress : SignInAddress}
         anchor={(id) => settingsControlAnchor({ id, label: id }, "self")}
+        renderLinkedAwake={(machine) => (
+          <LinkedAwake machine={machine} clock={clock} settingsTarget={settingsTarget} />
+        )}
         renderPasskeys={(head, changed) =>
           account ? (
             <WebPasskeys

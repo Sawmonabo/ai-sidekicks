@@ -16,6 +16,9 @@ import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 /** The selected desktop, fixture or browser host. Rendered, never inferred. */
 export type PlatformBridgeSource = "live" | "fixture" | "web";
 
+/** Resolve an existing machine connection without changing the console's selection. */
+export type LinkedSettingsTarget = (id: MachineId) => PlatformBridge | WebMachine | undefined;
+
 /** A known notification target already names its computer. A pasted address does not. */
 export interface MachineNavigation {
   readonly current: MachineId | undefined;
@@ -35,6 +38,7 @@ export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "ke
   readonly web?: {
     readonly account: WebAccount;
     readonly machine: WebMachine;
+    readonly settingsTarget: LinkedSettingsTarget;
     readonly canPickFolder: boolean;
     guardSwitch(guard: (commit: () => void) => void): () => void;
   };

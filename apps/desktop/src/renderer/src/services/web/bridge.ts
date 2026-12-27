@@ -4,7 +4,7 @@ import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import type { PlatformBridge } from "../platform/bridge.js";
+import type { LinkedSettingsTarget, PlatformBridge } from "../platform/bridge.js";
 import { ClockLocale } from "../platform/clock-locale.js";
 import { PendingClipboardCopies } from "../platform/clipboard/pending-copies.js";
 import { formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
@@ -57,6 +57,15 @@ export class WebHost {
 
   /** Selecting a row never authorizes a notification held for another machine. */
   readonly select = (id: MachineId): void => this.#request(id);
+
+  /** A card may borrow an existing authenticated machine, never open or select one. */
+  readonly settingsTarget: LinkedSettingsTarget = (id) => {
+    if (this.#lifetime.signal.aborted || !this.#account.links(id)) return;
+    const machine = this.#machines.get(id);
+    if (!machine) return;
+    const selected = this.#current?.bridge;
+    return selected?.web?.machine === machine ? selected : machine;
+  };
 
   readonly close = (): void => {
     if (this.#lifetime.signal.aborted) return;
@@ -252,6 +261,7 @@ export class WebHost {
       web: {
         account: this.#account,
         machine,
+        settingsTarget: this.settingsTarget,
         canPickFolder: BROWSER_PICKS_FOLDERS,
         guardSwitch: (guard) => {
           if (view.signal.aborted) return () => undefined;

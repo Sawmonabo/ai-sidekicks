@@ -10,6 +10,7 @@ import "./BootCover.css";
 import { useState, type ReactNode } from "react";
 
 import { SelectedMachine } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import { WebDevices } from "#renderer/features/settings/index.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -106,6 +107,7 @@ function RemoteConnection({
   remote,
 }: NonNullable<BootCoverProps["connection"]>): React.JSX.Element {
   const retry = useDaemonStartAction(bridge.daemon.requestStart);
+  const [showDevices, setShowDevices] = useState(false);
   const name = useMachineName(bridge);
   const state = remote?.state;
   const waiting =
@@ -117,7 +119,7 @@ function RemoteConnection({
   return (
     <>
       <SelectedMachine bridge={bridge} />
-      {waiting ? null : <WorkingIndicator />}
+      {waiting || showDevices ? null : <WorkingIndicator />}
       <div className="meridian-boot-cover__card-line">
         <AnnouncedLine element="span" words={words} politeness="polite">
           {words}
@@ -136,6 +138,27 @@ function RemoteConnection({
           </button>
         ) : null}
       </div>
+      {bridge.web && (
+        <>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-expanded={showDevices}
+            onClick={() => setShowDevices(!showDevices)}
+          >
+            Devices
+          </button>
+          {showDevices && (
+            <section className="meridian-boot-cover__devices" aria-label="Devices">
+              <WebDevices
+                account={bridge.web.account}
+                clockLocale={bridge.clockLocale}
+                settingsTarget={bridge.web.settingsTarget}
+              />
+            </section>
+          )}
+        </>
+      )}
     </>
   );
 }

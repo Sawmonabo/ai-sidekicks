@@ -91,7 +91,11 @@ function MachineRequired({
           ? `Turn on Remote Control in Settings › Devices on ${formatWireString(current.name)}.`
           : "Sign in on a computer and turn on Remote Control in Settings › Devices."}
       </p>
-      <WebDevices account={account} clockLocale={host.clockLocale} />
+      <WebDevices
+        account={account}
+        clockLocale={host.clockLocale}
+        settingsTarget={host.settingsTarget}
+      />
     </main>
   );
 }
