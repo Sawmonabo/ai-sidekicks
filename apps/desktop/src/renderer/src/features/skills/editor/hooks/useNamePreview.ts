@@ -11,6 +11,7 @@ import type { FolderDraft } from "../draft.js";
 export function useNamePreview(
   draft: FolderDraft,
   skill: SkillListEntry | undefined,
+  hasServiceAnswered: boolean,
 ): {
   readonly result: SkillCallFormReadResponse | undefined;
   readonly forms: SkillListEntry["callForms"];
@@ -23,7 +24,7 @@ export function useNamePreview(
   const { name, projectId, base, availabilityChanges } = draft;
   const nameChanged = base?.name !== name;
   const needsPreview = nameChanged || availabilityChanges.length > 0;
-  const canPreview = needsPreview && name.trim() !== "";
+  const canPreview = hasServiceAnswered && needsPreview && name.trim() !== "";
   const read = useCallback(
     (signal: AbortSignal) =>
       callDaemon(

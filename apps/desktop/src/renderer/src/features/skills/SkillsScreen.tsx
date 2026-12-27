@@ -4,6 +4,7 @@ import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { useCatalogEditor } from "#renderer/registries/screens/hooks/useCatalogEditor.js";
 import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
 import { SkillEditor } from "./editor/SkillEditor.js";
@@ -27,9 +28,11 @@ export function Body({
     () => undefined,
   );
   if (route.kind !== "skills") throw new Error("The Skills screen requires a skills address.");
+  const editorKey = route.folder === "existing" ? `saved:${route.skillId}` : route.folder;
+  const editing = useCatalogEditor(editorKey, hasServiceAnswered);
   return (
     <section className="meridian-skills" aria-label="Skills">
-      {!hasServiceAnswered ? (
+      {!hasServiceAnswered && !editing ? (
         <CatalogHeader title="Skills" />
       ) : (
         <Activity mode={route.folder === undefined ? "visible" : "hidden"}>
@@ -41,14 +44,15 @@ export function Body({
           />
         </Activity>
       )}
-      {hasServiceAnswered && route.folder !== undefined && (
+      {editing && route.folder !== undefined && (
         <SkillEditor
+          hasServiceAnswered={hasServiceAnswered}
           route={route}
           saved={saved.value}
           onSaved={saved.publish}
           frameStore={frameStore}
           reading={reading}
-          key={route.folder === "new" ? route.folder : `saved:${route.skillId}`}
+          key={editorKey}
         />
       )}
     </section>

@@ -14,7 +14,10 @@ export type LeaveDecision = boolean | (() => void);
  * (another file of the same skill folder), so a move between them asks nothing.
  */
 export interface LeaveGuardRegistration {
-  readonly ask: () => Promise<LeaveDecision>;
+  /** A busy editor can decline immediately without opening a question. */
+  readonly ask: () => Promise<LeaveDecision> | false;
+  /** An in-place question needs its own screen visible, even behind a folded list. */
+  readonly inline?: boolean;
   /** Identity of the edit an answer covers when several windows must agree. */
   readonly edit?: () => unknown;
   readonly isStayingOn: (route: AppRoute) => boolean;
@@ -26,14 +29,19 @@ export interface LeaveGuardRegistration {
  */
 export class LeaveGuard {
   readonly #reportAskFailure: (failure: unknown) => void;
+  readonly #onInlineQuestion: (state: InlineQuestionState) => void;
   #registration: LeaveGuardRegistration | undefined;
   // The registration whose ask is in flight; cleared by its answer or its removal.
   #askingRegistration: LeaveGuardRegistration | undefined;
   #cancelMove: (() => void) | undefined;
 
   /** `reportAskFailure` hears an ask that threw or rejected; the window stays where it was. */
-  public constructor(reportAskFailure: (failure: unknown) => void) {
+  public constructor(
+    reportAskFailure: (failure: unknown) => void,
+    onInlineQuestion: (state: InlineQuestionState) => void,
+  ) {
     this.#reportAskFailure = reportAskFailure;
+    this.#onInlineQuestion = onInlineQuestion;
   }
 
   /**
@@ -51,11 +59,8 @@ export class LeaveGuard {
       if (this.#registration === registration) {
         this.#registration = undefined;
       }
-      if (this.#askingRegistration === registration) {
-        this.#askingRegistration = undefined;
-        this.#cancelMove?.();
-        this.#cancelMove = undefined;
-      }
+      const cancel = this.#cancelMove;
+      if (this.#settleAsk(registration)) cancel?.();
     };
   }
 
@@ -108,7 +113,7 @@ export class LeaveGuard {
       cancel?.();
       return false;
     }
-    let answer: Promise<LeaveDecision>;
+    let answer: Promise<LeaveDecision> | false;
     try {
       answer = registration.ask();
     } catch (failure: unknown) {
@@ -116,11 +121,16 @@ export class LeaveGuard {
       cancel?.();
       return false;
     }
+    if (answer === false) {
+      cancel?.();
+      return false;
+    }
     this.#askingRegistration = registration;
     this.#cancelMove = cancel;
+    if (registration.inline) this.#onInlineQuestion("asking");
     void answer.then(
       (isLeaving) => {
-        if (!this.#settleAsk(registration)) return;
+        if (!this.#settleAsk(registration, !isLeaving)) return;
         if (!isLeaving) {
           cancel?.();
           return;
@@ -148,12 +158,15 @@ export class LeaveGuard {
   }
 
   /** End the ask in flight if it is `registration`'s; false for an answer from a removed one. */
-  #settleAsk(registration: LeaveGuardRegistration): boolean {
+  #settleAsk(registration: LeaveGuardRegistration, keepEditing = false): boolean {
     if (this.#askingRegistration !== registration) {
       return false;
     }
     this.#askingRegistration = undefined;
     this.#cancelMove = undefined;
+    if (registration.inline) this.#onInlineQuestion(keepEditing ? "stay" : "closed");
     return true;
   }
 }
+
+type InlineQuestionState = "asking" | "stay" | "closed";

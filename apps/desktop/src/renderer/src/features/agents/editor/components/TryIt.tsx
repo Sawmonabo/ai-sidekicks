@@ -36,15 +36,17 @@ export function TryIt(props: {
   const { definition, reading, context } = props;
   const { bridge, frameStore, sessionStoreRegistry } = context;
   const controls = scratchControls.renderer();
-  const sections = useDraftProviderFailure() ? undefined : reading.sections;
+  const sections =
+    useDraftProviderFailure() || !context.hasServiceAnswered ? undefined : reading.sections;
   const live = useLatestRef(sections);
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ detail: string; retry?: Attempt }>();
   const [scratch, setScratch] = useState<SessionCreateResponse>();
   const [item, setItem] = useState<AgentQueueItemCreateResponse>();
-  const sessionStore = useActiveSessionStore(sessionStoreRegistry, scratch?.sessionId);
-  const sessions = useSessionDirectory(sessionDirectoryFeedFor(bridge), scratch !== undefined);
+  const activeId = context.hasServiceAnswered ? scratch?.sessionId : undefined;
+  const sessionStore = useActiveSessionStore(sessionStoreRegistry, activeId);
+  const sessions = useSessionDirectory(sessionDirectoryFeedFor(bridge), activeId !== undefined);
   const scroll = useDrawOverlayScrollbar<HTMLElement>();
   const binding = scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead;
   async function attempt(request: Attempt): Promise<void> {

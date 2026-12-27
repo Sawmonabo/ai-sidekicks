@@ -12,7 +12,7 @@ import { useId, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { MachineFolderDialog } from "#renderer/components/MachineFolderPicker/MachineFolderDialog.js";
 import { WindowToasts } from "./WindowToasts.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
-import { isScreenBehindList } from "#renderer/store/window/store.js";
+import { isScreenBehindList, visibleSessionsTrackList } from "#renderer/store/window/store.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
@@ -82,7 +82,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const banners = useWindowStore(frameStore, (state) => state.banners);
   // A boolean, so a window with no card up re-renders on nothing.
   const isModalDialogOpen = useWindowStore(frameStore, (state) => state.isModalDialogOpen);
-  const sessionsTrackList = useWindowStore(frameStore, (state) => state.sessionsTrackList);
+  const sessionsTrackList = useWindowStore(frameStore, visibleSessionsTrackList);
   const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const isSessionDetail = isFrameFolded && !isBehindList && isViewRoute(route);
@@ -129,7 +129,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       pendingFocus.current = undefined;
     if (sessionsTrackList === "notifications" && previous !== sessionsTrackList && !widened) {
       pendingFocus.current = firstEntry;
-    } else if (!isSessionDetail && !moved && sessionsTrackList === undefined && previous) {
+    } else if (
+      !isSessionDetail &&
+      !moved &&
+      sessionsTrackList === undefined &&
+      previous &&
+      !frameStore.getState().isAskingToLeave
+    ) {
       if (previous === "sessions") sessionsButton.current?.focus({ preventScroll: true });
       else pendingFocus.current = notificationsButton;
     }

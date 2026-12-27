@@ -31,6 +31,7 @@ export function useFolderEditor(
   listed: SkillListEntry | undefined,
   frameStore: WindowStore,
   onSaved: (skill: SkillListEntry) => void,
+  hasServiceAnswered: boolean,
 ): FolderEditor {
   const bridge = usePlatformBridge();
   const sections = useProviderSections();
@@ -59,7 +60,7 @@ export function useFolderEditor(
     (choice) =>
       draft.availabilityChanges.find((edit) => edit.provider === choice.provider) ?? choice,
   );
-  const preview = useNamePreview(draft, skill);
+  const preview = useNamePreview(draft, skill, hasServiceAnswered);
   const changes = useMemo(() => changedFields(draft), [draft]);
   const isDirty = changes.length > 0;
   const isReadOnly = base?.origin === "plugin";
@@ -81,6 +82,7 @@ export function useFolderEditor(
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({
+        inline: true,
         edit: () => status.current.draft,
         isStayingOn: (next) => {
           if (
@@ -97,7 +99,7 @@ export function useFolderEditor(
             : next.folder === "existing" && next.skillId === skillId;
         },
         ask: () => {
-          if (status.current.isSaving) return Promise.resolve(false);
+          if (status.current.isSaving) return false;
           askFile(undefined);
           return new Promise<LeaveDecision>((resolve) => setLeave(() => resolve));
         },
@@ -139,6 +141,7 @@ export function useFolderEditor(
 
   async function save(): Promise<void> {
     if (
+      !hasServiceAnswered ||
       providerFailure ||
       isSaving ||
       isReadOnly ||

@@ -48,7 +48,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const providerFailure = useDraftProviderFailure();
-  const providers = useBindingCatalog();
+  const providers = useBindingCatalog(props.context.hasServiceAnswered);
   const onlyProvider =
     providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
   const entries = state.status === "served" ? state.definitions : undefined;
@@ -84,7 +84,14 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const leaving = leave !== undefined;
   const dirty = changes.length !== 0;
   const canSave =
-    !providerFailure && !busy && !unavailable && !readOnly && !stale && dirty && !deleting;
+    props.context.hasServiceAnswered &&
+    !providerFailure &&
+    !busy &&
+    !unavailable &&
+    !readOnly &&
+    !stale &&
+    dirty &&
+    !deleting;
   const status = useLatestRef({ busy, dirty, draft });
   const committed = useRef(false);
   const interrupt = useRef<(() => void) | undefined>(undefined);
@@ -96,6 +103,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({
+        inline: true,
         edit: () => status.current.draft,
         isStayingOn: (next) =>
           committed.current ||
@@ -106,7 +114,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                   ? definitionId === undefined
                   : next.definition === "saved" && next.definitionId === definitionId)))),
         ask: () => {
-          if (status.current.busy) return Promise.resolve(false);
+          if (status.current.busy) return false;
           setDeleteEntry(undefined);
           return new Promise<LeaveDecision>((resolve) => setLeave(() => resolve));
         },
@@ -212,7 +220,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           <button
             type="button"
             className="meridian-action-button meridian-action-button--compact meridian-action-button--raised meridian-action-button--destructive"
-            disabled={busy || stale || deleting}
+            disabled={!props.context.hasServiceAnswered || busy || stale || deleting}
             onClick={() => setDeleteEntry(saved)}
           >
             Delete
@@ -315,7 +323,9 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 bindings={draft.bindings}
                 nativeProvider={nativeProviderOf(saved)}
                 onChange={
-                  readOnly || providerFailure ? undefined : (bindings) => change({ bindings })
+                  readOnly || providerFailure || !props.context.hasServiceAnswered
+                    ? undefined
+                    : (bindings) => change({ bindings })
                 }
               />
             </div>

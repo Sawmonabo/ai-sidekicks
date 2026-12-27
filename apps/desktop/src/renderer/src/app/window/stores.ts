@@ -1,6 +1,6 @@
 // Each open window's frame store, kept by the app so its commands act on the window used last,
-// and main's report of the background service, which every window shows, with whether the service
-// has answered since the app opened. A store is built when its window opens, on the address the
+// and main's report of the background service, which every window shows, with whether the current
+// release has answered. A store is built when its window opens, on the address the
 // window opened on, so it never publishes its default route over that address; it goes when its
 // window closes.
 
@@ -522,6 +522,26 @@ export class WindowStores {
     return this.#hasServiceAnswered;
   }
 
+  /** Open once per compatible service, releasing the old stream even on a rapid restart. */
+  public followService(open: () => Unsubscribe, pause: () => void): Unsubscribe {
+    let release: Unsubscribe | undefined;
+    const follow = (): void => {
+      if (this.hasServiceAnswered) {
+        release ??= open();
+      } else if (release) {
+        release();
+        release = undefined;
+        pause();
+      }
+    };
+    follow();
+    const stop = this.subscribe(follow);
+    return () => {
+      stop();
+      release?.();
+    };
+  }
+
   /** Hand main's newest report to every window's store, and to each one built after. */
   public publishMainProcessReport(report: MainProcessState): void {
     this.#latestReport = report;
@@ -539,7 +559,7 @@ export class WindowStores {
 
   /**
    * Hear every window open, close or come forward, every window's route move, and the service's
-   * first answer.
+   * readiness to serve the console.
    */
   public subscribe(listener: () => void): Unsubscribe {
     this.#listeners.add(listener);

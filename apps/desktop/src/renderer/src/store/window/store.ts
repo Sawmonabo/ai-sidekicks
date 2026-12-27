@@ -172,6 +172,8 @@ export interface WindowStoreState {
    * Derived from {@link WindowStore.modalDialogClaims}.
    */
   readonly isModalDialogOpen: boolean;
+  /** The leave guard keeps the questioned screen in front while it waits for an answer. */
+  readonly isAskingToLeave: boolean;
   readonly banners: readonly WindowBanner[];
   /**
    * The list the sessions track holds, or `undefined` while the track is closed. One cell, so the
@@ -236,15 +238,27 @@ export class WindowStore {
   /** What named the route the window opened at, while it still shows it; a move clears it. */
   #openingCause: WindowOpeningCause | undefined;
   #listBeforeFold: SessionsTrackList | undefined;
-  readonly #leaveGuard = new LeaveGuard((failure) => {
-    this.showToast({
-      title: "Couldn't check for unsaved changes",
-      detail: "Screen unchanged",
-      ink: "settled",
-      leaving: { kind: "close" },
-    });
-    recordRejectedRequest("store/window", "leave-ask-failed", failure);
-  });
+  readonly #leaveGuard = new LeaveGuard(
+    (failure) => {
+      this.showToast({
+        title: "Couldn't check for unsaved changes",
+        detail: "Screen unchanged",
+        ink: "settled",
+        leaving: { kind: "close" },
+      });
+      recordRejectedRequest("store/window", "leave-ask-failed", failure);
+    },
+    (question) => {
+      this.#store.setState({
+        isAskingToLeave: question === "asking",
+        // A refused save or Keep editing returns to the editor. On approval, leave the
+        // original selection intact for the close or navigation that asked the question.
+        ...(question === "stay" && this.getState().isFrameFolded
+          ? { sessionsTrackList: undefined, newSessionPicker: undefined }
+          : {}),
+      });
+    },
+  );
 
   public constructor(options: WindowStoreOptions = {}) {
     const initialRoute = options.initialRoute ?? DEFAULT_ROUTE;
@@ -265,6 +279,7 @@ export class WindowStore {
       routeWriteCount: 0,
       goneSessionRaise: undefined,
       isModalDialogOpen: false,
+      isAskingToLeave: false,
       banners: [],
       isFrameFolded: false,
       sessionsTrackList: initialRoute.kind === "sessions" ? "sessions" : undefined,
@@ -672,6 +687,7 @@ export class WindowStore {
    * holds `list`.
    */
   public toggleSessionsTrackList(list: SessionsTrackList): void {
+    if (isLeaveQuestionInFront(this.getState())) return;
     const { sessionsTrackList } = this.#store.getState();
     this.#store.setState({
       sessionsTrackList: sessionsTrackList === list ? undefined : list,
@@ -681,6 +697,7 @@ export class WindowStore {
 
   /** Open New session or put back the list the window held when it opened. */
   public toggleNewSessionPicker(): void {
+    if (isLeaveQuestionInFront(this.getState())) return;
     const { sessionsTrackList, newSessionPicker } = this.#store.getState();
     this.#store.setState(
       newSessionPicker === undefined
@@ -691,6 +708,7 @@ export class WindowStore {
 
   /** A press outside the picker keeps the sessions list in view. */
   public dismissNewSessionPicker(): void {
+    if (isLeaveQuestionInFront(this.getState())) return;
     this.#store.setState({ newSessionPicker: undefined });
   }
 
@@ -778,9 +796,14 @@ export class WindowStore {
   }
 }
 
+/** Retain the selected list during a leave question without covering the editor it belongs to. */
+export function visibleSessionsTrackList(state: WindowStoreState): SessionsTrackList | undefined {
+  return isLeaveQuestionInFront(state) ? undefined : state.sessionsTrackList;
+}
+
 /** A list replaces the destination only while the window is folded. */
 export function isScreenBehindList(state: WindowStoreState): boolean {
-  return state.isFrameFolded && state.sessionsTrackList !== undefined;
+  return state.isFrameFolded && visibleSessionsTrackList(state) !== undefined;
 }
 
 /**
@@ -803,4 +826,8 @@ export function goneSessionRaiseOfThisMove(state: WindowStoreState): GoneSession
  */
 export function documentReportsWindowFocus(ownerDocument: Document): boolean {
   return ownerDocument.hasFocus() && ownerDocument.visibilityState === "visible";
+}
+
+function isLeaveQuestionInFront(state: WindowStoreState): boolean {
+  return state.isFrameFolded && state.isAskingToLeave;
 }

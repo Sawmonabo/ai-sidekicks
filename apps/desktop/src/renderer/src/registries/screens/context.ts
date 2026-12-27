@@ -24,10 +24,8 @@ export interface ScreenContext {
    */
   readonly sessionStoreRegistry: SessionStoreRegistry;
   /**
-   * Whether the background service has answered since the app opened; it never goes back to false.
-   * Until it has, under the boot cover, a screen draws its own frame alone: its header, its page
-   * structure and its track, with every region that reads the service left empty, so nothing moves
-   * when the cover fades.
+   * Whether the current service and provider list have answered. Before first use a screen
+   * draws its frame alone. An open editor keeps its edits under the cover on a release change.
    */
   readonly hasServiceAnswered: boolean;
   /**

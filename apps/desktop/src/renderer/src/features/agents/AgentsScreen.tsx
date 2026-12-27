@@ -3,6 +3,7 @@ import { Activity, lazy, Suspense, useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { useCatalogEditor } from "#renderer/registries/screens/hooks/useCatalogEditor.js";
 import { PendingScreenBody } from "#renderer/registries/screens/PendingScreenBody.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import { useAgentDefinitions } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
@@ -31,7 +32,14 @@ export function Body(context: ScreenContext): React.JSX.Element {
   );
   if (route.kind !== "sidekicks" && route.kind !== "sidekicks-plugins")
     throw new Error("The Sidekicks screen requires a Sidekicks address.");
-  if (!hasServiceAnswered)
+  const editorKey =
+    route.kind === "sidekicks"
+      ? route.definition === "saved"
+        ? `saved:${route.definitionId}`
+        : route.definition
+      : undefined;
+  const editing = useCatalogEditor(editorKey, hasServiceAnswered);
+  if (!hasServiceAnswered && !editing)
     return (
       <section className="meridian-agents">
         <CatalogHeader title="Sidekicks" />
@@ -63,7 +71,7 @@ export function Body(context: ScreenContext): React.JSX.Element {
           <Suspense fallback={<PendingScreenBody />}>
             <Editor
               context={context}
-              key={route.definition === "new" ? "new" : route.definitionId}
+              key={editorKey}
               frameStore={frameStore}
               reading={reading}
               committed={committed.value}

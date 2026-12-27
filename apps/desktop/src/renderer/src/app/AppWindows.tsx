@@ -30,6 +30,7 @@ import { DefinitionOrderContext, definitionOrder } from "#renderer/store/agents/
 import { DraftStore } from "#renderer/store/drafts.js";
 import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
+import type { ProviderSectionsFeed } from "#renderer/store/providers/sections.js";
 import { useProviderSectionsState } from "#renderer/store/providers/hooks/useProviderSectionsState.js";
 import { type SessionBaseStateReader } from "#renderer/store/session/open/entry.js";
 import { entityProjectorRegistry } from "#renderer/registries/entity-projectors/registry.js";
@@ -148,9 +149,15 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   // The provider list is read once the service answers, and the windows stay under their boot
   // cover until it settles, so no screen draws a provider's name before the list holds it. A list
   // that could not be read lifts the cover too: each screen naming a provider then says it failed.
-  const providerSections = useProviderSectionsState(
-    hasServiceAnswered ? providerSectionsFeedFor(bridge) : undefined,
+  const providerFeed = useMemo<ProviderSectionsFeed>(
+    () => (deliver) =>
+      windowStores.followService(
+        () => providerSectionsFeedFor(bridge)(deliver),
+        () => deliver({ kind: "paused" }),
+      ),
+    [bridge, windowStores],
   );
+  const providerSections = useProviderSectionsState(providerFeed);
   const hasAppAnswered = hasServiceAnswered && providerSections.state.status !== "reading";
   const windowStoreUsedLast = useCallback(
     () => windowStores.commandWindow()?.store,

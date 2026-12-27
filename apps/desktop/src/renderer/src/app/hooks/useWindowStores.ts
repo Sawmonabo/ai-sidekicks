@@ -18,7 +18,7 @@ export interface AppWindowStores {
   readonly windowStores: WindowStores;
   /** The open windows with their stores, the one used last first, read again on each change. */
   readonly windows: readonly OpenWindowStore[];
-  /** Whether the service has answered since the app opened; it never goes back to false. */
+  /** Ordinary reconnects stay admitted. A different release must answer afresh. */
   readonly hasServiceAnswered: boolean;
 }
 

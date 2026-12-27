@@ -26,6 +26,7 @@ import { type FolderRoute, useFolderEditor } from "./hooks/useFolderEditor.js";
 /** One mounted editor per folder. A missing feed never drops text that has been edited. */
 export function SkillEditor({
   route,
+  hasServiceAnswered,
   frameStore,
   reading,
   saved,
@@ -34,6 +35,7 @@ export function SkillEditor({
   readonly saved: SkillListEntry | undefined;
   readonly onSaved: (skill: SkillListEntry) => void;
   readonly route: FolderRoute;
+  readonly hasServiceAnswered: boolean;
   readonly frameStore: WindowStore;
   readonly reading: SkillListReading;
 }): React.JSX.Element {
@@ -47,7 +49,7 @@ export function SkillEditor({
         ? saved
         : state.skills.find((entry) => entry.skillId === route.skillId && !entry.orphaned)
       : undefined;
-  const editor = useFolderEditor(route, listed, frameStore, onSaved);
+  const editor = useFolderEditor(route, listed, frameStore, onSaved, hasServiceAnswered);
   const { draft, change, open, openPath, skill, preview, question, askFile, isReadOnly, changes } =
     editor;
   const file = draft.files.find((entry) => entry.path === openPath);
@@ -63,8 +65,9 @@ export function SkillEditor({
       : draft.files.find(
           (entry) => entry.path === refusedPath || entry.originalPath === refusedPath,
         );
+  const providersUnavailable = !hasServiceAnswered || !!editor.providerFailure;
   const saveHeld =
-    !!editor.providerFailure ||
+    providersUnavailable ||
     editor.isSaving ||
     preview.isReading ||
     editor.isStale ||
@@ -279,8 +282,8 @@ export function SkillEditor({
             <SkillAvailability
               skill={skill}
               {...(editor.isDirty ? { draft } : {})}
-              isPending={!!editor.providerFailure}
-              scansVisible={!editor.providerFailure && !editor.isStale && !unavailable}
+              isPending={providersUnavailable}
+              scansVisible={!providersUnavailable && !editor.isStale && !unavailable}
               name={draft.name}
               availability={editor.availability}
               forms={preview.forms}

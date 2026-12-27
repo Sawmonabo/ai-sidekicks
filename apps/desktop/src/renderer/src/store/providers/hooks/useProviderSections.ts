@@ -1,6 +1,6 @@
 // The providers' sections a view draws, from the app's one provider store. The app holds every
-// screen back until the list has been read, so a view only ever finds it served or failed; a
-// failed list outside a draft throws to the view's error boundary, which draws its line with `Try again`.
+// screen back until the list has been read. A mounted editor can keep its labels while the
+// service restarts. Other views throw a failed read to their boundary.
 
 import { createContext, useContext, type Context } from "react";
 
@@ -51,11 +51,12 @@ type ScreenReading = ProviderSectionsReading & { readonly editing?: boolean };
 function servedSections(
   reading: ScreenReading | undefined,
 ): Extract<ProviderSectionsState, { readonly status: "served" }> {
+  if (reading?.editing && reading.state.status !== "served" && reading.state.last)
+    return reading.state.last;
   if (reading === undefined || reading.state.status === "reading") {
     throw new Error("Read the providers' sections only under a served provider list.");
   }
   if (reading.state.status === "failed") {
-    if (reading.editing && reading.state.last) return reading.state.last;
     throw new RereadableRefusalError(reading.state.refusal, reading.readAgain);
   }
   return reading.state;

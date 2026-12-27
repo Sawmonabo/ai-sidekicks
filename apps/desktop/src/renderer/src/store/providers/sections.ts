@@ -17,7 +17,7 @@ import { SharedFeed, type Feed, type FeedFold } from "../shared-feed.js";
  * sections in the service's order once it has, or `failed` when the list could not be read.
  */
 export type ProviderSectionsState =
-  | { readonly status: "reading" }
+  | { readonly status: "reading"; readonly last?: ServedProviders }
   | ServedProviders
   | ({ readonly status: "failed"; readonly last?: ServedProviders } & FailedProviders);
 
@@ -26,6 +26,7 @@ export type ProviderSectionsState =
  * stands, or word that the feed could not be read and nothing it holds is to be trusted.
  */
 export type ProviderSectionsFrame =
+  | { readonly kind: "paused" }
   | { readonly kind: "opening" }
   | ({ readonly kind: "list"; readonly sections: readonly ProviderSection[] } & ProviderPlaces)
   | ({ readonly kind: "section"; readonly section: ProviderSection } & ProviderPlaces)
@@ -87,10 +88,10 @@ function stateAfter(
       ? { ...state, retryStanding: "retrying" }
       : state;
   }
-  if (frame.kind === "lost") {
-    // Keep labels only for a mounted editor. A new bridge starts with a new fold.
-    const last =
-      state.status === "served" ? state : state.status === "failed" ? state.last : undefined;
+  if (frame.kind === "paused" || frame.kind === "lost") {
+    // A mounted editor can still name its bindings while the next service starts.
+    const last = state.status === "served" ? state : state.last;
+    if (frame.kind === "paused") return { status: "reading", ...(last && { last }) };
     return {
       status: "failed",
       refusal: frame.refusal,
