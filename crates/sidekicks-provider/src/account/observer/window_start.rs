@@ -302,15 +302,6 @@ impl ObserverShared {
             && self.live_turns.sessions_with_live_turns(id).is_empty()
     }
 
-    /// Preserve the payer selected before entering the home and provider queues.
-    pub(super) fn same_payer(payer: &RegisteredAccount, account: &RegisteredAccount) -> bool {
-        account.account_id == payer.account_id
-            && account.provider == payer.provider
-            && account.credential_generation == payer.credential_generation
-            && account.credential_home == payer.credential_home
-            && account.observed_auth_mode == payer.observed_auth_mode
-    }
-
     // The home and provider reader already belong to this read. Take only publication,
     // so the dispatch decision is ordered with the latest opt-out and no driver work
     // happens inside the hold.
@@ -328,7 +319,7 @@ impl ObserverShared {
             Err(ProviderAccountRegistryError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if !Self::same_payer(payer, &account) || !purpose.is_current(&self.settings.borrow()) {
+        if !payer.same_payer_as(&account) || !purpose.is_current(&self.settings.borrow()) {
             return Ok(None);
         }
         let id = account.account_id.clone();
@@ -385,7 +376,7 @@ impl ObserverShared {
         };
         // A switch, sign-in or regular turn may have arrived while waiting for the reader.
         let account = self.registry.read(payer.account_id.clone()).await?;
-        if !Self::same_payer(&payer, &account)
+        if !payer.same_payer_as(&account)
             || !self.can_start_windows(&account)
             || !self.can_read_account(&account, HealthObserver::Background)
         {

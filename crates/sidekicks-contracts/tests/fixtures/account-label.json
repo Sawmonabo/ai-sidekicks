@@ -30,6 +30,7 @@
     "signedInAt": "2026-08-31T00:00:00.000Z",
     "lastRefreshObservedAt": null,
     "signInNeededAtEstimate": null,
+    "resetCreditsAvailable": null,
     "memoryImport": null
   },
   "cases": [

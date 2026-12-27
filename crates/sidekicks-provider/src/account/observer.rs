@@ -869,6 +869,11 @@ impl ObserverShared {
             let account = publication.read(account_id.clone()).await?;
             self.publisher
                 .send_update(publication.health(&account, established_login));
+        } else if matches!(
+            reading.observation,
+            Some(ProviderObservation::Unanswered) | None
+        ) {
+            self.publish_reset_count(account).await?;
         }
         figures
     }

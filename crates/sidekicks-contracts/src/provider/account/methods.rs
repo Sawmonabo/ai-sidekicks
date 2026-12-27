@@ -1,8 +1,8 @@
 //! The `provider.account.*` methods not in the sign-in module (update, delete, current update,
-//! probe, memory import, usage list) and the namespace's method table. A credential crosses these
+//! probe, memory import, usage and resets) and the namespace's method table. A credential crosses these
 //! methods on one input, the register request's token, and on no output; a refusal of a supplied
-//! token names the condition that failed and never quotes the value. No request carries the
-//! credential generation, and an `accountId` always names an account the daemon already minted.
+//! token names the condition that failed and never quotes the value. Each reset request names the registration
+//! generation whose credit the person selected.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,12 +26,14 @@ use crate::provider::account::sign_in::{
     ProviderAccountSignInCodeSubmitRequest, ProviderAccountSignInCodeSubmitResponse,
     ProviderAccountSignInRequest, ProviderAccountSignInResponse,
 };
+use crate::provider::declaration::{ProviderDeclarationText, ProviderValueText};
 use crate::provider::id::ProviderId;
 use crate::session::cost::UsdMicros;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
 use crate::wire::date::WireDate;
+use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
@@ -302,6 +304,95 @@ pub struct ProviderAccountProbeResponse {
 pub struct ProviderAccountMemoryImportRequest {
     /// The account.
     pub account_id: ProviderAccountId,
+}
+
+/// The exact sign-in whose usage resets are requested. The registration must
+/// still match when the provider receives the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderUsageResetAccount {
+    /// The registered sign-in, including when it is not current.
+    pub account_id: ProviderAccountId,
+    /// The generation selected on screen.
+    pub credential_generation: CredentialGeneration,
+}
+
+/// One available usage reset as reported by the provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderUsageReset {
+    /// The exact identifier to redeem, never a position in the list.
+    pub credit_id: ProviderValueText,
+    /// The provider's title, omitted where it named none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderDeclarationText")]
+    pub title: Option<ProviderDeclarationText>,
+    /// Omitted for an unknown expiration. An explicit null means it never expires.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
+    #[garde(dive)]
+    pub expires_at: Option<Option<WireInstant>>,
+}
+
+/// A deliberate detailed reading. The provider can cap or omit the list independently of the count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderUsageResets {
+    /// How many the provider says are available, including those it did not list.
+    pub available_count: u32,
+    /// The available rows, earliest expiration first. Null when details could not be read.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<Vec<ProviderUsageReset>>")]
+    #[garde(dive)]
+    pub credits: Option<Vec<ProviderUsageReset>>,
+}
+
+/// One confirmed redemption. Reuse the entire request when retrying after a lost result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderUsageResetRequest {
+    /// The sign-in that offered the reset.
+    #[garde(dive)]
+    pub account: ProviderUsageResetAccount,
+    /// The provider's exact identifier.
+    pub credit_id: ProviderValueText,
+    /// A fresh UUID for this confirmation.
+    pub idempotency_key: ClientUuid,
+}
+
+/// The provider's answer to a confirmed request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum ProviderUsageResetOutcome {
+    /// The request succeeded, including when it succeeded before a retry.
+    Reset {
+        /// The remaining count from a new reading, or null if that read did not supply it.
+        #[serde(deserialize_with = "crate::wire::nullable")]
+        #[schemars(with = "crate::wire::NullableSchema<u32>")]
+        available_count: Option<u32>,
+    },
+    /// Usage is already below the limit.
+    NothingToReset {},
+    /// The selected credit is no longer available.
+    NoCredit {},
 }
 
 /// A usage read of one account.
@@ -611,6 +702,38 @@ methods! {
                 ProviderAccountCredentialHomeUnavailable,
             ],
         },
+        /// Request a fresh list of the selected account's usage resets.
+        ProviderAccountUsageResetsList = mutation "provider.account.usageResets.list" {
+            mutating: true,
+            params: ProviderUsageResetAccount,
+            result: ProviderUsageResets,
+            refusals: [
+                ProviderAccountPermissionDenied,
+                ProviderAccountNotFound,
+                ProviderAccountNotAuthenticated,
+                ProviderAccountSignInInFlight,
+                ProviderAccountCredentialHomeUnavailable,
+                ProviderCommandPathNotRunnable,
+                ProviderTimeout,
+                ProviderUnavailable,
+            ],
+        },
+        /// Redeem one confirmed credit on the same sign-in.
+        ProviderAccountUsageResetsRedeem = mutation "provider.account.usageResets.redeem" {
+            mutating: true,
+            params: ProviderUsageResetRequest,
+            result: ProviderUsageResetOutcome,
+            refusals: [
+                ProviderAccountPermissionDenied,
+                ProviderAccountNotFound,
+                ProviderAccountNotAuthenticated,
+                ProviderAccountSignInInFlight,
+                ProviderAccountCredentialHomeUnavailable,
+                ProviderCommandPathNotRunnable,
+                ProviderTimeout,
+                ProviderUnavailable,
+            ],
+        },
         /// Reads tokens and spend per account.
         ProviderAccountUsageList = query "provider.account.usage.list" {
             mutating: false,
@@ -625,7 +748,7 @@ methods! {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/account/methods",
     doc: "The `provider.account.*` methods not in the sign-in module (update, delete, current \
-          update, probe, memory import, usage list) and the namespace's method table.",
+          update, probe, memory import, usage and resets) and the namespace's method table.",
     definitions: &[
         Definition::read::<ProviderAccountUpdateRequest>(),
         Definition::read::<ProviderWakeHelperState>(),
@@ -643,6 +766,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountProbeOutcome>(),
         Definition::read::<ProviderAccountProbeResponse>(),
         Definition::read::<ProviderAccountMemoryImportRequest>(),
+        Definition::read::<ProviderUsageResetAccount>(),
+        Definition::read::<ProviderUsageReset>(),
+        Definition::read::<ProviderUsageResets>(),
+        Definition::read::<ProviderUsageResetRequest>(),
+        Definition::read::<ProviderUsageResetOutcome>(),
         Definition::read::<ProviderAccountUsageScope>(),
         Definition::read::<ProviderAccountUsageGrouping>(),
         Definition::read::<ProviderAccountUsageListRequest>(),

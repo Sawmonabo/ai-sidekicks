@@ -430,6 +430,10 @@ macro_rules! provider_account_arm {
             #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
             #[garde(dive)]
             pub sign_in_needed_at_estimate: Option<WireInstant>,
+            /// The latest reported number of available usage resets. Null when unknown.
+            #[serde(deserialize_with = "crate::wire::nullable")]
+            #[schemars(with = "crate::wire::NullableSchema<u32>")]
+            pub reset_credits_available: Option<u32>,
             /// The provider's latest memory import, or `null` until it has run.
             #[serde(deserialize_with = "crate::wire::nullable")]
             #[schemars(with = "crate::wire::NullableSchema<ProviderAccountMemoryImportOutcome>")]

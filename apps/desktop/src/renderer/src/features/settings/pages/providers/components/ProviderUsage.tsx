@@ -1,6 +1,10 @@
-import { showsUsageControls } from "../targets.js";
+import { UsageResets } from "#renderer/components/UsageResets/UsageResets.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { useUsageResets } from "#renderer/services/provider-accounts/hooks/useUsageResets.js";
+import { resetControl, showsUsageControls } from "../targets.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { useMemo, type ReactNode } from "react";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
@@ -80,6 +84,7 @@ function AccountList({
     return {
       account,
       quotas,
+      resets: resetControl(section, account),
       canReadLimits: showsUsageControls(account, quotas.length > 0),
     };
   });
@@ -122,7 +127,7 @@ function AccountList({
   return (
     <>
       <ul className="meridian-accounts__rows" data-provider={section.provider}>
-        {rows.map(({ account, quotas, canReadLimits }) => (
+        {rows.map(({ account, quotas, canReadLimits, resets }) => (
           <li key={account.accountId} className="meridian-accounts__item">
             <AccountRow
               account={account}
@@ -137,6 +142,13 @@ function AccountList({
                 now={now}
                 label={account.label}
                 readsByTurn={account.observedAuthMode === "oauthToken"}
+              />
+            )}
+            {resets && (
+              <AccountResets
+                key={account.credentialGeneration}
+                account={account}
+                control={resets}
               />
             )}
             <AccountSpendLine
@@ -183,5 +195,37 @@ function AccountList({
         </>
       )}
     </>
+  );
+}
+
+function AccountResets({
+  account,
+  control,
+}: {
+  readonly account: ListedProviderAccount;
+  readonly control: NonNullable<ReturnType<typeof resetControl>>;
+}): ReactNode {
+  const resets = useUsageResets(account);
+  const count = account.resetCreditsAvailable;
+  return (
+    <div className="meridian-accounts__controls" {...settingsControlAnchor(control)}>
+      <UsageResets
+        {...resets}
+        label={control.label}
+        disabled={count === 0}
+        className="meridian-settings-page__action meridian-action-button"
+      />
+      <span>
+        {count === null ? (
+          "Check availability"
+        ) : count === 0 ? (
+          "None available"
+        ) : (
+          <>
+            <WireFigure value={formatCount(count)} /> available
+          </>
+        )}
+      </span>
+    </div>
   );
 }

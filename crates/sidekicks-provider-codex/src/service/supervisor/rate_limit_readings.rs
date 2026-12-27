@@ -187,7 +187,7 @@ impl CodexService {
     /// since it was sent laid over it, replaces the readings, unless a hard stop or a read sent
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
-    pub(crate) fn rate_limit_read_hook(&self) -> CodexAnswerHook {
+    pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> CodexAnswerHook {
         let sent = {
             let mut routing = self.lock_routing();
             routing.rate_limits.select_login(self);
@@ -196,7 +196,10 @@ impl CodexService {
         let routing = Arc::clone(&self.routing);
         Box::new(move |answer: Option<&RawValue>| {
             let reply = answer.and_then(|reply| serde_json::from_str::<Value>(reply.get()).ok());
-            lock(&routing).rate_limits.answer_read(sent, reply.as_ref());
+            let reply = reply
+                .as_ref()
+                .filter(|value| crate::rate_limits::matches_workspace(value, workspace.as_deref()));
+            lock(&routing).rate_limits.answer_read(sent, reply);
         })
     }
 

@@ -40,6 +40,7 @@ mod probe;
 mod registration;
 mod sign_in;
 mod usage;
+mod usage_resets;
 
 /// What the `provider.account.*` methods act through.
 pub(crate) struct ProviderAccountMethodSources {
@@ -87,6 +88,7 @@ pub(crate) fn register_provider_account_methods(
     let sources = Arc::new(sources);
     list::register_provider_account_list(registry, &sources)?;
     usage::register_account_usage(registry, &sources)?;
+    usage_resets::register_usage_resets(registry, &sources)?;
     registration::register_provider_account_registration(registry, &sources)?;
     probe::register_provider_account_probe(registry, &sources)?;
     credential_home::register_provider_account_credential_home_reset(registry, &sources)?;

@@ -266,6 +266,10 @@ async fn read_section(
         allows_extended_goal_spelling: descriptor.allows_extended_goal_spelling,
         settings_file_word: declaration_text(descriptor.settings_file_word),
         token_limits_line: descriptor.token_limits_line.map(declaration_text),
+        reset_auth_mode: driver
+            .account_legs()
+            .usage_reset_legs()
+            .map(|legs| legs.auth_mode()),
         plan_words: UniqueList::new(descriptor.plan_words())
             .expect("the driver declares distinct plan ids"),
         built_in_tools: UniqueList::new(built_in_tools)

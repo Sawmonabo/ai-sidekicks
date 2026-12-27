@@ -46,7 +46,8 @@ static ACCOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
          (SELECT outcome FROM provider_memory_imports WHERE provider = provider_accounts.provider),
          distribution_homes,
-         sign_in_needed_at_estimate, credential_home_identity
+         sign_in_needed_at_estimate, credential_home_identity,
+         CASE WHEN token_replacement_pending = 0 THEN reset_credits_available END
     FROM provider_accounts
    WHERE removal_intent = 0"
     )
@@ -210,6 +211,16 @@ pub(super) fn read_written_account(
 }
 
 impl RegisteredAccount {
+    /// Match the sign-in selected before entering the home and provider queues.
+    /// A default or billing change does not change the sign-in.
+    pub fn same_payer_as(&self, other: &Self) -> bool {
+        self.account_id == other.account_id
+            && self.provider == other.provider
+            && self.credential_generation == other.credential_generation
+            && self.credential_home == other.credential_home
+            && self.observed_auth_mode == other.observed_auth_mode
+    }
+
     /// The account as `provider.account.*` sends it: an observed health state with its time, or
     /// `indeterminate` with the time where one was observed. Login estimates never decide health.
     pub fn to_provider_account(&self) -> ProviderAccount {
@@ -236,6 +247,7 @@ impl RegisteredAccount {
                     signed_in_at: self.signed_in_at.clone(),
                     last_refresh_observed_at: self.last_refresh_observed_at.clone(),
                     sign_in_needed_at_estimate: self.sign_in_needed_at_estimate.clone(),
+                    reset_credits_available: self.reset_credits_available,
                     memory_import: self.memory_import.clone(),
                 }
             };
@@ -298,6 +310,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         signed_in_at: optional_text_column(row, 14, WireInstant::try_from)?,
         sign_in_needed_at_estimate: optional_text_column(row, 18, WireInstant::try_from)?,
         last_refresh_observed_at: optional_text_column(row, 15, WireInstant::try_from)?,
+        reset_credits_available: row.get(20)?,
         memory_import: optional_text_column(row, 16, |text| serde_json::from_str(&text))?,
     })
 }

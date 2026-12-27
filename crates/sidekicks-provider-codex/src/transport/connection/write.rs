@@ -19,7 +19,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, ConnectionShared, ServiceMessageWriter,
+    CODEX_REQUEST_TIMEOUT, CodexAnswerHook, CodexAppServerConnection, ConnectionShared,
+    ServiceMessageWriter,
 };
 use crate::app_server_protocol::{THREAD_DELETE_METHOD, ThreadDeleteParams};
 use crate::privacy::LaunchSettings;
@@ -269,6 +270,25 @@ impl<'a> CodexRequests<'a> {
         params: &(impl Serialize + Sync),
     ) -> Result<Box<RawValue>, CodexError> {
         self.request_within(method, params, CODEX_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Apply an ordered reply to the same selection held through dispatch.
+    /// Fails as [`CodexAppServerConnection::request_ordered`] does.
+    pub(crate) async fn request_ordered(
+        self,
+        method: &str,
+        params: &(impl Serialize + Sync),
+        on_answered: CodexAnswerHook,
+    ) -> Result<Box<RawValue>, CodexError> {
+        self.connection
+            .request_hooked(
+                method,
+                params,
+                CODEX_REQUEST_TIMEOUT,
+                Some(on_answered),
+                self.dispatch,
+            )
             .await
     }
 

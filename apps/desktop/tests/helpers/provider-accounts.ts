@@ -47,6 +47,7 @@ export function account(overrides: Partial<ProviderAccount> = {}): ProviderAccou
     signedInAt: null,
     signInNeededAtEstimate: null,
     lastRefreshObservedAt: null,
+    resetCreditsAvailable: null,
     memoryImport: null,
     ...overrides,
   } as ProviderAccount;

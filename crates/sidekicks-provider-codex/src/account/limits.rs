@@ -68,6 +68,7 @@ pub(super) async fn observe_codex_limits(
     // A pasted key lives in memory. Any auth.json on that home belongs to another login.
     let token_home = matches!(home.kind, CodexHomeKind::Account(_)).then_some(&folders);
     let before = read_renewal(token_home).await?;
+    let workspace = before.as_ref().and_then(|home| home.workspace.as_deref());
     let read = {
         let held = legs
             .registry
@@ -76,7 +77,7 @@ pub(super) async fn observe_codex_limits(
         let selected = &held;
         selected
             .access(|service| async move {
-                let limits = legs.rate_limits.read_whole(&service).await;
+                let limits = legs.rate_limits.read_whole(&service, workspace).await;
                 // A second account request must still use the selected home.
                 selected.verify().await?;
                 finish_limits_read(limits, &service).await
@@ -93,12 +94,12 @@ pub(super) async fn observe_codex_limits(
                     .and_then(WireInstant::from_timestamp),
                 windows: read.windows,
             }),
-            Some(read.reset_credits_available),
+            Some(read.reset_credits.map(|summary| summary.available_count)),
             None,
         ),
         LimitsRead::Read { read, .. } => (
             ProviderObservation::Unanswered,
-            Some(read.reset_credits_available),
+            Some(read.reset_credits.map(|summary| summary.available_count)),
             None,
         ),
         LimitsRead::Refused {
@@ -196,7 +197,8 @@ async fn judge_renewal(
     }
     let after = read_renewal(Some(folders)).await?;
     let is_unchanged = after.is_some_and(|after| {
-        after.last_refresh == before.last_refresh
+        after.workspace == before.workspace
+            && after.last_refresh == before.last_refresh
             && after.access_token_expiry == before.access_token_expiry
     });
     let mut dead_renewals = lock(&legs.dead_renewals);

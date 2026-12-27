@@ -39,6 +39,7 @@ const REGISTERED: ProviderAccountRegisterResponse = {
     signedInAt: null,
     signInNeededAtEstimate: null,
     lastRefreshObservedAt: null,
+    resetCreditsAvailable: null,
     memoryImport: null,
   },
 };

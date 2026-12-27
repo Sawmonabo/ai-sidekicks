@@ -257,6 +257,8 @@ pub struct RegisteredAccount {
     pub sign_in_needed_at_estimate: Option<WireInstant>,
     /// When the credential was last seen renewed, `None` for none seen.
     pub last_refresh_observed_at: Option<WireInstant>,
+    /// The number of available usage resets known on this sign-in.
+    pub reset_credits_available: Option<u32>,
     /// The provider's latest memory import, `None` until it has run.
     pub memory_import: Option<ProviderAccountMemoryImportOutcome>,
 }

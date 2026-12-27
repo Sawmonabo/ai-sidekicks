@@ -70,6 +70,7 @@ const CODEX_SENT_TYPES: &[&str] = &[
     "ConfigBatchWriteParams",
     "ThreadRevertParams",
     "GetAccountRateLimitsParams",
+    "ConsumeAccountRateLimitResetCreditParams",
     "ThreadSetNameParams",
     "ThreadReadParams",
     "EnvironmentAddParams",

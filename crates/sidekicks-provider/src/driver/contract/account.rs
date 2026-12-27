@@ -42,6 +42,7 @@ use crate::driver::contract::error::DriverError;
 use crate::port::usage_sink::ProviderQuotaWindow;
 use crate::wsl::{GuestDispatch, GuestHome};
 
+pub mod usage_resets;
 mod window_turn;
 pub use window_turn::WindowTurnReceipt;
 
@@ -93,6 +94,11 @@ pub trait ProviderAccountLegs: Send + Sync {
     /// These legs as the provider's limits read, which the background observer runs; `None` for a
     /// provider with no limits read, whose accounts are then never observed.
     fn observe_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderObserveLegs>>;
+
+    /// The provider's earned usage resets where it supports them.
+    fn usage_reset_legs(&self) -> Option<&dyn usage_resets::ProviderUsageResetLegs> {
+        None
+    }
 
     /// These legs as the provider's memory import, which `provider.account.memory.import` runs;
     /// `None` for a provider that keeps no memory of the person's own.

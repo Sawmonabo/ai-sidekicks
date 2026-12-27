@@ -19,7 +19,7 @@ use crate::mcp::server::config::ProviderMcpDeclaration;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::{Place, WslPlace};
-use crate::provider::account::record::PROVIDER_ACCOUNT_PLAN_MAX_LEN;
+use crate::provider::account::record::{PROVIDER_ACCOUNT_PLAN_MAX_LEN, ProviderAuthMode};
 use crate::provider::declaration::{
     ProviderDeclarationId, ProviderDeclarationText, ProviderRow, ProviderSessionOption,
     ProviderValue,
@@ -364,6 +364,14 @@ pub struct ProviderSection {
     )]
     #[schemars(with = "ProviderDeclarationText")]
     pub token_limits_line: Option<ProviderDeclarationText>,
+    /// The sign-in kind eligible to redeem usage resets. Omitted for providers without resets.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderAuthMode")]
+    pub reset_auth_mode: Option<ProviderAuthMode>,
     /// The words its plan ids read as, unique by plan id; may be empty.
     #[garde(dive)]
     pub plan_words: UniqueList<ProviderPlanWord, 0, { usize::MAX }>,

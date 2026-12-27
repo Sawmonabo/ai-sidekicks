@@ -40,6 +40,7 @@ function account(overrides: Partial<ProviderAccount> = {}): ProviderAccount {
     signedInAt: null,
     signInNeededAtEstimate: null,
     lastRefreshObservedAt: null,
+    resetCreditsAvailable: null,
     memoryImport: null,
     ...overrides,
   } as ProviderAccount;

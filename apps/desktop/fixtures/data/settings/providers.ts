@@ -87,6 +87,7 @@ export const WORK_ACCOUNT: ProviderAccount = {
   signedInAt: "2025-12-02T09:00:00.000Z",
   signInNeededAtEstimate: "2026-01-01T09:00:00.000Z",
   lastRefreshObservedAt: null,
+  resetCreditsAvailable: null,
   memoryImport: null,
 };
 
@@ -106,6 +107,7 @@ const PERSONAL_ACCOUNT: ProviderAccount = {
   signedInAt: null,
   signInNeededAtEstimate: null,
   lastRefreshObservedAt: null,
+  resetCreditsAvailable: null,
   memoryImport: null,
 };
 
@@ -123,6 +125,7 @@ const TOKEN_ACCOUNT: ProviderAccount = {
   signedInAt: null,
   signInNeededAtEstimate: null,
   lastRefreshObservedAt: null,
+  resetCreditsAvailable: null,
   memoryImport: null,
 };
 

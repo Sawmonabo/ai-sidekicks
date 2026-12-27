@@ -28,8 +28,9 @@ pub(crate) const CODEX_AUTH_FILE_NAME: &str = "auth.json";
 const CODEX_AUTH_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What a Codex home's `auth.json` says of its sign-in's renewal.
-#[derive(Debug)]
 pub(crate) struct CodexAuthFile {
+    /// The workspace bound to this sign-in. Kept off the wire and out of diagnostics.
+    pub(crate) workspace: Option<String>,
     /// When Codex last wrote renewed tokens, absent before the first renewal.
     pub(crate) last_refresh: Option<Timestamp>,
     /// The access token's `exp` claim, absent when Codex's token has no readable expiry.
@@ -152,8 +153,12 @@ pub(crate) async fn read_codex_auth_file(
         .map_err(|_private| CodexAuthFileError::LastRefresh)?;
     let access_token_expiry = members
         .tokens
+        .as_ref()
         .and_then(|CredentialObject(tokens)| read_expiry(&tokens.access_token));
     Ok(Some(CodexAuthFile {
+        workspace: members
+            .tokens
+            .and_then(|CredentialObject(tokens)| tokens.account_id),
         last_refresh,
         access_token_expiry,
     }))

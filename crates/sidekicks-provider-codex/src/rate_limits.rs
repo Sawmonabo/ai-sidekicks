@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::provider::account::methods::{ProviderUsageReset, ProviderUsageResets};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::run_host::{
     LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
 };
@@ -36,10 +39,11 @@ use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests, read_codex_object,
 };
 use crate::usage_limit_signal::{
-    CodexRateLimitObservation, observe_codex_rate_limit_read, read_codex_epoch_seconds,
+    CodexRateLimitObservation, codex_epoch_seconds_to_wire_instant, observe_codex_rate_limit_read,
+    read_codex_epoch_seconds,
 };
 
 /// Offer a lower-credit model after the lead rests. The engine checks the run and dismissals
@@ -240,14 +244,13 @@ struct FiledRateLimits {
 
 /// What one whole read of an account's rate limits answered: every window it named, the plan its
 /// reply named, and its reset credits.
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodexRateLimitRead {
     /// Every window the reply named, the account's whole set.
     pub(crate) windows: Vec<ProviderQuotaWindow>,
     /// The plan the reply named, in Codex's own word.
     pub(crate) plan: Option<String>,
     /// The limit resets the account can redeem, `None` where the reply carried no count.
-    pub(crate) reset_credits_available: Option<u32>,
+    pub(crate) reset_credits: Option<ProviderUsageResets>,
 }
 
 /// Who records a read's windows.
@@ -286,6 +289,65 @@ pub(crate) async fn thread_rate_limits(
     Some(observe_codex_rate_limit_read(&limits))
 }
 
+/// Codex can omit the workspace. An explicit mismatch must not replace either
+/// the selected sign-in's windows or its count.
+pub(crate) fn matches_workspace(reply: &Value, workspace: Option<&str>) -> bool {
+    match (workspace, reply.get("accountId")) {
+        (Some(expected), Some(actual)) if !actual.is_null() => actual.as_str() == Some(expected),
+        _ => true,
+    }
+}
+
+// A count can exceed a capped detail list. No synthetic credit is redeemable:
+// only a specific available reset has an identifier a confirmation can name.
+fn read_reset_credits(summary: &Value) -> Option<ProviderUsageResets> {
+    let available_count = u32::try_from(summary.get("availableCount")?.as_u64()?).ok()?;
+    let credits = summary
+        .get("credits")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            let mut available: Vec<_> = rows
+                .iter()
+                .filter_map(|row| {
+                    if row["status"] != "available" {
+                        return None;
+                    }
+                    let credit_id = FreeFormText::new(row["id"].as_str()?.to_owned()).ok()?;
+                    let title = row["title"]
+                        .as_str()
+                        .and_then(|title| FreeFormText::new(title.trim().to_owned()).ok());
+                    let expires_at = match row.get("expiresAt") {
+                        Some(Value::Null) => Some(None),
+                        Some(raw) => raw
+                            .as_f64()
+                            .and_then(codex_epoch_seconds_to_wire_instant)
+                            .map(Some),
+                        None => None,
+                    };
+                    Some(ProviderUsageReset {
+                        credit_id,
+                        title,
+                        expires_at,
+                    })
+                })
+                .collect();
+            available.sort_by_key(|credit| {
+                credit
+                    .expires_at
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .and_then(WireInstant::timestamp)
+                    .unwrap_or(jiff::Timestamp::MAX)
+            });
+            available.truncate(available_count as usize);
+            available
+        });
+    Some(ProviderUsageResets {
+        available_count,
+        credits,
+    })
+}
+
 impl CodexRateLimitFiling {
     /// A filing into the usage record `usage` registers, having recorded nothing yet.
     pub(crate) fn new(usage: Arc<PortRegistration<Arc<dyn UsageSink>>>) -> Self {
@@ -303,7 +365,21 @@ impl CodexRateLimitFiling {
         &self,
         service: &CodexService,
     ) -> Result<CodexRateLimitRead, CodexError> {
-        let read = self.request(service).await?;
+        let connection = service.connection()?;
+        self.read_for_account(service, (&connection).into(), None, false)
+            .await
+    }
+
+    /// Request the separate credit lookup only for the person's explicit list.
+    /// Fails as the ordinary read does.
+    pub(crate) async fn read_for_account(
+        &self,
+        service: &CodexService,
+        requests: CodexRequests<'_>,
+        workspace: Option<&str>,
+        credit_details: bool,
+    ) -> Result<CodexRateLimitRead, CodexError> {
+        let read = Self::request(service, requests, workspace, credit_details).await?;
         self.file_reading(service, Filing::Record).await;
         Ok(read)
     }
@@ -315,8 +391,10 @@ impl CodexRateLimitFiling {
     pub(crate) async fn read_whole(
         &self,
         service: &CodexService,
+        workspace: Option<&str>,
     ) -> Result<CodexRateLimitRead, CodexError> {
-        let read = self.request(service).await?;
+        let connection = service.connection()?;
+        let read = Self::request(service, (&connection).into(), workspace, false).await?;
         self.file_reading(service, Filing::RecordedByCaller).await;
         Ok(read)
     }
@@ -333,13 +411,21 @@ impl CodexRateLimitFiling {
     }
 
     // Sends the read on `service` and reads its reply, keeping its readings at the answer's place.
-    async fn request(&self, service: &CodexService) -> Result<CodexRateLimitRead, CodexError> {
-        let reply = service
-            .connection()?
+    async fn request(
+        service: &CodexService,
+        requests: CodexRequests<'_>,
+        workspace: Option<&str>,
+        credit_details: bool,
+    ) -> Result<CodexRateLimitRead, CodexError> {
+        let mut params = rate_limit_params(None);
+        if credit_details {
+            params.exclude_reset_credit_details = None;
+        }
+        let reply = requests
             .request_ordered(
                 ACCOUNT_RATE_LIMITS_READ_METHOD,
-                &rate_limit_params(None),
-                service.rate_limit_read_hook(),
+                &params,
+                service.rate_limit_read_hook(workspace.map(str::to_owned)),
             )
             .await?;
         let reply: Value =
@@ -349,6 +435,12 @@ impl CodexRateLimitFiling {
                     .to_owned(),
                 cause: Some(Box::new(error)),
             })?;
+        if !matches_workspace(&reply, workspace) {
+            return Err(CodexError::Transport {
+                detail: "The Codex usage reading belongs to another workspace.".to_owned(),
+                cause: None,
+            });
+        }
         let observation = observe_codex_rate_limit_read(&reply);
         let read = CodexRateLimitRead {
             windows: compose_codex_quota_windows(&observation),
@@ -357,11 +449,9 @@ impl CodexRateLimitFiling {
                 .and_then(|snapshot| snapshot.get("planType"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            reset_credits_available: reply
+            reset_credits: reply
                 .get("rateLimitResetCredits")
-                .and_then(|credits| credits.get("availableCount"))
-                .and_then(Value::as_u64)
-                .and_then(|count| u32::try_from(count).ok()),
+                .and_then(read_reset_credits),
         };
         Ok(read)
     }

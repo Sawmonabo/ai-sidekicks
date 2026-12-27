@@ -5,7 +5,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{
+    ProviderAccountId, ProviderAccountNotification,
+};
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 
@@ -29,7 +31,50 @@ const CHECK_NOW_FLOOR: Duration = Duration::from_mins(1);
 // the last reading to report if the home or dispatch is no longer available.
 type ReadGate = ControlFlow<AccountReadAnswer, Option<AccountReading>>;
 
+impl super::ProviderAccountObserver {
+    /// Resolve an explicit usage-reset action under the caller's account hold.
+    /// Existing backoff applies, but a cached count cannot supply a detailed list.
+    /// Fails on a missing account, a missing home or an unavailable registry.
+    pub async fn usage_reset_folders(
+        &self,
+        id: &ProviderAccountId,
+    ) -> Result<Option<ProviderAccountFolders>, ProviderAccountObserverError> {
+        let shared = &self.shared;
+        if ladder::hold_in_force(&shared.registry, id, shared.wall_clock.now())
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        shared
+            .account_reader
+            .resolve_account_folders(id.clone())
+            .await
+            .map(Some)
+            .map_err(ProviderAccountObserverError::Folders)
+    }
+}
+
 impl ObserverShared {
+    /// A count can arrive without windows. Publish that change without treating
+    /// an otherwise unanswered read as a login or usage recovery.
+    pub(super) async fn publish_reset_count(
+        &self,
+        previous: &RegisteredAccount,
+    ) -> Result<(), ProviderAccountObserverError> {
+        let publication = self.registry.publication().await;
+        let current = publication.read(previous.account_id.clone()).await?;
+        if previous.same_payer_as(&current)
+            && current.reset_credits_available != previous.reset_credits_available
+        {
+            self.publisher
+                .publish(ProviderAccountNotification::AccountChanged {
+                    account: current.to_provider_account(),
+                });
+        }
+        Ok(())
+    }
+
     /// Start a due read tied to the job's current interval.
     pub(super) fn spawn_read(
         self: Arc<Self>,
@@ -168,7 +213,7 @@ impl ObserverShared {
         };
         // The provider queue may have kept this home waiting while settings changed.
         let account = self.registry.read(payer.account_id.clone()).await?;
-        if !Self::same_payer(&payer, &account) {
+        if !payer.same_payer_as(&account) {
             return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last: None }));
         }
         let last = match self.read_gate(&account, asker, interval.as_ref()).await? {

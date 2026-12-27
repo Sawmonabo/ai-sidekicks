@@ -68,13 +68,7 @@ CREATE TABLE provider_accounts (
   read_held_until       TEXT,  -- RFC 3339 UTC when the latest hold ends; NULL until a read is first held. While it lies ahead the probe verb answers with the wait rather than reading; once it has passed, the next read runs and its answer moves `read_hold_rung`
   limits_read_at        TEXT,  -- RFC 3339 UTC when the last complete limits read was taken. NULL before the first and for sparse readings. Each stored window on the same credential generation reads back as read no earlier than this (`provider.account.list` takes the later of the two), and a read that changed no window writes only this column, never a `usage.rateLimit.updated` event: the read's time is state, not history, so the screen's `read <time>` stays current without the log growing every few minutes. A rebuild of the window readings leaves it, since it lives on the registry's row
   reset_credits_available INTEGER
-                        CHECK(reset_credits_available IS NULL OR reset_credits_available >= 0),  -- a Codex account's redeemable limit resets, `rateLimitResetCredits.availableCount` from its last limits read, which carries the count even with the separate reset-credit detail lookup skipped (Spec-025 §Per-limit provider quota). NULL where the read carried none or on a Claude Code account, which the surface reads as `Check availability`, never as none
-  memory_import_outcome TEXT
-                        CHECK(memory_import_outcome IS NULL
-                          OR memory_import_outcome IN ('imported', 'nothingToImport')),  -- the account's one memory import: NULL until it runs, then `imported` with its count and time, or `nothingToImport` with neither. The outcome is kept, and a repeat is refused
-  memory_import_count   INTEGER
-                        CHECK(memory_import_count IS NULL OR memory_import_count >= 1),  -- how much an `imported` outcome copied
-  memory_imported_at    TEXT,  -- RFC 3339 UTC of an `imported` outcome
+                        CHECK(reset_credits_available IS NULL OR reset_credits_available >= 0),  -- a Codex account's redeemable limit resets, `rateLimitResetCredits.availableCount` from its last limits read, which carries the count even with the separate reset-credit detail lookup skipped (Spec-025 §Per-limit provider quota). NULL when the count is unknown. Eligible sign-ins show `Check availability` for NULL. Other sign-ins have no redemption control
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL,
   -- The stored observation is a PAIR, and the pair is enforced rather than asserted: a reading with
@@ -82,12 +76,16 @@ CREATE TABLE provider_accounts (
   -- timestamp for nothing. Either half-populated row would make the readiness projection serve an
   -- incoherent observation, so the database refuses both instead of leaving it to every writer.
   CHECK ((health_state IS NULL) = (health_observed_at IS NULL)),
-  -- An import that copied something has its count and time; no other outcome has either.
-  CHECK ((memory_import_outcome IS 'imported')
-    = (memory_import_count IS NOT NULL AND memory_imported_at IS NOT NULL)),
-  CHECK ((memory_import_count IS NULL) = (memory_imported_at IS NULL)),
   -- A typed name and its fold are written together, so the unique index never misses a name.
   CHECK ((display_label IS NULL) = (display_label_folded IS NULL))
+) STRICT;
+
+-- One receipt per provider. Only the daemon sees the digests of completed
+-- source and destination pairs. Every sign-in reads the same import outcome.
+CREATE TABLE provider_memory_imports (
+  provider TEXT PRIMARY KEY,
+  completed TEXT NOT NULL CHECK(json_valid(completed)),
+  outcome TEXT NOT NULL CHECK(json_valid(outcome))
 ) STRICT;
 
 -- Exactly one current account per provider (I-023-5) — the flag this schema calls `is_default` and

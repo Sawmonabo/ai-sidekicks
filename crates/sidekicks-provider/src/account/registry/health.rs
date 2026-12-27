@@ -39,6 +39,8 @@ static RECORD_HEALTH_SQL: LazyLock<String> = LazyLock::new(|| {
          known_health_state = COALESCE({KNOWN_HEALTH_STATE_SQL}, known_health_state),
          observed_auth_mode = CASE WHEN @generation IS NULL THEN observed_auth_mode
                                    ELSE @observed_auth_mode END,
+         reset_credits_available = CASE WHEN @health_state IN (@authenticated, @indeterminate)
+                                        THEN reset_credits_available END,
          sign_in_needed_at_estimate = CASE WHEN @health_state IN (@authenticated, @indeterminate)
                                            THEN sign_in_needed_at_estimate END,
          updated_at = {DATABASE_NOW_SQL}

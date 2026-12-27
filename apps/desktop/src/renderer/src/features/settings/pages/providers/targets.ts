@@ -213,6 +213,17 @@ export function memoryControl(account: ProviderAccount, providerName: string) {
   return { id: `memories-${account.accountId}`, label };
 }
 
+/** A provider offers redemption only on the kind of login it supports. */
+export function resetControl(section: ProviderSection, account: ProviderAccount) {
+  if (
+    section.resetAuthMode === undefined ||
+    account.healthState !== "authenticated" ||
+    account.observedAuthMode !== section.resetAuthMode
+  )
+    return undefined;
+  return { id: `usage-resets-${account.accountId}`, label: "Redeem reset" };
+}
+
 /** API keys only show the limit controls when usage windows are available. */
 export function showsUsageControls(account: ProviderAccount, hasQuotas: boolean): boolean {
   return account.observedAuthMode !== "apiKey" || hasQuotas;
@@ -282,6 +293,8 @@ function controlsForSection(
     ];
     if (!account.isDefault) actions.push(rows.makeDefault);
     actions.push(rows.billing);
+    const resets = resetControl(section, account);
+    if (resets) actions.push(resets);
     if (account.displayLabel !== undefined) actions.push(rows.rename);
     const memories = memoryControl(account, section.name);
     if (memories) actions.push(memories);
