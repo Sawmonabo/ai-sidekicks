@@ -12,7 +12,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PRIVATE_HOME_VARIABLES, PathRules};
 use tokio::process::Command;
 
 use crate::driver::contract::error::bound_provider_words;
@@ -156,18 +156,7 @@ pub trait StepCommands: Send + Sync {
 /// Every spelling a sandboxed program can use to find its own scratch folder.
 pub const TEMPORARY_FOLDER_VARIABLES: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 
-const LOGIN_VARIABLES: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "LOCALAPPDATA",
-    "APPDATA",
-];
+const LOGIN_VARIABLES: &[&str] = &["PATH", "USER", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"];
 
 /// Only login values the sandbox launcher needs. The server's own variables are applied
 /// inside the sandbox so they cannot change which programs or libraries launch it.
@@ -175,6 +164,7 @@ pub fn sandbox_environment(environment: &[(String, String)]) -> Vec<(String, Str
     LOGIN_VARIABLES
         .iter()
         .copied()
+        .chain(PRIVATE_HOME_VARIABLES)
         .chain(TEMPORARY_FOLDER_VARIABLES)
         .filter_map(|name| {
             PathRules::NATIVE

@@ -13,7 +13,9 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::TerminalStartFailure;
 use sidekicks_platforms::wsl::{read_frame, write_frame};
-use sidekicks_platforms::{ChildEnd, PathRules, ShellLaunchFailure, Spawner};
+use sidekicks_platforms::{
+    ChildEnd, PRIVATE_HOME_VARIABLES, PathRules, ShellLaunchFailure, Spawner,
+};
 use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
 use sidekicks_provider::driver::command_sandbox::stdio::SandboxPipes;
 use sidekicks_provider::driver::command_sandbox::{
@@ -287,14 +289,13 @@ async fn start_terminal(
 }
 
 fn shell_environment(home: &Path) -> io::Result<Vec<(String, String)>> {
-    const HOME_NAMES: [&str; 4] = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
     let home = home.to_str().ok_or(io::ErrorKind::InvalidData)?;
     let inherited: Vec<_> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let mut environment = sandbox_environment(&inherited);
-    remove_environment_names(&mut environment, &HOME_NAMES, PathRules::NATIVE);
-    environment.extend(HOME_NAMES.map(|name| (name.to_owned(), home.to_owned())));
+    remove_environment_names(&mut environment, &PRIVATE_HOME_VARIABLES, PathRules::NATIVE);
+    environment.extend(PRIVATE_HOME_VARIABLES.map(|name| (name.to_owned(), home.to_owned())));
     environment.extend(inherited.into_iter().filter(|(name, _)| {
         matches!(
             name.to_ascii_uppercase().as_str(),

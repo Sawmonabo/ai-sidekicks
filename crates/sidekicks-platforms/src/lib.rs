@@ -448,7 +448,9 @@ pub use posix::file_system::{
     remove_link, remove_regular_file, remove_tree, rename_replacing, rename_without_replacing,
 };
 #[cfg(unix)]
-pub use posix::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
+pub use posix::login_shell::{
+    PRIVATE_HOME_VARIABLES, isolated_service_environment, login_shell, name_as_login_shell,
+};
 #[cfg(unix)]
 pub use posix::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(unix)]
@@ -749,7 +751,9 @@ pub use windows::input_wait::{may_wait_for_input, read_input_wait};
 #[cfg(target_os = "windows")]
 pub use windows::lasting_child::{spawn_isolated_lasting_child, spawn_lasting_child};
 #[cfg(target_os = "windows")]
-pub use windows::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
+pub use windows::login_shell::{
+    PRIVATE_HOME_VARIABLES, isolated_service_environment, login_shell, name_as_login_shell,
+};
 #[cfg(target_os = "windows")]
 pub use windows::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(target_os = "windows")]

@@ -8,14 +8,19 @@ use std::path::{Path, PathBuf};
 use crate::posix::current_user::read_current_user;
 use crate::session_child::SessionCommand;
 
+/// Native environment names redirected to a private home before launch.
+pub const PRIVATE_HOME_VARIABLES: [&str; 1] = ["HOME"];
+
 /// A private service's command environment, independent of shell profiles and inherited secrets.
 pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
     let home = home.to_string_lossy().into_owned();
-    vec![
-        ("HOME".to_owned(), home.clone()),
+    let mut environment =
+        Vec::from(PRIVATE_HOME_VARIABLES.map(|name| (name.to_owned(), home.clone())));
+    environment.extend([
         ("TMPDIR".to_owned(), home),
         ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
-    ]
+    ]);
+    environment
 }
 
 /// The login shell the user database names for the account this process runs as, read at each

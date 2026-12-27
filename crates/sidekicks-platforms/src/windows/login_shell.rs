@@ -15,6 +15,9 @@ use crate::windows::pinned_process::current_process;
 use crate::windows::process_user::open_process_token;
 use crate::windows::wide_text::read_wide_string;
 
+/// Native environment names redirected to a private home before launch.
+pub const PRIVATE_HOME_VARIABLES: [&str; 4] = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
+
 /// A private service's command environment with system tools and no account variables.
 pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
     let home = home.to_string_lossy().into_owned();
@@ -31,7 +34,9 @@ pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
     ])
     .expect("Windows folder names cannot contain double quotes");
     let root = root.to_string_lossy().into_owned();
-    vec![
+    let mut environment =
+        Vec::from(PRIVATE_HOME_VARIABLES.map(|name| (name.to_owned(), home.clone())));
+    environment.extend([
         ("SystemRoot".to_owned(), root.clone()),
         ("WINDIR".to_owned(), root),
         (
@@ -42,13 +47,10 @@ pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
             "PATH".to_owned(),
             search_path.to_string_lossy().into_owned(),
         ),
-        ("HOME".to_owned(), home.clone()),
-        ("USERPROFILE".to_owned(), home.clone()),
-        ("APPDATA".to_owned(), home.clone()),
-        ("LOCALAPPDATA".to_owned(), home.clone()),
         ("TEMP".to_owned(), home.clone()),
         ("TMP".to_owned(), home),
-    ]
+    ]);
+    environment
 }
 
 /// The account's login shell: always `None`, since Windows names none. Never fails.
