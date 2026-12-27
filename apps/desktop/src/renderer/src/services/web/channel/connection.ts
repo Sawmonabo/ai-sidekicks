@@ -229,7 +229,12 @@ export class Connection implements DeviceConnection {
         }
       };
       const request: Request = {
-        ...descriptor,
+        method: descriptor.method,
+        slot: !descriptor.takesCallSlot
+          ? undefined
+          : descriptor.method === "controlPlane.call"
+            ? "forwarded"
+            : "call",
         params,
         stream,
         resolve,
@@ -246,9 +251,9 @@ export class Connection implements DeviceConnection {
   #dispatch(): void {
     for (const request of this.#waiting) {
       if (
-        request.takesCallSlot &&
+        request.slot !== undefined &&
         (this.#slots >= MAX_CALLS_IN_FLIGHT ||
-          (request.method === "controlPlane.call" && this.#forwarded >= MAX_CONTROL_PLANE_CALLS))
+          (request.slot === "forwarded" && this.#forwarded >= MAX_CONTROL_PLANE_CALLS))
       )
         continue;
       this.#waiting.delete(request);
@@ -274,9 +279,9 @@ export class Connection implements DeviceConnection {
       }
       request.id = id;
       this.#calls.set(id, request);
-      if (request.takesCallSlot) {
+      if (request.slot !== undefined) {
         this.#slots++;
-        if (request.method === "controlPlane.call") this.#forwarded++;
+        if (request.slot === "forwarded") this.#forwarded++;
       }
     }
   }
@@ -321,9 +326,9 @@ export class Connection implements DeviceConnection {
     }
     this.#calls.delete(message.id);
     request.release();
-    if (request.takesCallSlot) {
+    if (request.slot !== undefined) {
       this.#slots--;
-      if (request.method === "controlPlane.call") this.#forwarded--;
+      if (request.slot === "forwarded") this.#forwarded--;
     }
     if ("error" in message) request.reject(message.error);
     else request.resolve({ value: message.result, attachments });
@@ -375,7 +380,10 @@ export class Connection implements DeviceConnection {
   }
 }
 
-interface Request extends Pick<WindowMethodDescriptor, "method" | "takesCallSlot"> {
+interface Request {
+  readonly method: string;
+  /** A forwarded call takes both an ordinary slot and a control-plane slot. */
+  readonly slot: "call" | "forwarded" | undefined;
   readonly params: unknown;
   readonly deadline: number | undefined;
   readonly stream: Listener | undefined;
