@@ -25,6 +25,7 @@ use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowNodeId, WorkflowVersionId,
 };
 use crate::workflow::definition::item::{WorkflowItem, WorkflowStepError};
+use crate::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 
@@ -310,6 +311,55 @@ workflow_step_key! {
 /// Declares one shape of [`WorkflowStep`]: the members a step carries whatever its status, then the
 /// shape's own.
 macro_rules! workflow_step {
+    (@person $($(#[doc = $doc:literal])+ pub struct $name:ident { $($own:tt)* })+) => {$(
+        workflow_step! {
+            $(#[doc = $doc])+
+            pub struct $name {
+                /// Never present: only an account wait names an account.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                pub wait_account: Option<Never>,
+                /// Never present: only account waits and timers resume themselves.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                pub resume_at: Option<Never>,
+                /// When the wait gives up, where the node sets a `Timeout`.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "WireInstant")]
+                #[garde(dive)]
+                pub wait_deadline_at: Option<WireInstant>,
+                /// Never present: a waiting step's process has not ended.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                pub process_exit: Option<Never>,
+                /// Never present: nobody has answered a waiting step.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "Never")]
+                pub resolution: Option<Never>,
+                $($own)*
+            }
+        }
+    )+};
     ($($(#[doc = $doc:literal])+ pub struct $name:ident { $($own:tt)* })+) => {$(
         workflow_step_key! {
             $(#[doc = $doc])+
@@ -477,35 +527,11 @@ workflow_step! {
         #[schemars(with = "Never")]
         pub resolution: Option<Never>,
     }
+}
 
-    /// A step waiting on a person's chat reply: the question it asked and, where the node sets a
-    /// `Timeout`, the instant the wait gives up.
+workflow_step! { @person
+    /// A step waiting for the person's reply in chat.
     pub struct WorkflowReplyWaitingStep {
-        /// Never present: only an account wait names an account.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub wait_account: Option<Never>,
-        /// Never present: only account waits and timers resume themselves.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub resume_at: Option<Never>,
-        /// When the wait gives up, where the node sets a `Timeout`.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "WireInstant")]
-        #[garde(dive)]
-        pub wait_deadline_at: Option<WireInstant>,
         /// The question, once its card has been posted.
         #[serde(
             default,
@@ -514,54 +540,13 @@ workflow_step! {
         )]
         #[schemars(with = "WorkflowStepQuestion")]
         pub question: Option<WorkflowStepQuestion>,
-        /// Never present: a waiting step's process has not ended.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub process_exit: Option<Never>,
-        /// Never present: nobody has answered a waiting step.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub resolution: Option<Never>,
     }
-
-    /// A step waiting on a person's approval or form: where the node sets a `Timeout`, the instant
-    /// the wait gives up.
-    pub struct WorkflowPersonWaitingStep {
+    /// A step waiting for approval of the declared action.
+    pub struct WorkflowApprovalWaitingStep {
         /// The prompt as evaluated for this wait.
         pub prompt: ComposedText,
-        /// Never present: only an account wait names an account.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub wait_account: Option<Never>,
-        /// Never present: only account waits and timers resume themselves.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub resume_at: Option<Never>,
-        /// When the wait gives up, where the node sets a `Timeout`.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "WireInstant")]
-        #[garde(dive)]
-        pub wait_deadline_at: Option<WireInstant>,
+        /// The purpose declared by the approval step.
+        pub approval_purpose: WorkflowApprovalPurpose,
         /// Never present: only a chat reply holds a question.
         #[serde(
             default,
@@ -570,24 +555,23 @@ workflow_step! {
         )]
         #[schemars(with = "Never")]
         pub question: Option<Never>,
-        /// Never present: a waiting step's process has not ended.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub process_exit: Option<Never>,
-        /// Never present: nobody has answered a waiting step.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "Never")]
-        pub resolution: Option<Never>,
     }
+    /// A step waiting for a completed form.
+    pub struct WorkflowFormWaitingStep {
+        /// The prompt as evaluated for this wait.
+        pub prompt: ComposedText,
+        /// Never present: only a chat reply holds a question.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub question: Option<Never>,
+    }
+}
 
+workflow_step! {
     /// A step waiting on its chain's question, which carries no instant and no question of its
     /// own.
     pub struct WorkflowChainWaitingStep {
@@ -824,9 +808,9 @@ pub enum WorkflowWaitingStep {
     /// A person's chat reply.
     Reply(#[garde(dive)] WorkflowReplyWaitingStep),
     /// A person's approval.
-    Approval(#[garde(dive)] WorkflowPersonWaitingStep),
+    Approval(#[garde(dive)] WorkflowApprovalWaitingStep),
     /// A person's form.
-    Form(#[garde(dive)] WorkflowPersonWaitingStep),
+    Form(#[garde(dive)] WorkflowFormWaitingStep),
     /// The chain's question.
     Chain(#[garde(dive)] WorkflowChainWaitingStep),
     /// A timer.

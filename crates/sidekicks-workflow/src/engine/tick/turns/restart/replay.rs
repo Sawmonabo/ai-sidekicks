@@ -592,7 +592,12 @@ impl Replay<'_> {
 /// What a person wait asks, absent on timers, account waits and a chain's own question.
 fn suspended_ask(suspended: &WorkflowPhaseSuspendedPayload) -> Option<PersonAsk> {
     match suspended {
-        WorkflowPhaseSuspendedPayload::Approval { prompt, .. } => Some(PersonAsk::Approval {
+        WorkflowPhaseSuspendedPayload::Approval {
+            prompt,
+            approval_purpose,
+            ..
+        } => Some(PersonAsk::Approval {
+            purpose: *approval_purpose,
             prompt: prompt.clone(),
         }),
         WorkflowPhaseSuspendedPayload::Form {

@@ -165,7 +165,7 @@ impl RecordingAsks {
 
 impl ApprovalCardRaiser for RecordingAsks {
     fn raise(&self, request: WorkflowApprovalCardRequest) -> BoxFuture<'_, Result<(), PortError>> {
-        let step = request.step.expect("a step's approval names its step");
+        let (step, _) = request.step.expect("a step's approval names its step");
         let taken = self.take("approval", step, request.wait_id);
         Box::pin(async move { taken })
     }

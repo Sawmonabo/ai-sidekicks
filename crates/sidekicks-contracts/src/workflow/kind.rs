@@ -29,6 +29,13 @@ use crate::workflow::definition::params::is_condition_met;
 /// The key of a workflow's Notify step's kind.
 pub const NOTIFY_KIND: &str = "output.notify";
 
+/// The kind that asks a person to approve or reject the next action.
+pub const APPROVAL_KIND: &str = "human.approval";
+/// The kind that asks a person to complete a form.
+pub const FORM_KIND: &str = "human.form";
+/// The kind that waits for the person's reply in chat.
+pub const CHAT_REPLY_KIND: &str = "human.waitForChatReply";
+
 /// The name a person reads for each node kind the catalog ships, by the kind's key: the
 /// `displayName` that kind's spec carries, and the word a run graph's box reads.
 pub const WORKFLOW_NODE_KIND_NAMES: &[(&str, &str)] = &[
@@ -43,9 +50,9 @@ pub const WORKFLOW_NODE_KIND_NAMES: &[(&str, &str)] = &[
     ("agent.run", "Run a sidekick"),
     ("agent.multiAgent", "Run a sidekick team"),
     ("agent.askQuestion", "Ask a question"),
-    ("human.approval", "Ask for approval"),
-    ("human.form", "Ask for a form"),
-    ("human.waitForChatReply", "Wait for a chat reply"),
+    (APPROVAL_KIND, "Ask for approval"),
+    (FORM_KIND, "Ask for a form"),
+    (CHAT_REPLY_KIND, "Wait for a chat reply"),
     ("files.read", "Read files"),
     ("files.write", "Write files"),
     ("files.ingestArtifacts", "Ingest as artifacts"),
@@ -77,6 +84,8 @@ pub const WORKFLOW_NODE_KIND_NAMES: &[(&str, &str)] = &[
 ];
 
 ts_constants! {
+    /// The kinds whose timeout ends a wait for a person.
+    WORKFLOW_PERSON_WAIT_KINDS = [APPROVAL_KIND, FORM_KIND, CHAT_REPLY_KIND];
     /// The name a person reads for each node kind the catalog ships, by the kind's key.
     WORKFLOW_NODE_KIND_NAMES = WORKFLOW_NODE_KIND_NAMES
         .iter()

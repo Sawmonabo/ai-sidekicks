@@ -1,10 +1,6 @@
 //! The ports through which the workflow engine reaches the services above this crate: the memory
-//! gate a script or quick Code step waits at, the agent runs an agent step starts, the processes a
-//! step launches and the artifacts its large payloads go to, the approval cards and questions a
-//! step waiting on a person opens, a tool server's tool a step calls, the sink of the engine's own
-//! records and the limits a run is held to: how many runs a chain may count, and how long one run
-//! may go. The program implements each and hands the ones the dispatch reads to the engine as one
-//! bundle.
+//! gate, agent runs and processes, artifact storage, approval cards and questions, tool servers,
+//! records and run limits. The program supplies the ports the dispatch uses together.
 
 pub mod artifacts;
 pub mod attached;
@@ -48,6 +44,7 @@ use sidekicks_contracts::workflow::definition::document::{
 use sidekicks_contracts::workflow::definition::item::{
     WorkflowBinaryRef, WorkflowItem, WorkflowStepError,
 };
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::{
     WorkflowCost, WorkflowStepKey, WorkflowStepProcessExit,
@@ -509,8 +506,8 @@ pub struct WorkflowApprovalCardRequest {
     pub run_id: WorkflowRunId,
     /// The workflow whose wait asks, named on the card.
     pub workflow_name: WorkflowName,
-    /// The step that waits, `None` for a chain's hold.
-    pub step: Option<WorkflowStepKey>,
+    /// The waiting step and what it asks to do, absent for a chain's hold.
+    pub step: Option<(WorkflowStepKey, WorkflowApprovalPurpose)>,
     /// The wait the answer settles.
     pub wait_id: UuidTextForm,
     /// What the card asks.

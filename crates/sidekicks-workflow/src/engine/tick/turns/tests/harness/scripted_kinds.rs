@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use tokio::sync::Notify;
 
 use super::{item, large_items};
@@ -194,7 +195,13 @@ impl NodeExecutor for ScriptedExecutor {
                     vec![vec![item(json!({ "level": level }))]]
                 }
                 Script::Approve => {
-                    return Ok(person_wait(PersonAsk::Approval { prompt: prompt() }, 60));
+                    return Ok(person_wait(
+                        PersonAsk::Approval {
+                            prompt: prompt(),
+                            purpose: WorkflowApprovalPurpose::default(),
+                        },
+                        60,
+                    ));
                 }
                 Script::Ask => return Ok(person_wait(PersonAsk::Reply { prompt: prompt() }, 120)),
                 Script::Agent => {

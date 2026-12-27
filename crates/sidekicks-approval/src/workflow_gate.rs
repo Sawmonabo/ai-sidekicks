@@ -22,6 +22,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::session::appender::{
@@ -90,8 +91,8 @@ pub struct WorkflowGateCardAsk {
     pub workflow_run_id: WorkflowRunId,
     /// The wait; a second raise for it answers its open card.
     pub wait_id: UuidTextForm,
-    /// The step's node; absent on a chain's question.
-    pub node_id: Option<WorkflowNodeId>,
+    /// The node and its purpose, absent for a chain's question.
+    pub step: Option<(WorkflowNodeId, WorkflowApprovalPurpose)>,
     /// The workflow's name, as the card's subject and the requester it names.
     pub workflow_name: FreeFormText<FILE_PATH_MAX_LEN>,
     /// What the card asks.
@@ -230,10 +231,11 @@ impl ApprovalService {
             session_id,
             workflow_run_id,
             wait_id,
-            node_id,
+            step,
             workflow_name,
             prompt,
         } = ask;
+        let (node_id, approval_purpose) = step.unzip();
         let holder_statement =
             wait_holder_statement(&session_id, &workflow_run_id, node_id.as_ref());
         let approval_request_id =
@@ -249,6 +251,7 @@ impl ApprovalService {
         let scope = ApprovalScope::new(session_id.text().as_str().to_owned())
             .expect("a session id is free-form text");
         let resource_descriptor = ApprovalResourceDescriptor {
+            approval_purpose,
             terminal: None,
             command_rule: None,
             subject: workflow_name,

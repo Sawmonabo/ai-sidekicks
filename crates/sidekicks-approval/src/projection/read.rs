@@ -138,6 +138,7 @@ fn projection_row_of(
         }
         projected
     });
+    let approval_purpose = resource_descriptor.approval_purpose.take();
     let terminal = resource_descriptor.terminal.take();
     let resource_descriptor = resource_descriptor.to_record();
     let row = match (state, resolution) {
@@ -148,6 +149,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            approval_purpose,
             terminal,
             subject,
             reason,
@@ -171,6 +173,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            approval_purpose,
             terminal,
             subject,
             reason,
@@ -205,6 +208,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            approval_purpose,
             terminal,
             subject,
             reason,
@@ -242,6 +246,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            approval_purpose,
             terminal,
             subject,
             reason,

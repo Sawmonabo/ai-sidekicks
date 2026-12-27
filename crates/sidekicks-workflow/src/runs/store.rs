@@ -158,7 +158,9 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
     child.id AS child_run_id, agents.configuration AS resolved_configuration,
     answers.kind AS answer_kind, answers.at AS answer_at,
     CASE WHEN step.wait_cause IN ('approval', 'form') THEN (
-      SELECT asked.payload -> '$.prompt' FROM session_events AS asked
+      SELECT json_array(json_extract(asked.payload, '$.prompt'),
+          json_extract(asked.payload, '$.approvalPurpose'))
+      FROM session_events AS asked
       WHERE asked.session_id = selected.run_session_id AND asked.workflow_run_id = selected.run_id
         AND asked.type = 'workflow.phase.suspended'
         AND json_extract(asked.payload, '$.waitId') = step.wait_id

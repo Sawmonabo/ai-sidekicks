@@ -637,6 +637,7 @@ impl PermissionCheck {
                     category: ask.category,
                     scope: scope.clone(),
                     resource_descriptor: ApprovalResourceDescriptor {
+                        approval_purpose: None,
                         terminal: ask.terminal,
                         command_rule: None,
                         subject: rule_words.unwrap_or(scope),

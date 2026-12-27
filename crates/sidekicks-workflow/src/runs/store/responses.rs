@@ -26,9 +26,9 @@ use sidekicks_contracts::workflow::run::status::{
     WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
 };
 use sidekicks_contracts::workflow::run::step::record::{
-    WorkflowAccountWaitingStep, WorkflowChainWaitingStep, WorkflowFailedStep,
-    WorkflowPersonWaitingStep, WorkflowReplyWaitingStep, WorkflowSettledStep, WorkflowSpentAccount,
-    WorkflowStep, WorkflowTimerWaitingStep, WorkflowWaitingStep,
+    WorkflowAccountWaitingStep, WorkflowApprovalWaitingStep, WorkflowChainWaitingStep,
+    WorkflowFailedStep, WorkflowFormWaitingStep, WorkflowReplyWaitingStep, WorkflowSettledStep,
+    WorkflowSpentAccount, WorkflowStep, WorkflowTimerWaitingStep, WorkflowWaitingStep,
 };
 
 use super::methods::{ProviderWords, ReadError};
@@ -253,7 +253,7 @@ pub(super) fn step_response(
 ) -> Result<WorkflowStep, ReadError> {
     macro_rules! record {
         ($record:ident, $account:expr, $resume:expr, $deadline:expr, $question:expr,
-            $process:expr, $resolution:expr $(, $name:ident: $value:expr)?) => {
+            $process:expr, $resolution:expr $(, $name:ident: $value:expr)*) => {
             $record {
                 workflow_run_id: step.workflow_run_id,
                 node_id: step.node_id,
@@ -278,7 +278,7 @@ pub(super) fn step_response(
                 total_memory_wait_ms: step.total_memory_wait_ms,
                 wait_account: $account, resume_at: $resume, wait_deadline_at: $deadline,
                 question: $question, process_exit: $process, resolution: $resolution,
-                $($name: $value,)?
+                $($name: $value,)*
             }
         };
     }
@@ -328,20 +328,21 @@ pub(super) fn step_response(
                     ))
                 }
                 cause @ (WorkflowWaitCause::Approval | WorkflowWaitCause::Form) => {
-                    let waiting = record!(
-                        WorkflowPersonWaitingStep,
-                        None,
-                        None,
-                        step.wait_deadline_at,
-                        None,
-                        None,
-                        None,
-                        prompt: step.person_prompt.ok_or(ReadError::Invalid("missing wait prompt"))?
-                    );
-                    if cause == WorkflowWaitCause::Approval {
-                        WorkflowWaitingStep::Approval(waiting)
-                    } else {
-                        WorkflowWaitingStep::Form(waiting)
+                    let (prompt, purpose) = step
+                        .person_prompt
+                        .ok_or(ReadError::Invalid("missing wait prompt"))?;
+                    match (cause, purpose) {
+                        (WorkflowWaitCause::Approval, Some(purpose)) => {
+                            WorkflowWaitingStep::Approval(record!(
+                                WorkflowApprovalWaitingStep, None, None, step.wait_deadline_at,
+                                None, None, None, prompt: prompt, approval_purpose: purpose
+                            ))
+                        }
+                        (WorkflowWaitCause::Form, None) => WorkflowWaitingStep::Form(record!(
+                            WorkflowFormWaitingStep, None, None, step.wait_deadline_at,
+                            None, None, None, prompt: prompt
+                        )),
+                        _ => return Err(ReadError::Invalid("approval purpose mismatches wait")),
                     }
                 }
                 WorkflowWaitCause::Reply => WorkflowWaitingStep::Reply(record!(

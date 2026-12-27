@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::instant::instant;
 use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 const AT: &str = "2026-10-02T00:05:00.000Z";
 
@@ -46,7 +47,10 @@ async fn a_wait_is_stored_before_anyone_is_asked(#[case] case: WaitCase) {
     let settlement = match case {
         WaitCase::Approval => StepSettlement::PersonWait {
             wait: PersonWait {
-                ask: PersonAsk::Approval { prompt: prompt() },
+                ask: PersonAsk::Approval {
+                    prompt: prompt(),
+                    purpose: WorkflowApprovalPurpose::default(),
+                },
                 timeout: Some(Duration::from_secs(600)),
             },
             admission: None,

@@ -3,7 +3,11 @@
 // reads the same after a reload. There is no way back from one.
 
 import type { WorkflowNodeKindId } from "@ai-sidekicks/contracts/workflow/definition/document";
-import { WORKFLOW_STEP_TIMED_OUT_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
+import { WORKFLOW_PERSON_WAIT_KINDS } from "@ai-sidekicks/contracts/workflow/kind";
+import {
+  WORKFLOW_STEP_TIMED_OUT_CODE,
+  type WorkflowStepTimedOutCause,
+} from "@ai-sidekicks/contracts/workflow/run/failures";
 import type {
   WorkflowStep,
   WorkflowStepResolution,
@@ -33,16 +37,16 @@ export function resolutionReceipt(resolution: WorkflowStepResolution): StepRecei
   return { words: `${RESOLUTION_VERBS[resolution.kind]} at`, at: resolution.at };
 }
 
-/** The node kinds whose step waits on a person: an approval, a form and a chat reply. */
-const PERSON_WAIT_KINDS: ReadonlySet<WorkflowNodeKindId> = new Set([
-  "human.approval",
-  "human.form",
-  "human.wait-for-chat-reply",
-]);
-
-/** Whether a step of this node kind waits on a person, so its `Timeout` ends a wait. */
-export function isPersonWaitKind(kind: WorkflowNodeKindId): boolean {
-  return PERSON_WAIT_KINDS.has(kind);
+/** A person's own wait expired. A run cap uses the same code but ends the run. */
+export function isPersonWaitTimeout(
+  step: WorkflowStep,
+  nodeKind: WorkflowNodeKindId | undefined,
+): boolean {
+  return (
+    step.error?.code === WORKFLOW_STEP_TIMED_OUT_CODE &&
+    step.error.details?.["cause"] === ("stepTimeout" satisfies WorkflowStepTimedOutCause) &&
+    WORKFLOW_PERSON_WAIT_KINDS.some((waiting) => waiting === nodeKind)
+  );
 }
 
 /**
@@ -54,10 +58,7 @@ export function timedOutReceipt(
   step: WorkflowStep,
   nodeKind: WorkflowNodeKindId | undefined,
 ): StepReceipt | undefined {
-  const isPersonWait = nodeKind !== undefined && isPersonWaitKind(nodeKind);
-  return isPersonWait &&
-    step.error?.code === WORKFLOW_STEP_TIMED_OUT_CODE &&
-    step.finishedAt !== undefined
+  return isPersonWaitTimeout(step, nodeKind) && step.finishedAt !== undefined
     ? { words: "Timed out at", at: step.finishedAt }
     : undefined;
 }

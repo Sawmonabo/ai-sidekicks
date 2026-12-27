@@ -14,7 +14,7 @@ import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "
 import { hasQuietWait, isGoing } from "../controls.js";
 import { currentStep, isPersonWaitCause, latestStepWith } from "../steps.js";
 import { liveStepWords } from "../row.js";
-import { isPersonWaitKind } from "./step/receipts.js";
+import { isPersonWaitTimeout } from "./step/receipts.js";
 
 /** One stretch of the live line; `isAttention` marks the one blocker that needs a person. */
 export interface RunLiveLinePart {
@@ -180,10 +180,9 @@ function failedLines(
     // A person's wait that ran out is waited on again from the same input.
     return {
       happened: [`${subject} timed out`],
-      needs:
-        kind !== undefined && isPersonWaitKind(kind)
-          ? "Press Retry from this step to wait for an answer again"
-          : FIX_AND_RESUME,
+      needs: isPersonWaitTimeout(step, kind)
+        ? "Press Retry from this step to wait for an answer again"
+        : FIX_AND_RESUME,
     };
   }
   if (step.resolution?.kind === "declined") {

@@ -195,7 +195,7 @@ type StepStatus = WorkflowStep extends infer Arm
         | "resumeAt"
         | "waitDeadlineAt"
         | "question"
-        | ("prompt" & keyof Arm)
+        | (("prompt" | "approvalPurpose") & keyof Arm)
         | "processExit"
         | "resolution"
       >
@@ -248,6 +248,7 @@ function statusOfStep(seed: StepSeed): StepStatus {
       return {
         status: "waiting",
         waitCause: "approval",
+        approvalPurpose: "publish",
         prompt: "Approve this release?",
         ...deadline,
       };

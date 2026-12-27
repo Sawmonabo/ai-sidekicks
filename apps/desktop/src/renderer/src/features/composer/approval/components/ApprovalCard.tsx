@@ -224,7 +224,9 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
             text={record.state === "pending" ? APPROVAL_STATE_LABELS[record.state] : undefined}
             textRole="description"
           >
-            <span className="meridian-composer-prompt__eyebrow">Approval</span>
+            <span className="meridian-composer-prompt__eyebrow">
+              Approval{record.approvalPurpose === undefined ? null : ` · ${record.approvalPurpose}`}
+            </span>
           </HoverLabel>
           {props.position === undefined ? null : (
             <span className="meridian-composer-prompt__page">{props.position}</span>

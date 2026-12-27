@@ -8,6 +8,10 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::kind::{APPROVAL_KIND, CHAT_REPLY_KIND, FORM_KIND};
+use sidekicks_contracts::workflow::run::gate_resolution::{
+    WORKFLOW_APPROVAL_PURPOSES, WorkflowApprovalPurpose,
+};
 
 use super::step_context::StepContext;
 use super::{
@@ -23,17 +27,36 @@ enum Question {
 /// The three steps that wait on a person, each with a prompt and an optional deadline.
 pub(super) fn wait_kinds() -> [NodeKind; 3] {
     [Question::Approval, Question::Form, Question::Reply].map(|question| {
-        let (kind, name, description, icon) = match question {
-            Question::Approval => ("human.approval", "Ask for approval", "Wait for approval or rejection.", "check"),
-            Question::Form => ("human.form", "Ask for a form", "Wait for the completed form.", "list"),
-            Question::Reply => ("human.waitForChatReply", "Wait for a chat reply", "Ask a question in the session.", "message"),
+        let (kind, name, description, icon, label) = match question {
+            Question::Approval => (
+                APPROVAL_KIND, "Ask for approval", "Wait for approval or rejection.",
+                "check", "Question",
+            ),
+            Question::Form => (
+                FORM_KIND, "Ask for a form", "Wait for the completed form.", "list", "Prompt",
+            ),
+            Question::Reply => (
+                CHAT_REPLY_KIND, "Wait for a chat reply", "Ask a question in the session.",
+                "message", "Prompt",
+            ),
         };
         let mut params = vec![
-            json!({ "id": "prompt", "label": "Prompt", "type": "text", "required": true }),
-            json!({ "id": "timeoutMs", "label": "Timeout (ms)", "type": "number" }),
+            json!({ "id": "prompt", "label": label, "type": "text", "required": true }),
         ];
+        if matches!(question, Question::Approval) {
+            let options: Vec<_> = WORKFLOW_APPROVAL_PURPOSES.iter()
+                .map(|purpose| json!({"value": purpose, "label": purpose}))
+                .collect();
+            params.push(json!({
+                "id": "category", "label": "Approval category", "type": "select",
+                "options": options, "default": WorkflowApprovalPurpose::default()
+            }));
+        }
+        params.push(json!({ "id": "timeoutMs", "label": "Timeout (ms)", "type": "number" }));
         if matches!(question, Question::Form) {
-            params.push(json!({ "id": "inputSchema", "label": "Fields", "type": "json", "required": true }));
+            params.push(json!({
+                "id": "inputSchema", "label": "Fields", "type": "json", "required": true
+            }));
         }
         let outputs = if matches!(question, Question::Approval) {
             json!([
@@ -65,6 +88,8 @@ pub(super) fn wait_kinds() -> [NodeKind; 3] {
 #[serde(rename_all = "camelCase")]
 struct QuestionParams {
     prompt: ComposedText,
+    #[serde(default)]
+    category: WorkflowApprovalPurpose,
     input_schema: Option<Map<String, Value>>,
     timeout_ms: Option<SafeInt<1>>,
 }
@@ -79,12 +104,16 @@ impl NodeExecutor for Question {
             let params = context.item_params(0).await.map_err(invalid_question)?;
             let QuestionParams {
                 prompt,
+                category,
                 input_schema,
                 timeout_ms,
             } = serde_json::from_value(Value::Object((*params).clone()))
                 .map_err(invalid_question)?;
             let ask = match self {
-                Self::Approval => PersonAsk::Approval { prompt },
+                Self::Approval => PersonAsk::Approval {
+                    prompt,
+                    purpose: category,
+                },
                 Self::Reply => PersonAsk::Reply { prompt },
                 Self::Form => {
                     let input_schema = input_schema

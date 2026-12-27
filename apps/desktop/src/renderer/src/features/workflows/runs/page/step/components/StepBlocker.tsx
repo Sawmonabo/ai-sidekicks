@@ -72,7 +72,7 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
       return (
         <div className="meridian-workflow-step__approval" role="group" aria-labelledby={promptId}>
           <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
-            Waiting for you
+            Waiting for you · {step.approvalPurpose}
           </span>
           <p className="meridian-workflow-step__prompt" id={promptId}>
             {step.prompt}

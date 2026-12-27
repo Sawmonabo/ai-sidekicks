@@ -7,6 +7,7 @@ pub(crate) mod records;
 pub(crate) mod step_context;
 
 use crate::packages::CodePackages;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -144,6 +145,8 @@ pub(crate) enum PersonAsk {
     Approval {
         /// What the card asks.
         prompt: ComposedText,
+        /// What the person would authorize.
+        purpose: WorkflowApprovalPurpose,
     },
     /// A form.
     Form {

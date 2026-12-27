@@ -116,7 +116,8 @@ pub(crate) fn suspended_payload(
     let wait_id = opened.wait_id;
     let log_ref = log_ref.clone();
     match ask {
-        PersonAsk::Approval { prompt } => WorkflowPhaseSuspendedPayload::Approval {
+        PersonAsk::Approval { prompt, purpose } => WorkflowPhaseSuspendedPayload::Approval {
+            approval_purpose: *purpose,
             session_id,
             workflow_run_id,
             node_id,
@@ -194,13 +195,13 @@ impl PersonWaitPorts {
             ticket.park()?;
         }
         match ask {
-            PersonAsk::Approval { prompt } => {
+            PersonAsk::Approval { prompt, purpose } => {
                 self.cards
                     .raise(WorkflowApprovalCardRequest {
                         session_id: scope.session_id,
                         run_id: scope.run_id,
                         workflow_name: scope.workflow_name.clone(),
-                        step: Some(step.clone()),
+                        step: Some((step.clone(), *purpose)),
                         wait_id: opened.wait_id,
                         prompt: prompt.clone(),
                     })

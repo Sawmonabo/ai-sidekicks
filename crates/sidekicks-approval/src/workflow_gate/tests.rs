@@ -19,6 +19,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
     WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
@@ -502,7 +503,10 @@ fn step_card(
         session_id: fixture.session_id,
         workflow_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
         wait_id,
-        node_id: Some(WorkflowNodeId::new("approve".to_owned()).expect("the test's node id")),
+        step: Some((
+            WorkflowNodeId::new("approve".to_owned()).expect("the test's node id"),
+            WorkflowApprovalPurpose::default(),
+        )),
         workflow_name: from_json(json!("Release notes")),
         prompt: from_json(json!("Publish the release notes?")),
     }
@@ -514,7 +518,7 @@ fn chain_card(fixture: &ApprovalFixture, root: &str) -> WorkflowGateCardAsk {
         session_id: fixture.session_id,
         workflow_run_id: WorkflowRunId::new(root).expect("the test's run id"),
         wait_id: UuidTextForm::new(root).expect("a run id is a UUID"),
-        node_id: None,
+        step: None,
         workflow_name: from_json(json!("Release notes")),
         prompt: from_json(json!("Keep going?")),
     }

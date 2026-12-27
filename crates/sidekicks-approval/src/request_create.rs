@@ -15,6 +15,7 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskAction};
 
 /// What an ask is about, kept as the request row's descriptor and drawn by the card; it holds only
@@ -23,6 +24,13 @@ use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskActi
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalResourceDescriptor {
+    /// The purpose declared by an approval step. It never changes the gate policy.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub(crate) approval_purpose: Option<WorkflowApprovalPurpose>,
     /// One terminal operation, binding any specific id requested before the wait.
     #[serde(
         default,

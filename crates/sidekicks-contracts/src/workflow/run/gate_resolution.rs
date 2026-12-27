@@ -23,6 +23,25 @@ branded_uuid_id! {
     WorkflowGateResolutionId
 }
 
+/// What a workflow asks permission to do. Every choice uses the same gate policy.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowApprovalPurpose {
+    /// Publish the work.
+    #[default]
+    Publish,
+    /// Spend money or credits.
+    Spend,
+    /// Write changes.
+    Write,
+}
+
+/// The choices offered by an approval step, in display order.
+pub const WORKFLOW_APPROVAL_PURPOSES: &[WorkflowApprovalPurpose] =
+    WorkflowApprovalPurpose::VARIANTS;
+
 /// The category of the approval request a gate answered: an approval's categories but a plan's,
 /// which no workflow gate asks.
 #[derive(
@@ -154,6 +173,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           question, appended and never rewritten, numbered per run.",
     definitions: &[
         Definition::read::<WorkflowGateResolutionId>(),
+        Definition::read::<WorkflowApprovalPurpose>(),
         Definition::read::<WorkflowGateApprovalCategory>(),
         Definition::read::<WorkflowGateResolution>(),
     ],

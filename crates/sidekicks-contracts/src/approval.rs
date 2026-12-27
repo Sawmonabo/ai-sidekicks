@@ -18,6 +18,7 @@ use crate::wire::instant::WireInstant;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::wire::{Never, literal};
+use crate::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 
 pub mod action;
 pub mod events;
@@ -542,9 +543,13 @@ macro_rules! approval_projection_row {
                 category: ApprovalCategory,
                 /// Its target scope.
                 scope: ApprovalScope,
-                /// What it would touch, as the provider described it, the action aside, which
-                /// `action` carries.
+                /// The request's remaining details after projecting the typed fields.
                 resource_descriptor: JsonRecord,
+                /// The purpose declared by a workflow approval step.
+                #[serde(default, skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present")]
+                #[schemars(with = "WorkflowApprovalPurpose")]
+                approval_purpose: Option<WorkflowApprovalPurpose>,
                 /// A request for one terminal operation, including the choice once approved.
                 #[serde(
                     default,
@@ -555,8 +560,7 @@ macro_rules! approval_projection_row {
                 terminal: Option<crate::terminal::TerminalDirection>,
                 /// The words on the standing allow for this session.
                 subject: NonEmptyText,
-                /// The provider's own line saying why this action stopped, control characters and
-                /// escape codes stripped; absent where the provider sent none.
+                /// The provider's reason, without control characters or escape codes.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -564,8 +568,7 @@ macro_rules! approval_projection_row {
                 )]
                 #[schemars(with = "NonEmptyText")]
                 reason: Option<NonEmptyText>,
-                /// What the ask would do and to what, whole, which the card shows in its
-                /// fixed-width block; absent on a workflow gate's ask, which holds no action.
+                /// The complete proposed action, absent on a workflow gate.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -573,8 +576,7 @@ macro_rules! approval_projection_row {
                 )]
                 #[schemars(with = "action::ApprovalAction")]
                 action: Option<action::ApprovalAction>,
-                /// The held tool call's id, where the provider named one, as the call's own
-                /// transcript row carries it.
+                /// The held tool call's id, where the provider named one.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -585,9 +587,7 @@ macro_rules! approval_projection_row {
                 /// False where the provider forbids a standing allow; the card then draws only
                 /// `Decline` and `Approve once`.
                 standing_allow_offered: bool,
-                /// Whether that standing allow may also be written for the whole project: false
-                /// on a chat, which has no project, and on a workflow command step's ask, which no
-                /// provider relayed.
+                /// Whether a standing allow may also cover the project.
                 project_scope_offered: bool,
                 /// The command prefix offered for the project when the session allows only the
                 /// exact command. Both scopes use the subject for other actions.

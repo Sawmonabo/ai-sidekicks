@@ -11,6 +11,7 @@ use crate::wire::Never;
 use crate::wire::id::UuidTextForm;
 use crate::wire::instant::WireInstant;
 use crate::wire::text::ComposedText;
+use crate::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use crate::workflow::run::step::record::{WorkflowPayloadRef, workflow_step_key};
 
 /// Declares `WorkflowPhaseSuspendedPayload` with the step members every wait cause repeats.
@@ -112,6 +113,8 @@ phase_suspended_payload! {
     }
     /// Waiting on a person's approval.
     Approval {
+        /// The action this step asks a person to approve.
+        approval_purpose: WorkflowApprovalPurpose,
         /// Never present: only an account wait names an account.
         #[serde(
             default,
@@ -410,7 +413,8 @@ mod tests {
     /// on a person's wait; keep it on an account or chain wait.
     #[rstest]
     #[case::approval(
-        json!({"waitCause": "approval", "waitId": WAIT, "logRef": empty_log(), "prompt": "Ship?"}),
+        json!({"waitCause": "approval", "waitId": WAIT, "logRef": empty_log(),
+               "prompt": "Ship?", "approvalPurpose": "publish"}),
         true
     )]
     #[case::form(

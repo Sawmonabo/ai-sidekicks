@@ -56,7 +56,7 @@ impl ApprovalCardRaiser for WorkflowGateCards {
                 session_id: request.session_id,
                 workflow_run_id: request.run_id,
                 wait_id: request.wait_id,
-                node_id: request.step.map(|step| step.node_id),
+                step: request.step.map(|(step, purpose)| (step.node_id, purpose)),
                 workflow_name: FreeFormText::new(request.workflow_name.into_string())?,
                 prompt: NonEmptyText::new(request.prompt.as_str().to_owned())
                     .expect("composed text holds a code point"),

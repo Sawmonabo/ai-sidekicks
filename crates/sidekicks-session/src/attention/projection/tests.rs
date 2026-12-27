@@ -42,7 +42,7 @@ async fn a_chain_counts_its_shared_card_once_until_the_card_closes() {
     log.append(json!({"type": "workflow.phase.suspended", "payload": {
         "sessionId": session, "workflowRunId": root, "nodeId": "publish",
         "attempt": 1, "executionIndex": 2, "waitCause": "approval",
-        "waitId": mint_uuid_v7().to_string(), "prompt": "Publish?",
+        "waitId": mint_uuid_v7().to_string(), "prompt": "Publish?", "approvalPurpose": "publish",
         "logRef": { "kind": "inline", "items": [] },
     }}))
     .await;

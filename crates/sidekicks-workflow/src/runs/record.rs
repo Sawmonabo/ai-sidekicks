@@ -17,6 +17,7 @@ use sidekicks_contracts::workflow::definition::document::{
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
+use sidekicks_contracts::workflow::run::gate_resolution::WorkflowApprovalPurpose;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
     GOING_RUN_STATUSES, WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
@@ -173,8 +174,8 @@ pub(crate) struct StoredWorkflowStep {
     pub(crate) resume_at: Option<WireInstant>,
     /// The instant a wait on a person gives up, where its `Timeout` set one.
     pub(crate) wait_deadline_at: Option<WireInstant>,
-    /// The evaluated approval or form prompt for the open wait.
-    pub(crate) person_prompt: Option<ComposedText>,
+    /// The prompt evaluated for this wait and, for an approval, the action it covers.
+    pub(crate) person_prompt: Option<(ComposedText, Option<WorkflowApprovalPurpose>)>,
     /// The number of items on each output, from the engine's settlement.
     pub(crate) output_item_counts: Vec<SafeInt<0>>,
     /// The configuration the queue admitted for this agent attempt.
