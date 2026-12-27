@@ -1,10 +1,13 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
+import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { isFileDestination, printedLinkText } from "#renderer/lib/text/printed-address.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import type { ProjectPicture } from "#renderer/services/daemon/session/project-picture.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { paintWhenUnselected } from "./highlight/selection.js";
@@ -16,11 +19,31 @@ export type CheckedFile = TranscriptFile & {
   readonly checkout: ReviewCheckout;
 };
 
+/** A pending check differs from a name that has already been ruled out. */
+export type PictureCandidate =
+  | { readonly file: CheckedFile }
+  | "loading"
+  | "unavailable"
+  | "refused";
+
+/** A conversation picture opens through its original selection. */
+export interface ConversationPicture {
+  readonly source: ArtifactId | ProjectPicture;
+  readonly open: ((name: string) => void) | undefined;
+}
+
 /** The session checks only names visible in the conversation. */
 export interface WorkspaceFileLinks {
   readonly isProject: boolean;
   readonly subscribe: (paths: ReadonlySet<string>, listener: () => void) => () => void;
   readonly file: (path: string) => CheckedFile | undefined;
+  readonly pictures?: {
+    readonly candidate: (path: string) => PictureCandidate;
+    readonly read: (
+      file: CheckedFile,
+      signal: AbortSignal,
+    ) => Promise<DaemonReply<ConversationPicture | undefined>>;
+  };
   readonly open:
     | ((file: CheckedFile | TranscriptFile, signal: AbortSignal) => Promise<Refusal | undefined>)
     | undefined;
@@ -34,6 +57,11 @@ export interface WorkspaceFileLinks {
 export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = createContext<
   WorkspaceFileLinks | undefined
 >(undefined);
+
+/** Only local names that fit a path request can join the workspace watch. */
+export function isWorkspaceCandidate(path: string): boolean {
+  return fitsPath(path) && isFileDestination(path);
+}
 
 /** Keep the text verbatim until the session confirms the names of files in this passage. */
 export function WorkspaceFile(source: FileSource): React.JSX.Element {
@@ -213,7 +241,7 @@ function fitsPath(path: string): boolean {
 }
 
 function mentionsIn(text: string, isProse: boolean): readonly Mention[] {
-  if (!isProse) return fitsPath(text) && isFileDestination(text) ? [{ start: 0, path: text }] : [];
+  if (!isProse) return isWorkspaceCandidate(text) ? [{ start: 0, path: text }] : [];
   const mentions: Mention[] = [];
   for (const match of text.matchAll(CANDIDATE)) {
     const candidate = printedLinkText(match[0]);
@@ -227,7 +255,7 @@ function mentionsIn(text: string, isProse: boolean): readonly Mention[] {
       right -= 1;
     }
     const path = left === 0 ? candidate : printedLinkText(candidate.slice(left, right));
-    if (!fitsPath(path) || !isFileDestination(path)) continue;
+    if (!isWorkspaceCandidate(path)) continue;
     mentions.push({ start: match.index + left, path });
   }
   return mentions;

@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
+use sidekicks_artifact::picture_size::inspect_picture;
 use sidekicks_contracts::canonical_json::{CanonicalBytes, canonicalize_json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::GitDiffReadRequest;
@@ -10,11 +11,13 @@ use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::{
     GitObjectId, ProjectFileGap, ProjectFileGapReadRequest, ProjectFileGapTag,
-    ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide, ReviewCheckout,
-    ReviewComparisonTag,
+    ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide, ProjectFileWindow,
+    ProjectWorkingFileReadRequest, ReviewCheckout, ReviewComparisonTag,
 };
 use sidekicks_contracts::review_note::{ReviewNoteComparison, ReviewNoteScope};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::path::TranscriptPathResolveRequest;
+use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::run::checkout::RunCheckout;
@@ -214,6 +217,9 @@ impl Review {
         selected: &tokio::sync::OnceCell<ProjectOwner>,
     ) -> Result<ProjectFileReadResponse, ReviewError> {
         let (session_id, checkout) = match request {
+            ProjectFileReadRequest::WorkingFile(file) if file.picture.is_some() => {
+                return self.inline_picture(file).await;
+            }
             ProjectFileReadRequest::WorkingFile(file) => (file.session_id, file.checkout.as_ref()),
             ProjectFileReadRequest::Gap(file) => match &file.gap.side {
                 ProjectFileSide::WorkflowRun {
@@ -261,6 +267,7 @@ impl Review {
             &project.root,
             origin.checkout.clone(),
             request.clone(),
+            |file| inspect_picture(file),
         )
         .await?;
         self.require_checkout(session_id, &origin).await?;
@@ -270,5 +277,68 @@ impl Review {
             return Err(ReviewError::Unavailable);
         }
         Ok(document)
+    }
+
+    // A picture can be rendered without a press. The normal project opening may start
+    // a distribution, so require the passive transcript selection on both sides of the read.
+    async fn inline_picture(
+        &self,
+        file: &ProjectWorkingFileReadRequest,
+    ) -> Result<ProjectFileReadResponse, ReviewError> {
+        let session = file.session_id;
+        let checkout = file.checkout.as_ref().ok_or(ReviewError::Unavailable)?;
+        let folder = self.folder(session).await?;
+        let project = self.project_in(session, &folder)?;
+        let selection = TranscriptPathResolveRequest::Paths {
+            session_id: session,
+            paths: BoundedVec::new(vec![file.path.clone()]).expect("one picture fits a path batch"),
+            literal: None,
+        };
+        let selected = self
+            .resolve(session, &folder, Some(selection.clone()))
+            .await?;
+        if &selected.checkout != checkout {
+            return Ok(ProjectFileReadResponse::Stale {});
+        }
+        let Some(target) = selected.paths.first().and_then(|entry| entry.file.as_ref()) else {
+            return Ok(ProjectFileReadResponse::Stale {});
+        };
+        let mut checked = file.clone();
+        checked.path = target.path.clone();
+        let reply = read_document(
+            &self.git,
+            project.place.as_ref(),
+            &project.root,
+            checkout.clone(),
+            ProjectFileReadRequest::WorkingFile(checked),
+            |file| inspect_picture(file),
+        )
+        .await?;
+        if self.resolve(session, &folder, Some(selection)).await? != selected {
+            return Ok(ProjectFileReadResponse::Stale {});
+        }
+        // A guest reply must also stay within the passive request. In particular,
+        // no editor action may escape through a picture range.
+        match (&file.window, &reply) {
+            (
+                None,
+                ProjectFileReadResponse::Picture {
+                    checkout: actual, ..
+                },
+            )
+            | (
+                Some(ProjectFileWindow::Read { .. }),
+                ProjectFileReadResponse::Window {
+                    checkout: actual,
+                    open_file: None,
+                    ..
+                },
+            ) if actual == checkout => Ok(reply),
+            (Some(ProjectFileWindow::Verify { .. }), ProjectFileReadResponse::Verified {})
+            | (_, ProjectFileReadResponse::Stale {} | ProjectFileReadResponse::Unreadable { .. }) => {
+                Ok(reply)
+            }
+            _ => Err(ReviewError::Unavailable),
+        }
     }
 }

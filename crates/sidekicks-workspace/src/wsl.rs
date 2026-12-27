@@ -17,7 +17,7 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::folder::list::{FolderListError, FolderListService};
-use crate::git::diff::document::{Document, ReviewTarget};
+use crate::git::diff::document::{Document, InspectPicture, ReviewTarget};
 use crate::git::process::{GitRunner, transport};
 use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::source::CheckoutSource;
@@ -85,6 +85,7 @@ pub(crate) enum Work {
 pub async fn serve(
     git: &GitRunner,
     folder_work: &OwnerFolderWork,
+    inspect: InspectPicture,
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
@@ -128,7 +129,7 @@ pub async fn serve(
             stream.reply(&()).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
-        Work::Document(document) => document.serve(git, stream).await,
+        Work::Document(document) => document.serve(git, inspect, stream).await,
         Work::ReplyPaths(root, folder, is_managed, request) => {
             require_absolute(&root)?;
             require_absolute(&folder)?;

@@ -35,7 +35,7 @@ export interface ReviewPicture {
   readonly before?: Uint8Array | undefined;
 }
 
-/** Read through a live Review selection without minting a stored artifact or editor grant. */
+/** Read through a checked working file or live Review selection without minting a stored artifact or editor grant. */
 export interface PictureRequest {
   readonly sessionId: string;
   readonly name: string;

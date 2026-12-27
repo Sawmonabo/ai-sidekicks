@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
+use crate::artifacts::operations::ArtifactPictureSize;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::git::local::{DiffFileUnreadableReason, WorkflowRunSnapshotPoint};
 use crate::git::shared::{GitRefName, HostingAddress};
@@ -13,12 +14,12 @@ use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::{RepoMountId, WorkspaceId};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
-use crate::wire::Never;
 use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::BoundedVec;
 use crate::wire::text::{FreeFormText, pattern_text};
+use crate::wire::{Never, True};
 use crate::workflow::run::id::WorkflowRunId;
 use crate::worktree::lifecycle::WorktreeId;
 
@@ -390,6 +391,15 @@ file_read_request! {
         )]
         #[schemars(with = "Never")]
         pub lines: Option<Never>,
+        /// Read a picture from a checked transcript path without starting a guest or
+        /// granting editor access. On opening, return dimensions instead of bytes.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        pub picture: Option<True>,
         /// Omit on opening. Later reads must name the original revision.
         #[serde(
             default,
@@ -452,7 +462,24 @@ pub enum ProjectFileReadResponse {
         /// How many lines the file has.
         total_lines: SafeInt<0>,
     },
-    /// One exact range of a working file. Only the initial read grants an editor action.
+    /// The checked source of an inline picture, before any bytes reach the renderer.
+    Picture {
+        /// The checkout that owns the picture.
+        checkout: ReviewCheckout,
+        /// The selected revision for subsequent byte windows.
+        revision: Sha256Hex,
+        /// Size of the original file in bytes.
+        size: SafeInt<0>,
+        /// Display dimensions, absent for an unsupported or unreadable picture header.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ArtifactPictureSize")]
+        natural_size: Option<ArtifactPictureSize>,
+    },
+    /// One exact range of a working file. Only an ordinary initial read grants an editor action.
     Window {
         /// The checkout checked before and after the read.
         checkout: ReviewCheckout,

@@ -3,11 +3,7 @@
 
 import { ARTIFACT_CHUNK_MAX_BYTES } from "@ai-sidekicks/contracts/artifacts/ingest";
 import { decodeArtifactPayloadText } from "@ai-sidekicks/contracts/artifacts/payload-decoding";
-import {
-  PROJECT_FILE_VERIFY_WINDOWS,
-  type ProjectFileRangeDigest,
-  type ProjectFileWindow,
-} from "@ai-sidekicks/contracts/repo/git-reads";
+import type { ProjectFileRangeDigest } from "@ai-sidekicks/contracts/repo/git-reads";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
@@ -164,21 +160,15 @@ export class FilePages {
     });
   }
 
-  /** Reuse the retained digests one bounded group at a time, once per transport window. */
-  public *verificationGroups(): Generator<VerificationGroup> {
-    let group: ProjectFileRangeDigest[] = [];
+  /** Supply one digest per transport window, even when it covers many lines. */
+  public *digests(): Generator<ProjectFileRangeDigest> {
     let previous: number | undefined;
     for (const { windowStart, digest } of this.#pages) {
       if (windowStart === previous) continue;
       if (digest === undefined) throw new Error("The file range has no digest.");
-      group.push({ offset: windowStart, digest });
-      if (group.length === PROJECT_FILE_VERIFY_WINDOWS && isVerificationGroup(group)) {
-        yield group;
-        group = [];
-      }
+      yield { offset: windowStart, digest };
       previous = windowStart;
     }
-    if (isVerificationGroup(group)) yield group;
   }
 
   /** Preserve a common tail even when an insertion spans many comparison windows. */
@@ -293,12 +283,6 @@ export class FilePages {
     retain(this.#recent, page, held);
     return held;
   }
-}
-
-type VerificationGroup = Extract<ProjectFileWindow, { kind: "verify" }>["ranges"];
-
-function isVerificationGroup(group: ProjectFileRangeDigest[]): group is VerificationGroup {
-  return group.length > 0 && group.length <= PROJECT_FILE_VERIFY_WINDOWS;
 }
 
 interface Page {

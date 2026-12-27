@@ -138,7 +138,7 @@ impl TurnSnapshotService {
         }
         Ok(
             Document::Gap(Repository::Workflow(Box::new(folder)), file.into())
-                .read(&self.recorder.git, place)
+                .read(&self.recorder.git, place, None)
                 .await?,
         )
     }

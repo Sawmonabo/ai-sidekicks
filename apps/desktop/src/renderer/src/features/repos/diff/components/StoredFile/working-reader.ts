@@ -7,17 +7,12 @@ import type {
 } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
-import {
-  abandonedReadRefusal,
-  callDaemon,
-  type DaemonReply,
-} from "#renderer/services/daemon/reply.js";
-import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { workingFileWindows } from "#renderer/services/daemon/session/working-file.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { unreadableFileReason } from "../../model.js";
-import { FilePages, type ReadBytes } from "./pages.js";
+import { FilePages } from "./pages.js";
 
 /** A working file whose next read needs a new index. */
 export const FILE_CHANGED = "working-file-changed";
@@ -42,50 +37,11 @@ export async function readWorkingFile(
     if (first.status === "refused") return first;
     const opened = first.value;
     if (opened.outcome !== "window") throw readFailure(opened);
-    const { checkout, revision, size } = opened;
-    if (opened.offset !== 0 || (address.checkout && !sameCheckout(address.checkout, checkout))) {
-      throw changedFile();
-    }
-    const read: ReadBytes = async (offset, length, rangeSignal, digest) => {
-      const result = await callDaemon(
-        bridge,
-        "project.file.read",
-        {
-          ...address,
-          checkout,
-          window: { kind: "read", revision, offset, ...(digest !== undefined && { digest }) },
-        },
-        { signal: rangeSignal },
-      );
-      if (result.status === "refused") throw new RefusalError(result.refusal);
-      const range = result.value;
-      if (range.outcome !== "window") throw readFailure(range);
-      if (
-        !sameCheckout(range.checkout, checkout) ||
-        range.revision !== revision ||
-        range.offset !== offset ||
-        range.size !== size ||
-        range.bytes.length !== Math.min(length, size - offset) ||
-        (digest !== undefined && digest !== range.digest)
-      ) {
-        throw changedFile();
-      }
-      return range;
-    };
-    const pages = await FilePages.open(opened, size, read, signal);
-    if (pages && opened.verify) {
-      for (const ranges of pages.verificationGroups()) {
-        if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
-        const checked = await callDaemon(
-          bridge,
-          "project.file.read",
-          { ...address, checkout, window: { kind: "verify", revision, ranges } },
-          { signal },
-        );
-        if (checked.status === "refused") return checked;
-        if (checked.value.outcome !== "verified") throw readFailure(checked.value);
-      }
-    }
+    const { revision, size } = opened;
+    if (opened.offset !== 0) throw changedFile();
+    const windows = workingFileWindows(bridge, address, opened, readFailure);
+    const pages = await FilePages.open(opened, size, windows.read, signal);
+    if (pages && opened.verify) await windows.verify(pages.digests(), signal);
     const fileRef = opened.openFile ? first.fileRefs?.[opened.openFile.path] : undefined;
     return { status: "served", value: { pages, fileRef, revision } };
   } catch (error) {

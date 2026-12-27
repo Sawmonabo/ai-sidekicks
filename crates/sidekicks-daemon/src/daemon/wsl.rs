@@ -207,6 +207,7 @@ impl Guest {
                 Box::pin(sidekicks_workspace::wsl::serve(
                     &self.git,
                     &self.folder_work,
+                    |file| sidekicks_artifact::picture_size::inspect_picture(file),
                     arguments,
                     stream,
                 ))

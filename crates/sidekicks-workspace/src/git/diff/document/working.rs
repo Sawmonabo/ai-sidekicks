@@ -23,7 +23,7 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio_util::sync::CancellationToken;
 
-use super::{file_offer, open_checkout_file, unreadable};
+use super::{InspectPicture, file_offer, open_checkout_file, unreadable};
 use crate::git::diff::editor::file_revision;
 
 /// A handle kept open until the checked name and file facts have been rechecked.
@@ -92,6 +92,7 @@ pub(super) fn read_window(
     checked: CheckedFile<'_>,
     checkout: ReviewCheckout,
     window: Option<&ProjectFileWindow>,
+    header: Option<InspectPicture>,
 ) -> io::Result<ProjectFileReadResponse> {
     let CheckedFile {
         relative,
@@ -101,6 +102,14 @@ pub(super) fn read_window(
         stop,
     } = checked;
     let revision = file_revision(Some(&checkout), &relative, file, facts)?;
+    if let Some(inspect) = header {
+        return Ok(ProjectFileReadResponse::Picture {
+            checkout,
+            revision,
+            size: SafeInt::new(facts.size).ok_or(io::ErrorKind::InvalidData)?,
+            natural_size: inspect(file)?,
+        });
+    }
     if let Some(
         ProjectFileWindow::Read {
             revision: expected, ..

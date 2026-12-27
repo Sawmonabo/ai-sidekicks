@@ -13,7 +13,7 @@ import { ChildNavigationContext } from "#renderer/registries/transcript/child.js
 import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
 import {
   ChatArtifacts,
-  openChatFile,
+  findChatFile,
   type SessionArtifacts,
 } from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -22,6 +22,7 @@ import {
   openReview,
   unavailableFile,
 } from "#renderer/services/daemon/session/open-changes.js";
+import { readProjectPicture } from "#renderer/services/daemon/session/project-picture.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -171,15 +172,19 @@ function conversationFiles({
             return openChanges(bridge, session, frameStore, signal, checkout, candidate, checked);
           }
           if (checked) {
-            return openChatFile(
+            const reply = await findChatFile(
               bridge,
               session,
-              openArtifact,
               whenListed,
               signal,
               checkout,
               checked,
             );
+            if (isReadAbandoned(signal)) return;
+            if (reply.status === "refused") return reply.refusal;
+            if (!reply.value) return unavailableFile();
+            openArtifact(reply.value);
+            return;
           }
           return unavailableFile();
         })
@@ -188,6 +193,42 @@ function conversationFiles({
   return {
     isProject,
     open,
+    pictures: {
+      candidate: (path) => files.candidate(path),
+      async read(file, signal) {
+        const absent = { status: "served", value: undefined } as const;
+        if (files.file(file.candidate) !== file) return absent;
+        if (isProject) {
+          const reply = await readProjectPicture(bridge, sessionId, file, signal);
+          if (reply.status === "refused") return reply;
+          const source = reply.value;
+          if (!source) return absent;
+          return {
+            status: "served",
+            value: {
+              source,
+              open: canOpenPanes
+                ? (name: string) =>
+                    panes.openArtifact({
+                      sessionId,
+                      name,
+                      read: source.read,
+                      visit: crypto.randomUUID(),
+                    })
+                : undefined,
+            },
+          };
+        }
+        const reply = await findChatFile(bridge, session, whenListed, signal, file.checkout, file);
+        if (reply.status === "refused") return reply;
+        const entry = reply.value;
+        if (!entry?.mimeType?.startsWith("image/")) return absent;
+        return {
+          status: "served",
+          value: { source: entry.artifactId, open: () => openArtifact(entry) },
+        };
+      },
+    },
     openDiagram: canOpenPanes
       ? (source, name) =>
           panes.openArtifact({

@@ -2,10 +2,12 @@
 //! path, even when the session started in a subdirectory. Resolve both on the owning disk.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
@@ -51,6 +53,9 @@ pub mod picture;
 mod working;
 
 pub(crate) use gap::snapshot::Snapshots;
+
+/// The artifact reader inspects the already checked file on the machine that owns it.
+pub type InspectPicture = fn(&mut File) -> io::Result<Option<ArtifactPictureSize>>;
 
 /// A repository selected on the service side, never by a path from a file request.
 #[derive(Serialize, Deserialize)]
@@ -596,7 +601,7 @@ pub async fn read_note_gaps(
             retain: index + 1 < lines.len(),
         };
         let result = Document::Gap(Repository::Checkout(root.to_owned()), file)
-            .read(git, place)
+            .read(git, place, None)
             .await?;
         let ProjectFileReadResponse::Lines {
             lines: page,
@@ -623,6 +628,7 @@ pub async fn read_document(
     root: &Path,
     checkout: ReviewCheckout,
     request: ProjectFileReadRequest,
+    inspect: InspectPicture,
 ) -> Result<ProjectFileReadResponse, DiffError> {
     let document = match request {
         ProjectFileReadRequest::WorkingFile(file) => {
@@ -632,7 +638,7 @@ pub async fn read_document(
             Document::Gap(Repository::Checkout(root.to_owned()), file.into())
         }
     };
-    document.read(git, place).await
+    document.read(git, place, Some(inspect)).await
 }
 
 impl Document {
@@ -642,22 +648,39 @@ impl Document {
         self,
         git: &GitRunner,
         place: Option<&Place>,
+        inspect: Option<InspectPicture>,
     ) -> Result<ProjectFileReadResponse, DiffError> {
         let Some(distribution) = distribution_place(place) else {
-            return self.read_local(git).await;
+            return self.read_local(git, inspect).await;
         };
+        let passive = matches!(&self, Self::Working(_, _, file) if file.picture.is_some());
         let work = Request(Work::Document(Box::new(self)));
+        if passive {
+            return Ok(wsl::request_if_running_with(
+                git.spawner(),
+                distribution,
+                &work,
+                read_reply,
+            )
+            .await?
+            .unwrap_or(ProjectFileReadResponse::Stale {}));
+        }
         let mut stream = wsl::open(git.spawner(), distribution, &work).await?;
-        let bytes = stream.read_bytes_reply().await?;
-        let body = MessageBody::decode(bytes).map_err(io::Error::other)?;
-        attachment::parse_received(&body.json, body.attachments)
-            .map_err(|error| io::Error::other(error).into())
+        Ok(read_reply(&mut stream).await?)
     }
 
     /// Send the same bounded attachment framing as the outer read.
     /// A local read or transport error closes this operation.
-    pub(crate) async fn serve(self, git: &GitRunner, mut stream: WslStream) -> io::Result<()> {
-        let reply = self.read_local(git).await.map_err(io::Error::other)?;
+    pub(crate) async fn serve(
+        self,
+        git: &GitRunner,
+        inspect: InspectPicture,
+        mut stream: WslStream,
+    ) -> io::Result<()> {
+        let reply = self
+            .read_local(git, Some(inspect))
+            .await
+            .map_err(io::Error::other)?;
         let (json, attachments) = attachment::write(&reply)?;
         let bytes = MessageBody {
             json: json.into(),
@@ -668,13 +691,22 @@ impl Document {
         stream.reply_bytes(&bytes).await
     }
 
-    async fn read_local(self, git: &GitRunner) -> Result<ProjectFileReadResponse, DiffError> {
+    async fn read_local(
+        self,
+        git: &GitRunner,
+        inspect: Option<InspectPicture>,
+    ) -> Result<ProjectFileReadResponse, DiffError> {
         match self {
             Self::Working(root, checkout, file) => {
                 require_absolute(&root)?;
+                let header = if file.picture.is_some() && file.window.is_none() {
+                    Some(inspect.ok_or(DiffError::Incomplete)?)
+                } else {
+                    None
+                };
                 Ok(
                     working::checked(&root, file.path, file.window.is_some(), move |checked| {
-                        working::read_window(checked, checkout, file.window.as_ref())
+                        working::read_window(checked, checkout, file.window.as_ref(), header)
                     })
                     .await?,
                 )
@@ -682,6 +714,12 @@ impl Document {
             Self::Gap(repository, file) => gap::read(git, repository, file).await,
         }
     }
+}
+
+async fn read_reply(stream: &mut WslStream) -> io::Result<ProjectFileReadResponse> {
+    let bytes = stream.read_bytes_reply().await?;
+    let body = MessageBody::decode(bytes).map_err(io::Error::other)?;
+    attachment::parse_received(&body.json, body.attachments).map_err(io::Error::other)
 }
 
 fn unreadable(reason: DiffFileUnreadableReason) -> ProjectFileReadResponse {

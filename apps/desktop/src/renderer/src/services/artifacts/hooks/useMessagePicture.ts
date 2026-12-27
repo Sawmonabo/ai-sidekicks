@@ -1,34 +1,62 @@
-import { useCallback, useContext, useState } from "react";
+import { useCallback, useContext } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { MessagePictureReading } from "#renderer/components/MessagePicture/MessagePicture.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import type { ProjectPicture } from "#renderer/services/daemon/session/project-picture.js";
+import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { readArtifactPage } from "../payload-read.js";
 import { PictureReadsContext } from "../picture-reads.js";
 
 /** Ask for dimensions before reserving space. Decode only visible pictures at their drawn size. */
-export function useMessagePicture(artifactId: ArtifactId): MessagePictureReading {
+export function useMessagePicture(source: ArtifactId | ProjectPicture): MessagePictureReading {
   const bridge = usePlatformBridge();
   const readers = useContext(PictureReadsContext);
-  const [status, setStatus] = useState<MessagePictureReading["status"]>("loading");
-  const read = useCallback(
-    (signal: AbortSignal) =>
-      callDaemon(
+  // A folder watch can refresh the header while the same revision is still decoding.
+  const key = typeof source === "string" ? source : source.revision;
+  type Reading = DaemonReply<Pick<ProjectPicture, "size" | "read"> | undefined>;
+  const { value: reply } = useSubjectRead<Reading, Reading | undefined>(
+    bridge,
+    key,
+    async (_key, signal): Promise<Reading> => {
+      if (typeof source !== "string") return { status: "served", value: source };
+      const result = await callDaemon(
         bridge,
         "artifact.read",
-        { artifactId, payloadSelection: { kind: "none" } },
+        { artifactId: source, payloadSelection: { kind: "none" } },
         { signal },
-      ),
-    [artifactId, bridge],
+      );
+      if (result.status === "refused") return result;
+      const { naturalSize: size, versionNumber } = result.value;
+      if (!size) return { status: "served", value: undefined };
+      const bytes: ProjectPicture["read"] = async (reader) => {
+        const page = await readArtifactPage(
+          (params) => callDaemon(bridge, "artifact.read", params, { signal: reader }),
+          source,
+          0,
+          versionNumber,
+        );
+        if (page.status === "refused") return page;
+        if (page.value.body.kind !== "picture")
+          throw new Error("The saved file is no longer a picture.");
+        return { status: "served", value: { bytes: page.value.body.bytes } };
+      };
+      return { status: "served", value: { size, read: bytes } };
+    },
+    { unsettled: () => undefined, settled: (value) => value },
   );
-  const { reply } = useDaemonRead(read);
-  const manifest = reply?.status === "served" ? reply.value : undefined;
-  const size = manifest?.naturalSize;
+  const picture = reply?.status === "served" ? reply.value : undefined;
+  const size = picture?.size;
+  const { value: status, publish: setStatus } = useSubjectScopedState(
+    bridge,
+    key,
+    (): MessagePictureReading["status"] => "loading",
+  );
   const canvas = useCallback(
     (element: HTMLCanvasElement | null) => {
       const owner = element?.ownerDocument.defaultView;
-      if (!owner || !element || !size || !readers || !manifest) return;
+      if (!owner || !element || !size || !readers || !picture) return;
       let release: (() => void) | undefined;
       let visible = false;
       const clear = (): void => {
@@ -53,17 +81,11 @@ export function useMessagePicture(artifactId: ArtifactId): MessagePictureReading
         release = readers.show(
           width * height * 4,
           async (signal) => {
-            const result = await readArtifactPage(
-              (params) => callDaemon(bridge, "artifact.read", params, { signal }),
-              artifactId,
-              0,
-              manifest.versionNumber,
-            );
+            const result = await picture.read(signal);
             if (signal.aborted) return;
             if (result.status === "refused") return setStatus("refused");
-            if (result.value.body.kind !== "picture") return setStatus("unavailable");
             const bitmap = await owner.createImageBitmap(
-              new Blob([new Uint8Array(result.value.body.bytes)]),
+              new Blob([new Uint8Array(result.value.bytes)]),
               {
                 resizeWidth: width,
                 resizeHeight: height,
@@ -102,7 +124,7 @@ export function useMessagePicture(artifactId: ArtifactId): MessagePictureReading
         clear();
       };
     },
-    [readers, bridge, artifactId, size, manifest],
+    [readers, picture, size, setStatus],
   );
   return {
     canvas,

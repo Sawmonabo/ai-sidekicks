@@ -1,6 +1,6 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { TRANSCRIPT_PATH_BATCH } from "@ai-sidekicks/contracts/transcript/path";
-import type { CheckedFile } from "#renderer/components/Markdown/WorkspaceFile.js";
+import type { CheckedFile, PictureCandidate } from "#renderer/components/Markdown/WorkspaceFile.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
@@ -46,7 +46,13 @@ export class FileCandidates implements ReadTriggerTarget {
   }
 
   public file(path: string): CheckedFile | undefined {
-    return this.#visible.get(path)?.file;
+    const current = this.#visible.get(path)?.current;
+    return typeof current === "string" ? undefined : current?.file;
+  }
+
+  /** Refresh the picture header on a disk notice even if its link still points to the same name. */
+  public candidate(path: string): PictureCandidate {
+    return this.#visible.get(path)?.current ?? "loading";
   }
 
   public requestRead(reason: RefreshReason): void {
@@ -67,7 +73,7 @@ export class FileCandidates implements ReadTriggerTarget {
       if (entry) {
         entry.readers += 1;
       } else {
-        this.#visible.set(path, { readers: 1, file: undefined });
+        this.#visible.set(path, { readers: 1, current: "loading" });
         this.#pending.add(path);
       }
     }
@@ -167,8 +173,18 @@ export class FileCandidates implements ReadTriggerTarget {
           result && answer?.path === path && answer.file
             ? { ...answer.file, candidate: path, checkout: result.checkout }
             : undefined;
-        if (sameTarget(entry.file, next)) continue;
-        entry.file = next;
+        const previous = entry.current;
+        if (!next) {
+          const status = result ? "unavailable" : "refused";
+          if (previous === status) continue;
+          entry.current = status;
+        } else if (typeof previous !== "string" && sameTarget(previous.file, next)) {
+          if (!reasons.includes("terminal-event") && !reasons.includes("reconnect")) continue;
+          // Invalidate the picture header, but retain any pending link press.
+          entry.current = { file: previous.file };
+        } else {
+          entry.current = { file: next };
+        }
         changed.add(path);
       }
       if (changed.size > 0) this.#changes.emit(changed);
@@ -183,12 +199,11 @@ export class FileCandidates implements ReadTriggerTarget {
 
 interface Candidate {
   readers: number;
-  file: CheckedFile | undefined;
+  current: PictureCandidate;
 }
 
 // A fresh reading of the same file must not reset the link's pending press or refusal.
-function sameTarget(previous: CheckedFile | undefined, next: CheckedFile | undefined): boolean {
-  if (!previous || !next) return previous === next;
+function sameTarget(previous: CheckedFile, next: CheckedFile): boolean {
   return (
     previous.path === next.path &&
     previous.line === next.line &&

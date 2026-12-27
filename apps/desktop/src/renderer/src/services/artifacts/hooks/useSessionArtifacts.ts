@@ -6,12 +6,12 @@ import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { unavailableFile } from "#renderer/services/daemon/session/open-changes.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { ArtifactRequest } from "#renderer/store/window/pane-open-requests.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { artifactOperations, readArtifactList } from "../list/reads.js";
@@ -57,21 +57,21 @@ export function useSessionArtifacts(
   return useMemo(() => {
     if (!session || !state || !refresh || !whenListed) return undefined;
     const open = (entry: ArtifactListEntry): void =>
-      openEntry(openArtifact, session.sessionId, entry);
+      openArtifact(entryRequest(session.sessionId, entry));
     return { session, state, open, refresh, whenListed };
   }, [openArtifact, session, state, refresh, whenListed]);
 }
 
 /** The chat shares its list. A separate child log without that provider lists on demand. */
-export async function openChatFile(
+export async function findChatFile(
   bridge: PlatformBridge,
   session: SessionStore,
-  open: ReturnType<typeof useOpenArtifact>,
   whenListed: SessionArtifacts["whenListed"] | undefined,
   signal: AbortSignal,
   checkout: ReviewCheckout,
   file: TranscriptFile,
-): Promise<Refusal | undefined> {
+): Promise<DaemonReply<ArtifactRequest | undefined>> {
+  const absent = { status: "served", value: undefined } as const;
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const { path, line } = file;
   // The disk notice can precede the saved version. Join one list refresh if the
@@ -84,9 +84,9 @@ export async function openChatFile(
     const state = whenListed
       ? await whenListed(signal, ready)
       : await readArtifactList(artifactOperations(bridge).listArtifacts, session.sessionId, signal);
-    if (!state || isReadAbandoned(signal)) return;
-    if (state.kind === "failed") return state.refusal;
-    if (state.kind !== "listed") return unavailableFile();
+    if (!state || isReadAbandoned(signal)) return absent;
+    if (state.kind === "failed") return { status: "refused", refusal: state.refusal };
+    if (state.kind !== "listed") return absent;
     let failure: Refusal | undefined;
     let stale = false;
     for (const entry of state.rows) {
@@ -99,7 +99,7 @@ export async function openChatFile(
         { sessionId, artifactId: entry.manifest.id, path, action: "presence" },
         { signal },
       );
-      if (isReadAbandoned(signal)) return;
+      if (isReadAbandoned(signal)) return absent;
       if (reply.status === "refused") {
         failure = reply.refusal;
         continue;
@@ -110,35 +110,29 @@ export async function openChatFile(
         current?.path !== path ||
         current.presence?.kind !== "present"
       ) {
-        return unavailableFile();
+        return absent;
       }
       if (entry.versionCount !== reply.value.versionCount) {
         stale = true;
         break;
       }
-      if (isSavedFolder(entry.manifest)) return unavailableFile();
-      openEntry(open, session.sessionId, entry, line);
-      return;
+      if (isSavedFolder(entry.manifest)) return absent;
+      return { status: "served", value: entryRequest(session.sessionId, entry, line) };
     }
-    if (!stale) return failure ?? unavailableFile();
+    if (!stale) return failure ? { status: "refused", refusal: failure } : absent;
   }
-  return unavailableFile();
+  return absent;
 }
 
-function openEntry(
-  open: ReturnType<typeof useOpenArtifact>,
-  sessionId: string,
-  entry: ArtifactListEntry,
-  line?: number,
-): void {
+function entryRequest(sessionId: string, entry: ArtifactListEntry, line?: number): ArtifactRequest {
   const { id, metadata } = entry.manifest;
   const mimeType = metadata["mediaType"];
-  open({
+  return {
     sessionId,
     artifactId: id,
     mimeType: typeof mimeType === "string" ? mimeType : undefined,
     ...(entry.kind === "plan"
       ? { name: entry.title, plan: true, planState: entry.state }
       : { name: entry.path, versionCount: entry.versionCount, line }),
-  });
+  };
 }

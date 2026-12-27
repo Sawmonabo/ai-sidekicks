@@ -13,6 +13,17 @@
   min-block-size: 1lh;
   overflow-wrap: anywhere;
 }
+.meridian-message-picture:disabled {
+  cursor: default;
+}
+.meridian-message-picture__status {
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .meridian-message-picture > canvas,
 .meridian-message-picture > .meridian-nothing__skeleton-bar {
   position: absolute;

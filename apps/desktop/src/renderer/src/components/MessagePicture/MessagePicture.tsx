@@ -16,7 +16,7 @@ export function MessagePicture({
   picture,
 }: {
   readonly name: string;
-  readonly open: () => void;
+  readonly open: (() => void) | undefined;
   readonly picture: MessagePictureReading;
 }): React.JSX.Element {
   const { canvas, size, status } = picture;
@@ -25,9 +25,8 @@ export function MessagePicture({
       type="button"
       className="meridian-message-picture"
       data-status={status}
-      aria-label={
-        status === "loading" ? "loading" : status === "ready" ? name : `${name} · ${status}`
-      }
+      aria-label={status === "ready" ? name : `${name} · ${status}`}
+      disabled={!open}
       onClick={open}
       style={
         size === undefined
@@ -40,8 +39,8 @@ export function MessagePicture({
     >
       <canvas ref={canvas} aria-hidden="true" />
       {status === "loading" && <span className="meridian-nothing__skeleton-bar" />}
-      {(status === "unavailable" || status === "refused") && (
-        <span>
+      {status !== "ready" && (
+        <span className="meridian-message-picture__status" data-copy-excluded="">
           {name} · {status}
         </span>
       )}
