@@ -3,8 +3,10 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::session::peer::SessionPeerAsk;
 use sidekicks_contracts::session::peer::ask::SessionPeerAskRequest;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 
@@ -39,7 +41,11 @@ pub(super) fn register(
             };
             let copy = call
                 .executor
-                .prepare_question(other, request.question.into_string())
+                .prepare_question(
+                    other,
+                    request.question.into_string(),
+                    SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id"),
+                )
                 .await;
             call.check()?;
             answer(match copy {

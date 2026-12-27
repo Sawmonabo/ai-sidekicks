@@ -25,12 +25,14 @@ use sidekicks_provider::driver::session_messages::{
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
+use sidekicks_session::messaging::SessionMessagingError;
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
     HeldMessage, MessageSource, PausedMessages, delivered_statement, enqueue_statement,
     has_message_body, held_for, is_open_send, open_send_statement, open_sends, queued_targets,
     read_open_send,
 };
+use sidekicks_session::messaging::receipts::TaskCaller;
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
 use sidekicks_std::keyed_lock::KeyHold;
@@ -183,12 +185,13 @@ impl SessionMessageService {
     /// queued notification. Returns false for a closed session and fails on delivery errors.
     pub(crate) async fn queue_task_result(
         &self,
-        task: &sidekicks_provider::callback_tools::tasks::BackgroundCall,
+        session: SessionId,
+        task: &TaskCaller,
         id: QueueItemId,
         body: String,
-        receipt: Option<&WriteStatement>,
+        receipt: WriteStatement,
     ) -> Result<bool, SessionSendError> {
-        let session = task.session_id;
+        debug_assert!(!task.child);
         let terminal = task.terminal.as_ref();
         let _hold = self.deliveries.acquire(session).await;
         // A terminal's id belongs to its provider. Looking up the id alone can pick the
@@ -210,6 +213,12 @@ impl SessionMessageService {
         };
         if let Some(provider) = terminal {
             let driver = self.directory.providers.lookup(provider)?;
+            // There is no terminal transcript. Claim the notification before the
+            // provider can take it, leaving no permission to resend after a crash.
+            self.writer
+                .write(vec![receipt])
+                .await
+                .map_err(SessionMessagingError::from)?;
             if let SessionMessageSent::Refused { words } =
                 driver.deliver_session_message(delivery).await?
             {
@@ -229,20 +238,15 @@ impl SessionMessageService {
             target_name: session.to_string(),
             selected_conversation: Some(task.conversation),
             is_terminal_target: false,
-            run_id: Some(task.run_id),
+            run_id: Some(task.run),
             tool_call_id: None,
             waiting: false,
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
         let send = payload_of(delivery, &context, SessionMessageState::Queued, None);
-        self.write_move(
-            send,
-            &context,
-            None,
-            Progress::Initial(receipt.map_or(&[], std::slice::from_ref)),
-        )
-        .await?;
+        self.write_move(send, &context, None, Progress::Initial(&[receipt]))
+            .await?;
         if !self.paused(session).await? {
             self.drain_running(session).await?;
         }

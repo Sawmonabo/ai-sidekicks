@@ -36,6 +36,8 @@ impl SessionToolExecutor {
             self.reports(call).await?
         };
         let caller = self.actions.tasks.caller_of(call).await?;
+        // The same copy id becomes the handle if this question outlives its call.
+        let copy_id = SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id");
         let (name, copy, link) = match listing.select(
             &reports,
             &call.session_id,
@@ -49,7 +51,7 @@ impl SessionToolExecutor {
             }
             Selected::Local(other) => {
                 let copy = self
-                    .prepare_question(other, request.question.into_string())
+                    .prepare_question(other, request.question.into_string(), copy_id)
                     .await?;
                 let link = if call.terminal.is_none() && other.has_record {
                     Some(other.hosted_id()?)
@@ -77,7 +79,7 @@ impl SessionToolExecutor {
             biased;
             () = super::remote::discovery::until_lost(call.standing.as_ref()) =>
                 return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
-            result = self.actions.tasks.hold_ask(call, caller, ask) => result,
+            result = self.actions.tasks.hold_ask(call, caller, copy_id, ask) => result,
         };
         let result = match held {
             Ok(answer) => {
@@ -112,6 +114,7 @@ impl SessionToolExecutor {
         &self,
         other: &SessionDirectoryEntry,
         question: String,
+        side_question_id: SideQuestionId,
     ) -> ToolResult<impl Future<Output = ToolResult> + Send + 'static + use<>> {
         let target = other.session_id()?;
         let hosted = !other.origin.is_typed_in_terminal();
@@ -164,8 +167,6 @@ impl SessionToolExecutor {
         Ok(async move {
             let answer = if let Some((binding_id, resume)) = resume {
                 let _copy = cursors.hold_copy(target, binding_id.clone());
-                let side_question_id =
-                    SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id");
                 driver
                     .ask_side_question(AskSideQuestionParams {
                         session_id: target,

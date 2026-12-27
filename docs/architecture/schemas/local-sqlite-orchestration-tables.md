@@ -208,10 +208,15 @@ CREATE TABLE session_local_receipts (
   creation_key       TEXT UNIQUE,
   creation_result    TEXT,
   checkout           TEXT CHECK (checkout IS NULL OR json_valid(checkout)),
+  -- A question keeps the copy id and caller, never the question or answer.
+  question           TEXT CHECK (question IS NULL OR json_valid(question)),
   admitted           INTEGER NOT NULL CHECK (admitted IN (0, 1)),
   CHECK (admitted = 0 OR target_session_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX idx_local_receipts_source ON session_local_receipts(source_session_id);
+CREATE INDEX idx_pending_questions ON session_local_receipts(message_id)
+  WHERE question IS NOT NULL AND admitted=0
+    AND json_extract(question,'$.child')=0 AND json_extract(question,'$.terminal') IS NULL;
 
 -- Two external terminals have no local event. A completed delivery retains only
 -- the parties, the first receipt time and the disposition, never its contents.

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
@@ -27,6 +29,19 @@ pub const PURGE: &str = "DELETE FROM session_local_receipts WHERE source_session
 pub const PURGE_TERMINAL: &str = "DELETE FROM session_terminal_receipts
     WHERE source_session_id = @sessionId OR target_session_id = @sessionId";
 
+/// Who can read a background task and where its single notification belongs.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TaskCaller {
+    /// The original run, including a helper's own run.
+    pub run: RunId,
+    /// The exact conversation that admitted the call.
+    pub conversation: SessionId,
+    /// A terminal's provider owns its private route and its result.
+    pub terminal: Option<ProviderId>,
+    /// A child receives the result only on its own hook.
+    pub child: bool,
+}
+
 /// A start claims its delivery key before creation. Only an admitted request
 /// has a message receipt, possibly in the receiving session alone.
 pub struct Submission {
@@ -42,7 +57,9 @@ pub struct Submission {
     pub created: Option<String>,
     /// The selected checkout while waiting to submit the first prompt.
     pub checkout: Option<String>,
-    /// Whether a first message receipt committed.
+    /// Only a question keeps an original caller alongside its copy id.
+    pub question: Option<TaskCaller>,
+    /// Whether a first message receipt committed or a question's notification was claimed.
     pub admitted: bool,
 }
 
@@ -65,7 +82,7 @@ pub fn submission(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
     reader
         .prepare_cached(
             "SELECT source_session_id, target_session_id, request_digest,
-            creation_key, creation_result, checkout, admitted
+            creation_key, creation_result, checkout, admitted, question
         FROM session_local_receipts WHERE message_id = ?1",
         )?
         .query_row([id.to_string()], |row| {
@@ -77,6 +94,7 @@ pub fn submission(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
                 created: row.get(4)?,
                 checkout: row.get(5)?,
                 admitted: row.get(6)?,
+                question: optional_text_column(row, 7, |text| serde_json::from_str(&text))?,
             })
         })
         .optional()
@@ -131,15 +149,16 @@ pub fn claim(
     digest: &str,
     destination: Destination<'_>,
 ) -> WriteStatement {
-    let (target, key) = match destination {
-        Destination::Start(key) => (None, Some(key.as_str())),
-        Destination::Send(target) => (Some(target.to_string()), None),
+    let (target, key, question) = match destination {
+        Destination::Start(key) => (None, Some(key.as_str()), None),
+        Destination::Send(target) => (Some(target.to_string()), None, None),
+        Destination::Question(caller) => (Some(source.to_string()), None, Some(caller)),
     };
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_local_receipts
-          (message_id,source_session_id,target_session_id,request_digest,creation_key,admitted)
-          SELECT @id,@source,@target,@digest,@key,@target IS NOT NULL
+          (message_id,source_session_id,target_session_id,request_digest,creation_key,question,admitted)
+          SELECT @id,@source,@target,@digest,@key,@question,@target IS NOT NULL AND @question IS NULL
           WHERE NOT EXISTS (SELECT 1 FROM queue_items
              WHERE session_id=@source AND client_idempotency_key=@id)
           AND NOT EXISTS (SELECT 1 FROM session_restore_resends
@@ -152,6 +171,7 @@ pub fn claim(
             text_binding("@digest", digest),
             nullable_text_binding("@target", target.as_deref()),
             nullable_text_binding("@key", key),
+            nullable_text_binding("@question", question),
         ]),
         expected_row_count: Some(1),
     }
@@ -163,6 +183,41 @@ pub enum Destination<'a> {
     Send(SessionId),
     /// A creation or fork with its own key.
     Start(&'a ClientUuid),
+    /// The serialized task caller of a single disposable copy.
+    Question(&'a str),
+}
+
+/// Claim the only notification with its local queue write, or before terminal handoff.
+pub fn finish_question(source: SessionId, id: QueueItemId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_local_receipts SET admitted=1
+             WHERE message_id=@id AND source_session_id=@source AND question IS NOT NULL AND admitted=0",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", &id.to_string()),
+            text_binding("@source", source.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Only hosted leads can receive a notification after a restart.
+pub fn pending_questions(reader: &Connection) -> rusqlite::Result<Vec<(SessionId, QueueItemId)>> {
+    reader
+        .prepare_cached(
+            "SELECT source_session_id, message_id FROM session_local_receipts
+         WHERE question IS NOT NULL AND admitted=0
+           AND json_extract(question,'$.child')=0 AND json_extract(question,'$.terminal') IS NULL
+         ORDER BY message_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                text_column(row, 0, |text| SessionId::new(&text))?,
+                text_column(row, 1, |text| QueueItemId::new(&text))?,
+            ))
+        })?
+        .collect()
 }
 
 /// Save the creation result and first checkout before staging files.

@@ -28,6 +28,7 @@ pub(crate) struct MessageRecovery {
     waits: Vec<sidekicks_session::messaging::waits::SessionWait>,
     pending: Vec<SessionMessageUpdatedPayload>,
     tasks: Vec<(SendContext, String)>,
+    questions: Vec<(SessionId, QueueItemId)>,
 }
 
 impl SessionMessageService {
@@ -104,7 +105,16 @@ impl SessionMessageService {
                 pending.push(send);
             }
         }
+        let questions = self
+            .directory
+            .pool
+            .read(ReadLength::Short, |reader| {
+                sidekicks_session::messaging::receipts::pending_questions(reader)
+                    .map_err(SessionSendError::from)
+            })
+            .await?;
         Ok(MessageRecovery {
+            questions,
             waits,
             pending,
             tasks,
@@ -115,12 +125,14 @@ impl SessionMessageService {
     pub(crate) async fn recover(
         self: &std::sync::Arc<Self>,
         restored: MessageRecovery,
+        tasks: &crate::agent_tools::tasks::BackgroundTasks,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.restore_inboxes()?;
         self.follow_restored(restored.waits).await?;
         for (context, message) in restored.tasks {
             self.recover_task_result(&context, message).await?;
         }
+        tasks.recover_questions(restored.questions).await;
         let pending = restored.pending;
         // Register all members of merged turns before following any replies.
         // Provider reads are serialized off the startup path.

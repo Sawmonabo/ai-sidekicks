@@ -564,7 +564,7 @@ impl DaemonProcess {
             .map_err(DaemonStartError::ToolServer)?;
         self.tool_server = register_tool_server(ToolServerStart {
             actions: crate::agent_tools::session::SessionActions {
-                tasks,
+                tasks: tasks.clone(),
                 folders: inputs.folders,
                 forks: inputs.forks,
                 groups: inputs.groups,
@@ -858,7 +858,7 @@ impl DaemonProcess {
             .await
             .map_err(|error| DaemonStartError::QueueRecovery(Box::new(error)))?;
         session_messages
-            .recover(restored)
+            .recover(restored, &tasks)
             .await
             .map_err(DaemonStartError::SessionMessages)?;
         // A returning receipt needs its restored waiting call before it can wake the sender.

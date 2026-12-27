@@ -18,8 +18,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tools::{TaskOutputArguments, TaskStopArguments};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_mcp::client::dispatch::agent::{
     AgentCall, AgentCallReceipt, AgentCallResult, AgentCalls,
 };
@@ -31,6 +31,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
+use sidekicks_session::messaging::receipts::TaskCaller;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
 use sidekicks_std::mutex_lock::lock;
@@ -91,6 +92,7 @@ impl BackgroundTasks {
         &self,
         call: &CallbackToolInvocation,
         caller: Caller,
+        copy_id: SideQuestionId,
         ask: impl Future<Output = ToolResult<SessionAskResult>> + Send + 'static,
     ) -> Result<ToolResult<SessionAskResult>, String> {
         let Some(conversation) = caller.conversation.filter(|_| caller.handles) else {
@@ -98,7 +100,7 @@ impl BackgroundTasks {
         };
         let request = BackgroundStart {
             conversation,
-            id: mint_uuid_v7().to_string(),
+            id: copy_id.to_string(),
             survives_restart: false,
             session_id: call.session_id,
             run_id: call.run_id,
@@ -233,9 +235,7 @@ impl BackgroundTasks {
                 return Ok(work.await);
             }
             call.survives_restart = receipt.can_resume();
-        } else if caller.terminal.is_none()
-            && let Err(error) = self.record_question(&call).await
-        {
+        } else if let Err(error) = self.record_question(&call, &caller).await {
             tracing::error!(
                 error = &error as &(dyn Error + 'static),
                 "could not record the background question, keeping it in the foreground"
@@ -308,11 +308,10 @@ impl BackgroundTasks {
     ) {
         let stop = &self.messages.stop;
         // Leave the receipt in flight until its transcript can reconstruct the full answer.
-        if receipt.is_some()
-            && stop
-                .run_until_cancelled(task.reported.cancelled())
-                .await
-                .is_none()
+        if stop
+            .run_until_cancelled(task.reported.cancelled())
+            .await
+            .is_none()
         {
             return;
         }
@@ -339,20 +338,34 @@ impl BackgroundTasks {
         let id = QueueItemId::new(&task.id).expect("a task id is a UUID");
         let session = task.session_id;
         let body = outcome.text(&task.id, &task.label);
-        let end = receipt.and_then(AgentCallReceipt::delivery_statement);
-        if receipt.is_some() && end.is_none() {
+        let end = match receipt {
+            Some(receipt) => receipt.delivery_statement(),
+            None => Some(sidekicks_session::messaging::receipts::finish_question(
+                session, id,
+            )),
+        };
+        let Some(end) = end else {
             // The client stopped or the session's close already settled this receipt.
             self.calls.delivered(&task.id);
             return;
-        }
+        };
+        let target = TaskCaller {
+            run: task.run_id,
+            conversation: task.conversation,
+            terminal: task.terminal.clone(),
+            child,
+        };
         let notify = self
             .messages
-            .queue_task_result(task, id, body, end.as_ref());
+            .queue_task_result(session, &target, id, body, end);
         match stop.run_until_cancelled(notify).await {
             Some(Ok(false)) => {
-                if let Some(receipt) = receipt
-                    && let Err(error) = receipt.abandon().await
-                {
+                let retired = if let Some(receipt) = receipt {
+                    receipt.abandon().await.map_err(AgentToolError::failed)
+                } else {
+                    self.retire_question(session, id).await
+                };
+                if let Err(error) = retired {
                     tracing::error!(
                         error = &error as &(dyn Error + 'static),
                         task_id = %task.id,
