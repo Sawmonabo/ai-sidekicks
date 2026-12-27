@@ -2,23 +2,26 @@
 //! resume and must never open another server socket. Once open, both directions retain only
 //! their unacknowledged bytes, independent of which carrier holds the authenticated link.
 
+use std::future::poll_fn;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::Bytes;
 use futures::StreamExt as _;
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::preview::port::{
-    PORT_TUNNEL_GRACE_SECONDS, PORT_TUNNEL_WINDOW, PortTunnelId, PreviewPortRequest,
+    PORT_TUNNEL_CHUNK, PORT_TUNNEL_GRACE_SECONDS, PortTunnelId, PreviewPortRequest,
     PreviewPortTunnelClose, PreviewPortTunnelFrame, PreviewPortTunnelOffset, PreviewPortTunnelOpen,
     PreviewPortTunnelOpened, PreviewPortTunnelRequest, PreviewPortTunnelResume,
     PreviewPortTunnelWrite, PreviewPortTunnelWriteRequest,
 };
 use sidekicks_contracts::wire::attachment;
 use sidekicks_contracts::wire::integer::{Port, SafeInt};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{error::Elapsed, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -247,10 +250,15 @@ impl<R: AsyncRead + Unpin> Upload<R> {
     ) -> Result<(), TunnelError> {
         while !self.finished {
             if self.pending.is_none() {
-                let mut buffer =
-                    BytesMut::with_capacity(PORT_TUNNEL_WINDOW).limit(PORT_TUNNEL_WINDOW);
-                self.reader.read_buf(&mut buffer).await?;
-                self.pending = Some(buffer.into_inner().freeze());
+                // Keep no read buffer in the suspended future for an idle socket.
+                let bytes = poll_fn(|cx| {
+                    let mut chunk = [0; PORT_TUNNEL_CHUNK];
+                    let mut buffer = ReadBuf::new(&mut chunk);
+                    ready!(Pin::new(&mut self.reader).poll_read(cx, &mut buffer))?;
+                    Poll::Ready(io::Result::Ok(Bytes::copy_from_slice(buffer.filled())))
+                })
+                .await?;
+                self.pending = Some(bytes);
             }
             let bytes = self.pending.as_ref().expect("a pending attachment or FIN");
             let next = advance(self.committed, bytes.len())?;

@@ -12,8 +12,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::preview::port::{
-    PORT_TUNNEL_GRACE_SECONDS, PORT_TUNNEL_WINDOW, PortTunnelId, PreviewPortTunnelFrame,
-    PreviewPortTunnelOpened, PreviewPortTunnelWriteRequest, PreviewPortTunnelWriteResponse,
+    PORT_TUNNEL_CHUNK, PORT_TUNNEL_GRACE_SECONDS, PORT_TUNNEL_WINDOW, PortTunnelId,
+    PreviewPortTunnelFrame, PreviewPortTunnelOpened, PreviewPortTunnelWriteRequest,
+    PreviewPortTunnelWriteResponse,
 };
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -27,8 +28,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{Authority, Opening, closed, invalid_offset};
-
-const CHUNK: usize = 16 * 1024;
 
 pub(super) struct Connection {
     id: PortTunnelId,
@@ -277,8 +276,8 @@ impl State {
         let count =
             usize::try_from(through.get() - self.acknowledged.get()).expect("at most one window");
         self.tail.drain(..count);
-        if self.tail.capacity() > CHUNK && self.tail.len() <= self.tail.capacity() / 4 {
-            self.tail.shrink_to(self.tail.len().max(CHUNK));
+        if self.tail.capacity() > PORT_TUNNEL_CHUNK && self.tail.len() <= self.tail.capacity() / 4 {
+            self.tail.shrink_to(self.tail.len().max(PORT_TUNNEL_CHUNK));
         }
         self.acknowledged = through;
         Ok(true)
@@ -326,13 +325,13 @@ impl State {
             } else {
                 &second[sent - first.len()..]
             };
-            bytes::Bytes::copy_from_slice(&pending[..pending.len().min(CHUNK)])
+            bytes::Bytes::copy_from_slice(&pending[..pending.len().min(PORT_TUNNEL_CHUNK)])
         } else if self.eof {
             bytes::Bytes::new()
         } else if sent == PORT_TUNNEL_WINDOW {
             return Poll::Ready(Ok(None));
         } else {
-            let mut chunk = [0; CHUNK];
+            let mut chunk = [0; PORT_TUNNEL_CHUNK];
             let available = chunk.len().min(PORT_TUNNEL_WINDOW - sent);
             let mut buffer = ReadBuf::new(&mut chunk[..available]);
             let socket = Pin::new(self.socket.as_mut().ok_or_else(closed)?);

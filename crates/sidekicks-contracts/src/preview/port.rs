@@ -18,6 +18,9 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::{Port, SafeInt};
 use crate::wire::text::NonEmptyText;
 
+/// Bytes to read at once on either socket. The tunnel window spans multiple reads.
+pub const PORT_TUNNEL_CHUNK: usize = 16 * 1024;
+
 /// The details both port refusals carry: the port the request named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
