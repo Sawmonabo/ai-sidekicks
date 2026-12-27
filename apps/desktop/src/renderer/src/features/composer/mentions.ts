@@ -13,54 +13,24 @@ import {
   type SessionMention as LiveSession,
 } from "#renderer/store/session/mentions.js";
 
-/** Revalidate an opening pick before considering typed names. An inline name only records a link. */
+/** Choose the destination once. Inline picks only resolve links in the remaining words. */
 export function addressMessage(
   text: string,
   sessions: LiveSession[],
   canAddress: boolean,
   { recipients = [], mentions = [] }: SessionDraftExtras,
-): Pick<AgentQueueItemCreateRequest, "to" | "mentions"> | "ambiguous" | "stale" {
-  const [recipient, other] = recipients;
-  // A queue return or another failed press may have moved an address away from the start.
-  if (recipient && (other || !canAddress || !matchesMention(text, 0, recipient.text)))
-    return "stale";
+): Pick<AgentQueueItemCreateRequest, "to" | "mentions"> | AddressRefusal {
   const live = new Map(sessions.map((entry) => [entry.id, entry]));
+  const to = openingAddress(text, live, canAddress, recipients);
+  if (typeof to === "string") return to;
+
   const candidates = sessions.map(({ id, text }) => ({ sessionId: id, text }));
-  const picks = [...recipients, ...mentions];
   const named = new Map<SessionId, SessionMention>();
-  let to: SessionMention | undefined;
-  for (const { start, entry } of matchedMentions(text, candidates, picks)) {
-    const session = live.get(entry.sessionId);
-    const current =
-      session &&
-      (entry.text === session.text || entry.text === sessionMention(session.name, session.id));
-    if (start === 0 && canAddress) {
-      // A separator inside the matched title is part of it. A trailing one needs a full ID.
-      if (
-        !current ||
-        text.startsWith(" ·", entry.text.length) ||
-        (recipient && (recipient.sessionId !== entry.sessionId || recipient.text !== entry.text)) ||
-        (!recipient &&
-          picks.some((pick) => pick.text === entry.text && pick.sessionId !== entry.sessionId))
-      )
-        return "stale";
-      to = entry;
-    } else if (current && entry.sessionId !== to?.sessionId) {
+  const body = to ? text.slice(to.text.length) : text;
+  for (const { entry } of matchedMentions(body, candidates, mentions)) {
+    if (entry.sessionId !== to?.sessionId && currentMention(entry, live)) {
       named.set(entry.sessionId, entry);
     }
-  }
-  if (recipient && !to) return "stale";
-  if (canAddress && !recipient && text.startsWith("@") && !opensWithFile(text)) {
-    if (!to && hasUnresolvedAddress(text)) return "stale";
-    if (
-      sessions.some(({ name, text: token }) => {
-        const bare = sessionMention(name);
-        return (
-          token !== bare && bare.length >= (to?.text.length ?? 0) && matchesMention(text, 0, bare)
-        );
-      })
-    )
-      return "ambiguous";
   }
   return {
     ...(to ? { to } : {}),
@@ -68,13 +38,69 @@ export function addressMessage(
   };
 }
 
-// A pasted title can contain spaces and separators. Only a complete ID before the next
-// mention or line break identifies an address when the directory no longer knows the title.
-function hasUnresolvedAddress(text: string): boolean {
-  const [opening] = text.split(/[\r\n]|\s@/u, 1);
-  if (!opening || !/^@\S/u.test(opening)) return false;
-  for (const [, word] of opening.matchAll(/ · ([^\s,;:!?)]+)/gu)) {
-    if (word && readSessionId(word.replace(/\.$/u, ""))) return true;
+type AddressRefusal = "ambiguous" | "stale";
+
+function openingAddress(
+  text: string,
+  live: ReadonlyMap<SessionId, LiveSession>,
+  canAddress: boolean,
+  recipients: readonly SessionMention[],
+): SessionMention | AddressRefusal | undefined {
+  const [pick, other] = recipients;
+  if (!canAddress || !text.startsWith("@") || opensWithFile(text))
+    return pick ? "stale" : undefined;
+  // A pick fixes both the exact spelling and the endpoint, even when longer names also fit.
+  if (pick) {
+    if (
+      other ||
+      !currentMention(pick, live) ||
+      !matchesMention(text, 0, pick.text) ||
+      text.startsWith(" ·", pick.text.length)
+    )
+      return "stale";
+    return pick;
+  }
+
+  // Consider a shared bare name too, so it cannot fall back to a shorter, unique name.
+  let best: SessionMention | undefined;
+  let ambiguous = false;
+  for (const session of live.values()) {
+    const bare = sessionMention(session.name);
+    if (!matchesMention(text, 0, bare)) continue;
+    const full = sessionMention(session.name, session.id);
+    const token = matchesMention(text, 0, full) ? full : bare;
+    if (best && token.length < best.text.length) continue;
+    if (best?.text === token) {
+      ambiguous = true;
+      continue;
+    }
+    best = { sessionId: session.id, text: token };
+    ambiguous = token === bare && session.text !== bare;
+  }
+  if (ambiguous) return "ambiguous";
+  if (hasUnresolvedAddress(text, best)) return "stale";
+  return best;
+}
+
+function currentMention(pick: SessionMention, live: ReadonlyMap<SessionId, LiveSession>): boolean {
+  const session = live.get(pick.sessionId);
+  return (
+    session !== undefined &&
+    (pick.text === sessionMention(session.name) ||
+      pick.text === sessionMention(session.name, session.id))
+  );
+}
+
+// A pasted title may be longer than a surviving prefix. Check for an unconsumed ID
+// only on the opening line and before another mention.
+function hasUnresolvedAddress(text: string, best: SessionMention | undefined): boolean {
+  if (!/^@\S/u.test(text)) return false;
+  const tail = text.slice(best?.text.length ?? 0);
+  if (tail.startsWith(" ·")) return true;
+  const [opening] = tail.split(/[\r\n]|\s@/u, 1);
+  if (!opening) return false;
+  for (const [word] of opening.matchAll(/(?<= · )[^\s,;:!?)]+/gu)) {
+    if (readSessionId(word.replace(/\.$/u, ""))) return true;
   }
   return false;
 }

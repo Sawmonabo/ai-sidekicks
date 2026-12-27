@@ -72,7 +72,7 @@ export function orderedAttachments(
   return ordered;
 }
 
-/** Keep explicit choices only while their complete spelling remains. */
+/** Retain picks with their words, including the address of a partly edited recipient ID. */
 export function withPickedMentions(
   extras: SessionDraftExtras,
   text: string,
@@ -85,14 +85,8 @@ export function withPickedMentions(
     )
   )
     return extras;
-  const recipients = sessionPicks(
-    text,
-    sources.flatMap((source) => source?.recipients ?? []),
-  );
-  const mentions = sessionPicks(
-    text,
-    sources.flatMap((source) => source?.mentions ?? []),
-  );
+  const recipients = sessionPicks(text, sources, "recipients");
+  const mentions = sessionPicks(text, sources, "mentions");
   const paths = sources.flatMap((source) => source?.fileMentions ?? []);
   const fileMentions = paths.length ? pickedFiles(text, paths) : [];
   const selected = new Map<string, QueuedAgentPick>();
@@ -230,10 +224,26 @@ function mentionKey(pick: SessionMention): string {
 }
 
 // Keep conflicting choices from separate returns. Only the person can resolve them.
-function sessionPicks(text: string, entries: SessionMention[]): SessionMention[] {
+function sessionPicks(
+  text: string,
+  sources: readonly (SessionDraftExtras | undefined)[],
+  field: "recipients" | "mentions",
+): SessionMention[] {
+  const entries = sources.flatMap((source) => source?.[field] ?? []);
   if (!entries.length) return [];
+  // Keep the original ID for refusal while the name and separator remain. A complete
+  // new choice outranks the shorter marker, just as it does in the picker.
+  const forms = entries.map(({ text }) => ({ text, token: text }));
+  if (field === "recipients") {
+    for (const pick of entries) {
+      const suffix = " " + pick.sessionId;
+      if (pick.text.endsWith(" ·" + suffix)) {
+        forms.push({ text: pick.text.slice(0, -suffix.length), token: pick.text });
+      }
+    }
+  }
   const tokens = new Set<string>();
-  for (const { entry } of matchedMentions(text, entries)) tokens.add(entry.text);
+  for (const { entry } of matchedMentions(text, forms)) tokens.add(entry.token);
   return [
     ...new Map(
       entries.filter((pick) => tokens.has(pick.text)).map((pick) => [mentionKey(pick), pick]),

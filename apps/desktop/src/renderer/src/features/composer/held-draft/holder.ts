@@ -287,7 +287,7 @@ export class ComposerHeldDraft {
     this.#armPause();
   }
 
-  /** Remove a choice as soon as its last complete mention disappears. */
+  /** Keep choices with the words the person is editing. */
   public updateMentions(text: string, picked?: SessionDraftExtras): void {
     const { extras } = this.#reading;
     let next = withPickedMentions(extras, text, picked);
