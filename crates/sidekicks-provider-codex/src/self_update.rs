@@ -6,9 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, PerSystem, real_path};
 use sidekicks_provider::driver::install_table::ProviderInstallKind;
-use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
+use sidekicks_provider::installation::{PackageCommand, UpdatePolicy, UpdateSource};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
 
@@ -16,6 +16,14 @@ use crate::native_program::{PackageManager, contains_launcher, is_vite_plus_inst
 
 // The standalone install's marker file, under the Codex home.
 const AUTO_UPDATE_VERSION_FILE: [&str; 3] = ["packages", "standalone", "auto-update-version"];
+
+// Codex selects brew for any non-standalone executable under either prefix
+// on macOS. It doesn't require the executable to be an installed cask.
+const BREW_PREFIXES: PerSystem<&[&str]> = PerSystem {
+    macos: &["/opt/homebrew", "/usr/local"],
+    linux: &[],
+    windows: &[],
+};
 
 /// What the person's standalone Codex install says of its own updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,21 +62,23 @@ pub(crate) fn read_update(
             crate::service::home::personal_home(source.login, source.home, PathRules::NATIVE);
         let standalone = home.join("packages/standalone");
         if let Some((manager, root)) = PackageManager::selected(source).await? {
-            let owner = global_owner(source, manager, &root).await?;
-            let mut paths = vec![standalone.as_path(), root.as_path()];
-            paths.extend(owner.iter().map(PathBuf::as_path));
-            let profile = source.personal_profile(&home, &paths).await?;
+            let profile = source
+                .personal_profile(&home, &[&standalone, &root])
+                .await?;
+            let installer = global_owner(source, manager, &root).await?;
+            let owned = installer.is_some();
             return Ok(UpdatePolicy {
                 profile,
-                kind: if owner.is_some() {
+                installer,
+                kind: if owned {
                     ProviderInstallKind::GlobalPackage
                 } else {
                     ProviderInstallKind::Unknown
                 },
                 channel: "latest",
-                manual: owner.is_some(),
-                package_automatic: owner.is_some(),
-                automatic_environment: owner.map(|_| Vec::new()),
+                manual: owned,
+                package_automatic: owned,
+                automatic_environment: owned.then(Vec::new),
             });
         }
         let profile = source.personal_profile(&home, &[&standalone]).await?;
@@ -76,6 +86,7 @@ pub(crate) fn read_update(
             read_within_ceiling(&standalone.join("releases"), UpdateSource::profile_location)
                 .await?;
         let mut automatic_environment = Some(Vec::new());
+        let mut installer = None;
         let kind = if let Ok(relative) = source.path.strip_prefix(&releases) {
             let release = relative.iter().next().and_then(|name| name.to_str());
             let marker = read_codex_self_update(&home).await?.auto_update_version;
@@ -125,10 +136,18 @@ pub(crate) fn read_update(
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
+            if BREW_PREFIXES
+                .native()
+                .iter()
+                .any(|prefix| source.path.starts_with(prefix))
+            {
+                installer = Some(brew_owner(source).await?);
+            }
             ProviderInstallKind::Unknown
         };
         Ok(UpdatePolicy {
             profile,
+            installer,
             kind,
             channel: "latest",
             manual: true,
@@ -138,22 +157,54 @@ pub(crate) fn read_update(
     })
 }
 
+// A binary copied under a Homebrew prefix will still ask Codex to upgrade
+// the cask. Require the active cask link and the Caskroom of the selected brew.
+async fn brew_owner(source: UpdateSource<'_>) -> io::Result<PackageCommand> {
+    let root = source
+        .path
+        .ancestors()
+        .find(|folder| folder.ends_with("Caskroom/codex"))
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let (installer, report) = source
+        .package_report("brew", &["--caskroom"], Path::new("/"))
+        .await?;
+    let caskroom = Path::new(single_line(&report)?);
+    let selected = source.path.to_owned();
+    let expected = root.to_owned();
+    read_within_ceiling(caskroom, move |caskroom| {
+        UpdateSource::require_native_path(caskroom)?;
+        let prefix = caskroom.parent().ok_or(io::ErrorKind::InvalidData)?;
+        let command = prefix.join("bin/codex");
+        UpdateSource::require_native_path(&command)?;
+        if real_path(caskroom)?.join("codex") != expected || real_path(&command)? != selected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(installer)
+}
+
+fn single_line(report: &[u8]) -> io::Result<&str> {
+    let mut lines = std::str::from_utf8(report)
+        .map_err(io::Error::other)?
+        .lines();
+    let line = lines.next().ok_or(io::ErrorKind::InvalidData)?;
+    if !Path::new(line).is_absolute() || lines.next().is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(line)
+}
+
 // A launcher says which manager Codex will run, never whether it will replace
 // this installation. Ask in the same project-free directory as `codex update`.
 async fn global_owner(
     source: UpdateSource<'_>,
     manager: PackageManager,
     root: &Path,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Option<PackageCommand>> {
     let rules = PathRules::NATIVE;
-    let path = rules
-        .environment_value(source.login, "PATH")
-        .unwrap_or_default();
-    if !root.ends_with("node_modules/@openai/codex")
-        || path.split(rules.search_path_separator()).any(|entry| {
-            !Path::new(entry).is_absolute() || Path::new(entry).ends_with("node_modules/.bin")
-        })
-    {
+    if !root.ends_with("node_modules/@openai/codex") {
         return Ok(None);
     }
     let (name, arguments): (&str, &[&str]) = match manager {
@@ -181,30 +232,26 @@ async fn global_owner(
         };
         // A local installation can link to exactly the same store entry.
         // Its command must not authorize a change to the global install.
-        let (manager_path, bin) = source
+        let (manager_command, bin) = source
             .package_report("pnpm", &["bin", "-g"], folder)
             .await?;
-        let bin = std::str::from_utf8(&bin).map_err(io::Error::other)?;
-        if manager_path != program
-            || source.command_path.parent() != Some(Path::new(bin.trim_end_matches(['\r', '\n'])))
+        if manager_command != program
+            || source.command_path.parent() != Some(Path::new(single_line(&bin)?))
         {
             return Ok(None);
         }
         modules
-    } else {
+    } else if manager == PackageManager::Bun {
         let text = std::str::from_utf8(&report).map_err(io::Error::other)?;
-        let mut lines = text.lines();
-        let line = lines.next().ok_or(io::ErrorKind::InvalidData)?;
-        if manager == PackageManager::Bun {
-            let (install, _) = line
-                .rsplit_once(" node_modules (")
-                .ok_or(io::ErrorKind::InvalidData)?;
-            Path::new(install).join("node_modules")
-        } else if lines.next().is_none() {
-            PathBuf::from(line)
-        } else {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let (install, _) = text
+            .lines()
+            .next()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .rsplit_once(" node_modules (")
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Path::new(install).join("node_modules")
+    } else {
+        PathBuf::from(single_line(&report)?)
     };
     if !modules.is_absolute() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -217,7 +264,7 @@ async fn global_owner(
         } else {
             // A global link to a local checkout is not an installation the
             // manager can replace in place.
-            Ok(sidekicks_platforms::real_path(modules)?.join("@openai/codex") == selected)
+            Ok(real_path(modules)?.join("@openai/codex") == selected)
         }
     })
     .await?;
@@ -246,7 +293,7 @@ fn pnpm_modules(report: &[u8]) -> io::Result<Option<PathBuf>> {
 
 // Vite+ owns global packages under its own data directory. A record found
 // in an arbitrary ancestor can select the launcher but cannot grant updates.
-async fn vite_owner(source: UpdateSource<'_>, root: &Path) -> io::Result<Option<PathBuf>> {
+async fn vite_owner(source: UpdateSource<'_>, root: &Path) -> io::Result<Option<PackageCommand>> {
     let rules = PathRules::NATIVE;
     let variable = |name| {
         rules
@@ -296,7 +343,10 @@ async fn vite_owner(source: UpdateSource<'_>, root: &Path) -> io::Result<Option<
         Ok(is_vite_plus_install(packages, &selected))
     })
     .await?;
-    Ok(owned.then_some(packages))
+    if !owned {
+        return Ok(None);
+    }
+    source.package_command("vp").await.map(Some)
 }
 
 #[cfg(test)]

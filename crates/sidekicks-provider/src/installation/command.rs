@@ -334,7 +334,11 @@ impl UpdateGuard {
             self.policy.entry(lookup).command,
             ProviderUpdateCommand::OwnCommand(_)
         ) {
-            return program.launch(&scope, environment, native).map(Some);
+            let start = program.launch(&scope, environment, native)?;
+            if let Some(installer) = &self.policy.installer {
+                installer.verify(&scope, environment)?;
+            }
+            return Ok(Some(start));
         }
         Ok(None)
     }

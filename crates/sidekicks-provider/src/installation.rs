@@ -32,7 +32,7 @@ use crate::driver::schema::printed_version_bound;
 
 mod command;
 mod kind;
-pub use kind::{ReadUpdate, UpdatePolicy, UpdateReading, UpdateSource};
+pub use kind::{PackageCommand, ReadUpdate, UpdatePolicy, UpdateReading, UpdateSource};
 mod places;
 mod watch;
 pub use command::{

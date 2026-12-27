@@ -9,8 +9,10 @@ use std::sync::{LazyLock, Mutex};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    DirectoryIdentity, PathRules, Spawner, distribution_of, is_native_command_path,
+    DirectoryIdentity, PathRules, Spawner, distribution_of, find_executables,
+    is_native_command_path,
 };
+use sidekicks_std::child_run::run_child_to_end;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::missing_entry::MissingEntry;
@@ -18,13 +20,14 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::CommandTarget;
 use crate::account::credential_home::is_managed_profile;
+use crate::command_search::version::{VersionProgram, runtime_environment};
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
 use crate::driver::install_table::{
     InstallKindUpdate, LatestVersionAddress, ProviderCommandLookup, ProviderInstallKind,
     ProviderUpdateCommand,
 };
-use crate::program_run::{ProgramRunRequest, run_program_to_end};
+use crate::program_run::{ProgramRunRequest, resolved_command, run_program_to_end};
 
 /// An update read belongs to the driver's descriptor, also available in a guest without sessions.
 pub type ReadUpdate = for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<UpdatePolicy>>;
@@ -48,38 +51,117 @@ pub struct UpdateSource<'a> {
     pub data: &'a Path,
 }
 
+/// Identity of a package manager the provider's own update will run by name.
+/// Only the command name and a digest travel across a guest boundary.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageCommand {
+    name: String,
+    identity: [u8; 32],
+}
+
+impl PackageCommand {
+    // Skipping an excluded first hit in a guest would verify a different manager
+    // than the one that the provider's bare command will run.
+    fn select(
+        scope: &CommandScope,
+        name: &str,
+        environment: &[(String, String)],
+    ) -> io::Result<(Self, VersionProgram)> {
+        let rules = PathRules::NATIVE;
+        let path = rules
+            .environment_value(environment, "PATH")
+            .unwrap_or_default();
+        if sidekicks_platforms::is_path_command(name)
+            || path.split(rules.search_path_separator()).any(|entry| {
+                !Path::new(entry).is_absolute() || Path::new(entry).ends_with("node_modules/.bin")
+            })
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let candidate = find_executables(name, environment, Path::new(""), &[])
+            .next()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let build = scope
+            .target(&candidate)?
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let selected = VersionProgram::select(
+            scope,
+            &candidate,
+            &build,
+            runtime_environment(environment),
+            None,
+            None,
+        )?
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(&candidate, &build, selected.execution()?))
+            .map_err(io::Error::other)?;
+        Ok((
+            Self {
+                name: name.to_owned(),
+                identity: *hash.finalize().as_bytes(),
+            },
+            selected,
+        ))
+    }
+
+    /// Recheck the first PATH hit, links, interpreter and script after the last wait.
+    pub(super) fn verify(
+        &self,
+        scope: &CommandScope,
+        environment: &[(String, String)],
+    ) -> io::Result<VersionProgram> {
+        let (current, program) = Self::select(scope, &self.name, environment)?;
+        if current != *self {
+            return Err(super::UpdateGuard::withdrawn());
+        }
+        Ok(program)
+    }
+}
+
 impl UpdateSource<'_> {
-    /// Read bounded output from the package manager on the command's own PATH.
-    /// Resolve the first match, even in a guest. Skipping an excluded match would
-    /// inspect a different manager from the one that the update command starts.
+    /// Select a package manager in the provider's personal environment.
+    pub async fn package_command(&self, name: &'static str) -> io::Result<PackageCommand> {
+        let worker = self.spawner.clone();
+        let environment = self.login.to_vec();
+        let (manager, selected) = read_within_ceiling(self.path, move |_| {
+            let scope = CommandScope::at_launch(&worker)?;
+            PackageCommand::select(&scope, name, &environment)
+        })
+        .await?;
+        if Self::is_managed_native_profile(self.data, &selected.candidate).await? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(manager)
+    }
+
+    /// Read bounded output from the same package manager the update will use.
     pub async fn package_report(
         &self,
         command: &'static str,
         arguments: &[&str],
         working_folder: &Path,
-    ) -> io::Result<(PathBuf, Vec<u8>)> {
+    ) -> io::Result<(PackageCommand, Vec<u8>)> {
+        let installer = self.package_command(command).await?;
+        let queued = installer.clone();
         let worker = self.spawner.clone();
         let environment = self.login.to_vec();
-        let program = read_within_ceiling(working_folder, move |folder| {
-            Self::require_native_path(folder)?;
-            let scope = CommandScope::at_launch(&worker)?;
-            let program = sidekicks_platforms::find_executables(command, &environment, folder, &[])
-                .next()
-                .ok_or(io::ErrorKind::NotFound)?;
-            if scope.target(&program)?.is_none() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(program)
-        })
-        .await?;
-        let output = run_program_to_end(
+        let folder = working_folder.to_owned();
+        let arguments = arguments.iter().map(Into::into).collect();
+        let output = run_child_to_end(
             self.spawner,
-            ProgramRunRequest {
-                program: program.clone(),
-                arguments: arguments.iter().map(Into::into).collect(),
-                environment: self.login.to_vec(),
-                working_folder: Some(working_folder.to_owned()),
+            move || {
+                Self::require_native_path(&folder)?;
+                let scope = CommandScope::at_launch(&worker)?;
+                let program = queued.verify(&scope, &environment)?;
+                Ok(resolved_command(
+                    &program.start,
+                    arguments,
+                    environment,
+                    Some(folder),
+                ))
             },
+            None,
             VERSION_READ_DEADLINE,
             VERSION_OUTPUT_BOUND,
             None,
@@ -89,7 +171,7 @@ impl UpdateSource<'_> {
         if !output.status.success() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok((program, output.stdout))
+        Ok((installer, output.stdout))
     }
 
     /// Check a profile or policy path on a disk worker before any read that
@@ -145,6 +227,8 @@ impl UpdateSource<'_> {
 
 /// The choice of update command and the person's update preferences.
 pub struct UpdatePolicy {
+    /// External package manager invoked by the provider, if any.
+    pub installer: Option<PackageCommand>,
     /// The selected personal profile verified for this policy.
     pub profile: [u8; 32],
     /// The driver recognizes the layouts of its installer and global package.
@@ -162,6 +246,8 @@ pub struct UpdatePolicy {
 /// A reference into the descriptor's table, independent of the machine that read it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateReading {
+    /// The manager selected at the original check, verified again at launch.
+    pub(super) installer: Option<PackageCommand>,
     index: Option<usize>,
     profile: Option<[u8; 32]>,
     /// The channel used by the installed command.
@@ -256,6 +342,7 @@ impl UpdateReading {
         ownership_query: Option<(&Spawner, &CommandTarget)>,
     ) -> Self {
         let fallback = Self {
+            installer: None,
             index: None,
             profile: None,
             channel: "latest".to_owned(),
@@ -292,6 +379,7 @@ impl UpdateReading {
             policy.kind = system_package(spawner, descriptor, lookup, source.login, target).await;
         }
         let mut reading = Self {
+            installer: policy.installer,
             profile: Some(policy.profile),
             index: lookup
                 .kinds

@@ -307,6 +307,7 @@ pub(crate) fn read_update(
         };
         Ok(UpdatePolicy {
             profile,
+            installer: None,
             kind,
             channel,
             automatic_environment: policy.kept_from_updating.is_none().then(Vec::new),
