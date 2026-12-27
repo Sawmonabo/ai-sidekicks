@@ -12,7 +12,7 @@ use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
+use sidekicks_contracts::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
 use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseCancellationReason;
 use sidekicks_contracts::workflow::run::step::record::{
@@ -95,8 +95,7 @@ pub(crate) struct LiveRun {
     pub(crate) needs_start_point: bool,
     /// The run's current execution, 0 for its first.
     pub(crate) epoch: WorkflowRunEpoch,
-    /// The approval pauses the run's current execution has taken, so its next pause is this count
-    /// and 1.
+    /// The number of approval suspensions in the run's current execution.
     pub(crate) approval_pauses: u64,
     /// The approval asks of the run's pause, each waiting on its point; all are asked once the
     /// last of their points ends.
@@ -151,8 +150,8 @@ pub(crate) struct TurnAsk {
     pub(crate) ask: PersonAsk,
     /// The step's place at the memory gate, held until the ask returns.
     pub(crate) admission: Option<Arc<dyn StepAdmissionTicket>>,
-    /// Whether the approval's pause point has ended, always `false` for a form or a reply.
-    pub(crate) is_point_taken: bool,
+    /// The approval's pending snapshot point. Cleared when its capture ends.
+    pub(crate) pause_number: Option<WorkflowRunPauseNumber>,
 }
 
 /// A step of a live run readied and not yet settled: what its failure route and its next attempt
@@ -343,9 +342,24 @@ impl LiveRun {
         self.stop == Some(RunStop::Park) && self.ending.is_none()
     }
 
-    /// Whether any ask of the run's pause still waits on its point: a pausing run takes no turn.
-    pub(crate) fn is_pausing(&self) -> bool {
-        self.pausing.iter().any(|turn_ask| !turn_ask.is_point_taken)
+    /// Numbers approvals in suspension order, even when a later report in the turn cancels the
+    /// wait before it can raise a card. Replay sees the same suspensions in the same order.
+    pub(crate) fn number_pause(&mut self, ask: &PersonAsk) -> Option<WorkflowRunPauseNumber> {
+        matches!(ask, PersonAsk::Approval { .. }).then(|| {
+            self.approval_pauses += 1;
+            WorkflowRunPauseNumber(
+                SafeInt::new(self.approval_pauses).expect("a run's pause count is a safe integer"),
+            )
+        })
+    }
+
+    /// The first point still owed. Recovered waits can arrive in step order instead of
+    /// suspension order, so the original approval number decides which point goes next.
+    pub(crate) fn next_pause_point(&self) -> Option<(&TurnAsk, WorkflowRunPauseNumber)> {
+        self.pausing
+            .iter()
+            .filter_map(|ask| ask.pause_number.map(|number| (ask, number)))
+            .min_by_key(|(_, number)| number.0.get())
     }
 
     /// Moves the live step at `execution_index` to `status`, waiting on `wait_cause` where it

@@ -58,18 +58,23 @@ impl EngineTick {
         let mut live = self.runs.remove(&run_id)?;
         // A cancel waits only for the capture under way, so the first point to end abandons the
         // pause and lets the cancel run before any further point.
-        let is_cancel_due =
-            !taken.is_empty() && (!cancels.is_empty() || !live.held.cancels.is_empty());
+        let mut point_ended = false;
         for point in taken {
-            if let Some(turn_ask) = live
-                .pausing
-                .iter_mut()
-                .find(|turn_ask| turn_ask.opened.wait_id == point.wait_id)
+            if point.epoch == live.epoch
+                && let Some(ask) = live.pausing.iter_mut().find(|ask| {
+                    ask.opened.wait_id == point.wait_id
+                        && ask.pause_number == Some(point.pause_number)
+                })
             {
-                turn_ask.is_point_taken = true;
+                ask.pause_number = None;
+                point_ended = true;
             }
         }
-        if live.is_pausing() && !is_cancel_due {
+        let is_cancel_due = point_ended && (!cancels.is_empty() || !live.held.cancels.is_empty());
+        if !is_cancel_due && let Some(point) = live.next_pause_point() {
+            if point_ended {
+                self.start_pause_point(&live, point);
+            }
             live.held.answers.extend(answers);
             live.held.reports.extend(reports);
             live.held.dispatches.extend(due);
@@ -251,7 +256,8 @@ impl EngineTick {
                     self.recorder.end_run(run_id);
                     return Some(Vec::new());
                 }
-                if live.is_pausing() {
+                if let Some(point) = live.next_pause_point() {
+                    self.start_pause_point(&live, point);
                     live.held
                         .dispatches
                         .extend(dispatched.into_iter().map(|ready| ready.step));
@@ -322,6 +328,7 @@ impl EngineTick {
                 .filter_map(|live_step| live_step.wait_id),
         );
         self.deadlines.skip_run(live.scope.run_id);
+        self.deadlines.forget_cap(live.scope.run_id);
         // The dropped run's deadline may be the one armed.
         self.needs_deadline_read = true;
         let left = remove_dropped(&*self.payloads, &artifact_ids).await;

@@ -398,7 +398,11 @@ impl EngineTick {
             live.stop = Some(RunStop::End);
             live.ending = Some(RunEnding::Crashed { error: None });
         }
-        live.follow_cap(&self.deadlines, false);
+        if let Some(point) = live.next_pause_point() {
+            self.start_pause_point(&live, point);
+        } else {
+            live.follow_cap(&self.deadlines, false);
+        }
         let is_batched = live.needs_chain_check
             || !live.next_batch.is_empty()
             || !live.held.dispatches.is_empty()

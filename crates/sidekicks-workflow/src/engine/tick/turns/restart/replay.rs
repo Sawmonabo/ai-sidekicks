@@ -16,7 +16,7 @@ use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::events::{
     WorkflowRunFailedOutcome, WorkflowRunResumedPayload,
 };
-use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
+use sidekicks_contracts::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseCancellationReason;
 use sidekicks_contracts::workflow::run::step::events::suspended::WorkflowPhaseSuspendedPayload;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
@@ -84,7 +84,7 @@ pub(super) struct ReplayedAsk {
     /// When the step began waiting.
     pub(super) started_at: WireInstant,
     /// The pause number of an approval's snapshot point, `None` for a form or a reply.
-    pub(super) pause_number: Option<u64>,
+    pub(super) pause_number: Option<WorkflowRunPauseNumber>,
 }
 
 /// A replay under way: the run so far, the failed steps whose route the log has yet to name, the
@@ -342,13 +342,6 @@ impl Replay<'_> {
                 live.stop = None;
             }
             SessionEvent::WorkflowPhaseSuspended(suspended) => {
-                let pause_number =
-                    matches!(suspended, WorkflowPhaseSuspendedPayload::Approval { .. }).then(
-                        || {
-                            self.run.live.approval_pauses += 1;
-                            self.run.live.approval_pauses
-                        },
-                    );
                 let index = suspended_step(suspended).execution_index.get();
                 self.run.last_hold_reports.remove(&index);
                 if let WorkflowPhaseSuspendedPayload::Account {
@@ -366,9 +359,9 @@ impl Replay<'_> {
                     self.run.parked_records.insert(index, records);
                 } else if let Some(ask) = suspended_ask(suspended) {
                     let asked = ReplayedAsk {
+                        pause_number: self.run.live.number_pause(&ask),
                         ask,
                         started_at: replayed.at.clone(),
-                        pause_number,
                     };
                     self.run.asks.insert(index, asked);
                 }

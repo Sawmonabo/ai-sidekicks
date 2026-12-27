@@ -336,8 +336,7 @@ impl EngineDeadlines {
         lock(&self.capped).insert(run_id);
     }
 
-    /// Forgets the skipped cap of run `run_id`, whose ending committed, so its row no longer
-    /// counts.
+    /// Forgets `run_id`'s skipped cap once its ending commits or the entire run leaves the clock.
     pub(crate) fn forget_cap(&self, run_id: WorkflowRunId) {
         lock(&self.capped).remove(&run_id);
     }

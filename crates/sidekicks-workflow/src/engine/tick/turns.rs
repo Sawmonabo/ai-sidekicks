@@ -158,7 +158,7 @@ pub(crate) struct EngineTick {
     /// One timer per retry attempt waiting out its wait, answering the attempt once it is due, or
     /// `None` when its run is canceled first. Dropping the tick drops them.
     retries: JoinSet<Option<WorkflowStepKey>>,
-    /// One task per approval pause whose point is being taken, answering the capture's end.
+    /// One task per pausing run, returning when its current capture ends.
     pause_points: JoinSet<Result<(), PortError>>,
     /// The pause point of each of those tasks, by the task's id, so a task that panics still
     /// routes to its ask.
@@ -284,7 +284,7 @@ impl EngineTick {
     /// Runs turns until the inbox closes: waits for a report, a retry come due, a pause point's end
     /// or an input unless a run holds a next batch, takes what is queued up to the turn's bound,
     /// every retry come due and every point ended, reaps each ended run's sweep, and runs the turn.
-    /// Once the inbox closes, it waits for every pending point to end, raising no card, so no
+    /// Once the inbox closes, it waits for every active point to end, raising no card, so no
     /// capture is cut short, and for every run's sweep under way.
     pub(crate) async fn run(mut self, stop: tokio_util::sync::CancellationToken) {
         let mut reports = Vec::with_capacity(TURN_REPORT_LIMIT);
@@ -500,10 +500,14 @@ impl EngineTick {
         None
     }
 
-    /// Moves every live run's cap to `Stop a run after` as set now, recording each cap line that
-    /// moved, and queues the clock's read.
+    /// Moves live runs' caps to `Stop a run after` as set now and queues the clock's read.
+    /// A pausing run follows the latest limit when its next turn commits.
     async fn follow_run_limit(&mut self) {
-        for live in self.runs.values_mut() {
+        for live in self
+            .runs
+            .values_mut()
+            .filter(|live| live.next_pause_point().is_none())
+        {
             live.follow_cap(&self.deadlines, false);
             for (step, line) in std::mem::take(&mut live.deadline_lines) {
                 live.record.decision(step.as_ref(), line).await;

@@ -11,7 +11,6 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::question::QuestionWaitOutcome;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStepError};
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepTimedOutCause, WorkflowStepTimedOutDetails,
@@ -373,9 +372,9 @@ impl EngineTick {
                 turn.asks.push(TurnAsk {
                     step: step.clone(),
                     opened,
+                    pause_number: live.number_pause(&ask),
                     ask,
                     admission,
-                    is_point_taken: false,
                 });
             }
             SettlementAnswer::Timer(resume_at) => {
@@ -451,11 +450,9 @@ impl EngineTick {
     /// Withdraws the cards the turn whose write just committed queued on the run of `live`, each
     /// with its intent and outcome recorded, a failed one left to the restart's settle; then asks
     /// the person each of `asks`, opened by that turn, whose step still waits under its wait: an
-    /// approval whose pause point is not taken yet starts its point on its own task and waits on
-    /// the run, asked once the point ends; otherwise the intent recorded, the card raised or the
-    /// question opened, and the outcome recorded. A failed ask fails its step with the port's
-    /// error, its report queued on the run's next batch, which routes it by the step's error
-    /// setting.
+    /// approval waits on the run until the last point ends. The other asks have their intent
+    /// recorded, the card raised or the question opened, and the outcome recorded. A failed ask
+    /// fails its step with the port's error. The next batch routes it by the step's error setting.
     pub(super) async fn ask_people(&mut self, live: &mut LiveRun, asks: Vec<TurnAsk>) {
         let cards = std::mem::take(&mut live.withdrawn_cards);
         withdraw_cards(
@@ -473,8 +470,8 @@ impl EngineTick {
             if !is_waiting {
                 continue;
             }
-            if matches!(turn_ask.ask, PersonAsk::Approval { .. }) && !turn_ask.is_point_taken {
-                self.take_pause_point(live, turn_ask);
+            if turn_ask.pause_number.is_some() {
+                live.pausing.push(turn_ask);
                 continue;
             }
             let TurnAsk {
@@ -520,26 +517,13 @@ impl EngineTick {
         }
     }
 
-    /// Starts the pause point of `turn_ask`, an approval of the run of `live`, on its own task as
-    /// the run's next pause, and keeps the ask on the run until the point ends.
-    fn take_pause_point(&mut self, live: &mut LiveRun, turn_ask: TurnAsk) {
-        live.approval_pauses += 1;
-        let pause_number = live.approval_pauses;
-        self.spawn_pause_point(live, turn_ask, pause_number);
-    }
-
-    /// Starts the point `pause_number` of the current execution of the run of `live`, for
-    /// `turn_ask`, an approval, on its own task, and keeps the ask on the run until the point
-    /// ends; a point already taken stays as it was taken.
-    pub(super) fn spawn_pause_point(
+    /// Starts just the first outstanding point of this run so a cancel can stop the pause
+    /// between points.
+    pub(super) fn start_pause_point(
         &mut self,
-        live: &mut LiveRun,
-        turn_ask: TurnAsk,
-        pause_number: u64,
+        live: &LiveRun,
+        (turn_ask, pause_number): (&TurnAsk, WorkflowRunPauseNumber),
     ) {
-        let pause_number = WorkflowRunPauseNumber(
-            SafeInt::new(pause_number).expect("a run's pause count is a safe integer"),
-        );
         let request = WorkflowRunSnapshotPointRequest {
             definition_id: live.scope.workflow_id,
             workflow_run_id: live.scope.run_id,
@@ -569,7 +553,6 @@ impl EngineTick {
             pause_number,
         };
         self.pause_point_tasks.insert(task.id(), point);
-        live.pausing.push(turn_ask);
     }
 
     /// Settles `step` of `live` as `status`, failed or stopped, which stops its run as `stop` at

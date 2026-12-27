@@ -73,20 +73,20 @@ impl EngineTick {
                     .await;
                 match reattached {
                     Ok(Some(_)) => {}
-                    Ok(None) => self.ask_again(live, step, row, asked),
+                    Ok(None) => Self::ask_again(live, step, row, asked),
                     // A question that cannot be read is asked again, so the wait never stands
                     // with nothing asked.
                     Err(error) => {
                         live.record
                             .fault(Some(&step), EngineFault::WaitNotReattached, error.as_ref())
                             .await;
-                        self.ask_again(live, step, row, asked);
+                        Self::ask_again(live, step, row, asked);
                     }
                 }
                 true
             }
             Some(WorkflowWaitCause::Approval) => {
-                self.ask_again(live, step, row, asked);
+                Self::ask_again(live, step, row, asked);
                 true
             }
             Some(WorkflowWaitCause::Chain) => {
@@ -102,7 +102,6 @@ impl EngineTick {
     /// an approval takes its pause point again first, which a point already taken keeps, then
     /// raises its card, which a card still standing ignores, and a failed ask fails the step.
     fn ask_again(
-        &mut self,
         live: &mut LiveRun,
         step: WorkflowStepKey,
         row: &ReloadedStep,
@@ -113,7 +112,7 @@ impl EngineTick {
             started_at,
             pause_number,
         } = asked.expect("the reload checked that a person's wait has its ask");
-        let turn_ask = TurnAsk {
+        live.pausing.push(TurnAsk {
             step,
             opened: OpenedPersonWait {
                 wait_id: row
@@ -125,11 +124,7 @@ impl EngineTick {
             },
             ask,
             admission: None,
-            is_point_taken: pause_number.is_none(),
-        };
-        match pause_number {
-            Some(pause_number) => self.spawn_pause_point(live, turn_ask, pause_number),
-            None => live.pausing.push(turn_ask),
-        }
+            pause_number,
+        });
     }
 }
