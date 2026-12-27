@@ -41,6 +41,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::{KeptSchedule, SessionSleepState};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::session_wake::SessionWaker;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -49,12 +50,12 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::sync::{Notify, Semaphore, SetOnce, SetOnceError, oneshot};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
-use crate::driver_resolution::read_session_driver;
+use crate::driver_resolution::resolve_session_driver;
 use crate::idle_sleep::holds::{
     HoldSources, LiveRunStates, SessionHolds, read_live_runs, read_session_holds,
 };
@@ -65,6 +66,7 @@ use crate::idle_sleep::kept_schedules::{
 use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker, SessionStartTurn};
 use crate::idle_sleep::recurring_resumes::{QueuedResumeTurn, RESUME_SLOTS, ResumeRetry};
 use crate::run::start_request::DaemonStopRefusal;
+use crate::run::stored_leg::read_lead_binding_on;
 
 mod check;
 mod holds;
@@ -73,8 +75,8 @@ pub mod openings;
 mod recurring_resumes;
 
 /// The statements the idle sleep prepares on a pooled connection: a session's live runs, its
-/// waiting messages, its state, its lead's binding, and every session's kept schedules.
-pub const IDLE_SLEEP_STATEMENT_CAPACITY: usize = 5;
+/// waiting messages, state, lead revision, lead run ids, resumable binding and kept schedules.
+pub const IDLE_SLEEP_STATEMENT_CAPACITY: usize = 7;
 
 /// How long a session stays idle, nothing holding it, before its process is stopped.
 const IDLE_LIMIT: Duration = Duration::from_mins(30);
@@ -566,96 +568,6 @@ impl SessionIdleSleep {
         }
     }
 
-    // Stops `session_id`'s process under its transition lock once every hold, read again there,
-    // still finds none; a trigger that came while it stopped wakes it after the exit.
-    async fn stop_session(&self, session_id: SessionId) {
-        let held = self.deps.transition_lock.acquire(session_id).await;
-        if !self.begin_stopping(session_id) {
-            return;
-        }
-        let stopped = self.stop_unless_held(session_id).await;
-        let (still_awake, is_wake_due) = {
-            let mut sessions = lock(&self.sessions);
-            let Some(entry) = sessions.get_mut(&session_id) else {
-                return;
-            };
-            let next = match &stopped {
-                Ok(StopOutcome::Asleep) => SleepPhase::Asleep,
-                Ok(StopOutcome::Held) => SleepPhase::Awake { idle_since: None },
-                // Tried again once the session is idle for the limit once more.
-                Ok(StopOutcome::NeverSleeps) | Err(_) => SleepPhase::Awake {
-                    idle_since: Some(Instant::now()),
-                },
-            };
-            // Only this stop moves its session out of stopping.
-            let kept = match std::mem::replace(&mut entry.phase, next) {
-                SleepPhase::Stopping { kept } => kept,
-                SleepPhase::Awake { .. } | SleepPhase::Asleep | SleepPhase::Waking { .. } => {
-                    Vec::new()
-                }
-            };
-            match (&stopped, kept.is_empty() && entry.registered_holds == 0) {
-                (Ok(StopOutcome::Asleep), true) => {
-                    self.arm_wake(session_id, entry);
-                    (Vec::new(), false)
-                }
-                (Ok(StopOutcome::Asleep), false) => {
-                    entry.phase = SleepPhase::Waking { kept };
-                    (Vec::new(), true)
-                }
-                (Ok(StopOutcome::Held | StopOutcome::NeverSleeps) | Err(_), _) => (kept, false),
-            }
-        };
-        if let Err(error) = &stopped {
-            tracing::warn!(
-                session_id = %session_id,
-                error = error as &(dyn Error + 'static),
-                "an idle session's stop failed; it stays awake"
-            );
-        }
-        // Each trigger kept while the stop decided against it finds its session up.
-        answer_triggers(still_awake, &Ok(()));
-        // The resume takes no transition lock, so it is let go first.
-        drop(held);
-        if is_wake_due {
-            self.resume(session_id, None).await;
-        }
-    }
-
-    // Moves `session_id` to stopping while it is still awake, unheld and idle past the limit.
-    fn begin_stopping(&self, session_id: SessionId) -> bool {
-        let mut sessions = lock(&self.sessions);
-        let Some(entry) = sessions.get_mut(&session_id) else {
-            return false;
-        };
-        let is_due = entry.registered_holds == 0
-            && matches!(
-                entry.phase,
-                SleepPhase::Awake { idle_since: Some(since) }
-                    if Instant::now().duration_since(since) >= IDLE_LIMIT
-            );
-        if is_due {
-            entry.phase = SleepPhase::Stopping { kept: Vec::new() };
-        }
-        is_due
-    }
-
-    // Reads every hold again and, with none and no trigger come since, stops the process.
-    async fn stop_unless_held(&self, session_id: SessionId) -> Result<StopOutcome, IdleSleepError> {
-        let driver = self.session_driver(session_id).await?;
-        let holds = self.read_holds(driver.as_ref(), session_id).await?;
-        // Stored before the stop, so the daemon's next start finds what wakes the session; a
-        // session whose fires were not stored stays awake, so the next check stores them again.
-        let are_schedules_stored = self.keep_schedules(session_id, &holds.schedules).await;
-        if !are_schedules_stored || holds.is_held || self.is_triggered_while_stopping(session_id) {
-            return Ok(StopOutcome::Held);
-        }
-        Ok(match driver.sleep_session(session_id).await? {
-            SessionSleepState::Asleep => StopOutcome::Asleep,
-            SessionSleepState::Awake => StopOutcome::NeverSleeps,
-        })
-    }
-
     fn is_awake_and_unheld(&self, session_id: SessionId) -> bool {
         lock(&self.sessions).get(&session_id).is_some_and(|entry| {
             entry.registered_holds == 0 && matches!(entry.phase, SleepPhase::Awake { .. })
@@ -749,18 +661,31 @@ impl SessionIdleSleep {
         }
     }
 
+    // Resolve the committed provider and its own resumable leg in one snapshot.
     async fn session_driver(
         &self,
         session_id: SessionId,
-    ) -> Result<Arc<dyn ProviderDriver>, IdleSleepError> {
-        let (_, _, driver) = read_session_driver::<IdleSleepError>(
-            &self.deps.pool,
-            &self.deps.providers,
-            self.deps.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?;
-        Ok(driver)
+    ) -> Result<(Arc<dyn ProviderDriver>, Option<RuntimeBinding>), IdleSleepError> {
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
+        let source = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                Ok::<_, IdleSleepError>(read_lead_binding_on(
+                    &snapshot,
+                    &session_id,
+                    bound,
+                    None,
+                    true,
+                )?)
+            })
+            .await?;
+        let (provider, leg) = source
+            .map(|source| (source.lead.binding.provider_name, source.binding))
+            .unzip();
+        let (_, driver) = resolve_session_driver(&self.deps.providers, &session_id, provider)?;
+        Ok((driver, leg.flatten()))
     }
 
     /// Waits for every stop and resume under way, so a test reads where they left each session.

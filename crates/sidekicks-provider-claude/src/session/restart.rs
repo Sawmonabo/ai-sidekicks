@@ -625,20 +625,20 @@ impl ClaudeSessionRestarts {
         Ok(())
     }
 
-    /// Starts `live`'s stop for the idle sleep and answers the resume that wakes it, which brings
-    /// its conversation back on the same account, folder, settings and level; `None`, with nothing
-    /// stopped, once the process is no longer the session's, the daemon stops, or the model it
-    /// runs on has no name a resume carries.
+    /// Claim the same live process only between turns, keeping its resume settings.
     pub(crate) fn begin_sleep(
         &self,
         live: &Arc<LiveClaudeSession>,
     ) -> Option<(ClaudeSlotClose, ResumeSessionParams)> {
         let resume = compose_claude_relaunch(live)?;
-        Some((self.begin_own_close(live)?, resume))
+        let table = lock(&self.table);
+        self.routes.with_idle_turn(live.session_id, || {
+            self.begin_own_close_in(&table, live)
+                .map(|close| (close, resume))
+        })?
     }
 
-    /// Ends the process a sleep's `close` holds the way a close does, keeping its conversation:
-    /// its input closes, so Claude Code finishes writing it, and it settles once it exited.
+    /// Let Claude finish its conversation file and exit before reporting sleep.
     pub(crate) async fn finish_sleep(&self, close: ClaudeSlotClose, live: &LiveClaudeSession) {
         self.retire_keeping_conversation(close, live).await;
     }

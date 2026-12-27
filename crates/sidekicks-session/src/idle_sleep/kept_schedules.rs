@@ -111,7 +111,7 @@ impl SessionIdleSleep {
         &self,
         session_id: SessionId,
     ) -> Result<(), IdleSleepError> {
-        let driver = self.session_driver(session_id).await?;
+        let (driver, _) = self.session_driver(session_id).await?;
         let holds = driver.idle_sleep_holds(session_id).await?;
         self.keep_schedules(session_id, &holds.schedules).await;
         Ok(())

@@ -35,6 +35,9 @@ pub(super) struct HoldSources<'sources> {
 pub(super) struct SessionHolds {
     /// Whether anything holds the session awake.
     pub(super) is_held: bool,
+    /// A queued prompt can wait for another writer. Active work and unanswered
+    /// requests still need their original process.
+    pub(super) prevents_release: bool,
     /// The timed fires the provider keeps.
     pub(super) schedules: Vec<KeptSchedule>,
 }
@@ -81,24 +84,21 @@ pub(super) async fn read_session_holds(
     now: Timestamp,
 ) -> Result<SessionHolds, IdleSleepError> {
     let provider_holds = sources.driver.idle_sleep_holds(session_id).await?;
-    let is_held_in_store = sources
+    let (runs, is_message_waiting) = sources
         .pool
         .read(
             ReadLength::Short,
-            move |reader| -> Result<bool, IdleSleepError> {
-                let is_turn_in_flight = read_live_run_states(reader, &session_id)?
-                    .iter()
-                    .any(|(_, state)| is_live(*state));
+            move |reader| -> Result<_, IdleSleepError> {
+                let runs = read_live_run_states(reader, &session_id)?;
                 // A message the run has not taken yet; one not delivered is the person's to resend.
                 let is_message_waiting = !QueueItemReader::new(reader)
                     .list(&session_id, None, Some(QueueItemState::Queued))?
                     .is_empty();
-                Ok(is_turn_in_flight || is_message_waiting)
+                Ok((runs, is_message_waiting))
             },
         )
         .await?;
-    let is_held = is_held_in_store
-        || sources.running_commands.has_running_commands(session_id)
+    let process_busy = sources.running_commands.has_running_commands(session_id)
         || provider_holds.open_requests > 0
         || provider_holds.is_side_question_running
         || provider_holds
@@ -106,7 +106,10 @@ pub(super) async fn read_session_holds(
             .iter()
             .any(|schedule| holds_awake(schedule, now));
     Ok(SessionHolds {
-        is_held,
+        is_held: process_busy
+            || is_message_waiting
+            || runs.iter().any(|(_, state)| is_live(*state)),
+        prevents_release: process_busy || runs.iter().any(|(_, state)| *state != RunState::Queued),
         schedules: provider_holds.schedules,
     })
 }
