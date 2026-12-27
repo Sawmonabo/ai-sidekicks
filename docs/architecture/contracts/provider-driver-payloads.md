@@ -111,38 +111,35 @@ interface ProviderDriver {
   // the call did not ask for normalizes into session.context.compacted exactly as an unsolicited
   // provider-initiated compaction does, so no boundary escapes Spec-003's rewind classifier.
   compactContext(params: CompactContextParams): Promise<SessionContextCompactResponse>;
-  // Read the provider's own enumeration of native slash-commands and skills for the bound
-  // session (Spec-004 §The provider command and skill surface). Gated on
-  // `providerCommands`. A LIVE read held as driver-session state and discarded with it: not
-  // persisted, not cached across sessions, and folded into no projection — which is why this
-  // capability adds no table and no column. Every entry carries the (providerName,
-  // providerAccountId) it was read under, and that binding is a ROUTING INVARIANT: an entry is
-  // offerable only to agents of that same binding, and the one entry V1 dispatches is dispatchable
-  // only through them. The driver answers ONE group, carrying the run and binding the params
-  // name, every entry stamped with that binding; the daemon joins the groups of an agent's
-  // bindings into the reply.
+  // Under `providerCommands`, read native commands and skills for the bound session
+  // (Spec-004 §The provider command and skill surface). The live reading belongs to the
+  // driver session and expires with it. Every entry carries its provider and account.
+  // Only an agent with that binding can offer or invoke it. The driver answers one
+  // group for the requested run and binding. The daemon joins the agent's groups.
   listProviderCommands(params: ListProviderCommandsParams): Promise<ProviderCommandBindingGroup>;
   // Synchronous read of the live provider's reports. No declaration means the member is absent.
-  observedBindingFor(sessionId: SessionId): {
+  observedBindingFor(
+    sessionId: SessionId,
+    model: string,
+  ): {
     effort?: string;
     outputSpeed?: ProviderOutputSpeedState;
     options?: ObservedProviderOption[];
   };
 }
 
-// Supplied to each driver when it is built, beside its other report callbacks: receives, once per
-// run, the declared output-speed state that run runs at, read once the run's carrier has settled
-// (Claude Code: the handshake of the turn the run starts, after any `apply_flag_settings` it sent;
-// Codex: the settings-changed notice the run's `turn/start` produced, or the turn's first item
-// where the turn left the tier alone; either: the turn's end where neither arrived). Nothing is
-// reported for a run whose turn was never written, a binding that never declared a state,
-// or a Codex turn with a temporary tier. Its thread reports only the persistent tier.
-// The run engine compares the declaration with the request for `outputSpeedUnavailable`.
-type RunOutputSpeedSettledListener = (
-  sessionId: SessionId,
-  runId: RunId,
-  state: ProviderOutputSpeedState,
-) => void;
+// The run engine compares the first settled declaration with the requested speed.
+// Claude Code reports after the turn handshake and any `apply_flag_settings`.
+// Codex uses the settings change from `turn/start` or the first item for an unchanged tier.
+// Either can settle at turn end. An unwritten turn, an absent declaration or a temporary
+// Codex tier produces no report. A mismatch can post `outputSpeedUnavailable`.
+interface RunHost {
+  recordSettledOutputSpeed(
+    sessionId: SessionId,
+    runId: RunId,
+    state: ProviderOutputSpeedState,
+  ): Promise<void>;
+}
 
 // Console-parity shapes (Spec-004 §Desktop Console Parity Surfaces).
 //

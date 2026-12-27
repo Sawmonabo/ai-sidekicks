@@ -1,8 +1,5 @@
-//! The output-speed state a provider declares, read into the contract's held shape the same way on
-//! every driver (bounded by the contract and never by a vocabulary, absent when the bounds refuse),
-//! and the per-run report of the state each run runs at.
-
-use std::sync::Arc;
+//! Read a provider's declared output speed under the contract's length bounds.
+//! Preserve any level the provider names, including levels absent from the catalog.
 
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
@@ -10,7 +7,6 @@ use sidekicks_contracts::provider::driver::output_speed::{
     ProviderOutputSpeedLevel, ProviderOutputSpeedState,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 
@@ -32,15 +28,6 @@ pub struct DeclaredOutputSpeed {
     /// The provider's explanation, if it gave one.
     pub reason: Option<String>,
 }
-
-/// Receives, once per run, the declared output-speed state that run runs at, read once the run's
-/// carrier has settled; the run engine compares it with the level the run carried.
-#[expect(
-    dead_code,
-    reason = "the run engine's notice that a run did not get the fast output it asked for"
-)]
-pub(crate) type RunOutputSpeedSettledListener =
-    Arc<dyn Fn(SessionId, RunId, ProviderOutputSpeedState) + Send + Sync>;
 
 /// The code-point lengths a rejected declaration reports in place of its values.
 #[derive(Clone, Copy)]

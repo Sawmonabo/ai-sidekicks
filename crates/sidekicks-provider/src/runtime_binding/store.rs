@@ -57,10 +57,9 @@ mod spawn_config;
 
 pub use account::RuntimeBindingMove;
 
-/// The statements the binding reads prepare on a read connection: one binding, many runs', the
-/// newest one on a provider, every resumable one, the latest tool server report and
-/// the retained conversation lookup.
-pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 6;
+/// Cached reads cover one binding, a set of runs, the newest matching provider
+/// binding, the latest tool server report and the retained conversation lookup.
+pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
 
 // The stored spawn record's member naming the build that ran: written from the spawned build's
 // reading, kept apart from the legs a resume reads.
@@ -95,9 +94,6 @@ const SELECT_NEWEST_BINDING_ON_PROVIDER_SQL: &str = select_bindings!(
      ORDER BY created_at DESC, id DESC
      LIMIT 1"
 );
-
-const SELECT_RESUMABLE_BINDINGS_SQL: &str =
-    select_bindings!("WHERE resume_handle IS NOT NULL ORDER BY created_at, id");
 
 const INSERT_BINDING_SQL: &str = "
   INSERT INTO runtime_bindings
@@ -630,17 +626,6 @@ pub fn read_newest_binding_on_provider(
         .prepare_cached(SELECT_NEWEST_BINDING_ON_PROVIDER_SQL)?
         .query_row(named_bindings(&listed).as_slice(), binding_from_row)
         .optional()
-}
-
-/// Every binding with a resume handle, oldest first, for recovery. Fails as a whole on a row that
-/// does not read, since dropping it would read as nothing to recover.
-#[expect(dead_code, reason = "recovery rebuilds a resume from it")]
-pub(crate) fn read_resumable_bindings(
-    reader: &Connection,
-) -> rusqlite::Result<Vec<RuntimeBinding>> {
-    let mut statement = reader.prepare_cached(SELECT_RESUMABLE_BINDINGS_SQL)?;
-    let rows = statement.query_map([], binding_from_row)?;
-    rows.collect()
 }
 
 /// The statements of one write recording `relaunch`: a new row on the predecessor's run, provider,

@@ -122,10 +122,7 @@ impl BriefProjection {
     /// The tail for `projection` under `budget`, as the whole of a brief. It always declares the
     /// conversation summarized and the provider's private reasoning left behind, and declares the
     /// context truncated only when an exchange was evicted.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the provider switch's hand-over brief")
-    )]
+    #[cfg(test)]
     pub(crate) fn render(
         &self,
         projection: CanonicalTranscriptProjection,

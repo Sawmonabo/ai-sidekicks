@@ -27,6 +27,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::moved::UserMessageMovedPayload;
 use sidekicks_contracts::run::queue::{QueueItemId, UserMessageSentPayload};
+#[cfg(test)]
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::is_blank;
@@ -175,10 +176,7 @@ pub(crate) struct CanonicalTranscriptProjection {
 /// The bound a fold is taken under. Not an optional position, so a caller that forgets to pass
 /// its bound is refused by the compiler rather than handing over the whole conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the provider switch's hand-over brief")
-)]
+#[cfg(test)]
 pub(crate) enum TranscriptExportBound {
     /// The whole run.
     Unbounded,
@@ -186,10 +184,7 @@ pub(crate) enum TranscriptExportBound {
     AtOrBelow(u64),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the provider switch's hand-over brief")
-)]
+#[cfg(test)]
 impl TranscriptExportBound {
     /// The sequence a bounded read stops before, `None` when every row is read.
     fn before_sequence(self) -> Option<i64> {
@@ -227,10 +222,7 @@ pub enum CanonicalTranscriptFoldError {
 /// rows of the transcript types, at or below the bound, with the calls whose result folds,
 /// and then the session's head, all in one read transaction; nothing is kept between calls. Fails
 /// when the log cannot be read or a row's payload is not its type's.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the provider switch's hand-over brief")
-)]
+#[cfg(test)]
 pub(crate) fn fold_canonical_transcript<DamagedFrom>(
     reads: &SessionEventReads<'_, DamagedFrom>,
     session_id: &SessionId,
